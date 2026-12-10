@@ -1,0 +1,22 @@
+[package]
+name = "artm-core"
+description = "Shared ids, geometry, errors and the generational slot map used across artm"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+bitflags.workspace = true
+serde = { workspace = true }
+smallvec.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

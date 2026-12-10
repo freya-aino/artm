@@ -1,0 +1,20 @@
+[package]
+name = "artm-session"
+description = "Session, window and pane model with the layout tree algebra"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+artm-core.workspace = true
+artm-grid.workspace = true
+artm-pty.workspace = true
+serde = { workspace = true }
+smallvec.workspace = true
+tracing.workspace = true

@@ -1,0 +1,26 @@
+[package]
+name = "artmd"
+description = "The artm daemon: owns PTYs, sessions and agent state"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+artm-core.workspace = true
+artm-config.workspace = true
+artm-grid.workspace = true
+artm-pty.workspace = true
+artm-proto.workspace = true
+artm-session.workspace = true
+artm-agent.workspace = true
+clap.workspace = true
+rustix = { workspace = true, features = ["std", "event", "net", "process", "time", "fs", "pipe"] }
+signal-hook.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

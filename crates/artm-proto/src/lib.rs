@@ -1,0 +1,33 @@
+//! The client/daemon wire protocol.
+//!
+//! Three decisions shape this crate, each with a consequence worth knowing:
+//!
+//! - **postcard, not a self-describing format.** The hot payload is cell deltas at
+//!   up to 60 Hz, where varint and absent field names win decisively. The cost is
+//!   that unknown enum variants cannot be skipped, so *every* additive change must
+//!   be gated behind a [`msg::Features`] bit. See [`codec`] and ADR-0004.
+//! - **The major version is in the socket path.** An incompatible client fails at
+//!   `connect` rather than mis-decoding a frame. See [`handshake`].
+//! - **Deltas are lossy, snapshots are authoritative.** Under backpressure the
+//!   daemon drops queued deltas and resyncs with a snapshot, so a stalled client
+//!   can never grow the daemon's memory or throttle an agent. See [`frame`].
+
+pub mod codec;
+pub mod event;
+pub mod frame;
+pub mod handshake;
+pub mod msg;
+
+pub use codec::{AnyCodec, MessageCodec, PostcardCodec};
+#[cfg(feature = "json")]
+pub use codec::JsonCodec;
+pub use event::{Event, EventFilter, Payload, Reason, RunEvent, Subscription, TopicSet};
+pub use frame::{
+    CHANNEL_CONTROL, Codec, FlushState, FrameFlags, FrameHeader, FrameReader, FrameWriter,
+    HEADER_LEN, MAX_PAYLOAD, PushResult,
+};
+pub use handshake::{DEFAULT_SESSION, Negotiated, lock_path, socket_dir, socket_path};
+pub use msg::{
+    ClientCaps, ClientMsg, DaemonMsg, ErrorCode, Features, HelloError, LayoutOp, PROTO_MAJOR,
+    PROTO_MINOR, PaneSummary, RunAction, ScrollTarget, SessionSnapshot, SessionSummary,
+};

@@ -1,0 +1,464 @@
+//! The message set.
+//!
+//! One normative rule governs every change here, and it follows from postcard not
+//! being self-describing: **a peer receiving an unknown variant tag must return an
+//! error, so every new message has to be gated behind a negotiated
+//! [`Features`] bit.** A new variant appended without a feature bit will be
+//! mis-decoded by an older peer rather than skipped. See
+//! `docs/spec/20-wire-protocol.md`.
+
+use artm_core::{ClientId, PaneId, Region, SessionId, Size, WindowId, WorkspaceId, WorktreeId};
+use artm_grid::{GridDelta, Snapshot};
+use serde::{Deserialize, Serialize};
+
+use crate::event::{Event, Subscription};
+use crate::frame::Codec;
+
+/// Incompatible changes bump this, and it appears in the socket path, so an
+/// incompatible client fails at `connect` instead of mis-decoding a frame.
+pub const PROTO_MAJOR: u16 = 0;
+
+/// Additive changes bump this. Always safe in both directions *provided* the new
+/// messages are feature-gated.
+pub const PROTO_MINOR: u16 = 1;
+
+pub const MAGIC: [u8; 4] = *b"ARTM";
+
+bitflags::bitflags! {
+    /// Optional capabilities, negotiated as the intersection of both peers'.
+    ///
+    /// This is the mechanism that makes additive protocol changes safe. Sending a
+    /// message whose feature bit the peer did not advertise is a protocol error on
+    /// the sender's side, not something to discover from a decode failure.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+    #[serde(transparent)]
+    pub struct Features: u32 {
+        const TRUECOLOR     = 1 << 0;
+        const MOUSE_SGR     = 1 << 1;
+        /// The Kitty keyboard protocol, for unambiguous key reporting.
+        const KITTY_KBD     = 1 << 2;
+        /// DECSET 2026, so frames can be presented atomically.
+        const SYNC_OUTPUT   = 1 << 3;
+        /// The peer understands the event stream.
+        const EVENTS        = 1 << 4;
+        /// The peer can receive raw passthrough bytes alongside deltas.
+        const PASSTHROUGH   = 1 << 5;
+        /// The peer can request scrollback regions.
+        const SCROLLBACK    = 1 << 6;
+        /// The peer accepts the JSON debug codec.
+        const JSON_CODEC    = 1 << 7;
+    }
+}
+
+impl Features {
+    /// What this build of the client supports.
+    #[must_use]
+    pub const fn client_default() -> Self {
+        Self::TRUECOLOR
+            .union(Self::MOUSE_SGR)
+            .union(Self::SYNC_OUTPUT)
+            .union(Self::EVENTS)
+            .union(Self::SCROLLBACK)
+    }
+
+    /// What this build of the daemon supports.
+    #[must_use]
+    pub const fn daemon_default() -> Self {
+        Self::TRUECOLOR
+            .union(Self::MOUSE_SGR)
+            .union(Self::KITTY_KBD)
+            .union(Self::SYNC_OUTPUT)
+            .union(Self::EVENTS)
+            .union(Self::PASSTHROUGH)
+            .union(Self::SCROLLBACK)
+            .union(Self::JSON_CODEC)
+    }
+}
+
+/// What a client's terminal can do, sent at attach.
+///
+/// Negotiated rather than sniffed from `$TERM`, because artm is routinely run
+/// inside ssh inside another multiplexer, where `$TERM` says little.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClientCaps {
+    pub size: Size,
+    pub truecolor: bool,
+    pub sync_output: bool,
+    pub kitty_kbd: bool,
+    pub mouse: bool,
+}
+
+impl ClientCaps {
+    #[must_use]
+    pub const fn minimal(size: Size) -> Self {
+        Self { size, truecolor: false, sync_output: false, kitty_kbd: false, mouse: false }
+    }
+}
+
+/// How far to scroll a pane's view.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScrollTarget {
+    /// Negative is into scrollback.
+    Lines(i32),
+    Pages(i32),
+    /// Back to the live viewport.
+    Bottom,
+    /// The oldest retained line.
+    Top,
+    /// An absolute row, negative indexing scrollback.
+    Row(i64),
+}
+
+/// A layout change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LayoutOp {
+    Split { pane: PaneId, dir: artm_core::Dir },
+    Close { pane: PaneId },
+    Focus { pane: PaneId },
+    FocusDir { dir: artm_core::Dir },
+    Resize { pane: PaneId, dir: artm_core::Dir, delta: i16 },
+    Swap { a: PaneId, b: PaneId },
+    Zoom { pane: PaneId, on: bool },
+    Equalize,
+}
+
+/// What to do to a running agent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunAction {
+    /// Send the harness's configured `kill_signal`, usually `SIGINT`.
+    Interrupt,
+    /// Escalate HUP to TERM to KILL.
+    Kill,
+    /// Send text as if typed, using the harness's submit convention.
+    SendText { text: String },
+    /// Re-run with the same argv.
+    Restart,
+    SetLabel { label: String },
+    /// Opt a live run into reloaded harness rules.
+    ReloadRules,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionSummary {
+    pub id: SessionId,
+    pub name: String,
+    pub workspace: WorkspaceId,
+    pub worktree: Option<WorktreeId>,
+    pub panes: u32,
+    pub windows: u32,
+    pub attached: u32,
+    /// Per-state counts, for the status bar's `●2 ◐1 ✓3`.
+    pub run_states: Vec<(artm_core::TaskState, u32)>,
+    pub created_ms: u64,
+    pub last_activity_ms: u64,
+    /// Resident bytes of grids and scrollback, for `artm ls --mem`.
+    pub memory_bytes: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PaneSummary {
+    pub id: PaneId,
+    pub window: WindowId,
+    pub title: String,
+    pub size: Size,
+    pub rect: artm_core::Rect,
+    pub run: Option<artm_core::RunId>,
+    pub harness: Option<String>,
+    pub state: Option<artm_core::TaskState>,
+    pub exited: Option<i32>,
+}
+
+/// Enough to draw a session without any further requests.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionSnapshot {
+    pub summary: SessionSummary,
+    pub panes: Vec<PaneSummary>,
+    pub focus: PaneId,
+    pub active_window: WindowId,
+}
+
+/// Why a handshake was refused.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HelloError {
+    BadMagic,
+    /// Should be unreachable in practice, since `proto_major` is in the socket
+    /// path — but checked anyway rather than trusted.
+    MajorMismatch { daemon: u16, client: u16 },
+    UnsupportedCodec { codec: Codec },
+    /// `SO_PEERCRED` said this connection belongs to another user.
+    Unauthorized,
+    ServerShuttingDown,
+}
+
+/// A machine-readable error code, so scripts do not parse English.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ErrorCode {
+    NotFound,
+    AlreadyExists,
+    InvalidRequest,
+    /// The sender used a message whose feature bit was not negotiated.
+    FeatureNotNegotiated,
+    /// A safety rule refused a destructive operation.
+    Refused,
+    Internal,
+    Busy,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClientMsg {
+    Hello {
+        magic: [u8; 4],
+        proto_major: u16,
+        proto_minor: u16,
+        codec: Codec,
+        client_version: String,
+        features: Features,
+    },
+    Ping {
+        token: u64,
+    },
+
+    ListSessions,
+    CreateSession {
+        name: Option<String>,
+        cwd: Option<String>,
+        size: Size,
+        harness: Option<String>,
+        /// Create a worktree for this branch and run the session in it.
+        branch: Option<String>,
+        from_ref: Option<String>,
+    },
+    Attach {
+        session: Option<SessionId>,
+        caps: ClientCaps,
+        /// Also forward raw PTY bytes. The escape hatch for a pane running
+        /// something artm's emulator does not fully implement, and the mechanism
+        /// behind the differential test harness.
+        passthrough: bool,
+    },
+    Detach,
+    KillSession {
+        session: SessionId,
+    },
+    KillServer,
+
+    Input {
+        pane: PaneId,
+        bytes: Vec<u8>,
+    },
+    Resize {
+        size: Size,
+    },
+    SetLayout {
+        window: WindowId,
+        op: LayoutOp,
+    },
+    Scroll {
+        pane: PaneId,
+        to: ScrollTarget,
+    },
+    RequestSnapshot {
+        pane: PaneId,
+        region: Region,
+    },
+
+    Subscribe(Subscription),
+    Unsubscribe,
+
+    SpawnRun {
+        session: SessionId,
+        pane: Option<PaneId>,
+        harness: String,
+        label: Option<String>,
+        prompt: Option<String>,
+        extra_args: Vec<String>,
+    },
+    RunControl {
+        run: artm_core::RunId,
+        action: RunAction,
+    },
+    /// Block until a run reaches a state, for scripting. The daemon answers with
+    /// `WaitResult`.
+    Wait {
+        run: Option<artm_core::RunId>,
+        label: Option<String>,
+        state: Option<artm_core::TaskState>,
+        timeout_ms: Option<u64>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DaemonMsg {
+    HelloOk {
+        proto_major: u16,
+        proto_minor: u16,
+        /// The intersection of both peers' features. Only these may be used.
+        features: Features,
+        daemon_version: String,
+        client_id: ClientId,
+    },
+    HelloErr {
+        reason: HelloError,
+    },
+    Pong {
+        token: u64,
+    },
+
+    SessionList(Vec<SessionSummary>),
+    Attached {
+        session: Box<SessionSnapshot>,
+        /// Increments whenever the daemon's view is rebuilt. A delta carrying a
+        /// stale epoch is discarded rather than applied to the wrong layout.
+        epoch: u64,
+    },
+    Detached,
+
+    /// One batch per frame tick, computed from current grid state rather than
+    /// queued per write. That is what bounds socket traffic no matter how fast an
+    /// agent produces output.
+    FrameDelta {
+        epoch: u64,
+        panes: Vec<(PaneId, GridDelta)>,
+        focus: PaneId,
+    },
+    /// Authoritative state, sent on attach and after any delta loss.
+    Snapshot {
+        pane: PaneId,
+        grid: Box<Snapshot>,
+    },
+    /// Raw PTY bytes, only when `passthrough` was requested and negotiated.
+    Passthrough {
+        pane: PaneId,
+        bytes: Vec<u8>,
+    },
+
+    PaneTitle {
+        pane: PaneId,
+        title: String,
+    },
+    PaneBell {
+        pane: PaneId,
+    },
+    PaneExit {
+        pane: PaneId,
+        code: Option<i32>,
+        signal: Option<i32>,
+    },
+
+    /// Several events at once, batched by the subscription's `coalesce_ms`.
+    Events(Vec<Event>),
+
+    WaitResult {
+        run: artm_core::RunId,
+        state: artm_core::TaskState,
+        code: Option<i32>,
+        /// True when the wait hit its timeout; the client exits 124.
+        timed_out: bool,
+    },
+
+    Error {
+        code: ErrorCode,
+        text: String,
+    },
+}
+
+impl ClientMsg {
+    /// The feature bit this message requires, if any.
+    ///
+    /// Checked before sending, so an unnegotiated message is a clear local error
+    /// rather than a decode failure at the peer.
+    #[must_use]
+    pub const fn required_feature(&self) -> Option<Features> {
+        match self {
+            Self::Subscribe(_) | Self::Unsubscribe => Some(Features::EVENTS),
+            Self::Scroll { .. } | Self::RequestSnapshot { .. } => Some(Features::SCROLLBACK),
+            Self::Attach { passthrough: true, .. } => Some(Features::PASSTHROUGH),
+            _ => None,
+        }
+    }
+}
+
+impl DaemonMsg {
+    #[must_use]
+    pub const fn required_feature(&self) -> Option<Features> {
+        match self {
+            Self::Events(_) => Some(Features::EVENTS),
+            Self::Passthrough { .. } => Some(Features::PASSTHROUGH),
+            Self::Snapshot { .. } => Some(Features::SCROLLBACK),
+            _ => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use artm_core::Key;
+
+    #[test]
+    fn negotiated_features_are_the_intersection() {
+        let agreed = Features::client_default() & Features::daemon_default();
+        assert!(agreed.contains(Features::EVENTS));
+        assert!(
+            !agreed.contains(Features::JSON_CODEC),
+            "the client does not advertise the json codec, so it must not be agreed"
+        );
+        assert!(
+            !agreed.contains(Features::KITTY_KBD),
+            "a daemon-only feature must not end up in the intersection"
+        );
+    }
+
+    /// Each gated message must declare its bit, or an older peer would mis-decode
+    /// it instead of rejecting it.
+    #[test]
+    fn gated_messages_declare_their_feature() {
+        assert_eq!(
+            ClientMsg::Subscribe(Subscription::default()).required_feature(),
+            Some(Features::EVENTS)
+        );
+        assert_eq!(
+            ClientMsg::Scroll { pane: PaneId::from_parts(1, 1), to: ScrollTarget::Bottom }
+                .required_feature(),
+            Some(Features::SCROLLBACK)
+        );
+        assert_eq!(
+            ClientMsg::Attach {
+                session: None,
+                caps: ClientCaps::minimal(Size::new(80, 24)),
+                passthrough: true
+            }
+            .required_feature(),
+            Some(Features::PASSTHROUGH)
+        );
+        assert_eq!(ClientMsg::ListSessions.required_feature(), None);
+        assert_eq!(
+            DaemonMsg::Passthrough { pane: PaneId::from_parts(1, 1), bytes: vec![] }
+                .required_feature(),
+            Some(Features::PASSTHROUGH)
+        );
+    }
+
+    #[test]
+    fn attach_without_passthrough_needs_no_feature() {
+        let m = ClientMsg::Attach {
+            session: None,
+            caps: ClientCaps::minimal(Size::new(80, 24)),
+            passthrough: false,
+        };
+        assert_eq!(m.required_feature(), None);
+    }
+
+    #[test]
+    fn protocol_constants_are_what_the_socket_path_uses() {
+        assert_eq!(PROTO_MAJOR, 0);
+        assert_eq!(MAGIC, *b"ARTM");
+    }
+}

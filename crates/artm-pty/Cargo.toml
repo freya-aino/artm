@@ -1,0 +1,28 @@
+[package]
+name = "artm-pty"
+description = "PTY allocation and child supervision over rustix; the only unsafe in artm"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[lints.rust]
+# Relaxed from the workspace-wide `forbid`; see src/spawn.rs (pre_exec) and
+# src/tty.rs (panic-hook restore). Both are audited and unit-covered.
+unsafe_code = "allow"
+missing_debug_implementations = "warn"
+unreachable_pub = "warn"
+
+[lints.clippy]
+all = "warn"
+undocumented_unsafe_blocks = "deny"
+todo = "deny"
+unimplemented = "deny"
+
+[dependencies]
+artm-core.workspace = true
+rustix = { workspace = true, features = ["std", "pty", "process", "termios", "fs", "event"] }
+thiserror.workspace = true
+tracing.workspace = true

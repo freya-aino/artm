@@ -1,0 +1,35 @@
+[package]
+name = "artm-term"
+description = "Client-side terminal: raw mode, input decoding, compositing and the ANSI renderer"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[lints.rust]
+# Relaxed from the workspace-wide `forbid`; see src/spawn.rs (pre_exec) and
+# src/tty.rs (panic-hook restore). Both are audited and unit-covered.
+unsafe_code = "allow"
+missing_debug_implementations = "warn"
+unreachable_pub = "warn"
+
+[lints.clippy]
+all = "warn"
+undocumented_unsafe_blocks = "deny"
+todo = "deny"
+unimplemented = "deny"
+
+[dependencies]
+artm-core.workspace = true
+artm-config.workspace = true
+artm-grid.workspace = true
+artm-proto.workspace = true
+rustix = { workspace = true, features = ["std", "termios", "stdio", "event", "pipe", "fs"] }
+tracing.workspace = true
+smallvec.workspace = true
+unicode-width.workspace = true
+
+[dev-dependencies]
+artm-pty.workspace = true

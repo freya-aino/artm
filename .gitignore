@@ -1,0 +1,20 @@
+# Build output.
+/target/
+**/*.rs.bk
+
+# Profiling and coverage artefacts.
+*.profraw
+perf.data
+perf.data.old
+flamegraph.svg
+
+# Editor and OS noise.
+.DS_Store
+*.swp
+*~
+.idea/
+.vscode/
+
+# Local, machine-specific overrides. The committed config layers live in
+# docs/examples/; a developer's own `.artm/` overlay is theirs alone.
+/.artm/

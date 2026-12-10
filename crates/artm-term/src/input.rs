@@ -1,0 +1,585 @@
+//! Decoding what the user typed.
+//!
+//! In insert mode artm forwards bytes to the pane **unchanged** — it does not
+//! decode and re-encode them. Decoding exists for the modal layer: to recognise
+//! `<C-Space>`, chords, and copy-mode motions. Anything the decoder does not
+//! recognise becomes [`InputEvent::Raw`] and is passed through, so an unfamiliar
+//! sequence from a new terminal reaches the agent rather than being swallowed.
+
+use artm_config::{Key, KeyCode, Mods};
+
+/// Something the user did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InputEvent {
+    Key(Key),
+    Mouse(MouseEvent),
+    /// A bracketed paste's contents, with the markers stripped.
+    Paste(Vec<u8>),
+    Focus(bool),
+    /// Bytes the decoder did not recognise. Forwarded rather than dropped.
+    Raw(Vec<u8>),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MouseEvent {
+    pub button: u8,
+    pub col: u16,
+    pub row: u16,
+    pub pressed: bool,
+    pub mods: Mods,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum State {
+    Ground,
+    /// Saw an `ESC`; the next bytes decide what it was.
+    Escape,
+    /// Inside a `CSI` sequence.
+    Csi,
+    /// Accumulating a bracketed paste.
+    Paste,
+}
+
+/// Turns bytes into events.
+#[derive(Debug)]
+pub struct InputDecoder {
+    state: State,
+    /// Bytes of the sequence in progress.
+    pending: Vec<u8>,
+    paste: Vec<u8>,
+    /// How many bytes of a UTF-8 character are still expected.
+    utf8_need: usize,
+    utf8_buf: Vec<u8>,
+}
+
+impl Default for InputDecoder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+const PASTE_START: &[u8] = b"\x1b[200~";
+const PASTE_END: &[u8] = b"\x1b[201~";
+
+impl InputDecoder {
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            state: State::Ground,
+            pending: Vec::new(),
+            paste: Vec::new(),
+            utf8_need: 0,
+            utf8_buf: Vec::new(),
+        }
+    }
+
+    /// True while a sequence is incomplete, so the caller knows not to treat a
+    /// lone `ESC` as a keypress yet.
+    #[must_use]
+    pub fn is_mid_sequence(&self) -> bool {
+        self.state != State::Ground || self.utf8_need > 0
+    }
+
+    /// Decode `bytes`, appending events.
+    ///
+    /// Incomplete sequences are held until more bytes arrive, which is required:
+    /// a terminal can split an arrow key across two reads.
+    pub fn feed(&mut self, bytes: &[u8], out: &mut Vec<InputEvent>) {
+        for &b in bytes {
+            self.byte(b, out);
+        }
+    }
+
+    /// Flush a pending lone `ESC` as an `Esc` keypress.
+    ///
+    /// Called after the chord timeout expires. Without it, pressing `Esc` once
+    /// would do nothing until the next key — which is exactly the lag that makes
+    /// `Esc`-based modes feel bad, and why artm does not use one.
+    pub fn flush_timeout(&mut self, out: &mut Vec<InputEvent>) {
+        if self.state == State::Escape && self.pending.len() == 1 {
+            self.state = State::Ground;
+            self.pending.clear();
+            out.push(InputEvent::Key(Key::plain(KeyCode::Esc)));
+        }
+    }
+
+    fn byte(&mut self, b: u8, out: &mut Vec<InputEvent>) {
+        match self.state {
+            State::Paste => {
+                self.paste.push(b);
+                if self.paste.ends_with(PASTE_END) {
+                    let len = self.paste.len() - PASTE_END.len();
+                    let content = self.paste[..len].to_vec();
+                    self.paste.clear();
+                    self.state = State::Ground;
+                    out.push(InputEvent::Paste(content));
+                }
+            }
+            State::Ground => self.ground(b, out),
+            State::Escape => {
+                self.pending.push(b);
+                if b == b'[' {
+                    self.state = State::Csi;
+                } else if b == b'O' {
+                    // SS3: application-mode cursor keys.
+                    self.state = State::Csi;
+                } else if b == 0x1b {
+                    // ESC ESC: emit one Esc and start over, so holding Escape
+                    // produces presses rather than nothing.
+                    out.push(InputEvent::Key(Key::plain(KeyCode::Esc)));
+                    self.pending.clear();
+                    self.pending.push(0x1b);
+                } else {
+                    // ESC followed by a character is Alt+character.
+                    self.state = State::Ground;
+                    self.pending.clear();
+                    if let Some(c) = char::from_u32(u32::from(b)) {
+                        out.push(InputEvent::Key(Key::new(KeyCode::Char(c), Mods::ALT)));
+                    }
+                }
+            }
+            State::Csi => {
+                self.pending.push(b);
+                // A CSI sequence ends at the first byte in 0x40..=0x7e.
+                if (0x40..=0x7e).contains(&b) {
+                    let seq = std::mem::take(&mut self.pending);
+                    self.state = State::Ground;
+                    if seq == PASTE_START {
+                        self.state = State::Paste;
+                        return;
+                    }
+                    match decode_csi(&seq) {
+                        Some(ev) => out.push(ev),
+                        // Unrecognised: pass it through rather than eating it, so
+                        // a sequence from a terminal artm does not know about
+                        // still reaches the agent.
+                        None => out.push(InputEvent::Raw(seq)),
+                    }
+                } else if self.pending.len() > 64 {
+                    // Runaway sequence; bail out rather than buffering forever.
+                    let seq = std::mem::take(&mut self.pending);
+                    self.state = State::Ground;
+                    out.push(InputEvent::Raw(seq));
+                }
+            }
+        }
+    }
+
+    fn ground(&mut self, b: u8, out: &mut Vec<InputEvent>) {
+        // Continue a multi-byte UTF-8 character.
+        if self.utf8_need > 0 {
+            self.utf8_buf.push(b);
+            self.utf8_need -= 1;
+            if self.utf8_need == 0 {
+                let buf = std::mem::take(&mut self.utf8_buf);
+                match std::str::from_utf8(&buf) {
+                    Ok(s) => {
+                        if let Some(c) = s.chars().next() {
+                            out.push(InputEvent::Key(Key::char(c)));
+                        }
+                    }
+                    Err(_) => out.push(InputEvent::Raw(buf)),
+                }
+            }
+            return;
+        }
+
+        match b {
+            0x1b => {
+                self.state = State::Escape;
+                self.pending.clear();
+                self.pending.push(b);
+            }
+            // Ctrl-Space is NUL, and it is artm's mode switch.
+            0x00 => out.push(InputEvent::Key(Key::plain(KeyCode::CtrlSpace))),
+            b'\r' => out.push(InputEvent::Key(Key::plain(KeyCode::Enter))),
+            b'\n' => out.push(InputEvent::Key(Key::plain(KeyCode::Enter))),
+            b'\t' => out.push(InputEvent::Key(Key::plain(KeyCode::Tab))),
+            0x7f | 0x08 => out.push(InputEvent::Key(Key::plain(KeyCode::Backspace))),
+            // Other C0 controls are Ctrl+letter.
+            0x01..=0x1a => {
+                let c = (b - 1 + b'a') as char;
+                out.push(InputEvent::Key(Key::ctrl(c)));
+            }
+            0x1c..=0x1f => {
+                let c = (b - 0x1c + b'\\') as char;
+                out.push(InputEvent::Key(Key::ctrl(c)));
+            }
+            0x20..=0x7e => {
+                let c = b as char;
+                let code = if c == ' ' { KeyCode::Space } else { KeyCode::Char(c) };
+                out.push(InputEvent::Key(Key::plain(code)));
+            }
+            // The start of a multi-byte UTF-8 character.
+            0xc2..=0xdf => {
+                self.utf8_need = 1;
+                self.utf8_buf = vec![b];
+            }
+            0xe0..=0xef => {
+                self.utf8_need = 2;
+                self.utf8_buf = vec![b];
+            }
+            0xf0..=0xf4 => {
+                self.utf8_need = 3;
+                self.utf8_buf = vec![b];
+            }
+            other => out.push(InputEvent::Raw(vec![other])),
+        }
+    }
+}
+
+/// Decode modifier bits from an xterm-style parameter.
+///
+/// The encoding is `1 + bitmask`, so 2 is Shift and 5 is Ctrl.
+fn decode_mods(param: u16) -> Mods {
+    let bits = param.saturating_sub(1);
+    let mut m = Mods::empty();
+    if bits & 1 != 0 {
+        m |= Mods::SHIFT;
+    }
+    if bits & 2 != 0 {
+        m |= Mods::ALT;
+    }
+    if bits & 4 != 0 {
+        m |= Mods::CTRL;
+    }
+    m
+}
+
+fn decode_csi(seq: &[u8]) -> Option<InputEvent> {
+    let body = seq.get(2..)?;
+    let final_byte = *body.last()?;
+    let params_text = std::str::from_utf8(&body[..body.len() - 1]).ok()?;
+
+    // SGR mouse: ESC [ < b ; col ; row (M|m)
+    if let Some(rest) = params_text.strip_prefix('<') {
+        let mut it = rest.split(';');
+        let button: u8 = it.next()?.parse().ok()?;
+        let col: u16 = it.next()?.parse().ok()?;
+        let row: u16 = it.next()?.parse().ok()?;
+        return Some(InputEvent::Mouse(MouseEvent {
+            button: button & 0x3,
+            col: col.saturating_sub(1),
+            row: row.saturating_sub(1),
+            pressed: final_byte == b'M',
+            mods: Mods::empty(),
+        }));
+    }
+
+    let params: Vec<u16> =
+        params_text.split(';').map(|p| p.parse().unwrap_or(0)).collect();
+    let mods = params.get(1).copied().map_or(Mods::empty(), decode_mods);
+
+    let code = match final_byte {
+        b'A' => KeyCode::Up,
+        b'B' => KeyCode::Down,
+        b'C' => KeyCode::Right,
+        b'D' => KeyCode::Left,
+        b'H' => KeyCode::Home,
+        b'F' => KeyCode::End,
+        b'I' => return Some(InputEvent::Focus(true)),
+        b'O' => return Some(InputEvent::Focus(false)),
+        b'Z' => return Some(InputEvent::Key(Key::new(KeyCode::Tab, Mods::SHIFT))),
+        b'P' => KeyCode::F(1),
+        b'Q' => KeyCode::F(2),
+        b'R' => KeyCode::F(3),
+        b'S' => KeyCode::F(4),
+        b'~' => match params.first().copied()? {
+            1 | 7 => KeyCode::Home,
+            2 => KeyCode::Insert,
+            3 => KeyCode::Delete,
+            4 | 8 => KeyCode::End,
+            5 => KeyCode::PageUp,
+            6 => KeyCode::PageDown,
+            11..=15 => KeyCode::F(u8::try_from(params[0] - 10).ok()?),
+            17..=21 => KeyCode::F(u8::try_from(params[0] - 11).ok()?),
+            23..=26 => KeyCode::F(u8::try_from(params[0] - 12).ok()?),
+            _ => return None,
+        },
+        _ => return None,
+    };
+    Some(InputEvent::Key(Key::new(code, mods)))
+}
+
+/// Encode a key back into bytes for a pane's child.
+///
+/// Used only by `pane.send_keys` and the agentic `send_text` path; ordinary
+/// insert-mode typing is forwarded byte-for-byte without a round trip.
+#[must_use]
+pub fn encode(key: Key, app_cursor_keys: bool) -> Vec<u8> {
+    let csi = if app_cursor_keys { b'O' } else { b'[' };
+    match (key.code, key.mods) {
+        (KeyCode::Char(c), Mods::CTRL) if c.is_ascii_alphabetic() => {
+            vec![(c.to_ascii_lowercase() as u8) - b'a' + 1]
+        }
+        (KeyCode::Char(c), m) if m.contains(Mods::ALT) => {
+            let mut v = vec![0x1b];
+            v.extend_from_slice(c.to_string().as_bytes());
+            v
+        }
+        (KeyCode::Char(c), _) => c.to_string().into_bytes(),
+        (KeyCode::CtrlSpace, _) => vec![0x00],
+        (KeyCode::Space, _) => vec![b' '],
+        (KeyCode::Enter, _) => vec![b'\r'],
+        (KeyCode::Esc, _) => vec![0x1b],
+        (KeyCode::Tab, m) if m.contains(Mods::SHIFT) => b"\x1b[Z".to_vec(),
+        (KeyCode::Tab, _) => vec![b'\t'],
+        (KeyCode::Backspace, _) => vec![0x7f],
+        (KeyCode::Up, _) => vec![0x1b, csi, b'A'],
+        (KeyCode::Down, _) => vec![0x1b, csi, b'B'],
+        (KeyCode::Right, _) => vec![0x1b, csi, b'C'],
+        (KeyCode::Left, _) => vec![0x1b, csi, b'D'],
+        (KeyCode::Home, _) => b"\x1b[H".to_vec(),
+        (KeyCode::End, _) => b"\x1b[F".to_vec(),
+        (KeyCode::Delete, _) => b"\x1b[3~".to_vec(),
+        (KeyCode::Insert, _) => b"\x1b[2~".to_vec(),
+        (KeyCode::PageUp, _) => b"\x1b[5~".to_vec(),
+        (KeyCode::PageDown, _) => b"\x1b[6~".to_vec(),
+        (KeyCode::F(n), _) => match n {
+            1..=4 => vec![0x1b, b'O', b'P' + (n - 1)],
+            _ => format!("\x1b[{}~", u16::from(n) + 10).into_bytes(),
+        },
+    }
+}
+
+/// Wrap text as a bracketed paste, so a pane's child knows it was pasted rather
+/// than typed — which is what stops an agent CLI auto-submitting every line.
+#[must_use]
+pub fn bracketed_paste(text: &str) -> Vec<u8> {
+    let mut v = PASTE_START.to_vec();
+    v.extend_from_slice(text.as_bytes());
+    v.extend_from_slice(PASTE_END);
+    v
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn decode(bytes: &[u8]) -> Vec<InputEvent> {
+        let mut d = InputDecoder::new();
+        let mut out = Vec::new();
+        d.feed(bytes, &mut out);
+        out
+    }
+
+    fn keys(bytes: &[u8]) -> Vec<Key> {
+        decode(bytes)
+            .into_iter()
+            .filter_map(|e| match e {
+                InputEvent::Key(k) => Some(k),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn printable_characters_decode() {
+        assert_eq!(keys(b"abc"), vec![Key::char('a'), Key::char('b'), Key::char('c')]);
+        assert_eq!(keys(b" "), vec![Key::plain(KeyCode::Space)]);
+    }
+
+    /// artm's mode switch, which arrives as NUL.
+    #[test]
+    fn nul_decodes_as_ctrl_space() {
+        assert_eq!(keys(&[0x00]), vec![Key::plain(KeyCode::CtrlSpace)]);
+    }
+
+    #[test]
+    fn control_characters_decode_as_ctrl_letters() {
+        assert_eq!(keys(&[0x03]), vec![Key::ctrl('c')]);
+        assert_eq!(keys(&[0x17]), vec![Key::ctrl('w')]);
+        assert_eq!(keys(&[0x04]), vec![Key::ctrl('d')]);
+        assert_eq!(keys(b"\r"), vec![Key::plain(KeyCode::Enter)]);
+        assert_eq!(keys(b"\t"), vec![Key::plain(KeyCode::Tab)]);
+        assert_eq!(keys(&[0x7f]), vec![Key::plain(KeyCode::Backspace)]);
+    }
+
+    #[test]
+    fn arrow_keys_and_function_keys_decode() {
+        assert_eq!(keys(b"\x1b[A"), vec![Key::plain(KeyCode::Up)]);
+        assert_eq!(keys(b"\x1b[D"), vec![Key::plain(KeyCode::Left)]);
+        assert_eq!(keys(b"\x1bOC"), vec![Key::plain(KeyCode::Right)], "application mode");
+        assert_eq!(keys(b"\x1b[3~"), vec![Key::plain(KeyCode::Delete)]);
+        assert_eq!(keys(b"\x1b[5~"), vec![Key::plain(KeyCode::PageUp)]);
+        assert_eq!(keys(b"\x1b[15~"), vec![Key::plain(KeyCode::F(5))]);
+        assert_eq!(keys(b"\x1bOP"), vec![Key::plain(KeyCode::F(1))]);
+    }
+
+    /// One of the keys agent CLIs own, so it must decode rather than becoming
+    /// three separate events.
+    #[test]
+    fn shift_tab_decodes_as_one_key() {
+        assert_eq!(keys(b"\x1b[Z"), vec![Key::new(KeyCode::Tab, Mods::SHIFT)]);
+    }
+
+    #[test]
+    fn modified_arrows_carry_their_modifiers() {
+        assert_eq!(keys(b"\x1b[1;5A"), vec![Key::new(KeyCode::Up, Mods::CTRL)]);
+        assert_eq!(keys(b"\x1b[1;2D"), vec![Key::new(KeyCode::Left, Mods::SHIFT)]);
+        assert_eq!(keys(b"\x1b[1;3B"), vec![Key::new(KeyCode::Down, Mods::ALT)]);
+    }
+
+    #[test]
+    fn alt_plus_character_decodes() {
+        assert_eq!(keys(b"\x1bj"), vec![Key::new(KeyCode::Char('j'), Mods::ALT)]);
+    }
+
+    /// A sequence can be split across reads, so partial input must be held.
+    #[test]
+    fn a_sequence_split_across_feeds_still_decodes() {
+        let mut d = InputDecoder::new();
+        let mut out = Vec::new();
+        d.feed(b"\x1b", &mut out);
+        assert!(out.is_empty(), "a lone ESC is not yet a keypress");
+        assert!(d.is_mid_sequence());
+        d.feed(b"[", &mut out);
+        assert!(out.is_empty());
+        d.feed(b"A", &mut out);
+        assert_eq!(out, vec![InputEvent::Key(Key::plain(KeyCode::Up))]);
+        assert!(!d.is_mid_sequence());
+    }
+
+    /// Pressing Escape once must eventually produce an Escape.
+    #[test]
+    fn a_lone_escape_is_emitted_on_timeout() {
+        let mut d = InputDecoder::new();
+        let mut out = Vec::new();
+        d.feed(b"\x1b", &mut out);
+        assert!(out.is_empty());
+        d.flush_timeout(&mut out);
+        assert_eq!(out, vec![InputEvent::Key(Key::plain(KeyCode::Esc))]);
+        assert!(!d.is_mid_sequence());
+    }
+
+    #[test]
+    fn escape_escape_produces_a_press_immediately() {
+        let evs = decode(b"\x1b\x1b");
+        assert_eq!(evs, vec![InputEvent::Key(Key::plain(KeyCode::Esc))]);
+    }
+
+    #[test]
+    fn bracketed_paste_is_collected_without_its_markers() {
+        let evs = decode(b"\x1b[200~hello\nworld\x1b[201~");
+        assert_eq!(evs, vec![InputEvent::Paste(b"hello\nworld".to_vec())]);
+    }
+
+    /// Content inside a paste must not be interpreted as keys, or pasting a
+    /// snippet containing `\x1b` would fire bindings.
+    #[test]
+    fn escape_sequences_inside_a_paste_are_not_interpreted() {
+        let evs = decode(b"\x1b[200~a\x1b[Ab\x1b[201~");
+        assert_eq!(evs, vec![InputEvent::Paste(b"a\x1b[Ab".to_vec())]);
+    }
+
+    #[test]
+    fn sgr_mouse_reports_decode_with_zero_based_coordinates() {
+        let evs = decode(b"\x1b[<0;10;5M");
+        assert_eq!(
+            evs,
+            vec![InputEvent::Mouse(MouseEvent {
+                button: 0,
+                col: 9,
+                row: 4,
+                pressed: true,
+                mods: Mods::empty(),
+            })]
+        );
+        let release = decode(b"\x1b[<0;10;5m");
+        assert!(matches!(release[0], InputEvent::Mouse(MouseEvent { pressed: false, .. })));
+    }
+
+    #[test]
+    fn focus_events_decode() {
+        assert_eq!(decode(b"\x1b[I"), vec![InputEvent::Focus(true)]);
+        assert_eq!(decode(b"\x1b[O"), vec![InputEvent::Focus(false)]);
+    }
+
+    /// A sequence artm does not know must reach the agent, not vanish.
+    #[test]
+    fn unrecognised_sequences_are_passed_through_rather_than_dropped() {
+        let evs = decode(b"\x1b[>4;2m");
+        assert_eq!(evs.len(), 1);
+        match &evs[0] {
+            InputEvent::Raw(bytes) => assert_eq!(bytes, b"\x1b[>4;2m"),
+            other => panic!("expected raw passthrough, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_runaway_sequence_does_not_buffer_forever() {
+        let long: Vec<u8> = b"\x1b[".iter().copied().chain(std::iter::repeat_n(b'1', 200)).collect();
+        let evs = decode(&long);
+        assert!(!evs.is_empty(), "the decoder must give up and pass the bytes on");
+        assert!(matches!(evs[0], InputEvent::Raw(_)));
+    }
+
+    #[test]
+    fn multibyte_utf8_decodes_to_one_key() {
+        assert_eq!(keys("\u{4F60}".as_bytes()), vec![Key::char('\u{4F60}')]);
+        assert_eq!(keys("\u{1F980}".as_bytes()), vec![Key::char('\u{1F980}')]);
+        // And split across reads.
+        let bytes = "\u{4F60}".as_bytes();
+        let mut d = InputDecoder::new();
+        let mut out = Vec::new();
+        for b in bytes {
+            d.feed(&[*b], &mut out);
+        }
+        assert_eq!(out, vec![InputEvent::Key(Key::char('\u{4F60}'))]);
+    }
+
+    #[test]
+    fn invalid_utf8_is_passed_through_rather_than_replaced() {
+        let evs = decode(&[0xc3, 0x28]);
+        assert!(matches!(evs[0], InputEvent::Raw(_)));
+    }
+
+    #[test]
+    fn encoding_roundtrips_the_keys_a_pane_needs() {
+        for key in [
+            Key::char('a'),
+            Key::plain(KeyCode::Enter),
+            Key::plain(KeyCode::Tab),
+            Key::plain(KeyCode::Esc),
+            Key::ctrl('c'),
+            Key::plain(KeyCode::Up),
+            Key::plain(KeyCode::Delete),
+            Key::new(KeyCode::Tab, Mods::SHIFT),
+            Key::plain(KeyCode::F(1)),
+            Key::plain(KeyCode::F(5)),
+        ] {
+            let bytes = encode(key, false);
+            assert!(!bytes.is_empty(), "{key} encoded to nothing");
+            // A lone ESC is deliberately held until the chord timeout, so the
+            // round trip has to flush it the way the client's timer does.
+            let mut d = InputDecoder::new();
+            let mut out = Vec::new();
+            d.feed(&bytes, &mut out);
+            d.flush_timeout(&mut out);
+            let decoded: Vec<Key> = out
+                .into_iter()
+                .filter_map(|e| match e {
+                    InputEvent::Key(k) => Some(k),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(decoded, vec![key], "{key} encoded to {bytes:?} and decoded differently");
+        }
+    }
+
+    #[test]
+    fn application_cursor_mode_changes_the_arrow_encoding() {
+        assert_eq!(encode(Key::plain(KeyCode::Up), false), b"\x1b[A");
+        assert_eq!(encode(Key::plain(KeyCode::Up), true), b"\x1bOA");
+    }
+
+    /// Why pasting matters: an agent CLI auto-submits on newline unless it knows
+    /// the text was pasted.
+    #[test]
+    fn bracketed_paste_wraps_text_in_markers() {
+        let bytes = bracketed_paste("line one\nline two");
+        assert!(bytes.starts_with(PASTE_START));
+        assert!(bytes.ends_with(PASTE_END));
+        assert_eq!(decode(&bytes), vec![InputEvent::Paste(b"line one\nline two".to_vec())]);
+    }
+}

@@ -14,9 +14,13 @@ Everything above the `PtySupervisor` trait is testable without forking.
 ## The zero-C rule
 
 artm makes Linux syscalls through `rustix`'s `linux_raw` backend, which issues
-them directly from Rust on x86-64 and aarch64. **artm links no C.** This crate
-is where that claim is won or lost, so it carries the only relaxation of the
-workspace's `unsafe_code = "forbid"`.
+them directly from Rust on x86-64 and aarch64, so **no code in artm needs a C
+library**. This crate is where that claim is won or lost in terms of *syscalls*,
+so it carries the only relaxation of the workspace's `unsafe_code = "forbid"`.
+
+It is not, however, where the claim is currently lost. `libc` reaches the graph
+through `artmd`'s unused `signal-hook` dependency; `rustix` is clean. See
+[ADR-0015](../../SPEC.md#adr-0015--proposed-handle-signals-without-signal-hook).
 
 `fork` is the one thing `rustix` deliberately does not expose, and hand-rolling
 `forkpty` would be a mistake. Instead `std::process::Command` performs the fork

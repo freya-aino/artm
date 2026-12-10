@@ -60,6 +60,17 @@ no CI, although `Cargo.toml` claims CI enforces a dependency ceiling and a libc
 ban; and there are no `LICENSE` files although the manifest says
 `MIT OR Apache-2.0`.
 
+Two of those claims are measurably false today, both recorded in
+[SPEC.md](SPEC.md#open-decisions-at-workspace-level):
+
+- **The zero-C invariant is broken.** `libc` is a normal dependency of `artmd`
+  via `signal-hook → signal-hook-registry → errno → libc`. `rustix` is clean,
+  and `artmd` does not use `signal-hook` yet, so this is cheap to fix now —
+  [ADR-0015](SPEC.md#adr-0015--proposed-handle-signals-without-signal-hook)
+  proposes dropping it for a `rustix` `signalfd`.
+- **The lock has duplicate versions**: `syn` 2.0.119 and 3.0.10,
+  `embedded-io` 0.4.0 and 0.6.1.
+
 ## Building
 
 ```sh

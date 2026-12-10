@@ -155,3 +155,24 @@ Writes are atomic (write-then-rename). A corrupt state file must degrade to
 | Harness prep, classification, rails | [artm-agent](../artm-agent/README.md) — decisions done, I/O stubbed |
 | Configuration and trust | [artm-config](../artm-config/README.md) — done |
 | **The loop that uses all of it** | **this crate — nothing** |
+
+## Open decisions
+
+- **Signal handling versus the zero-C invariant.** `signal-hook` is a declared
+  dependency of this crate, unused, and it is the sole reason `libc` is in
+  artm's dependency graph. The daemon's actual need — notice `SIGHUP`,
+  `SIGTERM`, `SIGINT`, write to the `eventfd` — is served by a `rustix`
+  `signalfd` that fits this loop's shape better than a handler does. See
+  [ADR-0015](../../SPEC.md#adr-0015--proposed-handle-signals-without-signal-hook),
+  which is open and should be settled before this crate is written, since
+  nothing here depends on the answer yet.
+- **Where the hook executor lives.** This spec places it here, because hooks
+  fire on daemon-side events and must not block the event loop. The alternative
+  — a helper process — buys isolation at the cost of a second binary to ship and
+  a protocol to define. Unresolved; the first hook point to be implemented will
+  decide it.
+- **Reload granularity.** `SIGHUP` is specified to rebuild the whole
+  configuration atomically. Whether a reload may change `daemon.socket` or
+  `daemon.on_exit` for an already-running daemon is undecided; the conservative
+  reading is that those two are read once at startup and a change is reported as
+  requiring a restart.

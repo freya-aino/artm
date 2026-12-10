@@ -11,7 +11,12 @@ repository = "https://github.com/freya-aino/artm"
 authors = ["freya"]
 
 # Every version here was verified against crates.io on 2026-12-10.
-# Keep this list short on purpose: CI enforces a dependency ceiling and a libc ban.
+#
+# The dependency ceiling and the libc ban that used to govern this list were
+# retired when artm became the harness rather than a driver of other harnesses:
+# talking to a model provider means TLS, and TLS means a dependency tree no
+# hand-rolled syscall layer can replace. What survives is the taste behind them
+# -- nothing enters this list to save an afternoon.
 [workspace.dependencies]
 artm-core = { path = "crates/artm-core" }
 artm-config = { path = "crates/artm-config" }
@@ -19,8 +24,12 @@ artm-grid = { path = "crates/artm-grid" }
 artm-pty = { path = "crates/artm-pty" }
 artm-proto = { path = "crates/artm-proto" }
 artm-session = { path = "crates/artm-session" }
-artm-agent = { path = "crates/artm-agent" }
 artm-term = { path = "crates/artm-term" }
+artm-worktree = { path = "crates/artm-worktree" }
+artm-sandbox = { path = "crates/artm-sandbox" }
+artm-shell = { path = "crates/artm-shell" }
+artm-provider = { path = "crates/artm-provider" }
+artm-run = { path = "crates/artm-run" }
 
 bitflags = { version = "2.13.2", default-features = false, features = ["serde"] }
 clap = { version = "4.6.10", features = ["derive", "std", "help", "usage", "error-context"], default-features = false }
@@ -29,7 +38,6 @@ regex = { version = "1.13.2", features = ["std", "perf", "unicode-perl", "unicod
 rustix = { version = "1.1.6", default-features = false }
 serde = { version = "1.0.230", features = ["derive", "std"], default-features = false }
 serde_json = { version = "1.0.157", features = ["std"], default-features = false }
-signal-hook = { version = "0.4.6", default-features = false }
 smallvec = { version = "1.16.6", features = ["union", "const_generics"], default-features = false }
 thiserror = { version = "2.0.21", default-features = false, features = ["std"] }
 toml = { version = "1.2.3", default-features = false, features = ["parse", "display", "serde"] }
@@ -39,11 +47,20 @@ unicode-segmentation = { version = "1.14.0", default-features = false }
 unicode-width = { version = "0.2.3", default-features = false }
 vte = { version = "0.15.0", default-features = false, features = ["std"] }
 
+# The async half. artmd runs tokio's CURRENT-THREAD scheduler with a LocalSet:
+# every crate below artmd owns its state behind `&mut self` with no locking, and
+# the multi-threaded scheduler would force `Send + 'static` on every task and
+# therefore a mutex around session state, to buy parallelism the per-pane work
+# does not need. `spawn_local` keeps tasks `!Send` and that invariant intact.
+tokio = { version = "1.49.1", default-features = false, features = ["rt", "macros", "net", "time", "io-util", "sync", "fs", "process", "signal"] }
+reqwest = { version = "0.12.28", default-features = false, features = ["json", "rustls-tls", "charset", "http2"] }
+
 [workspace.lints.rust]
-# The zero-C invariant: artm makes Linux syscalls through rustix's linux_raw
-# backend, which is pure Rust. The ONLY substantive unsafe in the project is the
-# pre_exec closure in artm-pty. artm-term is allowed unsafe for the panic-hook
-# tty restore path. Everything else is forbidden, not merely discouraged.
+# The zero-C invariant is retired, but the unsafe discipline is not. artm still
+# makes its own Linux syscalls through rustix's pure-Rust linux_raw backend, and
+# the ONLY substantive unsafe in the project is the pre_exec closure in
+# artm-pty. artm-term is allowed unsafe for the panic-hook tty restore path.
+# Everything else is forbidden, not merely discouraged.
 unsafe_code = "forbid"
 missing_debug_implementations = "warn"
 unreachable_pub = "warn"

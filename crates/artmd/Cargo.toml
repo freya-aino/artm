@@ -1,6 +1,6 @@
 [package]
 name = "artmd"
-description = "The artm daemon: owns PTYs, sessions and agent state"
+description = "The artm daemon: owns PTYs, sessions, and the agent runs driving them"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -18,9 +18,13 @@ artm-grid.workspace = true
 artm-pty.workspace = true
 artm-proto.workspace = true
 artm-session.workspace = true
-artm-agent.workspace = true
+artm-worktree.workspace = true
+artm-sandbox.workspace = true
+artm-shell = { workspace = true, features = ["tokio"] }
+artm-provider.workspace = true
+artm-run.workspace = true
 clap.workspace = true
 rustix = { workspace = true, features = ["std", "event", "net", "process", "time", "fs", "pipe"] }
-signal-hook.workspace = true
+tokio = { workspace = true, features = ["rt", "macros", "net", "time", "io-util", "sync", "fs", "process", "signal"] }
 tracing.workspace = true
 tracing-subscriber.workspace = true

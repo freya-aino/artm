@@ -1,6 +1,6 @@
 [package]
 name = "artm"
-description = "The artm client: attach, CLI and the pooled-MCP stdio shim"
+description = "The artm client: the three-pane terminal, and the CLI that spawns agent runs"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -16,8 +16,9 @@ artm-core.workspace = true
 artm-config.workspace = true
 artm-grid.workspace = true
 artm-proto.workspace = true
+artm-session.workspace = true
 artm-term.workspace = true
 clap.workspace = true
-serde_json.workspace = true
+rustix = { workspace = true, features = ["std", "fs", "net", "event", "process"] }
 tracing.workspace = true
 tracing-subscriber.workspace = true

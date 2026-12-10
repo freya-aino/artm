@@ -6,7 +6,7 @@ use smallvec_shim::SmallVec;
 
 /// A tiny local stand-in so this module does not need another dependency.
 mod smallvec_shim {
-    pub type SmallVec<T> = Vec<T>;
+    pub(super) type SmallVec<T> = Vec<T>;
 }
 
 /// What this client's terminal can do.

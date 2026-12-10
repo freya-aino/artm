@@ -1,0 +1,22 @@
+[package]
+name = "artm-run"
+description = "The agent run: its turn loop, its state machine, and the floor queue"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+artm-core.workspace = true
+artm-config.workspace = true
+artm-provider.workspace = true
+artm-sandbox.workspace = true
+artm-shell.workspace = true
+artm-worktree.workspace = true
+serde = { workspace = true }
+tracing.workspace = true

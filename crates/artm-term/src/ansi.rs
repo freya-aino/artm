@@ -11,7 +11,7 @@
 use std::io::Write;
 
 use artm_core::{Pos, Result, Size};
-use artm_grid::{Attrs, Cell, CellText, Color, CursorShape, Underline};
+use artm_grid::{Attrs, Cell, Color, CursorShape, Underline};
 
 use crate::render::{RenderBackend, RenderOp, TermCaps};
 

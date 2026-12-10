@@ -1,6 +1,6 @@
 [package]
-name = "artm-agent"
-description = "The agentic domain: harnesses, task state, MCP brokering, worktrees and caches"
+name = "artm-provider"
+description = "Model providers behind one trait, and the structured turn decision they return"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -13,11 +13,8 @@ workspace = true
 
 [dependencies]
 artm-core.workspace = true
-artm-config.workspace = true
-artm-grid.workspace = true
-artm-proto.workspace = true
-artm-pty.workspace = true
-regex.workspace = true
+reqwest.workspace = true
 serde = { workspace = true }
 serde_json.workspace = true
+tokio = { workspace = true }
 tracing.workspace = true

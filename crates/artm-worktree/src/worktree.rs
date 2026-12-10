@@ -365,11 +365,128 @@ pub fn git_version_ok(v: (u32, u32)) -> bool {
     v >= MIN_GIT_VERSION
 }
 
-/// The real backend. Not yet implemented; every method reports clearly rather
-/// than panicking, so a half-built artm degrades instead of crashing.
-#[derive(Debug, Default)]
+// ------------------------------------------------------------------ parsing
+//
+// The parsers are pure functions of git's porcelain output, so every format
+// quirk below is pinned by a unit test that needs no repository. The I/O layer
+// underneath them is deliberately dumb: run, check status, hand over stdout.
+
+/// Parse `git worktree list --porcelain`.
+///
+/// The format is stanzas separated by blank lines, each led by `worktree <path>`
+/// and carrying `HEAD <sha>` plus either `branch refs/heads/<name>`, `detached`,
+/// or `bare`. A bare stanza is the repository itself rather than a worktree, and
+/// is skipped: artm manages worktrees, and listing the repo as one of them would
+/// make the primary checkout look removable.
+#[must_use]
+pub fn parse_worktree_list(porcelain: &str) -> Vec<(PathBuf, Option<String>, String)> {
+    let mut out = Vec::new();
+    let mut path: Option<PathBuf> = None;
+    let mut branch: Option<String> = None;
+    let mut head = String::new();
+    let mut bare = false;
+
+    // A stanza ends at a blank line or at EOF; flush on both.
+    let mut flush = |path: &mut Option<PathBuf>,
+                     branch: &mut Option<String>,
+                     head: &mut String,
+                     bare: &mut bool| {
+        if let Some(p) = path.take() {
+            if !*bare {
+                out.push((p, branch.take(), std::mem::take(head)));
+            }
+        }
+        *branch = None;
+        head.clear();
+        *bare = false;
+    };
+
+    for line in porcelain.lines() {
+        if line.is_empty() {
+            flush(&mut path, &mut branch, &mut head, &mut bare);
+        } else if let Some(p) = line.strip_prefix("worktree ") {
+            // Defensive: a missing blank line must not merge two stanzas.
+            flush(&mut path, &mut branch, &mut head, &mut bare);
+            path = Some(PathBuf::from(p));
+        } else if let Some(h) = line.strip_prefix("HEAD ") {
+            head = h.to_owned();
+        } else if let Some(b) = line.strip_prefix("branch ") {
+            branch = Some(b.strip_prefix("refs/heads/").unwrap_or(b).to_owned());
+        } else if line == "bare" {
+            bare = true;
+        }
+        // `detached`, `locked`, `prunable` and anything git adds later are
+        // ignored here: lock state is sampled separately, and an unknown key
+        // must not drop the stanza.
+    }
+    flush(&mut path, &mut branch, &mut head, &mut bare);
+    out
+}
+
+/// Parse `git status --porcelain=v2 --branch --untracked-files=all`.
+///
+/// `sampled_ms` is passed in rather than read from the clock so the parser stays
+/// pure and the caller owns the one notion of "now".
+#[must_use]
+pub fn parse_status_v2(out: &str, sampled_ms: u64) -> Status {
+    let mut s = Status { sampled_ms, ..Default::default() };
+
+    for line in out.lines() {
+        let mut f = line.split(' ');
+        match f.next() {
+            // `# branch.upstream origin/feat` -- absent entirely when unset,
+            // which is exactly what has_upstream must mean.
+            Some("#") => match f.next() {
+                Some("branch.upstream") => s.has_upstream = true,
+                Some("branch.ab") => {
+                    for tok in f {
+                        let (sign, num) = tok.split_at(1);
+                        let n: u32 = num.parse().unwrap_or(0);
+                        match sign {
+                            "+" => s.ahead = n,
+                            "-" => s.behind = n,
+                            _ => {}
+                        }
+                    }
+                }
+                _ => {}
+            },
+            // Ordinary (`1`) and renamed/copied (`2`) entries both carry an XY
+            // pair: X is the index state, Y the worktree state.
+            Some("1" | "2") => {
+                if let Some(xy) = f.next() {
+                    let mut c = xy.chars();
+                    if c.next().is_some_and(|x| x != '.') {
+                        s.staged += 1;
+                    }
+                    if c.next().is_some_and(|y| y != '.') {
+                        s.modified += 1;
+                    }
+                }
+            }
+            Some("u") => s.conflicted += 1,
+            Some("?") => s.untracked += 1,
+            _ => {}
+        }
+    }
+    s
+}
+
+/// The real backend: `git` as a subprocess, per ADR-0006.
+///
+/// Shelling out rather than linking a git library is a deliberate choice. It
+/// keeps artm honest about what it did (every invocation is one you can retype),
+/// and `git worktree remove` already implements the bookkeeping that unlinking a
+/// directory would silently skip.
+#[derive(Debug, Clone)]
 pub struct GitCli {
     pub binary: PathBuf,
+}
+
+impl Default for GitCli {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl GitCli {
@@ -377,39 +494,122 @@ impl GitCli {
     pub fn new() -> Self {
         Self { binary: PathBuf::from("git") }
     }
-}
 
-fn not_yet(what: &str) -> Error {
-    Error::Unsupported(format!("{what} is specified but not yet implemented"))
+    /// Run git in `cwd` and return stdout, or a `Subprocess` error carrying
+    /// stderr. `GIT_*` overrides are cleared so a worktree an agent is sitting
+    /// in cannot steer artm's own git calls through its environment.
+    fn run(&self, cwd: Option<&Path>, args: &[&str]) -> Result<String> {
+        let mut cmd = std::process::Command::new(&self.binary);
+        cmd.args(args);
+        if let Some(d) = cwd {
+            cmd.current_dir(d);
+        }
+        cmd.env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .env_remove("GIT_OBJECT_DIRECTORY")
+            .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
+            .env("GIT_OPTIONAL_LOCKS", "0")
+            .env("LC_ALL", "C");
+
+        tracing::debug!(binary = ?self.binary, ?args, cwd = ?cwd, "git");
+        let out = cmd.output().map_err(|e| match e.kind() {
+            std::io::ErrorKind::NotFound => Error::NotFound(format!(
+                "git binary {:?} not found; artm needs git >= {}.{}",
+                self.binary, MIN_GIT_VERSION.0, MIN_GIT_VERSION.1
+            )),
+            _ => Error::Io(e),
+        })?;
+
+        if out.status.success() {
+            Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+        } else {
+            Err(Error::Subprocess {
+                program: format!("git {}", args.join(" ")),
+                status: out.status.code().map_or_else(|| "signal".into(), |c| c.to_string()),
+                stderr: String::from_utf8_lossy(&out.stderr).trim().to_owned(),
+            })
+        }
+    }
+
+    /// Whether `refs/heads/<branch>` already exists.
+    fn branch_exists(&self, repo: &Path, branch: &str) -> Result<bool> {
+        let r = format!("refs/heads/{branch}");
+        match self.run(Some(repo), &["rev-parse", "--verify", "--quiet", &r]) {
+            Ok(_) => Ok(true),
+            // `--verify --quiet` exits 1 with empty stderr when the ref is
+            // absent, which is an answer rather than a failure.
+            Err(Error::Subprocess { ref stderr, .. }) if stderr.is_empty() => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
 }
 
 impl GitBackend for GitCli {
     fn version(&self) -> Result<String> {
-        let out = std::process::Command::new(&self.binary)
-            .arg("--version")
-            .output()
-            .map_err(Error::Io)?;
-        Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+        Ok(self.run(None, &["--version"])?.trim().to_owned())
     }
 
-    fn list_worktrees(&self, _repo: &Path) -> Result<Vec<(PathBuf, Option<String>, String)>> {
-        Err(not_yet("git worktree list"))
+    fn list_worktrees(&self, repo: &Path) -> Result<Vec<(PathBuf, Option<String>, String)>> {
+        let out = self.run(Some(repo), &["worktree", "list", "--porcelain"])?;
+        Ok(parse_worktree_list(&out))
     }
 
-    fn status(&self, _worktree: &Path) -> Result<Status> {
-        Err(not_yet("git status"))
+    fn status(&self, worktree: &Path) -> Result<Status> {
+        let out = self.run(
+            Some(worktree),
+            &["status", "--porcelain=v2", "--branch", "--untracked-files=all"],
+        )?;
+        let mut st = parse_status_v2(&out, 0);
+
+        // Two counts porcelain=v2 does not carry. Both are advisory, so a
+        // failure degrades the sample rather than failing the call: a status we
+        // cannot fully take is still worth more than no status at all.
+        if let Ok(s) = self.run(Some(worktree), &["stash", "list"]) {
+            st.stash_count = u32::try_from(s.lines().filter(|l| !l.is_empty()).count())
+                .unwrap_or(u32::MAX);
+        }
+        if !st.has_upstream {
+            // Commits reachable from HEAD but from no remote-tracking ref: the
+            // work that would vanish with the worktree. This is the number the
+            // removal rails consult when there is no upstream to compare to.
+            if let Ok(s) = self.run(Some(worktree), &["rev-list", "--count", "HEAD", "--not", "--remotes"]) {
+                st.unmerged_commits = s.trim().parse().unwrap_or(0);
+            }
+        }
+        Ok(st)
     }
 
-    fn add_worktree(&self, _repo: &Path, _path: &Path, _branch: &str, _from: Option<&str>) -> Result<()> {
-        Err(not_yet("git worktree add"))
+    fn add_worktree(&self, repo: &Path, path: &Path, branch: &str, from: Option<&str>) -> Result<()> {
+        let p = path.to_string_lossy();
+        // Creating the branch and checking out an existing one are different
+        // commands, and guessing wrong fails with a confusing git error. Ask
+        // first, so the invocation matches the intent.
+        let mut args: Vec<&str> = vec!["worktree", "add"];
+        if self.branch_exists(repo, branch)? {
+            args.push(&p);
+            args.push(branch);
+        } else {
+            args.push("-b");
+            args.push(branch);
+            args.push(&p);
+            if let Some(base) = from {
+                args.push(base);
+            }
+        }
+        self.run(Some(repo), &args).map(|_| ())
     }
 
-    fn remove_worktree(&self, _repo: &Path, _path: &Path) -> Result<()> {
-        Err(not_yet("git worktree remove"))
+    fn remove_worktree(&self, repo: &Path, path: &Path) -> Result<()> {
+        // No `--force`, ever. The rails in `check_removable` decide whether a
+        // worktree may go; git's own refusal is the second line of defence, and
+        // overriding it here would make those rails advisory.
+        let p = path.to_string_lossy();
+        self.run(Some(repo), &["worktree", "remove", &p]).map(|_| ())
     }
 
-    fn prune(&self, _repo: &Path) -> Result<()> {
-        Err(not_yet("git worktree prune"))
+    fn prune(&self, repo: &Path) -> Result<()> {
+        self.run(Some(repo), &["worktree", "prune"]).map(|_| ())
     }
 }
 
@@ -696,14 +896,38 @@ mod tests {
         assert!(!git_version_ok((1, 9)));
     }
 
-    /// The stubs must report clearly rather than panicking, so a half-built artm
-    /// degrades instead of crashing.
+    /// A missing git must say so, and say what version artm needs. This is the
+    /// first thing that fails on a fresh machine, so it is the error most worth
+    /// getting right.
     #[test]
-    fn unimplemented_backend_methods_report_rather_than_panic() {
+    fn a_missing_git_binary_is_reported_as_not_found() {
+        let git = GitCli { binary: PathBuf::from("/nonexistent/git-does-not-exist") };
+        let err = git.version().unwrap_err();
+        assert!(matches!(err, Error::NotFound(_)), "{err}");
+        assert!(err.to_string().contains("2.31"), "names the minimum version: {err}");
+    }
+
+    /// Git failing is not the same as git being absent, and the difference
+    /// matters to the caller: one is a setup problem, the other is a real
+    /// refusal whose stderr explains itself.
+    #[test]
+    fn a_git_failure_carries_its_stderr() {
         let git = GitCli::new();
-        let err = git.status(Path::new("/tmp")).unwrap_err();
-        assert!(matches!(err, Error::Unsupported(_)));
-        assert!(err.to_string().contains("not yet implemented"), "{err}");
+        if git.version().is_err() {
+            return; // no git here; the version test above covers that case
+        }
+        let err = git
+            .list_worktrees(Path::new("/nonexistent/definitely-not-a-repo"))
+            .unwrap_err();
+        match err {
+            Error::Subprocess { ref program, ref stderr, .. } => {
+                assert!(program.starts_with("git worktree list"), "{program}");
+                assert!(!stderr.is_empty(), "stderr must survive the call");
+            }
+            // A missing directory can surface as an io error before git runs.
+            Error::Io(_) | Error::NotFound(_) => {}
+            other => panic!("unexpected error: {other}"),
+        }
     }
 
     #[test]
@@ -716,5 +940,140 @@ mod tests {
             assert!(parsed.is_some(), "could not parse {v:?}");
             assert!(git_version_ok(parsed.unwrap()), "{v} is below the minimum");
         }
+    }
+
+    // ---------------------------------------------------------- git parsing
+    //
+    // These pin the two porcelain formats artm depends on. They are the reason
+    // the parsers are separate from the subprocess layer: a format change should
+    // fail here, loudly, rather than in a half-built worktree.
+
+    #[test]
+    fn worktree_list_reads_path_branch_and_head() {
+        let out = "\
+worktree /home/u/proj
+HEAD 1111111111111111111111111111111111111111
+branch refs/heads/main
+
+worktree /home/u/.local/share/artm/wt/proj/feat-auth
+HEAD 2222222222222222222222222222222222222222
+branch refs/heads/feat/auth
+";
+        let got = parse_worktree_list(out);
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[0].0, PathBuf::from("/home/u/proj"));
+        assert_eq!(got[0].1.as_deref(), Some("main"));
+        assert_eq!(got[0].2, "1".repeat(40));
+        // The slash in the branch name survives; only the path is slugged.
+        assert_eq!(got[1].1.as_deref(), Some("feat/auth"));
+    }
+
+    #[test]
+    fn worktree_list_skips_the_bare_repository() {
+        // A bare stanza is the repository, not a worktree. Listing it would make
+        // the primary checkout look like something artm could remove.
+        let out = "\
+worktree /home/u/proj.git
+bare
+
+worktree /home/u/wt/feat
+HEAD 3333333333333333333333333333333333333333
+branch refs/heads/feat
+";
+        let got = parse_worktree_list(out);
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].0, PathBuf::from("/home/u/wt/feat"));
+    }
+
+    #[test]
+    fn worktree_list_handles_detached_and_unknown_keys() {
+        // `detached` has no branch; `locked`/`prunable` and anything git adds
+        // later must not drop the stanza.
+        let out = "\
+worktree /home/u/wt/detached
+HEAD 4444444444444444444444444444444444444444
+detached
+locked reason here
+some-future-key value
+";
+        let got = parse_worktree_list(out);
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].1, None);
+        assert_eq!(got[0].2, "4".repeat(40));
+    }
+
+    #[test]
+    fn worktree_list_tolerates_a_missing_blank_line() {
+        let out = "worktree /a\nHEAD aaaa\nworktree /b\nHEAD bbbb\n";
+        let got = parse_worktree_list(out);
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[1].0, PathBuf::from("/b"));
+        // The second stanza must not inherit the first one's HEAD.
+        assert_eq!(got[1].2, "bbbb");
+    }
+
+    #[test]
+    fn worktree_list_of_nothing_is_empty_not_an_error() {
+        assert!(parse_worktree_list("").is_empty());
+    }
+
+    #[test]
+    fn status_v2_counts_staged_modified_untracked_and_conflicts() {
+        // XY: X is the index state, Y the worktree state. `MM` is both.
+        let out = "\
+# branch.oid 5555555555555555555555555555555555555555
+# branch.head feat/auth
+1 M. N... 100644 100644 100644 aaa bbb staged-only.rs
+1 .M N... 100644 100644 100644 aaa bbb modified-only.rs
+1 MM N... 100644 100644 100644 aaa bbb both.rs
+2 R. N... 100644 100644 100644 aaa bbb R100 new.rs\told.rs
+u UU N... 100644 100644 100644 100644 aaa bbb ccc conflict.rs
+? untracked.rs
+? also-untracked.rs
+";
+        let st = parse_status_v2(out, 1234);
+        assert_eq!(st.staged, 3, "M., MM and R. each stage something");
+        assert_eq!(st.modified, 2, ".M and MM each dirty the worktree");
+        assert_eq!(st.conflicted, 1);
+        assert_eq!(st.untracked, 2);
+        assert_eq!(st.sampled_ms, 1234);
+        assert!(st.is_dirty());
+    }
+
+    #[test]
+    fn status_v2_reads_ahead_behind_and_upstream() {
+        let out = "\
+# branch.oid 6666666666666666666666666666666666666666
+# branch.head feat
+# branch.upstream origin/feat
+# branch.ab +3 -2
+";
+        let st = parse_status_v2(out, 0);
+        assert!(st.has_upstream);
+        assert_eq!(st.ahead, 3);
+        assert_eq!(st.behind, 2);
+        assert!(!st.is_dirty());
+        assert!(st.has_unpushed_work(), "3 commits ahead of upstream");
+    }
+
+    #[test]
+    fn status_v2_without_an_upstream_line_has_no_upstream() {
+        // git omits `# branch.upstream` entirely rather than emitting an empty
+        // value, so absence is the signal. With no upstream, `ahead` is
+        // meaningless and `unmerged_commits` is what matters -- and the parser
+        // leaves it at zero for the caller to fill from `rev-list`.
+        let out = "# branch.oid 7777777777777777777777777777777777777777\n# branch.head solo\n";
+        let st = parse_status_v2(out, 0);
+        assert!(!st.has_upstream);
+        assert_eq!(st.ahead, 0);
+        assert!(!st.has_unpushed_work(), "nothing known to be unmerged yet");
+    }
+
+    #[test]
+    fn status_v2_of_a_clean_tree_is_clean() {
+        let out = "# branch.oid 8888888888888888888888888888888888888888\n# branch.head main\n# branch.upstream origin/main\n# branch.ab +0 -0\n";
+        let st = parse_status_v2(out, 0);
+        assert!(!st.is_dirty());
+        assert!(!st.has_unpushed_work());
     }
 }

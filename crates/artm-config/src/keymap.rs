@@ -7,7 +7,7 @@
 //!
 //! `Esc` is deliberately **not** the mode switch: vim runs inside panes, and an
 //! `Esc`-based mode forces a disambiguation timeout that makes every `Esc` feel
-//! laggy. See ADR-0007 and `docs/spec/22-keymap.md`.
+//! laggy. See ADR-0007 in this crate's `SPEC.md`.
 
 use std::collections::BTreeMap;
 

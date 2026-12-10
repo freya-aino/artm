@@ -174,7 +174,7 @@ pub enum Payload {
     WorktreeRemoved { worktree: WorktreeId, path: String },
     WorktreeStatusChanged { worktree: WorktreeId, dirty: bool, ahead: u32, behind: u32 },
     /// Two independent readers of git state disagreed, so no destructive action
-    /// will be taken. See the worktree removal rules in `docs/spec/13-worktrees.md`.
+    /// will be taken. See the worktree removal rails in `artm-agent`'s `SPEC.md`.
     WorktreeStatusConflict { worktree: WorktreeId, detail: String },
 
     CacheScanFinished { workspace: WorkspaceId, roots: u32, disk_bytes: u64 },

@@ -5,7 +5,7 @@
 //! error, so every new message has to be gated behind a negotiated
 //! [`Features`] bit.** A new variant appended without a feature bit will be
 //! mis-decoded by an older peer rather than skipped. See
-//! `docs/spec/20-wire-protocol.md`.
+//! this crate's `SPEC.md`.
 
 use artm_core::{ClientId, PaneId, Region, SessionId, Size, WindowId, WorkspaceId, WorktreeId};
 use artm_grid::{GridDelta, Snapshot};

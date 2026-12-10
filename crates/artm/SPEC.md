@@ -1,0 +1,90 @@
+# artm — specification
+
+**Status: to-be, and almost entirely unbuilt.** `src/main.rs` is `fn main() {}`.
+See [README.md](README.md) for the current state.
+
+## Scope
+
+The user-facing binary: the CLI, the interactive client that attaches to a
+session, and the pooled-MCP stdio shim.
+
+It owns no agent state. Everything it displays comes from
+[artmd](../artmd/SPEC.md) over the socket, and everything it does to the user's
+terminal goes through [artm-term](../artm-term/SPEC.md).
+
+## Attach
+
+The interactive path, in order:
+
+1. Take stdin into raw mode with a `TtyGuard`. A non-tty is refused with a
+   message telling the user what to run instead (`artm ls`), not by producing an
+   unusable session.
+2. Connect to `socket_path()`. A missing socket means either no daemon or a
+   protocol major mismatch; with `daemon.autostart` the client starts one, and
+   otherwise says which it was.
+3. Handshake, offering this terminal's real capabilities. **Capabilities are
+   negotiated here, not inferred from `$TERM`** — artm is routinely run inside
+   ssh inside another multiplexer.
+4. Feed arriving `GridDelta`s and `Snapshot`s into a `Grid` per pane, compose
+   with `Compositor`, render with `AnsiBackend`.
+5. Forward input. In insert mode, **bytes go through untouched**; the decoder
+   serves the modal layer only.
+6. On exit, by any path including a panic, restore the terminal.
+
+> **This is the glue that does not exist.** artm-term declares `artm-proto` and
+> uses nothing from it: no code anywhere applies a delta arriving from a daemon
+> to a compositor. That seam is this crate's main job.
+
+Resize: `SIGWINCH` must reach the daemon as a resize message, and the daemon's
+authoritative new geometry must come back as a snapshot rather than being
+assumed locally.
+
+Detach must leave every agent running. A client crash must be indistinguishable,
+from the daemon's side, from a clean detach.
+
+## CLI surface
+
+These verbs are already referred to by doc comments and tests elsewhere in the
+workspace, so they are specified rather than optional:
+
+| Command | Does |
+|---|---|
+| `artm attach [target]` | Attach to a session; with no target, the most recently *active* one |
+| `artm ls` | List sessions, windows, panes and run states. Works without a tty |
+| `artm trust [--allow-exec] <path>` | Approve a project config; `--allow-exec` is a separate grant |
+| `artm config dump [--origin]` | Print the merged configuration; `--origin` names the file and line behind every value |
+| `artm harness lint <transcript>` | Replay a transcript through a harness's rules and print the state timeline |
+| `artm dash` | Monitoring view: run states only, no cell content |
+| `artm mcp-shim` | The pooled-MCP stdio relay (below) |
+
+Requirements:
+
+- Every command that can run without a terminal **must**, so artm is scriptable.
+- `artm ls` and `artm dash` subscribe to the monitoring topics and request **no
+  terminal content**, which is what makes them cheap.
+- A refused handshake must print the actionable message the protocol produced,
+  not a raw code.
+- Errors name the file, the rule or the session that caused them.
+
+## The MCP shim
+
+For pooled servers, artm inserts `artm mcp-shim` as the agent's MCP server
+command. The shim is a **plain JSON-RPC stdio relay**: it reads framed JSON-RPC
+on stdin, forwards to the pooled server, and relays replies back.
+
+It deliberately uses **no MCP SDK**, which is what keeps the daemon free of an
+async runtime. artm is not an MCP server in this pass; see
+[artm-agent](../artm-agent/SPEC.md#3-the-mcp-broker).
+
+The shim must be transparent: an agent must not be able to tell it is talking
+through a relay, and a relay failure must surface as a server error the agent
+can report, not as a hang.
+
+## Open decisions
+
+- Nothing here is implemented, so every dependency this crate declares
+  (`artm-core`, `artm-config`, `artm-grid`, `artm-proto`, `artm-term`, `clap`,
+  `serde_json`, `tracing`, `tracing-subscriber`) is currently unused.
+- Logging goes through `tracing-subscriber`, but a client in raw mode must not
+  write log lines onto the composed screen: logs go to a file or to stderr
+  *before* raw mode is entered, never to the alternate screen.

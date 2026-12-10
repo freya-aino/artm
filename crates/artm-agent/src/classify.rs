@@ -163,7 +163,7 @@ impl RuleClassifier {
     /// Classify. `tail` is the rendered screen tail; `prev` is the committed
     /// state.
     ///
-    /// The precedence is fixed and documented in `docs/spec/12-state-detection.md`
+    /// The precedence is fixed and documented in this crate's `SPEC.md`
     /// so that two people reading a timeline reach the same conclusion.
     #[must_use]
     pub fn classify(&self, tail: &str, sig: &Signals, prev: TaskState) -> Verdict {

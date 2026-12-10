@@ -1,0 +1,59 @@
+# artm-grid
+
+Terminal grid emulation, RLE scrollback, damage tracking and grid deltas.
+
+**Current state: implemented.** The same `Grid` runs on both sides of the wire,
+and the delta round-trip property it rests on is tested. The model and its
+reasoning are in [SPEC.md](SPEC.md).
+
+## What is here
+
+| Module | Contents | Tests |
+|---|---|---|
+| `cell` | `Cell` (16 bytes), `CellText`, `Attrs`, `Color`, `Underline`, `GraphemeArena` | 6 |
+| `row` | `Row`, `Run`, `RowDamage` | 9 |
+| `grid` | `Grid`, `Reflow` — emulation state, deltas, snapshots | 31 |
+| `perform` | `vte::Perform`: escape sequences to grid mutations, `Unhandled` | 5 |
+| `damage` | `Damage`, `ScrollDelta` — grid-level accumulation | 5 |
+| `delta` | `GridDelta`, `GridOp`, `Snapshot`, `Cursor`, `ModeFlags` | 4 |
+| `scrollback` | `Scrollback`, `ScrollRow`, `Limits`, `truncation_marker` | 7 |
+
+67 tests, all passing.
+
+## What the tests pin down
+
+The load-bearing ones are the round-trips, because they are what make delta
+transport safe: `delta_roundtrip_makes_two_grids_identical`,
+`delta_roundtrip_survives_many_batches`,
+`scroll_delta_roundtrips_to_the_same_content`,
+`snapshot_restore_reproduces_the_grid`.
+
+Then the cheapness claims: `streaming_output_emits_one_scroll_region_op`,
+`single_character_edit_patches_a_single_cell`,
+`an_idle_grid_produces_an_empty_delta`,
+`mostly_blank_rows_compress_hard`,
+`eviction_drops_whole_chunks_and_counts_them`,
+`repeated_scrolls_of_one_region_coalesce`.
+
+And the emulation corners that are easy to get wrong:
+`deferred_wrap_does_not_scroll_until_the_next_glyph`,
+`autowrap_off_overwrites_the_last_column`,
+`wide_glyph_occupies_two_cells_with_a_spacer`,
+`combining_mark_attaches_to_the_preceding_cell`,
+`scroll_region_confines_line_feeds`,
+`escape_sequence_split_across_feeds_is_still_parsed`,
+`cell_is_sixteen_bytes`.
+
+Deliberate non-features are tested as such:
+`rewrap_is_refused_rather_than_approximated`,
+`unhandled_sequences_are_counted_not_fatal`.
+
+## Known gaps
+
+- `unicode-segmentation` and `smallvec` are declared in `Cargo.toml` and used by
+  nothing. Combining marks work, but per `char` rather than by a segmentation
+  pass — see the open decisions in [SPEC.md](SPEC.md).
+- Rewrap on resize is refused, not implemented. That is the specified behaviour
+  for now, not an oversight, but it is the most likely thing a user will ask for.
+- `Unhandled` counts sequences the emulator ignores; nothing yet surfaces those
+  counters to a user, because no daemon or client exists to report them.

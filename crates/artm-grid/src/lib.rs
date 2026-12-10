@@ -4,7 +4,7 @@
 //! bytes, the client feeds it [`GridDelta`]s. Because producing and applying a
 //! delta go through the same primitives in this crate, the two cannot disagree
 //! about what a delta means — which is the property that makes delta transport
-//! safe. See `docs/spec/21-terminal-model.md`.
+//! safe. See this crate's `SPEC.md`.
 
 pub mod cell;
 pub mod damage;

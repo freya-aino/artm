@@ -5,7 +5,7 @@
 //! `artm config dump --origin` can explain any value), and it lets a lower layer
 //! be *partial* without every field needing an `Option`.
 //!
-//! Merge rules, which `docs/spec/25-config.md` states normatively:
+//! Merge rules, which this crate's `SPEC.md` states normatively:
 //! - tables merge deep
 //! - scalars override
 //! - arrays replace, with `+key` appending and `-key` removing

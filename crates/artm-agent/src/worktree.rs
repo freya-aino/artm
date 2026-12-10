@@ -108,7 +108,7 @@ pub enum Reconciliation {
 
 /// Why a removal was refused.
 ///
-/// Each variant is one of the numbered rules in `docs/spec/13-worktrees.md`.
+/// Each variant is one of the numbered rules in this crate's `SPEC.md`.
 /// Returning them as data rather than a string means the UI can explain the
 /// refusal and offer the right remedy.
 #[derive(Debug, Clone, PartialEq, Eq)]

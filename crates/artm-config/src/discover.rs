@@ -18,7 +18,8 @@ pub struct Paths {
     pub cache: PathBuf,
     /// `$XDG_DATA_HOME/artm`
     pub data: PathBuf,
-    /// `$XDG_RUNTIME_DIR` — the socket's parent. See [`artm_proto::socket_path`].
+    /// `$XDG_RUNTIME_DIR` — the socket's parent. The layout is `artm-proto`'s
+    /// `socket_path`; this crate does not depend on it, so the link is prose.
     pub runtime: PathBuf,
 }
 

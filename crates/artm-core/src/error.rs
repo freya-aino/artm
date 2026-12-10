@@ -12,7 +12,7 @@ pub enum Error {
     Io(#[from] std::io::Error),
 
     /// The wire protocol was violated: bad framing, an unknown message tag, or a
-    /// decode failure. See `artm-proto` and `docs/spec/20-wire-protocol.md`.
+    /// decode failure. See `artm-proto` and its `SPEC.md`.
     #[error("protocol: {0}")]
     Protocol(String),
 

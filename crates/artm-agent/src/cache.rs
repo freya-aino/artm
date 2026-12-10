@@ -67,7 +67,7 @@ pub struct CacheRoot {
 
 /// Why a GC candidate was refused.
 ///
-/// One variant per numbered rail in `docs/spec/14-cache.md`.
+/// One variant per numbered rail in this crate's `SPEC.md`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GcRefusal {
     /// Rule 1: the tier does not permit deletion.

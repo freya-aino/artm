@@ -305,7 +305,7 @@ pub struct WorktreeConfig {
     pub status_interval: Millis,
     pub prune_older_than: Millis,
     /// Destructive worktree operations confirm by default. See the removal rules
-    /// in `docs/spec/13-worktrees.md`.
+    /// in `artm-agent`'s `SPEC.md`.
     pub prune_requires_confirm: bool,
     pub include_adopted_in_prune: bool,
     pub delete_branch_on_remove: bool,
@@ -800,7 +800,7 @@ pub enum RestartPolicy {
 pub struct HarnessSpec {
     pub display: String,
     pub command: String,
-    /// Templated; see `docs/spec/10-harness.md` for the variable set.
+    /// Templated; see `artm-agent`'s `SPEC.md` for the variable set.
     pub args: Vec<String>,
     pub env: BTreeMap<String, String>,
     pub cwd_policy: CwdPolicy,

@@ -1,0 +1,157 @@
+# artmd — specification
+
+**Status: to-be, and almost entirely unbuilt.** `src/main.rs` is `fn main() {}`.
+This document states what the daemon must be. See [README.md](README.md) for the
+honest current state.
+
+Everything below is already constrained by code that exists: the token kinds in
+[artm-core](../artm-core/SPEC.md#epoll-token-packing), the protocol in
+[artm-proto](../artm-proto/SPEC.md), the session model in
+[artm-session](../artm-session/SPEC.md), and `DaemonConfig` in
+[artm-config](../artm-config/SPEC.md). The daemon is the missing consumer of all
+four.
+
+## Scope
+
+One process that owns the pty for every pane, runs terminal emulation, holds
+session state, decides run state, and serves clients over a unix socket.
+
+Sessions **survive client exit**. That is the reason the daemon exists, and it is
+the premise behind `DaemonExitPolicy::Keep` being the default: losing an hour of
+agent work to a daemon restart would be worse than leaving an orphan process.
+
+## The event loop
+
+**Single-threaded `epoll`.** One thread owns all mutable state; there is no
+locking and no async runtime. Six fd kinds, distinguished by the packed
+`EpollToken` and nothing else — no side table keyed by raw fd:
+
+| Kind | Readable means |
+|---|---|
+| `Listener` | A client is connecting |
+| `Client` | A client sent bytes |
+| `Pty` | A pane produced output |
+| `Exit` | A child exited (`pidfd`); reap with `waitid` |
+| `Timer` | The frame tick, or a deadline expired |
+| `Wake` | A worker thread or the signal handler wants attention |
+
+Requirements:
+
+- **One `timerfd`** drives the frame tick *and* every deadline (debounce
+  windows, idle thresholds, trash sweeps). Not a timer per concern.
+- **One `eventfd`** is the only way anything off-thread gets the loop's
+  attention — including the signal handler, which therefore needs to be nothing
+  more than a write.
+- A token that does not decode to a known kind is **logged and dropped**, never
+  guessed at.
+- A stale generation on a decoded token means the event belongs to a dead pane
+  whose slot was recycled: drop it. This is the bug class
+  [the slot map](../artm-core/SPEC.md#the-slot-map) exists to make detectable.
+- Every call into a pty is non-blocking; `WouldBlock` means re-arm and move on.
+
+## One bug must not cost hours of agent state
+
+The release profile sets `panic = "unwind"` deliberately, because the daemon
+**wraps per-client and per-pane work in `catch_unwind`**. A terminal-emulation
+bug in one pane, or a protocol bug with one client, must not destroy the state
+of every other session in the process.
+
+A caught panic must: log with the pane or client identity, mark that one pane
+broken (or disconnect that one client), and leave everything else running.
+
+## Serving clients
+
+- Listen on
+  [`socket_path()`](../artm-proto/SPEC.md#the-major-version-lives-in-the-socket-path),
+  which contains the protocol major version, guarded by `lock_path()` so two
+  daemons cannot race for one socket.
+- Run the handshake in the specified check order, authorisation first.
+- Honour the negotiated feature set per client: a client without `SCROLLBACK`
+  must not be sent scrollback.
+- Enforce the per-client byte budget. On overflow, **drop queued deltas and
+  resync with a snapshot** — never grow, never block a pane's reader. See
+  [backpressure](../artm-proto/SPEC.md#backpressure).
+- Publish the event stream with resumable sequence numbers, so a monitoring
+  client can reconnect without replaying the world.
+
+## The frame tick
+
+At most one frame per client per tick (`monitor.tick`, default 60 Hz-ish).
+Per tick:
+
+1. Drain readable ptys into their grids.
+2. For each client, compute a delta per **dirty** pane only — the dirty set is a
+   bitset indexed by slot, sized from `SlotMap::slot_capacity()`.
+3. Coalesce screen updates per `monitor.screen_coalesce`.
+4. Emit state transitions, which are **never droppable**.
+
+A pane producing 100 MB/s must cost 60 deltas per second, not 100 MB/s on the
+socket. That property belongs to [artm-grid](../artm-grid/SPEC.md#adr-0005--transport-grid-deltas-not-raw-terminal-bytes);
+the daemon's job is not to defeat it by queueing per write.
+
+## Run state
+
+The daemon samples each agent pane and feeds
+[the classifier](../artm-agent/SPEC.md#2-state-detection): rendered screen tail,
+quiet time, CPU share, exit status, required-MCP liveness. It owns the
+`StateMachine` per run, including the debounce and flap windows from
+`MonitorConfig`.
+
+Transitions are persisted and published. `AwaitingInput` at high urgency must
+reach a subscriber **without waiting for the debounce window** — a user waiting
+on an agent is the case the product exists for.
+
+Transcripts are persisted up to `monitor.transcript_max`, because they are the
+input to `artm harness lint`. Finished runs are retained per `runs_retain` and
+`runs_retain_count`.
+
+## Signals and reload
+
+- `SIGHUP` reloads configuration **atomically**: a new configuration is built
+  off to the side and swapped in only if it is complete, so a broken edit cannot
+  half-apply to a live session. See
+  [artm-config](../artm-config/SPEC.md#reload-is-atomic).
+- `SIGTERM`/`SIGINT` shut down per `daemon.on_exit`: `Keep` leaves children
+  running and reparented (the default), `Hup` sends `SIGHUP` to every pane's
+  process group.
+- A shutting-down daemon **refuses new clients** rather than accepting them into
+  a dying process.
+- The signal handler writes to the `eventfd` and does nothing else. artm
+  installs no `SIGCHLD` handler at all; exit arrives as a `pidfd`.
+- `daemon.watch_config` makes reload automatic; the atomicity requirement is
+  what makes that safe to offer.
+
+## Hooks
+
+`HookSpec` is parsed, validated and trust-gated by artm-config today and
+executed by nothing. The executor belongs here:
+
+- Hook points are named (`run.pre_spawn`, `worktree.post_create`, …).
+- A hook may only run if its config layer was granted `allow_exec`. The
+  [trust gate](../artm-config/SPEC.md#the-trust-gate) is not advisory.
+- A hook's failure must not take down the daemon, and a hook must not be able to
+  block the event loop: run it off-thread and report completion through the
+  `eventfd`.
+
+## Persistence
+
+`state.json` under the state directory, holding sessions, panes, runs and their
+outcomes. Ids are safe to persist precisely because
+[they are never reused](../artm-core/SPEC.md#typed-ids): a `RunId` in a state
+file cannot later denote a different run.
+
+Writes are atomic (write-then-rename). A corrupt state file must degrade to
+"no prior state" with a warning, not prevent startup.
+
+## What exists to build on
+
+| Needed | Status |
+|---|---|
+| Event-loop token packing | [artm-core](../artm-core/README.md) — done |
+| Session, window, pane, layout | [artm-session](../artm-session/README.md) — done |
+| Terminal emulation and deltas | [artm-grid](../artm-grid/README.md) — done |
+| Pty spawning and supervision | [artm-pty](../artm-pty/README.md) — done |
+| Wire protocol and framing | [artm-proto](../artm-proto/README.md) — done |
+| Harness prep, classification, rails | [artm-agent](../artm-agent/README.md) — decisions done, I/O stubbed |
+| Configuration and trust | [artm-config](../artm-config/README.md) — done |
+| **The loop that uses all of it** | **this crate — nothing** |

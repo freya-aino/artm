@@ -65,7 +65,7 @@ impl std::fmt::Debug for Prepared {
 /// Build the template variables for a run.
 ///
 /// Every variable a harness may reference is defined here, and nowhere else, so
-/// the set in `docs/spec/10-harness.md` has exactly one implementation.
+/// the set in this crate's `SPEC.md` has exactly one implementation.
 #[must_use]
 pub fn vars_for(req: &RunRequest, cwd: &Path) -> Vars {
     let mut v = Vars::new();

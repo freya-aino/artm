@@ -4,7 +4,7 @@
 //! coalescing: a pane producing 100 MB/s yields 60 viewport deltas per second
 //! rather than 100 MB/s on the socket, because a delta is always computed from
 //! current grid state rather than queued per write. See
-//! `docs/spec/21-terminal-model.md` and ADR-0005.
+//! this crate's `SPEC.md`, where ADR-0005 records the decision.
 //!
 //! Both sides use the same code to produce and apply these ops, so apply
 //! semantics are identical by construction rather than by agreement.

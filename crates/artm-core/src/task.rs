@@ -1,18 +1,23 @@
 //! Task vocabulary.
 //!
-//! These types live in `artm-core` rather than `artm-agent` because four crates
-//! need to agree on them: `artm-config` parses them out of harness TOML,
-//! `artm-proto` puts them on the wire, `artm-agent` decides them, and `artm-term`
-//! renders them. One definition, no conversions.
+//! These types live in `artm-core` because several crates must agree on them:
+//! `artm-proto` puts them on the wire, `artm-run` decides them, `artm-shell`
+//! reports what the shell did, and `artm-term` renders them. One definition, no
+//! conversions.
 
 use serde::{Deserialize, Serialize};
 
 /// What an agent run is currently doing.
 ///
-/// Every value except `Starting`, `Finished`, `Failed` and `Killed` is inferred
-/// from heuristics, which is why [`Unknown`](TaskState::Unknown) is a
-/// first-class variant rather than an error: artm would rather say "I cannot
-/// tell" than assert something false about an agent you are relying on.
+/// These are facts, not guesses. artm is the harness: it dispatched the command,
+/// it holds the turn decision, and it read the exit status out of band, so
+/// `AwaitingInput` means the model returned a question rather than that a
+/// classifier matched a prompt-shaped line on screen.
+///
+/// [`Unknown`](TaskState::Unknown) survives for the one case that remains
+/// genuinely unknowable — a shell whose framing broke, where artm would rather
+/// say "I cannot tell" than assert something false about a run you are relying
+/// on. It should be rare enough to be worth investigating when you see it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TaskState {
@@ -20,11 +25,13 @@ pub enum TaskState {
     Starting,
     /// Producing output, or quiet but burning CPU.
     Working,
-    /// Quiet, with no prompt detected. Might be thinking, might be wedged.
+    /// Between turns: the command finished and the next model call is pending.
     Idle,
-    /// Blocked on the user. The state the whole product exists to surface.
+    /// Blocked on the user. The state the whole product exists to surface, and
+    /// now a structured fact: the model returned a question, or the running
+    /// command is waiting on terminal input.
     AwaitingInput,
-    /// Was working, then went quiet for a very long time.
+    /// A turn has been running far past any reasonable deadline.
     Stalled,
     /// Done, successfully.
     Finished,
@@ -41,8 +48,8 @@ pub enum TaskState {
 impl TaskState {
     /// True once no further transition is expected.
     ///
-    /// `Finished` is excluded because a REPL harness can be soft-finished by a
-    /// `finished_regex` and then start working again.
+    /// `Finished` is excluded because a finished run can be resumed: answering
+    /// it puts it back to work.
     #[must_use]
     pub const fn is_terminal(self) -> bool {
         matches!(self, Self::Failed | Self::Killed)
@@ -125,12 +132,16 @@ impl std::str::FromStr for TaskState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Confidence {
-    /// A timing heuristic alone.
+    /// Something was inconsistent and artm is reporting its best reading rather
+    /// than a fact: the shell's framing channels disagreed, or a rendered
+    /// fallback had to be taken from a pane that was resized mid-turn.
     #[default]
     Low,
-    /// A harness rule matched.
+    /// Derived rather than observed. A turn's text whose cursor motion was
+    /// resolved rather than honoured, or substituted from the rendered screen.
     Medium,
-    /// Observed directly: the child exited, or a required dependency died.
+    /// Observed directly: an exit status read out of band, a child that exited,
+    /// a decision the model stated in a structured field.
     Certain,
 }
 

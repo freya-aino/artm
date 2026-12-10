@@ -8,7 +8,7 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use artm_core::{Key, Result, Size};
+use artm_core::{Error, Key, Result, Size};
 
 /// A handle to one PTY and its child.
 ///
@@ -192,6 +192,33 @@ pub trait PtySupervisor: std::fmt::Debug {
 
     /// Drop all state for a handle. The child must already be reaped.
     fn close(&mut self, h: PtyHandle) -> Result<()>;
+
+    /// The process group currently in the foreground of this PTY.
+    ///
+    /// This is how the shell harness distinguishes "a command is running" from
+    /// "the shell is sitting at a prompt" without trusting the byte stream: if
+    /// the foreground group is the shell itself, nothing is running.
+    fn foreground_pgrp(&self, _h: PtyHandle) -> Result<i32> {
+        Err(Error::Unsupported("foreground_pgrp".into()))
+    }
+
+    /// Signal one process group on this PTY, rather than the child's own.
+    ///
+    /// Needed to interrupt the command a shell is running without touching the
+    /// shell: killing the shell would cost every turn's accumulated state.
+    fn signal_pgrp(&mut self, _h: PtyHandle, _pgid: i32, _sig: Signal) -> Result<()> {
+        Err(Error::Unsupported("signal_pgrp".into()))
+    }
+
+    /// A pidfd for an arbitrary pid, for watching a backgrounded job.
+    ///
+    /// Same mechanism as [`Self::exit_fd`], pointed at a process artm did not
+    /// spawn: job completion becomes an ordinary readable fd. Returns
+    /// `Unsupported` where the pid is not visible, which is what happens if the
+    /// sandbox was built with its own PID namespace.
+    fn watch_pid(&self, _pid: i32) -> Result<std::os::fd::OwnedFd> {
+        Err(Error::Unsupported("watch_pid".into()))
+    }
 
     /// Live PTYs.
     fn len(&self) -> usize;

@@ -110,9 +110,10 @@ impl LinuxPtySupervisor {
     }
 }
 
-fn send_signal(pid: i32, sig: Signal) -> Result<()> {
+/// Map artm's signal vocabulary onto rustix's.
+fn raw_signal(sig: Signal) -> rustix::process::Signal {
     use rustix::process::Signal as S;
-    let s = match sig {
+    match sig {
         Signal::Int => S::INT,
         Signal::Term => S::TERM,
         Signal::Hup => S::HUP,
@@ -120,7 +121,11 @@ fn send_signal(pid: i32, sig: Signal) -> Result<()> {
         Signal::Quit => S::QUIT,
         Signal::Cont => S::CONT,
         Signal::Winch => S::WINCH,
-    };
+    }
+}
+
+fn send_signal(pid: i32, sig: Signal) -> Result<()> {
+    let s = raw_signal(sig);
     let pid = Pid::from_raw(pid).ok_or_else(|| Error::NotFound("pid 0".into()))?;
     // The child is a session and process-group leader thanks to `setsid`, so its
     // pid is also its pgid: signalling the group reaches the agent's own children.
@@ -254,6 +259,33 @@ impl PtySupervisor for LinuxPtySupervisor {
             }
             None => Err(Error::NotFound(format!("{h:?}"))),
         }
+    }
+
+    fn foreground_pgrp(&self, h: PtyHandle) -> Result<i32> {
+        let e = self.entry(h)?;
+        // The controller side answers for the whole terminal, so this is the
+        // group that would receive a ^C typed into this pane right now.
+        let pgid = rustix::termios::tcgetpgrp(e.controller.as_fd())
+            .map_err(|err| Error::Io(err.into()))?;
+        Ok(pgid.as_raw_nonzero().get())
+    }
+
+    fn signal_pgrp(&mut self, h: PtyHandle, pgid: i32, sig: Signal) -> Result<()> {
+        // Prove the handle is live before signalling: a recycled slot must not
+        // let a stale pgid be signalled through a new pane.
+        let _ = self.entry(h)?;
+        let pid = Pid::from_raw(pgid).ok_or_else(|| Error::NotFound("pgid 0".into()))?;
+        rustix::process::kill_process_group(pid, raw_signal(sig))
+            .map_err(|err| Error::Io(err.into()))
+    }
+
+    fn watch_pid(&self, pid: i32) -> Result<OwnedFd> {
+        let p = Pid::from_raw(pid).ok_or_else(|| Error::NotFound("pid 0".into()))?;
+        rustix::process::pidfd_open(p, PidfdFlags::empty()).map_err(|e| {
+            // The usual cause is a PID namespace: the job is real but invisible
+            // from here, so the caller must fall back rather than assume death.
+            Error::Unsupported(format!("pidfd_open({pid}) failed: {e}"))
+        })
     }
 
     fn len(&self) -> usize {

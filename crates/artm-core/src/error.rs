@@ -40,6 +40,12 @@ pub enum Error {
     /// rule, so the user learns which invariant stopped them.
     #[error("refused: {0}")]
     Refused(String),
+
+    /// A program artm shelled out to failed. artm drives `git` (ADR-0006) and
+    /// `bwrap` as subprocesses by design, so their failures are first-class:
+    /// folding them into `Io` would throw away the stderr that says what broke.
+    #[error("{program} failed ({status}): {stderr}")]
+    Subprocess { program: String, status: String, stderr: String },
 }
 
 impl Error {

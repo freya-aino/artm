@@ -24,6 +24,12 @@ struct MockEntry {
     size: Size,
     signals: Vec<Signal>,
     argv: Vec<std::ffi::OsString>,
+    /// What `foreground_pgrp` reports. Defaults to the shell's own pid, i.e.
+    /// "nothing is running", which is the state a test usually wants.
+    fg_pgrp: i32,
+    /// Group-targeted signals, as `(pgid, signal)`, so a test can assert that a
+    /// turn was interrupted without the shell being touched.
+    pgrp_signals: Vec<(i32, Signal)>,
 }
 
 /// A supervisor that forks nothing.
@@ -89,6 +95,24 @@ impl MockSupervisor {
         Some(self.slots.get(h)?.signals.as_slice())
     }
 
+    /// Group-targeted signals, as `(pgid, signal)`.
+    ///
+    /// Distinct from [`Self::signals`] on purpose: interrupting the command a
+    /// shell is running and killing the shell itself are the two outcomes the
+    /// detach ladder must never confuse, and the assertion should be able to
+    /// tell them apart.
+    #[must_use]
+    pub fn pgrp_signals(&self, h: PtyHandle) -> Option<&[(i32, Signal)]> {
+        Some(self.slots.get(h)?.pgrp_signals.as_slice())
+    }
+
+    /// Pretend a command is in the foreground of this PTY.
+    pub fn set_foreground_pgrp(&mut self, h: PtyHandle, pgid: i32) {
+        if let Some(e) = self.slots.get_mut(h) {
+            e.fg_pgrp = pgid;
+        }
+    }
+
     #[must_use]
     pub fn argv(&self, h: PtyHandle) -> Option<&[std::ffi::OsString]> {
         Some(self.slots.get(h)?.argv.as_slice())
@@ -121,7 +145,7 @@ impl PtySupervisor for MockSupervisor {
         }
         cfg.program()?;
         let script = self.scripts.pop_front().unwrap_or_default();
-        Ok(self.slots.insert(MockEntry {
+        let h = self.slots.insert(MockEntry {
             output: script.chunks.into_iter().collect(),
             input: Vec::new(),
             exit_after_drain: script.exit,
@@ -129,7 +153,17 @@ impl PtySupervisor for MockSupervisor {
             size: cfg.size,
             signals: Vec::new(),
             argv: cfg.argv.clone(),
-        }))
+            fg_pgrp: 0,
+            pgrp_signals: Vec::new(),
+        });
+        // Default the foreground group to the child's own pid: "at a prompt,
+        // nothing running", which is the state a test almost always wants.
+        if let Some(pid) = self.pid(h) {
+            if let Some(e) = self.slots.get_mut(h) {
+                e.fg_pgrp = pid;
+            }
+        }
+        Ok(h)
     }
 
     fn read(&mut self, h: PtyHandle, buf: &mut [u8]) -> Result<usize> {
@@ -203,6 +237,17 @@ impl PtySupervisor for MockSupervisor {
 
     fn close(&mut self, h: PtyHandle) -> Result<()> {
         self.slots.remove(h).map(|_| ()).ok_or_else(|| Error::NotFound(format!("{h:?}")))
+    }
+
+    fn foreground_pgrp(&self, h: PtyHandle) -> Result<i32> {
+        let e = self.slots.get(h).ok_or_else(|| Error::NotFound("pty handle".into()))?;
+        Ok(e.fg_pgrp)
+    }
+
+    fn signal_pgrp(&mut self, h: PtyHandle, pgid: i32, sig: Signal) -> Result<()> {
+        let e = self.slots.get_mut(h).ok_or_else(|| Error::NotFound("pty handle".into()))?;
+        e.pgrp_signals.push((pgid, sig));
+        Ok(())
     }
 
     fn len(&self) -> usize {

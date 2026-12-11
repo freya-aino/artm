@@ -42,15 +42,21 @@ fn main() -> ExitCode {
         }
     };
 
+    // Starting the daemon, which only this file may do: see `start_daemon` and
+    // `tests/safety.rs`. Passed to the verbs rather than called by them, so
+    // that *which* verbs may start one stays beside the verbs.
+    let runtime = artm_config::Paths::from_env().runtime;
+    let start = |name: &str| start_daemon(name, &runtime);
+
     // Four routes. `cli::needs_daemon` makes the first cut; the two verbs
     // that are not one request and one reply are named before it, because
     // what distinguishes them is their *shape* rather than whether they need
     // a socket. `attach` owns the terminal; `dash` subscribes and then reads
     // a stream that has no reply to wait for.
     let result = match cli.verb() {
-        Verb::Attach { .. } => attach(&mut out, &cli),
+        Verb::Attach { .. } => attach(&mut out, &cli, &start),
         Verb::Dash => artm::dash::watch(&mut out, &cli),
-        v if artm::cli::needs_daemon(v) => artm::cli::run_remote(&mut out, &cli),
+        v if artm::cli::needs_daemon(v) => artm::cli::run_remote(&mut out, &cli, Some(&start)),
         _ => artm::cli::run_local(&mut out, &cli),
     };
 
@@ -91,7 +97,11 @@ fn main() -> ExitCode {
 /// recorded by constructing the witness — [`artm_term::RealTerminal::claim_from_main`],
 /// at the one site a reviewer has to read — and the raw-mode entry goes through
 /// `enter_raw` on a descriptor this process was handed.
-fn attach(out: &mut Output, cli: &Cli) -> artm_core::Result<()> {
+fn attach(
+    out: &mut Output,
+    cli: &Cli,
+    start: &dyn Fn(&str) -> artm_core::Result<()>,
+) -> artm_core::Result<()> {
     let Verb::Attach { target, passthrough } = cli.verb() else {
         return Err(artm_core::Error::Unsupported("attach() was called for another verb".into()));
     };
@@ -112,21 +122,7 @@ fn attach(out: &mut Output, cli: &Cli) -> artm_core::Result<()> {
     // Everything above is cheap and reversible. The terminal is claimed only
     // once there is something to attach to, so a failed connect never leaves a
     // terminal to restore.
-    let stream = match artm::transport::connect(&runtime, &name) {
-        Ok(s) => s,
-        // No socket, and `daemon.autostart` is on by default and was honoured
-        // by nothing until now. Only for this verb: `artm ls` starting a daemon
-        // in order to report that it has no sessions would be a surprise, and
-        // the error it gives instead is already actionable.
-        Err(artm_core::Error::NotFound(why)) if loaded.config.daemon.autostart => {
-            tracing::info!(session = %name, "no daemon; starting one");
-            start_daemon(&name, &loaded, &runtime).map_err(|e| {
-                artm_core::Error::Unsupported(format!("{e}\n  (the socket was missing: {why})"))
-            })?;
-            artm::transport::connect(&runtime, &name)?
-        }
-        Err(e) => return Err(e),
-    };
+    let stream = artm::cli::connect_for(&runtime, &name, cli.verb(), Some(start))?;
     stream.set_read_timeout(Some(artm::cli::REPLY_TIMEOUT)).map_err(artm_core::Error::Io)?;
     // A duplicate for the poll: the loop holds the client by `&mut` and so
     // cannot also borrow the socket out of it, and a poll keyed on a borrowed
@@ -224,12 +220,21 @@ const DAEMON_START_TIMEOUT: std::time::Duration = std::time::Duration::from_secs
 ///
 /// This is the only place in the client that spawns anything, and
 /// `tests/safety.rs` fails the build if a second one appears.
-fn start_daemon(
-    name: &str,
-    loaded: &artm_config::Loaded,
-    runtime: &std::path::Path,
-) -> artm_core::Result<()> {
+fn start_daemon(name: &str, runtime: &std::path::Path) -> artm_core::Result<()> {
     use std::os::unix::process::CommandExt as _;
+
+    // Read late, and only here: a verb that connected to a running daemon
+    // never loads the configuration at all, so a typo in `provider.toml`
+    // cannot break `artm ls`. By this point the configuration is the thing
+    // being consulted, so its errors are the right ones to report.
+    let loaded = artm::cli::load_config()?;
+    if !loaded.config.daemon.autostart {
+        return Err(artm_core::Error::NotFound(format!(
+            "no daemon is running for session {name:?} and `daemon.autostart` is off, so artm \
+             did not start one. Start it with `artmd --session {name}`."
+        )));
+    }
+    tracing::info!(session = %name, "no daemon; starting one");
 
     let beside = std::env::current_exe()
         .ok()
@@ -273,12 +278,23 @@ fn start_daemon(
     )))
 }
 
-/// Duplicate a descriptor, as an `artm_core::Error` rather than an `Errno`.
+/// Duplicate a descriptor **close-on-exec**, as an `artm_core::Error` rather
+/// than an `Errno`.
 ///
 /// Four call sites need the same conversion, and `rustix`'s error type is not
 /// one `?` can turn into this workspace's.
+///
+/// `fcntl_dupfd_cloexec` and not `dup`, because this process spawns `artmd`:
+/// the terminal, the socket and the keyboard are all duplicated here, and a
+/// daemon that inherited any of them would outlive the client still holding it.
+/// With the socket that means a connection the daemon thinks is alive; with the
+/// terminal it means a handle to a tty the client has already restored. The
+/// client got that wrong once, for `Output`'s duplicate of fd 1, and the symptom
+/// was `artm new | cat` hanging forever on an end-of-file the daemon was
+/// holding.
 fn dup(fd: std::os::fd::BorrowedFd<'_>) -> artm_core::Result<std::os::fd::OwnedFd> {
-    rustix::io::dup(fd).map_err(|e| artm_core::Error::Io(std::io::Error::from(e)))
+    rustix::io::fcntl_dupfd_cloexec(fd, 0)
+        .map_err(|e| artm_core::Error::Io(std::io::Error::from(e)))
 }
 
 /// Write to a raw descriptor, for the two failure paths with nowhere else to go.
@@ -288,7 +304,7 @@ fn write_fd(fd: i32, text: &str) -> std::io::Result<()> {
         2 => rustix::stdio::stderr(),
         _ => rustix::stdio::stdout(),
     };
-    let owned = rustix::io::dup(borrowed)?;
+    let owned = rustix::io::fcntl_dupfd_cloexec(borrowed, 0)?;
     std::fs::File::from(owned).write_all(text.as_bytes())
 }
 

@@ -554,7 +554,7 @@ pub fn resolve_session<D: crate::transport::Duplex>(
 /// reporting that the daemon had said nothing. Every part of that was working
 /// as written, which is why the guard is explicit here instead of being a
 /// comment about where `dash` is supposed to go.
-pub fn run_remote(out: &mut Output, cli: &Cli) -> Result<()> {
+pub fn run_remote(out: &mut Output, cli: &Cli, start: Option<DaemonStarter<'_>>) -> Result<()> {
     if matches!(cli.verb(), Verb::Dash) {
         return Err(Error::Unsupported(
             "`artm dash` is a stream, not a request and a reply; it is served by dash::watch"
@@ -565,7 +565,7 @@ pub fn run_remote(out: &mut Output, cli: &Cli) -> Result<()> {
     // The socket is named for the *daemon*, which is `--session` on artmd and
     // defaults to the same constant on both sides.
     let socket_name = cli.session.clone().unwrap_or_else(|| artm_proto::DEFAULT_SESSION.to_owned());
-    let stream = crate::transport::connect(&paths.runtime, &socket_name)?;
+    let stream = connect_for(&paths.runtime, &socket_name, cli.verb(), start)?;
     stream.set_read_timeout(Some(reply_timeout(cli.verb()))).map_err(Error::Io)?;
     let mut client = crate::Client::new(stream, artm_proto::AnyCodec::default());
     client.handshake(artm_proto::Features::client_default())?;
@@ -609,6 +609,68 @@ pub fn run_remote(out: &mut Output, cli: &Cli) -> Result<()> {
     };
     let reply = client.exchange(&msg)?;
     render_reply(out, cli.verb(), &reply)
+}
+
+/// Whether this verb may start a daemon that is not running.
+///
+/// The two that bring something into existence: `attach`, which opens a view
+/// and creates a session if there is none, and `new`, whose whole job is to
+/// create one. Refusing either because no daemon is running is friction with
+/// nothing on the other side of it — the user's answer would be to start the
+/// daemon and type the same thing again.
+///
+/// Everything else reports on or acts upon what already exists, and when
+/// nothing exists the honest answer is the error `transport::connect` already
+/// writes. `ls` and `dash` starting a daemon in order to tell you it has no
+/// sessions would be a surprise; `run` would start one and then have to say it
+/// has no session to run in; and `kill-server` starting a daemon to kill it is
+/// absurd on its face. `provider check` is the near miss — it asks the daemon
+/// about configuration, and a daemon spawned to answer a question about a file
+/// is a side effect nobody asked for.
+#[must_use]
+pub const fn may_autostart(verb: &Verb) -> bool {
+    matches!(verb, Verb::Attach { .. } | Verb::New(_))
+}
+
+/// Starting the daemon, as something a caller hands in.
+///
+/// A function rather than a trait because there is one implementation and it is
+/// four lines of `Command`; a seam this small does not need a name per
+/// implementor. It takes the socket name, because that is the one thing the
+/// caller of a verb knows and the spawner does not.
+pub type DaemonStarter<'a> = &'a dyn Fn(&str) -> Result<()>;
+
+/// Connect, starting the daemon first if this verb is allowed to.
+///
+/// `start` is injected because `tests/safety.rs` allows a process to be spawned
+/// from exactly one file, `main.rs`, and this is not it. That is not a
+/// workaround: the policy of *which verbs* may start a daemon belongs beside
+/// the verbs, the act of forking belongs in the one file whose job is the
+/// things that cannot be tested, and a seam between them is what lets a test
+/// assert the policy without spawning anything.
+///
+/// Whether autostart is *configured* is the starter's own business, so that
+/// `daemon.autostart = false` is answered in one place with one message.
+pub fn connect_for(
+    runtime: &std::path::Path,
+    name: &str,
+    verb: &Verb,
+    start: Option<DaemonStarter<'_>>,
+) -> Result<std::os::unix::net::UnixStream> {
+    match crate::transport::connect(runtime, name) {
+        Ok(stream) => Ok(stream),
+        // Only a *missing* socket, and only for a verb that may. Any other
+        // failure to connect — a socket that is there and refuses, a
+        // permission error — is not something a second daemon would fix.
+        Err(Error::NotFound(why)) => match (may_autostart(verb), start) {
+            (true, Some(start)) => {
+                start(name)?;
+                crate::transport::connect(runtime, name)
+            }
+            _ => Err(Error::NotFound(why)),
+        },
+        Err(e) => Err(e),
+    }
 }
 
 /// Whether this verb's request cannot be built without a session id.
@@ -1027,6 +1089,67 @@ mod tests {
         let v = verb(&["--session", "check-demo", "provider", "check"]);
         assert!(!needs_session(&v), "a provider check names no session");
         assert_eq!(request(&v, None), Some(ClientMsg::CheckProvider { probe: false }));
+    }
+
+    /// Which verbs may bring a daemon into existence, and which must not.
+    #[test]
+    fn only_the_verbs_that_create_something_may_start_a_daemon() {
+        for args in [vec!["attach"], vec!["new"], vec!["new", "work"], vec![]] {
+            assert!(may_autostart(&verb(&args)), "{args:?} brings something into existence");
+        }
+        for args in [
+            vec!["ls"],
+            vec!["dash"],
+            vec!["run", "fix it"],
+            vec!["wait", "--label", "x"],
+            vec!["kill", "work"],
+            vec!["kill-server"],
+            vec!["provider", "check"],
+        ] {
+            assert!(
+                !may_autostart(&verb(&args)),
+                "{args:?} reports on or acts upon what exists; starting a daemon to tell \
+                 the user it has nothing is a surprise"
+            );
+        }
+    }
+
+    /// The seam: the policy is here, the spawn is in `main.rs`, and a test can
+    /// assert the first without performing the second.
+    #[test]
+    fn a_missing_socket_calls_the_starter_for_a_creating_verb_and_not_otherwise() {
+        let empty = std::env::temp_dir().join(format!("artm-no-daemon-{}", std::process::id()));
+        let calls = std::cell::RefCell::new(Vec::new());
+        // It records the call and then fails, because there is no daemon to
+        // start here and the second connect must not be the thing under test.
+        let start = |name: &str| -> Result<()> {
+            calls.borrow_mut().push(name.to_owned());
+            Err(Error::Unsupported("the starter was reached".to_owned()))
+        };
+
+        let err = connect_for(&empty, "default", &verb(&["new"]), Some(&start))
+            .expect_err("there is no socket there");
+        assert!(err.to_string().contains("the starter was reached"), "{err}");
+        assert_eq!(calls.borrow().as_slice(), ["default"], "and it was told which socket");
+
+        calls.borrow_mut().clear();
+        let err = connect_for(&empty, "default", &verb(&["ls"]), Some(&start))
+            .expect_err("still no socket");
+        assert!(
+            calls.borrow().is_empty(),
+            "`ls` must not start a daemon; it got {:?}",
+            calls.borrow()
+        );
+        assert!(
+            matches!(err, Error::NotFound(_)),
+            "and the user keeps the message that says what a missing socket means: {err}"
+        );
+
+        // No starter at all — a caller that cannot spawn — keeps the original
+        // error rather than inventing a different one.
+        let err =
+            connect_for(&empty, "default", &verb(&["new"]), None).expect_err("still no socket");
+        assert!(matches!(err, Error::NotFound(_)), "{err}");
     }
 
     /// Typing `artm` opens a session, as typing `tmux` or `zellij` does.

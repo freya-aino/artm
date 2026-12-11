@@ -4,7 +4,7 @@ The artm client: the CLI, the client half of the wire protocol, and the
 three-pane terminal.
 
 **Current state: every verb served, including `attach`.** Twelve modules,
-**216 tests, all passing** — 209 unit tests and seven source-scanning safety
+**219 tests, all passing** — 211 unit tests and eight source-scanning safety
 tests — observed on 2026-12-11 in a run of `scripts/test.sh`. The daemon verbs
 are additionally driven against the real `artmd` over a real socket by
 `crates/artmd/tests/socket.rs`, and so, now, is the attach loop: one test there

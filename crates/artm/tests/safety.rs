@@ -27,6 +27,11 @@
 //! - Plain text output must go through `out::Output`, not `println!` or
 //!   `std::io::stdout()`. A `stdout()` write in this project has already been a
 //!   real bug once.
+//! - **Every descriptor this crate duplicates is close-on-exec.** The client
+//!   spawns `artmd`, and a duplicate of the terminal, the socket or fd 1 that
+//!   survived the exec would be held by a daemon that outlives the client. That
+//!   was a real bug: `artm new | cat` printed its line and hung, because the
+//!   daemon it had just started was holding the write end of the pipe.
 //!
 //! They scan *code*, not comments. [`sources`] strips whole-line `//` comments
 //! before matching, because the file that performs a dangerous call is exactly
@@ -214,6 +219,33 @@ fn plain_text_output_goes_through_the_owned_sink_and_not_through_stdout() {
                 path.display()
             );
         }
+    }
+}
+
+/// A duplicated descriptor must not survive an exec.
+///
+/// `rustix::io::dup` does not set close-on-exec, and this crate duplicates the
+/// terminal, the keyboard, the socket and fd 1. It also spawns the daemon. The
+/// combination is what made `artm new | cat` hang: `Output`'s duplicate of fd 1
+/// was the pipe, the daemon inherited it, and `cat` waited for an end-of-file
+/// that a process outliving the client was holding.
+///
+/// `fcntl_dupfd_cloexec` is the same syscall with the flag set atomically,
+/// which is why this is a ban on the plain spelling rather than a rule about
+/// calling `fcntl` afterwards: a gap between the dup and the flag is a gap a
+/// spawn can land in.
+#[test]
+fn every_duplicated_descriptor_is_close_on_exec() {
+    for (path, text) in sources() {
+        if path.file_name().is_some_and(|n| n == "safety.rs") {
+            continue;
+        }
+        assert!(
+            !text.contains("io::dup("),
+            "{} calls rustix::io::dup, which leaves the duplicate open across an exec. \
+             Use fcntl_dupfd_cloexec: this client spawns the daemon.",
+            path.display()
+        );
     }
 }
 

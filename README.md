@@ -30,8 +30,7 @@ Linux, x86-64 or aarch64. Needs `bash` and `git` on `PATH`. `bwrap`
 isolation and says so rather than pretending.
 
 ```sh
-# A release tarball: two static binaries, no toolchain, no glibc floor.
-tar xzf artm-v0.1.0-x86_64-linux-musl.tar.gz
+tar xzf artm-v0.1.1-x86_64-linux-musl.tar.gz
 install -Dm755 artm-*/artm artm-*/artmd -t ~/.local/bin
 
 # Or Nix, which also puts bash, git and bwrap where artm looks for them —

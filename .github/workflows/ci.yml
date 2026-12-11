@@ -38,21 +38,20 @@
 #                                  rather than quietly claimed as a green
 #                                  design: the gate was written for a tree that
 #                                  failed it.
-#   Lints                    FAIL  50 unique clippy warnings across 8 crates.
-#                                  artm-core alone carries 20, all `cast_lossless`
-#                                  ("casts from u16/u32 to u64 can be expressed
-#                                  infallibly using From"). artm-term is clean.
-#   Formatting               FAIL  624 rustfmt diffs across 58 files
-#   Tests                    PASS  462 tests over 9 crates; 5 crates have no
-#                                  tests yet; artm-term refused
+#   Lints                    PASS  clean; was 50 unique clippy warnings across 8
+#                                  crates, 20 of them `cast_lossless` in
+#                                  artm-core alone
+#   Formatting               FAIL  230 rustfmt diffs (was 624 across 58 files)
+#   Tests                    PASS  802 tests over 12 crates, artm-term included
+#                                  and capped; 3 crates have no tests yet
 #   Dependency ceiling       PASS  17 direct / 179 lock, ceilings 20 / 190
 #   Duplicate lock versions  FAIL  5 offenders (base64, embedded-io, getrandom,
 #                                  syn, windows-sys)
 #   Unsafe audit             PASS  1 crate, 1 file -- tighter than SPEC.md's
 #                                  "exactly two" of each, because artm-term gave
 #                                  its relaxation back
-#   Docs                     FAIL  2 unresolved intra-doc links
-#   Markdown links           FAIL  19 dangling links into the deleted
+#   Docs                     PASS  clean; was 2 unresolved intra-doc links
+#   Markdown links           PASS  all 229 resolve; was 19 dangling into the deleted
 #                                  crates/artm-agent/
 #   Licences                 PASS  both texts present, all 15 manifests agree
 #
@@ -67,7 +66,8 @@
 # `scripts/test.sh`, which encodes the rules from AGENT.md once, in code, for CI
 # and humans and agents alike: per-crate, both streams redirected to a log,
 # stdin detached, timeout-bounded, no `--nocapture`, `setsid` where a crate forks
-# real children, and artm-term refused outright. Read that script before changing
+# real children, and artm-term under a hard memory cap. Read that script before
+# changing
 # anything here.
 
 name: CI
@@ -205,53 +205,49 @@ jobs:
           if-no-files-found: warn
 
   # ===========================================================================
-  # artm-term's tests: THE HOLE IN THE TEST GATE
+  # artm-term's tests: THE HOLE IS CLOSED
   # ===========================================================================
   #
-  # There is no job here, and that is the point of this comment block existing
-  # where a job would be.
+  # There is still no job here, and now that is because there no longer needs to
+  # be one: `scripts/test.sh` runs artm-term like every other crate, so the
+  # `test` job above covers it.
   #
-  # artm-term's test binary has killed its controlling session TWICE, on
-  # 2026-12-10. The second attempt was
+  # The history is worth keeping, because the wrong lesson is easy to draw from
+  # it. artm-term's test binary killed its controlling session twice, on
+  # 2026-12-10, including under `setsid` with all three descriptors redirected
+  # away from the tty. For a day the conclusion drawn was that the mechanism
+  # "survives setsid and full fd redirection" and was therefore not understood
+  # well enough to run anywhere, and this block argued against enabling the crate
+  # in CI on exactly that basis.
   #
-  #     setsid timeout 300 cargo test -p artm-term >log 2>&1 </dev/null
+  # That reasoning was sound and the conclusion was wrong, because the search was
+  # for the wrong kind of damage. The cause, found and CONFIRMED on 2026-12-11,
+  # never touched a file descriptor:
   #
-  # -- its own session, no controlling terminal, all three file descriptors
-  # redirected away from the tty -- and the session died anyway. The cause is
-  # therefore NOT output, and is NOT UNDERSTOOD. Both runs died part-way: 53 of
-  # 62 tests reported `ok`, the log ended cleanly mid-run, and no summary was
-  # ever printed, which is the signature of a process being killed rather than
-  # failing. The nine tests that never reported are all in `compositor.rs`.
+  #   `Compositor::diff` extended a changed span by walking a cursor forward and
+  #   subtracting the trailing run of matching cells. When a changed cell was
+  #   followed by four or more equal ones -- a single edit on an otherwise blank
+  #   row -- the subtraction landed on the span's start, `col` stopped advancing,
+  #   and the loop pushed two `RenderOp`s per turn forever. Not a hang:
+  #   UNBOUNDED ALLOCATION at roughly 370 MB/s.
   #
-  # A GitHub runner is a throwaway VM with no controlling terminal, so it is
-  # genuinely tempting to argue that CI is the one safe place to run these. The
-  # reason not to, yet: nobody knows the mechanism. A failure mode that survives
-  # `setsid` and full fd redirection is not understood well enough to predict
-  # what it does to a container, and a CI job that wedges for its full timeout on
-  # every run teaches people to ignore the test gate. More importantly, enabling
-  # it here would let the project claim artm-term is covered while every local
-  # and agent run still refuses it, which is worse than an honest hole.
+  # `systemd-oomd` was active on the affected machine with no swap, and a
+  # `cargo test` launched from a terminal joins THE TERMINAL EMULATOR'S OWN
+  # CGROUP SCOPE. `setsid` makes a new session, not a new cgroup. The OOM killer
+  # took the scope, and the scope contained the terminal -- which is why the most
+  # careful invocation in the record died exactly like the careless one.
   #
-  # THIS IS A STANDING DEFECT, NOT A SETTLED ARRANGEMENT. 62 tests covering raw
-  # mode, input decoding, compositing and the ANSI renderer -- the parts of this
-  # project most able to destroy a user's terminal -- are watched by nothing.
+  # The lesson for anyone auditing a hazard in this tree: A PROCESS CAN BE KILLED
+  # FOR WHAT IT ALLOCATES, NOT ONLY FOR WHAT IT WRITES. The descriptor audit that
+  # preceded this was done, was correct, and was useless.
   #
-  # A PARTIAL FIX HAS LANDED SINCE, AND THE EXCLUSION STILL STANDS. `TtyGuard`'s
-  # panic hook used to stash a RAW `i32` descriptor in a process-global static
-  # that could outlive it, so a later panic called `tcsetattr` on whatever the
-  # recycled number then named. It now holds a `Weak<OwnedFd>` and is inert once
-  # its guard is gone. Real bug, genuinely fixed -- and not evidence that the
-  # killings are over, because the hook only fires on a panic and NEITHER killed
-  # run ever reported one. artm-term's own SPEC.md calls the fix unconfirmed for
-  # exactly that reason. The mechanism that was fixed may not be the mechanism
-  # that did the killing, and the difference matters because the cost of being
-  # wrong is somebody's session.
-  #
-  # To close it: have a human run the suite in a terminal they are willing to
-  # lose and report what happens. If it survives, delete artm-term from REFUSED
-  # in scripts/test.sh, add the job here, and delete this comment. Do not soften
-  # it, and do not re-enable it on the strength of a plausible explanation that
-  # was never exercised.
+  # `scripts/test.sh` runs the crate under a hard memory cap -- a `systemd-run
+  # --user --scope` where one is available, `ulimit -v` otherwise, which is the
+  # backend a GitHub runner will pick -- and fails the run if it can get neither.
+  # The cap is not there for the bug, which is fixed. It is there because this
+  # suite is the one that proved a `timeout` and a redirect do not bound the
+  # damage a test can do, and because the containment is what makes the next bug
+  # of this class a diagnosable exit 137 instead of a lost afternoon.
 
   # ===========================================================================
   # artm-shell's real-bash tests: PLACEHOLDER, NOT YET WIRED

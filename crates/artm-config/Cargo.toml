@@ -1,6 +1,6 @@
 [package]
 name = "artm-config"
-description = "Config, keymap, harness and MCP schemas with XDG discovery, layering and provenance"
+description = "Config schema, keymap, XDG discovery, layering with provenance, and the trust gate"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -14,9 +14,7 @@ workspace = true
 [dependencies]
 artm-core.workspace = true
 bitflags.workspace = true
-regex.workspace = true
 serde = { workspace = true }
 serde_json.workspace = true
-thiserror.workspace = true
 toml.workspace = true
 tracing.workspace = true

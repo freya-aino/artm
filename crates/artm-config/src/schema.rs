@@ -3,6 +3,13 @@
 //! Every field has a default, so a layer may be partial and an empty config file
 //! is valid. `#[serde(deny_unknown_fields)]` is deliberate: a typo'd key should be
 //! an error with a line number, not a setting that silently does nothing.
+//!
+//! The shape follows what artm now *is*. artm calls a model provider, receives a
+//! structured turn decision, and runs the resulting command in a bash shell it
+//! framed inside a sandbox. So the sections are [`ProviderConfig`],
+//! [`SandboxConfig`], [`ShellConfig`] and [`RunConfig`]: the four things a run is
+//! made of. Nothing here describes how to launch somebody else's agent CLI or how
+//! to guess what it is doing, because artm no longer does either.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -10,10 +17,18 @@ use std::path::PathBuf;
 use artm_core::TaskState;
 use serde::{Deserialize, Serialize};
 
+/// The schema version this build understands.
+///
+/// Bumped to 2 by the post-pivot rework: the harness, classifier, MCP and cache
+/// sections were removed and `[run]`, `[provider]`, `[sandbox]` and `[shell]`
+/// took their place, so a version-1 file means something this build cannot
+/// honour. See `SPEC.md`, ADR-0020.
+pub const SCHEMA_VERSION: u32 = 2;
+
 /// A duration written as `"30m"`, `"1500ms"`, `"2h"`.
 ///
 /// Stored in milliseconds. A plain integer is read as milliseconds too, so
-/// `idle_after_ms = 2500` and `idle_after = "2.5s"` both work.
+/// `turn_deadline_ms = 2500` and `turn_deadline = "2.5s"` both work.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
 pub struct Millis(pub u64);
 
@@ -117,6 +132,13 @@ impl Bytes {
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
         Ok(Self((value * mult as f64) as u64))
     }
+
+    /// As a `usize`, saturating. The byte caps are compared against in-memory
+    /// buffer lengths, and a 32-bit build should clamp rather than wrap.
+    #[must_use]
+    pub fn as_usize(self) -> usize {
+        usize::try_from(self.0).unwrap_or(usize::MAX)
+    }
 }
 
 impl Serialize for Bytes {
@@ -146,39 +168,33 @@ impl<'de> Deserialize<'de> for Bytes {
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
     pub schema_version: u32,
-    pub include: Vec<String>,
     pub daemon: DaemonConfig,
     pub ui: UiConfig,
     pub defaults: Defaults,
+    pub provider: ProviderConfig,
+    pub sandbox: SandboxConfig,
+    pub shell: ShellConfig,
+    pub run: RunConfig,
     pub worktree: WorktreeConfig,
-    pub cache: CacheConfig,
-    pub monitor: MonitorConfig,
     pub notify: NotifyConfig,
-    pub mcp: McpConfig,
     pub keymap: KeymapConfig,
-    /// Harnesses, by id. Normally supplied by `harnesses/*.toml`.
-    pub harness: BTreeMap<String, HarnessSpec>,
-    /// MCP servers, by id.
-    pub server: BTreeMap<String, McpServerSpec>,
     pub hook: Vec<HookSpec>,
 }
 
 impl Default for Config {
     fn default() -> Self {
         Self {
-            schema_version: 1,
-            include: Vec::new(),
+            schema_version: SCHEMA_VERSION,
             daemon: DaemonConfig::default(),
             ui: UiConfig::default(),
             defaults: Defaults::default(),
+            provider: ProviderConfig::default(),
+            sandbox: SandboxConfig::default(),
+            shell: ShellConfig::default(),
+            run: RunConfig::default(),
             worktree: WorktreeConfig::default(),
-            cache: CacheConfig::default(),
-            monitor: MonitorConfig::default(),
             notify: NotifyConfig::default(),
-            mcp: McpConfig::default(),
             keymap: KeymapConfig::default(),
-            harness: BTreeMap::new(),
-            server: BTreeMap::new(),
             hook: Vec::new(),
         }
     }
@@ -191,12 +207,12 @@ pub struct DaemonConfig {
     /// Start the daemon automatically from the client.
     pub autostart: bool,
     /// Exit after this long with no sessions. `"never"` by default, because the
-    /// whole point is that agents outlive clients.
+    /// whole point is that runs outlive clients.
     pub idle_shutdown: Millis,
     pub log_level: String,
     pub log_file: Option<PathBuf>,
     pub watch_config: bool,
-    /// What happens to running agents when the daemon exits.
+    /// What happens to running shells when the daemon exits.
     pub on_exit: DaemonExitPolicy,
 }
 
@@ -266,7 +282,7 @@ impl Default for UiConfig {
             status_position: "bottom".into(),
             status_left: "{mode} {workspace}/{session}".into(),
             status_center: "{tabs}".into(),
-            status_right: "{agents} {worktree}{dirty} {time:%H:%M}".into(),
+            status_right: "{runs} {worktree}{dirty} {time:%H:%M}".into(),
             status_interval: Millis(1000),
             true_color: true,
             frame_interval: Millis(16),
@@ -277,21 +293,690 @@ impl Default for UiConfig {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Defaults {
+    /// The shell for a plain (non-run) pane. The *run's* shell is bash by
+    /// construction — see `artm-shell` — and is not configurable here.
     pub shell: Option<String>,
-    /// The harness `<leader>g` spawns.
-    pub harness: Option<String>,
     pub layout: Option<String>,
     pub session_name_template: String,
 }
 
 impl Default for Defaults {
     fn default() -> Self {
-        Self {
-            shell: None,
-            harness: None,
-            layout: None,
-            session_name_template: "${branch}".into(),
+        Self { shell: None, layout: None, session_name_template: "${branch}".into() }
+    }
+}
+
+// ---------------------------------------------------------------- provider
+
+/// Which model API artm talks to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ProviderKind {
+    #[default]
+    Anthropic,
+    /// Anything speaking the OpenAI chat-completions shape, including local
+    /// servers. `base_url` is required for this kind.
+    OpenAiCompatible,
+    /// A scripted provider for tests and dry runs. Never makes a request.
+    Mock,
+}
+
+impl ProviderKind {
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Anthropic => "anthropic",
+            Self::OpenAiCompatible => "openai-compatible",
+            Self::Mock => "mock",
         }
+    }
+}
+
+/// Where a provider credential is *read from*.
+///
+/// There is deliberately no variant holding the secret itself. A config file is
+/// a thing people commit, paste into issues and share between machines, and a
+/// repository-supplied layer is outright untrusted — so "the key is in this
+/// file" must not be expressible at all, rather than discouraged in a comment.
+/// Every variant is a *reference* that artm resolves at run time, in the
+/// daemon's own environment, after the trust gate has had its say.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum CredentialSource {
+    /// Read from an environment variable of the daemon's process.
+    Env { var: String },
+    /// Read the first line of a file, which the user owns and `chmod 600`s.
+    /// artm never writes it.
+    File { path: PathBuf },
+    /// Run a command and read its first line of stdout — `pass`, `gopass`, a
+    /// keychain helper. An exec key: a project layer can never set it.
+    Command { run: Vec<String> },
+}
+
+impl Default for CredentialSource {
+    fn default() -> Self {
+        Self::Env { var: "ANTHROPIC_API_KEY".into() }
+    }
+}
+
+impl CredentialSource {
+    /// A phrase for a warning or a `config dump`, naming the source and never
+    /// the secret.
+    #[must_use]
+    pub fn describe(&self) -> String {
+        match self {
+            Self::Env { var } => format!("environment variable ${var}"),
+            Self::File { path } => format!("file {}", path.display()),
+            Self::Command { run } => format!("command {:?}", run.first().map_or("", String::as_str)),
+        }
+    }
+
+    fn validate(&self) -> Result<(), String> {
+        match self {
+            Self::Env { var } if var.trim().is_empty() => {
+                Err("provider.credential: env source needs a variable name".into())
+            }
+            Self::File { path } if path.as_os_str().is_empty() => {
+                Err("provider.credential: file source needs a path".into())
+            }
+            Self::Command { run } if run.is_empty() => {
+                Err("provider.credential: command source needs an argv".into())
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+/// Where the system prompt comes from.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum PromptSource {
+    /// artm's own prompt, which teaches the bash-only tool surface and the turn
+    /// decision shape. The default, because those are artm's contract rather
+    /// than the user's preference.
+    #[default]
+    Builtin,
+    /// A file, read at run start. Relative paths resolve against the config
+    /// directory that set the key.
+    File { path: PathBuf },
+    /// Literal text. Convenient for a one-line nudge.
+    Inline { text: String },
+    /// The built-in prompt with text appended. What people actually want when
+    /// they say "same but also know about our monorepo".
+    Append { text: String },
+}
+
+/// Retry and timeout policy for provider calls.
+///
+/// A provider call is the one thing in a turn that fails for reasons having
+/// nothing to do with the user's code, so it retries; everything else in a turn
+/// fails loudly and once.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RetryConfig {
+    /// Total attempts, including the first. 1 disables retrying.
+    pub max_attempts: u32,
+    pub initial_backoff: Millis,
+    pub max_backoff: Millis,
+    /// Deadline for one request, including streaming. A turn deadline bounds the
+    /// command; this bounds the thinking.
+    pub request_timeout: Millis,
+    /// Honour a `retry-after` header beyond `max_backoff`. On by default: a
+    /// provider telling you how long to wait is better information than a
+    /// locally chosen number.
+    pub respect_retry_after: bool,
+}
+
+impl Default for RetryConfig {
+    fn default() -> Self {
+        Self {
+            max_attempts: 4,
+            initial_backoff: Millis(500),
+            max_backoff: Millis(30_000),
+            request_timeout: Millis(120_000),
+            respect_retry_after: true,
+        }
+    }
+}
+
+/// Model ids this build knows about.
+///
+/// Used only to *warn*: a provider will outlive this list, and refusing a model
+/// artm has not heard of would make every new release a blocker. A typo is the
+/// common case and deserves a message.
+pub const KNOWN_MODELS: &[&str] =
+    &["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5", "claude-fable-5-2"];
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ProviderConfig {
+    pub kind: ProviderKind,
+    pub model: String,
+    /// Cap on one response. The turn decision is small; a large value here only
+    /// buys longer rationales.
+    pub max_tokens: u32,
+    pub temperature: f32,
+    /// Override the API endpoint. Required for [`ProviderKind::OpenAiCompatible`].
+    pub base_url: Option<String>,
+    pub credential: CredentialSource,
+    pub system_prompt: PromptSource,
+    pub retry: RetryConfig,
+}
+
+impl Default for ProviderConfig {
+    fn default() -> Self {
+        Self {
+            kind: ProviderKind::Anthropic,
+            // Sonnet, not Opus: a turn loop makes a provider call per command,
+            // and the default should not be the expensive one.
+            model: "claude-sonnet-5-5".into(),
+            max_tokens: 8192,
+            temperature: 1.0,
+            base_url: None,
+            credential: CredentialSource::default(),
+            system_prompt: PromptSource::Builtin,
+            retry: RetryConfig::default(),
+        }
+    }
+}
+
+impl ProviderConfig {
+    /// Problems that make the configuration unusable.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.model.trim().is_empty() {
+            return Err("provider.model is empty".into());
+        }
+        if self.max_tokens == 0 {
+            return Err("provider.max_tokens = 0 would make every turn empty".into());
+        }
+        if !(0.0..=2.0).contains(&self.temperature) {
+            return Err(format!(
+                "provider.temperature = {} is outside 0.0..=2.0",
+                self.temperature
+            ));
+        }
+        if self.kind == ProviderKind::OpenAiCompatible && self.base_url.is_none() {
+            return Err("provider.base_url is required for the openai-compatible kind".into());
+        }
+        if self.retry.max_attempts == 0 {
+            return Err("provider.retry.max_attempts = 0 would never call the provider".into());
+        }
+        self.credential.validate()
+    }
+
+    /// Problems worth saying out loud that do not stop a load.
+    #[must_use]
+    pub fn warnings(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        if self.kind == ProviderKind::Anthropic && !KNOWN_MODELS.contains(&self.model.as_str()) {
+            out.push(format!(
+                "provider.model {:?} is not one this build knows about; it understands {}",
+                self.model,
+                KNOWN_MODELS.join(", ")
+            ));
+        }
+        out
+    }
+}
+
+// ---------------------------------------------------------------- sandbox
+
+/// Which isolation mechanism wraps the run's shell.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SandboxProfile {
+    /// No isolation: the shell runs as the user, with the user's whole machine.
+    /// Legitimate for a trusted repository on a throwaway box, and never the
+    /// default.
+    None,
+    /// `bwrap`, with the run's worktree writable and the rest of the filesystem
+    /// read-only or absent.
+    #[default]
+    Bubblewrap,
+}
+
+/// Paths a bind may never expose, whatever layer asked.
+///
+/// This is not the trust gate — the gate stops an *untrusted* layer from
+/// touching `[sandbox]` at all. This is the floor underneath it: the sandbox
+/// exists to keep a model that was told to `rm -rf` away from the user's keys,
+/// and a config that undoes that is a mistake even when the user wrote it
+/// themselves. A refusal names the rule, like every other destructive-operation
+/// refusal in artm.
+pub const SECRET_COMPONENTS: &[&str] = &[
+    ".ssh",
+    ".gnupg",
+    ".aws",
+    ".kube",
+    ".docker",
+    ".netrc",
+    ".npmrc",
+    ".git-credentials",
+    ".pypirc",
+];
+
+/// Config directories holding artm's own credentials and trust store. Binding
+/// one writable would let a run approve its own project config.
+pub const SECRET_SUFFIXES: &[&str] =
+    &[".config/gh", ".config/artm", ".local/state/artm", ".config/op", ".password-store"];
+
+/// Why a bind path is refused, or `None` if it is fine.
+///
+/// A pure function of the written string: it never consults `$HOME`, so the
+/// answer is the same in a test as on a user's machine. `~`, `$HOME` and a
+/// bare `/home/<user>` are all spellings of the same mistake.
+#[must_use]
+pub fn forbidden_bind(path: &str) -> Option<&'static str> {
+    let p = path.trim();
+    // `/` trims to the empty string, which is still the root of the filesystem.
+    let bare = if p == "/" { "/" } else { p.trim_end_matches('/') };
+    if matches!(bare, "" | "~" | "$HOME" | "${HOME}" | "/" | "/home" | "/root") {
+        return Some("sandbox.bind.home_or_root");
+    }
+    // `/home/fey`, `~/`, `$HOME/` with nothing further: the whole home directory.
+    let rest = bare
+        .strip_prefix("$HOME")
+        .or_else(|| bare.strip_prefix("${HOME}"))
+        .or_else(|| bare.strip_prefix('~'));
+    if rest.is_some_and(str::is_empty) {
+        return Some("sandbox.bind.home_or_root");
+    }
+    let components: Vec<&str> = bare.split('/').filter(|c| !c.is_empty()).collect();
+    if components.len() == 2 && components[0] == "home" {
+        return Some("sandbox.bind.home_or_root");
+    }
+    if components.iter().any(|c| SECRET_COMPONENTS.contains(c)) {
+        return Some("sandbox.bind.credential_path");
+    }
+    let normalised = components.join("/");
+    if SECRET_SUFFIXES.iter().any(|s| normalised.ends_with(s)) {
+        return Some("sandbox.bind.credential_path");
+    }
+    None
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SandboxConfig {
+    pub profile: SandboxProfile,
+    /// Extra read-only binds, on top of whatever the profile establishes.
+    pub bind_ro: Vec<String>,
+    /// Extra writable binds. The run's own worktree is always writable and does
+    /// not need listing.
+    pub bind_rw: Vec<String>,
+    /// Paths replaced by an empty directory or file inside the sandbox, so a
+    /// tool that looks for them finds nothing rather than failing oddly.
+    pub mask: Vec<String>,
+    /// Whether the run can reach the network. Off by default: a model with a
+    /// shell and a network is a different risk from a model with a shell.
+    pub network: bool,
+    /// The only environment variables that cross into the sandbox. An
+    /// allow-list, not a deny-list, because the interesting secrets are always
+    /// in the variable nobody thought of.
+    pub env_allow: Vec<String>,
+    /// Variables set explicitly inside the sandbox, applied after `env_allow`.
+    pub env_set: BTreeMap<String, String>,
+    /// Put the shell in its own session, so a signal to artm's terminal cannot
+    /// reach it. On by default.
+    pub new_session: bool,
+}
+
+impl Default for SandboxConfig {
+    fn default() -> Self {
+        Self {
+            profile: SandboxProfile::Bubblewrap,
+            bind_ro: Vec::new(),
+            bind_rw: Vec::new(),
+            mask: Vec::new(),
+            network: false,
+            env_allow: ["PATH", "HOME", "USER", "LANG", "LC_ALL", "TERM", "TZ", "SHELL"]
+                .iter()
+                .map(|s| (*s).to_owned())
+                .collect(),
+            env_set: BTreeMap::new(),
+            new_session: true,
+        }
+    }
+}
+
+impl SandboxConfig {
+    /// Refuse a sandbox that would hand the run the user's credentials.
+    ///
+    /// Fatal rather than a warning, and reporting **every** offending bind at
+    /// once: a half-applied sandbox is worse than none, because the user would
+    /// believe in it.
+    pub fn validate(&self) -> Result<(), String> {
+        let mut problems = Vec::new();
+        for (key, list) in [("bind_ro", &self.bind_ro), ("bind_rw", &self.bind_rw)] {
+            for path in list {
+                if let Some(rule) = forbidden_bind(path) {
+                    problems.push(format!("sandbox.{key} {path:?} is refused by {rule}"));
+                }
+            }
+        }
+        for var in &self.env_allow {
+            if var.trim().is_empty() {
+                problems.push("sandbox.env_allow contains an empty name".into());
+            }
+        }
+        if problems.is_empty() { Ok(()) } else { Err(problems.join("; ")) }
+    }
+
+    /// Things the user should know about their own choices.
+    #[must_use]
+    pub fn warnings(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        if self.profile == SandboxProfile::None {
+            out.push(
+                "sandbox.profile is \"none\": the run's shell has your whole machine, and a \
+                 command the model chose is a command you ran"
+                    .into(),
+            );
+        }
+        if self.network && self.profile != SandboxProfile::None {
+            out.push(
+                "sandbox.network is on: the run can reach the network from inside the sandbox"
+                    .into(),
+            );
+        }
+        out
+    }
+}
+
+// ---------------------------------------------------------------- shell / turn
+
+/// How much of a command's output the model is allowed to see.
+///
+/// Mirrors `artm_shell::Budget` rather than importing it, so the schema does not
+/// depend on the harness and a field can be renamed on one side without a wire
+/// break on the other. `artm-run` converts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct BudgetConfig {
+    pub head_bytes: Bytes,
+    pub tail_bytes: Bytes,
+    /// Lines kept in total. Split head:tail in the same 1:3 proportion as the
+    /// bytes, so a line cap below 4 cannot be divided.
+    pub max_lines: usize,
+    /// Ceiling on the on-disk log the elision marker points at.
+    pub spill_bytes: Bytes,
+}
+
+impl Default for BudgetConfig {
+    fn default() -> Self {
+        Self {
+            // Tail-weighted 3:1: the head carries the invocation and the first
+            // compiler error, the tail carries the failure and the summary.
+            head_bytes: Bytes(16 * 1024),
+            tail_bytes: Bytes(48 * 1024),
+            max_lines: 2_000,
+            spill_bytes: Bytes(16 * 1024 * 1024),
+        }
+    }
+}
+
+impl BudgetConfig {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.head_bytes.0 == 0 && self.tail_bytes.0 == 0 {
+            return Err("shell.budget keeps no output at all".into());
+        }
+        if self.max_lines < 4 {
+            return Err(format!(
+                "shell.budget.max_lines = {} is too small to split head from tail",
+                self.max_lines
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Ceilings on detached work. Mirrors `artm_shell::JobPolicy`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct JobsConfig {
+    /// How many backgrounded commands may be live at once. Beyond this a detach
+    /// is refused and the command is interrupted instead: a shell with a dozen
+    /// background writers produces turns nobody can read.
+    pub max_detached: usize,
+    /// How long a job may live before artm terminates it, naming the rule.
+    pub max_lifetime: Millis,
+}
+
+impl Default for JobsConfig {
+    fn default() -> Self {
+        Self { max_detached: 4, max_lifetime: Millis(30 * 60_000) }
+    }
+}
+
+impl JobsConfig {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.max_lifetime.0 == 0 {
+            return Err("shell.jobs.max_lifetime = 0 would kill every job instantly".into());
+        }
+        Ok(())
+    }
+}
+
+/// How far the interrupt ladder is allowed to climb.
+///
+/// The ladder itself is `artm_shell::InterruptLevel`; this is the rung it stops
+/// at. Stopping below `kill` means a command that traps everything can wedge a
+/// run, which some people prefer to a `SIGKILL` that loses the shell's state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InterruptMax {
+    /// `^C` only.
+    Int,
+    /// `^C`, then `^\`.
+    Quit,
+    /// Up to `SIGTERM` to the foreground group.
+    Term,
+    /// Up to `SIGKILL`. Nothing survives, including a clean prompt.
+    #[default]
+    Kill,
+}
+
+/// How the shell is shared with the human looking at it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct LeaseConfig {
+    /// Whether a human may take the shell at all. Off turns the middle pane
+    /// read-only, which is what a demo or a shared screen wants.
+    pub human_may_take: bool,
+    /// Release a human's lease after this long with no keystroke, so a forgotten
+    /// attach does not stall a run forever.
+    pub idle_release: Millis,
+    /// Tell the model what the human did while it was not driving. On by
+    /// default: a cwd that moved under a run silently breaks its next five
+    /// turns, and nothing recovers from that after the fact.
+    pub report_interlude: bool,
+    /// Cap on the interlude block handed to the model.
+    pub interlude_max: Bytes,
+}
+
+impl Default for LeaseConfig {
+    fn default() -> Self {
+        Self {
+            human_may_take: true,
+            idle_release: Millis(5 * 60_000),
+            report_interlude: true,
+            interlude_max: Bytes(16 * 1024),
+        }
+    }
+}
+
+/// The run's bash shell and what one turn in it may do.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ShellConfig {
+    /// A user rc file the run's rc sources before handing over. An exec key: a
+    /// sourced file is arbitrary code, so a project layer can never set it.
+    pub user_rc: Option<PathBuf>,
+    /// How long one command may run before artm interrupts it.
+    pub turn_deadline: Millis,
+    /// How long a command may sit with no output and a foreign foreground
+    /// process group before artm concludes it is blocked on terminal input —
+    /// which is `AwaitingInput`, the state the product exists to surface.
+    pub stdin_grace: Millis,
+    /// How long each rung of the interrupt ladder is given before escalating.
+    pub interrupt_step: Millis,
+    pub interrupt_max: InterruptMax,
+    /// Consecutive prompts with no framing mark before artm declares framing
+    /// degraded. Three, not one: a prompt can legitimately miss a mark while a
+    /// tool like direnv is mid-rewrite of `PROMPT_COMMAND`.
+    pub degrade_after_prompts: u32,
+    pub budget: BudgetConfig,
+    pub jobs: JobsConfig,
+    pub lease: LeaseConfig,
+}
+
+impl Default for ShellConfig {
+    fn default() -> Self {
+        Self {
+            user_rc: None,
+            turn_deadline: Millis(10 * 60_000),
+            stdin_grace: Millis(10_000),
+            interrupt_step: Millis(2000),
+            interrupt_max: InterruptMax::Kill,
+            degrade_after_prompts: 3,
+            budget: BudgetConfig::default(),
+            jobs: JobsConfig::default(),
+            lease: LeaseConfig::default(),
+        }
+    }
+}
+
+impl ShellConfig {
+    pub fn validate(&self) -> Result<(), String> {
+        self.budget.validate()?;
+        self.jobs.validate()?;
+        if self.turn_deadline.0 == 0 {
+            return Err("shell.turn_deadline = 0 would interrupt every command at once".into());
+        }
+        if self.degrade_after_prompts == 0 {
+            return Err(
+                "shell.degrade_after_prompts = 0 would declare framing degraded immediately".into()
+            );
+        }
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------- run
+
+/// Where the run's shell starts.
+///
+/// Survives the pivot from the old harness schema because it was never about
+/// harnesses: something still has to say which directory a command runs in, and
+/// a worktree is the answer often enough to be the default.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CwdPolicy {
+    /// The run's worktree. The default, since that is the point of worktrees.
+    #[default]
+    Worktree,
+    /// The workspace root, for a run that is meant to see every worktree.
+    Workspace,
+    /// `run.cwd_fixed`.
+    Fixed,
+}
+
+/// What a failed turn does to the run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FailurePolicy {
+    /// Hand the failure back to the model and let it decide. The default: a
+    /// non-zero exit is ordinary information to an agent, not an incident.
+    #[default]
+    Continue,
+    /// Stop the run and mark it `Failed`.
+    Stop,
+    /// Stop and ask the human, which shows up as `AwaitingInput`.
+    Ask,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RunConfig {
+    pub cwd: CwdPolicy,
+    /// Required when `cwd = "fixed"`. An exec key: choosing the directory a
+    /// model's commands run in is close enough to choosing the commands.
+    pub cwd_fixed: Option<PathBuf>,
+    /// How many runs may be executing turns at once. Each one is a provider
+    /// call, a pty and a sandbox, so this is a real resource.
+    pub max_concurrent: usize,
+    /// Turns one run may take before artm stops it. A loop that cannot finish
+    /// is the characteristic failure of an agent with a shell.
+    pub max_turns: u32,
+    /// Wall-clock ceiling on one run.
+    pub max_wall: Millis,
+    /// Token ceiling across one run's provider calls. `"never"` is not
+    /// available here on purpose — an unbounded run is an unbounded bill.
+    pub max_tokens: u64,
+    /// A turn still running after this is `Stalled`. Longer than
+    /// `shell.turn_deadline`, because the deadline should bite first; this
+    /// catches a run stuck somewhere other than a command.
+    pub stalled_after: Millis,
+    pub on_failure: FailurePolicy,
+    /// How many times a provider-level failure may restart a turn before
+    /// `on_failure` applies. Distinct from `provider.retry`, which retries one
+    /// HTTP request.
+    pub retry_turns: u32,
+    /// Environment handed to the run, on top of the sandbox allow-list. An exec
+    /// key: `PATH` is a command name.
+    pub env: BTreeMap<String, String>,
+    /// How long a finished run's transcript and journal are kept.
+    pub retain: Millis,
+    /// And how many, whichever bites first.
+    pub retain_count: u32,
+    /// Ceiling on one run's stored transcript.
+    pub transcript_max: Bytes,
+}
+
+impl Default for RunConfig {
+    fn default() -> Self {
+        Self {
+            cwd: CwdPolicy::Worktree,
+            cwd_fixed: None,
+            max_concurrent: 4,
+            max_turns: 200,
+            max_wall: Millis(4 * 3_600_000),
+            max_tokens: 2_000_000,
+            stalled_after: Millis(15 * 60_000),
+            on_failure: FailurePolicy::Continue,
+            retry_turns: 1,
+            env: BTreeMap::new(),
+            retain: Millis(14 * 86_400_000),
+            retain_count: 200,
+            transcript_max: Bytes(16 * 1024 * 1024),
+        }
+    }
+}
+
+impl RunConfig {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.max_concurrent == 0 {
+            return Err("run.max_concurrent = 0 would never start a run".into());
+        }
+        if self.max_turns == 0 {
+            return Err("run.max_turns = 0 would end every run before its first turn".into());
+        }
+        if self.max_tokens == 0 {
+            return Err("run.max_tokens = 0 would end every run before its first turn".into());
+        }
+        if self.cwd == CwdPolicy::Fixed && self.cwd_fixed.is_none() {
+            return Err("run.cwd = \"fixed\" needs run.cwd_fixed".into());
+        }
+        Ok(())
+    }
+
+    #[must_use]
+    pub fn warnings(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        if self.max_wall.is_never() {
+            out.push("run.max_wall is \"never\": nothing will stop a run that cannot finish".into());
+        }
+        out
     }
 }
 
@@ -304,8 +989,8 @@ pub struct WorktreeConfig {
     pub auto_fetch_before_create: bool,
     pub status_interval: Millis,
     pub prune_older_than: Millis,
-    /// Destructive worktree operations confirm by default. See the removal rules
-    /// in `artm-agent`'s `SPEC.md`.
+    /// Destructive worktree operations confirm by default. See the removal rails
+    /// in `artm-worktree`'s `SPEC.md`.
     pub prune_requires_confirm: bool,
     pub include_adopted_in_prune: bool,
     pub delete_branch_on_remove: bool,
@@ -327,186 +1012,12 @@ impl Default for WorktreeConfig {
     }
 }
 
-/// How much authority artm has over a cache directory.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CacheTier {
-    /// artm created it or the user registered it; GC may remove it under rails.
-    Managed,
-    /// Discovered inside a workspace; GC only with an explicit per-path yes.
-    #[default]
-    Observed,
-    /// Outside any workspace, or agent memory. Reported, never deleted.
-    Reported,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CacheScope {
-    #[default]
-    Worktree,
-    Shared,
-    Harness,
-}
-
-/// How a cache is shared between worktrees.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum ShareStrategy {
-    None,
-    /// Point the tool at a shared store with an environment variable. The
-    /// preferred strategy by a wide margin: the tool keeps its own locking,
-    /// nothing on the filesystem is tricked, and unsetting the variable undoes it.
-    EnvRedirect { var: String, store: String },
-    /// Whole-directory symlink. Discouraged; breaks tools that rename across the
-    /// link. Requires `allow_unsafe_share`.
-    Symlink { target: PathBuf },
-    /// Seed from a donor with `FICLONE`. Safe, filesystem permitting.
-    Reflink,
-    /// Seed from a donor with hardlinks. Corrupts the donor if the tool writes in
-    /// place; requires `allow_unsafe_share`.
-    Hardlink,
-}
-
-impl ShareStrategy {
-    /// Whether this needs `cache.allow_unsafe_share`.
-    #[must_use]
-    pub const fn is_unsafe(&self) -> bool {
-        matches!(self, Self::Symlink { .. } | Self::Hardlink)
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct CacheGcRule {
-    pub min_age: Millis,
-    pub min_size: Bytes,
-    /// Keep this many of the most recently used instances of the class.
-    pub keep_last: u32,
-}
-
-impl Default for CacheGcRule {
-    fn default() -> Self {
-        Self { min_age: Millis(14 * 86_400_000), min_size: Bytes(100 * 1024 * 1024), keep_last: 1 }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct CacheRule {
-    pub class: String,
-    /// `dir:<name>` or `env:<VAR>`.
-    #[serde(rename = "match")]
-    pub matcher: String,
-    /// A sibling that must exist for a match to count, e.g. `file:../Cargo.toml`.
-    /// Without it, any directory called `target` would be a candidate.
-    pub marker: Option<String>,
-    pub scope: CacheScope,
-    pub tier: CacheTier,
-    pub share: Option<ShareStrategy>,
-    pub gc: CacheGcRule,
-}
-
-impl Default for CacheRule {
-    fn default() -> Self {
-        Self {
-            class: String::new(),
-            matcher: String::new(),
-            marker: None,
-            scope: CacheScope::Worktree,
-            tier: CacheTier::Observed,
-            share: None,
-            gc: CacheGcRule::default(),
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct CacheConfig {
-    pub root: Option<PathBuf>,
-    pub scan_interval: Millis,
-    pub scan_depth: u32,
-    /// Run GC automatically. Off: artm proposes, the user decides.
-    pub autogc: bool,
-    pub max_total: Bytes,
-    pub min_free_pct: u8,
-    pub trash_ttl: Millis,
-    /// Permit hardlink and symlink sharing, which can corrupt a donor tree.
-    pub allow_unsafe_share: bool,
-    pub exclude: Vec<String>,
-    pub rule: Vec<CacheRule>,
-}
-
-impl Default for CacheConfig {
-    fn default() -> Self {
-        Self {
-            root: None,
-            scan_interval: Millis(30 * 60_000),
-            scan_depth: 4,
-            autogc: false,
-            max_total: Bytes(80 * 1024 * 1024 * 1024),
-            min_free_pct: 10,
-            trash_ttl: Millis(48 * 3_600_000),
-            allow_unsafe_share: false,
-            exclude: vec!["**/.git/**".into(), "**/.direnv/**".into()],
-            rule: Vec::new(),
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct MonitorConfig {
-    pub tick: Millis,
-    pub screen_coalesce: Millis,
-    /// Quiet for this long means `Idle`, unless CPU says otherwise.
-    pub idle_after: Millis,
-    /// Was working and quiet for this long means `Stalled`.
-    pub stalled_after: Millis,
-    /// Quiet but above this CPU share stays `Working`. This is what stops a long
-    /// tool call from looking dead.
-    pub cpu_working_pct: f32,
-    /// A transition must hold this long before committing, except for high-urgency
-    /// and terminal transitions.
-    pub debounce: Millis,
-    pub flap_window: Millis,
-    /// More than this many transitions in `flap_window` latches `Unknown`.
-    pub flap_max_transitions: u32,
-    /// `Idle` is suppressed for this long after launch.
-    pub start_grace: Millis,
-    pub sample_io: bool,
-    pub transcript_max: Bytes,
-    pub runs_retain: Millis,
-    pub runs_retain_count: u32,
-}
-
-impl Default for MonitorConfig {
-    fn default() -> Self {
-        Self {
-            tick: Millis(1000),
-            screen_coalesce: Millis(50),
-            idle_after: Millis(2500),
-            stalled_after: Millis(900_000),
-            cpu_working_pct: 15.0,
-            debounce: Millis(400),
-            flap_window: Millis(10_000),
-            flap_max_transitions: 6,
-            start_grace: Millis(3000),
-            sample_io: false,
-            transcript_max: Bytes(16 * 1024 * 1024),
-            runs_retain: Millis(14 * 86_400_000),
-            runs_retain_count: 200,
-        }
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct NotifyConfig {
     pub on: Vec<TaskState>,
     /// Argv template. A command rather than a D-Bus dependency, so artm stays
-    /// nimble and works under any notification daemon or none.
+    /// nimble and works under any notification daemon or none. An exec key.
     pub command: Vec<String>,
     pub min_interval: Millis,
     pub coalesce: bool,
@@ -530,375 +1041,8 @@ impl Default for NotifyConfig {
             coalesce: true,
             bell: Some(TaskState::AwaitingInput),
             title: "artm: ${session}/${pane} ${state}".into(),
-            body: "${harness} ${label} (${duration})".into(),
+            body: "${label} (${duration})".into(),
         }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct McpConfig {
-    pub start_shared_on_demand: bool,
-    pub health_interval: Millis,
-    pub restart_backoff: Vec<Millis>,
-    pub max_restarts: u32,
-}
-
-impl Default for McpConfig {
-    fn default() -> Self {
-        Self {
-            start_shared_on_demand: true,
-            health_interval: Millis(10_000),
-            restart_backoff: vec![Millis(1000), Millis(5000), Millis(30_000)],
-            max_restarts: 5,
-        }
-    }
-}
-
-// ---------------------------------------------------------------- harnesses
-
-/// Where a harness's process should run.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CwdPolicy {
-    Session,
-    Workspace,
-    /// The session's worktree. The default, since that is the point of worktrees.
-    #[default]
-    Worktree,
-    Fixed,
-}
-
-/// How rendered MCP config reaches the agent.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum DeliverKind {
-    /// Write to a file, then announce where it is.
-    File { path: String, mode: Option<String> },
-    /// Put the rendered bytes in an environment variable.
-    Env { name: String },
-    /// Pass as one CLI flag value.
-    Flag { flag: String },
-    /// Repeat a flag once per selected server.
-    FlagPerServer { flag: String },
-    /// Write to the child's stdin before handing over the PTY.
-    Stdin,
-}
-
-/// How the agent is told where its MCP config went.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum Announce {
-    /// A conventional path the agent already looks at.
-    #[default]
-    None,
-    Flag { flag: String, value: String },
-    FlagEq { flag: String, value: String },
-    Env { name: String, value: String },
-    Arg { value: String },
-}
-
-/// How selected MCP servers become bytes.
-///
-/// Splitting *render* from *deliver* is what lets artm support any agent CLI
-/// without hardcoding vendors: every real one is some combination of the two.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct RenderSpec {
-    pub name: String,
-    /// Wraps `${servers}`.
-    pub template: String,
-    /// Per-server fragment for stdio transports.
-    pub server_stdio: String,
-    /// Per-server fragment for http transports.
-    pub server_http: String,
-    pub separator: String,
-}
-
-impl Default for RenderSpec {
-    fn default() -> Self {
-        Self {
-            name: "default".into(),
-            template: "${servers}".into(),
-            server_stdio: String::new(),
-            server_http: String::new(),
-            separator: ",".into(),
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-// No `deny_unknown_fields`: serde cannot combine it with `flatten`, and the
-// flattened `DeliverKind` is what carries `kind` and its per-kind fields.
-#[serde(default)]
-pub struct DeliverSpec {
-    /// Which [`RenderSpec`] to use.
-    pub render: String,
-    #[serde(flatten)]
-    pub kind: DeliverKind,
-    pub announce: Announce,
-}
-
-impl Default for DeliverSpec {
-    fn default() -> Self {
-        Self {
-            render: "default".into(),
-            kind: DeliverKind::Env { name: "MCP_SERVERS".into() },
-            announce: Announce::None,
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct HarnessMcp {
-    /// Server ids, `tag:<t>`, `*`, or `!<id>` to subtract.
-    pub wants: Vec<String>,
-    /// Missing any of these refuses the launch rather than starting a crippled
-    /// agent.
-    pub required: Vec<String>,
-    pub render: Vec<RenderSpec>,
-    pub deliver: Vec<DeliverSpec>,
-}
-
-/// One state-detection rule. Explicitly heuristic.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct StateRule {
-    pub name: String,
-    pub priority: i32,
-    pub state: TaskState,
-    /// Matched against the rendered screen tail, not raw bytes.
-    pub when_regex: Option<String>,
-    /// Named groups `current`, `total`, `text`.
-    pub progress_regex: Option<String>,
-    pub urgency: artm_core::Urgency,
-    /// Set false in a higher layer to disable an inherited rule without
-    /// restating the set.
-    pub enabled: bool,
-}
-
-impl Default for StateRule {
-    fn default() -> Self {
-        Self {
-            name: String::new(),
-            priority: 0,
-            state: TaskState::Unknown,
-            when_regex: None,
-            progress_regex: None,
-            urgency: artm_core::Urgency::Low,
-            enabled: true,
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct StateSpec {
-    pub idle_after: Option<Millis>,
-    pub stalled_after: Option<Millis>,
-    /// How many lines of rendered tail the rules see.
-    pub scan_tail_lines: usize,
-    /// Start from no inherited rules.
-    pub clear_rules: bool,
-    pub rule: Vec<StateRule>,
-}
-
-impl Default for StateSpec {
-    fn default() -> Self {
-        Self {
-            idle_after: None,
-            stalled_after: None,
-            scan_tail_lines: 40,
-            clear_rules: false,
-            rule: Vec::new(),
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct ExitClassify {
-    pub name: String,
-    pub when_regex: String,
-    pub outcome: artm_core::OutcomeClass,
-}
-
-impl Default for ExitClassify {
-    fn default() -> Self {
-        Self {
-            name: String::new(),
-            when_regex: String::new(),
-            outcome: artm_core::OutcomeClass::Failure,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum HoldPane {
-    Always,
-    #[default]
-    Never,
-    /// Keep the pane so the user can read why it failed.
-    OnFailure,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct ExitSpec {
-    pub success_codes: Vec<i32>,
-    /// Codes meaning the user interrupted it; 130 is `SIGINT` via Ctrl-C.
-    pub abort_codes: Vec<i32>,
-    pub classify: Vec<ExitClassify>,
-    pub hold_pane: HoldPane,
-    /// Soft finish for REPL harnesses that never exit. New output can revive
-    /// them to `Working`.
-    pub finished_regex: Option<String>,
-}
-
-impl Default for ExitSpec {
-    fn default() -> Self {
-        Self {
-            success_codes: vec![0],
-            abort_codes: vec![130],
-            classify: Vec::new(),
-            hold_pane: HoldPane::OnFailure,
-            finished_regex: None,
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct InputProfile {
-    /// Keys artm must never consume while this pane is focused, even in a mode
-    /// that would otherwise bind them.
-    pub reserve: Vec<String>,
-    pub paste: String,
-    pub submit: String,
-}
-
-impl Default for InputProfile {
-    fn default() -> Self {
-        Self { reserve: Vec::new(), paste: "bracketed".into(), submit: "<CR>".into() }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum RestartPolicy {
-    #[default]
-    Never,
-    OnCrash,
-    Always,
-}
-
-/// How to launch and understand one agent CLI.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct HarnessSpec {
-    pub display: String,
-    pub command: String,
-    /// Templated; see `artm-agent`'s `SPEC.md` for the variable set.
-    pub args: Vec<String>,
-    pub env: BTreeMap<String, String>,
-    pub cwd_policy: CwdPolicy,
-    pub cwd_fixed: Option<PathBuf>,
-    pub restart: RestartPolicy,
-    /// Graceful stop. Usually `SIGINT`, because agent CLIs read it as "stop what
-    /// you are doing" rather than "die".
-    pub kill_signal: String,
-    pub kill_grace: Millis,
-    /// Transports this harness understands; servers using others are skipped with
-    /// a warning rather than silently handed something unusable.
-    pub supports_transports: Vec<String>,
-    pub mcp: HarnessMcp,
-    pub state: StateSpec,
-    pub exit: ExitSpec,
-    pub input: InputProfile,
-}
-
-impl Default for HarnessSpec {
-    fn default() -> Self {
-        Self {
-            display: String::new(),
-            command: String::new(),
-            args: Vec::new(),
-            env: BTreeMap::new(),
-            cwd_policy: CwdPolicy::Worktree,
-            cwd_fixed: None,
-            restart: RestartPolicy::Never,
-            kill_signal: "SIGINT".into(),
-            kill_grace: Millis(3000),
-            supports_transports: vec!["stdio".into()],
-            mcp: HarnessMcp::default(),
-            state: StateSpec::default(),
-            exit: ExitSpec::default(),
-            input: InputProfile::default(),
-        }
-    }
-}
-
-// ---------------------------------------------------------------- MCP servers
-
-/// How artm shares one MCP server between agents.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum McpPool {
-    /// One server process per agent. No shim, no risk. The default.
-    #[default]
-    PerAgent,
-    PerWorkspace,
-    /// One process for everyone, multiplexed through `artm mcp-shim`.
-    Shared,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct McpServerSpec {
-    pub transport: String,
-    pub command: Option<String>,
-    pub args: Vec<String>,
-    pub env: BTreeMap<String, String>,
-    pub url: Option<String>,
-    pub headers: BTreeMap<String, String>,
-    pub tags: Vec<String>,
-    pub pool: McpPool,
-}
-
-impl Default for McpServerSpec {
-    fn default() -> Self {
-        Self {
-            transport: "stdio".into(),
-            command: None,
-            args: Vec::new(),
-            env: BTreeMap::new(),
-            url: None,
-            headers: BTreeMap::new(),
-            tags: Vec::new(),
-            pool: McpPool::PerAgent,
-        }
-    }
-}
-
-impl McpServerSpec {
-    /// Check the spec is internally consistent.
-    pub fn validate(&self, id: &str) -> Result<(), String> {
-        match self.transport.as_str() {
-            "stdio" => {
-                if self.command.is_none() {
-                    return Err(format!("mcp server {id:?}: stdio transport needs a command"));
-                }
-            }
-            "http" | "sse" => {
-                if self.url.is_none() {
-                    return Err(format!("mcp server {id:?}: {} transport needs a url", self.transport));
-                }
-            }
-            other => return Err(format!("mcp server {id:?}: unknown transport {other:?}")),
-        }
-        Ok(())
     }
 }
 
@@ -911,6 +1055,22 @@ pub enum HookFailure {
     Warn,
     Fail,
 }
+
+/// The lifecycle points a hook may attach to.
+///
+/// A closed list, validated at load, for the same reason keymap actions are:
+/// a hook on a point that does not exist is a hook that silently never fires,
+/// and silence is the one failure mode a hook must not have. Every point here
+/// is one `artm-run` reaches — see `SPEC.md`, which names it as the owner of the
+/// executor.
+pub const HOOK_POINTS: &[&str] = &[
+    "run.pre_start",
+    "run.post_finish",
+    "worktree.post_create",
+    "worktree.pre_remove",
+    "session.post_create",
+    "daemon.post_start",
+];
 
 /// An argv to run at a lifecycle point. Argv, never a shell string, so there is
 /// no quoting to get wrong and nothing to inject into.
@@ -934,16 +1094,37 @@ impl Default for HookSpec {
     }
 }
 
+impl HookSpec {
+    /// Check the hook could ever fire.
+    pub fn validate(&self) -> Result<(), String> {
+        if !HOOK_POINTS.contains(&self.on.as_str()) {
+            return Err(format!(
+                "hook on {:?} is not a point artm reaches; it knows {}",
+                self.on,
+                HOOK_POINTS.join(", ")
+            ));
+        }
+        if self.run.is_empty() {
+            return Err(format!("hook on {:?} has no command to run", self.on));
+        }
+        Ok(())
+    }
+}
+
 // ---------------------------------------------------------------- keymap
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct PassthroughConfig {
     /// Never consumed in insert mode, whatever the keymap says. The list exists
-    /// because agent CLIs own these keys and artm stealing one is worse than
-    /// artm lacking a binding.
+    /// because the program in the pane owns these keys and artm stealing one is
+    /// worse than artm lacking a binding.
     pub always: Vec<String>,
-    pub respect_harness_reserve: bool,
+    /// Honour the keys a pane's program declares it needs. The run's pane is a
+    /// shell, and what runs in a shell is anybody's guess — vim, a pager, a
+    /// REPL — so the reserve list is supplied by the pane at run time rather
+    /// than written here.
+    pub respect_pane_reserve: bool,
     /// In normal mode, send the next key raw.
     pub literal_next: String,
 }
@@ -955,7 +1136,7 @@ impl Default for PassthroughConfig {
                 .iter()
                 .map(|s| (*s).to_owned())
                 .collect(),
-            respect_harness_reserve: true,
+            respect_pane_reserve: true,
             literal_next: "<C-v>".into(),
         }
     }
@@ -970,7 +1151,7 @@ pub struct BindSpec {
     pub keys: String,
     pub action: String,
     pub args: toml::Table,
-    /// Only active when these hold, e.g. `{ pane_kind = "agent" }`.
+    /// Only active when these hold, e.g. `{ pane_kind = "run" }`.
     pub when: toml::Table,
     pub desc: Option<String>,
 }
@@ -1071,8 +1252,9 @@ mod tests {
     fn an_empty_config_is_valid_and_fully_defaulted() {
         let c: Config = toml::from_str("").expect("an empty config must parse");
         assert_eq!(c, Config::default());
+        assert_eq!(c.schema_version, SCHEMA_VERSION);
         assert_eq!(c.ui.mouse, MouseMode::Passthrough);
-        assert_eq!(c.monitor.idle_after.0, 2500);
+        assert_eq!(c.shell.stdin_grace.0, 10_000);
         assert_eq!(c.keymap.mode_switch, "<C-Space>");
         assert!(c.keymap.prefix.is_empty(), "the prefix layer must be off by default");
     }
@@ -1081,13 +1263,15 @@ mod tests {
     #[test]
     fn safety_defaults_are_conservative() {
         let c = Config::default();
-        assert!(!c.cache.autogc, "cache GC must be opt-in");
-        assert!(!c.cache.allow_unsafe_share, "hardlink and symlink sharing must be opt-in");
+        assert_eq!(c.sandbox.profile, SandboxProfile::Bubblewrap, "a run is sandboxed by default");
+        assert!(!c.sandbox.network, "a model with a shell and a network is a different risk");
         assert!(c.worktree.prune_requires_confirm);
         assert!(!c.worktree.include_adopted_in_prune, "adopted worktrees are never auto-pruned");
         assert!(!c.worktree.delete_branch_on_remove, "removing a worktree must not delete a branch");
         assert!(c.daemon.idle_shutdown.is_never(), "the daemon must outlive clients by default");
         assert_eq!(c.daemon.on_exit, DaemonExitPolicy::Keep);
+        assert!(!c.run.max_wall.is_never(), "an unbounded run is an unbounded bill");
+        assert!(c.run.max_tokens > 0);
     }
 
     #[test]
@@ -1096,125 +1280,338 @@ mod tests {
         assert!(err.to_string().contains("muose") || err.to_string().contains("unknown"));
     }
 
+    /// The whole point of the rework: a config written for the old world must
+    /// not quietly half-apply.
     #[test]
-    fn a_full_harness_spec_parses() {
-        let spec: HarnessSpec = toml::from_str(
-            r#"
-display = "Claude Code"
-command = "claude"
-args = ["${extra_args}"]
-cwd_policy = "worktree"
-kill_signal = "SIGINT"
-kill_grace = "3s"
-
-[mcp]
-wants = ["tag:default"]
-required = ["fs"]
-
-[[mcp.render]]
-name = "config_json"
-template = '{ "mcpServers": { ${servers} } }'
-server_stdio = '"${name}": {"command": ${command|json}}'
-separator = ","
-
-[[mcp.deliver]]
-render = "config_json"
-kind = "file"
-path = "${run_dir}/mcp.json"
-announce = { kind = "flag", flag = "--mcp-config", value = "${path}" }
-
-[state]
-idle_after = "2.5s"
-scan_tail_lines = 40
-
-[[state.rule]]
-name = "approval"
-priority = 200
-state = "awaiting_input"
-when_regex = "\\(y/n\\)"
-urgency = "high"
-
-[exit]
-success_codes = [0]
-abort_codes = [130]
-hold_pane = "on_failure"
-
-[input]
-reserve = ["<S-Tab>", "<C-r>"]
-"#,
-        )
-        .expect("the worked example must parse");
-
-        assert_eq!(spec.command, "claude");
-        assert_eq!(spec.state.idle_after, Some(Millis(2500)));
-        assert_eq!(spec.state.rule.len(), 1);
-        assert_eq!(spec.state.rule[0].state, TaskState::AwaitingInput);
-        assert_eq!(spec.state.rule[0].urgency, artm_core::Urgency::High);
-        assert!(spec.state.rule[0].enabled, "rules are enabled unless disabled");
-        assert_eq!(spec.mcp.deliver.len(), 1);
-        assert!(matches!(spec.mcp.deliver[0].kind, DeliverKind::File { .. }));
-        assert!(matches!(spec.mcp.deliver[0].announce, Announce::Flag { .. }));
-        assert_eq!(spec.exit.hold_pane, HoldPane::OnFailure);
-        assert_eq!(spec.input.reserve.len(), 2);
-    }
-
-    #[test]
-    fn every_deliver_kind_parses() {
-        for (text, check) in [
-            (r#"kind = "env"
-name = "X""#, "env"),
-            (r#"kind = "flag"
-flag = "--mcp""#, "flag"),
-            (r#"kind = "flag_per_server"
-flag = "--mcp""#, "flag_per_server"),
-            (r#"kind = "stdin""#, "stdin"),
-            (r#"kind = "file"
-path = "/tmp/x""#, "file"),
+    fn a_pre_pivot_section_is_no_longer_a_key_this_build_accepts() {
+        for text in [
+            "[harness.claude]\ncommand = \"claude\"\n",
+            "[[cache.rule]]\nclass = \"target\"\n",
+            "[mcp]\nmax_restarts = 1\n",
+            "[monitor]\nidle_after = \"2s\"\n",
         ] {
-            let d: DeliverSpec = toml::from_str(text)
-                .unwrap_or_else(|e| panic!("{check} should parse: {e}"));
-            let _ = d;
+            assert!(
+                toml::from_str::<Config>(text).is_err(),
+                "{text:?} describes code that no longer exists and must be refused"
+            );
         }
     }
 
+    // ------------------------------------------------------------ provider
+
     #[test]
-    fn mcp_server_specs_are_validated_against_their_transport() {
-        let stdio: McpServerSpec =
-            toml::from_str("transport = \"stdio\"\ncommand = \"npx\"\n").unwrap();
-        assert!(stdio.validate("fs").is_ok());
+    fn a_full_provider_block_parses() {
+        let p: ProviderConfig = toml::from_str(
+            r#"
+kind = "anthropic"
+model = "claude-opus-5-5"
+max_tokens = 4096
+temperature = 0.2
 
-        let bad: McpServerSpec = toml::from_str("transport = \"stdio\"\n").unwrap();
-        assert!(bad.validate("fs").unwrap_err().contains("needs a command"));
+[credential]
+kind = "env"
+var = "ANTHROPIC_API_KEY"
 
-        let http: McpServerSpec =
-            toml::from_str("transport = \"http\"\nurl = \"http://localhost:1\"\n").unwrap();
-        assert!(http.validate("db").is_ok());
+[system_prompt]
+kind = "append"
+text = "This repository is a cargo workspace."
 
-        let bad_http: McpServerSpec = toml::from_str("transport = \"http\"\n").unwrap();
-        assert!(bad_http.validate("db").unwrap_err().contains("needs a url"));
-
-        let unknown: McpServerSpec = toml::from_str("transport = \"carrier-pigeon\"\n").unwrap();
-        assert!(unknown.validate("x").unwrap_err().contains("unknown transport"));
+[retry]
+max_attempts = 6
+initial_backoff = "250ms"
+request_timeout = "90s"
+"#,
+        )
+        .expect("the worked example must parse");
+        assert_eq!(p.model, "claude-opus-5-5");
+        assert_eq!(p.credential, CredentialSource::Env { var: "ANTHROPIC_API_KEY".into() });
+        assert_eq!(p.retry.max_attempts, 6);
+        assert_eq!(p.retry.request_timeout.0, 90_000);
+        p.validate().expect("valid");
+        assert!(p.warnings().is_empty(), "a current model should not warn");
     }
 
+    /// The structural half of the credential rule: there is no variant that
+    /// holds a secret, so no file — trusted or not — can contain one.
     #[test]
-    fn unsafe_share_strategies_are_identified() {
-        assert!(ShareStrategy::Hardlink.is_unsafe());
-        assert!(ShareStrategy::Symlink { target: "/x".into() }.is_unsafe());
-        assert!(!ShareStrategy::Reflink.is_unsafe());
+    fn a_provider_credential_cannot_be_written_as_a_literal_in_any_config_file() {
+        for text in [
+            r#"kind = "literal"
+value = "sk-ant-secret""#,
+            r#"kind = "env"
+var = "A"
+value = "sk-ant-secret""#,
+            r#"api_key = "sk-ant-secret""#,
+        ] {
+            assert!(
+                toml::from_str::<CredentialSource>(text).is_err(),
+                "a literal secret must be unrepresentable, not merely discouraged: {text:?}"
+            );
+        }
         assert!(
-            !ShareStrategy::EnvRedirect { var: "CARGO_TARGET_DIR".into(), store: "s".into() }
-                .is_unsafe(),
-            "env redirection is the safe default strategy"
+            toml::from_str::<ProviderConfig>("api_key = \"sk-ant-secret\"\n").is_err(),
+            "nor may it hide at the provider level"
         );
     }
 
     #[test]
-    fn passthrough_defaults_protect_the_keys_agent_clis_own() {
+    fn every_credential_source_names_where_it_reads_from_and_never_the_secret() {
+        for (text, needle) in [
+            (r#"kind = "env"
+var = "ANTHROPIC_API_KEY""#, "ANTHROPIC_API_KEY"),
+            (r#"kind = "file"
+path = "/home/u/.secrets/anthropic""#, ".secrets/anthropic"),
+            (r#"kind = "command"
+run = ["pass", "show", "anthropic"]"#, "pass"),
+        ] {
+            let c: CredentialSource = toml::from_str(text).expect("should parse");
+            assert!(c.describe().contains(needle), "{}", c.describe());
+            c.validate().expect("valid");
+        }
+    }
+
+    #[test]
+    fn an_empty_credential_reference_is_refused_rather_than_resolved_to_nothing() {
+        assert!(CredentialSource::Env { var: String::new() }.validate().is_err());
+        assert!(CredentialSource::Command { run: Vec::new() }.validate().is_err());
+    }
+
+    #[test]
+    fn an_unknown_model_is_a_warning_because_the_provider_outlives_this_list() {
+        let p = ProviderConfig { model: "claude-opus-9-9".into(), ..ProviderConfig::default() };
+        p.validate().expect("an unrecognised model is not a load failure");
+        let w = p.warnings();
+        assert_eq!(w.len(), 1, "{w:?}");
+        assert!(w[0].contains("claude-opus-5-5"), "the message must name what it does know: {w:?}");
+    }
+
+    #[test]
+    fn a_nonsensical_provider_block_is_refused_naming_the_key() {
+        let cases = [
+            ProviderConfig { model: "  ".into(), ..ProviderConfig::default() },
+            ProviderConfig { max_tokens: 0, ..ProviderConfig::default() },
+            ProviderConfig { temperature: 9.0, ..ProviderConfig::default() },
+            ProviderConfig {
+                kind: ProviderKind::OpenAiCompatible,
+                base_url: None,
+                ..ProviderConfig::default()
+            },
+        ];
+        for c in cases {
+            let e = c.validate().expect_err("should be refused");
+            assert!(e.starts_with("provider."), "the message must name the key: {e}");
+        }
+    }
+
+    // ------------------------------------------------------------ sandbox
+
+    #[test]
+    fn a_full_sandbox_block_parses() {
+        let s: SandboxConfig = toml::from_str(
+            r#"
+profile = "bubblewrap"
+network = false
+bind_ro = ["/usr/share/zoneinfo"]
+bind_rw = ["/var/tmp/shared-target"]
+mask = ["/home/u/.cargo/credentials.toml"]
+env_allow = ["PATH", "HOME", "TERM"]
+env_set = { CARGO_TERM_COLOR = "never" }
+"#,
+        )
+        .expect("the worked example must parse");
+        assert_eq!(s.profile, SandboxProfile::Bubblewrap);
+        assert_eq!(s.bind_rw, vec!["/var/tmp/shared-target".to_owned()]);
+        assert_eq!(s.env_set["CARGO_TERM_COLOR"], "never");
+        s.validate().expect("valid");
+    }
+
+    #[test]
+    fn a_sandbox_bind_that_would_expose_the_home_directory_is_refused() {
+        for path in ["~", "$HOME", "${HOME}", "/home/fey", "/home/fey/", "/", "/root"] {
+            assert_eq!(
+                forbidden_bind(path),
+                Some("sandbox.bind.home_or_root"),
+                "{path:?} is the whole home directory"
+            );
+        }
+        let s = SandboxConfig { bind_rw: vec!["$HOME".into()], ..SandboxConfig::default() };
+        let e = s.validate().expect_err("refused");
+        assert!(e.contains("bind_rw"), "{e}");
+        assert!(e.contains("sandbox.bind.home_or_root"), "a refusal names its rule: {e}");
+    }
+
+    #[test]
+    fn a_sandbox_bind_that_would_expose_a_credential_path_is_refused() {
+        for path in [
+            "~/.ssh",
+            "$HOME/.ssh/id_ed25519",
+            "/home/fey/.aws/credentials",
+            "/home/fey/.gnupg",
+            "~/.config/gh",
+            "~/.config/artm",
+            "~/.local/state/artm",
+            "/home/fey/.netrc",
+        ] {
+            assert_eq!(
+                forbidden_bind(path),
+                Some("sandbox.bind.credential_path"),
+                "{path:?} is a credential path"
+            );
+        }
+    }
+
+    #[test]
+    fn an_ordinary_sandbox_bind_is_allowed() {
+        for path in [
+            "/usr/share/zoneinfo",
+            "/var/tmp/shared-target",
+            "${worktree}",
+            "/home/fey/src/project",
+            "/nix/store",
+        ] {
+            assert_eq!(forbidden_bind(path), None, "{path:?} is harmless");
+        }
+    }
+
+    #[test]
+    fn every_offending_bind_is_reported_at_once_rather_than_one_per_load() {
+        let s = SandboxConfig {
+            bind_ro: vec!["~/.ssh".into()],
+            bind_rw: vec!["$HOME".into(), "/home/fey/.aws".into()],
+            ..SandboxConfig::default()
+        };
+        let e = s.validate().expect_err("refused");
+        assert_eq!(e.matches("refused by").count(), 3, "all three, not just the first: {e}");
+    }
+
+    #[test]
+    fn turning_the_sandbox_off_warns_in_plain_language() {
+        let s = SandboxConfig { profile: SandboxProfile::None, ..SandboxConfig::default() };
+        let w = s.warnings();
+        assert!(w.iter().any(|m| m.contains("whole machine")), "{w:?}");
+        let s = SandboxConfig { network: true, ..SandboxConfig::default() };
+        assert!(s.warnings().iter().any(|m| m.contains("network")));
+    }
+
+    // ------------------------------------------------------------ shell / run
+
+    #[test]
+    fn a_full_shell_block_parses() {
+        let s: ShellConfig = toml::from_str(
+            r#"
+turn_deadline = "5m"
+stdin_grace = "8s"
+interrupt_max = "term"
+
+[budget]
+head_bytes = "8KiB"
+tail_bytes = "32KiB"
+max_lines = 800
+
+[jobs]
+max_detached = 2
+max_lifetime = "10m"
+
+[lease]
+human_may_take = true
+idle_release = "2m"
+"#,
+        )
+        .expect("the worked example must parse");
+        assert_eq!(s.turn_deadline.0, 300_000);
+        assert_eq!(s.interrupt_max, InterruptMax::Term);
+        assert_eq!(s.budget.tail_bytes.0, 32 * 1024);
+        assert_eq!(s.jobs.max_detached, 2);
+        assert_eq!(s.lease.idle_release.0, 120_000);
+        s.validate().expect("valid");
+    }
+
+    #[test]
+    fn the_default_budget_is_tail_weighted_because_the_failure_is_at_the_end() {
+        let b = BudgetConfig::default();
+        assert_eq!(b.tail_bytes.0, b.head_bytes.0 * 3);
+        b.validate().expect("the default budget is valid");
+    }
+
+    #[test]
+    fn a_budget_that_shows_the_model_nothing_is_refused() {
+        let b = BudgetConfig { head_bytes: Bytes(0), tail_bytes: Bytes(0), ..Default::default() };
+        assert!(b.validate().is_err());
+        let b = BudgetConfig { max_lines: 2, ..Default::default() };
+        assert!(b.validate().unwrap_err().contains("max_lines"));
+    }
+
+    #[test]
+    fn the_interrupt_ladder_stops_at_kill_by_default_and_can_be_capped_lower() {
+        assert_eq!(InterruptMax::default(), InterruptMax::Kill);
+        assert!(InterruptMax::Int < InterruptMax::Quit);
+        assert!(InterruptMax::Quit < InterruptMax::Term);
+        assert!(InterruptMax::Term < InterruptMax::Kill);
+    }
+
+    #[test]
+    fn a_fixed_working_directory_without_a_path_is_refused() {
+        let r = RunConfig { cwd: CwdPolicy::Fixed, cwd_fixed: None, ..RunConfig::default() };
+        assert!(r.validate().unwrap_err().contains("cwd_fixed"));
+        let r = RunConfig {
+            cwd: CwdPolicy::Fixed,
+            cwd_fixed: Some("/srv/build".into()),
+            ..RunConfig::default()
+        };
+        r.validate().expect("valid with a path");
+    }
+
+    #[test]
+    fn a_run_with_no_ceiling_at_all_is_refused_rather_than_looping_forever() {
+        for r in [
+            RunConfig { max_concurrent: 0, ..RunConfig::default() },
+            RunConfig { max_turns: 0, ..RunConfig::default() },
+            RunConfig { max_tokens: 0, ..RunConfig::default() },
+        ] {
+            assert!(r.validate().unwrap_err().starts_with("run."));
+        }
+        let r = RunConfig { max_wall: Millis::NEVER, ..RunConfig::default() };
+        assert!(r.warnings().iter().any(|w| w.contains("never")), "and \"never\" at least warns");
+    }
+
+    // ------------------------------------------------------------ hooks
+
+    #[test]
+    fn a_hook_on_a_point_artm_never_reaches_fails_at_load_time_naming_the_points() {
+        let h = HookSpec {
+            on: "run.pre_spawn".into(),
+            run: vec!["true".into()],
+            ..HookSpec::default()
+        };
+        let e = h.validate().expect_err("an inert hook is worse than a refused one");
+        assert!(e.contains("run.pre_spawn"), "{e}");
+        assert!(e.contains("worktree.post_create"), "the message must list what it knows: {e}");
+    }
+
+    #[test]
+    fn a_hook_with_no_command_is_refused() {
+        let h = HookSpec { on: "run.pre_start".into(), ..HookSpec::default() };
+        assert!(h.validate().unwrap_err().contains("no command"));
+    }
+
+    #[test]
+    fn every_hook_point_is_namespaced_so_the_owner_of_each_is_obvious() {
+        for point in HOOK_POINTS {
+            let (ns, rest) = point.split_once('.').expect("every point is <subject>.<moment>");
+            assert!(
+                ["run", "worktree", "session", "daemon"].contains(&ns),
+                "{point} has no owner"
+            );
+            assert!(!rest.is_empty());
+        }
+    }
+
+    #[test]
+    fn passthrough_defaults_protect_the_keys_a_pane_program_owns() {
         let p = PassthroughConfig::default();
         for key in ["<Esc>", "<C-c>", "<S-Tab>", "<C-r>"] {
             assert!(p.always.contains(&key.to_owned()), "{key} must never be stolen in insert mode");
         }
-        assert!(p.respect_harness_reserve);
+        assert!(p.respect_pane_reserve);
     }
 }

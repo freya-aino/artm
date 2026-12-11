@@ -1,0 +1,48 @@
+# An example project layer, committed by a repository: `<repo>/.artm/config.toml`.
+#
+# This is the untrusted layer. artm ignores it entirely until a human runs
+# `artm trust`, and the approval is bound to this file's content — editing it
+# re-prompts. Even once trusted, artm strips every key that could cause a
+# command to run unless `artm trust --allow-exec` was granted for this path
+# specifically.
+#
+# So a repository should only put things here that are *preferences about
+# itself*: how long its build takes, how much of its output is worth reading,
+# how its worktrees are named. Everything a repository might *want* to set —
+# the model, the credential source, the sandbox, a shell rc file, `PATH` — is
+# gated, and a config that sets them is a config whose owner gets a warning
+# listing what was dropped.
+#
+# artm-config's test suite checks that this file survives the trust gate
+# untouched (`the_example_project_layer_sets_nothing_that_needs_exec`), which is
+# what makes it safe to copy.
+
+schema_version = 2
+
+[run]
+# This repository's test suite is slow but bounded, and its agents rarely need
+# more than a few dozen turns to land a change.
+max_turns = 80
+max_wall = "90m"
+# A failing test is information the model should act on, not a reason to stop.
+on_failure = "continue"
+
+[shell]
+# `cargo test --workspace` here takes about four minutes on a cold target
+# directory, so the default ten-minute deadline is generous but the twenty a
+# first-time contributor's machine needs is not.
+turn_deadline = "20m"
+
+[shell.budget]
+# Test output here is long and the failures are at the end.
+head_bytes = "8KiB"
+tail_bytes = "64KiB"
+max_lines = 3000
+
+[worktree]
+default_from = "origin/main"
+# This repository's branches are `area/topic`, which slugs to `area-topic`.
+path_template = "${worktree_root}/${workspace_name}/${branch_slug}"
+
+[ui]
+pane_title = "{index}:{title}{state}"

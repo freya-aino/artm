@@ -443,3 +443,83 @@ fn a_client_that_disappears_does_not_take_its_session_with_it() {
         std::thread::sleep(Duration::from_millis(20));
     }
 }
+
+/// `artm dash`, end to end: a subscription that is never answered, a stream
+/// that is, and a shutdown that ends it.
+///
+/// This is the test v0.1.0 did not have. `dash` was routed through the
+/// request-and-reply path, so it blocked on a reply to `Subscribe` that the
+/// daemon is right never to send, and nothing noticed: the client's own suite
+/// drove the roster from events handed to it directly, never from a socket.
+/// So the assertion is about the *shape* — the watcher hears events it was
+/// sent no reply for, and reports the closing socket as a shutdown rather than
+/// as a protocol error.
+#[test]
+fn dash_streams_events_it_was_never_sent_a_reply_for() {
+    let h = Harness::start();
+
+    // The watcher runs the way a real one does: its own connection, no read
+    // timeout, blocking until the daemon has something to say. It also creates
+    // the session itself, which is what makes the test deterministic — the
+    // daemon processes one connection's messages in order, so the subscription
+    // is registered before the event it must not miss. Across two connections
+    // there is no such guarantee.
+    let runtime = h.runtime.clone();
+    let watcher = std::thread::spawn(move || -> Vec<String> {
+        let stream = artm::transport::connect(&runtime, "e2e").expect("connect");
+        let mut client = Client::new(stream, AnyCodec::default());
+        client.handshake(Features::client_default()).expect("handshake");
+        client.subscribe(Subscription::default()).expect("subscribe");
+        // Sent without waiting for the reply, which arrives on the same stream
+        // and is one of the messages `stream_events` is supposed to ignore
+        // rather than treat as a protocol error.
+        client
+            .request(&ClientMsg::CreateSession {
+                name: Some("watched".into()),
+                cwd: Some("/tmp".into()),
+                size: Size::new(80, 24),
+                branch: None,
+                from_ref: None,
+            })
+            .expect("create");
+        let (mut out, captured) = artm::Output::buffer();
+        // Ends on the hangup `kill-server` causes, which is how a user's
+        // `artm dash` ends too.
+        artm::dash::stream_events(&mut out, &mut client, artm::Watcher::new())
+            .expect("the stream must not fail");
+        captured.lines()
+    });
+
+    // Stop the daemon once the session the watcher asked for exists, so the
+    // stream has something in it before the socket closes.
+    let mut control = h.client();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let listed = match control.exchange(&ClientMsg::ListSessions).expect("list") {
+            DaemonMsg::SessionList(list) => list.iter().any(|s| s.name == "watched"),
+            other => panic!("{other:?}"),
+        };
+        assert!(Instant::now() < deadline, "the watcher never got its session created");
+        if listed {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // `Subscription::default` coalesces for 100ms, so the event exists before
+    // it has been sent. Shutting down inside that window drops it — which is a
+    // real property of the daemon and not what this test is about — so give the
+    // batch three windows to go out.
+    std::thread::sleep(Duration::from_millis(300));
+    let _ = control.exchange(&ClientMsg::KillServer);
+
+    let lines = watcher.join().expect("the watcher thread");
+    assert!(
+        lines.iter().any(|l| l == "session watched created"),
+        "the stream never reported the session: {lines:?}"
+    );
+    assert_eq!(
+        lines.last().map(String::as_str),
+        Some("the daemon stopped"),
+        "a closed socket must be the last word rather than a protocol error: {lines:?}"
+    );
+}

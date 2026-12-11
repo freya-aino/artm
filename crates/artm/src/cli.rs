@@ -373,7 +373,11 @@ fn daemon_variant(m: &DaemonMsg) -> &'static str {
 /// A timeout and not a block: a daemon that accepts and then says nothing is a
 /// bug, and a client that hangs on it is a bug the user has to diagnose with
 /// `strace`. Ten seconds is far longer than any reply here takes.
-const REPLY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+///
+/// It applies to a *reply*, which is the one thing `Subscribe` never gets, so
+/// [`crate::dash`] clears it before the stream starts. Public for that reason
+/// and no other.
+pub const REPLY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// Resolve a session *name* to the id the wire carries.
 ///
@@ -411,8 +415,23 @@ pub fn resolve_session<D: crate::transport::Duplex>(
 ///
 /// Connect, handshake, one request, one reply, rendered. The verbs that need
 /// more than one round trip are not here: `attach` owns a terminal and lives in
-/// `main.rs`, and `dash` is a stream rather than a reply.
+/// `main.rs`, and `dash` is a stream rather than a reply, served by
+/// [`crate::dash::watch`].
+///
+/// `dash` is refused by name rather than left to fall through. Until v0.1.1 it
+/// did fall through, and the failure was instructive: `request` happily built
+/// its `Subscribe`, the daemon recorded the subscription and — correctly —
+/// sent no reply, and this function blocked for [`REPLY_TIMEOUT`] before
+/// reporting that the daemon had said nothing. Every part of that was working
+/// as written, which is why the guard is explicit here instead of being a
+/// comment about where `dash` is supposed to go.
 pub fn run_remote(out: &mut Output, cli: &Cli) -> Result<()> {
+    if matches!(cli.command, Verb::Dash) {
+        return Err(Error::Unsupported(
+            "`artm dash` is a stream, not a request and a reply; it is served by dash::watch"
+                .to_owned(),
+        ));
+    }
     let paths = artm_config::Paths::from_env();
     // The socket is named for the *daemon*, which is `--session` on artmd and
     // defaults to the same constant on both sides.

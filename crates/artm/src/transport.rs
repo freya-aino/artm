@@ -1,10 +1,10 @@
 //! The byte channel under the protocol, and an in-process peer to test it on.
 //!
-//! There is no daemon. `artmd` is `fn main() {}`, and will be built by someone
-//! else. A client written against a live socket would therefore have been
-//! written against nothing at all, so this crate is written against
-//! [`Duplex`] — a blocking byte channel — and the real socket is one
-//! implementation of it.
+//! Written before there was a daemon to connect to, which is why nothing here
+//! names a socket: the protocol is written against [`Duplex`] — a blocking
+//! byte channel — and the real `UnixStream` is one implementation of it. The
+//! daemon exists now, and the seam earned its keep rather than being retired
+//! with it.
 //!
 //! The other implementation is [`loopback`], and it is deliberately a little
 //! hostile. A read with nothing buffered returns [`Error::WouldBlock`] rather
@@ -217,6 +217,17 @@ impl<D: Duplex> Connection<D> {
 
     pub fn into_inner(self) -> D {
         self.duplex
+    }
+
+    /// The channel underneath, for the socket options a caller owns.
+    ///
+    /// A shared reference, which is enough for `set_read_timeout` and not
+    /// enough to read or write: framing and sequence live in this type, and a
+    /// caller that got bytes out from under them would corrupt the stream
+    /// rather than fail. `artm dash` is the one user — it clears the reply
+    /// timeout before a subscription that has no reply.
+    pub const fn channel(&self) -> &D {
+        &self.duplex
     }
 
     /// Encode, queue and flush one frame.

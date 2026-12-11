@@ -42,12 +42,14 @@ fn main() -> ExitCode {
         }
     };
 
-    // Three routes, and the split is `cli::needs_daemon` plus the one verb
-    // that owns a terminal. `dash` is a daemon verb that is also a stream
-    // rather than a reply, so it is not a `run_remote` either; it is refused
-    // by name there.
+    // Four routes. `cli::needs_daemon` makes the first cut; the two verbs
+    // that are not one request and one reply are named before it, because
+    // what distinguishes them is their *shape* rather than whether they need
+    // a socket. `attach` owns the terminal; `dash` subscribes and then reads
+    // a stream that has no reply to wait for.
     let result = match &cli.command {
         Verb::Attach { .. } => attach(&cli),
+        Verb::Dash => artm::dash::watch(&mut out, &cli),
         v if artm::cli::needs_daemon(v) => artm::cli::run_remote(&mut out, &cli),
         _ => artm::cli::run_local(&mut out, &cli),
     };
@@ -69,10 +71,11 @@ fn main() -> ExitCode {
 
 /// Attach: the one path that owns the terminal.
 ///
-/// It stops at the connection, because there is nothing to connect to. The
-/// error that comes back from [`artm::transport::connect`] already says both
-/// things it could mean, which is more useful than a placeholder that pretends
-/// to have tried.
+/// It stops at the connection, because the loop that would use it is not
+/// written. The connection is still made rather than skipped: a user who runs
+/// `artm attach` with no daemon should hear *that* first, and
+/// [`artm::transport::connect`]'s error already says both things it could
+/// mean.
 fn attach(cli: &Cli) -> artm_core::Result<()> {
     // The tty check comes first, before anything is claimed, so running `artm
     // attach` from a pipe gets a sentence instead of a half-initialised client.
@@ -94,10 +97,10 @@ fn attach(cli: &Cli) -> artm_core::Result<()> {
     let _permission = artm_term::RealTerminal::claim_from_main();
     let _ = (stream, caps);
     Err(artm_core::Error::Unsupported(
-        "the attach loop is not wired to a daemon: artmd is still `fn main() {}`, so no \
-         session exists to attach to. The client half — handshake, delta application, \
-         compositing, input routing — is implemented and tested against an in-process peer; \
-         see crates/artm/README.md."
+        "the attach loop is not written: this connected to the daemon and stopped there. \
+         The client half — handshake, delta application, compositing, input routing — is \
+         implemented and tested, but nothing drives it off one poll yet. `artm ls` and \
+         `artm dash` report run state meanwhile; see crates/artm/README.md."
             .into(),
     ))
 }

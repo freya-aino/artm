@@ -214,10 +214,23 @@ impl Compositor {
                 // changed, allowing a short run of matching cells in the middle
                 // rather than paying for a cursor move to skip them.
                 let start = col;
+                // `end` is one past the last cell *known to differ*, so it can
+                // never retreat to `start` and `col` below always advances.
+                //
+                // The previous form walked one cursor forward and subtracted the
+                // trailing run of matches at the end. When a changed cell is
+                // followed by four equal ones -- the commonest case there is, a
+                // single edit on an otherwise blank row -- that subtraction
+                // landed exactly on `start`, `col` never moved, and the loop ran
+                // forever pushing two ops per turn. It was not a hang: it was
+                // unbounded allocation, and on a machine with systemd-oomd and no
+                // swap the kernel took the whole cgroup, which is the terminal
+                // session that started the test. See README.md.
                 let mut end = col + 1;
+                let mut probe = col + 1;
                 let mut same = 0usize;
-                while end < back.len() {
-                    if back.get(end) == front.get(end) {
+                while probe < back.len() {
+                    if back.get(probe) == front.get(probe) {
                         same += 1;
                         // Three cells is roughly where a `ESC[{};{}H` stops being
                         // cheaper than just overwriting.
@@ -226,10 +239,11 @@ impl Compositor {
                         }
                     } else {
                         same = 0;
+                        end = probe + 1;
                     }
-                    end += 1;
+                    probe += 1;
                 }
-                let end = end - same;
+                debug_assert!(end > start, "the span must advance past `start`");
 
                 let Ok(start_col) = u16::try_from(start) else { break };
                 ops.push(RenderOp::MoveTo(Pos::new(start_col, row)));

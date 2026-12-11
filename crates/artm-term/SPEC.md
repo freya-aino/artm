@@ -9,8 +9,11 @@ Everything the client does to the user's actual terminal: take it into raw mode
 and give it back, decode what the user typed, compose panes into a screen, diff
 that against what is on screen, and write bytes.
 
-This crate relaxes `unsafe_code` to `allow` for one site: the panic-hook tty
-restore path in `tty.rs`. `undocumented_unsafe_blocks` is `deny`.
+This crate relaxes `unsafe_code` to `allow`, historically for one site: the
+panic-hook tty restore path in `tty.rs`, which borrowed a raw descriptor number.
+That site is gone — the hook now reaches its terminal through a
+`Weak<OwnedFd>` — so the crate contains no `unsafe` and the relaxation is
+currently unused. `undocumented_unsafe_blocks` remains `deny`.
 
 ## Insert mode forwards bytes untouched
 
@@ -107,6 +110,25 @@ undone **while still in raw mode**, so output processing cannot mangle them.
 > under test, the developer's own terminal. This was a real bug; see
 > `the_leave_sequences_are_written_to_the_owned_fd_not_stdout`.
 
+> **Normative.** The panic hook reaches the terminal through an **owned handle
+> it can prove is still alive**, never through a file-descriptor number. The
+> registration holds a `Weak<OwnedFd>` whose only strong reference is the guard;
+> the hook acts if and only if the upgrade succeeds. A descriptor number is not
+> an identity — closing one returns it to the kernel's free list, and the next
+> `open` in the process takes it over — so a hook that remembered a number could
+> write escape sequences and call `tcsetattr` on an unrelated file, the real
+> terminal included. A dropped `TtyGuard` must make that impossible, not
+> unlikely. Each registration also carries a generation number, so an older
+> guard's `Drop` cannot disarm a newer guard's restore.
+
+> **Normative.** Raw mode on the process's **real** controlling terminal is
+> opt-in and checked. `enter_stdin` takes a `RealTerminal` witness, whose only
+> constructor is `#[cfg(not(test))]` so this crate's tests cannot reach it, and
+> then verifies the claim: stdin must be a terminal and must be the same device
+> as `/dev/tty`. A redirected stdin, a pty fixture or another session's terminal
+> is refused with `Error::Unsupported` rather than put into raw mode and handed
+> back later by somebody else's `Drop`.
+
 `enter_raw` refuses a non-terminal fd with a useful message, which is how
 `artm attach` discovers it is being run from a pipe instead of producing an
 unusable session. A zero size falls back to something usable.
@@ -125,6 +147,9 @@ unusable session. A zero size falls back to something usable.
   accounting of its own, though the grid does.
 - `tracing` is declared and unused.
 - **The test binary has twice killed the controlling session**, under `setsid`
-  with every fd redirected away from the terminal. Until that is understood, the
-  crate's tests must not be run from an agent session; see
-  [AGENT.md](../../AGENT.md).
+  with every fd redirected away from the terminal. The raw-descriptor panic hook
+  that was the prime suspect is now fixed, but the fix is unconfirmed: the hook
+  only fires on a panic and neither killed run reported one. Until someone runs
+  the suite in a terminal they are willing to lose, the crate's tests must not be
+  run from an agent session; see [AGENT.md](../../AGENT.md) and the audit in
+  [README.md](README.md#the-killed-test-runs-what-the-source-says).

@@ -1391,7 +1391,8 @@ mod tests {
     /// panes are not this terminal, so there is no feedback edge to close.
     #[test]
     fn attaching_to_a_different_session_from_inside_a_pane_keeps_working() {
-        assert_eq!(nesting_refusal(Some("review"), Some("work")), None);    }
+        assert_eq!(nesting_refusal(Some("review"), Some("work")), None);
+    }
 
     /// Typing the name of a multiplexer must open something.
     #[test]

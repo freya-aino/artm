@@ -25,16 +25,28 @@
 # setting on and re-running is all it takes -- `release/next` is created on the
 # first attempt and reused afterwards.
 #
-# Two further consequences worth knowing before reading the file:
+# Three further consequences worth knowing before reading the file:
 #
-# 1. NOTHING HERE WRITES TO THE REPOSITORY except to create `release/next` the
-#    first time. No version bumps, no changelog commits, no bot-authored
-#    edits to the tree. The version is a human one-line change in an ordinary
-#    pull request to `main`, which is also the thing that decides what the next
-#    tag is called. A release train that rewrites your tree is a release train
-#    you have to review.
+# 1. NOTHING IN *THIS* FILE WRITES TO THE REPOSITORY except to create
+#    `release/next` the first time. No version bumps, no changelog commits, no
+#    bot-authored edits to the tree. The one bot commit in the train is made by
+#    `release.yml` *after* a release is published: it writes the next version
+#    to `main` so that tagging needs no human input. Nothing is ever rewritten
+#    -- `main` only gains a commit, once per release, and `Cargo.toml` remains
+#    the source of truth for the tag, so a hand edit to it still wins.
 #
-# 2. THE RELEASE PULL REQUEST HAS NO CHECKS, and that is expected. GitHub
+# 2. THE TITLE FOLLOWS THE VERSION, AND SAYS SO WHEN THE VERSION IS STALE.
+#    Because the version is a human change, `main` can accumulate commits
+#    while `Cargo.toml` still names a version that has already been tagged.
+#    Merging then fails in `release.yml`, which will not move a tag. So this
+#    job re-titles the standing pull request on every push, and titles it
+#    `Release blocked -- bump the version` when the tag already exists, which
+#    puts the discovery before the merge rather than after it. Now that
+#    `release.yml` primes `main` with the next version, that title means the
+#    priming did not happen -- a protected branch, most likely -- and the fix
+#    is the one it names: bump `Cargo.toml` by hand.
+#
+# 3. THE RELEASE PULL REQUEST HAS NO CHECKS, and that is expected. GitHub
 #    deliberately does not trigger workflows for events raised by
 #    `GITHUB_TOKEN`, so `ci.yml` does not run on a pull request opened here.
 #    Every commit in it already passed `ci.yml` on its way into `main`, and
@@ -88,19 +100,41 @@ jobs:
             exit 0
           fi
 
-          if [ -n "$(gh pr list --base release/next --head main --state open --json number --jq '.[].number')" ]; then
-            echo "the release PR is open and accumulating ($ahead commits)"
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          [ -n "$version" ] || { echo "::error::no workspace.package.version in Cargo.toml"; exit 1; }
+
+          # The one thing this job knows that a title alone cannot say: whether
+          # the version it is about to advertise has already been released.
+          # `release.yml` refuses to move an existing tag, so a pull request
+          # titled after a published version is one that cannot merge -- and
+          # without this it would say so only after somebody merged it. Say it
+          # in the title, which is read beforehand.
+          if git rev-parse -q --verify "refs/tags/v$version" >/dev/null; then
+            echo "::warning::v$version is already tagged; this needs a version bump on main before it can merge"
+            title="Release blocked -- bump the version (v$version is already tagged)"
+            lede="**This cannot merge as it stands.** \`v$version\` is already tagged, and \`release.yml\` will refuse to move an existing tag, so merging this fails the release job without publishing anything. Bump \`workspace.package.version\` in \`Cargo.toml\` in an ordinary pull request to \`main\`; the title here follows the version and corrects itself on the next push."
+          else
+            title="Release v$version"
+            lede="Merging this moves \`main\` into \`release/next\`, which tags **v$version** and publishes the release."
+          fi
+
+          body=$(cat <<EOF
+          $lede
+
+          - Everything that merges into \`main\` from now on joins this pull request automatically. There is nothing to re-run.
+          - The tag name comes from \`workspace.package.version\` in \`Cargo.toml\`, which \`release.yml\` bumps on \`main\` after each release -- a patch unless a commit in the release carries a \`Release-bump: minor\` or \`Release-bump: major\` trailer, or a \`BREAKING CHANGE:\` footer. Edit it by hand to override that. The release job refuses rather than moving a tag that already exists.
+          - This pull request shows no checks on purpose: GitHub does not run workflows for events raised by \`GITHUB_TOKEN\`. Every commit in it passed \`ci.yml\` on its way into \`main\`, and the release job builds the tree again before publishing.
+          EOF
+          )
+
+          # An open pull request otherwise keeps the title it was born with,
+          # which goes stale the moment the version moves. Re-title it on every
+          # push instead of only at creation.
+          number=$(gh pr list --base release/next --head main --state open --json number --jq '.[].number')
+          if [ -n "$number" ]; then
+            echo "the release PR (#$number) is open and accumulating ($ahead commits)"
+            gh pr edit "$number" --title "$title" --body "$body"
             exit 0
           fi
 
-          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
-          gh pr create --base release/next --head main \
-            --title "Release v$version" \
-            --body "$(cat <<EOF
-          Merging this moves \`main\` into \`release/next\`, which tags **v$version** and publishes the release.
-
-          - Everything that merges into \`main\` from now on joins this pull request automatically. There is nothing to re-run.
-          - The tag name comes from \`workspace.package.version\` in \`Cargo.toml\`. If \`v$version\` already exists, bump it in an ordinary pull request to \`main\` first -- the release job refuses rather than moving a tag.
-          - This pull request shows no checks on purpose: GitHub does not run workflows for events raised by \`GITHUB_TOKEN\`. Every commit in it passed \`ci.yml\` on its way into \`main\`, and the release job builds the tree again before publishing.
-          EOF
-          )"
+          gh pr create --base release/next --head main --title "$title" --body "$body"

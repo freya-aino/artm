@@ -2,33 +2,97 @@
 
 Client/daemon wire protocol: messages, framing, codecs and the event envelope.
 
-**Current state: implemented and pinned, but spoken by nobody.** Every type,
-codec and state machine the protocol needs exists and is tested, including
-golden byte-level tests. No daemon or client uses them yet — see
-[artmd](../artmd/SPEC.md) and [artm](../artm/SPEC.md). The protocol's rules and
-reasoning are in [SPEC.md](SPEC.md).
+**Current state: implemented, pinned, post-pivot — and still spoken by nobody.**
+Every type, codec and state machine the protocol needs exists and is tested,
+including golden byte-level tests. No daemon or client uses them yet — see
+[artmd](../artmd/SPEC.md) and [artm](../artm/SPEC.md). That is also what made
+this a cheap moment to delete the pre-pivot vocabulary: see
+[ADR-0022](SPEC.md#adr-0022--prune-the-pre-pivot-vocabulary-now-while-nothing-speaks-it).
+The protocol's rules and reasoning are in [SPEC.md](SPEC.md).
 
 ## What is here
 
 | Module | Contents | Tests |
 |---|---|---|
-| `msg` | `ClientMsg`, `DaemonMsg`, `Features`, `LayoutOp`, `RunAction`, summaries, `ErrorCode` | 4 |
+| `msg` | `ClientMsg`, `DaemonMsg`, `Features`, `LayoutOp`, `RunAction`, summaries, `ErrorCode`, `TURN_PROTOCOL_RESERVED` | 4 |
 | `frame` | `FrameHeader`, `FrameReader`, `FrameWriter`, `FrameFlags`, `FlushState` | 12 |
 | `codec` | `PostcardCodec`, `JsonCodec`, `AnyCodec` | 6 |
 | `handshake` | Negotiation, `socket_path`, `lock_path` | 12 |
-| `event` | `Event`, `Payload`, `Subscription`, `EventFilter`, `TopicSet` | 9 |
-| `tests/golden.rs` | Byte-level encoding pins | 9 |
+| `event` | `Event`, `Payload`, `Reason`, `Subscription`, `EventFilter`, `TopicSet` | 11 |
+| `tests/golden.rs` | Byte-level encoding pins | 32 |
 
-52 tests, all passing. `PROTO_MAJOR = 0`, `PROTO_MINOR = 1`.
+**77 tests, all passing** (was 52 before this pass: 43 unit + 9 golden).
+`PROTO_MAJOR = 0`, `PROTO_MINOR = 1` — deliberately not bumped, because this
+pass was a break and not an addition, and saying otherwise in the one field a
+peer trusts would be a lie. See ADR-0022.
+
+## What was pruned
+
+The pivot (`e4b8176`) stopped artm driving other agents' CLIs and made artm the
+harness. `artm-proto` was not touched by it, so until this pass it still carried
+`RunControl::ReloadRules` for deleted classifier rules, `Restart` for a process
+artm no longer launches, `harness: String` on four messages, a
+`Reason::Rule { name, priority, matched }` describing a regex match,
+`StateFlapping` reporting contradictory rules, and whole `Harness*`, `McpServer*`
+and `Cache*` event families whose owners the pivot deleted and whose config
+sections `artm-config`'s version-2 schema now *refuses*.
+
+All of it is gone, with a variant-by-variant table of what and why in
+[SPEC.md](SPEC.md#adr-0022--prune-the-pre-pivot-vocabulary-now-while-nothing-speaks-it).
+One variant was added: `Reason::FramingLost`, which is the single case
+`artm_core` keeps `TaskState::Unknown` alive for, and which nothing else could
+have explained once `Rule` and `Flapping` went.
+
+Removing a variant from the middle of an enum renumbers every variant after it.
+That is what the golden tests exist to catch, and they caught it; the new bytes
+are recorded rather than the assertions loosened.
 
 ## What the tests pin down
 
-The golden tests are the ones that will keep the protocol honest over time:
-`hello_is_pinned`, `input_is_pinned`, `attach_is_pinned`, `pong_is_pinned`,
-`pane_exit_is_pinned`, `handshake_variants_keep_their_tags`,
-`list_sessions_is_a_single_tag_byte`, `feature_bits_keep_their_values`, and
-`an_unknown_variant_tag_is_an_error_rather_than_being_skipped` — which is the
-postcard consequence the whole feature-gating rule follows from.
+The goldens no longer *sample* the wire format, which was the gap this pass
+closed. Before it, nine goldens covered five whole messages and eight feature
+bits — `RunAction`, `LayoutOp`, `ScrollTarget`, `HelloError`, `ErrorCode`,
+`Codec`, `Reason`, `RunEvent`, `Payload` and `TopicSet` were entirely unpinned,
+and so were the frame header layout and the socket path shape that the root
+`SPEC.md` promises to freeze at 1.0.
+
+Now **every variant tag of every wire enum** is pinned, each list followed by a
+wildcard-free `match` so that adding a variant is a compile error in the golden
+file before it can be a silent wire change anywhere:
+`every_client_msg_variant_keeps_its_tag` (18 variants),
+`every_daemon_msg_variant_keeps_its_tag` (15),
+`every_payload_variant_keeps_its_tag` (19), and the same for `RunAction`,
+`LayoutOp`, `ScrollTarget`, `HelloError`, `ErrorCode`, `Codec`, `Reason` and
+`RunEvent`.
+
+`artm-core`'s four task types are pinned here too —
+`every_task_state_variant_keeps_its_tag`, `every_confidence_variant_keeps_its_tag`,
+`every_outcome_class_variant_keeps_its_tag`, `every_urgency_variant_keeps_its_tag`
+— because this crate is what puts them on a socket, and `artm-core` could
+otherwise renumber them without anything noticing they were wire.
+
+Whole-message encodings, which catch a reordered or retyped *field* as well as a
+renumbered variant: `hello_is_pinned`, `input_is_pinned`, `attach_is_pinned`,
+`spawn_run_is_pinned`, `pong_is_pinned`, `pane_exit_is_pinned`,
+`a_state_change_event_is_pinned`.
+
+Bit values, which are read as a *different capability* rather than as an error
+when renumbered: `feature_bits_keep_their_values`, `topic_bits_keep_their_values`,
+`frame_flag_bits_keep_their_values`, and
+`the_turn_protocols_reserved_bits_are_still_unallocated`.
+
+The other two things the root `SPEC.md` freezes at 1.0, previously unpinned:
+`the_frame_header_layout_is_pinned` and `the_socket_path_shape_is_pinned`.
+
+Negotiation, both halves:
+`a_peer_that_did_not_negotiate_a_bit_is_never_sent_a_message_that_rides_it`
+checks every message against every bit — a peer that withheld a bit is refused
+exactly the messages riding it and no others — while `gated_messages_declare_their_feature`
+and `negotiated_features_are_the_intersection` check the declaration side, and
+`asking_for_a_topic_still_requires_the_events_bit` checks that no arrangement of
+topic bits smuggles an event stream past the feature gating it.
+`an_unknown_variant_tag_is_an_error_rather_than_being_skipped` is the postcard
+consequence the whole rule follows from.
 
 Framing is tested for the conditions a non-blocking socket actually produces:
 `byte_at_a_time_feeding_produces_the_same_frames`,
@@ -50,10 +114,34 @@ Handshake, in check order: `unauthorized_peers_are_refused_before_anything_else_
 
 Events: `state_changes_are_never_droppable`,
 `monitoring_subscription_excludes_frames_and_metrics`,
-`every_payload_maps_to_exactly_one_topic`.
+`every_payload_maps_to_exactly_one_topic`,
+`every_topic_except_frames_is_claimed_by_some_payload`,
+`only_framing_loss_can_explain_an_unknown_state`.
 
 ## Known gaps
 
-- `FrameReader`, `FrameWriter`, `LayoutOp`, `RunAction` and `Subscription` have
-  no consumer outside this crate. The protocol is complete; nothing speaks it.
-- `thiserror` is declared and unused.
+- **Nothing speaks it.** `FrameReader`, `FrameWriter`, `LayoutOp`, `RunAction`
+  and `Subscription` have no consumer outside this crate. The protocol is
+  complete and unused, which is a real gap and not a stylistic one: a protocol
+  nobody has implemented against is a protocol whose awkward parts have not been
+  found yet.
+- **The turn-level messages are deliberately missing.** There is no message for
+  dispatching a turn, reporting a `TurnOutcome`, listing detached jobs or
+  negotiating the shell lease — the vocabulary
+  [artm-shell](../artm-shell/README.md) already has. That is a deferral, not an
+  oversight: those messages depend on the turn-decision type `artm-provider` is
+  still designing and on a run state machine `artm-run` does not have yet, so
+  specifying them now would mean guessing and then rewriting. What is reserved
+  instead is the space — `Features` and `TopicSet` bits 8..=15 — plus a
+  five-step rule for spending it, in
+  [ADR-0023](SPEC.md#adr-0023--reserve-the-turn-protocols-bits-without-designing-its-messages).
+- `SpawnRun` carries no per-run provider or ceiling overrides; those come from
+  the resolved config. Adding them means a new gated variant rather than a new
+  field, because under postcard a new field is as breaking as an inserted
+  variant.
+- `Reason` cannot yet express a state change that came from the *model's*
+  decision rather than from an observation of the shell. Same deferral, same
+  reason: `Reason` is a field rather than a message, so appending to it is a
+  wire break and has to ride a gated turn message.
+- `thiserror` is declared and unused. Removing it needs a `Cargo.lock` edit,
+  which this crate does not own.

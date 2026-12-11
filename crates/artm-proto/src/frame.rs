@@ -375,7 +375,13 @@ mod tests {
 
     #[test]
     fn random_chunk_sizes_produce_the_same_frames() {
-        let payloads: Vec<Vec<u8>> = (0..20).map(|i| vec![i as u8; i * 37]).collect();
+        // `try_from` rather than `as`: the cast lints are on because this
+        // project is full of conversions between terminal coordinates and byte
+        // counts, and a test that silences one is a test that would not notice
+        // the day somebody widens the range past 255.
+        let payloads: Vec<Vec<u8>> = (0..20usize)
+            .map(|i| vec![u8::try_from(i).expect("0..20 fits in a u8"); i * 37])
+            .collect();
         let mut wire = Vec::new();
         for p in &payloads {
             wire.extend_from_slice(&frame(p));

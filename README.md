@@ -215,12 +215,12 @@ worth less than one that names a real defect on the day it lands.
 |---|---|
 | Build, Lints (`-D warnings`), Tests, Docs, Formatting | pass |
 | Markdown links, Licences, Unsafe audit | pass — `unsafe` in 1 crate, 1 file, `artm-pty` only |
-| Dependency ceiling | pass — 16 direct / 175 lock, ceilings 20 / 190 |
-| **Duplicate lock versions** | **fail** — 5 crates at two versions each |
+| Dependency ceiling | pass — 16 direct / 174 lock, ceilings 20 / 190 |
+| **Duplicate lock versions** | **fail** — 4 crates at two versions each |
 
 That last one is only partly ours: `postcard` depends on both `embedded-io`
-versions itself, so it cannot go green without either a patched dependency or
-a decision to stop caring.
+versions itself, so it cannot go green without either a patched dependency or a
+decision to stop caring. It was five until a `cargo update` resolved `syn`.
 
 ## Releases
 

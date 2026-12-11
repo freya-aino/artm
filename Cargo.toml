@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/*"]
 
 [workspace.package]
-version = "0.0.1"
+version = "0.1.0"
 edition = "2024"
 rust-version = "1.99"
 license = "MIT OR Apache-2.0"
@@ -54,7 +54,7 @@ vte = { version = "0.15.0", default-features = false, features = ["std"] }
 # the multi-threaded scheduler would force `Send + 'static` on every task and
 # therefore a mutex around session state, to buy parallelism the per-pane work
 # does not need. `spawn_local` keeps tasks `!Send` and that invariant intact.
-tokio = { version = "1.49.1", default-features = false, features = ["rt", "macros", "net", "time", "io-util", "sync", "fs", "process", "signal"] }
+tokio = { version = "1.54.1", default-features = false, features = ["rt", "macros", "net", "time", "io-util", "sync", "fs", "process", "signal"] }
 reqwest = { version = "0.12.28", default-features = false, features = ["json", "rustls-tls", "charset", "http2"] }
 
 [workspace.lints.rust]

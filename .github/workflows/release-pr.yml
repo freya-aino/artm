@@ -60,7 +60,7 @@ jobs:
     name: Open or confirm the release PR
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           # The whole history: this needs `release/next`, and the tags that say
           # where the last release stopped.

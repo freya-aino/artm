@@ -108,9 +108,9 @@ jobs:
     name: Build (check --all-targets)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@v2.9.3
       - name: cargo check --workspace --all-targets
         run: cargo check --workspace --all-targets --locked
       # The plain form too, reported separately. The distinction matters: a tree
@@ -134,11 +134,11 @@ jobs:
     name: Lints (clippy, warnings denied)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@v2.9.3
       - name: cargo clippy --workspace --all-targets
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
@@ -162,7 +162,7 @@ jobs:
     name: Formatting (cargo fmt --check)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt
@@ -188,9 +188,9 @@ jobs:
     name: Tests (per-crate, redirected)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@v2.9.3
       - name: scripts/test.sh
         env:
           LOG_DIR: ${{ runner.temp }}/artm-test-logs
@@ -198,7 +198,7 @@ jobs:
         run: ./scripts/test.sh
       - name: Upload per-crate test logs
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: test-logs
           path: ${{ runner.temp }}/artm-test-logs
@@ -286,9 +286,9 @@ jobs:
   #   name: Tests (artm-shell, real bash on a pty)
   #   runs-on: ubuntu-latest
   #   steps:
-  #     - uses: actions/checkout@v4
+  #     - uses: actions/checkout@v7
   #     - uses: dtolnay/rust-toolchain@stable
-  #     - uses: Swatinem/rust-cache@v2
+  #     - uses: Swatinem/rust-cache@v2.9.3
   #     - name: artm-shell real-bash tests
   #       # <<< REPLACE THIS LINE with the invocation from the artm-shell agent.
   #       # It must: redirect both streams to a log, detach stdin, be
@@ -296,7 +296,7 @@ jobs:
   #       run: 'false  # placeholder: no safe invocation agreed yet'
   #     - name: Upload log
   #       if: always()
-  #       uses: actions/upload-artifact@v4
+  #       uses: actions/upload-artifact@v7
   #       with:
   #         name: real-bash-log
   #         path: ${{ runner.temp }}/real-bash.log
@@ -314,9 +314,9 @@ jobs:
     name: Docs (rustdoc, no unresolved links)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@v2.9.3
       - name: cargo doc --workspace --no-deps
         env:
           RUSTDOCFLAGS: -D warnings
@@ -338,7 +338,7 @@ jobs:
     name: Hygiene (deps, duplicates, unsafe, licences, links)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       # The dependency ceiling. Replaces -- not restores -- the much tighter
       # ceiling and the zero-C ban that governed the pre-pivot tree; both were

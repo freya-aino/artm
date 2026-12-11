@@ -167,6 +167,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "artm-tests"
+version = "0.0.1"
+dependencies = [
+ "artm-core",
+ "artm-grid",
+ "artm-proto",
+ "serde",
+]
+
+[[package]]
 name = "artm-worktree"
 version = "0.0.1"
 dependencies = [

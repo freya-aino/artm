@@ -129,19 +129,26 @@ Events: `state_changes_are_never_droppable`,
   dispatching a turn, reporting a `TurnOutcome`, listing detached jobs or
   negotiating the shell lease — the vocabulary
   [artm-shell](../artm-shell/README.md) already has. That is a deferral, not an
-  oversight: those messages depend on the turn-decision type `artm-provider` is
-  still designing and on a run state machine `artm-run` does not have yet, so
-  specifying them now would mean guessing and then rewriting. What is reserved
-  instead is the space — `Features` and `TopicSet` bits 8..=15 — plus a
-  five-step rule for spending it, in
+  oversight. `artm_provider::Decision` has since landed, so the *payload* types
+  now largely exist; what does not is a run state machine in `artm-run` saying
+  which message answers which, what supersedes what, and how a refusal becomes a
+  retry — which is the part a protocol actually is. Specifying it now would mean
+  guessing and then rewriting. What is reserved instead is the space —
+  `Features` and `TopicSet` bits 8..=15 — plus a five-step rule for spending it,
+  in
   [ADR-0023](SPEC.md#adr-0023--reserve-the-turn-protocols-bits-without-designing-its-messages).
 - `SpawnRun` carries no per-run provider or ceiling overrides; those come from
   the resolved config. Adding them means a new gated variant rather than a new
   field, because under postcard a new field is as breaking as an inserted
   variant.
 - `Reason` cannot yet express a state change that came from the *model's*
-  decision rather than from an observation of the shell. Same deferral, same
-  reason: `Reason` is a field rather than a message, so appending to it is a
-  wire break and has to ride a gated turn message.
+  decision rather than from an observation of the shell —
+  `artm_provider::RefusalKind`'s safety refusal, `max_tokens` truncation and the
+  rest. Same deferral, same reason: `Reason` is a field rather than a message,
+  so appending to it is a wire break and has to ride a gated turn message.
+- Carrying the turn vocabulary will mean either `artm-proto` depending on
+  `artm-shell` and `artm-provider`, or the shared types moving down into
+  `artm-core` as `TaskState` already has. The SPEC argues the second is right
+  but does not make the change, because `artm-core` is not this crate's.
 - `thiserror` is declared and unused. Removing it needs a `Cargo.lock` edit,
   which this crate does not own.

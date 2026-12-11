@@ -25,14 +25,38 @@ Linux, Rust, 15 crates, 1,151 tests.
 > being useful. Treat this as a working skeleton with an untested heart, not as
 > a tool to adopt.
 
-## Trying it
+## Installing
 
-Needs Linux, Rust 1.99+, `bash` and `git`. `bwrap` (bubblewrap) is optional —
-without it the sandbox degrades to no isolation and says so rather than
-pretending.
+Linux, x86-64 or aarch64. Needs `bash` and `git` on `PATH`; `bwrap`
+(bubblewrap) is optional, and without it a run's sandbox degrades to no
+isolation and says so rather than pretending.
+
+**A release tarball** — two statically linked binaries, no toolchain, no glibc
+floor:
 
 ```sh
-cargo build --release
+tar xzf artm-v0.1.0-x86_64-linux-musl.tar.gz
+install -Dm755 artm-*/artm artm-*/artmd -t ~/.local/bin
+```
+
+**With Nix**, which also puts `bash`, `git` and `bwrap` where artm looks for
+them — necessary on NixOS, where there is no `/usr/bin/git`:
+
+```sh
+nix run github:freya-aino/artm -- ls          # no install
+nix profile install github:freya-aino/artm    # or keep it
+```
+
+**From source**, needing Rust 1.99 or newer:
+
+```sh
+cargo install --git https://github.com/freya-aino/artm artm artmd
+```
+
+## Trying it
+
+```sh
+cargo build --release          # if you are working on it rather than using it
 
 # The daemon. It does not claim a terminal, and it logs to a file rather than to
 # stderr: a log line written onto a composed screen corrupts the compositor's
@@ -198,6 +222,35 @@ green is worth less than one that names a real defect on the day it lands.
 One of those duplicates is not fixable here: `postcard` depends on both
 `embedded-io` versions itself.
 
+## Releases
+
+A release train, in four steps and no bot commits:
+
+```text
+feature PR  ->  main  ->  [standing PR]  ->  release/next  ->  tag + tarball
+```
+
+Work lands on `main`. One pull request from `main` into `release/next` stays
+open and accumulates everything merged after it — automatically, because its
+head *is* `main`, so there is no state for
+[`release-pr.yml`](.github/workflows/release-pr.yml) to keep. Merging it moves
+`release/next`, and [`release.yml`](.github/workflows/release.yml) reads the
+version out of `Cargo.toml`, refuses to move a tag that already exists, builds
+a static musl binary, checks that it really is static, and publishes the tag
+with a tarball and a checksum.
+
+Nothing in that train writes to the tree. The version is a one-line human
+change in an ordinary pull request, which is also what decides the next tag's
+name; the tag itself lands on `release/next`, so `main` is never rewritten by
+automation. Releases stay marked pre-release until
+[gap 1](#what-is-missing) closes.
+
+Upgrading needs `artm kill-server`: the running daemon is still the old binary,
+and sessions outliving clients is the reason it exists. A client and daemon
+that disagree about `PROTO_MAJOR` cannot half-talk to each other — the major
+version is part of the socket path, so the client finds no socket rather than
+mis-decoding a frame.
+
 `Cargo.toml` used to claim "Linux, Rust, no C". That is no longer true: `libc`
 arrives by two independent routes, `tokio → signal-hook-registry` and
 `reqwest → rustls → ring`. The zero-C invariant was **deliberately spent** on
@@ -234,6 +287,8 @@ and `crates/artm-sandbox/tests/real_bwrap.rs`.
 ```
 SPEC.md             product-level to-be state and the decision index
 AGENT.md            rules for agents working here, terminal safety first
+flake.nix           the Nix package and the dev shell
+.github/workflows/  ci.yml, and the two-step release train
 crates/*/SPEC.md    per-component to-be state
 crates/*/README.md  per-component current state
 scripts/            the CI gates, each runnable on its own

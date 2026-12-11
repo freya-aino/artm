@@ -231,7 +231,7 @@ its reason.
 
 ## Releases
 
-A release train, in four steps and no bot commits:
+A release train, in four steps and one bot commit:
 
 ```text
 feature PR  ->  main  ->  [standing PR]  ->  release/next  ->  tag + tarball
@@ -252,11 +252,25 @@ create and approve pull requests"*. That toggle is a repository-level veto over
 the token's own `pull-requests: write`, so without it the job fails with
 `GitHub Actions is not permitted to create or approve pull requests`.
 
-Nothing in that train writes to the tree. The version is a one-line human
-change in an ordinary pull request, which is also what decides the next tag's
-name; the tag itself lands on `release/next`, so `main` is never rewritten by
-automation. Releases stay marked pre-release until
-[gap 1](#what-is-missing) closes.
+**Versions bump themselves.** Once a release is out, `release.yml` writes the
+next version to `main` and sets the README's tarball name to the release that
+just shipped — so `Cargo.toml` names what is coming and this page names what
+exists. That is the train's only write to the tree, and it appends: `main` is
+never rewritten, and the tag lands on `release/next`.
+
+The bump is a **patch** unless a commit in the release says otherwise. Prose
+commit subjects leave nothing for a conventional-commit parser to read, so the
+signal is a trailer — `Release-bump: minor`, `Release-bump: major`, or a
+`BREAKING CHANGE:` footer on any commit in the release. Before 1.0 a breaking
+change moves the minor. Nothing automated ever decides to ship 1.0.0;
+`Cargo.toml` is still the source of truth for the tag, so editing it by hand
+beats anything derived. If the bump cannot be pushed — a protected `main`, say
+— the next release pull request is titled `Release blocked — bump the version`
+rather than one that would fail on merge.
+
+So the only human act in a release is merging the standing pull request, which
+is the decision of *when* to release rather than *what to call it*. Releases
+stay marked pre-release until [gap 1](#what-is-missing) closes.
 
 Upgrading needs `artm kill-server`: the running daemon is still the old binary,
 and sessions outliving clients is the reason it exists. A client and daemon

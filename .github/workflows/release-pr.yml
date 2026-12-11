@@ -27,12 +27,13 @@
 #
 # Three further consequences worth knowing before reading the file:
 #
-# 1. NOTHING HERE WRITES TO THE REPOSITORY except to create `release/next` the
-#    first time. No version bumps, no changelog commits, no bot-authored
-#    edits to the tree. The version is a human one-line change in an ordinary
-#    pull request to `main`, which is also the thing that decides what the next
-#    tag is called. A release train that rewrites your tree is a release train
-#    you have to review.
+# 1. NOTHING IN *THIS* FILE WRITES TO THE REPOSITORY except to create
+#    `release/next` the first time. No version bumps, no changelog commits, no
+#    bot-authored edits to the tree. The one bot commit in the train is made by
+#    `release.yml` *after* a release is published: it writes the next version
+#    to `main` so that tagging needs no human input. Nothing is ever rewritten
+#    -- `main` only gains a commit, once per release, and `Cargo.toml` remains
+#    the source of truth for the tag, so a hand edit to it still wins.
 #
 # 2. THE TITLE FOLLOWS THE VERSION, AND SAYS SO WHEN THE VERSION IS STALE.
 #    Because the version is a human change, `main` can accumulate commits
@@ -40,7 +41,10 @@
 #    Merging then fails in `release.yml`, which will not move a tag. So this
 #    job re-titles the standing pull request on every push, and titles it
 #    `Release blocked -- bump the version` when the tag already exists, which
-#    puts the discovery before the merge rather than after it.
+#    puts the discovery before the merge rather than after it. Now that
+#    `release.yml` primes `main` with the next version, that title means the
+#    priming did not happen -- a protected branch, most likely -- and the fix
+#    is the one it names: bump `Cargo.toml` by hand.
 #
 # 3. THE RELEASE PULL REQUEST HAS NO CHECKS, and that is expected. GitHub
 #    deliberately does not trigger workflows for events raised by
@@ -118,7 +122,7 @@ jobs:
           $lede
 
           - Everything that merges into \`main\` from now on joins this pull request automatically. There is nothing to re-run.
-          - The tag name comes from \`workspace.package.version\` in \`Cargo.toml\`. The release job refuses rather than moving a tag that already exists.
+          - The tag name comes from \`workspace.package.version\` in \`Cargo.toml\`, which \`release.yml\` bumps on \`main\` after each release -- a patch unless a commit in the release carries a \`Release-bump: minor\` or \`Release-bump: major\` trailer, or a \`BREAKING CHANGE:\` footer. Edit it by hand to override that. The release job refuses rather than moving a tag that already exists.
           - This pull request shows no checks on purpose: GitHub does not run workflows for events raised by \`GITHUB_TOKEN\`. Every commit in it passed \`ci.yml\` on its way into \`main\`, and the release job builds the tree again before publishing.
           EOF
           )

@@ -209,6 +209,87 @@ impl Driver for Terminal {
     }
 }
 
+/// Refuse to attach a terminal to the session that terminal is a pane of.
+///
+/// `inside` is `$ARTM_SESSION` — [`artm_proto::SESSION_ENV`], exported by the
+/// daemon into every pane it spawns — and `target` is what the user named, if
+/// anything. The answer is the sentence to refuse with, or `None` to go ahead.
+///
+/// ## Why this is a refusal and not a repair
+///
+/// A client attached to the session its own terminal lives in is not merely
+/// confusing to look at; it cannot converge, and three separate mechanisms say
+/// so. All three were observed before this check existed:
+///
+/// 1. **The geometry collapses.** The size a client sends the daemon is its
+///    *shell pane's* ([`Workbench::shell_size`]), roughly a third of its
+///    terminal, and the daemon applies that size to the whole session. For a
+///    nested client the terminal *is* a pane of that session, so the size it
+///    measures is a function of the size it just sent: each round divides the
+///    session by three. Two rounds from a 240-column terminal and the session
+///    is 40 columns, which is under [`crate::workbench::MIN_COLS`], at which
+///    point the nested client stops drawing and stops resizing — and the
+///    *outer* client never puts the size back, because `resize_shell` fires
+///    only when its own terminal changes. The session is stuck small.
+/// 2. **The pane renders itself.** The nested client draws its shell column
+///    from the grid of the pane it is writing into, so its own frame comes back
+///    as content one frame later. That one turns out to converge rather than
+///    amplify — the recursion is clipped by the column's width — but what it
+///    converges on is a picture of a picture of nothing.
+/// 3. **Keystrokes stop reaching a shell.** This is the part a user calls a
+///    freeze. The nested client holds the pane's pty in raw mode, so every key
+///    the outer client forwards to that pane is read by the *nested client's*
+///    input router instead of by a shell. Nothing echoes, nothing runs, and
+///    once the pane's shell does eventually exit the daemon answers every
+///    further keystroke with "pane … has no child to type into".
+///
+/// Fixing (1) alone would leave (3), and (3) has no fix: two clients cannot
+/// both own one terminal. So the honest answer is the one `tmux` gives.
+///
+/// ## What is still allowed, and must stay allowed
+///
+/// Attaching from inside a pane to a **different** session. That is a real
+/// workflow — a session per worktree, jumped between from whichever one is
+/// open — and it is stable for exactly the reason the nested case is not: the
+/// size the inner client sends governs a session whose panes do not include its
+/// own terminal, so there is no feedback edge to close.
+///
+/// The check is keyed on the session *name*, which is what the user types and
+/// what the daemon exports. The imprecision that buys: a second daemon on a
+/// different `$XDG_RUNTIME_DIR` with a session of the same name is refused
+/// although it would have worked. That is a sentence naming its own escape
+/// hatch, which is the cheap failure; threading the socket path through the
+/// daemon so the comparison could be exact is the expensive one, and it buys
+/// nothing for the case anybody actually hits.
+#[must_use]
+pub fn nesting_refusal(target: Option<&str>, inside: Option<&str>) -> Option<String> {
+    // Empty is unset: `spawn_shell` exports the empty string if the session it
+    // is spawning into has already gone, and an empty name matches nothing.
+    let inside = inside.map(str::trim).filter(|s| !s.is_empty())?;
+    let env = artm_proto::SESSION_ENV;
+    match target {
+        // A different session by name: legitimate, and the whole reason this
+        // function takes the target at all rather than refusing on the
+        // variable's presence.
+        Some(name) if name != inside => None,
+        Some(name) => Some(format!(
+            "`artm attach {name}` was run inside session {inside:?}, which is that same session: \
+             this terminal is one of its panes. Two clients cannot both own it — the session's \
+             size collapses and your keystrokes reach the inner client instead of a shell. \
+             Attach to a different session (`artm ls` lists them), or detach first. Unsetting \
+             ${env} skips this check; nothing further will stop you."
+        )),
+        None => Some(format!(
+            "artm is already running here: this terminal is a pane of session {inside:?}, so a \
+             bare `artm` would attach it to the session it is already inside. Two clients cannot \
+             both own it — the session's size collapses and your keystrokes reach the inner \
+             client instead of a shell. Name a different session instead (`artm ls` lists them, \
+             `artm new` makes one), or run this outside artm. Unsetting ${env} skips this check; \
+             nothing further will stop you."
+        )),
+    }
+}
+
 /// The session to attach to, creating one if the daemon has none.
 ///
 /// What a multiplexer does when you type its name: `tmux` and `zellij` both
@@ -529,6 +610,16 @@ impl<D: Duplex> Attachment<D> {
                     (None, Some(s)) => format!("pane {pane} was signalled ({s})"),
                     (None, None) => format!("pane {pane} exited"),
                 };
+                // Recorded on the summary too, not just said once. The daemon
+                // refuses input for a pane with no child, and the only other
+                // place this client learns that a pane has died is the next
+                // `Attached` — which a session that is no longer being resized
+                // may never send. Without this, every keystroke after the
+                // shell exits relays the same `InvalidRequest` and the user is
+                // told what the daemon refused rather than what has happened.
+                if let Some(s) = self.panes.iter_mut().find(|s| s.id == *pane) {
+                    s.exited = Some(code.unwrap_or(0));
+                }
                 self.needs_paint = true;
             }
             DaemonMsg::PaneTitle { .. } => self.needs_paint = true,
@@ -679,6 +770,20 @@ impl<D: Duplex> Attachment<D> {
             self.needs_paint = true;
             return Ok(());
         };
+        // A dead pane is answered here rather than by the daemon. The daemon's
+        // refusal — "pane … has no child to type into" — is accurate and
+        // useless: it names the state and not the way out, and it arrives again
+        // for every single keystroke. The client knows the same fact from
+        // `PaneSummary::exited` and knows what the user can do about it, so it
+        // says that instead and sends nothing.
+        if let Some(code) = self.panes.iter().find(|s| s.id == pane).and_then(|s| s.exited) {
+            self.note = format!(
+                "the shell in pane {pane} exited ({code}); there is nothing to type into. \
+                 Detach and open a fresh session with `artm new`."
+            );
+            self.needs_paint = true;
+            return Ok(());
+        }
         if self.bench.lease().could_claim() {
             self.bench.set_lease(LeaseView::Mine);
             self.needs_paint = true;
@@ -1252,6 +1357,42 @@ mod tests {
         );
     }
 
+    // ----------------------------------------------------- nesting
+
+    /// Outside artm there is nothing to nest inside, whatever the target.
+    #[test]
+    fn an_attach_from_outside_a_pane_is_never_refused_as_nesting() {
+        assert_eq!(nesting_refusal(None, None), None);
+        assert_eq!(nesting_refusal(Some("work"), None), None);
+        // `spawn_shell` exports the empty string if the session it is spawning
+        // into has already gone, and an empty name matches nothing.
+        assert_eq!(nesting_refusal(None, Some("")), None);
+        assert_eq!(nesting_refusal(None, Some("   ")), None);
+    }
+
+    /// The bug this check exists for: a bare `artm` typed in a pane.
+    #[test]
+    fn a_bare_attach_inside_a_pane_is_refused_with_the_session_and_the_way_out() {
+        let refusal = nesting_refusal(None, Some("work")).expect("this must be refused");
+        assert!(refusal.contains("\"work\""), "the session must be named: {refusal}");
+        assert!(refusal.contains("artm ls"), "the way out must be named: {refusal}");
+        assert!(refusal.contains("ARTM_SESSION"), "and the override: {refusal}");
+    }
+
+    /// Naming the session you are inside is the same mistake spelled out.
+    #[test]
+    fn attaching_by_name_to_the_session_the_terminal_is_a_pane_of_is_refused() {
+        let refusal = nesting_refusal(Some("work"), Some("work")).expect("this must be refused");
+        assert!(refusal.contains("artm attach work"), "the command must be quoted: {refusal}");
+    }
+
+    /// The legitimate case, and the reason the check takes a target at all: a
+    /// session per worktree, jumped between from whichever one is open. Its
+    /// panes are not this terminal, so there is no feedback edge to close.
+    #[test]
+    fn attaching_to_a_different_session_from_inside_a_pane_keeps_working() {
+        assert_eq!(nesting_refusal(Some("review"), Some("work")), None);    }
+
     /// Typing the name of a multiplexer must open something.
     #[test]
     fn a_daemon_with_no_sessions_gets_one_made_rather_than_a_sentence_about_artm_new() {
@@ -1421,6 +1562,32 @@ mod tests {
             .expect("typing must reach the daemon");
         assert_eq!(input.0, pane_id(0));
         assert_eq!(input.1, b"ls -la\r".to_vec(), "insert mode must not re-encode what was typed");
+    }
+
+    /// A pane whose shell has gone is answered by the client, once, with a way
+    /// out — not by relaying the daemon's refusal on every keystroke.
+    ///
+    /// This is the tail of the nesting bug and outlives the fix for it: the
+    /// session the user was left with had one pane, that pane's shell had
+    /// exited, and `pane pane:0 has no child to type into (InvalidRequest)` was
+    /// the entire status row from then on. The daemon's sentence was true; it
+    /// just never said what to do.
+    #[test]
+    fn typing_into_a_pane_whose_shell_exited_says_so_and_sends_nothing() {
+        let g = grid_with("the shell was here", Size::new(60, 39));
+        let (mut a, mut peer) = attached(vec![pane(0, None)], &[(pane_id(0), &g)]);
+        peer.say(&DaemonMsg::PaneExit { pane: pane_id(0), code: Some(0), signal: None })
+            .expect("the daemon reports a pane that exited");
+        let _ = peer.received();
+        let (_exit, _b) = drive(&mut a, &[b"echo hello\r"]);
+        let sent = peer.received().expect("decode");
+        assert!(
+            !sent.iter().any(|m| matches!(m, ClientMsg::Input { .. })),
+            "input for a pane with no child is a refusal the client can make itself"
+        );
+        let status = a.status_line();
+        assert!(status.contains("nothing to type into"), "the state must be named: {status}");
+        assert!(status.contains("artm new"), "and the way out must be named: {status}");
     }
 
     /// The lease gap, made visible rather than guessed at.

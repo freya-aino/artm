@@ -488,8 +488,13 @@ impl Daemon {
     ) -> Result<()> {
         let program = std::env::var_os("SHELL").unwrap_or_else(|| "/bin/sh".into());
         let cfg = PtyConfig::new(program, cwd, size)
+            // The name, not the id: it is what a user types, and it is what the
+            // client compares an `attach` target against to notice that it is
+            // being asked to attach to the session it is a pane of. The
+            // variable's name is `artm_proto`'s rather than a literal here,
+            // because the reader is in the other binary.
             .env_var(
-                "ARTM_SESSION",
+                artm_proto::SESSION_ENV,
                 self.reg.get(session).map_or(String::new(), |s| s.name.clone()),
             )
             .env_var("TERM", "xterm-256color");

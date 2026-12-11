@@ -17,7 +17,7 @@ The protocol's rules and reasoning are in [SPEC.md](SPEC.md).
 | `msg` | `ClientMsg`, `DaemonMsg`, `Features`, `LayoutOp`, `RunAction`, summaries, `ErrorCode`, `TURN_PROTOCOL_RESERVED` | 4 |
 | `frame` | `FrameHeader`, `FrameReader`, `FrameWriter`, `FrameFlags`, `FlushState` | 12 |
 | `codec` | `PostcardCodec`, `JsonCodec`, `AnyCodec` | 6 |
-| `handshake` | Negotiation, `socket_path`, `lock_path` | 12 |
+| `handshake` | Negotiation, `socket_path`, `lock_path`, `SESSION_ENV` | 12 |
 | `event` | `Event`, `Payload`, `Reason`, `Subscription`, `EventFilter`, `TopicSet` | 11 |
 | `tests/golden.rs` | Byte-level encoding pins | 34 |
 

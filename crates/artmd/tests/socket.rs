@@ -141,6 +141,71 @@ impl Drop for Harness {
     }
 }
 
+/// Type into a pane and wait until some line of its mirror contains `needle`.
+///
+/// Extracted because the waiting is the part that is easy to get subtly wrong,
+/// and two tests now need it: a mirror that has had no snapshot yet holds
+/// nothing at all, and a delta computed for another layout epoch must be
+/// detected rather than applied. Both of those are asserted here, so a test
+/// using this helper is asserting them too.
+///
+/// Returns whether the needle turned up before the deadline; the caller owns
+/// the failure message, because only the caller knows what it was looking for.
+fn type_and_wait(
+    client: &mut Client<std::os::unix::net::UnixStream>,
+    mirror: &mut artm::Mirror,
+    pane: artm_core::PaneId,
+    epoch: u64,
+    input: &str,
+    needle: &str,
+) -> bool {
+    client.request(&ClientMsg::Input { pane, bytes: input.as_bytes().to_vec() }).expect("input");
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut primed = false;
+    while Instant::now() < deadline {
+        for msg in client.pump().expect("pump") {
+            match msg {
+                DaemonMsg::Snapshot { pane, grid } => {
+                    mirror.apply_snapshot(pane, &grid).expect("a snapshot applies");
+                    primed = true;
+                }
+                DaemonMsg::FrameDelta { epoch: got, panes, focus } => {
+                    assert_eq!(got, epoch, "a delta from another epoch would be discarded");
+                    let verdicts = mirror.apply_frame(got, &panes, focus).expect("apply");
+                    for (pane, verdict) in verdicts {
+                        assert_eq!(
+                            verdict,
+                            artm::Applied::Ok,
+                            "pane {pane} refused a delta the daemon computed for it"
+                        );
+                    }
+                }
+                _ => {}
+            }
+        }
+        if primed && mirror_lines(mirror, pane).iter().any(|line| line.contains(needle)) {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(primed, "the daemon never sent an authoritative snapshot");
+    false
+}
+
+/// Every line a pane's mirror holds, for a failure message that shows the
+/// screen instead of asserting about one.
+fn mirror_lines(mirror: &artm::Mirror, pane: artm_core::PaneId) -> Vec<String> {
+    mirror
+        .get(pane)
+        .map(|m| {
+            (0..i64::from(m.grid().size().rows))
+                .filter_map(|r| m.grid().line_text(r))
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default()
+}
+
 fn caps() -> ClientCaps {
     ClientCaps {
         size: Size::new(100, 30),
@@ -259,60 +324,75 @@ fn what_the_shell_prints_reaches_the_client_as_a_delta_it_can_apply() {
         }
         other => panic!("{other:?}"),
     };
-    let deadline = Instant::now() + Duration::from_secs(10);
-    let mut primed = false;
-    let mut saw_marker = false;
     let marker = "artm-e2e-marker";
-
     // `echo` rather than a prompt: a prompt depends on the test machine's
     // shell configuration, and a string this test chose does not.
-    client
-        .request(&ClientMsg::Input {
-            pane: snapshot_pane,
-            bytes: format!("echo {marker}\n").into_bytes(),
-        })
-        .expect("input");
-
-    while Instant::now() < deadline && !saw_marker {
-        for msg in client.pump().expect("pump") {
-            match msg {
-                DaemonMsg::Snapshot { pane, grid } => {
-                    mirror.apply_snapshot(pane, &grid).expect("a snapshot applies");
-                    primed = true;
-                }
-                DaemonMsg::FrameDelta { epoch: got, panes, focus } => {
-                    assert_eq!(got, epoch, "a delta from another epoch would be discarded");
-                    let verdicts = mirror.apply_frame(got, &panes, focus).expect("apply");
-                    for (pane, verdict) in verdicts {
-                        assert_eq!(
-                            verdict,
-                            artm::Applied::Ok,
-                            "pane {pane} refused a delta the daemon computed for it"
-                        );
-                    }
-                }
-                _ => {}
-            }
-        }
-        if primed && let Some(m) = mirror.get(snapshot_pane) {
-            saw_marker = (0..i64::from(m.grid().size().rows))
-                .filter_map(|r| m.grid().line_text(r))
-                .any(|line| line.contains(marker));
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
-
-    assert!(primed, "the daemon never sent an authoritative snapshot");
+    let saw_marker = type_and_wait(
+        &mut client,
+        &mut mirror,
+        snapshot_pane,
+        epoch,
+        &format!("echo {marker}\n"),
+        marker,
+    );
     assert!(
         saw_marker,
         "what the shell printed never reached the client's mirror; it holds:\n{}",
-        mirror
-            .get(snapshot_pane)
-            .map(|m| (0..i64::from(m.grid().size().rows))
-                .filter_map(|r| m.grid().line_text(r))
-                .collect::<Vec<_>>()
-                .join("\n"))
-            .unwrap_or_default()
+        mirror_lines(&mirror, snapshot_pane).join("\n")
+    );
+}
+
+/// The daemon tells every pane which session it is in, and that is the fact the
+/// client's nesting refusal is built on.
+///
+/// Asked of the shell rather than of the daemon's own `PtyConfig`, because the
+/// claim is about what a process started in a pane can *see*: the client that
+/// refuses to attach a terminal to the session that terminal is a pane of reads
+/// this variable out of its own environment and compares it to the name the
+/// user typed. A daemon that exported the id, or a different variable, or
+/// nothing, would turn that refusal silently off — and the symptom would not be
+/// an error, it would be the freeze the check exists to prevent.
+#[test]
+fn a_pane_is_told_the_name_of_the_session_it_belongs_to() {
+    let h = Harness::start();
+    let mut client = h.client();
+    let session = match client
+        .exchange(&ClientMsg::CreateSession {
+            name: Some("nested".into()),
+            cwd: Some("/tmp".into()),
+            size: Size::new(100, 30),
+            branch: None,
+            from_ref: None,
+        })
+        .expect("create")
+    {
+        DaemonMsg::Attached { session, .. } => session.summary.id,
+        other => panic!("{other:?}"),
+    };
+
+    let mut mirror = artm::Mirror::new();
+    let (pane, epoch) = match client.attach(Some(session), caps(), false).expect("attach") {
+        DaemonMsg::Attached { session, epoch } => {
+            mirror.attached(&session, epoch);
+            (session.focus, epoch)
+        }
+        other => panic!("{other:?}"),
+    };
+
+    // The marker makes the answer distinguishable from the echoed command
+    // itself, which also contains the variable's name but not its value.
+    let found = type_and_wait(
+        &mut client,
+        &mut mirror,
+        pane,
+        epoch,
+        &format!("echo in-${}\n", artm_proto::SESSION_ENV),
+        "in-nested",
+    );
+    assert!(
+        found,
+        "a pane must be able to see which session it is in; its screen holds:\n{}",
+        mirror_lines(&mirror, pane).join("\n")
     );
 }
 

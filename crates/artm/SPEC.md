@@ -63,6 +63,52 @@ assumed locally.
 Detach must leave every agent running. A client crash must be indistinguishable,
 from the daemon's side, from a clean detach.
 
+## Nesting
+
+A client **must not** attach a terminal to the session that terminal is a pane
+of. It must refuse before it claims the terminal or starts a daemon, and the
+refusal must name the session it is inside and an action the user can take.
+
+Attaching from inside a pane to a **different** session **must keep working**.
+It is a real workflow — a session per worktree, moved between from whichever one
+is open — and it is not what this rule is about.
+
+The client knows it is inside a pane from `$ARTM_SESSION`
+(`artm_proto::SESSION_ENV`), which the daemon exports into every pane it spawns
+and whose value is the session's name. That makes the variable a contract
+between the two binaries, which is why its name lives in artm-proto beside the
+socket path rather than in either of them.
+
+> **Why a refusal and not a repair**, since the obvious reading of "artm inside
+> artm" is that it should merely look odd. Three separate mechanisms were
+> observed, and the third has no fix:
+>
+> 1. **The geometry collapses.** The size a client sends is its shell pane's,
+>    about a third of its terminal, and [artmd](../artmd/SPEC.md#session-geometry)
+>    applies it to the whole session. A nested client's terminal *is* a pane of
+>    that session, so the size it measures is a function of the size it just
+>    sent: each round divides by three, and two rounds from a 240-column
+>    terminal leave the session under `MIN_COLS`, at which point the nested
+>    client stops drawing *and* stops resizing. The outer client never puts the
+>    size back, because it re-sends only when its own terminal changes.
+> 2. **The pane renders itself.** The nested client draws its shell column from
+>    the grid of the pane it writes into. That converges rather than amplifies —
+>    the recursion is clipped by the column — but what it converges on is a
+>    picture of a picture of nothing.
+> 3. **Keystrokes stop reaching a shell.** The nested client holds the pane's
+>    pty in raw mode, so keys the outer client forwards to that pane are read by
+>    the *inner* client's router. Nothing echoes and nothing runs; and once the
+>    pane's shell eventually exits, the daemon answers every further keystroke
+>    with "pane … has no child to type into", which is how the bug was first
+>    reported.
+>
+> Fixing (1) alone leaves (3), and (3) is not a bug but a fact: one terminal,
+> one owner. `tmux` reaches the same conclusion and says so in the same shape.
+
+A pane whose child has exited is a related and separate case: the client
+**must** answer typing into it itself, naming the exit and a way out, rather
+than relaying the daemon's per-keystroke refusal.
+
 ## CLI surface
 
 These verbs are already referred to by doc comments and tests elsewhere in the

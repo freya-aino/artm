@@ -84,6 +84,10 @@ fn main() -> ExitCode {
 ///   capabilities, the configuration and the connection all happen before the
 ///   terminal is claimed, so a missing daemon or an unreadable config is a
 ///   sentence on an untouched terminal rather than a restore path.
+/// - **Nesting is refused before a daemon can even be started.** `artm` inside
+///   one of its own panes is the one input that used to leave a user with a
+///   terminal they could not type into, so the check sits beside the tty check
+///   where nothing has been claimed yet.
 /// - **The terminal is restored before anything is printed.** The exit line
 ///   goes out through [`artm::Output`] after the `TtyGuard` has put the
 ///   terminal back, because a line written while the alternate screen is still
@@ -112,6 +116,16 @@ fn attach(
         return Err(artm_core::Error::Unsupported(
             "`artm attach` needs a terminal; stdin is not one. Try `artm ls`.".into(),
         ));
+    }
+
+    // Before the configuration, before the connection, and before any daemon
+    // is started: attaching a terminal to the session that terminal is a pane
+    // of cannot work, and `artm::attach::nesting_refusal` carries the three
+    // reasons why. Reading the environment is this function's job rather than
+    // the library's so the decision itself stays a pure function with tests.
+    let inside = std::env::var(artm_proto::SESSION_ENV).ok();
+    if let Some(refusal) = artm::attach::nesting_refusal(target.as_deref(), inside.as_deref()) {
+        return Err(artm_core::Error::Refused(refusal));
     }
 
     let caps = artm_term::TermCaps::from_env();

@@ -7,6 +7,10 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 authors.workspace = true
+# Not published. The turn loop is a scaffold with no tests behind it, and it sits
+# on `artm-provider`, which is in the same state. Publishing it would publish
+# that unfinished stack as its own dependency closure.
+publish = false
 
 [lints]
 workspace = true

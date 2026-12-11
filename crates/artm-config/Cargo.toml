@@ -7,6 +7,8 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 authors.workspace = true
+keywords = ["terminal", "multiplexer", "config", "toml", "keymap"]
+categories = ["config"]
 
 [lints]
 workspace = true

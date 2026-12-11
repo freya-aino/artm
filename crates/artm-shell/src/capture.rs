@@ -122,7 +122,8 @@ impl Capture {
         }
     }
 
-    /// Clean, completed lines produced by the most recent [`Self::feed`].
+    /// Clean, completed lines produced by the current batch: everything
+    /// [`Self::push`]ed since the last [`Self::begin_batch`].
     ///
     /// Append-only and already `\r`-resolved, so the log on disk is the text a
     /// human would want to `grep`, not a replay of every progress-bar redraw.

@@ -77,7 +77,7 @@ impl vte::Perform for GridPerform<'_> {
             0x08 => self.g.backspace(),
             0x09 => self.g.tab(),
             // LF, VT and FF all move down one line.
-            0x0a | 0x0b | 0x0c => self.g.line_feed(),
+            0x0a..=0x0c => self.g.line_feed(),
             0x0d => self.g.carriage_return(),
             // NUL and SO/SI (charset shifts) are deliberately no-ops; artm does
             // not implement the G0/G1 charset machinery.

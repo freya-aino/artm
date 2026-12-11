@@ -274,7 +274,7 @@ mod tests {
             sb.push(&row_of(20, &format!("l{i}")));
         }
         assert!(sb.dropped() > 0, "should have evicted");
-        assert_eq!(sb.dropped() as usize % CHUNK_ROWS, 0, "eviction is chunk-granular");
+        assert_eq!(sb.dropped() % CHUNK_ROWS as u64, 0, "eviction is chunk-granular");
         // The newest chunk is retained even though it exceeds max_rows.
         assert!(sb.len() <= CHUNK_ROWS);
     }

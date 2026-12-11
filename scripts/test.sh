@@ -32,6 +32,10 @@
 #     guarantee -- see the artm-term note below -- but for a crate that merely
 #     forks, it is the right precaution.
 #
+#   * Non-default features are named per crate, in CRATE_FLAGS below, because a
+#     test behind a feature the default build does not enable is a test that
+#     never runs and never says so.
+#
 #   * artm-term is refused outright. Not skipped quietly: refused, loudly, with
 #     the reason. See REFUSED below.
 #
@@ -99,6 +103,34 @@ REFUSED=("artm-term")
 # to be dangerous, but AGENT.md's rule 9 says anything matching `Command::new`
 # gets the full treatment and its own isolated run, and setsid costs nothing.
 NEEDS_SETSID=("artm-pty" "artm-worktree")
+
+# ---------------------------------------------------------------------------
+# Per-crate cargo flags, which in practice means features.
+# ---------------------------------------------------------------------------
+#
+# A plain `cargo test -p <crate>` builds the crate's DEFAULT features, and a test
+# behind a non-default feature is therefore not compiled and not run -- and
+# libtest says nothing, because from its point of view those tests do not exist.
+# That is the same failure mode as a `tests/` directory cargo never looks in: it
+# reads like coverage and is not.
+#
+# It had already happened here. artm-shell gates its async driver behind
+# `tokio = ["dep:tokio"]`, with `default = []`, so the eight tests covering the
+# driver were invisible to this script and to CI from the moment they landed. The
+# crate reported a clean pass with a third of its surface uncompiled.
+#
+# So features are declared, per crate, here. Explicitly rather than by reaching
+# for `--all-features`: that flag is right only while no two features of any
+# crate conflict, and it quietly stops being right on the day one pair does,
+# which is exactly the kind of latent breakage this table exists to prevent. The
+# cost is one line per crate that grows a feature, and an entry here is the
+# natural place to say why a feature is or is not tested.
+#
+# artm-proto is deliberately absent: its only feature, `json`, is on by default,
+# so the default build already covers it.
+declare -A CRATE_FLAGS=(
+    [artm-shell]="--features tokio"
+)
 
 TIMEOUT="${TIMEOUT:-300}"
 LOG_DIR="${LOG_DIR:-}"
@@ -177,11 +209,20 @@ for crate in "${requested[@]}"; do
     fi
 
     log="$LOG_DIR/$crate.log"
-    printf 'test: %-16s -> %s\n' "$crate" "$log"
+    # Word-split on purpose: CRATE_FLAGS holds whole flag strings, and the
+    # entries are literals written in this file, not anything a caller supplies.
+    # shellcheck disable=SC2206
+    flags=(${CRATE_FLAGS[$crate]:-})
+    if [ "${#flags[@]}" -gt 0 ]; then
+        printf 'test: %-16s -> %s  (%s)\n' "$crate" "$log" "${flags[*]}"
+    else
+        printf 'test: %-16s -> %s\n' "$crate" "$log"
+    fi
 
     # The invocation, assembled so that every rule is visible in one place:
     #   setsid (some crates only) -- own session, no controlling terminal
     #   timeout                   -- cannot hang the caller
+    #   CRATE_FLAGS               -- features, so no test goes uncompiled
     #   --color never             -- the log is parsed, not admired
     #   >log 2>&1                 -- neither stream reaches the terminal
     #   </dev/null                -- nothing can block on input
@@ -192,7 +233,7 @@ for crate in "${requested[@]}"; do
     fi
 
     if "${wrapper[@]}" timeout "$TIMEOUT" \
-        cargo test -p "$crate" --color never >"$log" 2>&1 </dev/null
+        cargo test -p "$crate" "${flags[@]}" --color never >"$log" 2>&1 </dev/null
     then
         # A crate with no test targets at all is a pass, but a quiet one, and
         # worth distinguishing: artm-provider, artm-run and artm-sandbox are

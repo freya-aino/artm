@@ -164,16 +164,16 @@ impl LayoutTree {
     /// which matters for how resize and `=` behave.
     pub fn split(&mut self, target: PaneId, axis: Axis, new: PaneId) -> bool {
         if let Self::Split { axis: my_axis, children } = self {
-            if *my_axis == axis {
-                if let Some(i) = children.iter().position(|c| c.tree == Self::Leaf(target)) {
-                    // Halve the target's weight and give the other half to `new`,
-                    // so the rest of the row keeps its proportions.
-                    let w = children[i].weight.max(2);
-                    let half = w / 2;
-                    children[i].weight = w - half;
-                    children.insert(i + 1, Child { tree: Self::Leaf(new), weight: half.max(MIN_WEIGHT) });
-                    return true;
-                }
+            if *my_axis == axis
+                && let Some(i) = children.iter().position(|c| c.tree == Self::Leaf(target))
+            {
+                // Halve the target's weight and give the other half to `new`,
+                // so the rest of the row keeps its proportions.
+                let w = children[i].weight.max(2);
+                let half = w / 2;
+                children[i].weight = w - half;
+                children.insert(i + 1, Child { tree: Self::Leaf(new), weight: half.max(MIN_WEIGHT) });
+                return true;
             }
             return children.iter_mut().any(|c| c.tree.split(target, axis, new));
         }
@@ -328,7 +328,7 @@ impl LayoutTree {
     pub fn resize(&mut self, pane: PaneId, dir: Dir, delta: i16) -> bool {
         let axis = Axis::of(dir);
         let grow = matches!(dir, Dir::Right | Dir::Down) == (delta > 0);
-        let amount = u16::try_from(delta.unsigned_abs()).unwrap_or(u16::MAX);
+        let amount = delta.unsigned_abs();
         if amount == 0 {
             return false;
         }

@@ -88,10 +88,10 @@ impl Rect {
     pub fn intersects(self, other: Self) -> bool {
         !self.is_empty()
             && !other.is_empty()
-            && (self.x as u32) < other.right()
-            && (other.x as u32) < self.right()
-            && (self.y as u32) < other.bottom()
-            && (other.y as u32) < self.bottom()
+            && u32::from(self.x) < other.right()
+            && u32::from(other.x) < self.right()
+            && u32::from(self.y) < other.bottom()
+            && u32::from(other.y) < self.bottom()
     }
 
     /// Split off `at` columns from the left, returning `(left, right)`.

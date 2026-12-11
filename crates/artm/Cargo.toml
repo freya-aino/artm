@@ -7,6 +7,10 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 authors.workspace = true
+# Not published. `src/main.rs` is still `fn main() {}`: the three-pane client does
+# not exist yet, and a 0.0.1 on crates.io that runs nothing squats a name and
+# teaches the first user that artm is vapour. Flip this when the binary works.
+publish = false
 
 [lints]
 workspace = true

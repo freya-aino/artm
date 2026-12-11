@@ -158,10 +158,10 @@ impl PtySupervisor for MockSupervisor {
         });
         // Default the foreground group to the child's own pid: "at a prompt,
         // nothing running", which is the state a test almost always wants.
-        if let Some(pid) = self.pid(h) {
-            if let Some(e) = self.slots.get_mut(h) {
-                e.fg_pgrp = pid;
-            }
+        if let Some(pid) = self.pid(h)
+            && let Some(e) = self.slots.get_mut(h)
+        {
+            e.fg_pgrp = pid;
         }
         Ok(h)
     }

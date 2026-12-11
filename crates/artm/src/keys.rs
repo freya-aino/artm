@@ -1,0 +1,772 @@
+//! The modal input layer: artm-config's keymap, artm-term's decoder, actions.
+//!
+//! ADR-0007 decided artm is **modal, not prefix-bound**: there is no `<C-b>`
+//! you press before every command. 959 lines of `artm-config::keymap` have
+//! implemented that decision since the first commit with nothing consuming
+//! them. This module is the consumer.
+//!
+//! The rule that governs everything here is the one in artm-term's own module
+//! doc: **in insert mode, bytes go to the pane untouched.** artm does not
+//! decode and re-encode what you typed. An agent CLI has to feel unproxied,
+//! and the moment artm normalises a keystroke it has introduced a class of bug
+//! — "this works in my terminal but not under artm" — that is nearly
+//! impossible to diagnose from the other end.
+//!
+//! Honouring that literally has a consequence worth stating plainly, because it
+//! is the one soft edge in this module. The decoder reports *events*, not byte
+//! spans: it will tell you a buffer contained `Key(Up)` but not that the arrow
+//! key was bytes 3 through 5. So [`InputRouter::feed`] has a fast path and a
+//! slow path:
+//!
+//! - **Fast path.** If nothing in the buffer was consumed by artm — the common
+//!   case, and the only case while you are typing at a prompt — the *original
+//!   byte slice* is forwarded verbatim. Nothing is re-encoded, nothing is
+//!   normalised, and a sequence artm's decoder has never heard of reaches the
+//!   pane exactly as the terminal sent it.
+//! - **Slow path.** If the buffer contained a binding, the pass-through keys
+//!   around it are re-encoded with [`artm_term::encode`]. This is lossy in
+//!   principle: a key whose exact bytes artm would spell differently is
+//!   spelled artm's way. In practice it needs a buffer that contains both a
+//!   binding *and* ordinary typing, which means a paste or a key repeat that
+//!   straddles a chord — rare, and the alternative is dropping the typing
+//!   entirely.
+//!
+//! Passthrough is the other half. [`PassthroughConfig`](artm_config::schema::PassthroughConfig)
+//! lists keys the program in the pane owns — `<C-c>`, `<C-d>`, `<C-z>`,
+//! `<C-r>`, `<Esc>` — and they are checked **before** the keymap, not after.
+//! artm lacking a binding is a minor annoyance; artm eating the `<C-c>` that
+//! would have stopped a runaway command is a bug you cannot work around from
+//! inside the pane. The pane's own reserve list works the same way and is
+//! supplied at run time by [`InputRouter::reserve`], because the run's pane is
+//! a bash shell and what is running inside it — vim, a pager, a REPL — is
+//! anybody's guess.
+
+use std::collections::BTreeMap;
+
+use artm_config::{Chord, Key, KeyCode, Keymap, Mode};
+use artm_term::{InputDecoder, InputEvent, MouseEvent};
+
+/// What the client should do about some input.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Dispatch {
+    /// Send these bytes to the focused pane's child.
+    ToPane(Vec<u8>),
+    /// Run this action. The name is validated by artm-config at load, so an
+    /// unknown namespace never reaches here.
+    Action {
+        action: String,
+        /// How many times, from a count prefix like `3j`. Always at least 1.
+        count: u32,
+    },
+    /// The mode changed. Reported so the status bar can redraw without the
+    /// caller inspecting the router.
+    ModeChanged(Mode),
+    /// A chord prefix: more keys may follow, and nothing should happen yet.
+    Pending(String),
+    /// Bound to nothing in this mode, and deliberately swallowed. Reported
+    /// rather than silently dropped so `view.which_key` has something to say.
+    Unbound(String),
+    /// A mouse report, for the caller to route by position.
+    Mouse(MouseEvent),
+    /// A bracketed paste's contents.
+    Paste(Vec<u8>),
+    /// The terminal gained or lost focus.
+    Focus(bool),
+}
+
+/// Decodes input and routes it to a pane or an action.
+#[derive(Debug)]
+pub struct InputRouter {
+    decoder: InputDecoder,
+    keymap: Keymap,
+    mode: Mode,
+    /// Keys of a chord in progress.
+    pending: Vec<Key>,
+    /// A count prefix being typed, as in `3j`.
+    count: Option<u32>,
+    /// Armed by `literal_next`: the next key goes to the pane whatever it is.
+    literal_armed: bool,
+    /// Keys the program in the focused pane has declared it needs, by source.
+    reserved: BTreeMap<String, Vec<Key>>,
+    respect_reserve: bool,
+    count_enabled: bool,
+    /// Whether the pane's child has cursor keys in application mode, which
+    /// changes how a re-encoded arrow key must be spelled.
+    app_cursor_keys: bool,
+}
+
+/// A count prefix above this is refused rather than honoured.
+///
+/// `9999j` is a typo, not an intention, and a client that honours it spends a
+/// visible fraction of a second doing something the user has to undo.
+const MAX_COUNT: u32 = 1000;
+
+impl InputRouter {
+    #[must_use]
+    pub fn new(keymap: Keymap, respect_reserve: bool, count_enabled: bool) -> Self {
+        Self {
+            decoder: InputDecoder::new(),
+            keymap,
+            mode: Mode::default(),
+            pending: Vec::new(),
+            count: None,
+            literal_armed: false,
+            reserved: BTreeMap::new(),
+            respect_reserve,
+            count_enabled,
+            app_cursor_keys: false,
+        }
+    }
+
+    /// Build from a loaded configuration.
+    #[must_use]
+    pub fn from_config(loaded: &artm_config::Loaded) -> Self {
+        let pt = &loaded.config.keymap.passthrough;
+        Self::new(loaded.keymap.clone(), pt.respect_pane_reserve, loaded.config.keymap.count_enabled)
+    }
+
+    #[must_use]
+    pub const fn mode(&self) -> Mode {
+        self.mode
+    }
+
+    #[must_use]
+    pub const fn keymap(&self) -> &Keymap {
+        &self.keymap
+    }
+
+    /// Whether a chord is in progress, so the caller knows to arm the timeout.
+    #[must_use]
+    pub fn is_pending(&self) -> bool {
+        !self.pending.is_empty() || self.decoder.is_mid_sequence()
+    }
+
+    /// The chord so far, for a which-key popup.
+    #[must_use]
+    pub fn pending_chord(&self) -> String {
+        Chord(self.pending.clone()).to_string()
+    }
+
+    pub fn set_mode(&mut self, mode: Mode) {
+        self.mode = mode;
+        self.pending.clear();
+        self.count = None;
+    }
+
+    pub fn set_app_cursor_keys(&mut self, on: bool) {
+        self.app_cursor_keys = on;
+    }
+
+    /// Declare the keys the program in the focused pane reserves.
+    ///
+    /// Supplied at run time rather than read from config, which is the change
+    /// artm-config made this run: the reserve list belongs to whatever is
+    /// running in the pane right now, and that changes every time the agent
+    /// opens an editor.
+    pub fn reserve(&mut self, source: impl Into<String>, keys: Vec<Key>) {
+        self.reserved.insert(source.into(), keys);
+    }
+
+    pub fn clear_reserve(&mut self) {
+        self.reserved.clear();
+    }
+
+    /// Every problem `artm keys check` would report for the current pane.
+    #[must_use]
+    pub fn problems(&self) -> Vec<artm_config::KeyProblem> {
+        self.keymap.check(&self.reserved)
+    }
+
+    /// Whether a key must reach the pane whatever the keymap says.
+    fn is_passthrough(&self, key: Key) -> bool {
+        if self.keymap.passthrough.contains(&key) {
+            return true;
+        }
+        self.respect_reserve && self.reserved.values().any(|keys| keys.contains(&key))
+    }
+
+    /// Feed raw bytes from the terminal.
+    ///
+    /// The fast path returns the slice verbatim; see the module doc for why
+    /// that matters and what the slow path costs.
+    pub fn feed(&mut self, bytes: &[u8]) -> Vec<Dispatch> {
+        let mut events = Vec::new();
+        self.decoder.feed(bytes, &mut events);
+        if events.is_empty() {
+            return Vec::new();
+        }
+
+        let mut out = Vec::new();
+        let mut pass: Vec<u8> = Vec::new();
+        let mut consumed_anything = false;
+
+        for event in &events {
+            match event {
+                InputEvent::Key(key) => match self.key(*key) {
+                    KeyOutcome::Pass => pass.extend_from_slice(&artm_term::encode(
+                        *key,
+                        self.app_cursor_keys,
+                    )),
+                    KeyOutcome::Consumed(d) => {
+                        consumed_anything = true;
+                        if !pass.is_empty() {
+                            out.push(Dispatch::ToPane(std::mem::take(&mut pass)));
+                        }
+                        if let Some(d) = d {
+                            out.push(d);
+                        }
+                    }
+                },
+                InputEvent::Raw(raw) => pass.extend_from_slice(raw),
+                InputEvent::Paste(content) => {
+                    consumed_anything = true;
+                    if !pass.is_empty() {
+                        out.push(Dispatch::ToPane(std::mem::take(&mut pass)));
+                    }
+                    out.push(Dispatch::Paste(content.clone()));
+                }
+                InputEvent::Mouse(m) => {
+                    consumed_anything = true;
+                    if !pass.is_empty() {
+                        out.push(Dispatch::ToPane(std::mem::take(&mut pass)));
+                    }
+                    out.push(Dispatch::Mouse(*m));
+                }
+                InputEvent::Focus(f) => {
+                    consumed_anything = true;
+                    if !pass.is_empty() {
+                        out.push(Dispatch::ToPane(std::mem::take(&mut pass)));
+                    }
+                    out.push(Dispatch::Focus(*f));
+                }
+            }
+        }
+
+        if !pass.is_empty() {
+            // The fast path: artm took nothing out of this buffer, so the
+            // buffer goes to the pane exactly as the terminal wrote it. No
+            // re-encoding, and an unfamiliar sequence survives intact.
+            if consumed_anything {
+                out.push(Dispatch::ToPane(pass));
+            } else {
+                out.push(Dispatch::ToPane(bytes.to_vec()));
+            }
+        }
+        out
+    }
+
+    /// Flush a lone `Esc` once the chord timeout expires.
+    pub fn flush_timeout(&mut self) -> Vec<Dispatch> {
+        let mut events = Vec::new();
+        self.decoder.flush_timeout(&mut events);
+        let mut out = Vec::new();
+        for event in events {
+            if let InputEvent::Key(key) = event {
+                match self.key(key) {
+                    KeyOutcome::Pass => {
+                        out.push(Dispatch::ToPane(artm_term::encode(key, self.app_cursor_keys)));
+                    }
+                    KeyOutcome::Consumed(Some(d)) => out.push(d),
+                    KeyOutcome::Consumed(None) => {}
+                }
+            }
+        }
+        // A chord that never completed resolves to nothing rather than firing
+        // its prefix, which is what `keymap.timeout` is for.
+        if !self.pending.is_empty() {
+            let chord = self.pending_chord();
+            self.pending.clear();
+            out.push(Dispatch::Unbound(chord));
+        }
+        out
+    }
+
+    fn key(&mut self, key: Key) -> KeyOutcome {
+        if self.literal_armed {
+            self.literal_armed = false;
+            return KeyOutcome::Pass;
+        }
+
+        if self.mode == Mode::Insert {
+            // The mode switch is the one key artm takes out of insert mode
+            // unconditionally, which is why it is `<C-Space>` and not `Esc`:
+            // vim runs inside panes and an Esc-based switch makes every Esc
+            // wait for the chord timeout.
+            if key == self.keymap.mode_switch {
+                self.set_mode(Mode::Normal);
+                return KeyOutcome::Consumed(Some(Dispatch::ModeChanged(Mode::Normal)));
+            }
+            // Before the keymap, on purpose. See the module doc.
+            if self.is_passthrough(key) {
+                return KeyOutcome::Pass;
+            }
+        } else if let Some(literal) = self.keymap.literal_next {
+            if key == literal {
+                self.literal_armed = true;
+                return KeyOutcome::Consumed(None);
+            }
+        }
+
+        // A count prefix, in modes that have one.
+        if self.mode != Mode::Insert && self.count_enabled && self.pending.is_empty() {
+            if let KeyCode::Char(c) = key.code {
+                if key.mods.is_empty() && c.is_ascii_digit() && !(c == '0' && self.count.is_none()) {
+                    let digit = u32::from(c as u8 - b'0');
+                    let next = self.count.unwrap_or(0).saturating_mul(10).saturating_add(digit);
+                    if next <= MAX_COUNT {
+                        self.count = Some(next);
+                        return KeyOutcome::Consumed(None);
+                    }
+                    // Over the cap: forget the whole count rather than
+                    // silently honouring a prefix of what was typed.
+                    self.count = None;
+                    return KeyOutcome::Consumed(Some(Dispatch::Unbound(format!("{next}"))));
+                }
+            }
+        }
+
+        self.pending.push(key);
+        let chord = Chord(self.pending.clone());
+
+        if let Some(binding) = self.keymap.get(self.mode, &chord) {
+            let action = binding.action.clone();
+            let count = self.count.take().unwrap_or(1);
+            self.pending.clear();
+            // A `mode.*` action is handled here rather than handed back, so
+            // the router's own mode and the caller's view of it cannot drift.
+            if let Some(next) = mode_action(&action) {
+                self.set_mode(next);
+                return KeyOutcome::Consumed(Some(Dispatch::ModeChanged(next)));
+            }
+            return KeyOutcome::Consumed(Some(Dispatch::Action { action, count }));
+        }
+
+        if self.keymap.is_partial(self.mode, &self.pending) {
+            return KeyOutcome::Consumed(Some(Dispatch::Pending(chord.to_string())));
+        }
+
+        let text = chord.to_string();
+        self.pending.clear();
+        self.count = None;
+        if self.mode == Mode::Insert {
+            // Nothing bound: insert mode forwards it.
+            KeyOutcome::Pass
+        } else {
+            // Any other mode swallows it. The user left the pane's input
+            // context deliberately, and letting a stray `q` reach a shell
+            // from copy mode would be worse than doing nothing.
+            KeyOutcome::Consumed(Some(Dispatch::Unbound(text)))
+        }
+    }
+}
+
+/// What a key did.
+enum KeyOutcome {
+    /// Not artm's: the pane gets it.
+    Pass,
+    /// artm took it, with or without something to report.
+    Consumed(Option<Dispatch>),
+}
+
+/// The mode a `mode.*` action switches to.
+fn mode_action(action: &str) -> Option<Mode> {
+    let name = action.strip_prefix("mode.")?;
+    // The action spelling is snake_case and `Mode::parse` takes kebab-case,
+    // because one is a Rust-flavoured identifier and the other is what a
+    // config file writes. Translating here rather than in artm-config keeps
+    // the config spelling stable.
+    Mode::parse(&name.replace('_', "-")).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn keymap() -> Keymap {
+        Keymap::resolve(&artm_config::KeymapConfig::default()).expect("the defaults must resolve")
+    }
+
+    fn router() -> InputRouter {
+        InputRouter::new(keymap(), true, true)
+    }
+
+    fn normal() -> InputRouter {
+        let mut r = router();
+        r.set_mode(Mode::Normal);
+        r
+    }
+
+    fn only_pane(d: &[Dispatch]) -> Vec<u8> {
+        match d {
+            [Dispatch::ToPane(b)] => b.clone(),
+            other => panic!("expected exactly one ToPane, got {other:?}"),
+        }
+    }
+
+    // ---- insert mode forwards bytes untouched ----
+
+    /// The central promise of the input layer. If this fails, artm feels like
+    /// a proxy, which is the one thing an agent CLI cannot tolerate.
+    #[test]
+    fn ordinary_typing_in_insert_mode_reaches_the_pane_byte_for_byte() {
+        let mut r = router();
+        let typed = b"cargo test -p artm\r";
+        assert_eq!(only_pane(&r.feed(typed)), typed.to_vec());
+        assert_eq!(r.mode(), Mode::Insert);
+    }
+
+    #[test]
+    fn a_sequence_the_decoder_does_not_know_is_forwarded_rather_than_swallowed() {
+        let mut r = router();
+        // A made-up CSI sequence from some terminal artm has never heard of.
+        let odd = b"\x1b[>4;2m";
+        assert_eq!(
+            only_pane(&r.feed(odd)),
+            odd.to_vec(),
+            "an unrecognised sequence must reach the agent intact"
+        );
+    }
+
+    #[test]
+    fn utf8_typed_in_insert_mode_survives_byte_for_byte() {
+        let mut r = router();
+        let typed = "échec — 日本語\r".as_bytes();
+        assert_eq!(only_pane(&r.feed(typed)), typed.to_vec());
+    }
+
+    #[test]
+    fn an_arrow_key_in_insert_mode_is_forwarded_as_the_terminal_sent_it() {
+        let mut r = router();
+        assert_eq!(only_pane(&r.feed(b"\x1b[A")), b"\x1b[A".to_vec());
+    }
+
+    // ---- passthrough ----
+
+    /// The reason passthrough is checked before the keymap: artm eating a
+    /// `<C-c>` is worse than artm lacking a binding.
+    #[test]
+    fn the_always_passthrough_keys_reach_the_pane_in_insert_mode() {
+        let mut r = router();
+        for (bytes, name) in [
+            (&b"\x03"[..], "<C-c>"),
+            (&b"\x04"[..], "<C-d>"),
+            (&b"\x1a"[..], "<C-z>"),
+            (&b"\x12"[..], "<C-r>"),
+        ] {
+            let d = r.feed(bytes);
+            assert_eq!(only_pane(&d), bytes.to_vec(), "{name} must reach the pane");
+        }
+    }
+
+    /// A pane running vim needs `<C-w>`, and artm's default keymap binds it in
+    /// normal mode. The reserve list is what keeps insert mode out of the way.
+    #[test]
+    fn a_key_the_pane_program_reserves_reaches_it_in_insert_mode() {
+        let mut r = router();
+        r.reserve("vim", vec![Key::ctrl('w')]);
+        assert_eq!(only_pane(&r.feed(b"\x17")), b"\x17".to_vec());
+    }
+
+    #[test]
+    fn turning_off_respect_pane_reserve_lets_artm_take_the_key_back() {
+        let mut r = InputRouter::new(keymap(), false, true);
+        r.reserve("vim", vec![Key::ctrl('w')]);
+        // Still forwarded, because nothing is bound to <C-w> alone in insert
+        // mode — but no longer because of the reserve list.
+        assert_eq!(only_pane(&r.feed(b"\x17")), b"\x17".to_vec());
+        assert!(r.problems().is_empty(), "insert mode binds nothing the reserve list claims");
+    }
+
+    /// `artm keys check`'s whole output, now reachable.
+    #[test]
+    fn a_binding_that_steals_a_reserved_key_is_reported_as_a_problem() {
+        let mut cfg = artm_config::KeymapConfig::default();
+        cfg.bind.push(artm_config::schema::BindSpec {
+            mode: vec!["insert".into()],
+            keys: "<C-w>".into(),
+            action: "pane.next".into(),
+            ..Default::default()
+        });
+        let mut r = InputRouter::new(Keymap::resolve(&cfg).unwrap(), true, true);
+        r.reserve("vim", vec![Key::ctrl('w')]);
+        let problems = r.problems();
+        assert!(
+            problems.iter().any(|p| matches!(
+                p,
+                artm_config::KeyProblem::PaneReserveConflict { source, .. } if source == "vim"
+            )),
+            "{problems:?}"
+        );
+        // And it is still forwarded, because passthrough beats the binding.
+        assert_eq!(only_pane(&r.feed(b"\x17")), b"\x17".to_vec());
+    }
+
+    // ---- the mode switch ----
+
+    #[test]
+    fn the_mode_switch_is_the_one_key_insert_mode_gives_up() {
+        let mut r = router();
+        // <C-Space> is NUL on the wire.
+        let d = r.feed(b"\x00");
+        assert_eq!(d, vec![Dispatch::ModeChanged(Mode::Normal)]);
+        assert_eq!(r.mode(), Mode::Normal);
+    }
+
+    /// Not Esc, and the reason is in artm-config's own comment: vim runs
+    /// inside panes.
+    #[test]
+    fn escape_does_not_switch_modes_because_vim_runs_inside_panes() {
+        let mut r = router();
+        r.feed(b"\x1b");
+        let d = r.flush_timeout();
+        assert_eq!(only_pane(&d), b"\x1b".to_vec(), "Esc belongs to the pane");
+        assert_eq!(r.mode(), Mode::Insert);
+    }
+
+    #[test]
+    fn normal_mode_returns_to_insert_on_i_and_on_escape() {
+        for bytes in [&b"i"[..], &b"\x1b\x1b"[..]] {
+            let mut r = normal();
+            let d = r.feed(bytes);
+            assert!(
+                d.contains(&Dispatch::ModeChanged(Mode::Insert)),
+                "{bytes:?} should return to insert: {d:?}"
+            );
+            assert_eq!(r.mode(), Mode::Insert);
+        }
+    }
+
+    #[test]
+    fn mode_actions_are_applied_by_the_router_so_its_mode_cannot_drift() {
+        let mut r = normal();
+        assert_eq!(r.feed(b"["), vec![Dispatch::ModeChanged(Mode::Copy)]);
+        assert_eq!(r.mode(), Mode::Copy);
+        assert_eq!(r.feed(b"v"), vec![Dispatch::ModeChanged(Mode::Visual)]);
+        assert_eq!(r.mode(), Mode::Visual);
+    }
+
+    #[test]
+    fn every_mode_action_in_the_default_keymap_names_a_real_mode() {
+        let km = keymap();
+        for (_, _, binding) in km.iter() {
+            if let Some(name) = binding.action.strip_prefix("mode.") {
+                assert!(
+                    mode_action(&binding.action).is_some(),
+                    "mode.{name} does not name a mode artm has"
+                );
+            }
+        }
+    }
+
+    // ---- actions ----
+
+    #[test]
+    fn a_bound_key_in_normal_mode_fires_its_action() {
+        let mut r = normal();
+        assert_eq!(
+            r.feed(b"h"),
+            vec![Dispatch::Action { action: "pane.focus_left".into(), count: 1 }]
+        );
+    }
+
+    /// The binding the product is for: jump to whatever is waiting.
+    #[test]
+    fn the_leader_chord_for_the_next_awaiting_run_resolves() {
+        let mut r = normal();
+        let pending = r.feed(b" ");
+        assert!(matches!(pending.as_slice(), [Dispatch::Pending(_)]), "{pending:?}");
+        assert!(r.is_pending());
+        assert_eq!(
+            r.feed(b"n"),
+            vec![Dispatch::Action { action: "agent.focus_next_awaiting".into(), count: 1 }]
+        );
+        assert!(!r.is_pending());
+    }
+
+    #[test]
+    fn a_two_key_chord_reports_its_prefix_before_it_completes() {
+        let mut r = normal();
+        let d = r.feed(b"g");
+        assert_eq!(d, vec![Dispatch::Pending("g".into())]);
+        assert_eq!(r.pending_chord(), "g");
+        assert_eq!(r.feed(b"t"), vec![Dispatch::Action { action: "tab.next".into(), count: 1 }]);
+    }
+
+    #[test]
+    fn a_chord_that_times_out_fires_nothing() {
+        let mut r = normal();
+        r.feed(b"g");
+        let d = r.flush_timeout();
+        assert_eq!(d, vec![Dispatch::Unbound("g".into())], "a timed-out chord must not fire");
+        assert!(!r.is_pending());
+    }
+
+    #[test]
+    fn a_count_prefix_is_passed_to_the_action() {
+        let mut r = normal();
+        assert!(r.feed(b"3").is_empty(), "a digit alone does nothing visible");
+        assert_eq!(
+            r.feed(b"j"),
+            vec![Dispatch::Action { action: "pane.focus_down".into(), count: 3 }]
+        );
+        assert_eq!(
+            r.feed(b"j"),
+            vec![Dispatch::Action { action: "pane.focus_down".into(), count: 1 }],
+            "the count must not persist"
+        );
+    }
+
+    #[test]
+    fn a_multi_digit_count_accumulates() {
+        let mut r = normal();
+        r.feed(b"12");
+        assert_eq!(
+            r.feed(b"j"),
+            vec![Dispatch::Action { action: "pane.focus_down".into(), count: 12 }]
+        );
+    }
+
+    /// `0` is a copy-mode motion, not the start of a count.
+    #[test]
+    fn a_leading_zero_is_a_motion_rather_than_a_count() {
+        let mut r = router();
+        r.set_mode(Mode::Copy);
+        assert_eq!(
+            r.feed(b"0"),
+            vec![Dispatch::Action { action: "copy.line_start".into(), count: 1 }]
+        );
+    }
+
+    #[test]
+    fn an_absurd_count_is_refused_rather_than_honoured() {
+        let mut r = normal();
+        let d = r.feed(b"99999");
+        assert!(
+            d.iter().any(|x| matches!(x, Dispatch::Unbound(_))),
+            "a four-figure count is a typo: {d:?}"
+        );
+        assert_eq!(
+            r.feed(b"j"),
+            vec![Dispatch::Action { action: "pane.focus_down".into(), count: 1 }],
+            "the refused count must not partially apply"
+        );
+    }
+
+    #[test]
+    fn counts_can_be_turned_off_in_configuration() {
+        let mut r = InputRouter::new(keymap(), true, false);
+        r.set_mode(Mode::Copy);
+        // With counts off, `3` is just an unbound key in copy mode.
+        assert_eq!(r.feed(b"3"), vec![Dispatch::Unbound("3".into())]);
+    }
+
+    /// A key bound to nothing outside insert mode must not reach the pane: the
+    /// user left the child's input context on purpose.
+    #[test]
+    fn an_unbound_key_in_a_non_insert_mode_is_swallowed() {
+        let mut r = normal();
+        let d = r.feed(b"\x7f");
+        assert!(
+            matches!(d.as_slice(), [Dispatch::Unbound(_)]),
+            "normal mode must not leak keys into the pane: {d:?}"
+        );
+        assert!(!d.iter().any(|x| matches!(x, Dispatch::ToPane(_))));
+    }
+
+    // ---- literal next ----
+
+    #[test]
+    fn literal_next_sends_the_following_key_to_the_pane_raw() {
+        let mut r = normal();
+        // <C-v> in normal mode is the literal-next key by default.
+        assert!(r.feed(b"\x16").is_empty(), "arming literal-next reports nothing");
+        let d = r.feed(b"h");
+        assert_eq!(only_pane(&d), b"h".to_vec(), "h must reach the pane, not focus a pane");
+        // And the arming is one-shot.
+        assert_eq!(
+            r.feed(b"h"),
+            vec![Dispatch::Action { action: "pane.focus_left".into(), count: 1 }]
+        );
+    }
+
+    // ---- the slow path ----
+
+    /// The documented soft edge: a buffer that mixes typing with a binding.
+    /// The typing must still arrive, even though it is re-encoded.
+    #[test]
+    fn a_buffer_mixing_typing_and_a_mode_switch_delivers_both_halves() {
+        let mut r = router();
+        let d = r.feed(b"abc\x00");
+        assert_eq!(d.len(), 2, "{d:?}");
+        assert_eq!(d[0], Dispatch::ToPane(b"abc".to_vec()));
+        assert_eq!(d[1], Dispatch::ModeChanged(Mode::Normal));
+        assert_eq!(r.mode(), Mode::Normal);
+    }
+
+    #[test]
+    fn typing_after_a_mode_switch_in_the_same_buffer_is_not_sent_to_the_pane() {
+        let mut r = router();
+        let d = r.feed(b"\x00hh");
+        assert_eq!(
+            d,
+            vec![
+                Dispatch::ModeChanged(Mode::Normal),
+                Dispatch::Action { action: "pane.focus_left".into(), count: 1 },
+                Dispatch::Action { action: "pane.focus_left".into(), count: 1 },
+            ],
+            "{d:?}"
+        );
+    }
+
+    // ---- the rest of the decoder's vocabulary ----
+
+    #[test]
+    fn a_bracketed_paste_is_reported_as_a_paste_and_not_as_keys() {
+        let mut r = router();
+        let d = r.feed(b"\x1b[200~git commit -m 'x'\x1b[201~");
+        assert_eq!(d, vec![Dispatch::Paste(b"git commit -m 'x'".to_vec())]);
+    }
+
+    #[test]
+    fn a_mouse_report_is_handed_back_for_the_caller_to_place() {
+        let mut r = router();
+        let d = r.feed(b"\x1b[<0;10;5M");
+        match d.as_slice() {
+            [Dispatch::Mouse(m)] => {
+                assert!(m.pressed);
+                assert_eq!((m.col, m.row), (9, 4), "SGR mouse coordinates are 1-based");
+            }
+            other => panic!("expected a mouse event, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn an_incomplete_sequence_is_held_until_the_rest_arrives() {
+        let mut r = router();
+        assert!(r.feed(b"\x1b[").is_empty(), "half an arrow key must not become anything");
+        assert!(r.is_pending());
+        assert_eq!(only_pane(&r.feed(b"A")), b"\x1b[A".to_vec());
+    }
+
+    #[test]
+    fn switching_mode_explicitly_abandons_a_chord_in_progress() {
+        let mut r = normal();
+        r.feed(b"g");
+        assert!(r.is_pending());
+        r.set_mode(Mode::Insert);
+        assert!(!r.is_pending());
+        assert_eq!(only_pane(&r.feed(b"t")), b"t".to_vec());
+    }
+
+    #[test]
+    fn a_router_built_from_configuration_honours_its_passthrough_settings() {
+        let loaded = artm_config::Loader::new(artm_config::Paths::rooted(std::path::Path::new(
+            "/nonexistent-artm-config-root",
+        )))
+        .load()
+        .expect("the compiled-in defaults must load with no files present");
+        let mut r = InputRouter::from_config(&loaded);
+        assert_eq!(r.mode(), Mode::Insert, "a client starts in insert mode");
+        assert_eq!(only_pane(&r.feed(b"\x03")), b"\x03".to_vec());
+    }
+}

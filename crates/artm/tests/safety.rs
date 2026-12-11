@@ -1,0 +1,173 @@
+//! Terminal-safety invariants, checked over this crate's own source.
+//!
+//! artm-shell has a suite like this and the reason generalises: the dangerous
+//! things a terminal client can do are dangerous *because* a test cannot
+//! safely exercise them. A test that put stdin into raw mode to prove raw mode
+//! works would be the bug. So these tests read the source instead, and they
+//! are blunt on purpose — a string match on a file is a crude check that
+//! nonetheless fails loudly the day somebody moves a call, which is the day it
+//! matters.
+//!
+//! What they protect:
+//!
+//! - `TtyGuard::enter_stdin` calls `tcsetattr` on **fd 0**. Reaching it from a
+//!   test leaves the session that ran `cargo test` with no echo, no newline
+//!   translation and no visible cursor. artm-term made it unreachable from its
+//!   own tests by requiring a witness whose constructor is
+//!   `#[cfg(not(test))]` — but a dependency is never compiled with
+//!   `cfg(test)`, so from *this* crate the witness is always available and the
+//!   protection has to be local.
+//! - The `artm` binary takes over a terminal and runs until signalled, so
+//!   nothing in this crate may spawn it. AGENT.md rule 5 forbids it outright.
+//! - Plain text output must go through `out::Output`, not `println!` or
+//!   `std::io::stdout()`. A `stdout()` write in this project has already been a
+//!   real bug once.
+
+use std::path::{Path, PathBuf};
+
+fn crate_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+}
+
+/// Every Rust file in this crate, with its path.
+fn sources() -> Vec<(PathBuf, String)> {
+    let mut out = Vec::new();
+    for dir in ["src", "tests"] {
+        collect(&crate_root().join(dir), &mut out);
+    }
+    assert!(out.len() >= 8, "the source scan found only {} files, which cannot be right", out.len());
+    out
+}
+
+fn collect(dir: &Path, out: &mut Vec<(PathBuf, String)>) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            collect(&path, out);
+        } else if path.extension().is_some_and(|e| e == "rs") {
+            let text = std::fs::read_to_string(&path).expect("a source file must be readable");
+            out.push((path, text));
+        }
+    }
+}
+
+/// The real terminal may be claimed from exactly one place.
+///
+/// Not "from the binary": from `main.rs`, in one function, which is short
+/// enough that a reviewer can see what it does. Anywhere else is a test or a
+/// library path, and neither has any business asserting that this process is a
+/// terminal client.
+#[test]
+fn the_real_terminal_is_claimed_only_from_the_binarys_entry_point() {
+    for (path, text) in sources() {
+        let hits = text.matches("claim_from_main").count();
+        let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        if name == "main.rs" {
+            assert_eq!(
+                hits, 1,
+                "main.rs must claim the terminal exactly once, found {hits} mentions"
+            );
+        } else if name == "safety.rs" {
+            // This file names it in prose and in this test.
+        } else {
+            assert_eq!(
+                hits, 0,
+                "{} names claim_from_main; only main.rs may",
+                path.display()
+            );
+        }
+    }
+}
+
+/// `enter_stdin` is the one call in artm-term that can touch fd 0.
+#[test]
+fn nothing_in_this_crate_puts_file_descriptor_zero_into_raw_mode() {
+    for (path, text) in sources() {
+        if path.file_name().is_some_and(|n| n == "safety.rs") {
+            continue;
+        }
+        assert!(
+            !text.contains("enter_stdin"),
+            "{} calls TtyGuard::enter_stdin, which would put the caller's own terminal into \
+             raw mode. A client gets its descriptor from claim_from_main in main.rs.",
+            path.display()
+        );
+        assert!(
+            !text.contains("tcsetattr"),
+            "{} calls tcsetattr directly; terminal state belongs to artm-term",
+            path.display()
+        );
+    }
+}
+
+/// AGENT.md rule 5: the `artm` binary is never run. It takes over a tty, puts
+/// it in raw mode and runs until signalled, so a test that spawned it would
+/// hang at best.
+#[test]
+fn no_test_in_this_crate_spawns_a_process() {
+    for (path, text) in sources() {
+        if path.file_name().is_some_and(|n| n == "safety.rs") {
+            continue;
+        }
+        for forbidden in ["Command::new", "std::process::Command", "setsid", "fork("] {
+            assert!(
+                !text.contains(forbidden),
+                "{} mentions {forbidden}; nothing in the client spawns anything, least of \
+                 all itself",
+                path.display()
+            );
+        }
+    }
+}
+
+/// Plain text goes through `Output`, which owns a duplicate of fd 1 and returns
+/// its errors. The lints make these warnings; this makes them unmissable, and
+/// covers `std::io::stdout()`, which no lint catches.
+#[test]
+fn plain_text_output_goes_through_the_owned_sink_and_not_through_stdout() {
+    for (path, text) in sources() {
+        let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        if name == "safety.rs" {
+            continue;
+        }
+        for forbidden in ["println!", "print!", "eprintln!", "eprint!", "io::stdout()"] {
+            assert!(
+                !text.contains(forbidden),
+                "{} uses {forbidden}; plain text goes through out::Output and frames go \
+                 through artm-term's backend",
+                path.display()
+            );
+        }
+    }
+}
+
+/// The workspace denies these three, and a client is exactly where a
+/// half-finished path is tempting. The convention is `Error::Unsupported`
+/// naming what is missing.
+#[test]
+fn no_placeholder_macros_survive_in_the_client() {
+    for (path, text) in sources() {
+        if path.file_name().is_some_and(|n| n == "safety.rs") {
+            continue;
+        }
+        for forbidden in ["todo!", "unimplemented!", "dbg!"] {
+            assert!(!text.contains(forbidden), "{} contains {forbidden}", path.display());
+        }
+    }
+}
+
+/// The workspace forbids `unsafe` outside artm-pty, and this crate adds none.
+#[test]
+fn this_crate_contains_no_unsafe_at_all() {
+    for (path, text) in sources() {
+        if path.file_name().is_some_and(|n| n == "safety.rs") {
+            continue;
+        }
+        assert!(
+            !text.contains("unsafe "),
+            "{} contains unsafe; the workspace forbids it here",
+            path.display()
+        );
+    }
+}

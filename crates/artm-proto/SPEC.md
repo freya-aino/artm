@@ -338,9 +338,6 @@ this crate's `every_task_state_variant_keeps_its_tag` pins the numbering that
 
 ## Open decisions
 
-- `thiserror` is a declared dependency and unused; this crate funnels through
-  `artm_core::Error`. Removing it from the manifest requires a `Cargo.lock`
-  edit, so it is left for whoever owns the lock.
 - `PROTO_MAJOR` is still 0, so nothing here is frozen yet. Every pinned tag and
   feature bit becomes permanent at 1.0, and the golden tests are what will make
   that promise keepable.

@@ -58,8 +58,13 @@ or a viewer.
 - **Title precedence is fixed**: an explicit user name, then the OSC title the
   program set, then a default derived from the kind. A user who named a pane
   must not have that name overwritten by a program.
-- Agent panes are identifiable as such and expose their harness, because the
-  status bar and the run state machine both need it.
+- Agent panes are **identifiable as such**, because the status bar and the run
+  state machine both need to know. They carry no harness name: artm is the
+  harness, so there is nothing left to name, and *which* run a pane is showing
+  is the pane's `run` field — the same fact `artm-proto`'s `PaneSummary` puts on
+  the wire — rather than a second copy buried in its kind.
+- A viewer pane names a view that something still owns. There is no cache report
+  and no MCP status view, because the pivot deleted both of those subsystems.
 - Feeding output marks the pane **dirty**; the daemon's frame tick consults
   that rather than diffing every pane every tick.
 - A pane is **alive until it records an exit**, and an exit is a recorded fact,

@@ -93,10 +93,23 @@ setsid timeout 180 cargo test -p artm-sandbox --test real_bwrap -- --ignored \
   default profile sets `HOME` to it (see `SandboxProfile::scratch_home`), and a
   missing `$HOME` is a failed launch rather than a failed command. Whoever wires
   the run loop must create it; this crate does no I/O and cannot.
-- **`PtySupervisor::foreground_pgrp`, `signal_pgrp` and `watch_pid` all return
-  `Unsupported`** in `artm-pty` today. ADR-0016 resolves the *design* question
-  of how they interact with a PID namespace; they still have to be implemented
-  before the default profile's supervision story is real.
+- **`watch_pid` is the supervision call that can still fail under this crate's
+  own profile**, and the reason is a PID namespace rather than a missing
+  implementation. The distinction matters because two earlier versions of this
+  bullet got it wrong, and it is easy to get wrong: `foreground_pgrp`,
+  `signal_pgrp` and `watch_pid` are *default* methods on
+  `artm_pty::PtySupervisor`, and a default method's body returning
+  `Error::Unsupported` says what an implementor that has not overridden it does
+  — not what the real one does. `LinuxPtySupervisor` overrides all three
+  (`tcgetpgrp`, `kill_process_group`, `pidfd_open`); `MockSupervisor` overrides
+  the first two and leaves `watch_pid` on the default, because no test needs a
+  pidfd for a process it did not spawn. So the live gap is narrow: `pidfd_open`
+  on a pid an isolated PID namespace has made invisible returns `Unsupported` at
+  run time, and a caller must fall back rather than conclude the job is dead.
+  Rule 9 keeps that off the default path by refusing `PidPolicy::Isolated`
+  outright unless `Supervision::InBand` was chosen instead — which is ADR-0016's
+  resolution — so the untested case is exactly the in-band profile. Nothing in
+  this crate calls these three yet, so nothing exercises that fallback.
 - **No seccomp filter.** A sandboxed command may call any syscall its uid
   allows. `--seccomp` needs a compiled BPF program, which needs a dependency the
   ceiling does not allow yet. Named in SPEC.md under *Open decisions*.

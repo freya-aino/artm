@@ -6,18 +6,34 @@ use artm_pty::{ExitStatus, PtyHandle};
 use serde::{Deserialize, Serialize};
 
 /// What a pane is for.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// `Agent` carries nothing. Before the pivot it named the harness the agent had
+/// been launched from, because artm drove somebody else's CLI and the name was
+/// the only handle it had on what was running. artm *is* the harness now, so
+/// there is no name left to carry: every agent pane is the same kind of agent.
+/// The pane's identity as a *run* lives in [`Pane::run`], which is also what
+/// `artm-proto`'s `PaneSummary` puts on the wire — putting a `RunId` in here too
+/// would be a second copy of the same fact, settable at a different moment (a
+/// pane is created before its run is attached) and therefore able to disagree
+/// with the first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PaneKind {
     /// A plain shell.
     Shell,
-    /// An agent launched from a named harness.
-    Agent { harness: String },
+    /// An agent run: artm calling a provider and executing what it decides.
+    Agent,
     /// An artm-rendered view rather than a child process: the dashboard, a
     /// picker, a transcript viewer. Has no PTY.
     Viewer { view: ViewKind },
 }
 
+/// The artm-rendered views a [`PaneKind::Viewer`] pane can be showing.
+///
+/// There is no `CacheReport` and no `McpStatus`. The pivot deleted the cache
+/// layer outright and removed MCP brokering so completely that `artm-config` v2
+/// refuses a config file containing an `[mcp]` section; a view is a window onto
+/// state that something owns, and nothing owns either of those any more.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ViewKind {
@@ -25,8 +41,6 @@ pub enum ViewKind {
     AgentPicker,
     WorktreePicker,
     SessionPicker,
-    CacheReport,
-    McpStatus,
     EventLog,
     Transcript,
 }
@@ -82,7 +96,7 @@ impl Pane {
     }
 
     /// The title to display: an explicit name, else the child's OSC title, else
-    /// the harness or kind.
+    /// a default derived from the kind.
     #[must_use]
     pub fn title(&self) -> &str {
         if let Some(t) = &self.title_override {
@@ -94,28 +108,19 @@ impl Pane {
         }
         match &self.kind {
             PaneKind::Shell => "shell",
-            PaneKind::Agent { harness } => harness,
+            PaneKind::Agent => "agent",
             PaneKind::Viewer { .. } => "view",
         }
     }
 
     #[must_use]
-    pub fn is_agent(&self) -> bool {
-        matches!(self.kind, PaneKind::Agent { .. })
+    pub const fn is_agent(&self) -> bool {
+        matches!(self.kind, PaneKind::Agent)
     }
 
     #[must_use]
     pub const fn is_alive(&self) -> bool {
         self.exit.is_none()
-    }
-
-    /// The harness id, if this is an agent pane.
-    #[must_use]
-    pub fn harness(&self) -> Option<&str> {
-        match &self.kind {
-            PaneKind::Agent { harness } => Some(harness),
-            _ => None,
-        }
     }
 
     /// Feed PTY output into the grid and mark the pane dirty.
@@ -143,8 +148,8 @@ mod tests {
 
     #[test]
     fn title_prefers_an_explicit_name_then_osc_then_the_kind() {
-        let mut p = pane(PaneKind::Agent { harness: "claude".into() });
-        assert_eq!(p.title(), "claude", "falls back to the harness name");
+        let mut p = pane(PaneKind::Agent);
+        assert_eq!(p.title(), "agent", "falls back to the kind");
 
         p.feed(b"\x1b]0;building\x07");
         assert_eq!(p.title(), "building", "the child's OSC title wins over the kind");
@@ -160,13 +165,61 @@ mod tests {
     }
 
     #[test]
-    fn agent_panes_are_identifiable_and_expose_their_harness() {
-        let a = pane(PaneKind::Agent { harness: "aider".into() });
+    fn agent_panes_are_identifiable_without_naming_a_harness() {
+        let mut a = pane(PaneKind::Agent);
         assert!(a.is_agent());
-        assert_eq!(a.harness(), Some("aider"));
+        assert_eq!(
+            a.run, None,
+            "the kind says what a pane is; the run id says which run it is, and it \
+             is attached later"
+        );
+        a.run = Some(RunId::from_parts(1, 1));
+        assert!(a.is_agent(), "attaching a run does not change the kind");
+
         let s = pane(PaneKind::Shell);
         assert!(!s.is_agent());
-        assert_eq!(s.harness(), None);
+    }
+
+    #[test]
+    fn no_pane_kind_names_a_concept_the_pivot_deleted() {
+        // `PaneKind` and `ViewKind` are a serialized surface, so the set of
+        // variants is an interface rather than an implementation detail. This
+        // crate has no JSON writer to inspect the wire spelling with, but the
+        // derived `Debug` is generated from the same variant names, so it is a
+        // faithful enough witness for what we are asserting: that no pane kind
+        // names a harness, the deleted cache layer, or MCP brokering.
+        //
+        // The array is written out one variant at a time on purpose. The `match`
+        // below is exhaustive with no wildcard arm, so adding a variant and
+        // forgetting it here is a compile error, not a silently unchecked case.
+        let all = [
+            PaneKind::Shell,
+            PaneKind::Agent,
+            PaneKind::Viewer { view: ViewKind::Dashboard },
+            PaneKind::Viewer { view: ViewKind::AgentPicker },
+            PaneKind::Viewer { view: ViewKind::WorktreePicker },
+            PaneKind::Viewer { view: ViewKind::SessionPicker },
+            PaneKind::Viewer { view: ViewKind::EventLog },
+            PaneKind::Viewer { view: ViewKind::Transcript },
+        ];
+        for kind in all {
+            let shown = format!("{kind:?}").to_ascii_lowercase();
+            assert!(!shown.contains("harness"), "{shown} still names a harness");
+            assert!(!shown.contains("cache"), "{shown} names the deleted cache layer");
+            assert!(!shown.contains("mcp"), "{shown} names MCP brokering");
+            // Exhaustive, wildcard-free: the compiler is the real assertion.
+            match kind {
+                PaneKind::Shell | PaneKind::Agent => {}
+                PaneKind::Viewer { view } => match view {
+                    ViewKind::Dashboard
+                    | ViewKind::AgentPicker
+                    | ViewKind::WorktreePicker
+                    | ViewKind::SessionPicker
+                    | ViewKind::EventLog
+                    | ViewKind::Transcript => {}
+                },
+            }
+        }
     }
 
     #[test]

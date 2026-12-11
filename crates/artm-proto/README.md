@@ -150,5 +150,3 @@ Events: `state_changes_are_never_droppable`,
   `artm-shell` and `artm-provider`, or the shared types moving down into
   `artm-core` as `TaskState` already has. The SPEC argues the second is right
   but does not make the change, because `artm-core` is not this crate's.
-- `thiserror` is declared and unused. Removing it needs a `Cargo.lock` edit,
-  which this crate does not own.

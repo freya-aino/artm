@@ -37,8 +37,11 @@ locking and no async runtime. Six fd kinds, distinguished by the packed
 
 Requirements:
 
-- **One `timerfd`** drives the frame tick *and* every deadline (debounce
-  windows, idle thresholds, trash sweeps). Not a timer per concern.
+- **One `timerfd`** drives the frame tick *and* every deadline
+  (`shell.turn_deadline`, `run.stalled_after`, `run.retain` sweeps). Not a timer
+  per concern. The list used to say "debounce windows"; there is no debounce any
+  more, because a state change is now a fact artm already holds rather than a
+  verdict worth waiting to see repeated.
 - **One `eventfd`** is the only way anything off-thread gets the loop's
   attention — including the signal handler, which therefore needs to be nothing
   more than a write.
@@ -76,14 +79,21 @@ broken (or disconnect that one client), and leave everything else running.
 
 ## The frame tick
 
-At most one frame per client per tick (`monitor.tick`, default 60 Hz-ish).
-Per tick:
+At most one frame per client per tick, 60 Hz-ish. Per tick:
 
 1. Drain readable ptys into their grids.
 2. For each client, compute a delta per **dirty** pane only — the dirty set is a
    bitset indexed by slot, sized from `SlotMap::slot_capacity()`.
-3. Coalesce screen updates per `monitor.screen_coalesce`.
+3. Coalesce screen updates.
 4. Emit state transitions, which are **never droppable**.
+
+The tick rate and the coalesce window used to be `monitor.tick` and
+`monitor.screen_coalesce`. They are **not configurable at this commit**:
+`[monitor]` went with the classifier and `artm-config` v2 refuses the section
+outright (`a_pre_pivot_section_is_no_longer_a_key_this_build_accepts`). The
+requirement above is a requirement on the loop, not on a key; deciding whether
+these become config again, and under which section, belongs to this crate's own
+pass.
 
 A pane producing 100 MB/s must cost 60 deltas per second, not 100 MB/s on the
 socket. That property belongs to [artm-grid](../artm-grid/SPEC.md#adr-0005--transport-grid-deltas-not-raw-terminal-bytes);
@@ -101,14 +111,23 @@ the daemon's job is not to defeat it by queueing per write.
 > `TaskState` is a fact rather than a verdict, `MonitorConfig` is gone from the
 > schema, and what the daemon owns per run is the turn loop in `artm-run`.
 > Rewriting this section is this crate's own pass's job.
+>
+> The two paragraphs that used to follow this note outside the quote are pulled
+> inside it, because they asserted the same dead design in the present tense
+> rather than describing it: "`AwaitingInput` at high urgency must reach a
+> subscriber without waiting for the debounce window", and "transcripts are
+> persisted up to `monitor.transcript_max` ... retained per `runs_retain` and
+> `runs_retain_count`". There is no debounce window to beat, `artm harness lint`
+> is a pre-pivot subcommand, and none of those three keys exists: the surviving
+> facts are `run.transcript_max`, `run.retain` and `run.retain_count` on
+> `RunConfig`.
 
-Transitions are persisted and published. `AwaitingInput` at high urgency must
-reach a subscriber **without waiting for the debounce window** — a user waiting
-on an agent is the case the product exists for.
-
-Transcripts are persisted up to `monitor.transcript_max`, because they are the
-input to `artm harness lint`. Finished runs are retained per `runs_retain` and
-`runs_retain_count`.
+What survives of that section, stated as narrowly as it can be without guessing
+at the rewrite: a state transition is **persisted and published**, and
+`AwaitingInput` is the one that must reach a subscriber promptly, because a user
+waiting on an agent is the case the product exists for. A finished run's
+transcript and journal are bounded by `run.transcript_max` and expire under
+`run.retain` / `run.retain_count`, whichever bites first.
 
 ## Signals and reload
 

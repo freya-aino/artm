@@ -125,8 +125,10 @@ nothing else checks that both halves still agree. See
 - `thiserror` is a declared dependency and unused; this crate funnels through
   `artm_core::Error`. Either a local error enum materialises or the dependency
   comes out.
-- The `[lints.rust]` comment in `Cargo.toml` cites `src/tty.rs` as the second
-  audited `unsafe` site. That file is in **artm-term**, not here. The comment is
-  shared boilerplate between the two crates that relax `unsafe_code`, and it is
-  wrong in both: this crate has `spawn.rs` and no `tty.rs`, artm-term has
-  `tty.rs` and no `spawn.rs`. Each should name only its own.
+- Resolved, and recorded because it was wrong for a while: the `[lints.rust]`
+  comment in `Cargo.toml` used to cite `src/tty.rs` as a second audited
+  `unsafe` site. That file is **artm-term**'s and this crate has never had one.
+  The comment was boilerplate shared between the two crates that relaxed
+  `unsafe_code`; there is only one such crate now — `6502acb` put artm-term
+  back to `forbid` — so the comment names `src/spawn.rs` and nothing else, and
+  `scripts/check-unsafe.sh` pins the count at one crate and one file.

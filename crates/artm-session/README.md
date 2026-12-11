@@ -11,11 +11,11 @@ property test that the whole layout model rests on. The design is in
 | Module | Contents | Tests |
 |---|---|---|
 | `layout` | `LayoutTree`, `Axis`, `Child` | 18 |
-| `pane` | `Pane`, `PaneKind`, `ViewKind` | 5 |
+| `pane` | `Pane`, `PaneKind`, `ViewKind` | 6 |
 | `session` | `Session`, `Window` | 9 |
 | `registry` | `Registry` | 13 |
 
-45 tests, all passing.
+46 tests, all passing.
 
 ## What the tests pin down
 
@@ -42,6 +42,13 @@ Naming and lookup, which is user-facing surface:
 `an_explicit_numeric_name_wins_over_slot_lookup`,
 `most_recent_tracks_activity_not_creation`.
 
+Panes: `no_pane_kind_names_a_concept_the_pivot_deleted` keeps the serialized
+variant set honest — no harness name, no cache report, no MCP status — and its
+exhaustive wildcard-free `match` makes a new variant a compile error rather than
+an unchecked case. `agent_panes_are_identifiable_without_naming_a_harness` pins
+the other half: the kind says *what* a pane is, the `run` field says *which* run
+it is showing, and attaching a run does not change the kind.
+
 And the queries the agentic layer depends on:
 `sessions_using_a_worktree_are_reported`, `panes_inside_a_path_are_detected`,
 `run_state_counts_group_by_state`, `detaching_a_client_removes_it_everywhere`.
@@ -50,4 +57,6 @@ And the queries the agentic layer depends on:
 
 - Nothing outside this crate uses `Registry`, `Session` or `Window`: there is no
   daemon to own them. See [artmd](../artmd/SPEC.md).
-- `tracing` and `smallvec` are declared in `Cargo.toml` and unused.
+- `tracing` is declared in `Cargo.toml` and unused: this crate makes no I/O
+  calls, so it has nothing to log that its caller does not already know.
+  (`smallvec` *is* used — `LayoutTree`'s children are a `SmallVec`.)

@@ -231,8 +231,14 @@ damage a test can do.
 - `render.rs` ships a `smallvec_shim` placeholder (`type SmallVec<T> = Vec<T>`)
   while `smallvec` is already a dependency.
 - `unicode-width` and `tracing` are declared and unused.
-- The `Cargo.toml` lint comment cites `src/spawn.rs`, which is in artm-pty, not
-  here. It also still relaxes `unsafe_code` to `allow`, which this crate no
-  longer needs: there is no `unsafe` left in `src/`. Tightening it is a
-  workspace-lint decision rather than a local one, so it is left alone and noted
-  here.
+- `unsafe_code` is **no longer relaxed here**: `6502acb` set it back to the
+  workspace-wide `forbid` once Group A removed the crate's last `unsafe`, and
+  `[lints.rust]` in `Cargo.toml` now re-states `forbid` with the argument for
+  why the relaxation is not needed. Earlier copies of this section claimed the
+  crate still allowed `unsafe` and that the lint comment cited artm-pty's
+  `src/spawn.rs`; neither is true at this commit, and
+  `scripts/check-unsafe.sh` is the gate that would notice if it stopped being
+  true — it expects exactly one crate relaxing the lint (artm-pty) and exactly
+  one file containing an `unsafe` construct (`crates/artm-pty/src/spawn.rs`).
+  Note that the gate counts a locally re-stated `forbid` as *not* a relaxation,
+  which is precisely the case this crate is.

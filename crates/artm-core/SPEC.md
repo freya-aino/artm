@@ -122,28 +122,35 @@ Three variants carry policy rather than information:
 
 ## Task state
 
-`TaskState` lives here, not in artm-agent, because four crates must agree on it:
-artm-config parses it out of harness TOML, artm-proto puts it on the wire,
-artm-agent decides it, artm-term renders it. One definition, no conversions.
+`TaskState` lives here rather than in whichever crate decides it, because
+several crates must agree on it: artm-proto puts it on the wire, artm-run
+decides it, artm-shell reports what the shell did, and artm-term renders it. One
+definition, no conversions.
 
 Eight states: `Starting`, `Working`, `Idle`, `AwaitingInput`, `Stalled`,
 `Finished`, `Failed`, `Killed`, plus `Unknown`.
 
-- **`Unknown` is a first-class answer**, not an error. Every state except
-  `Starting`, `Finished`, `Failed` and `Killed` is inferred from heuristics, and
-  artm would rather say "I cannot tell" than assert something false about an
-  agent someone is relying on. It is also the `Default`.
-- **`Finished` is deliberately not terminal.** A REPL harness can be
-  soft-finished by a `finished_regex` and then start working again. Only
-  `Failed` and `Killed` are terminal.
+- **These are facts, not guesses.** artm is the harness: it dispatched the
+  command, it holds the turn decision, and it read the exit status out of band.
+  `AwaitingInput` means the model returned a question, not that a rule matched a
+  prompt-shaped line on a screen.
+- **`Unknown` is a first-class answer**, not an error, and it survives for
+  exactly one case: a shell whose framing broke, which artm-proto reports as
+  `Reason::FramingLost`. artm would rather say "I cannot tell" than assert
+  something false about a run someone is relying on. It is also the `Default`,
+  so a state nobody has set yet reads as unknown rather than as `Starting`.
+- **`Finished` is deliberately not terminal.** A finished run can be resumed:
+  answering it puts it back to work. Only `Failed` and `Killed` are terminal.
 - `AwaitingInput` is the state the whole product exists to surface.
 - Every state has a distinct glyph, because they share a status bar.
 
-`Confidence` orders `Timing < Rule < Certain` and is carried alongside every
-inferred state so consumers can choose their own threshold: a status bar shows a
-low-confidence guess, a desktop notification does not fire on one. `Urgency`
-decides whether a change bypasses the debounce window. `OutcomeClass`
-distinguishes a clean exit from an interrupt (typically 130) from a signal.
+`Confidence` orders `Low < Medium < Certain` and records how directly a fact was
+observed, not how much a classification is trusted — an exit status read out of
+band is `Certain`, a turn's text recovered from a rendered screen is not.
+Consumers choose their own threshold: a status bar shows a `Low` reading and
+says so, a desktop notification does not fire on one. `Urgency` decides how
+loudly a change is announced. `OutcomeClass` distinguishes a clean exit from an
+interrupt (typically 130) from a signal.
 
 ## Open decisions
 

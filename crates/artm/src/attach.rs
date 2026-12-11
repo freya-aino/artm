@@ -209,6 +209,58 @@ impl Driver for Terminal {
     }
 }
 
+/// The session to attach to, creating one if the daemon has none.
+///
+/// What a multiplexer does when you type its name: `tmux` and `zellij` both
+/// open a session rather than telling you to make one first. The daemon
+/// already picks its most recently active session when a client names none —
+/// so the only case left is a daemon with nothing in it, and "there is no
+/// session to attach to; `artm new` makes one" is a sentence a user can only
+/// answer by typing the command artm could have run itself.
+///
+/// A **named** target that does not exist is still an error. Asking for
+/// `review` and silently getting a new empty session instead would be the
+/// wrong kind of helpful: the name was the request.
+///
+/// `Ok(None)` means "let the daemon choose", which is not the same as
+/// `Ok(Some(the most recent))` computed here: the daemon's answer is the
+/// authoritative one and it may have changed between the listing and the
+/// attach.
+pub fn session_to_attach<D: Duplex>(
+    client: &mut Client<D>,
+    target: Option<&str>,
+    cwd: Option<&std::path::Path>,
+    size: Size,
+) -> Result<Option<SessionId>> {
+    if let Some(name) = target {
+        return crate::cli::resolve_session(client, Some(name));
+    }
+    let DaemonMsg::SessionList(list) = client.exchange(&ClientMsg::ListSessions)? else {
+        return Err(Error::protocol(
+            "the daemon answered ListSessions with something else".to_owned(),
+        ));
+    };
+    if !list.is_empty() {
+        return Ok(None);
+    }
+    // The daemon names it from its own template: a client that invented a name
+    // here would be a second naming policy to keep in step with the first.
+    let reply = client.exchange(&ClientMsg::CreateSession {
+        name: None,
+        cwd: cwd.map(|p| p.display().to_string()),
+        size,
+        branch: None,
+        from_ref: None,
+    })?;
+    match reply {
+        DaemonMsg::Attached { session, .. } => Ok(Some(session.summary.id)),
+        other => Err(Error::protocol(format!(
+            "the daemon answered CreateSession with {} rather than the session it made",
+            crate::cli::daemon_variant(&other)
+        ))),
+    }
+}
+
 /// An attached client: the three panes, the mirror, the roster and the loop.
 #[derive(Debug)]
 pub struct Attachment<D: Duplex> {
@@ -1057,6 +1109,99 @@ mod tests {
         let mut driver = Scripted::new(keys);
         let exit = a.run(&mut driver, &mut backend).expect("the loop must not fail");
         (exit, backend)
+    }
+
+    /// Typing the name of a multiplexer must open something.
+    #[test]
+    fn a_daemon_with_no_sessions_gets_one_made_rather_than_a_sentence_about_artm_new() {
+        let (end, mut peer) = loopback();
+        let mut client = Client::new(end, AnyCodec::default());
+        client.offer(Features::client_default()).expect("offer");
+        let hello = peer.expect_one().expect("hello");
+        peer.answer_hello(&hello, Features::daemon_default(), true, false).expect("answer");
+        client.settle().expect("settle");
+
+        peer.say(&DaemonMsg::SessionList(Vec::new())).expect("an empty daemon");
+        peer.say(&DaemonMsg::Attached {
+            session: Box::new(snapshot(vec![pane(0, None)])),
+            epoch: 1,
+        })
+        .expect("the session it made");
+
+        let made = session_to_attach(
+            &mut client,
+            None,
+            Some(std::path::Path::new("/tmp/project")),
+            Size::new(60, 39),
+        )
+        .expect("a session must be created");
+        assert_eq!(made, Some(SessionId::from_parts(1, 1)));
+
+        let sent = peer.received().expect("decode");
+        let created = sent
+            .iter()
+            .find_map(|m| match m {
+                ClientMsg::CreateSession { name, cwd, size, .. } => {
+                    Some((name.clone(), cwd.clone(), *size))
+                }
+                _ => None,
+            })
+            .expect("a CreateSession must have gone out");
+        assert_eq!(created.0, None, "the daemon names it from its own template");
+        assert_eq!(created.1.as_deref(), Some("/tmp/project"), "a multiplexer opens where you are");
+        assert_eq!(created.2, Size::new(60, 39));
+    }
+
+    /// A daemon that has sessions is left to pick: its answer is the
+    /// authoritative one and it may have changed since the listing.
+    #[test]
+    fn a_daemon_that_has_sessions_is_asked_for_none_in_particular() {
+        let (end, mut peer) = loopback();
+        let mut client = Client::new(end, AnyCodec::default());
+        client.offer(Features::client_default()).expect("offer");
+        let hello = peer.expect_one().expect("hello");
+        peer.answer_hello(&hello, Features::daemon_default(), true, false).expect("answer");
+        client.settle().expect("settle");
+
+        let mut summary = snapshot(vec![pane(0, None)]).summary;
+        summary.name = "work".to_owned();
+        peer.say(&DaemonMsg::SessionList(vec![summary])).expect("say");
+
+        let chosen = session_to_attach(&mut client, None, None, Size::new(60, 39))
+            .expect("the listing must be enough");
+        assert_eq!(chosen, None, "None means the daemon chooses, not that nothing was found");
+        assert!(
+            !peer
+                .received()
+                .expect("decode")
+                .iter()
+                .any(|m| matches!(m, ClientMsg::CreateSession { .. })),
+            "a daemon with a session must not be given another one"
+        );
+    }
+
+    /// Asking for a name is asking for that name.
+    #[test]
+    fn a_named_session_that_does_not_exist_is_still_an_error() {
+        let (end, mut peer) = loopback();
+        let mut client = Client::new(end, AnyCodec::default());
+        client.offer(Features::client_default()).expect("offer");
+        let hello = peer.expect_one().expect("hello");
+        peer.answer_hello(&hello, Features::daemon_default(), true, false).expect("answer");
+        client.settle().expect("settle");
+        peer.say(&DaemonMsg::SessionList(Vec::new())).expect("say");
+
+        let err = session_to_attach(&mut client, Some("review"), None, Size::new(60, 39))
+            .expect_err("a named session that is absent must not be silently replaced");
+        assert!(err.to_string().contains("review"), "{err}");
+        assert!(
+            !peer
+                .received()
+                .expect("decode")
+                .iter()
+                .any(|m| matches!(m, ClientMsg::CreateSession { .. })),
+            "the name was the request; creating something else is the wrong kind of helpful"
+        );
     }
 
     /// The whole point: what the daemon sent reaches the user's screen.

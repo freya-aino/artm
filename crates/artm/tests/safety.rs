@@ -17,8 +17,13 @@
 //!   `#[cfg(not(test))]` — but a dependency is never compiled with
 //!   `cfg(test)`, so from *this* crate the witness is always available and the
 //!   protection has to be local.
-//! - The `artm` binary takes over a terminal and runs until signalled, so
-//!   nothing in this crate may spawn it. AGENT.md rule 5 forbids it outright.
+//! - **Nothing spawns the `artm` binary**, which takes over a terminal and runs
+//!   until signalled: AGENT.md rule 5 forbids it outright, and a test that did
+//!   it would hang at best. The client does spawn **`artmd`**, which is a
+//!   different claim — a daemon claims no terminal — and it does it from one
+//!   place, `main.rs`, which is where the untestable things live. The guard
+//!   therefore counts rather than forbids: exactly one spawn, in that file, of
+//!   that program, into its own process group.
 //! - Plain text output must go through `out::Output`, not `println!` or
 //!   `std::io::stdout()`. A `stdout()` write in this project has already been a
 //!   real bug once.
@@ -119,20 +124,66 @@ fn nothing_in_this_crate_puts_file_descriptor_zero_into_raw_mode() {
     }
 }
 
-/// AGENT.md rule 5: the `artm` binary is never run. It takes over a tty, puts
-/// it in raw mode and runs until signalled, so a test that spawned it would
-/// hang at best.
+/// AGENT.md rule 5: the `artm` binary is never run, and `artmd` is run from
+/// exactly one place.
+///
+/// The rule used to be "nothing in the client spawns anything", which was the
+/// right rule while nothing needed to. `daemon.autostart` has defaulted to
+/// `true` since the schema was written, and honouring it means the client
+/// starts the daemon when no socket is there — so the guard now draws the line
+/// where the danger actually is rather than where it was easiest to draw.
+///
+/// What it still protects, and each clause earns its place:
+///
+/// - **One spawn, in `main.rs`.** A second one anywhere is a second place that
+///   can fork from a client holding a terminal in raw mode.
+/// - **It spawns the daemon.** `artmd` claims no terminal; `artm` does, and a
+///   client that could spawn itself is a fork bomb one typo away.
+/// - **Into its own process group.** Without `process_group`, the `^C` that
+///   interrupts the client reaches the daemon too and kills every session in
+///   it — the one thing the daemon exists to prevent.
+/// - **No `setsid`, no `fork(` anywhere**, including `main.rs`: both need
+///   `pre_exec`, and `unsafe` is forbidden in this crate.
 #[test]
-fn no_test_in_this_crate_spawns_a_process() {
+fn only_the_entry_point_spawns_a_process_and_only_the_daemon() {
     for (path, text) in sources() {
         if path.file_name().is_some_and(|n| n == "safety.rs") {
             continue;
         }
-        for forbidden in ["Command::new", "std::process::Command", "setsid", "fork("] {
+        for forbidden in ["setsid", "fork("] {
             assert!(
                 !text.contains(forbidden),
-                "{} mentions {forbidden}; nothing in the client spawns anything, least of \
-                 all itself",
+                "{} mentions {forbidden}, which needs pre_exec; this crate forbids unsafe",
+                path.display()
+            );
+        }
+        let is_entry = path.file_name().is_some_and(|n| n == "main.rs");
+        let spawns = text.matches("Command::new").count();
+        if is_entry {
+            assert_eq!(
+                spawns, 1,
+                "main.rs must spawn exactly once, found {spawns}: the one spawn is the \
+                 daemon, for `daemon.autostart`"
+            );
+            assert!(
+                text.contains("\"artmd\""),
+                "the only program the client may spawn is the daemon"
+            );
+            assert!(
+                text.contains("process_group(0)"),
+                "a daemon spawned into the client's process group dies with the client's \
+                 terminal, taking every session with it"
+            );
+        } else {
+            assert_eq!(
+                spawns,
+                0,
+                "{} spawns a process; only main.rs may, and only the daemon",
+                path.display()
+            );
+            assert!(
+                !text.contains("std::process::Command"),
+                "{} names std::process::Command; only main.rs may spawn",
                 path.display()
             );
         }

@@ -47,7 +47,7 @@ fn main() -> ExitCode {
     // what distinguishes them is their *shape* rather than whether they need
     // a socket. `attach` owns the terminal; `dash` subscribes and then reads
     // a stream that has no reply to wait for.
-    let result = match &cli.command {
+    let result = match cli.verb() {
         Verb::Attach { .. } => attach(&mut out, &cli),
         Verb::Dash => artm::dash::watch(&mut out, &cli),
         v if artm::cli::needs_daemon(v) => artm::cli::run_remote(&mut out, &cli),
@@ -61,7 +61,7 @@ fn main() -> ExitCode {
             let _ = write_fd(2, &format!("artm: {e}\n"));
             // 124 for a timed-out wait, as `timeout(1)` uses, so a script can
             // tell "it is still working" from "it failed".
-            if matches!(&cli.command, Verb::Wait(_)) && e.to_string().contains("timed out") {
+            if matches!(cli.verb(), Verb::Wait(_)) && e.to_string().contains("timed out") {
                 return ExitCode::from(124);
             }
             ExitCode::from(1)
@@ -92,7 +92,7 @@ fn main() -> ExitCode {
 /// at the one site a reviewer has to read — and the raw-mode entry goes through
 /// `enter_raw` on a descriptor this process was handed.
 fn attach(out: &mut Output, cli: &Cli) -> artm_core::Result<()> {
-    let Verb::Attach { target, passthrough } = &cli.command else {
+    let Verb::Attach { target, passthrough } = cli.verb() else {
         return Err(artm_core::Error::Unsupported("attach() was called for another verb".into()));
     };
 
@@ -112,7 +112,21 @@ fn attach(out: &mut Output, cli: &Cli) -> artm_core::Result<()> {
     // Everything above is cheap and reversible. The terminal is claimed only
     // once there is something to attach to, so a failed connect never leaves a
     // terminal to restore.
-    let stream = artm::transport::connect(&runtime, &name)?;
+    let stream = match artm::transport::connect(&runtime, &name) {
+        Ok(s) => s,
+        // No socket, and `daemon.autostart` is on by default and was honoured
+        // by nothing until now. Only for this verb: `artm ls` starting a daemon
+        // in order to report that it has no sessions would be a surprise, and
+        // the error it gives instead is already actionable.
+        Err(artm_core::Error::NotFound(why)) if loaded.config.daemon.autostart => {
+            tracing::info!(session = %name, "no daemon; starting one");
+            start_daemon(&name, &loaded, &runtime).map_err(|e| {
+                artm_core::Error::Unsupported(format!("{e}\n  (the socket was missing: {why})"))
+            })?;
+            artm::transport::connect(&runtime, &name)?
+        }
+        Err(e) => return Err(e),
+    };
     stream.set_read_timeout(Some(artm::cli::REPLY_TIMEOUT)).map_err(artm_core::Error::Io)?;
     // A duplicate for the poll: the loop holds the client by `&mut` and so
     // cannot also borrow the socket out of it, and a poll keyed on a borrowed
@@ -121,14 +135,28 @@ fn attach(out: &mut Output, cli: &Cli) -> artm_core::Result<()> {
     let wire = dup(std::os::fd::AsFd::as_fd(&stream))?;
     let mut client = artm::Client::new(stream, artm_proto::AnyCodec::default());
     client.handshake(artm::client::features_for(caps))?;
-    let session = artm::cli::resolve_session(&mut client, target.as_deref())?;
 
     // From here the terminal is ours and must be given back on every path,
     // including a panic: that is the `TtyGuard`'s job and the reason it holds
-    // the descriptor rather than naming it.
+    // the descriptor rather than naming it. Nothing is drawn on it until the
+    // backend enters the alternate screen below, so an error between here and
+    // there is reported on a terminal the guard has already put back.
     let _permission = artm_term::RealTerminal::claim_from_main();
     let guard = artm_term::TtyGuard::enter_raw(dup(rustix::stdio::stdin())?)?;
     let screen = guard.size()?;
+
+    // Attach to what was named, to whatever the daemon thinks is current, or
+    // to a session created for the purpose. After the guard, because the size
+    // a session is created at comes from the terminal and `guard.size()` is
+    // the one place that reads it.
+    let cwd = std::env::current_dir().ok();
+    let session = artm::attach::session_to_attach(
+        &mut client,
+        target.as_deref(),
+        cwd.as_deref(),
+        artm::Workbench::new().shell_size(screen)?,
+    )?;
+
     let frames = std::fs::File::from(dup(guard.fd())?);
     let keys = dup(guard.fd())?;
 
@@ -160,6 +188,89 @@ fn attach(out: &mut Output, cli: &Cli) -> artm_core::Result<()> {
     let exit = result?;
     restored?;
     out.line(exit.describe())
+}
+
+/// How long a freshly started daemon gets to bind its socket.
+///
+/// It binds before it awaits, so this is a bound on fork and dynamic linking
+/// rather than on any real work. Five seconds is long enough that a cold page
+/// cache cannot fail it and short enough that a daemon which is never going to
+/// bind says so while the user is still watching.
+const DAEMON_START_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Start `artmd` for this socket and wait until it has bound it.
+///
+/// `daemon.autostart` has defaulted to `true` since the configuration schema
+/// was written and nothing honoured it, so typing `artm` on a machine with no
+/// daemon reported a missing socket — which is true, and not what a user who
+/// typed the name of a multiplexer wanted to read.
+///
+/// Three things about this that are decisions rather than details:
+///
+/// - **The daemon beside this binary first.** `current_exe`'s directory, then
+///   `artmd` on `PATH`. A client and a daemon that disagree about `PROTO_MAJOR`
+///   cannot talk to each other at all, and the pair installed together is the
+///   pair that agrees. Falling back to `PATH` keeps a development build working
+///   from `cargo run`.
+/// - **Its own process group.** Without this the daemon joins the client's
+///   foreground group, and the `^C` that interrupts the client would reach the
+///   daemon too — killing every session in it, which is the one thing the
+///   daemon exists to prevent. `process_group` rather than `setsid`, because
+///   `setsid` needs `pre_exec` and this crate forbids `unsafe`; the daemon
+///   claims no terminal, so it does not need to lead a session.
+/// - **stdio goes to `/dev/null`.** The daemon logs to a file or nowhere, and a
+///   log line written onto the composed screen corrupts the compositor's front
+///   buffer with nothing downstream able to detect it.
+///
+/// This is the only place in the client that spawns anything, and
+/// `tests/safety.rs` fails the build if a second one appears.
+fn start_daemon(
+    name: &str,
+    loaded: &artm_config::Loaded,
+    runtime: &std::path::Path,
+) -> artm_core::Result<()> {
+    use std::os::unix::process::CommandExt as _;
+
+    let beside = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|dir| dir.join("artmd")))
+        .filter(|p| p.is_file());
+    let program = beside.unwrap_or_else(|| std::path::PathBuf::from("artmd"));
+
+    let mut cmd = std::process::Command::new(&program);
+    cmd.arg("--session").arg(name);
+    if let Some(log) = &loaded.config.daemon.log_file {
+        cmd.arg("--log-file").arg(log);
+    }
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .process_group(0);
+    cmd.spawn().map_err(|e| {
+        artm_core::Error::Unsupported(format!(
+            "could not start `{}`: {e}. Start it yourself with `artmd --session {name}`, \
+             or set `daemon.autostart = false` to be told about a missing socket instead.",
+            program.display()
+        ))
+    })?;
+
+    // It binds before it awaits, so waiting for the socket is waiting for the
+    // daemon to be ready rather than a guess at how long a fork takes.
+    let path = artm_proto::socket_path(runtime, name);
+    let deadline = std::time::Instant::now() + DAEMON_START_TIMEOUT;
+    while std::time::Instant::now() < deadline {
+        if path.exists() {
+            return Ok(());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    Err(artm_core::Error::Unsupported(format!(
+        "started `{}` and it did not bind {} within {}s. Run it in a terminal to see why: \
+         `artmd --session {name} --log-stderr`.",
+        program.display(),
+        path.display(),
+        DAEMON_START_TIMEOUT.as_secs(),
+    )))
 }
 
 /// Duplicate a descriptor, as an `artm_core::Error` rather than an `Errno`.

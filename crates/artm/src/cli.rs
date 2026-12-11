@@ -49,8 +49,29 @@ pub struct Cli {
     #[arg(long, global = true, value_name = "PATH")]
     pub log_file: Option<std::path::PathBuf>,
 
+    /// `None` when no verb was given, which is the common case for a
+    /// multiplexer: see [`Cli::verb`].
     #[command(subcommand)]
-    pub command: Verb,
+    pub command: Option<Verb>,
+}
+
+/// What `artm` does when it is given no verb at all.
+///
+/// Attaching, because that is what every multiplexer does when you type its
+/// name: `tmux`, `zellij` and `screen` all open a session rather than printing
+/// usage. artm printed usage, which made the first thing a new user typed the
+/// one thing it refused to do.
+///
+/// A `static` rather than a value built per call so [`Cli::verb`] can hand out
+/// a reference to it, which keeps every caller taking `&Verb` unchanged.
+static DEFAULT_VERB: Verb = Verb::Attach { target: None, passthrough: false };
+
+impl Cli {
+    /// The verb to run: what was typed, or [`DEFAULT_VERB`].
+    #[must_use]
+    pub fn verb(&self) -> &Verb {
+        self.command.as_ref().unwrap_or(&DEFAULT_VERB)
+    }
 }
 
 #[derive(Debug, Subcommand)]
@@ -534,7 +555,7 @@ pub fn resolve_session<D: crate::transport::Duplex>(
 /// as written, which is why the guard is explicit here instead of being a
 /// comment about where `dash` is supposed to go.
 pub fn run_remote(out: &mut Output, cli: &Cli) -> Result<()> {
-    if matches!(cli.command, Verb::Dash) {
+    if matches!(cli.verb(), Verb::Dash) {
         return Err(Error::Unsupported(
             "`artm dash` is a stream, not a request and a reply; it is served by dash::watch"
                 .to_owned(),
@@ -545,7 +566,7 @@ pub fn run_remote(out: &mut Output, cli: &Cli) -> Result<()> {
     // defaults to the same constant on both sides.
     let socket_name = cli.session.clone().unwrap_or_else(|| artm_proto::DEFAULT_SESSION.to_owned());
     let stream = crate::transport::connect(&paths.runtime, &socket_name)?;
-    stream.set_read_timeout(Some(reply_timeout(&cli.command))).map_err(Error::Io)?;
+    stream.set_read_timeout(Some(reply_timeout(cli.verb()))).map_err(Error::Io)?;
     let mut client = crate::Client::new(stream, artm_proto::AnyCodec::default());
     client.handshake(artm_proto::Features::client_default())?;
 
@@ -557,7 +578,7 @@ pub fn run_remote(out: &mut Output, cli: &Cli) -> Result<()> {
     // one daemon serves many. Until the two are separate flags, a `--session`
     // that names a session the daemon does not have is an error rather than a
     // different socket, which is at least the failure a user can act on.
-    let target = match &cli.command {
+    let target = match cli.verb() {
         Verb::Kill { target } => Some(target.as_str()),
         // `--session` is resolved as a session *name* only for the verbs whose
         // request carries a session id. It names the socket as well, and
@@ -576,18 +597,18 @@ pub fn run_remote(out: &mut Output, cli: &Cli) -> Result<()> {
         // A verb that must name a session and was given no name gets the
         // daemon's most recently active one, which is the same rule the
         // daemon's own `Attach` uses when a client names nothing.
-        None if needs_session(&cli.command) => most_recent_session(&mut client)?,
+        None if needs_session(cli.verb()) => most_recent_session(&mut client)?,
         None => None,
     };
 
-    let Some(msg) = request(&cli.command, session) else {
+    let Some(msg) = request(cli.verb(), session) else {
         return Err(Error::Unsupported(format!(
             "`{}` is not a single request-and-reply verb",
-            verb_name(&cli.command)
+            verb_name(cli.verb())
         )));
     };
     let reply = client.exchange(&msg)?;
-    render_reply(out, &cli.command, &reply)
+    render_reply(out, cli.verb(), &reply)
 }
 
 /// Whether this verb's request cannot be built without a session id.
@@ -622,7 +643,7 @@ pub fn most_recent_session<D: crate::transport::Duplex>(
 /// the convention this workspace uses for a half-built path: the error says
 /// what is missing rather than panicking or printing nothing.
 pub fn run_local(out: &mut Output, cli: &Cli) -> Result<()> {
-    match &cli.command {
+    match cli.verb() {
         Verb::Config(ConfigVerb::Dump { origin }) => {
             let loaded = load_config()?;
             for warning in &loaded.warnings {
@@ -770,6 +791,11 @@ mod tests {
             .unwrap_or_else(|e| panic!("`artm {}` should parse: {e}", args.join(" ")))
     }
 
+    /// The verb `args` resolve to, which for an empty `args` is the default.
+    fn verb(args: &[&str]) -> Verb {
+        parse(args).command.unwrap_or(Verb::Attach { target: None, passthrough: false })
+    }
+
     fn session_id() -> artm_core::SessionId {
         artm_core::SessionId::from_parts(0, 1)
     }
@@ -850,22 +876,18 @@ mod tests {
             vec!["config", "dump"],
             vec!["keys", "check"],
         ] {
-            assert!(
-                !needs_tty(&parse(&args).command),
-                "`artm {}` must be scriptable",
-                args.join(" ")
-            );
+            assert!(!needs_tty(&verb(&args)), "`artm {}` must be scriptable", args.join(" "));
         }
-        assert!(needs_tty(&parse(&["attach"]).command));
+        assert!(needs_tty(&verb(&["attach"])));
     }
 
     #[test]
     fn the_local_verbs_are_exactly_the_ones_that_work_without_a_daemon() {
         for args in [vec!["trust", "."], vec!["config", "dump"], vec!["keys", "check"]] {
-            assert!(!needs_daemon(&parse(&args).command), "{args:?}");
+            assert!(!needs_daemon(&verb(&args)), "{args:?}");
         }
         for args in [vec!["ls"], vec!["attach"], vec!["run", "bash"], vec!["dash"]] {
-            assert!(needs_daemon(&parse(&args).command), "{args:?}");
+            assert!(needs_daemon(&verb(&args)), "{args:?}");
         }
     }
 
@@ -875,14 +897,14 @@ mod tests {
     /// and no cell content at all.
     #[test]
     fn ls_sends_one_request_and_asks_for_no_terminal_content() {
-        let msg = request(&parse(&["ls"]).command, None).unwrap();
+        let msg = request(&verb(&["ls"]), None).unwrap();
         assert_eq!(msg, ClientMsg::ListSessions);
         assert_eq!(msg.required_feature(), None, "listing must not need a negotiated feature");
     }
 
     #[test]
     fn dash_subscribes_to_monitoring_topics_and_not_to_frames() {
-        let msg = request(&parse(&["dash"]).command, None).unwrap();
+        let msg = request(&verb(&["dash"]), None).unwrap();
         let ClientMsg::Subscribe(sub) = msg else { panic!("dash must subscribe") };
         assert!(
             !sub.topics.contains(artm_proto::TopicSet::FRAMES),
@@ -907,7 +929,7 @@ mod tests {
             "100x30",
         ]);
         let ClientMsg::CreateSession { name, cwd, size, branch, from_ref } =
-            request(&cli.command, None).unwrap()
+            request(cli.verb(), None).unwrap()
         else {
             panic!("new must create a session");
         };
@@ -922,7 +944,7 @@ mod tests {
     fn run_carries_the_prompt_and_the_label() {
         let cli = parse(&["run", "make it green", "--label", "fix-tests"]);
         let ClientMsg::SpawnRun { session, label, prompt, pane } =
-            request(&cli.command, Some(session_id())).unwrap()
+            request(cli.verb(), Some(session_id())).unwrap()
         else {
             panic!("run must spawn");
         };
@@ -945,10 +967,10 @@ mod tests {
     #[test]
     fn kill_and_kill_server_are_different_requests() {
         assert_eq!(
-            request(&parse(&["kill", "x"]).command, Some(session_id())).unwrap(),
+            request(&verb(&["kill", "x"]), Some(session_id())).unwrap(),
             ClientMsg::KillSession { session: session_id() }
         );
-        assert_eq!(request(&parse(&["kill-server"]).command, None).unwrap(), ClientMsg::KillServer);
+        assert_eq!(request(&verb(&["kill-server"]), None).unwrap(), ClientMsg::KillServer);
     }
 
     /// Killing a session needs to know which one. Without a resolved id there
@@ -956,14 +978,13 @@ mod tests {
     /// would be a destructive guess.
     #[test]
     fn killing_without_a_resolved_session_sends_nothing() {
-        assert!(request(&parse(&["kill", "x"]).command, None).is_none());
+        assert!(request(&verb(&["kill", "x"]), None).is_none());
     }
 
     #[test]
     fn wait_carries_its_state_and_its_timeout() {
         let cli = parse(&["wait", "--label", "l", "--state", "finished", "--timeout-ms", "5000"]);
-        let ClientMsg::Wait { label, state, timeout_ms, run } =
-            request(&cli.command, None).unwrap()
+        let ClientMsg::Wait { label, state, timeout_ms, run } = request(cli.verb(), None).unwrap()
         else {
             panic!("wait must wait");
         };
@@ -989,33 +1010,46 @@ mod tests {
             vec!["provider", "check"],
             vec!["wait", "--label", "fix"],
         ] {
-            let v = parse(&args).command;
+            let v = verb(&args);
             assert!(
                 !needs_session(&v),
                 "{args:?} names no session, so `--session` must only name its socket"
             );
         }
-        assert!(needs_session(&parse(&["run", "fix the build"]).command));
-        assert!(needs_session(&parse(&["kill", "work"]).command));
+        assert!(needs_session(&verb(&["run", "fix the build"])));
+        assert!(needs_session(&verb(&["kill", "work"])));
     }
 
     /// `--session` names the socket as well as the session, so a verb that acts
     /// on the daemon must not be made to resolve one.
     #[test]
     fn a_verb_that_acts_on_the_daemon_needs_no_session_resolved() {
-        let v = parse(&["--session", "check-demo", "provider", "check"]).command;
+        let v = verb(&["--session", "check-demo", "provider", "check"]);
         assert!(!needs_session(&v), "a provider check names no session");
         assert_eq!(request(&v, None), Some(ClientMsg::CheckProvider { probe: false }));
+    }
+
+    /// Typing `artm` opens a session, as typing `tmux` or `zellij` does.
+    #[test]
+    fn a_bare_invocation_attaches_rather_than_printing_usage() {
+        let cli = parse(&[]);
+        assert!(cli.command.is_none(), "nothing was typed");
+        assert!(
+            matches!(cli.verb(), Verb::Attach { target: None, passthrough: false }),
+            "the default verb must be a plain attach, got {:?}",
+            cli.verb()
+        );
+        assert!(needs_tty(cli.verb()), "and it is the one verb that needs a terminal");
     }
 
     #[test]
     fn provider_check_sends_one_message_and_the_probe_flag_is_what_it_carries() {
         assert_eq!(
-            request(&parse(&["provider", "check"]).command, None),
+            request(&verb(&["provider", "check"]), None),
             Some(ClientMsg::CheckProvider { probe: false })
         );
         assert_eq!(
-            request(&parse(&["provider", "check", "--probe"]).command, None),
+            request(&verb(&["provider", "check", "--probe"]), None),
             Some(ClientMsg::CheckProvider { probe: true })
         );
     }
@@ -1025,8 +1059,8 @@ mod tests {
     /// about a daemon that was about to answer.
     #[test]
     fn a_probe_waits_longer_than_the_daemon_takes_to_give_up() {
-        assert_eq!(reply_timeout(&parse(&["provider", "check"]).command), REPLY_TIMEOUT);
-        let probing = reply_timeout(&parse(&["provider", "check", "--probe"]).command);
+        assert_eq!(reply_timeout(&verb(&["provider", "check"])), REPLY_TIMEOUT);
+        let probing = reply_timeout(&verb(&["provider", "check", "--probe"]));
         assert!(probing > REPLY_TIMEOUT, "{probing:?}");
         assert!(
             probing > std::time::Duration::from_secs(15),
@@ -1106,7 +1140,7 @@ mod tests {
     /// nothing to build without one.
     #[test]
     fn attach_builds_no_request_from_arguments_alone() {
-        assert!(request(&parse(&["attach"]).command, None).is_none());
+        assert!(request(&verb(&["attach"]), None).is_none());
     }
 
     #[test]
@@ -1155,12 +1189,12 @@ mod tests {
         .unwrap();
 
         let cli = parse(&["ls", "--mem"]);
-        let msg = request(&cli.command, None).unwrap();
+        let msg = request(cli.verb(), None).unwrap();
         let reply = client.exchange(&msg).unwrap();
         assert_eq!(peer.expect_one().unwrap(), ClientMsg::ListSessions);
 
         let (mut out, cap) = Output::buffer();
-        render_reply(&mut out, &cli.command, &reply).unwrap();
+        render_reply(&mut out, cli.verb(), &reply).unwrap();
         let lines = cap.lines();
         assert!(lines[0].starts_with("NAME\t"), "{lines:?}");
         assert!(lines[1].contains("review"), "{lines:?}");
@@ -1210,7 +1244,7 @@ mod tests {
         let (mut out, cap) = Output::buffer();
         let err = render_reply(
             &mut out,
-            &parse(&["ls"]).command,
+            &verb(&["ls"]),
             &DaemonMsg::Error {
                 code: artm_proto::ErrorCode::Internal,
                 text: "the registry is corrupt".into(),
@@ -1224,8 +1258,8 @@ mod tests {
     #[test]
     fn a_reply_of_the_wrong_kind_is_reported_by_name() {
         let (mut out, _cap) = Output::buffer();
-        let err = render_reply(&mut out, &parse(&["ls"]).command, &DaemonMsg::Pong { token: 1 })
-            .unwrap_err();
+        let err =
+            render_reply(&mut out, &verb(&["ls"]), &DaemonMsg::Pong { token: 1 }).unwrap_err();
         assert!(err.to_string().contains("Pong"), "{err}");
     }
 
@@ -1234,7 +1268,7 @@ mod tests {
         let (mut out, cap) = Output::buffer();
         render_reply(
             &mut out,
-            &parse(&["wait"]).command,
+            &verb(&["wait"]),
             &DaemonMsg::WaitResult {
                 run: artm_core::RunId::from_parts(0, 1),
                 state: artm_core::TaskState::Working,
@@ -1251,7 +1285,7 @@ mod tests {
         let (mut out, cap) = Output::buffer();
         render_reply(
             &mut out,
-            &parse(&["new"]).command,
+            &verb(&["new"]),
             &DaemonMsg::Attached {
                 session: Box::new(SessionSnapshot {
                     summary: SessionSummary { name: "topic-branch".into(), ..summary() },
@@ -1343,9 +1377,9 @@ mod tests {
             vec!["config", "dump"],
             vec!["keys", "check"],
         ] {
-            let verb = parse(&args).command;
-            let tty = needs_tty(&verb);
-            let daemon = needs_daemon(&verb);
+            let parsed = verb(&args);
+            let tty = needs_tty(&parsed);
+            let daemon = needs_daemon(&parsed);
             assert!(
                 !tty || daemon,
                 "{args:?} wants a terminal but no daemon, which is not a path that exists"
@@ -1355,7 +1389,7 @@ mod tests {
             // check: it writes to the user's real trust store, and a test that
             // approves a config file as a side effect is a test that changes
             // the machine it runs on.
-            if !daemon && !matches!(verb, Verb::Trust { .. }) {
+            if !daemon && !matches!(parsed, Verb::Trust { .. }) {
                 let (mut out, _) = Output::buffer();
                 assert!(
                     run_local(&mut out, &parse(&args)).is_ok(),
@@ -1380,7 +1414,7 @@ mod tests {
             vec!["config", "dump"],
             vec!["keys", "check"],
         ] {
-            let name = verb_name(&parse(&args).command);
+            let name = verb_name(&verb(&args));
             assert!(name.starts_with("artm "), "{name}");
         }
     }

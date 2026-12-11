@@ -4,7 +4,7 @@ The artm client: the CLI, the client half of the wire protocol, and the
 three-pane terminal.
 
 **Current state: every verb served, including `attach`.** Twelve modules,
-**212 tests, all passing** — 205 unit tests and seven source-scanning safety
+**216 tests, all passing** — 209 unit tests and seven source-scanning safety
 tests — observed on 2026-12-11 in a run of `scripts/test.sh`. The daemon verbs
 are additionally driven against the real `artmd` over a real socket by
 `crates/artmd/tests/socket.rs`, and so, now, is the attach loop: one test there
@@ -13,7 +13,7 @@ own echo arrives as a delta and is composed onto the screen.
 
 | Module | What it is | State |
 |---|---|---|
-| `cli` | Every verb clap parses, and the local ones it answers without a daemon | Complete |
+| `cli` | Every verb clap parses, the default when none is typed, and the local ones it answers without a daemon | Complete |
 | `client` | The handshake, the request/reply pairs, the event stream | Complete against `transport::loopback` |
 | `transport` | `Duplex`: a blocking byte channel. The real one is a `UnixStream`; the tested one is in-process | Complete |
 | `mirror` | An arriving `Snapshot` or `GridDelta` applied to a local `Grid` | Complete |
@@ -25,7 +25,7 @@ own echo arrives as a delta and is composed onto the screen.
 | `attach` | The loop: one poll over the terminal and the socket, and what each wake means | Complete; a dozen of the keymap's actions served |
 | `cli::render_provider` | `artm provider check`, which the daemon answers | Complete |
 | `out` | A duplicate of fd 1, so nothing here calls `println!` | Complete |
-| `main.rs` | The binary. The only place the real terminal is claimed | Complete |
+| `main.rs` | The binary. The only place the real terminal is claimed, and the only place a process is spawned | Complete |
 
 ## What is missing
 

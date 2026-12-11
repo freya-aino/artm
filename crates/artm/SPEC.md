@@ -38,9 +38,14 @@ The interactive path, in order:
 > `crates/artmd/tests/socket.rs`. Two deviations from the list above, both
 > deliberate and both recorded in the module's own doc: the descriptor handed
 > to `TtyGuard` is a duplicate of stdin rather than artm-term's `enter_stdin`,
-> because `tests/safety.rs` forbids naming that function in this crate; and
-> `daemon.autostart` is not honoured, so a missing socket is still only a
-> sentence saying which of the two things it means.
+> because `tests/safety.rs` forbids naming that function in this crate; and the
+> daemon is started into its own **process group** rather than its own session,
+> because `setsid` needs `pre_exec` and this crate forbids `unsafe` — a daemon
+> claims no terminal, so it does not need to lead a session, and the group is
+> what keeps a `^C` in the client's terminal from reaching it.
+>
+> `daemon.autostart` is honoured, for `attach` only. A verb that merely reports
+> state must not start a daemon in order to tell you it has no sessions.
 
 Resize: `SIGWINCH` must reach the daemon as a resize message, and the daemon's
 authoritative new geometry must come back as a snapshot rather than being
@@ -65,6 +70,7 @@ workspace, so they are specified rather than optional:
 
 | Command | Does |
 |---|---|
+| `artm` | No verb at all: attach, starting a daemon and creating a session if there is none |
 | `artm attach [target]` | Attach to a session; with no target, the most recently *active* one |
 | `artm ls` | List sessions, windows, panes and run states. Works without a tty |
 | `artm trust [--allow-exec] <path>` | Approve a project config; `--allow-exec` is a separate grant |

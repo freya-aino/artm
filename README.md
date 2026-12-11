@@ -15,7 +15,7 @@ called `ask_user`; when it says a command failed, it is because artm read the
 exit status out of band. There is no screen-scraping and no heuristic anywhere
 in the tree.
 
-Linux, Rust, 15 crates, 1,216 tests.
+Linux, Rust, 15 crates, 1,220 tests.
 
 > **Status: it runs, you can attach to it, and it has never called a model.**
 > `artmd` serves clients, owns PTYs and streams frames; `artm` talks to it; and
@@ -59,18 +59,24 @@ cargo install --git https://github.com/freya-aino/artm artm artmd
 ```sh
 cargo build --release          # if you are working on it rather than using it
 
-# The daemon. It does not claim a terminal, and it logs to a file rather than to
-# stderr: a log line written onto a composed screen corrupts the compositor's
-# front buffer with nothing downstream able to detect it.
-./target/release/artmd --log-file /tmp/artmd.log &
+# Open it. No daemon running? It starts one. No session? It makes one, in the
+# directory you are standing in.
+./target/release/artm
 
-# The client.
+# The rest of the verbs, none of which need a terminal.
 ./target/release/artm new work          # a session with a real shell in it
 ./target/release/artm ls --mem          # what exists, and what it costs
 ./target/release/artm run "fix the failing test" --label fix
 ./target/release/artm wait --label fix --timeout-ms 60000
 ./target/release/artm kill work
 ./target/release/artm kill-server
+
+# The daemon, when you would rather run it yourself -- under a service manager,
+# or with a key in its environment. It claims no terminal, and it logs to a
+# file rather than to stderr: a log line written onto a composed screen
+# corrupts the compositor's front buffer with nothing downstream able to
+# detect it.
+./target/release/artmd --log-file /tmp/artmd.log &
 ```
 
 `artm run` needs `ANTHROPIC_API_KEY` in the **daemon's** environment and fails
@@ -100,8 +106,16 @@ recommended way to reach another model today is a gateway speaking the
 Anthropic Messages API.
 
 ```sh
-./target/release/artm attach work       # the three panes: runs, shell, turn
+./target/release/artm                   # the three panes: runs, shell, turn
 ```
+
+**That is the whole of it.** `artm` with no verb attaches, as `tmux` and
+`zellij` do when you type their names; with no daemon it starts one
+(`daemon.autostart`, which defaulted to `true` from the day the schema was
+written and was honoured by nothing until the attach loop existed to need it);
+and with no session it creates one in your working directory. `artm attach
+<name>` still names a session, and a name that does not exist is still an
+error, because the name was the request.
 
 `artm attach` **works**. One poll over the terminal and the socket drives the
 mirror, the compositor, the key router and the three-pane layout; the daemon's
@@ -137,11 +151,11 @@ is a `grep -c '#[test]'`.
 | [artm-term](crates/artm-term/README.md) | The local terminal: TTY, compositor, input | 69 |
 | [artm-provider](crates/artm-provider/README.md) | The model call, SSE, interpretation, cost, the probe | 151 |
 | `artm-run` | The turn loop, the floor queue, the ceilings | 84 |
-| [artm](crates/artm/README.md) | The client: CLI, protocol, three panes, the attach loop | 212 |
+| [artm](crates/artm/README.md) | The client: CLI, protocol, three panes, the attach loop | 216 |
 | [artmd](crates/artmd/README.md) | The daemon: the loop that uses all of it | 99 |
 | [artm-tests](crates/artm-tests/README.md) | Cross-crate vocabulary tests | 5 |
 
-**1,216 tests pass and none fail**, with 23 more `#[ignore]`d because they fork
+**1,220 tests pass and none fail**, with 23 more `#[ignore]`d because they fork
 a real `bash`, a real `bwrap`, or reach the real Anthropic API.
 
 Ten of `artmd`'s are **end to end over a real unix socket**, driving the real

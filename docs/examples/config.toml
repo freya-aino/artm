@@ -1,0 +1,88 @@
+# An example user layer: `~/.config/artm/config.toml`.
+#
+# Every key here has a default, so this file is a set of deliberate departures
+# rather than a template to fill in. `artm config dump --origin` will name this
+# file for each one.
+#
+# This example is loaded by artm-config's own test suite
+# (`the_shipped_example_layers_load_as_a_real_configuration`), so it cannot
+# drift out of date without the build going red.
+
+schema_version = 2
+
+[daemon]
+# The default. Restated here because it is the reason the daemon exists: your
+# runs outlive the client you started them from.
+idle_shutdown = "never"
+log_level = "info"
+
+[ui]
+scrollback_lines = 100_000
+status_right = "{runs} {worktree}{dirty} {time:%H:%M}"
+# A TUI inside a pane needs the mouse more than artm does.
+mouse = "passthrough"
+
+[defaults]
+session_name_template = "${branch}"
+
+# ---------------------------------------------------------------- the run loop
+
+[run]
+# Where a command runs. The whole point of a worktree is that this is the
+# answer.
+cwd = "worktree"
+max_concurrent = 3
+max_turns = 150
+max_wall = "3h"
+max_tokens = 1_500_000
+# A non-zero exit is ordinary information to an agent, not an incident.
+on_failure = "continue"
+retry_turns = 1
+retain = "30d"
+retain_count = 300
+
+[shell]
+turn_deadline = "10m"
+# A command quiet this long with a foreign foreground process group is blocked
+# on terminal input, which is `AwaitingInput` — the state the product exists to
+# surface.
+stdin_grace = "10s"
+interrupt_step = "2s"
+interrupt_max = "kill"
+
+[shell.budget]
+# Tail-weighted 3:1 on purpose: the head carries the invocation and the first
+# compiler error, the tail carries the failure and the summary. The middle of a
+# five-megabyte build log is never the interesting part.
+head_bytes = "16KiB"
+tail_bytes = "48KiB"
+max_lines = 2000
+spill_bytes = "16MiB"
+
+[shell.jobs]
+max_detached = 4
+max_lifetime = "30m"
+
+[shell.lease]
+# The middle pane attaches you to the agent's actual shell. Taking it is a
+# lease, so your keystrokes are never interleaved with a running turn.
+human_may_take = true
+idle_release = "5m"
+# A cwd that moved under a run silently breaks its next five turns.
+report_interlude = true
+
+# ---------------------------------------------------------------- worktrees
+
+[worktree]
+path_template = "${worktree_root}/${workspace_name}/${branch_slug}"
+default_from = "origin/HEAD"
+prune_older_than = "14d"
+prune_requires_confirm = true
+delete_branch_on_remove = false
+
+# ---------------------------------------------------------------- notification
+
+[notify]
+on = ["awaiting_input", "failed", "stalled"]
+min_interval = "10s"
+bell = "awaiting_input"

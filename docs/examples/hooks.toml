@@ -1,0 +1,35 @@
+# An example hooks layer: `~/.config/artm/hooks.toml`.
+#
+# A hook is an argv, never a shell string, so there is no quoting to get wrong
+# and nothing to inject into. The point it attaches to is checked against a
+# closed list at load time: a hook on a point artm never reaches would silently
+# never fire, and silence is the one failure mode a hook must not have.
+#
+# Known points: run.pre_start, run.post_finish, worktree.post_create,
+# worktree.pre_remove, session.post_create, daemon.post_start.
+#
+# `hook` is gated by the trust gate, so a repository cannot ship one without
+# `artm trust --allow-exec`.
+#
+# NOTE: as of today nothing executes hooks. The schema, the validation and the
+# gate exist; `artm-run` owes the executor. A load with hooks configured says so
+# in its warnings rather than letting you believe they ran.
+
+[[hook]]
+on = "worktree.post_create"
+run = ["direnv", "allow"]
+timeout = "10s"
+# warn: the worktree is still usable without it.
+on_failure = "warn"
+
+[[hook]]
+on = "worktree.post_create"
+run = ["git", "config", "--local", "commit.gpgsign", "false"]
+timeout = "5s"
+on_failure = "warn"
+
+[[hook]]
+on = "run.post_finish"
+run = ["/home/you/bin/artm-run-finished"]
+timeout = "30s"
+on_failure = "warn"

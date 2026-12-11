@@ -69,10 +69,11 @@ impl LinuxPtySupervisor {
             if e.exited.is_some() {
                 continue;
             }
-            if let Some(k) = &e.kill {
-                if k.stage != KillStage::Done && now >= k.next_at {
-                    pending.push((h, k.stage, e.pid));
-                }
+            if let Some(k) = &e.kill
+                && k.stage != KillStage::Done
+                && now >= k.next_at
+            {
+                pending.push((h, k.stage, e.pid));
             }
         }
         for (h, stage, pid) in pending {
@@ -82,11 +83,11 @@ impl LinuxPtySupervisor {
             };
             tracing::debug!(?h, pid, ?sig, "escalating kill");
             let _ = send_signal(pid, sig);
-            if let Ok(e) = self.entry_mut(h) {
-                if let Some(k) = &mut e.kill {
-                    k.stage = next;
-                    k.next_at = now + k.step;
-                }
+            if let Ok(e) = self.entry_mut(h)
+                && let Some(k) = &mut e.kill
+            {
+                k.stage = next;
+                k.next_at = now + k.step;
             }
         }
     }

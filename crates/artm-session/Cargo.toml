@@ -7,6 +7,8 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 authors.workspace = true
+keywords = ["terminal", "multiplexer", "layout", "session", "panes"]
+categories = ["command-line-interface", "data-structures"]
 
 [lints]
 workspace = true

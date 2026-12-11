@@ -14,4 +14,4 @@ pub mod template;
 pub mod worktree;
 
 pub use template::{Vars, expand};
-pub use worktree::{GitBackend, Refusal, RemovalContext, Worktree, check_removable};
+pub use worktree::{GitBackend, Origin, Refusal, RemovalContext, Worktree, check_removable};

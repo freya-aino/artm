@@ -7,6 +7,9 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 authors.workspace = true
+# Not published, for the same reason as the `artm` client: `src/main.rs` is
+# `fn main() {}`. A daemon that cannot be started is not a release.
+publish = false
 
 [lints]
 workspace = true

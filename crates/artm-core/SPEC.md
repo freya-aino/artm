@@ -18,8 +18,13 @@ Nothing in this crate may depend on another artm crate. It sits at the bottom.
 
 ## Typed ids
 
-Eight id types: `WorkspaceId`, `WorktreeId`, `SessionId`, `WindowId`, `PaneId`,
-`RunId`, `ClientId`, `CacheRootId`.
+Seven id types: `WorkspaceId`, `WorktreeId`, `SessionId`, `WindowId`, `PaneId`,
+`RunId`, `ClientId`.
+
+There used to be an eighth, `CacheRootId`. The pivot deleted the cache subsystem
+and the config rework deleted its schema, leaving the id referenced by nothing,
+so it has been removed rather than left as a type that documents a feature artm
+no longer has. If caches return, the id is three lines of `define_id!`.
 
 Each packs a slot index and a generation into one `u64`:
 

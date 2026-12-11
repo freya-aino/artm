@@ -1,0 +1,38 @@
+# rustfmt's configuration, which is one line long on purpose.
+#
+# This project is written throughout in a compact style: single-line struct
+# literals, single-line `if`/`else` expressions, short function calls that stay
+# on the line that calls them. Default rustfmt rejects that style -- not because
+# the lines are too long, but because `use_small_heuristics = "Default"` caps
+# each construct at a fraction of `max_width` (a struct literal at 18% of it, a
+# function call at 60%) and explodes anything wider across several lines. On this
+# tree that produced 764 diff hunks, which is not drift. It is rustfmt and the
+# codebase disagreeing about one setting, 764 times.
+#
+# `Max` lifts every one of those per-construct caps to `max_width` itself, which
+# is what the code's own voice has been asking for all along. Measured on the
+# tree this file landed on:
+#
+#   default                                764 hunks
+#   use_small_heuristics = "Max"           187 hunks
+#
+# The remaining 187 are real: roughly a third are lines the author pushed past
+# 100 columns, roughly a third are constructs expanded by hand that `Max` would
+# bring back onto one line, and the rest are mixed reflows. All of it is drift a
+# single `cargo fmt --all` resolves in the project's existing style, and none of
+# it is rustfmt arguing with the house taste. That pass is deliberately NOT in
+# the commit that adds this file: it rewrites most of the tree, and it belongs in
+# a commit of its own that touches nothing else.
+#
+# `max_width` is deliberately left at its default of 100. It was measured too,
+# and raising it makes things WORSE rather than better -- with `Max` in force, a
+# wider margin gives rustfmt licence to join still more onto one line than the
+# code currently has, so the diff grows monotonically: 187 hunks at 100, 275 at
+# 110, 361 at 120, 475 at 140. The code was written to a 100-column margin. This
+# file should say so by saying nothing.
+#
+# Nothing else is set. Every other knob considered was either nightly-only
+# (`imports_granularity`, `group_imports`, `overflow_delimited_expr`) or made no
+# measurable difference, and a formatting config that lists settings which change
+# nothing is a config nobody can reason about later.
+use_small_heuristics = "Max"

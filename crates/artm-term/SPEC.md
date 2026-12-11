@@ -104,6 +104,24 @@ paste, SGR mouse, motion tracking, drag tracking, click tracking, focus
 reporting, cursor visibility, the alternate screen, then attributes. Modes are
 undone **while still in raw mode**, so output processing cannot mangle them.
 
+**Input reporting is re-emitted, not claimed.** Mouse tracking, and the SGR
+encoding it is reported in, belong to whatever asked for them. A program inside
+a pane turns them on with a DECSET that reaches the *daemon's* emulator rather
+than the real terminal, so a client has to re-emit it or that program never
+sees a report — `RenderBackend::set_input_modes` is that path, and
+`AnsiBackend` writes only the difference so a caller may offer it every frame.
+
+What a client must **not** do is enable tracking because it might want it. A
+terminal whose drags are being reported to an application stops making its own
+selection, so a client that grabs the mouse at attach takes select-and-copy
+away from the user for as long as it is attached — and this one did, and then
+discarded every drag it was sent. `enter_sequences` claims the alternate
+screen, bracketed paste and focus reporting, and no mouse mode at all.
+
+Bracketed paste and focus reporting are the client's own: its decoder consumes
+both, and re-wraps a paste for the pane. A child turning them off must not turn
+them off on the real terminal.
+
 > **Normative.** The leave sequences are written to the fd the guard **owns**,
 > never to `std::io::stdout()`. libtest's capture intercepts only the `print!`
 > macros, so a direct `stdout()` write escapes to whatever stdout points at —

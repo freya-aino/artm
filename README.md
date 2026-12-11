@@ -15,7 +15,7 @@ called `ask_user`; when it says a command failed, it is because artm read the
 exit status out of band. There is no screen-scraping and no heuristic anywhere
 in the tree.
 
-Linux, Rust, 15 crates, 1,230 tests.
+Linux, Rust, 15 crates, 1,239 tests.
 
 > **Status: it runs, you can attach to it, and it has never called a model.**
 > `artmd` serves clients, owns PTYs and streams frames; `artm` talks to it; and
@@ -135,6 +135,14 @@ case against a prefix was about a *burst* of ten navigations, and it still
 holds, but it said nothing about the single operation that is the common case
 from a prompt.
 
+**The mouse belongs to whoever asked for it.** `vim` in the shell pane gets
+tracking because it turned it on; a shell prompt asks for nothing, so the mouse
+stays your terminal's and click-drag selection — and your terminal's
+copy-on-select — keeps working. `ui.mouse` is the policy: `off` never claims
+it, `passthrough` is the child's own modes, `artm` takes click and drag for the
+client. artm used to claim drag tracking on every attach and then discard every
+drag, which took selection away from the user and gave a mouse to nobody.
+
 Two more things are worth knowing before you attach. **It serves twelve of the
 keymap's chords** and every other binding names itself on the status row
 instead of doing nothing. And **it will not type into a pane that has a run in
@@ -158,14 +166,14 @@ is a `grep -c '#[test]'`.
 | [artm-worktree](crates/artm-worktree/README.md) | Worktree lifecycle and the removal rails | 51 |
 | [artm-shell](crates/artm-shell/README.md) | The framed bash: dispatch, capture, the lease | 141 |
 | [artm-sandbox](crates/artm-sandbox/README.md) | The bubblewrap profile, its rails and its argv | 59 |
-| [artm-term](crates/artm-term/README.md) | The local terminal: TTY, compositor, input | 69 |
+| [artm-term](crates/artm-term/README.md) | The local terminal: TTY, compositor, input, the input modes | 74 |
 | [artm-provider](crates/artm-provider/README.md) | The model call, SSE, interpretation, cost, the probe | 151 |
 | `artm-run` | The turn loop, the floor queue, the ceilings | 84 |
-| [artm](crates/artm/README.md) | The client: CLI, protocol, three panes, the attach loop | 226 |
+| [artm](crates/artm/README.md) | The client: CLI, protocol, three panes, the attach loop | 230 |
 | [artmd](crates/artmd/README.md) | The daemon: the loop that uses all of it | 99 |
 | [artm-tests](crates/artm-tests/README.md) | Cross-crate vocabulary tests | 5 |
 
-**1,230 tests pass and none fail**, with 23 more `#[ignore]`d because they fork
+**1,239 tests pass and none fail**, with 23 more `#[ignore]`d because they fork
 a real `bash`, a real `bwrap`, or reach the real Anthropic API.
 
 Ten of `artmd`'s are **end to end over a real unix socket**, driving the real

@@ -4,7 +4,7 @@ The artm client: the CLI, the client half of the wire protocol, and the
 three-pane terminal.
 
 **Current state: every verb served, including `attach`.** Twelve modules,
-**226 tests, all passing** — 218 unit tests and eight source-scanning safety
+**230 tests, all passing** — 222 unit tests and eight source-scanning safety
 tests — observed on 2026-12-11 in a run of `scripts/test.sh`. The daemon verbs
 are additionally driven against the real `artmd` over a real socket by
 `crates/artmd/tests/socket.rs`, and so, now, is the attach loop: one test there
@@ -55,6 +55,14 @@ unknown — artm will not type blind* and refuses. That is the honest reading of
 what the protocol says today, and it is the one place where attaching to a
 *run's* pane is read-only. It becomes a decoding problem the day
 `DaemonMsg` carries the holder; see [`workbench`](src/workbench.rs).
+
+**A selection of artm's own.** `ui.mouse = "artm"` enables click and drag
+tracking and the loop uses the click to focus a pane; a *drag* does nothing
+with it yet. Copy-on-select needs three things: a selection model, a visible
+highlight, and OSC 52 to put the text on the clipboard. The highlight is the
+blocker and it is the seam named at the end of this file — `Painter` composes
+whole grids and cannot restyle a region, because artm-term exposes no writable
+screen. An invisible selection would be worse than none.
 
 **No worktree, no hooks, no scrollback, no `Passthrough` rendering.** `--passthrough`
 is forwarded to the daemon and negotiated, and the `Passthrough` messages that

@@ -50,6 +50,15 @@ pub struct InputDecoder {
     /// How many bytes of a UTF-8 character are still expected.
     utf8_need: usize,
     utf8_buf: Vec<u8>,
+    /// Whether a mouse report is an [`InputEvent::Mouse`] or is left alone.
+    ///
+    /// Off means the sequence falls through to [`InputEvent::Raw`] and reaches
+    /// the pane byte for byte, which is what a program in the pane needs: a
+    /// `MouseEvent` has already dropped the motion bit, the wheel buttons and
+    /// the modifiers, so re-encoding one would hand a TUI a different event
+    /// from the one the user made. Decoding is for the client that means to act
+    /// on the mouse itself.
+    decode_mouse: bool,
 }
 
 impl Default for InputDecoder {
@@ -70,7 +79,16 @@ impl InputDecoder {
             paste: Vec::new(),
             utf8_need: 0,
             utf8_buf: Vec::new(),
+            decode_mouse: true,
         }
+    }
+
+    /// Whether to turn mouse reports into events, or leave them as bytes.
+    ///
+    /// Defaults to on, which is what a caller that asked for mouse tracking
+    /// wants. See [`Self::decode_mouse`](#structfield.decode_mouse).
+    pub fn set_decode_mouse(&mut self, on: bool) {
+        self.decode_mouse = on;
     }
 
     /// True while a sequence is incomplete, so the caller knows not to treat a
@@ -148,7 +166,7 @@ impl InputDecoder {
                         self.state = State::Paste;
                         return;
                     }
-                    match decode_csi(&seq) {
+                    match decode_csi(&seq, self.decode_mouse) {
                         Some(ev) => out.push(ev),
                         // Unrecognised: pass it through rather than eating it, so
                         // a sequence from a terminal artm does not know about
@@ -246,13 +264,18 @@ fn decode_mods(param: u16) -> Mods {
     m
 }
 
-fn decode_csi(seq: &[u8]) -> Option<InputEvent> {
+fn decode_csi(seq: &[u8], decode_mouse: bool) -> Option<InputEvent> {
     let body = seq.get(2..)?;
     let final_byte = *body.last()?;
     let params_text = std::str::from_utf8(&body[..body.len() - 1]).ok()?;
 
     // SGR mouse: ESC [ < b ; col ; row (M|m)
     if let Some(rest) = params_text.strip_prefix('<') {
+        if !decode_mouse {
+            // Not ours: fall through to `Raw`, which the router forwards to the
+            // pane exactly as the terminal wrote it.
+            return None;
+        }
         let mut it = rest.split(';');
         let button: u8 = it.next()?.parse().ok()?;
         let col: u16 = it.next()?.parse().ok()?;

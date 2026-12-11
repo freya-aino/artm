@@ -25,9 +25,19 @@ declares `artm-proto` and uses nothing from it. The design is in
 | `input` | `InputDecoder`, `InputEvent`, `MouseEvent`, `encode`, `bracketed_paste` | 21 |
 | `compositor` | `Compositor`, `Screen`, `Chrome` — compose and diff | 17 |
 | `render` | `RenderOp`, `RenderBackend`, `TermCaps`, `NullBackend` | 3 |
-| `ansi` | `AnsiBackend` — ops to bytes | 14 |
+| `ansi` | `AnsiBackend` — ops to bytes, and the input-reporting modes | 19 |
 
-**69 tests, all 69 observed passing** on 2026-12-11, single-threaded, in 0.01s.
+**74 tests, all passing** on 2026-12-12, single-threaded. Five are new, and
+they pin a behaviour that was wrong rather than missing: `enter_sequences` used
+to turn on drag tracking at attach whatever anybody wanted, and the client then
+discarded every drag. A terminal whose drags go to an application stops making
+its own selection, so the user lost select-and-copy and no program gained a
+mouse. Tracking now moves through `RenderBackend::set_input_modes`, which the
+client calls every frame with what the pane's child has asked for — the modes
+were already on the wire in `Snapshot.modes` and `GridOp::Modes` and nothing
+read them — and the backend writes only the difference. `mode_sequences` turns
+SGR on before tracking and off after it, because a report in the old encoding
+arriving while the new one is expected decodes to the wrong cell.
 The 68th full run was this crate's first ever; the audit of what used to stop it
 is [below](#the-killed-test-runs-what-the-source-says). The 69th test came from
 the client: `diff` swaps the front and back buffers, so `back_buffer()` after a

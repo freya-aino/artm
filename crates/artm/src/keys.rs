@@ -140,14 +140,23 @@ impl InputRouter {
     }
 
     /// Build from a loaded configuration.
+    ///
+    /// `ui.mouse` decides whether a mouse report becomes an event here or stays
+    /// bytes bound for the pane: only [`MouseMode::Artm`] means artm itself is
+    /// going to act on the mouse. See
+    /// [`InputDecoder::set_decode_mouse`](artm_term::InputDecoder::set_decode_mouse).
     #[must_use]
     pub fn from_config(loaded: &artm_config::Loaded) -> Self {
         let pt = &loaded.config.keymap.passthrough;
-        Self::new(
+        let mut router = Self::new(
             loaded.keymap.clone(),
             pt.respect_pane_reserve,
             loaded.config.keymap.count_enabled,
-        )
+        );
+        router
+            .decoder
+            .set_decode_mouse(loaded.config.ui.mouse == artm_config::schema::MouseMode::Artm);
+        router
     }
 
     #[must_use]

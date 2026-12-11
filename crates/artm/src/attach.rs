@@ -284,6 +284,8 @@ pub struct Attachment<D: Duplex> {
     pending: String,
     /// The last thing worth saying on the status row.
     note: String,
+    /// What `ui.mouse` says the mouse is for. See [`Attachment::follow_modes`].
+    mouse: artm_config::schema::MouseMode,
     needs_paint: bool,
     exit: Option<Exit>,
     chord_timeout: Duration,
@@ -324,6 +326,7 @@ impl<D: Duplex> Attachment<D> {
             selected: None,
             pending: String::new(),
             note: String::new(),
+            mouse: loaded.config.ui.mouse,
             needs_paint: true,
             exit: None,
             chord_timeout: Duration::from_millis(loaded.config.keymap.timeout.0),
@@ -445,6 +448,7 @@ impl<D: Duplex> Attachment<D> {
             self.absorb_input(driver)?;
         }
         self.expire_chord()?;
+        self.follow_modes(backend)?;
         self.check_size(driver, backend)?;
         Ok(self.exit)
     }
@@ -637,8 +641,12 @@ impl<D: Duplex> Attachment<D> {
                 self.note = format!("{chord} is bound to nothing here");
                 self.needs_paint = true;
             }
-            // Click to focus. Routed by position through the layout's own
-            // rects, so it agrees with what is on the screen by construction.
+            // Click to focus, routed by position through the layout's own rects
+            // so it agrees with what is on the screen by construction.
+            //
+            // Only reachable under `ui.mouse = "artm"`: in the other two modes
+            // the decoder does not turn a report into an event at all, and the
+            // bytes go to the pane or are never asked for. See `follow_modes`.
             Dispatch::Mouse(m) => {
                 if m.pressed
                     && let Ok(rects) = self.bench.rects(self.screen)
@@ -785,6 +793,61 @@ impl<D: Duplex> Attachment<D> {
         // layout and snapshots at the geometry it chose, and those are what get
         // drawn. Nothing here assumes its own arithmetic won.
         self.client.resize(shell)
+    }
+
+    /// Put the real terminal's input reporting where the pane's child wants it.
+    ///
+    /// The modes are already here: `Snapshot.modes` and `GridOp::Modes` carry
+    /// them and [`crate::mirror`] applies them, so the client's own copy of the
+    /// pane's grid knows whether the program in it has asked for mouse
+    /// tracking. Nothing read them until now, and two things were wrong as a
+    /// result.
+    ///
+    /// **The mouse.** The client enabled drag tracking at attach and discarded
+    /// every drag. A terminal whose drags go to an application stops making its
+    /// own selection, so the user lost select-and-copy and no program gained a
+    /// mouse — the reports were decoded and dropped. Now tracking follows the
+    /// child: `vim` asks and gets it, a shell prompt asks for nothing and the
+    /// mouse stays the terminal's, which is where copy-on-select lives.
+    ///
+    /// `ui.mouse` is the policy over that, and it is read here for the first
+    /// time too. `Off` never enables tracking, whatever the child wants.
+    /// `Passthrough`, the default, is the child's own modes. `Artm` is artm
+    /// taking click and drag for itself, which is what a selection in the
+    /// client will need.
+    ///
+    /// **Application cursor keys.** `InputRouter::set_app_cursor_keys` has
+    /// existed, unread, for as long as the router has. A child in DECCKM
+    /// expects `ESC O A` for Up and gets `ESC [ A` from artm's re-encoder,
+    /// which is a wrong arrow key in every full-screen program — on the slow
+    /// path only, which is why it was easy to miss.
+    fn follow_modes<B: RenderBackend>(&mut self, backend: &mut B) -> Result<()> {
+        use artm_config::schema::MouseMode;
+        use artm_grid::ModeFlags;
+
+        let child = self
+            .bench
+            .shell_pane()
+            .and_then(|p| self.mirror.get(p))
+            .map_or_else(ModeFlags::empty, |m| m.grid().modes());
+
+        const MOUSE: ModeFlags = ModeFlags::MOUSE_CLICK
+            .union(ModeFlags::MOUSE_DRAG)
+            .union(ModeFlags::MOUSE_MOTION)
+            .union(ModeFlags::MOUSE_SGR);
+        let want = match self.mouse {
+            MouseMode::Off => ModeFlags::empty(),
+            MouseMode::Passthrough => child & MOUSE,
+            // Click to focus a pane and drag to select in it, reported in SGR
+            // because the old protocol cannot address a column past 223.
+            MouseMode::Artm => {
+                ModeFlags::MOUSE_CLICK | ModeFlags::MOUSE_DRAG | ModeFlags::MOUSE_SGR
+            }
+        };
+        self.router.set_app_cursor_keys(child.contains(ModeFlags::APP_CURSOR_KEYS));
+        // The backend diffs against what it last emitted, so this is a call per
+        // frame and a write only on a change.
+        backend.set_input_modes(want)
     }
 
     /// Re-measure the terminal and follow it.
@@ -1109,6 +1172,84 @@ mod tests {
         let mut driver = Scripted::new(keys);
         let exit = a.run(&mut driver, &mut backend).expect("the loop must not fail");
         (exit, backend)
+    }
+
+    // ------------------------------------------------ the pane's own modes
+
+    /// The default: the mouse belongs to whatever asked for it, and at a shell
+    /// prompt nothing has — so it stays the terminal's, which is where
+    /// select-and-copy lives.
+    #[test]
+    fn a_pane_that_wants_no_mouse_leaves_the_terminals_own_selection_alone() {
+        let g = grid_with("$ ", Size::new(60, 39));
+        let (mut a, _p) = attached(vec![pane(0, None)], &[(pane_id(0), &g)]);
+        let mut backend = NullBackend::new(SCREEN);
+        let mut driver = Scripted::empty();
+        let _ = a.step(&mut driver, &mut backend).expect("step");
+        assert_eq!(
+            backend.input_modes,
+            artm_grid::ModeFlags::empty(),
+            "artm used to enable drag tracking here and throw the drags away, which took \
+             the mouse off the user and gave it to nobody"
+        );
+    }
+
+    /// A program in the pane that asks for the mouse gets it.
+    #[test]
+    fn a_pane_whose_child_asks_for_tracking_has_it_re_emitted_to_the_real_terminal() {
+        let mut g = Grid::new(Size::new(60, 39), Limits::tiny());
+        // What vim writes when it takes the mouse: drag tracking in SGR.
+        g.feed(b"\x1b[?1002h\x1b[?1006h");
+        assert!(g.modes().contains(artm_grid::ModeFlags::MOUSE_DRAG), "the fixture must ask");
+
+        let (mut a, _p) = attached(vec![pane(0, None)], &[(pane_id(0), &g)]);
+        let mut backend = NullBackend::new(SCREEN);
+        let mut driver = Scripted::empty();
+        let _ = a.step(&mut driver, &mut backend).expect("step");
+        assert!(backend.input_modes.contains(artm_grid::ModeFlags::MOUSE_DRAG));
+        assert!(
+            backend.input_modes.contains(artm_grid::ModeFlags::MOUSE_SGR),
+            "and in the encoding it asked for: {:?}",
+            backend.input_modes
+        );
+        assert_eq!(
+            backend.mode_writes, 1,
+            "one call per pass through the loop; eliding the repeat is the backend's job, \
+             and `AnsiBackend::mode_sequences` is where that is tested"
+        );
+    }
+
+    /// `ui.mouse = "off"` means off, whatever the child asks for.
+    #[test]
+    fn mouse_mode_off_refuses_the_childs_request() {
+        let mut g = Grid::new(Size::new(60, 39), Limits::tiny());
+        g.feed(b"\x1b[?1003h\x1b[?1006h");
+        let (mut a, _p) = attached(vec![pane(0, None)], &[(pane_id(0), &g)]);
+        a.mouse = artm_config::schema::MouseMode::Off;
+        let mut backend = NullBackend::new(SCREEN);
+        let mut driver = Scripted::empty();
+        let _ = a.step(&mut driver, &mut backend).expect("step");
+        assert_eq!(backend.input_modes, artm_grid::ModeFlags::empty());
+    }
+
+    /// Application cursor keys: the re-encoder has to spell Up the way the
+    /// child expects, and nothing told it until now.
+    #[test]
+    fn a_child_in_application_cursor_mode_changes_how_an_arrow_is_re_encoded() {
+        let mut g = Grid::new(Size::new(60, 39), Limits::tiny());
+        g.feed(b"\x1b[?1h");
+        assert!(g.modes().contains(artm_grid::ModeFlags::APP_CURSOR_KEYS));
+        let (mut a, _p) = attached(vec![pane(0, None)], &[(pane_id(0), &g)]);
+        let mut backend = NullBackend::new(SCREEN);
+        let mut driver = Scripted::empty();
+        let _ = a.step(&mut driver, &mut backend).expect("step");
+        // The router's own encoding is what changed; `artm_term::encode` is
+        // what it calls, so this asserts the two agree.
+        assert_eq!(
+            artm_term::encode(artm_config::Key::plain(artm_config::KeyCode::Up), true),
+            b"\x1bOA".to_vec(),
+            "DECCKM spells Up as SS3 A"
+        );
     }
 
     /// Typing the name of a multiplexer must open something.

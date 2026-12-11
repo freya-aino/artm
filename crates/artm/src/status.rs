@@ -88,34 +88,32 @@ pub struct RosterEntry {
     pub run: RunId,
     pub pane: PaneId,
     pub label: String,
-    pub harness: String,
+    /// Shown when the user set no label. The harness name used to serve this
+    /// purpose; artm is the harness now, so there is no name to borrow and the
+    /// run's own id is what is left.
+    pub fallback_name: String,
     pub state: TaskState,
     pub confidence: Confidence,
     pub urgency: Urgency,
     /// Milliseconds in the current state, from the event that set it.
     pub in_state_ms: u64,
-    /// Set by `StateFlapping`: artm has latched the state because rules were
-    /// contradicting each other. Shown, because the user is the only one who
-    /// can fix it.
-    pub flapping: bool,
     pub exit_code: Option<i32>,
 }
 
 impl RosterEntry {
     #[must_use]
-    pub fn new(run: RunId, pane: PaneId, harness: String) -> Self {
+    pub fn new(run: RunId, pane: PaneId) -> Self {
         Self {
             run,
             pane,
             label: String::new(),
-            harness,
+            fallback_name: format!("run {}", run.raw()),
             // Unknown, not Starting: artm has heard a run exists and nothing
             // more, and `TaskState::default()` is `Unknown` for this reason.
             state: TaskState::default(),
             confidence: Confidence::default(),
             urgency: Urgency::default(),
             in_state_ms: 0,
-            flapping: false,
             exit_code: None,
         }
     }
@@ -135,10 +133,10 @@ impl RosterEntry {
         self.state.needs_attention() && self.confidence != Confidence::Certain
     }
 
-    /// The display name: the label if the user set one, else the harness.
+    /// The display name: the label if the user set one, else the run's id.
     #[must_use]
     pub fn name(&self) -> &str {
-        if self.label.is_empty() { &self.harness } else { &self.label }
+        if self.label.is_empty() { &self.fallback_name } else { &self.label }
     }
 
     /// One line, clipped to `width`.
@@ -156,9 +154,6 @@ impl RosterEntry {
             s.push(' ');
         }
         let _ = write!(s, "{}", self.name());
-        if self.flapping {
-            s.push_str(" [flapping]");
-        }
         if let Some(code) = self.exit_code {
             let _ = write!(s, " ({code})");
         }
@@ -267,8 +262,8 @@ impl Roster {
 
     fn apply_run(&mut self, ev: &RunEvent) {
         match ev {
-            RunEvent::Started { run, pane, harness, label, .. } => {
-                let mut entry = RosterEntry::new(*run, *pane, harness.clone());
+            RunEvent::Started { run, pane, label, .. } => {
+                let mut entry = RosterEntry::new(*run, *pane);
                 if let Some(l) = label {
                     entry.label = l.clone();
                 }
@@ -287,22 +282,7 @@ impl Roster {
                     e.confidence = *confidence;
                     e.urgency = *urgency;
                     e.in_state_ms = 0;
-                    // A state change clears the flap latch only when artm is
-                    // certain again; a Low-confidence transition out of a flap
-                    // is not evidence the rules stopped fighting.
-                    if *confidence == Confidence::Certain {
-                        e.flapping = false;
-                    }
                     let _ = duration_in_prev_ms;
-                }
-            }
-            RunEvent::StateFlapping { run, .. } => {
-                if let Some(e) = self.entries.iter_mut().find(|e| e.run == *run) {
-                    e.flapping = true;
-                    // Latched to Unknown by the daemon, and the client must not
-                    // keep showing the last state as though it still held.
-                    e.state = TaskState::Unknown;
-                    e.confidence = Confidence::Low;
                 }
             }
             RunEvent::Finished { run, code, outcome, .. } => {
@@ -330,7 +310,7 @@ impl Roster {
                     e.confidence = Confidence::Certain;
                 }
             }
-            RunEvent::Progress { .. } | RunEvent::Metrics { .. } => {}
+            RunEvent::Metrics { .. } => {}
         }
     }
 
@@ -448,7 +428,6 @@ mod tests {
             Payload::Run(RunEvent::Started {
                 run: run(n),
                 pane: pane(n),
-                harness: "bash".into(),
                 label: Some(label.to_owned()),
                 worktree: None,
             }),
@@ -511,7 +490,7 @@ mod tests {
     /// would otherwise drop it: a pane too narrow for the label.
     #[test]
     fn narrowing_the_roster_pane_clips_the_label_and_not_the_qualifier() {
-        let mut e = RosterEntry::new(run(1), pane(1), "bash".into());
+        let mut e = RosterEntry::new(run(1), pane(1));
         e.label = "an extremely long run label that will not fit".into();
         e.state = TaskState::AwaitingInput;
         e.confidence = Confidence::Low;
@@ -527,7 +506,7 @@ mod tests {
 
     #[test]
     fn high_urgency_is_marked_and_lower_urgency_is_not() {
-        let mut e = RosterEntry::new(run(1), pane(1), "bash".into());
+        let mut e = RosterEntry::new(run(1), pane(1));
         e.state = TaskState::AwaitingInput;
         e.confidence = Confidence::Certain;
         e.urgency = Urgency::High;
@@ -544,9 +523,9 @@ mod tests {
         r.apply(&changed(3, 1, TaskState::AwaitingInput, Confidence::Certain, Urgency::High));
         r.apply(&changed(4, 2, TaskState::AwaitingInput, Confidence::Low, Urgency::High));
 
-        assert_eq!(r.get(run(1)).unwrap().is_certainly_waiting(), true);
-        assert_eq!(r.get(run(2)).unwrap().is_certainly_waiting(), false);
-        assert_eq!(r.get(run(2)).unwrap().is_possibly_waiting(), true);
+        assert!(r.get(run(1)).unwrap().is_certainly_waiting());
+        assert!(!r.get(run(2)).unwrap().is_certainly_waiting());
+        assert!(r.get(run(2)).unwrap().is_possibly_waiting());
 
         let summary = r.summary();
         assert!(summary.contains("◐1"), "{summary}");
@@ -624,20 +603,25 @@ mod tests {
         assert_eq!(e.name(), "mine");
     }
 
+    /// Was `a_run_with_no_label_shows_its_harness`, which asserted the name
+    /// fell back to the harness that launched the run. There is no such
+    /// harness any more, so the run's own id is the fallback -- and it still
+    /// must not be empty, because a roster line with no name is unusable.
     #[test]
-    fn a_run_with_no_label_shows_its_harness() {
+    fn a_run_with_no_label_shows_its_run_id() {
         let mut r = Roster::new();
         r.apply(&ev(
             1,
             Payload::Run(RunEvent::Started {
                 run: run(1),
                 pane: pane(1),
-                harness: "bash".into(),
                 label: None,
                 worktree: None,
             }),
         ));
-        assert_eq!(r.get(run(1)).unwrap().name(), "bash");
+        let e = r.get(run(1)).unwrap();
+        assert_eq!(e.name(), format!("run {}", run(1).raw()));
+        assert!(e.line(60).contains(e.name()), "{}", e.line(60));
     }
 
     #[test]
@@ -683,48 +667,14 @@ mod tests {
         assert!(e.is_certainly_waiting(), "Failed needs attention");
     }
 
-    /// Flapping means artm's own rules are contradicting each other, and the
-    /// only person who can fix that is the user, so it is shown rather than
-    /// smoothed over.
-    #[test]
-    fn a_flapping_run_is_latched_to_unknown_and_says_so() {
-        let mut r = Roster::new();
-        r.apply(&started(1, 1, "a"));
-        r.apply(&changed(2, 1, TaskState::AwaitingInput, Confidence::Certain, Urgency::High));
-        r.apply(&ev(
-            3,
-            Payload::Run(RunEvent::StateFlapping {
-                run: run(1),
-                transitions: 12,
-                rules: vec!["mine".into(), "yours".into()],
-            }),
-        ));
-        let e = r.get(run(1)).unwrap();
-        assert_eq!(e.state, TaskState::Unknown, "the last state must not keep being shown");
-        assert_eq!(e.confidence, Confidence::Low);
-        assert!(e.flapping);
-        assert!(e.line(60).contains("flapping"), "{}", e.line(60));
-        assert!(!e.is_certainly_waiting(), "a flapping run is not a call to action");
-    }
-
-    #[test]
-    fn a_low_confidence_transition_does_not_clear_a_flap_latch() {
-        let mut r = Roster::new();
-        r.apply(&started(1, 1, "a"));
-        r.apply(&ev(
-            2,
-            Payload::Run(RunEvent::StateFlapping {
-                run: run(1),
-                transitions: 9,
-                rules: vec!["x".into()],
-            }),
-        ));
-        r.apply(&changed(3, 1, TaskState::Working, Confidence::Low, Urgency::Low));
-        assert!(r.get(run(1)).unwrap().flapping, "a doubtful reading is not evidence of calm");
-        r.apply(&changed(4, 1, TaskState::Working, Confidence::Certain, Urgency::Low));
-        assert!(!r.get(run(1)).unwrap().flapping);
-    }
-
+    /// Two tests lived here, `a_flapping_run_is_latched_to_unknown_and_says_so`
+    /// and `a_low_confidence_transition_does_not_clear_a_flap_latch`. They
+    /// covered `RunEvent::StateFlapping` and the `flapping` latch on a roster
+    /// entry, both deleted by `c9be930` on the grounds that the flap guard
+    /// existed because prioritised regex rules contradicted each other, and
+    /// facts do not flap. There is nothing left to latch and nothing left to
+    /// clear, so the tests are gone rather than rewritten against a state the
+    /// protocol can no longer report.
     #[test]
     fn an_orphaned_run_is_unknown_and_artm_is_certain_of_that() {
         let mut r = Roster::new();
@@ -736,7 +686,7 @@ mod tests {
     }
 
     #[test]
-    fn metrics_and_progress_do_not_disturb_the_list() {
+    fn metrics_do_not_disturb_the_list() {
         let mut r = Roster::new();
         r.apply(&started(1, 1, "a"));
         r.apply(&changed(2, 1, TaskState::Working, Confidence::Certain, Urgency::Low));
@@ -752,10 +702,6 @@ mod tests {
                 out_bytes: 100,
                 idle_ms: 0,
             }),
-        ));
-        r.apply(&ev(
-            4,
-            Payload::Run(RunEvent::Progress { run: run(1), current: 3, total: Some(9), text: "x".into() }),
         ));
         assert_eq!(*r.get(run(1)).unwrap(), before, "a metric must not reshuffle the roster");
     }

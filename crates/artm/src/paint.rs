@@ -183,14 +183,14 @@ impl Painter {
         }
         self.compositor.compose(&grids, &chrome);
 
-        if let Some((role, pos, shape, visible)) = cursor {
-            if let Some((_, rect)) = rects.iter().find(|(r, _)| *r == role) {
-                let at = Pos::new(
-                    rect.x.saturating_add(pos.col).min(self.size.cols.saturating_sub(1)),
-                    rect.y.saturating_add(pos.row).min(status_row.saturating_sub(1)),
-                );
-                self.compositor.set_cursor(at, shape, visible);
-            }
+        if let Some((role, pos, shape, visible)) = cursor
+            && let Some((_, rect)) = rects.iter().find(|(r, _)| *r == role)
+        {
+            let at = Pos::new(
+                rect.x.saturating_add(pos.col).min(self.size.cols.saturating_sub(1)),
+                rect.y.saturating_add(pos.row).min(status_row.saturating_sub(1)),
+            );
+            self.compositor.set_cursor(at, shape, visible);
         }
 
         let ops = self.compositor.diff();
@@ -475,7 +475,6 @@ mod tests {
             payload: Payload::Run(RunEvent::Started {
                 run: RunId::from_parts(1, 1),
                 pane: pane(9),
-                harness: "bash".into(),
                 label: Some("review".into()),
                 worktree: None,
             }),

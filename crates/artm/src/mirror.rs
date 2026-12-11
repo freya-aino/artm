@@ -417,7 +417,6 @@ mod tests {
                     size: *size,
                     rect: Rect::new(0, 0, size.cols, size.rows),
                     run: None,
-                    harness: None,
                     state: None,
                     exited: None,
                 })

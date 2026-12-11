@@ -117,9 +117,6 @@ pub struct NewArgs {
     /// The ref the worktree branches from.
     #[arg(long, requires = "branch")]
     pub from_ref: Option<String>,
-    /// The harness the first run uses.
-    #[arg(long)]
-    pub harness: Option<String>,
     /// The size to create the session at, when there is no terminal to ask.
     #[arg(long, value_parser = parse_size, default_value = "80x24")]
     pub size: Size,
@@ -127,17 +124,18 @@ pub struct NewArgs {
 
 #[derive(Debug, Args)]
 pub struct RunArgs {
-    /// The harness to run.
-    pub harness: String,
+    /// What the run is for.
+    ///
+    /// Positional and required, where it used to be `--prompt` beside a
+    /// positional harness name. `ClientMsg::SpawnRun` makes the prompt a
+    /// `String` rather than an `Option<String>` on the grounds that artm has to
+    /// send the model something and a run with no objective is not a run, so an
+    /// optional flag here could only have become an empty prompt or a late
+    /// error. The harness it used to sit beside is gone: artm is the harness.
+    pub prompt: String,
     /// A label, so `artm ls` and the roster show something you chose.
     #[arg(long)]
     pub label: Option<String>,
-    /// The opening prompt.
-    #[arg(long)]
-    pub prompt: Option<String>,
-    /// Extra arguments for the harness.
-    #[arg(last = true)]
-    pub extra: Vec<String>,
 }
 
 #[derive(Debug, Args)]
@@ -231,7 +229,6 @@ pub fn request(verb: &Verb, session: Option<artm_core::SessionId>) -> Option<Cli
             name: a.name.clone(),
             cwd: a.cwd.as_ref().map(|p| p.display().to_string()),
             size: a.size,
-            harness: a.harness.clone(),
             branch: a.branch.clone(),
             from_ref: a.from_ref.clone(),
         }),
@@ -251,19 +248,21 @@ pub fn request(verb: &Verb, session: Option<artm_core::SessionId>) -> Option<Cli
 
 /// `SpawnRun`, built behind a named boundary.
 ///
-/// **Group G is pruning artm-proto's run-spawning and `RunControl` messages
-/// right now.** This is the only place in the crate that constructs one, and
-/// nothing in the crate constructs a `RunControl` at all — there is no `artm
-/// interrupt` or `artm kill-run` verb for exactly that reason. When the pruning
-/// lands, this function is the whole surface that has to be reconciled.
+/// This function was written with a comment saying that Group G was pruning
+/// artm-proto's run-spawning messages, that this was the only place in the
+/// crate constructing one, and that it would be the whole surface to reconcile
+/// when the pruning landed. The pruning landed in `c9be930` and the prediction
+/// held: `harness` and `extra_args` are gone from the wire, `prompt` is
+/// required, and this is where that was absorbed.
+///
+/// Nothing in the crate constructs a `RunControl` at all — there is no `artm
+/// interrupt` or `artm kill-run` verb yet.
 fn spawn_run(session: artm_core::SessionId, a: &RunArgs) -> ClientMsg {
     ClientMsg::SpawnRun {
         session,
         pane: None,
-        harness: a.harness.clone(),
         label: a.label.clone(),
         prompt: a.prompt.clone(),
-        extra_args: a.extra.clone(),
     }
 }
 
@@ -454,10 +453,10 @@ fn now_ms() -> u64 {
 pub fn load_config() -> Result<artm_config::Loaded> {
     let paths = artm_config::Paths::from_env();
     let mut loader = artm_config::Loader::new(paths).with_trust_store()?;
-    if let Ok(cwd) = std::env::current_dir() {
-        if let Some(root) = workspace_root(&cwd) {
-            loader = loader.with_workspace(root);
-        }
+    if let Ok(cwd) = std::env::current_dir()
+        && let Some(root) = workspace_root(&cwd)
+    {
+        loader = loader.with_workspace(root);
     }
     loader.load()
 }
@@ -534,8 +533,8 @@ mod tests {
             vec!["new", "review", "--branch", "topic", "--from-ref", "main"],
             vec!["kill", "review"],
             vec!["kill-server"],
-            vec!["run", "bash"],
-            vec!["run", "bash", "--label", "fix-tests", "--", "-x"],
+            vec!["run", "make it green"],
+            vec!["run", "make it green", "--label", "fix-tests"],
             vec!["dash"],
             vec!["wait", "--label", "fix-tests", "--state", "awaiting_input"],
             vec!["trust", "."],
@@ -637,9 +636,9 @@ mod tests {
     fn new_carries_every_argument_it_was_given() {
         let cli = parse(&[
             "new", "review", "--cwd", "/tmp/x", "--branch", "topic", "--from-ref", "main",
-            "--harness", "bash", "--size", "100x30",
+            "--size", "100x30",
         ]);
-        let ClientMsg::CreateSession { name, cwd, size, harness, branch, from_ref } =
+        let ClientMsg::CreateSession { name, cwd, size, branch, from_ref } =
             request(&cli.command, None).unwrap()
         else {
             panic!("new must create a session");
@@ -647,27 +646,32 @@ mod tests {
         assert_eq!(name.as_deref(), Some("review"));
         assert_eq!(cwd.as_deref(), Some("/tmp/x"));
         assert_eq!(size, Size::new(100, 30));
-        assert_eq!(harness.as_deref(), Some("bash"));
         assert_eq!(branch.as_deref(), Some("topic"));
         assert_eq!(from_ref.as_deref(), Some("main"));
     }
 
     #[test]
-    fn run_carries_the_harness_label_prompt_and_trailing_arguments() {
-        let cli = parse(&[
-            "run", "bash", "--label", "fix-tests", "--prompt", "make it green", "--", "-x", "-e",
-        ]);
-        let ClientMsg::SpawnRun { session, harness, label, prompt, extra_args, pane } =
+    fn run_carries_the_prompt_and_the_label() {
+        let cli = parse(&["run", "make it green", "--label", "fix-tests"]);
+        let ClientMsg::SpawnRun { session, label, prompt, pane } =
             request(&cli.command, Some(session_id())).unwrap()
         else {
             panic!("run must spawn");
         };
         assert_eq!(session, session_id());
-        assert_eq!(harness, "bash");
+        assert_eq!(prompt, "make it green");
         assert_eq!(label.as_deref(), Some("fix-tests"));
-        assert_eq!(prompt.as_deref(), Some("make it green"));
-        assert_eq!(extra_args, vec!["-x", "-e"]);
         assert_eq!(pane, None, "the daemon picks the pane");
+    }
+
+    /// The prompt is the verb's whole point, and the wire has nowhere to put
+    /// its absence, so the parser must refuse it rather than send an empty one.
+    #[test]
+    fn run_without_a_prompt_is_refused_by_the_parser() {
+        assert!(
+            Cli::try_parse_from(["artm", "run"]).is_err(),
+            "a run with no objective is not a run"
+        );
     }
 
     #[test]

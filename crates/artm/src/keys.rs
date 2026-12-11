@@ -300,28 +300,33 @@ impl InputRouter {
             if self.is_passthrough(key) {
                 return KeyOutcome::Pass;
             }
-        } else if let Some(literal) = self.keymap.literal_next {
-            if key == literal {
-                self.literal_armed = true;
-                return KeyOutcome::Consumed(None);
-            }
+        } else if let Some(literal) = self.keymap.literal_next
+            && key == literal
+        {
+            self.literal_armed = true;
+            return KeyOutcome::Consumed(None);
         }
 
         // A count prefix, in modes that have one.
-        if self.mode != Mode::Insert && self.count_enabled && self.pending.is_empty() {
-            if let KeyCode::Char(c) = key.code {
-                if key.mods.is_empty() && c.is_ascii_digit() && !(c == '0' && self.count.is_none()) {
-                    let digit = u32::from(c as u8 - b'0');
-                    let next = self.count.unwrap_or(0).saturating_mul(10).saturating_add(digit);
-                    if next <= MAX_COUNT {
-                        self.count = Some(next);
-                        return KeyOutcome::Consumed(None);
-                    }
-                    // Over the cap: forget the whole count rather than
-                    // silently honouring a prefix of what was typed.
-                    self.count = None;
-                    return KeyOutcome::Consumed(Some(Dispatch::Unbound(format!("{next}"))));
+        if self.mode != Mode::Insert
+            && self.count_enabled
+            && self.pending.is_empty()
+            && let KeyCode::Char(c) = key.code
+            && key.mods.is_empty()
+            && c.is_ascii_digit()
+            && !(c == '0' && self.count.is_none())
+        {
+            {
+                let digit = u32::from(c as u8 - b'0');
+                let next = self.count.unwrap_or(0).saturating_mul(10).saturating_add(digit);
+                if next <= MAX_COUNT {
+                    self.count = Some(next);
+                    return KeyOutcome::Consumed(None);
                 }
+                // Over the cap: forget the whole count rather than
+                // silently honouring a prefix of what was typed.
+                self.count = None;
+                return KeyOutcome::Consumed(Some(Dispatch::Unbound(format!("{next}"))));
             }
         }
 

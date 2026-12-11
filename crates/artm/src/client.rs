@@ -124,14 +124,14 @@ impl<D: Duplex> Client<D> {
         let n = self.negotiated.ok_or_else(|| {
             Error::protocol("a request was sent before the handshake completed".to_owned())
         })?;
-        if let Some(required) = msg.required_feature() {
-            if !n.allows(required) {
-                return Err(Error::protocol(format!(
-                    "this connection did not negotiate {required:?}, so {} cannot be sent; \
-                     the daemon would mis-decode it rather than ignore it",
-                    variant_name(msg)
-                )));
-            }
+        if let Some(required) = msg.required_feature()
+            && !n.allows(required)
+        {
+            return Err(Error::protocol(format!(
+                "this connection did not negotiate {required:?}, so {} cannot be sent; \
+                 the daemon would mis-decode it rather than ignore it",
+                variant_name(msg)
+            )));
         }
         self.conn.send_request(msg)
     }

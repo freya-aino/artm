@@ -462,7 +462,7 @@ mod tests {
     fn local_pane_ids_cannot_collide_with_a_daemons() {
         let locals: Vec<PaneId> = PaneRole::ALL.iter().map(|r| r.local_id()).collect();
         for id in &locals {
-            assert_eq!(Workbench::role_of(*id).is_some(), true);
+            assert!(Workbench::role_of(*id).is_some());
         }
         // Every id a SlotMap hands out has generation >= 1.
         for slot in 0..4u32 {

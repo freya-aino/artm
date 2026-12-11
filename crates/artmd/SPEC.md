@@ -1,0 +1,248 @@
+# artmd — specification
+
+**Status: to-be, and largely built.** This document states what the daemon must
+be; [README.md](README.md) states what it is, and names the three places they
+disagree — the event loop's shape, PTY readiness, and `catch_unwind`.
+
+Everything below is already constrained by code that exists: the token kinds in
+[artm-core](../artm-core/SPEC.md#epoll-token-packing), the protocol in
+[artm-proto](../artm-proto/SPEC.md), the session model in
+[artm-session](../artm-session/SPEC.md), and `DaemonConfig` in
+[artm-config](../artm-config/SPEC.md). The daemon is the missing consumer of all
+four.
+
+## Scope
+
+One process that owns the pty for every pane, runs terminal emulation, holds
+session state, decides run state, and serves clients over a unix socket.
+
+Sessions **survive client exit**. That is the reason the daemon exists, and it is
+the premise behind `DaemonExitPolicy::Keep` being the default: losing an hour of
+agent work to a daemon restart would be worse than leaving an orphan process.
+
+## The event loop
+
+> **Superseded in its mechanism, kept in its substance.**
+> [ADR-0033](../../SPEC.md#adr-0033--tokios-current-thread-scheduler-with-a-localset)
+> replaced the hand-written `epoll` loop with tokio's current-thread scheduler
+> and a `LocalSet`, because a run makes an HTTPS call to a model provider and
+> `reqwest` is not something one `epoll` loop drives. **One thread still owns
+> all mutable state and there is still no locking**, which was always the
+> substance of this section.
+>
+> What that costs, concretely: `EpollToken` and `TokenKind` in `artm-core` have
+> no consumer, and the stale-generation rule below is enforced by the slot maps
+> rather than by token decoding. The table is kept because it is still the right
+> description of *what the daemon waits on*, and because the day a pane needs
+> sub-frame latency it is the design to come back to.
+
+**Single-threaded `epoll`.** One thread owns all mutable state; there is no
+locking and no async runtime. Six fd kinds, distinguished by the packed
+`EpollToken` and nothing else — no side table keyed by raw fd:
+
+| Kind | Readable means |
+|---|---|
+| `Listener` | A client is connecting |
+| `Client` | A client sent bytes |
+| `Pty` | A pane produced output |
+| `Exit` | A child exited (`pidfd`); reap with `waitid` |
+| `Timer` | The frame tick, or a deadline expired |
+| `Wake` | A worker thread or the signal handler wants attention |
+
+Requirements:
+
+As built, the first five rows are tokio's reactor and its `interval`, and the
+sixth is a channel. `Pty` is the one row that is *not* a wake-up: panes are
+drained on the tick. See README.md for why, and for what it costs.
+
+- **One `timerfd`** drives the frame tick *and* every deadline
+  (`shell.turn_deadline`, `run.stalled_after`, `run.retain` sweeps). Not a timer
+  per concern. The list used to say "debounce windows"; there is no debounce any
+  more, because a state change is now a fact artm already holds rather than a
+  verdict worth waiting to see repeated.
+- **One `eventfd`** is the only way anything off-thread gets the loop's
+  attention — including the signal handler, which therefore needs to be nothing
+  more than a write.
+- A token that does not decode to a known kind is **logged and dropped**, never
+  guessed at.
+- A stale generation on a decoded token means the event belongs to a dead pane
+  whose slot was recycled: drop it. This is the bug class
+  [the slot map](../artm-core/SPEC.md#the-slot-map) exists to make detectable.
+- Every call into a pty is non-blocking; `WouldBlock` means re-arm and move on.
+
+## One bug must not cost hours of agent state
+
+> **Not implemented.** The profile sets `panic = "unwind"` for this and the
+> requirement stands; what exists is a process that dies on a panic and a
+> `state.json` that the next one reads. The reason it was left is in README.md:
+> `catch_unwind` around `Daemon::handle` resumes on a `Registry` that may be
+> half-updated, and deciding what that means is the work, not the wrapping.
+
+The release profile sets `panic = "unwind"` deliberately, because the daemon
+**wraps per-client and per-pane work in `catch_unwind`**. A terminal-emulation
+bug in one pane, or a protocol bug with one client, must not destroy the state
+of every other session in the process.
+
+A caught panic must: log with the pane or client identity, mark that one pane
+broken (or disconnect that one client), and leave everything else running.
+
+## Serving clients
+
+- Listen on
+  [`socket_path()`](../artm-proto/SPEC.md#the-major-version-lives-in-the-socket-path),
+  which contains the protocol major version, guarded by `lock_path()` so two
+  daemons cannot race for one socket.
+- Run the handshake in the specified check order, authorisation first.
+- Honour the negotiated feature set per client: a client without `SCROLLBACK`
+  must not be sent scrollback.
+- Enforce the per-client byte budget. On overflow, **drop queued deltas and
+  resync with a snapshot** — never grow, never block a pane's reader. See
+  [backpressure](../artm-proto/SPEC.md#backpressure).
+- Publish the event stream with resumable sequence numbers, so a monitoring
+  client can reconnect without replaying the world.
+
+## The frame tick
+
+At most one frame per client per tick, 60 Hz-ish. Per tick:
+
+1. Drain readable ptys into their grids.
+2. For each client, compute a delta per **dirty** pane only — the dirty set is a
+   bitset indexed by slot, sized from `SlotMap::slot_capacity()`.
+3. Coalesce screen updates.
+4. Emit state transitions, which are **never droppable**.
+
+The tick rate and the coalesce window used to be `monitor.tick` and
+`monitor.screen_coalesce`. They are **not configurable at this commit**:
+`[monitor]` went with the classifier and `artm-config` v2 refuses the section
+outright (`a_pre_pivot_section_is_no_longer_a_key_this_build_accepts`). The
+requirement above is a requirement on the loop, not on a key; deciding whether
+these become config again, and under which section, belongs to this crate's own
+pass.
+
+A pane producing 100 MB/s must cost 60 deltas per second, not 100 MB/s on the
+socket. That property belongs to [artm-grid](../artm-grid/SPEC.md#adr-0005--transport-grid-deltas-not-raw-terminal-bytes);
+the daemon's job is not to defeat it by queueing per write.
+
+## Run state
+
+> **Superseded by the pivot, and not yet rewritten.** This section described
+> the daemon sampling each agent pane and feeding a classifier — rendered screen
+> tail, quiet time, CPU share, exit status, required-MCP liveness — and owning a
+> `StateMachine` per run with debounce and flap windows. None of that exists.
+> artm is the harness
+> ([ADR-0030](../../SPEC.md#adr-0030--artm-is-the-harness-not-a-driver-of-harnesses)):
+> it dispatches the command and reads the exit status out of band, so
+> `TaskState` is a fact rather than a verdict, `MonitorConfig` is gone from the
+> schema, and what the daemon owns per run is the turn loop in `artm-run`.
+> Rewriting this section is this crate's own pass's job.
+>
+> The two paragraphs that used to follow this note outside the quote are pulled
+> inside it, because they asserted the same dead design in the present tense
+> rather than describing it: "`AwaitingInput` at high urgency must reach a
+> subscriber without waiting for the debounce window", and "transcripts are
+> persisted up to `monitor.transcript_max` ... retained per `runs_retain` and
+> `runs_retain_count`". There is no debounce window to beat, `artm harness lint`
+> is a pre-pivot subcommand, and none of those three keys exists: the surviving
+> facts are `run.transcript_max`, `run.retain` and `run.retain_count` on
+> `RunConfig`.
+
+What survives of that section, stated as narrowly as it can be without guessing
+at the rewrite: a state transition is **persisted and published**, and
+`AwaitingInput` is the one that must reach a subscriber promptly, because a user
+waiting on an agent is the case the product exists for. A finished run's
+transcript and journal are bounded by `run.transcript_max` and expire under
+`run.retain` / `run.retain_count`, whichever bites first.
+
+## Signals and reload
+
+- `SIGHUP` reloads configuration **atomically**: a new configuration is built
+  off to the side and swapped in only if it is complete, so a broken edit cannot
+  half-apply to a live session. See
+  [artm-config](../artm-config/SPEC.md#reload-is-atomic).
+- `SIGTERM`/`SIGINT` shut down per `daemon.on_exit`: `Keep` leaves children
+  running and reparented (the default), `Hup` sends `SIGHUP` to every pane's
+  process group.
+- A shutting-down daemon **refuses new clients** rather than accepting them into
+  a dying process.
+- The signal handler writes to the `eventfd` and does nothing else. artm
+  installs no `SIGCHLD` handler at all; exit arrives as a `pidfd`.
+- `daemon.watch_config` makes reload automatic; the atomicity requirement is
+  what makes that safe to offer.
+
+## Hooks
+
+`HookSpec` is parsed, validated and trust-gated by artm-config today and
+executed by nothing. The executor belongs here:
+
+- Hook points are named (`run.pre_spawn`, `worktree.post_create`, …).
+- A hook may only run if its config layer was granted `allow_exec`. The
+  [trust gate](../artm-config/SPEC.md#the-trust-gate) is not advisory.
+- A hook's failure must not take down the daemon, and a hook must not be able to
+  block the event loop: run it off-thread and report completion through the
+  `eventfd`.
+
+## Persistence
+
+`state.json` under the state directory, holding sessions, panes, runs and their
+outcomes. Ids are safe to persist precisely because
+[they are never reused](../artm-core/SPEC.md#typed-ids): a `RunId` in a state
+file cannot later denote a different run.
+
+Writes are atomic (write-then-rename). A corrupt state file must degrade to
+"no prior state" with a warning, not prevent startup.
+
+## What exists to build on
+
+| Needed | Status |
+|---|---|
+| Event-loop token packing | [artm-core](../artm-core/README.md) — done |
+| Session, window, pane, layout | [artm-session](../artm-session/README.md) — done |
+| Terminal emulation and deltas | [artm-grid](../artm-grid/README.md) — done |
+| Pty spawning and supervision | [artm-pty](../artm-pty/README.md) — done |
+| Wire protocol and framing | [artm-proto](../artm-proto/README.md) — done |
+| Worktree lifecycle and removal rails | [artm-worktree](../artm-worktree/README.md) — done, including the real `git` backend |
+| The bash turn harness | [artm-shell](../artm-shell/README.md) — done, core and async driver both |
+| Sandbox profile, rails and argv | [artm-sandbox](../artm-sandbox/README.md) — done; no caller |
+| The model call | `artm-provider` — done |
+| The turn loop | `artm-run` — done |
+| Configuration and trust | [artm-config](../artm-config/README.md) — done |
+| **The loop that uses all of it** | **this crate — built; see README.md** |
+
+## Open decisions
+
+- **Signal handling is no longer a decision, and the invariant behind it is
+  gone.** This entry argued for dropping `signal-hook` in favour of a `rustix`
+  `signalfd`, on the grounds that it was the sole reason `libc` was in artm's
+  dependency graph. It is not: `tokio` pulls `signal-hook-registry` regardless,
+  and the TLS stack pulls `libc` by a second route, so the zero-C invariant was
+  spent rather than defended —
+  [ADR-0034](../../SPEC.md#adr-0034--retire-the-zero-c-invariant-and-the-dependency-ceiling)
+  supersedes the ADR-0015 this entry pointed at. What is actually open here is
+  narrower: this crate now runs tokio's current-thread scheduler with a
+  `LocalSet`
+  ([ADR-0033](../../SPEC.md#adr-0033--tokios-current-thread-scheduler-with-a-localset)),
+  so the question is which of tokio's signal facilities the loop uses, not
+  whether to avoid one.
+- **Where the hook executor lives.** This spec places it here, because hooks
+  fire on daemon-side events and must not block the event loop. The alternative
+  — a helper process — buys isolation at the cost of a second binary to ship and
+  a protocol to define. Still unresolved, and still for the same reason: no hook
+  point is implemented. `artm-run`'s `HookExecutor` exists and the daemon does
+  not call it, so the decision has not had to be made.
+- **Which of tokio's signal facilities.** Decided: `tokio::signal::unix::signal`
+  for `SIGTERM`, `SIGINT` and `SIGHUP`, awaited as three branches of the loop's
+  `select!`. No `signalfd`, no handler, and nothing to be async-signal-safe
+  about, which was the whole point of the entry this replaces.
+- **Scrollback has no wire path.** Not a daemon decision but it surfaces here:
+  `ScrollTarget` asks for rows above the viewport and `Grid::snapshot` is
+  clamped to the viewport by design, so the daemon refuses a scroll and names
+  what is missing. Whoever adds the explicit scrollback request decides its
+  shape — a new message behind a feature bit is the obvious candidate, since
+  growing `Snapshot` would change the bytes of a message that already exists.
+- **Reload granularity.** Decided as the conservative reading: a reload rebuilds
+  the whole configuration atomically, and `daemon.socket` changing is reported
+  in the `ConfigReloaded` event as requiring a restart rather than applied.
+  `daemon.on_exit` is reported as applying from then on, not to children already
+  running. Both are reported rather than silently ignored, because a user who
+  edited a key and saw nothing happen has no way to tell which of the two it
+  was.

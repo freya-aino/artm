@@ -1,0 +1,42 @@
+[package]
+name = "artm-term"
+description = "Client-side terminal: raw mode, input decoding, compositing and the ANSI renderer"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[lints.rust]
+# Restored to the workspace-wide `forbid`. This crate used to relax it for the
+# panic-hook tty restore in src/tty.rs, which stored a raw `i32` descriptor in a
+# process-global static and called `BorrowedFd::borrow_raw` on it from the hook.
+# That static could outlive its descriptor, so a later panic wrote escape
+# sequences and called `tcsetattr` on whatever the recycled number then named --
+# plausibly the real terminal. The registration now holds a `Weak<OwnedFd>`, so
+# the hook is inert exactly when its guard is gone, and no descriptor number is
+# named anywhere in the crate. The `unsafe` the relaxation existed for is gone
+# with it, and `forbid` is what keeps it from coming back.
+unsafe_code = "forbid"
+missing_debug_implementations = "warn"
+unreachable_pub = "warn"
+
+[lints.clippy]
+all = "warn"
+undocumented_unsafe_blocks = "deny"
+todo = "deny"
+unimplemented = "deny"
+
+[dependencies]
+artm-core.workspace = true
+artm-config.workspace = true
+artm-grid.workspace = true
+artm-proto.workspace = true
+rustix = { workspace = true, features = ["std", "termios", "stdio", "event", "pipe", "fs"] }
+tracing.workspace = true
+smallvec.workspace = true
+unicode-width.workspace = true
+
+[dev-dependencies]
+artm-pty.workspace = true

@@ -1,0 +1,28 @@
+[package]
+name = "artm"
+description = "The artm client: the three-pane terminal, and the CLI that spawns agent runs"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+# Not published. `src/main.rs` is still `fn main() {}`: the three-pane client does
+# not exist yet, and a 0.0.1 on crates.io that runs nothing squats a name and
+# teaches the first user that artm is vapour. Flip this when the binary works.
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+artm-core.workspace = true
+artm-config.workspace = true
+artm-grid.workspace = true
+artm-proto.workspace = true
+artm-session.workspace = true
+artm-term.workspace = true
+clap.workspace = true
+rustix = { workspace = true, features = ["std", "fs", "net", "event", "process"] }
+tracing.workspace = true
+tracing-subscriber.workspace = true

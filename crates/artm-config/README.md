@@ -1,0 +1,156 @@
+# artm-config
+
+Config schema, keymap, XDG discovery, layering with provenance, and the trust
+gate.
+
+**Current state: implemented, and now describing the right world.** Loading,
+layering, provenance, the trust gate and keymap resolution all work and are well
+covered. The schema was reworked after the pivot: the harness, classifier, MCP
+and cache sections are gone and `[provider]`, `[sandbox]`, `[shell]` and `[run]`
+took their place, so `schema_version` is **2**. What is still missing is
+*consumers* — most of what this crate parses has nothing downstream reading it
+yet, because `artm-run`, `artmd` and `artm` are empty. The rules are in
+[SPEC.md](SPEC.md).
+
+## What is here
+
+| Module | Contents | Tests |
+|---|---|---|
+| `schema` | The whole typed config: `Config` and every section | 28 |
+| `layer` | `Document`, `Layer`, `Merged`, `Origin` — TOML-level merging | 9 |
+| `discover` | `Paths` — XDG roots with per-root env overrides | 3 |
+| `trust` | `TrustStore`, `Verdict`, `strip_exec_keys`, `EXEC_KEYS` | 13 |
+| `keymap` | `Keymap`, `Chord`, `Key`, `Mode`, `Mods`, `KeyProblem` | 19 |
+| `lib` | `Loader`, `Loaded`, `LAYER_FILES` — assembling the layers | 22 |
+
+**94 tests, all passing** (was 63 before the rework).
+
+## The configuration surface
+
+What a run is built from, which is what `artm-run` will read:
+
+```
+[provider]            kind, model, max_tokens, effort, base_url
+[provider.credential] env | file | command — a reference, never a value
+[provider.system_prompt]  builtin | file | inline | append
+[provider.retry]      max_attempts, backoff, request_timeout
+
+[sandbox]             profile, bind_ro, bind_rw, mask, network, env_allow, env_set
+[shell]               user_rc, turn_deadline, stdin_grace, interrupt_step/max
+[shell.budget]        head_bytes, tail_bytes, max_lines, spill_bytes
+[shell.jobs]          max_detached, max_lifetime
+[shell.lease]         human_may_take, idle_release, report_interlude
+[run]                 cwd, max_concurrent, max_turns, max_wall, max_tokens,
+                      on_failure, retry_turns, env, retain*, transcript_max
+
+[daemon] [ui] [defaults] [worktree] [notify] [keymap]  — unchanged by the pivot
+[[hook]]              validated and gated; see "Known gaps"
+```
+
+`BudgetConfig`, `JobsConfig` and `InterruptMax` deliberately *mirror*
+`artm_shell::Budget`, `artm_shell::JobPolicy` and `artm_shell::InterruptLevel`
+rather than importing them; this crate has no dependency on `artm-shell`,
+`artm-provider` or `artm-sandbox`, and `artm-run` owns the conversion.
+
+## What the tests pin down
+
+The trust gate gets the most attention, because it is the part a malicious
+repository would attack — and since the pivot the prize is bigger than a regex
+rule:
+
+- `an_untrusted_project_config_is_ignored_with_an_explanation`
+- `a_trusted_project_config_applies_but_cannot_name_commands`
+- `a_trusted_project_config_still_cannot_choose_the_model_or_the_credential`
+- `a_trusted_project_config_still_cannot_turn_the_sandbox_off`
+- `a_project_layer_cannot_choose_the_model_or_where_the_credential_comes_from`
+- `a_project_layer_cannot_open_the_sandbox_or_add_a_bind`
+- `a_project_layer_cannot_point_the_run_shell_at_an_rc_file_it_ships`
+- `a_project_layer_cannot_inject_a_path_into_the_run_environment`
+- `the_dangerous_tables_are_gated_whole_rather_than_key_by_key`
+- `editing_a_trusted_project_config_revokes_it_until_reapproved`,
+  `approval_is_bound_to_the_contents`,
+  `stripping_removes_every_executable_key`
+
+Credentials and the sandbox floor:
+
+- `a_provider_credential_cannot_be_written_as_a_literal_in_any_config_file` —
+  the structural rule, asserted against three spellings of the mistake
+- `every_credential_source_names_where_it_reads_from_and_never_the_secret`
+- `a_sandbox_bind_that_would_expose_the_home_directory_is_refused`,
+  `a_sandbox_bind_that_would_expose_a_credential_path_is_refused`,
+  `an_ordinary_sandbox_bind_is_allowed`,
+  `every_offending_bind_is_reported_at_once_rather_than_one_per_load`,
+  `a_sandbox_bind_onto_a_credential_path_fails_the_whole_load`
+
+The rework itself:
+
+- `a_pre_pivot_section_is_no_longer_a_key_this_build_accepts` — `[harness]`,
+  `[cache.rule]`, `[mcp]` and `[monitor]` are refused rather than ignored
+- `an_unsupported_schema_version_is_refused_naming_what_this_build_understands`
+  (checks both the refused value and `SCHEMA_VERSION` appear in the message)
+- `the_schema_version_was_bumped_because_keys_were_removed_and_reinterpreted`
+
+The shipped examples, which is why [`docs/examples/`](../../docs/examples/) is
+worth more than a comment:
+
+- `the_shipped_example_layers_load_as_a_real_configuration`
+- `the_example_project_layer_sets_nothing_that_needs_exec`
+
+Layering and provenance: `tables_merge_deep_and_scalars_override`,
+`plus_appends_and_minus_removes`, `arrays_of_tables_merge_by_identity`,
+`provenance_points_at_the_winning_file`,
+`the_dump_explains_where_each_value_came_from`,
+`layers_apply_in_precedence_order_with_provenance`,
+`provider_and_sandbox_live_in_their_own_files_and_still_merge`.
+
+Errors versus warnings: `a_syntax_error_fails_the_whole_load_rather_than_applying_half`,
+`an_unknown_key_is_an_error_rather_than_being_ignored`,
+`an_impossible_turn_budget_fails_the_load_naming_the_key`,
+`a_hook_on_a_point_artm_never_reaches_fails_the_load`,
+`a_run_with_no_ceiling_at_all_is_refused_rather_than_looping_forever`, against
+`an_unknown_model_warns_without_failing_the_load` and
+`turning_the_sandbox_off_loads_but_says_what_it_means`.
+
+Keymap: `insert_mode_has_no_default_bindings_at_all` — the modal decision in one
+assertion — plus `the_default_keymap_resolves_and_is_free_of_unintended_ambiguity`,
+`a_prefix_binding_is_reported_as_ambiguous_and_both_remain_reachable`,
+`partial_chords_are_recognised_so_input_waits_for_more`,
+`pane_reserved_keys_conflict_only_in_insert_mode`,
+`an_invalid_action_in_a_user_binding_fails_the_load`.
+
+## Known gaps
+
+- **Hooks still go nowhere.** `HookSpec` is parsed, its attachment point is now
+  validated against a closed list, it is trust-gated and stripped without
+  `allow_exec` — and nothing executes a hook. The difference from before is that
+  the load *says so*: a configuration with hooks emits a warning naming
+  `artm-run` as the owner of the missing executor. See
+  [SPEC.md § Hooks](SPEC.md#hooks).
+- **`keymap.rs`'s 959 lines have a consumer that nothing drives**: the client's
+  `keys::InputRouter` dispatches chords and honours `PassthroughConfig`, but the
+  attach loop that would hand it keystrokes is not written. `UiConfig` is partly
+  read — `frame_interval` and the two scrollback limits, by `artmd` — and
+  `MouseMode` is read by nothing. Only the vocabulary changed here:
+  `KeyProblem::HarnessConflict` became `PaneReserveConflict` and
+  `passthrough.respect_harness_reserve` became `respect_pane_reserve`, because
+  the thing reserving keys is now the program in the pane rather than a harness
+  definition. Two default bindings pointing at deleted subsystems
+  (`view.mcp_status`, `view.cache_report`, `cache.propose_gc`) are gone, and the
+  `cache` and `mcp` action namespaces with them.
+- **No consumer outside this crate** for `DaemonConfig`, `WorktreeConfig`,
+  `NotifyConfig`, `ProviderConfig`, `SandboxConfig`, `ShellConfig` or
+  `RunConfig`. `artm-run` is the intended reader of the last four and is
+  `//! placeholder`. The only live cross-crate use of this crate today is
+  `artm-term`, which imports `Key`, `KeyCode` and `Mods`.
+- **`provider.system_prompt`'s `file` variant** does not resolve relative paths
+  yet; `SPEC.md` says it resolves against the config directory that set the key,
+  and the provenance table has the information, but nothing joins them.
+- **No credential is ever resolved here.** `CredentialSource::describe` names
+  the source; reading it is the provider crate's job at run time.
+- **`tracing` is now used** (one `debug!` at the end of a load, naming the model,
+  the credential *source* and the sandbox profile) but there is no instrumentation
+  beyond that. `regex` and `thiserror` were declared and unused and have been
+  removed from this crate's manifest.
+- The CLI verbs the docs and tests refer to (`artm trust`,
+  `artm config dump --origin`, `artm keys check`) do not exist yet. See
+  [artm](../artm/SPEC.md).

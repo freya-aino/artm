@@ -1,0 +1,983 @@
+//! Wire-format stability.
+//!
+//! These tests exist because postcard is not self-describing. Reordering a struct
+//! field or inserting an enum variant changes the bytes while the code still
+//! compiles and every unit test still passes — and an older peer would then
+//! silently mis-decode rather than fail. Pinning the exact bytes makes that a CI
+//! failure instead of a field report.
+//!
+//! When one of these fails, the question is never "update the hex?" but "is this
+//! change additive?". If it is not, bump `PROTO_MAJOR`. If it is, gate the new
+//! message behind a `Features` bit and add a case here rather than editing one.
+//!
+//! The root `SPEC.md` promises that at 1.0 four things become permanent: every
+//! enum variant tag, every feature bit value, the frame header layout, and the
+//! socket path shape. This file is what makes that promise keepable, so it
+//! covers all four **exhaustively** rather than by sampling. Every list of
+//! variants below is followed by a wildcard-free `match`, so adding a variant is
+//! a compile error here before it can be a silent wire change anywhere.
+
+use std::path::Path;
+
+use artm_core::{
+    Confidence, Dir, Key, OutcomeClass, PaneId, Rect, Region, RunId, SessionId, Size, TaskState,
+    Urgency, WindowId, WorkspaceId, WorktreeId,
+};
+use artm_grid::{Grid, Limits};
+use artm_proto::event::{Event, EventFilter, Payload, Reason, RunEvent, Subscription, TopicSet};
+use artm_proto::frame::{CHANNEL_CONTROL, FrameFlags, FrameHeader, HEADER_LEN, MAX_PAYLOAD};
+use artm_proto::handshake::{Negotiated, socket_path};
+use artm_proto::msg::{MAGIC, PROTO_MAJOR, PROTO_MINOR, TURN_PROTOCOL_RESERVED};
+use artm_proto::{
+    ClientCaps, ClientMsg, Codec, DaemonMsg, ErrorCode, Features, HelloError, LayoutOp,
+    MessageCodec, PaneSummary, PostcardCodec, RunAction, ScrollTarget, SessionSnapshot,
+    SessionSummary,
+};
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn encode<T: serde::Serialize>(v: &T) -> Vec<u8> {
+    let mut out = Vec::new();
+    PostcardCodec.encode(v, &mut out).expect("encode");
+    out
+}
+
+/// The variant tag, which for postcard is the leading varint of the encoding.
+///
+/// Every enum in this protocol has fewer than 128 variants, so the tag is one
+/// byte and a tag that needed two would itself be a wire change worth noticing.
+fn tag<T: serde::Serialize>(v: &T) -> u8 {
+    let bytes = encode(v);
+    assert!(!bytes.is_empty(), "an enum must encode to at least its tag");
+    assert!(bytes[0] < 0x80, "a multi-byte variant tag is itself a wire change");
+    bytes[0]
+}
+
+/// Assert the exact bytes, and that they decode back to the same value.
+fn pin<T>(value: &T, expected: &str)
+where
+    T: serde::Serialize + serde::de::DeserializeOwned + PartialEq + std::fmt::Debug,
+{
+    let bytes = encode(value);
+    assert_eq!(
+        hex(&bytes),
+        expected,
+        "\nwire format changed for {value:?}\n\
+         If this change is additive, gate it behind a Features bit and add a new \
+         case instead of editing this one. If it is not additive, bump PROTO_MAJOR."
+    );
+    let back: T = PostcardCodec.decode(&bytes).expect("decode");
+    assert_eq!(&back, value, "value did not survive a roundtrip");
+}
+
+/// Assert that a list of variants occupies tags `0..n`, in order.
+///
+/// Positional by construction, which is the point: the list's *order* is the
+/// wire contract, and a reordering is as breaking as an insertion.
+fn pin_tags<T: serde::Serialize + std::fmt::Debug>(what: &str, variants: &[T]) {
+    for (i, v) in variants.iter().enumerate() {
+        let expected = u8::try_from(i).expect("fewer than 256 variants");
+        assert_eq!(
+            tag(v),
+            expected,
+            "{what} tag {expected} is no longer {v:?}. A variant was inserted, \
+             removed or reordered in the middle of the enum, which renumbers \
+             every variant after it; an old peer decodes the wrong one without \
+             erroring. Append instead, and gate the new message on a Features bit."
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// One sample per variant, for every enum that crosses the wire.
+//
+// Each list is followed by an exhaustive match. That match is the load-bearing
+// part: it is what turns "somebody added a variant" into a compile error in this
+// file, instead of a test that keeps passing while covering less than it claims.
+// ---------------------------------------------------------------------------
+
+fn pane() -> PaneId {
+    PaneId::from_parts(3, 1)
+}
+
+fn run() -> RunId {
+    RunId::from_parts(4, 1)
+}
+
+fn session() -> SessionId {
+    SessionId::from_parts(1, 1)
+}
+
+fn window() -> WindowId {
+    WindowId::from_parts(2, 1)
+}
+
+fn workspace() -> WorkspaceId {
+    WorkspaceId::from_parts(5, 1)
+}
+
+fn worktree() -> WorktreeId {
+    WorktreeId::from_parts(6, 1)
+}
+
+fn caps() -> ClientCaps {
+    ClientCaps {
+        size: Size::new(80, 24),
+        truecolor: true,
+        sync_output: true,
+        kitty_kbd: false,
+        mouse: true,
+    }
+}
+
+fn summary() -> SessionSummary {
+    SessionSummary {
+        id: session(),
+        name: "s".to_owned(),
+        workspace: workspace(),
+        worktree: None,
+        panes: 1,
+        windows: 1,
+        attached: 1,
+        run_states: vec![(TaskState::Working, 1)],
+        created_ms: 1,
+        last_activity_ms: 2,
+        memory_bytes: 3,
+    }
+}
+
+fn snapshot() -> SessionSnapshot {
+    SessionSnapshot {
+        summary: summary(),
+        panes: vec![PaneSummary {
+            id: pane(),
+            window: window(),
+            title: "t".to_owned(),
+            size: Size::new(80, 24),
+            rect: Rect::new(0, 0, 80, 24),
+            run: Some(run()),
+            state: Some(TaskState::Working),
+            exited: None,
+        }],
+        focus: pane(),
+        active_window: window(),
+    }
+}
+
+fn grid_snapshot() -> artm_grid::Snapshot {
+    let size = Size::new(4, 2);
+    let mut g = Grid::new(size, Limits::default());
+    g.feed(b"hi");
+    g.snapshot(Region::viewport(size))
+}
+
+fn every_client_msg() -> Vec<ClientMsg> {
+    let all = vec![
+        ClientMsg::Hello {
+            magic: MAGIC,
+            proto_major: PROTO_MAJOR,
+            proto_minor: PROTO_MINOR,
+            codec: Codec::Postcard,
+            client_version: "0.0.1".to_owned(),
+            features: Features::TRUECOLOR,
+        },
+        ClientMsg::Ping { token: 7 },
+        ClientMsg::ListSessions,
+        ClientMsg::CreateSession {
+            name: None,
+            cwd: None,
+            size: Size::new(80, 24),
+            branch: None,
+            from_ref: None,
+        },
+        ClientMsg::Attach { session: None, caps: caps(), passthrough: false },
+        ClientMsg::Detach,
+        ClientMsg::KillSession { session: session() },
+        ClientMsg::KillServer,
+        ClientMsg::Input { pane: pane(), bytes: b"hi".to_vec() },
+        ClientMsg::Resize { size: Size::new(80, 24) },
+        ClientMsg::SetLayout { window: window(), op: LayoutOp::Equalize },
+        ClientMsg::Scroll { pane: pane(), to: ScrollTarget::Bottom },
+        ClientMsg::RequestSnapshot { pane: pane(), region: Region::viewport(Size::new(80, 24)) },
+        ClientMsg::Subscribe(Subscription::default()),
+        ClientMsg::Unsubscribe,
+        ClientMsg::SpawnRun {
+            session: session(),
+            pane: None,
+            prompt: "fix the build".to_owned(),
+            label: None,
+        },
+        ClientMsg::RunControl { run: run(), action: RunAction::Interrupt },
+        ClientMsg::Wait { run: Some(run()), label: None, state: None, timeout_ms: None },
+    ];
+    for m in &all {
+        match m {
+            ClientMsg::Hello { .. }
+            | ClientMsg::Ping { .. }
+            | ClientMsg::ListSessions
+            | ClientMsg::CreateSession { .. }
+            | ClientMsg::Attach { .. }
+            | ClientMsg::Detach
+            | ClientMsg::KillSession { .. }
+            | ClientMsg::KillServer
+            | ClientMsg::Input { .. }
+            | ClientMsg::Resize { .. }
+            | ClientMsg::SetLayout { .. }
+            | ClientMsg::Scroll { .. }
+            | ClientMsg::RequestSnapshot { .. }
+            | ClientMsg::Subscribe(_)
+            | ClientMsg::Unsubscribe
+            | ClientMsg::SpawnRun { .. }
+            | ClientMsg::RunControl { .. }
+            | ClientMsg::Wait { .. } => {}
+        }
+    }
+    all
+}
+
+fn every_daemon_msg() -> Vec<DaemonMsg> {
+    let all = vec![
+        DaemonMsg::HelloOk {
+            proto_major: PROTO_MAJOR,
+            proto_minor: PROTO_MINOR,
+            features: Features::TRUECOLOR,
+            daemon_version: "0.0.1".to_owned(),
+            client_id: artm_core::ClientId::from_parts(0, 1),
+        },
+        DaemonMsg::HelloErr { reason: HelloError::BadMagic },
+        DaemonMsg::Pong { token: 7 },
+        DaemonMsg::SessionList(vec![summary()]),
+        DaemonMsg::Attached { session: Box::new(snapshot()), epoch: 1 },
+        DaemonMsg::Detached,
+        DaemonMsg::FrameDelta { epoch: 1, panes: vec![], focus: pane() },
+        DaemonMsg::Snapshot { pane: pane(), grid: Box::new(grid_snapshot()) },
+        DaemonMsg::Passthrough { pane: pane(), bytes: b"hi".to_vec() },
+        DaemonMsg::PaneTitle { pane: pane(), title: "t".to_owned() },
+        DaemonMsg::PaneBell { pane: pane() },
+        DaemonMsg::PaneExit { pane: pane(), code: Some(3), signal: None },
+        DaemonMsg::Events(vec![Event { seq: 1, ts_ms: 2, payload: Payload::DaemonStopping }]),
+        DaemonMsg::WaitResult {
+            run: run(),
+            state: TaskState::Finished,
+            code: Some(0),
+            timed_out: false,
+        },
+        DaemonMsg::Error { code: ErrorCode::NotFound, text: "nope".to_owned() },
+    ];
+    for m in &all {
+        match m {
+            DaemonMsg::HelloOk { .. }
+            | DaemonMsg::HelloErr { .. }
+            | DaemonMsg::Pong { .. }
+            | DaemonMsg::SessionList(_)
+            | DaemonMsg::Attached { .. }
+            | DaemonMsg::Detached
+            | DaemonMsg::FrameDelta { .. }
+            | DaemonMsg::Snapshot { .. }
+            | DaemonMsg::Passthrough { .. }
+            | DaemonMsg::PaneTitle { .. }
+            | DaemonMsg::PaneBell { .. }
+            | DaemonMsg::PaneExit { .. }
+            | DaemonMsg::Events(_)
+            | DaemonMsg::WaitResult { .. }
+            | DaemonMsg::Error { .. } => {}
+        }
+    }
+    all
+}
+
+fn every_run_action() -> Vec<RunAction> {
+    let all =
+        vec![RunAction::Interrupt, RunAction::Kill, RunAction::SetLabel { label: "l".to_owned() }];
+    for a in &all {
+        match a {
+            RunAction::Interrupt | RunAction::Kill | RunAction::SetLabel { .. } => {}
+        }
+    }
+    all
+}
+
+fn every_layout_op() -> Vec<LayoutOp> {
+    let all = vec![
+        LayoutOp::Split { pane: pane(), dir: Dir::Left },
+        LayoutOp::Close { pane: pane() },
+        LayoutOp::Focus { pane: pane() },
+        LayoutOp::FocusDir { dir: Dir::Left },
+        LayoutOp::Resize { pane: pane(), dir: Dir::Left, delta: 1 },
+        LayoutOp::Swap { a: pane(), b: pane() },
+        LayoutOp::Zoom { pane: pane(), on: true },
+        LayoutOp::Equalize,
+    ];
+    for o in &all {
+        match o {
+            LayoutOp::Split { .. }
+            | LayoutOp::Close { .. }
+            | LayoutOp::Focus { .. }
+            | LayoutOp::FocusDir { .. }
+            | LayoutOp::Resize { .. }
+            | LayoutOp::Swap { .. }
+            | LayoutOp::Zoom { .. }
+            | LayoutOp::Equalize => {}
+        }
+    }
+    all
+}
+
+fn every_scroll_target() -> Vec<ScrollTarget> {
+    let all = vec![
+        ScrollTarget::Lines(-1),
+        ScrollTarget::Pages(1),
+        ScrollTarget::Bottom,
+        ScrollTarget::Top,
+        ScrollTarget::Row(-5),
+    ];
+    for t in &all {
+        match t {
+            ScrollTarget::Lines(_)
+            | ScrollTarget::Pages(_)
+            | ScrollTarget::Bottom
+            | ScrollTarget::Top
+            | ScrollTarget::Row(_) => {}
+        }
+    }
+    all
+}
+
+fn every_hello_error() -> Vec<HelloError> {
+    let all = vec![
+        HelloError::BadMagic,
+        HelloError::MajorMismatch { daemon: 1, client: 0 },
+        HelloError::UnsupportedCodec { codec: Codec::Json },
+        HelloError::Unauthorized,
+        HelloError::ServerShuttingDown,
+    ];
+    for e in &all {
+        match e {
+            HelloError::BadMagic
+            | HelloError::MajorMismatch { .. }
+            | HelloError::UnsupportedCodec { .. }
+            | HelloError::Unauthorized
+            | HelloError::ServerShuttingDown => {}
+        }
+    }
+    all
+}
+
+fn every_error_code() -> Vec<ErrorCode> {
+    let all = vec![
+        ErrorCode::NotFound,
+        ErrorCode::AlreadyExists,
+        ErrorCode::InvalidRequest,
+        ErrorCode::FeatureNotNegotiated,
+        ErrorCode::Refused,
+        ErrorCode::Internal,
+        ErrorCode::Busy,
+    ];
+    for c in &all {
+        match c {
+            ErrorCode::NotFound
+            | ErrorCode::AlreadyExists
+            | ErrorCode::InvalidRequest
+            | ErrorCode::FeatureNotNegotiated
+            | ErrorCode::Refused
+            | ErrorCode::Internal
+            | ErrorCode::Busy => {}
+        }
+    }
+    all
+}
+
+fn every_codec() -> Vec<Codec> {
+    let all = vec![Codec::Postcard, Codec::Json];
+    for c in &all {
+        match c {
+            Codec::Postcard | Codec::Json => {}
+        }
+    }
+    all
+}
+
+fn every_reason() -> Vec<Reason> {
+    let all = vec![
+        Reason::Quiescence { idle_ms: 10_000 },
+        Reason::Exited { code: Some(0), signal: None },
+        Reason::Starting,
+        Reason::FramingLost { detail: "no end record".to_owned() },
+        Reason::ModelAsked,
+    ];
+    for r in &all {
+        match r {
+            Reason::Quiescence { .. }
+            | Reason::Exited { .. }
+            | Reason::Starting
+            | Reason::FramingLost { .. }
+            | Reason::ModelAsked => {}
+        }
+    }
+    all
+}
+
+fn every_run_event() -> Vec<RunEvent> {
+    let all = vec![
+        RunEvent::Started { run: run(), pane: pane(), label: None, worktree: Some(worktree()) },
+        RunEvent::StateChanged {
+            run: run(),
+            from: TaskState::Working,
+            to: TaskState::AwaitingInput,
+            confidence: Confidence::Certain,
+            reason: Reason::Quiescence { idle_ms: 10_000 },
+            duration_in_prev_ms: 1,
+            urgency: Urgency::High,
+        },
+        RunEvent::Metrics {
+            run: run(),
+            cpu_pct: 0.0,
+            cpu_ewma: 0.0,
+            rss_bytes: 1,
+            children: 0,
+            out_bytes: 2,
+            idle_ms: 3,
+        },
+        RunEvent::Finished {
+            run: run(),
+            code: Some(0),
+            signal: None,
+            outcome: OutcomeClass::Success,
+            duration_ms: 1,
+            worktree_dirty: false,
+        },
+        RunEvent::Orphaned { run: run() },
+    ];
+    for e in &all {
+        match e {
+            RunEvent::Started { .. }
+            | RunEvent::StateChanged { .. }
+            | RunEvent::Metrics { .. }
+            | RunEvent::Finished { .. }
+            | RunEvent::Orphaned { .. } => {}
+        }
+    }
+    all
+}
+
+fn every_payload() -> Vec<Payload> {
+    let all = vec![
+        Payload::DaemonStarted { version: "0.0.1".to_owned() },
+        Payload::DaemonStopping,
+        Payload::ConfigReloaded { ok: true, errors: vec![] },
+        Payload::SessionCreated {
+            session: session(),
+            name: "s".to_owned(),
+            workspace: workspace(),
+        },
+        Payload::SessionClosed { session: session() },
+        Payload::SessionAttached { session: session(), clients: 1 },
+        Payload::SessionDetached { session: session(), clients: 0 },
+        Payload::PaneCreated { pane: pane(), session: session() },
+        Payload::PaneClosed { pane: pane() },
+        Payload::PaneTitleChanged { pane: pane(), title: "t".to_owned() },
+        Payload::PaneExited { pane: pane(), code: Some(0), signal: None },
+        Payload::PaneBell { pane: pane() },
+        Payload::Run(RunEvent::Orphaned { run: run() }),
+        Payload::WorktreeCreated { worktree: worktree(), path: "/p".to_owned(), branch: None },
+        Payload::WorktreeRemoved { worktree: worktree(), path: "/p".to_owned() },
+        Payload::WorktreeStatusChanged { worktree: worktree(), dirty: true, ahead: 1, behind: 0 },
+        Payload::WorktreeStatusConflict { worktree: worktree(), detail: "d".to_owned() },
+        Payload::Notify { urgency: Urgency::Low, title: "t".to_owned(), body: "b".to_owned() },
+        Payload::SubscriberLagged { dropped: 1, resume_seq: 2 },
+    ];
+    for p in &all {
+        match p {
+            Payload::DaemonStarted { .. }
+            | Payload::DaemonStopping
+            | Payload::ConfigReloaded { .. }
+            | Payload::SessionCreated { .. }
+            | Payload::SessionClosed { .. }
+            | Payload::SessionAttached { .. }
+            | Payload::SessionDetached { .. }
+            | Payload::PaneCreated { .. }
+            | Payload::PaneClosed { .. }
+            | Payload::PaneTitleChanged { .. }
+            | Payload::PaneExited { .. }
+            | Payload::PaneBell { .. }
+            | Payload::Run(_)
+            | Payload::WorktreeCreated { .. }
+            | Payload::WorktreeRemoved { .. }
+            | Payload::WorktreeStatusChanged { .. }
+            | Payload::WorktreeStatusConflict { .. }
+            | Payload::Notify { .. }
+            | Payload::SubscriberLagged { .. } => {}
+        }
+    }
+    all
+}
+
+// `artm-core` owns these four, and `artm-proto` is what puts them on a socket,
+// so their tags are this crate's wire contract to defend even though the
+// definitions live next door. `artm-tests`' `vocabulary.rs` proves they are
+// core's types and not copies; this proves their numbering.
+
+fn every_task_state() -> Vec<TaskState> {
+    let all = vec![
+        TaskState::Starting,
+        TaskState::Working,
+        TaskState::Idle,
+        TaskState::AwaitingInput,
+        TaskState::Stalled,
+        TaskState::Finished,
+        TaskState::Failed,
+        TaskState::Killed,
+        TaskState::Unknown,
+    ];
+    for s in &all {
+        match s {
+            TaskState::Starting
+            | TaskState::Working
+            | TaskState::Idle
+            | TaskState::AwaitingInput
+            | TaskState::Stalled
+            | TaskState::Finished
+            | TaskState::Failed
+            | TaskState::Killed
+            | TaskState::Unknown => {}
+        }
+    }
+    all
+}
+
+fn every_confidence() -> Vec<Confidence> {
+    let all = vec![Confidence::Low, Confidence::Medium, Confidence::Certain];
+    for c in &all {
+        match c {
+            Confidence::Low | Confidence::Medium | Confidence::Certain => {}
+        }
+    }
+    all
+}
+
+fn every_outcome_class() -> Vec<OutcomeClass> {
+    let all = vec![
+        OutcomeClass::Success,
+        OutcomeClass::Failure,
+        OutcomeClass::UserAbort,
+        OutcomeClass::Timeout,
+        OutcomeClass::Crash,
+    ];
+    for o in &all {
+        match o {
+            OutcomeClass::Success
+            | OutcomeClass::Failure
+            | OutcomeClass::UserAbort
+            | OutcomeClass::Timeout
+            | OutcomeClass::Crash => {}
+        }
+    }
+    all
+}
+
+fn every_urgency() -> Vec<Urgency> {
+    let all = vec![Urgency::Low, Urgency::Normal, Urgency::High];
+    for u in &all {
+        match u {
+            Urgency::Low | Urgency::Normal | Urgency::High => {}
+        }
+    }
+    all
+}
+
+// ---------------------------------------------------------------------------
+// Pinned encodings. These are whole messages rather than bare tags, so they
+// catch a reordered or retyped *field* as well as a renumbered variant.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn hello_is_pinned() {
+    pin(
+        &ClientMsg::Hello {
+            magic: MAGIC,
+            proto_major: PROTO_MAJOR,
+            // A literal, not `PROTO_MINOR`. What this test pins is the *layout*
+            // — which fields, in which order, encoded how — and the minor
+            // version is a value carried in one of those fields. Interpolating
+            // the constant made every additive change fail here with a message
+            // telling the reader to make the change additive, which it already
+            // was.
+            proto_minor: 1,
+            codec: Codec::Postcard,
+            client_version: "0.0.1".to_owned(),
+            features: Features::TRUECOLOR,
+        },
+        "004152544d00010005302e302e3101",
+    );
+}
+
+/// The minor version is a value and must stay encodable as one byte at that
+/// position, which is what keeps [`hello_is_pinned`]'s literal honest.
+#[test]
+fn the_minor_version_still_fits_where_hello_pins_it() {
+    const { assert!(PROTO_MINOR < 0x80, "a multi-byte minor version moves every field after it") }
+}
+
+#[test]
+fn list_sessions_is_a_single_tag_byte() {
+    // A bare variant must stay one byte: this is the cheapest possible message and
+    // the clearest signal that variant ordering has shifted.
+    pin(&ClientMsg::ListSessions, "02");
+}
+
+#[test]
+fn input_is_pinned() {
+    pin(
+        &ClientMsg::Input { pane: PaneId::from_parts(3, 1), bytes: b"hi".to_vec() },
+        "088480808010026869",
+    );
+}
+
+#[test]
+fn attach_is_pinned() {
+    pin(
+        &ClientMsg::Attach { session: None, caps: caps(), passthrough: false },
+        "040050180101000100",
+    );
+}
+
+/// The post-pivot shape of a run request: no harness to name, no argv to
+/// forward, and a prompt that is no longer optional.
+#[test]
+fn spawn_run_is_pinned() {
+    pin(
+        &ClientMsg::SpawnRun {
+            session: SessionId::from_parts(1, 1),
+            pane: None,
+            prompt: "fix the build".to_owned(),
+            label: None,
+        },
+        "0f8280808010000d66697820746865206275696c6400",
+    );
+}
+
+#[test]
+fn pong_is_pinned() {
+    pin(&DaemonMsg::Pong { token: 7 }, "0207");
+}
+
+#[test]
+fn pane_exit_is_pinned() {
+    pin(
+        &DaemonMsg::PaneExit { pane: PaneId::from_parts(0, 1), code: Some(3), signal: None },
+        "0b8180808010010600",
+    );
+}
+
+/// A state change is the event the whole product exists to deliver, so its
+/// encoding is pinned whole: the `TaskState` pair, the `Confidence`, the
+/// `Reason` and the `Urgency` are all `artm-core`'s or this crate's, and all
+/// four are numbered.
+#[test]
+fn a_state_change_event_is_pinned() {
+    pin(
+        &RunEvent::StateChanged {
+            run: RunId::from_parts(4, 1),
+            from: TaskState::Working,
+            to: TaskState::AwaitingInput,
+            confidence: Confidence::Certain,
+            reason: Reason::Quiescence { idle_ms: 10_000 },
+            duration_in_prev_ms: 1,
+            urgency: Urgency::High,
+        },
+        "01858080801001030200904e0102",
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Every variant tag of every wire enum.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn every_client_msg_variant_keeps_its_tag() {
+    pin_tags("ClientMsg", &every_client_msg());
+    assert_eq!(every_client_msg().len(), 18, "ClientMsg's variant count is itself pinned");
+}
+
+#[test]
+fn every_daemon_msg_variant_keeps_its_tag() {
+    pin_tags("DaemonMsg", &every_daemon_msg());
+    assert_eq!(every_daemon_msg().len(), 15, "DaemonMsg's variant count is itself pinned");
+}
+
+#[test]
+fn every_run_action_variant_keeps_its_tag() {
+    pin_tags("RunAction", &every_run_action());
+    assert_eq!(every_run_action().len(), 3);
+}
+
+#[test]
+fn every_layout_op_variant_keeps_its_tag() {
+    pin_tags("LayoutOp", &every_layout_op());
+    assert_eq!(every_layout_op().len(), 8);
+}
+
+#[test]
+fn every_scroll_target_variant_keeps_its_tag() {
+    pin_tags("ScrollTarget", &every_scroll_target());
+    assert_eq!(every_scroll_target().len(), 5);
+}
+
+#[test]
+fn every_hello_error_variant_keeps_its_tag() {
+    pin_tags("HelloError", &every_hello_error());
+    assert_eq!(every_hello_error().len(), 5);
+}
+
+/// A machine-readable code exists so scripts do not parse English. A renumbered
+/// code would make every such script wrong without making any of them fail.
+#[test]
+fn every_error_code_variant_keeps_its_tag() {
+    pin_tags("ErrorCode", &every_error_code());
+    assert_eq!(every_error_code().len(), 7);
+}
+
+/// The codec id is also a byte in the frame header, so it is pinned twice: once
+/// as a serde tag and once through `Codec::from_u8`.
+#[test]
+fn every_codec_variant_keeps_its_tag() {
+    pin_tags("Codec", &every_codec());
+    assert_eq!(Codec::from_u8(0), Some(Codec::Postcard));
+    assert_eq!(Codec::from_u8(1), Some(Codec::Json));
+    assert_eq!(Codec::from_u8(2), None, "an unknown codec must be refused, not guessed");
+}
+
+#[test]
+fn every_reason_variant_keeps_its_tag() {
+    pin_tags("Reason", &every_reason());
+    assert_eq!(every_reason().len(), 5);
+}
+
+#[test]
+fn every_run_event_variant_keeps_its_tag() {
+    pin_tags("RunEvent", &every_run_event());
+    assert_eq!(every_run_event().len(), 5);
+}
+
+#[test]
+fn every_payload_variant_keeps_its_tag() {
+    pin_tags("Payload", &every_payload());
+    assert_eq!(every_payload().len(), 19, "Payload's variant count is itself pinned");
+}
+
+#[test]
+fn every_task_state_variant_keeps_its_tag() {
+    pin_tags("TaskState", &every_task_state());
+    assert_eq!(every_task_state().len(), 9);
+}
+
+#[test]
+fn every_confidence_variant_keeps_its_tag() {
+    pin_tags("Confidence", &every_confidence());
+}
+
+#[test]
+fn every_outcome_class_variant_keeps_its_tag() {
+    pin_tags("OutcomeClass", &every_outcome_class());
+}
+
+#[test]
+fn every_urgency_variant_keeps_its_tag() {
+    pin_tags("Urgency", &every_urgency());
+}
+
+/// Documents the limitation the feature-gating rule exists to work around.
+#[test]
+fn an_unknown_variant_tag_is_an_error_rather_than_being_skipped() {
+    // Tag 250 is not a ClientMsg variant.
+    let result: Result<ClientMsg, _> = PostcardCodec.decode(&[250, 0, 0, 0]);
+    assert!(
+        result.is_err(),
+        "postcard cannot skip unknown variants, which is exactly why every \
+         additive message must be gated behind a negotiated Features bit"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Bit values. A bitflag set is exchanged as an integer, so a renumbered bit is
+// read as a different capability rather than as an error.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn feature_bits_keep_their_values() {
+    assert_eq!(Features::TRUECOLOR.bits(), 1 << 0);
+    assert_eq!(Features::MOUSE_SGR.bits(), 1 << 1);
+    assert_eq!(Features::KITTY_KBD.bits(), 1 << 2);
+    assert_eq!(Features::SYNC_OUTPUT.bits(), 1 << 3);
+    assert_eq!(Features::EVENTS.bits(), 1 << 4);
+    assert_eq!(Features::PASSTHROUGH.bits(), 1 << 5);
+    assert_eq!(Features::SCROLLBACK.bits(), 1 << 6);
+    assert_eq!(Features::JSON_CODEC.bits(), 1 << 7);
+    assert_eq!(
+        Features::all().bits(),
+        0xff,
+        "eight bits are allocated; a ninth means a bit was taken without a \
+         golden, or taken out of the range reserved for the turn protocol"
+    );
+    // The set is exchanged as a transparent u32, so the width is wire too.
+    pin(&Features::SCROLLBACK, "40");
+    pin(&Features::all(), "ff01");
+}
+
+#[test]
+fn topic_bits_keep_their_values() {
+    assert_eq!(TopicSet::FRAMES.bits(), 1 << 0);
+    assert_eq!(TopicSet::DAEMON.bits(), 1 << 1);
+    assert_eq!(TopicSet::SESSION.bits(), 1 << 2);
+    assert_eq!(TopicSet::PANE.bits(), 1 << 3);
+    assert_eq!(TopicSet::RUN.bits(), 1 << 4);
+    assert_eq!(TopicSet::METRICS.bits(), 1 << 5);
+    assert_eq!(TopicSet::WORKTREE.bits(), 1 << 6);
+    assert_eq!(TopicSet::NOTIFY.bits(), 1 << 7);
+    assert_eq!(TopicSet::all().bits(), 0xff, "eight topics are allocated");
+    pin(&TopicSet::monitoring(), "d401");
+}
+
+/// `FrameFlags` never goes through serde — it is one byte of the frame header —
+/// so its values are pinned through the header instead.
+#[test]
+fn frame_flag_bits_keep_their_values() {
+    assert_eq!(FrameFlags::COMPRESSED.bits(), 1 << 0);
+    assert_eq!(FrameFlags::MORE.bits(), 1 << 1);
+    assert_eq!(FrameFlags::URGENT.bits(), 1 << 2);
+    assert_eq!(FrameFlags::all().bits(), 0b111, "three flags are allocated");
+}
+
+/// The reservation in `TURN_PROTOCOL_RESERVED` is only a reservation if
+/// something notices when it is spent.
+#[test]
+fn the_turn_protocols_reserved_bits_are_still_unallocated() {
+    assert_eq!(
+        Features::all().bits() & TURN_PROTOCOL_RESERVED,
+        0,
+        "a feature bit was taken from the range reserved for the turn protocol. \
+         That is allowed — but read msg::TURN_PROTOCOL_RESERVED's five-step rule \
+         first, add a golden for the new bit, and then update this test."
+    );
+    assert_eq!(
+        TopicSet::all().bits() & TopicSet::TURN_PROTOCOL_RESERVED,
+        0,
+        "a topic bit was taken from the reserved range; see the same rule"
+    );
+    assert_eq!(TURN_PROTOCOL_RESERVED, 0xff00, "the reserved range is itself a promise");
+}
+
+// ---------------------------------------------------------------------------
+// The frame header layout and the socket path shape: the other two things the
+// root SPEC.md freezes at 1.0.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn the_frame_header_layout_is_pinned() {
+    assert_eq!(HEADER_LEN, 8, "u32 len | u8 codec | u8 flags | u16 channel");
+    assert_eq!(MAX_PAYLOAD, 16 * 1024 * 1024);
+    assert_eq!(CHANNEL_CONTROL, 0);
+
+    let h = FrameHeader {
+        len: 0x0001_0203,
+        codec: Codec::Json,
+        flags: FrameFlags::URGENT | FrameFlags::MORE,
+        channel: 0x1092,
+    };
+    assert_eq!(
+        hex(&h.encode()),
+        "03020100" // len, little-endian
+            .to_owned()
+            + "01" // codec: Json
+            + "06" // flags: MORE | URGENT
+            + "9210", // channel, little-endian
+        "the header is read by a peer eight bytes at a time; every field's \
+         offset, width and endianness is wire"
+    );
+    assert_eq!(FrameHeader::decode(&h.encode()).unwrap(), h);
+}
+
+#[test]
+fn the_socket_path_shape_is_pinned() {
+    // The major version in the path is what makes an incompatible client fail
+    // at `connect` instead of mis-decoding a frame, so the shape of the path is
+    // as much a part of the contract as the bytes that travel over it.
+    assert_eq!(
+        socket_path(Path::new("/run/user/1000"), "default"),
+        Path::new("/run/user/1000/artm/0/default.sock")
+    );
+    assert_eq!(PROTO_MAJOR, 0);
+    assert_eq!(MAGIC, *b"ARTM");
+}
+
+// ---------------------------------------------------------------------------
+// The negotiation mechanism itself.
+// ---------------------------------------------------------------------------
+
+/// The guarantee the whole additive-growth story rests on.
+///
+/// Not "each gated message declares a bit" — that is the easy half, and it is
+/// tested in `msg.rs`. This is the other half: for *every* message and *every*
+/// bit, a peer that withheld that bit is refused exactly the messages riding it
+/// and no others. A mechanism that over-refuses breaks a baseline client; one
+/// that under-refuses sends bytes an old peer cannot skip.
+#[test]
+fn a_peer_that_did_not_negotiate_a_bit_is_never_sent_a_message_that_rides_it() {
+    let client_required: Vec<Option<Features>> =
+        every_client_msg().iter().map(ClientMsg::required_feature).collect();
+    let daemon_required: Vec<Option<Features>> =
+        every_daemon_msg().iter().map(DaemonMsg::required_feature).collect();
+
+    for withheld in Features::all().iter() {
+        let n = Negotiated {
+            features: Features::all() & !withheld,
+            codec: Codec::Postcard,
+            proto_minor: PROTO_MINOR,
+        };
+        for (msg, required) in every_client_msg().iter().zip(&client_required) {
+            assert_eq!(
+                n.allows(*required),
+                *required != Some(withheld),
+                "withholding {withheld:?} must refuse exactly the messages that \
+                 ride it; got the wrong answer for {msg:?}"
+            );
+        }
+        for (msg, required) in every_daemon_msg().iter().zip(&daemon_required) {
+            assert_eq!(
+                n.allows(*required),
+                *required != Some(withheld),
+                "withholding {withheld:?} must refuse exactly the messages that \
+                 ride it; got the wrong answer for {msg:?}"
+            );
+        }
+    }
+
+    // And the floor: a peer that negotiated nothing at all still gets every
+    // ungated message, because attaching must work against a peer that offers
+    // nothing.
+    let bare = Negotiated { features: Features::empty(), codec: Codec::Postcard, proto_minor: 0 };
+    let gated = every_daemon_msg().iter().filter(|m| !bare.allows(m.required_feature())).count();
+    assert_eq!(gated, 3, "Events, Passthrough and Snapshot are the gated daemon messages");
+    assert!(bare.allows(DaemonMsg::Detached.required_feature()));
+}
+
+/// A subscription is the one message whose *payload* carries a topic bitfield,
+/// so a client can ask for a topic it did not negotiate the right to receive.
+/// The `EVENTS` bit gates the whole stream, which is what makes that harmless.
+#[test]
+fn asking_for_a_topic_still_requires_the_events_bit() {
+    let wide = Subscription {
+        topics: TopicSet::all(),
+        since_seq: None,
+        filter: EventFilter::default(),
+        coalesce_ms: 0,
+    };
+    assert_eq!(
+        ClientMsg::Subscribe(wide).required_feature(),
+        Some(Features::EVENTS),
+        "no arrangement of topic bits can smuggle an event stream past the \
+         feature that gates it"
+    );
+}

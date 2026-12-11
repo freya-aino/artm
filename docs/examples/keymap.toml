@@ -1,0 +1,49 @@
+# An example keymap layer: `~/.config/artm/keymap.toml`.
+#
+# artm is modally bound, not prefix-bound (ADR-0007). Insert mode has no default
+# bindings at all — not one — so everything you type reaches the pane untouched.
+# `<C-Space>` enters a sticky normal mode where keys are cheap and composable.
+
+[keymap]
+base = "extend"
+leader = "<Space>"
+# Not <Esc>: vim runs inside panes, and an <Esc>-based mode switch forces a
+# disambiguation timeout that makes every <Esc> feel laggy.
+mode_switch = "<C-Space>"
+# Empty by default. <C-b> collides with readline and with nested tmux.
+prefix = ""
+timeout = "600ms"
+timeout_leader = "2s"
+which_key_delay = "400ms"
+
+[keymap.passthrough]
+# Never consumed in insert mode, whatever a binding says.
+always = ["<C-c>", "<C-d>", "<C-z>", "<S-Tab>", "<C-r>", "<Esc>", "<C-o>", "<C-g>"]
+respect_pane_reserve = true
+literal_next = "<C-v>"
+
+# Jump straight to whichever run is waiting on you, which is the one operation
+# the product exists for.
+[[keymap.bind]]
+mode = ["normal"]
+keys = "<leader> <Space>"
+action = "agent.focus_next_awaiting"
+desc = "focus the next run waiting on you"
+
+[[keymap.bind]]
+mode = ["normal"]
+keys = "<C-w> |"
+action = "pane.split_vertical"
+
+# Only active where it makes sense.
+[[keymap.bind]]
+mode = ["normal"]
+keys = "<leader> s"
+action = "run.send_prompt"
+when = { pane_kind = "run" }
+desc = "type a prompt into the focused run"
+
+# Remove a default you dislike.
+[[keymap.unbind]]
+mode = ["normal"]
+keys = "<leader> b"

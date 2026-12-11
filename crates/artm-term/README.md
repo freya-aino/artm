@@ -1,0 +1,249 @@
+# artm-term
+
+Client-side terminal: raw mode, input decoding, compositing and the ANSI
+renderer.
+
+**Current state: implemented, but not wired to the wire.** Every piece works and
+is tested; what is missing is the connection to the protocol — this crate
+declares `artm-proto` and uses nothing from it. The design is in
+[SPEC.md](SPEC.md).
+
+> **The cause of the killed sessions was found, fixed and confirmed on
+> 2026-12-11: an infinite loop in `Compositor::diff` that allocated two render
+> ops per turn until `systemd-oomd` killed the cgroup — which, for a test
+> launched from a terminal, is the terminal's own scope.** `setsid` never helped
+> because it changes the session and not the cgroup. The suite now passes 68/68.
+> `./scripts/test.sh` now runs this crate under a hard memory cap; see
+> [Running this crate's tests](#running-this-crates-tests) and
+> [AGENT.md](../../AGENT.md).
+
+## What is here
+
+| Module | Contents | Tests |
+|---|---|---|
+| `tty` | `TtyGuard`, `RealTerminal` — raw mode, restore on drop, panic hook | 14 |
+| `input` | `InputDecoder`, `InputEvent`, `MouseEvent`, `encode`, `bracketed_paste` | 21 |
+| `compositor` | `Compositor`, `Screen`, `Chrome` — compose and diff | 17 |
+| `render` | `RenderOp`, `RenderBackend`, `TermCaps`, `NullBackend` | 3 |
+| `ansi` | `AnsiBackend` — ops to bytes | 14 |
+
+**69 tests, all 69 observed passing** on 2026-12-11, single-threaded, in 0.01s.
+The 68th full run was this crate's first ever; the audit of what used to stop it
+is [below](#the-killed-test-runs-what-the-source-says). The 69th test came from
+the client: `diff` swaps the front and back buffers, so `back_buffer()` after a
+`diff` is the frame *before* last, and the client read it as though it were the
+one just drawn. `front_buffer()` now exists for that caller and the swap is
+pinned by a test.
+
+## What the tests pin down
+
+Input passthrough, which is the crate's central promise:
+`unrecognised_sequences_are_passed_through_rather_than_dropped`,
+`invalid_utf8_is_passed_through_rather_than_replaced`,
+`escape_sequences_inside_a_paste_are_not_interpreted`,
+`a_runaway_sequence_does_not_buffer_forever`,
+`a_sequence_split_across_feeds_still_decodes`,
+`a_lone_escape_is_emitted_on_timeout`.
+
+Giving the terminal back: `dropping_the_guard_restores_the_terminal`,
+`restoring_twice_is_harmless`,
+`a_non_terminal_is_refused_with_a_useful_message`,
+`the_leave_sequences_undo_what_a_client_turns_on`, and
+`the_leave_sequences_are_written_to_the_owned_fd_not_stdout` — a regression test
+for a real bug that was writing escape sequences at whatever stdout pointed at.
+
+Not reaching a terminal nobody gave us — the recycled-descriptor fix described
+below: `the_panic_hook_does_nothing_once_the_guard_that_registered_the_fd_is_gone`,
+`the_panic_hook_restores_the_terminal_while_its_guard_is_alive`,
+`a_dropped_guard_leaves_no_registration_behind`,
+`dropping_an_older_guard_does_not_discard_a_newer_guards_registration`,
+`the_restore_path_names_no_raw_descriptor_and_opens_no_unchecked_block`,
+`this_crates_tests_cannot_construct_the_permission_enter_stdin_requires`.
+
+Rendering economy: `identical_styling_emits_one_sgr_sequence`,
+`the_whole_frame_is_written_once`,
+`truecolor_degrades_to_the_256_color_cube`,
+`a_scroll_is_skipped_on_a_terminal_that_lacks_regions`,
+`wide_cells_advance_two_columns_and_spacers_emit_nothing`.
+
+Compositing: `an_unchanged_frame_produces_no_ops_at_all`,
+`a_one_character_change_produces_a_tiny_patch`,
+`short_gaps_between_changes_are_bridged_rather_than_skipped`,
+`the_cursor_op_comes_last_so_it_is_not_moved_again`.
+
+## The killed test runs: what the source says
+
+This section is a **static** audit. Nothing in it was confirmed by running the
+suite, because running the suite is the thing under suspicion.
+
+### What was wrong, and what changed
+
+Three things in `tty.rs` could reach a terminal nobody handed this crate. Two of
+them are now closed structurally rather than guarded against:
+
+1. **The panic hook stored a raw descriptor number.** `SAVED` held an `i32`, and
+   the hook borrowed it back with `BorrowedFd::borrow_raw`. A descriptor number
+   is not an identity: once the registering `TtyGuard` closed it, the kernel
+   handed the same number to the next `open`. In a test binary — many threads,
+   pty fixtures opened and dropped constantly — a panic from *any* test could
+   therefore make the hook write the leave sequences and call `tcsetattr` on
+   whatever that number had become. Under a plain `cargo test`, with the real
+   terminal's descriptors in the same table, that includes the real terminal.
+
+   `SAVED` now holds a `Weak<OwnedFd>`; the only strong reference lives in the
+   guard. The upgrade inside the hook succeeds **if and only if** the guard is
+   still alive, and while the upgrade is held the descriptor cannot be closed
+   underneath it. A dropped guard is observably dead and the hook does nothing —
+   there is no window, and no descriptor number is ever named. The registration
+   also carries a generation number, so an older guard's `Drop` clears only its
+   own entry and never disarms a newer guard's restore. `unsafe` is gone from the
+   module entirely, which is also what fixed the `undocumented_unsafe_blocks`
+   error (the old comment read `SAFETY-free:`, which the lint does not accept).
+
+   `restore_saved_terminal` is a free function rather than the hook's body
+   inline, so it can be driven from a test. Testing it through an actual panic
+   would mean a test whose failure mode is corrupting the terminal it runs in.
+
+2. **`enter_stdin` called `tcsetattr` on fd 0.** Any path reaching it outside a
+   pty fixture leaves the session in raw mode: no echo, no newline translation,
+   no visible cursor. It now takes a `&RealTerminal` witness whose only
+   constructor, `RealTerminal::claim_from_main`, is `#[cfg(not(test))]` — so this
+   crate's own tests cannot name a value of that type, and the call is
+   unreachable from them at compile time. It also checks the claim instead of
+   trusting it: stdin must be a terminal *and* must be the same device as
+   `/dev/tty`, so a redirected stdin or somebody else's pty is refused with
+   `Error::Unsupported` rather than put into raw mode.
+
+3. **The tests raced on the global slot.** `SAVED` is one slot for the whole
+   process and libtest runs tests in parallel; two guards entering raw mode at
+   once already interleaved. That was invisible while no test inspected the slot.
+   The tty tests now serialise on a module-local `TEST_GLOBALS` mutex.
+
+No `std::io::stdout()` or `stdin()` write exists anywhere in `src/`; the only
+`tcsetattr`, `isatty` and descriptor-level writes in the crate are in `tty.rs`,
+and after this change all of them go through a descriptor the caller owns.
+`artm_pty::open_pty`, which the tty fixtures use, opens its pair with `O_NOCTTY`
+and does not fork, so it cannot acquire or disturb a controlling terminal.
+
+### The nine compositor tests
+
+`an_unchanged_frame_produces_no_ops_at_all`,
+`a_one_character_change_produces_a_tiny_patch`,
+`explicit_invalidation_forces_a_repaint`,
+`long_gaps_are_skipped_with_a_cursor_move`, `resizing_forces_a_repaint`,
+`short_gaps_between_changes_are_bridged_rather_than_skipped`,
+`synchronized_output_wraps_the_op_list`,
+`the_cursor_op_comes_last_so_it_is_not_moved_again`,
+`the_first_frame_is_a_full_repaint`.
+
+**These were the tests that killed the session, and the reason took so long to
+find is that the search was for the wrong kind of damage.** Read in full, none of
+them can reach a file descriptor — which was true, verified, and a dead end.
+Every one is
+pure in-memory arithmetic: they construct a `Compositor`, feed bytes to an
+`artm_grid::Grid`, call `compose`, `diff`, `resize`, `invalidate` or `set_cursor`,
+and assert on the returned `Vec<RenderOp>`. They never construct a `TtyGuard`,
+never open a pty, never spawn a process, never touch `stdout`, and the whole
+`compositor` module imports nothing that performs I/O. They cannot have written
+to the terminal themselves.
+
+They did not need a descriptor. `Compositor::diff` extended a changed span by
+walking a cursor `end` forward, counting the trailing run of matching cells in
+`same`, and then subtracting: `let end = end - same`. When a changed cell is
+followed by four or more equal cells, `same` reaches 4 exactly as the loop
+breaks, so `end - same == start`, `col = end` does not advance, and the outer
+`while col < back.len()` runs forever — pushing a `MoveTo` and a `Cells` onto
+`ops` on every turn. Not a hang: **unbounded allocation**, at roughly 370 MB/s.
+
+A single edit on an otherwise blank row is enough to trigger it, which is why
+these particular tests are the ones that never reported.
+`a_one_character_change_produces_a_tiny_patch` changes `"hello world"` to
+`"hello worlds"` on an 80-column row: one differing cell at column 11, then 68
+identical blanks.
+
+### Does the fix explain the kills?
+
+**The `TtyGuard` fix did not. The `Compositor::diff` fix does, and it was
+confirmed by experiment on 2026-12-11.** What follows is kept because the
+reasoning that pointed at the descriptor was sound and still wrong, which is the
+part worth remembering.
+
+The recycled-descriptor hook fitted several of the observed facts — indifferent
+to where stdout points, acting on the real terminal's descriptor table, capable
+of wedging a session rather than merely printing noise — and it was the only code
+here that could touch a descriptor it had not been given. It was a real bug and
+worth fixing on its own merits. It was never the cause of the kills: **neither
+killed run reported a panic, and the hook only ran on a panic.** That
+contradiction was in this file all along and is what should have redirected the
+search.
+
+What the search missed is that a process can be killed for what it *allocates*,
+not only for what it *writes*. The decisive facts are environmental and none of
+them are in this crate:
+
+- `systemd-oomd` is active, and `SwapTotal` is 0.
+- A `cargo test` launched from a terminal joins **the terminal emulator's own
+  cgroup scope** (here `app-niri-alacritty-*.scope`).
+- `setsid` creates a new session. It does not leave the cgroup. This is why the
+  most careful run in the record — `setsid`, all three descriptors redirected —
+  died exactly like the careless one.
+
+So the OOM killer took the scope, and the scope contained the terminal. Every
+documented symptom follows: no panic, a log ending cleanly mid-run with no
+summary, `timeout 300` never firing, and redirection making no difference.
+
+**The confirmation**, run on 2026-12-11 with both versions built from the same
+tree and each run inside its own `systemd-run --user --scope` with
+`MemorySwapMax=0`:
+
+| Version | Cap | Result |
+|---|---|---|
+| Pre-fix, the one affected test | 512M | **`oom-kill`**, exit 137, 512M peak in 1.4s, no summary printed |
+| Fixed, whole suite, `--test-threads=1` | 2G | **68 passed, 0 failed, 0.01s** |
+
+1.4 seconds to 512 MB is ~370 MB/s, which fills 32 GB in about ninety seconds —
+consistent with two runs that got most of the way through a suite before dying.
+
+### The fix
+
+`end` now means *one past the last cell known to differ*, so it cannot retreat to
+`start` and `col` always advances. A `debug_assert!(end > start)` states the
+invariant in the code. The cheap-seek behaviour is unchanged: an interior run of
+up to three matching cells is still bridged because a later differing cell pushes
+`end` past it, and a longer run still ends the span and costs a cursor move.
+
+### Running this crate's tests
+
+**69 passed, 0 failed, 0 ignored** — 2026-12-11, single-threaded, 0.01s. The
+first full run in the crate's history was the 68 of them that existed that
+morning.
+
+Use `./scripts/test.sh`, which no longer refuses this crate and instead runs it
+under a hard memory cap: it builds the test binaries outside the cap, then runs
+each inside a `systemd-run --user --scope` with `MemoryMax` and
+`MemorySwapMax=0`, falling back to `ulimit -v` where no user systemd manager
+exists, and failing the run outright if neither is available. `MEM_CAP_MB` sets
+the cap (default 2048).
+
+That cap is not there for the bug above, which is fixed. It is there because
+this suite is the one that proved a `timeout` and a redirect do not bound the
+damage a test can do.
+
+## Known gaps
+
+- **No protocol wiring.** `artm-proto` is a declared dependency with no uses;
+  nothing applies a `GridDelta` or `Snapshot` from the daemon.
+- `render.rs` ships a `smallvec_shim` placeholder (`type SmallVec<T> = Vec<T>`)
+  while `smallvec` is already a dependency.
+- `unicode-width` and `tracing` are declared and unused.
+- `unsafe_code` is **no longer relaxed here**: `6502acb` set it back to the
+  workspace-wide `forbid` once Group A removed the crate's last `unsafe`, and
+  `[lints.rust]` in `Cargo.toml` now re-states `forbid` with the argument for
+  why the relaxation is not needed. Earlier copies of this section claimed the
+  crate still allowed `unsafe` and that the lint comment cited artm-pty's
+  `src/spawn.rs`; neither is true at this commit, and
+  `scripts/check-unsafe.sh` is the gate that would notice if it stopped being
+  true — it expects exactly one crate relaxing the lint (artm-pty) and exactly
+  one file containing an `unsafe` construct (`crates/artm-pty/src/spawn.rs`).
+  Note that the gate counts a locally re-stated `forbid` as *not* a relaxation,
+  which is precisely the case this crate is.

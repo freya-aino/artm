@@ -1,0 +1,552 @@
+//! The control channel: what the shell tells artm out of band.
+//!
+//! Exit status, working directory and job identity do not travel in the terminal
+//! stream. They come down a FIFO instead, for one reason: the terminal stream
+//! can be wrong. A command can leave the cursor anywhere, clear the screen,
+//! enter the alternate screen, or stop mid-line, and a human attached to the
+//! same shell can interleave output of their own at any moment. Scraping `$?`
+//! out of that is guesswork; reading it off a pipe is not.
+//!
+//! A FIFO rather than a unix socket because bash can `exec {fd}>path` on a FIFO
+//! and cannot connect to an `AF_UNIX` socket, and the integration is restricted
+//! to shell builtins — the sandbox may have no coreutils to call.
+//!
+//! The grammar is one record per line, space separated, with any field that can
+//! contain a space emitted through bash's `${var@Q}` and unquoted here:
+//!
+//! ```text
+//! A <seq> <actor> <cwd@Q> <envhash>      prompt drawn; the shell is idle
+//! C <seq|-> <actor> <cmd@Q|->            a command is starting
+//! E <seq> <exit> <flags>                 a turn finished
+//! J <job> <pgid> <leader> <state>        a job was backgrounded
+//! ```
+
+use std::os::fd::OwnedFd;
+use std::path::{Path, PathBuf};
+
+use crate::framing::TurnSeq;
+
+/// Create the control FIFO and open artm's end of it.
+///
+/// Opened **read-write**, which looks odd and is load-bearing twice over. A
+/// read-only open blocks until a writer arrives, so artm could not open the
+/// FIFO before launching the shell that writes to it; and once open it would
+/// see EOF every time the shell's last writer closed, which happens whenever a
+/// subshell exits. With a writer of artm's own permanently present there is
+/// neither problem, and the fd stays readable-or-empty for the life of the run.
+///
+/// Mode 0600: control records carry the working directory and every command a
+/// human typed in the shell.
+///
+/// An existing FIFO at `path` is reused rather than refused, so relaunching a
+/// shell into the same run directory works.
+pub fn open_fifo(path: &Path) -> Result<OwnedFd, artm_core::Error> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+
+    match rustix::fs::mknodat(
+        rustix::fs::CWD,
+        path,
+        rustix::fs::FileType::Fifo,
+        rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
+        0,
+    ) {
+        Ok(()) | Err(rustix::io::Errno::EXIST) => {}
+        Err(e) => return Err(artm_core::Error::Io(std::io::Error::from(e))),
+    }
+
+    let f = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        // Non-blocking from the start: this fd is read from an event loop, and
+        // one blocking read would stall every other shell in the daemon.
+        .custom_flags(
+            i32::try_from(rustix::fs::OFlags::NONBLOCK.bits())
+                .map_err(|_| artm_core::Error::Config("O_NONBLOCK does not fit an i32".into()))?,
+        )
+        .open(path)?;
+    Ok(OwnedFd::from(f))
+}
+
+/// Who is driving the shell for this record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Actor {
+    /// artm dispatched this on the model's behalf.
+    Agent,
+    /// A human typed it while attached to the pane.
+    Human,
+}
+
+/// One line of the control channel.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Record {
+    /// A prompt was drawn: the shell is at rest and ready for the next turn.
+    /// Carries the cwd and an environment fingerprint, so a turn can be told
+    /// that its shell moved under it.
+    Prompt { seq: Option<TurnSeq>, actor: Actor, cwd: PathBuf, env_hash: u64 },
+    /// A command is about to run. For a human's command the text comes from
+    /// `$BASH_COMMAND`, never from parsing the echo off the screen.
+    Began { seq: Option<TurnSeq>, actor: Actor, command: Option<String> },
+    /// A turn ended, with the exit status read directly rather than inferred.
+    ///
+    /// `stopped` is reported by the shell rather than deduced from the exit
+    /// code: a suspended command yields 148 (`128 + SIGTSTP`), but so does a
+    /// command that genuinely chose to exit 148, and confusing the two would
+    /// background a command that had simply finished.
+    Ended { seq: TurnSeq, exit: i32, stopped: bool },
+    /// A job was put in the background and is now artm's to track.
+    Job { job: u64, pgid: i32, leader: i32, state: String },
+}
+
+/// Why a control line could not be read.
+///
+/// A malformed record is never guessed at: the caller degrades the turn's
+/// confidence and says so, which is strictly better than inventing an exit
+/// status for a command whose fate is unknown.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CtlError {
+    Empty,
+    UnknownKind(char),
+    MissingField { kind: char, field: &'static str },
+    BadField { kind: char, field: &'static str, got: String },
+}
+
+impl std::fmt::Display for CtlError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Empty => write!(f, "empty control line"),
+            Self::UnknownKind(c) => write!(f, "unknown control record {c:?}"),
+            Self::MissingField { kind, field } => {
+                write!(f, "control record {kind:?} is missing {field}")
+            }
+            Self::BadField { kind, field, got } => {
+                write!(f, "control record {kind:?} has a bad {field}: {got:?}")
+            }
+        }
+    }
+}
+
+/// Parse one control line.
+pub fn parse(line: &[u8]) -> Result<Record, CtlError> {
+    let s = String::from_utf8_lossy(line);
+    let s = s.trim_end_matches(['\n', '\r']);
+    if s.is_empty() {
+        return Err(CtlError::Empty);
+    }
+    let mut rest = s;
+    let kind_tok = take(&mut rest).ok_or(CtlError::Empty)?;
+    let kind = kind_tok.chars().next().ok_or(CtlError::Empty)?;
+
+    match kind {
+        'A' => {
+            let seq = opt_seq(&mut rest, 'A')?;
+            let actor = actor(&mut rest, 'A')?;
+            let cwd = field(&mut rest, 'A', "cwd")?;
+            // A missing or unreadable fingerprint is not worth failing the
+            // record over: it only drives "N variables changed".
+            let env_hash = take(&mut rest).and_then(|t| t.parse().ok()).unwrap_or(0);
+            Ok(Record::Prompt { seq, actor, cwd: PathBuf::from(cwd), env_hash })
+        }
+        'C' => {
+            let seq = opt_seq(&mut rest, 'C')?;
+            let actor = actor(&mut rest, 'C')?;
+            let command = field(&mut rest, 'C', "command").ok().filter(|c| c != "-");
+            Ok(Record::Began { seq, actor, command })
+        }
+        'E' => {
+            let seq = opt_seq(&mut rest, 'E')?
+                .ok_or(CtlError::MissingField { kind: 'E', field: "seq" })?;
+            let exit_tok =
+                take(&mut rest).ok_or(CtlError::MissingField { kind: 'E', field: "exit" })?;
+            let exit = exit_tok.parse().map_err(|_| CtlError::BadField {
+                kind: 'E',
+                field: "exit",
+                got: exit_tok.clone(),
+            })?;
+            // An absent flags field means "not stopped": an older or partially
+            // installed integration must not look like a suspended job.
+            let stopped = take(&mut rest).as_deref() == Some("stopped");
+            Ok(Record::Ended { seq, exit, stopped })
+        }
+        'J' => {
+            let job = num(&mut rest, 'J', "job")?;
+            let pgid =
+                opt_i32(&mut rest).ok_or(CtlError::MissingField { kind: 'J', field: "pgid" })?;
+            let leader =
+                opt_i32(&mut rest).ok_or(CtlError::MissingField { kind: 'J', field: "leader" })?;
+            let state = take(&mut rest).unwrap_or_else(|| "running".into());
+            Ok(Record::Job { job, pgid, leader, state })
+        }
+        other => Err(CtlError::UnknownKind(other)),
+    }
+}
+
+fn actor(rest: &mut &str, kind: char) -> Result<Actor, CtlError> {
+    match take(rest).as_deref() {
+        Some("agent") => Ok(Actor::Agent),
+        Some("human") => Ok(Actor::Human),
+        Some(got) => Err(CtlError::BadField { kind, field: "actor", got: got.to_owned() }),
+        None => Err(CtlError::MissingField { kind, field: "actor" }),
+    }
+}
+
+/// A sequence number, or `-` for "not part of a turn" — which is what a human's
+/// own command at the prompt reports.
+fn opt_seq(rest: &mut &str, kind: char) -> Result<Option<TurnSeq>, CtlError> {
+    let tok = take(rest).ok_or(CtlError::MissingField { kind, field: "seq" })?;
+    if tok == "-" {
+        return Ok(None);
+    }
+    tok.parse().map(|n| Some(TurnSeq(n))).map_err(|_| CtlError::BadField {
+        kind,
+        field: "seq",
+        got: tok,
+    })
+}
+
+fn num(rest: &mut &str, kind: char, field: &'static str) -> Result<u64, CtlError> {
+    let tok = take(rest).ok_or(CtlError::MissingField { kind, field })?;
+    tok.parse().map_err(|_| CtlError::BadField { kind, field, got: tok })
+}
+
+fn opt_i32(rest: &mut &str) -> Option<i32> {
+    let t = take(rest)?;
+    if t == "-" { None } else { t.parse().ok() }
+}
+
+fn field(rest: &mut &str, kind: char, field: &'static str) -> Result<String, CtlError> {
+    take(rest).ok_or(CtlError::MissingField { kind, field })
+}
+
+/// Take the next token, honouring bash's two quoting forms.
+///
+/// `${var@Q}` emits `'plain'` when it can and `$'ansi\nc'` when the value needs
+/// escapes — a cwd with a newline in it, for instance. Both must be understood,
+/// because the choice is bash's and not ours.
+fn take(rest: &mut &str) -> Option<String> {
+    let s = rest.trim_start_matches(' ');
+    if s.is_empty() {
+        *rest = "";
+        return None;
+    }
+    if let Some(body) = s.strip_prefix("$'") {
+        let (raw, after) = scan_single(body)?;
+        *rest = after;
+        return Some(unescape_ansi_c(&raw));
+    }
+    if let Some(body) = s.strip_prefix('\'') {
+        let (raw, after) = scan_single(body)?;
+        *rest = after;
+        return Some(raw);
+    }
+    let end = s.find(' ').unwrap_or(s.len());
+    let (tok, after) = s.split_at(end);
+    *rest = after;
+    Some(tok.to_owned())
+}
+
+/// Scan to the closing single quote, understanding bash's `'\''` idiom for an
+/// embedded quote and, inside `$'...'`, a backslash-escaped quote.
+fn scan_single(body: &str) -> Option<(String, &str)> {
+    let b = body.as_bytes();
+    let mut out = String::with_capacity(body.len());
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'\\' if i + 1 < b.len() => {
+                // Keep the escape for unescape_ansi_c; harmless in the plain
+                // form, where bash does not emit backslashes.
+                out.push('\\');
+                out.push(b[i + 1] as char);
+                i += 2;
+            }
+            b'\'' => {
+                // `'\''` -- a closing quote, an escaped quote, a reopening quote.
+                if body[i..].starts_with("'\\''") {
+                    out.push('\'');
+                    i += 4;
+                    continue;
+                }
+                return Some((out, &body[i + 1..]));
+            }
+            _ => {
+                // Walk by char so multi-byte UTF-8 is not split.
+                let c = body[i..].chars().next()?;
+                out.push(c);
+                i += c.len_utf8();
+            }
+        }
+    }
+    // Unterminated: take what there is rather than dropping the record.
+    Some((out, ""))
+}
+
+/// Decode bash's ANSI-C quoting, as produced by `$'...'`.
+fn unescape_ansi_c(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut it = s.chars().peekable();
+    while let Some(c) = it.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match it.next() {
+            Some('n') => out.push('\n'),
+            Some('t') => out.push('\t'),
+            Some('r') => out.push('\r'),
+            Some('a') => out.push('\u{7}'),
+            Some('b') => out.push('\u{8}'),
+            Some('f') => out.push('\u{c}'),
+            Some('v') => out.push('\u{b}'),
+            Some('e' | 'E') => out.push('\u{1b}'),
+            Some('\\') => out.push('\\'),
+            Some('\'') => out.push('\''),
+            Some('"') => out.push('"'),
+            Some('x') => {
+                let mut v = 0u32;
+                let mut n = 0;
+                while n < 2 {
+                    match it.peek().and_then(|c| c.to_digit(16)) {
+                        Some(d) => {
+                            v = v * 16 + d;
+                            it.next();
+                            n += 1;
+                        }
+                        None => break,
+                    }
+                }
+                if n > 0 {
+                    push_byte_or_char(&mut out, v);
+                } else {
+                    out.push_str("\\x");
+                }
+            }
+            Some(d @ '0'..='7') => {
+                let mut v = d.to_digit(8).unwrap_or(0);
+                let mut n = 1;
+                while n < 3 {
+                    match it.peek().and_then(|c| c.to_digit(8)) {
+                        Some(d) => {
+                            v = v * 8 + d;
+                            it.next();
+                            n += 1;
+                        }
+                        None => break,
+                    }
+                }
+                push_byte_or_char(&mut out, v);
+            }
+            Some('u' | 'U') => {
+                let mut v = 0u32;
+                let mut n = 0;
+                while n < 8 {
+                    match it.peek().and_then(|c| c.to_digit(16)) {
+                        Some(d) => {
+                            v = v * 16 + d;
+                            it.next();
+                            n += 1;
+                        }
+                        None => break,
+                    }
+                }
+                if let Some(c) = char::from_u32(v) {
+                    out.push(c);
+                }
+            }
+            // An unknown escape keeps its backslash rather than vanishing: the
+            // value is a path, and silently dropping a character from a path is
+            // how you delete the wrong directory.
+            Some(other) => {
+                out.push('\\');
+                out.push(other);
+            }
+            None => out.push('\\'),
+        }
+    }
+    out
+}
+
+/// A `\x`/octal escape names a byte, not a code point. Bytes above 0x7f are not
+/// valid UTF-8 on their own, so they are replaced rather than mangled.
+fn push_byte_or_char(out: &mut String, v: u32) {
+    if v < 0x80 {
+        if let Some(c) = char::from_u32(v) {
+            out.push(c);
+        }
+    } else {
+        out.push(char::REPLACEMENT_CHARACTER);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// These are lines captured from a real bash running the rendered rc file,
+    /// not lines invented to match the parser.
+    #[test]
+    fn a_real_prompt_record_parses() {
+        let line = b"A 0 human '/home/u/proj' 744819276";
+        assert_eq!(
+            parse(line).unwrap(),
+            Record::Prompt {
+                seq: Some(TurnSeq(0)),
+                actor: Actor::Human,
+                cwd: PathBuf::from("/home/u/proj"),
+                env_hash: 744_819_276,
+            }
+        );
+    }
+
+    #[test]
+    fn a_real_turn_begin_and_end_parse() {
+        assert_eq!(
+            parse(b"C 1 agent -").unwrap(),
+            Record::Began { seq: Some(TurnSeq(1)), actor: Actor::Agent, command: None }
+        );
+        assert_eq!(
+            parse(b"E 1 0 -").unwrap(),
+            Record::Ended { seq: TurnSeq(1), exit: 0, stopped: false }
+        );
+    }
+
+    #[test]
+    fn a_humans_command_has_no_seq_and_carries_its_text() {
+        let r = parse(b"C - human 'echo hello'").unwrap();
+        assert_eq!(
+            r,
+            Record::Began { seq: None, actor: Actor::Human, command: Some("echo hello".into()) }
+        );
+    }
+
+    #[test]
+    fn a_command_with_embedded_quotes_survives_bash_quoting() {
+        // bash renders an embedded single quote as `'\''`. Getting this wrong
+        // truncates the command text at the first apostrophe.
+        let r = parse(br"C - human 'echo '\''hi there'\'' now'").unwrap();
+        let Record::Began { command: Some(c), .. } = r else { panic!("{r:?}") };
+        assert_eq!(c, "echo 'hi there' now");
+    }
+
+    #[test]
+    fn an_ansi_c_quoted_field_is_decoded() {
+        // bash switches to `$'...'` when the value needs escapes. This record
+        // is the shape real bash emitted for a PS1 assignment.
+        let r = parse(b"C - human $'PS1=\\'\\E]133;A\\a\\''").unwrap();
+        let Record::Began { command: Some(c), .. } = r else { panic!("{r:?}") };
+        assert!(c.contains('\u{1b}'), "\\E became a real escape: {c:?}");
+        assert!(c.starts_with("PS1="), "{c:?}");
+    }
+
+    #[test]
+    fn a_cwd_containing_a_space_is_one_field() {
+        let r = parse(b"A 3 agent '/home/u/my project' 42").unwrap();
+        let Record::Prompt { cwd, env_hash, .. } = r else { panic!("{r:?}") };
+        assert_eq!(cwd, PathBuf::from("/home/u/my project"));
+        assert_eq!(env_hash, 42, "the field after a quoted one is still found");
+    }
+
+    #[test]
+    fn a_cwd_containing_a_newline_round_trips() {
+        // Legal on Linux, and exactly the case `${var@Q}` switches quoting for.
+        let r = parse(b"A 1 agent $'/home/u/we\\nird' 7").unwrap();
+        let Record::Prompt { cwd, .. } = r else { panic!("{r:?}") };
+        assert_eq!(cwd, PathBuf::from("/home/u/we\nird"));
+    }
+
+    #[test]
+    fn a_detached_job_record_parses() {
+        assert_eq!(
+            parse(b"J 1 41231 41232 running").unwrap(),
+            Record::Job { job: 1, pgid: 41231, leader: 41232, state: "running".into() }
+        );
+    }
+
+    #[test]
+    fn a_suspended_turn_says_so_rather_than_relying_on_its_exit_code() {
+        // 148 is `128 + SIGTSTP`, but a command may also exit 148 of its own
+        // accord. Only the flag distinguishes "suspended, background it" from
+        // "finished, move on".
+        assert_eq!(
+            parse(b"E 7 148 stopped").unwrap(),
+            Record::Ended { seq: TurnSeq(7), exit: 148, stopped: true }
+        );
+        assert_eq!(
+            parse(b"E 7 148 -").unwrap(),
+            Record::Ended { seq: TurnSeq(7), exit: 148, stopped: false }
+        );
+    }
+
+    #[test]
+    fn a_negative_exit_from_a_signal_parses() {
+        let Record::Ended { exit, .. } = parse(b"E 2 -1 -").unwrap() else { panic!() };
+        assert_eq!(exit, -1);
+    }
+
+    #[test]
+    fn malformed_records_are_errors_not_guesses() {
+        // Inventing an exit status for a command whose fate is unknown is worse
+        // than admitting the record was unreadable.
+        assert_eq!(parse(b"").unwrap_err(), CtlError::Empty);
+        assert_eq!(parse(b"   ").unwrap_err(), CtlError::Empty);
+        assert_eq!(parse(b"Z 1 2 3").unwrap_err(), CtlError::UnknownKind('Z'));
+        assert!(matches!(parse(b"E 1 notanumber -"), Err(CtlError::BadField { .. })));
+        assert!(matches!(parse(b"E").unwrap_err(), CtlError::MissingField { .. }));
+        assert!(matches!(
+            parse(b"A 1 robot '/x' 0"),
+            Err(CtlError::BadField { field: "actor", .. })
+        ));
+    }
+
+    #[test]
+    fn a_trailing_newline_is_not_part_of_the_last_field() {
+        let Record::Prompt { env_hash, .. } = parse(b"A 0 human '/x' 99\n").unwrap() else {
+            panic!()
+        };
+        assert_eq!(env_hash, 99);
+    }
+
+    #[test]
+    fn a_missing_env_hash_degrades_rather_than_failing() {
+        // The fingerprint only drives "N variables changed". Losing it must not
+        // cost us the cwd, which drives much more.
+        let r = parse(b"A 0 human '/x'").unwrap();
+        let Record::Prompt { cwd, env_hash, .. } = r else { panic!("{r:?}") };
+        assert_eq!(cwd, PathBuf::from("/x"));
+        assert_eq!(env_hash, 0);
+    }
+
+    #[test]
+    fn ansi_c_escapes_decode() {
+        assert_eq!(unescape_ansi_c(r"a\nb"), "a\nb");
+        assert_eq!(unescape_ansi_c(r"a\tb"), "a\tb");
+        assert_eq!(unescape_ansi_c(r"\E["), "\u{1b}[");
+        assert_eq!(unescape_ansi_c(r"\x41\x42"), "AB");
+        assert_eq!(unescape_ansi_c(r"\101"), "A");
+        assert_eq!(unescape_ansi_c(r"A"), "A");
+        assert_eq!(unescape_ansi_c(r"\\"), "\\");
+        assert_eq!(unescape_ansi_c(r"\'"), "'");
+        // An unknown escape keeps its backslash: this is a path, and silently
+        // dropping a character from a path is how you touch the wrong file.
+        assert_eq!(unescape_ansi_c(r"\q"), r"\q");
+        assert_eq!(unescape_ansi_c("trailing\\"), "trailing\\");
+    }
+
+    #[test]
+    fn an_unterminated_quote_yields_what_there_is() {
+        let r = parse(b"C - human 'echo unterminated").unwrap();
+        let Record::Began { command: Some(c), .. } = r else { panic!("{r:?}") };
+        assert_eq!(c, "echo unterminated");
+    }
+
+    #[test]
+    fn invalid_utf8_does_not_panic() {
+        let _ = parse(&[b'A', b' ', b'0', b' ', b'h', b'u', b'm', b'a', b'n', b' ', 0xff, 0xfe]);
+    }
+
+    #[test]
+    fn a_multibyte_path_is_not_split_mid_character() {
+        let r = parse("A 0 human '/home/u/프로젝트' 1".as_bytes()).unwrap();
+        let Record::Prompt { cwd, .. } = r else { panic!("{r:?}") };
+        assert_eq!(cwd, PathBuf::from("/home/u/프로젝트"));
+    }
+}

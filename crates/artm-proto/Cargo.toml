@@ -1,0 +1,26 @@
+[package]
+name = "artm-proto"
+description = "Client/daemon wire protocol: messages, framing, codecs and the event envelope"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+artm-core.workspace = true
+artm-grid.workspace = true
+bitflags.workspace = true
+postcard.workspace = true
+serde = { workspace = true }
+serde_json = { workspace = true, optional = true }
+
+[features]
+default = ["json"]
+# The JSON codec is negotiated per frame, so ARTM_WIRE=json yields a readable
+# session without costing anything on the postcard hot path.
+json = ["dep:serde_json"]

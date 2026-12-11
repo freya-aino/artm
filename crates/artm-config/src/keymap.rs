@@ -1,0 +1,974 @@
+//! Keys, modes and the keymap.
+//!
+//! artm is **modally** bound rather than prefix-bound. Insert mode passes every
+//! byte to the pane — `Esc`, `Ctrl-C`, `Shift-Tab`, kitty sequences, bracketed
+//! paste — because an agent CLI must feel unproxied. `Ctrl-Space` enters a sticky
+//! Normal mode where keys are cheap, composable and countable.
+//!
+//! `Esc` is deliberately **not** the mode switch: vim runs inside panes, and an
+//! `Esc`-based mode forces a disambiguation timeout that makes every `Esc` feel
+//! laggy. See ADR-0007 in this crate's `SPEC.md`.
+
+use std::collections::BTreeMap;
+
+use artm_core::{Error, Result};
+use serde::{Deserialize, Serialize};
+
+bitflags::bitflags! {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize)]
+    #[serde(transparent)]
+    pub struct Mods: u8 {
+        const CTRL  = 1 << 0;
+        const ALT   = 1 << 1;
+        const SHIFT = 1 << 2;
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KeyCode {
+    Char(char),
+    Enter,
+    Esc,
+    Tab,
+    Backspace,
+    Delete,
+    Insert,
+    Space,
+    Left,
+    Right,
+    Up,
+    Down,
+    Home,
+    End,
+    PageUp,
+    PageDown,
+    F(u8),
+    /// `Ctrl-Space`, which is byte 0x00 on the wire. Named rather than folded
+    /// into `Char(' ')+CTRL` so the default mode switch is unambiguous.
+    CtrlSpace,
+}
+
+/// One keypress.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct Key {
+    pub code: KeyCode,
+    pub mods: Mods,
+}
+
+impl Key {
+    #[must_use]
+    pub const fn new(code: KeyCode, mods: Mods) -> Self {
+        Self { code, mods }
+    }
+
+    #[must_use]
+    pub const fn plain(code: KeyCode) -> Self {
+        Self { code, mods: Mods::empty() }
+    }
+
+    #[must_use]
+    pub const fn ctrl(c: char) -> Self {
+        Self { code: KeyCode::Char(c), mods: Mods::CTRL }
+    }
+
+    #[must_use]
+    pub const fn char(c: char) -> Self {
+        Self { code: KeyCode::Char(c), mods: Mods::empty() }
+    }
+
+    /// Parse one key: `j`, `<CR>`, `<C-w>`, `<M-j>`, `<S-Tab>`, `<C-S-k>`,
+    /// `<F5>`, `<Space>`, `<lt>` for a literal `<`.
+    pub fn parse(s: &str) -> Result<Self> {
+        let bad = || Error::Config(format!("unrecognised key {s:?}"));
+        if s.is_empty() {
+            return Err(bad());
+        }
+        if !s.starts_with('<') {
+            let mut chars = s.chars();
+            let c = chars.next().ok_or_else(bad)?;
+            if chars.next().is_some() {
+                return Err(Error::Config(format!(
+                    "{s:?} is several keys; separate a chord sequence with spaces"
+                )));
+            }
+            return Ok(Self::char(c));
+        }
+        let inner = s
+            .strip_prefix('<')
+            .and_then(|r| r.strip_suffix('>'))
+            .ok_or_else(|| Error::Config(format!("unterminated key {s:?}")))?;
+        if inner.eq_ignore_ascii_case("lt") {
+            return Ok(Self::char('<'));
+        }
+
+        // Modifier prefixes may be combined and in any order: <C-S-k>.
+        let mut mods = Mods::empty();
+        let mut rest = inner;
+        loop {
+            let (prefix, modifier) = match rest.get(..2) {
+                Some("C-") | Some("c-") => ("C-", Mods::CTRL),
+                Some("M-") | Some("m-") | Some("A-") | Some("a-") => ("M-", Mods::ALT),
+                Some("S-") | Some("s-") => ("S-", Mods::SHIFT),
+                _ => break,
+            };
+            let _ = prefix;
+            mods |= modifier;
+            rest = &rest[2..];
+        }
+        if rest.is_empty() {
+            return Err(bad());
+        }
+
+        let code = match rest.to_ascii_lowercase().as_str() {
+            "cr" | "enter" | "return" => KeyCode::Enter,
+            "esc" | "escape" => KeyCode::Esc,
+            "tab" => KeyCode::Tab,
+            "bs" | "backspace" => KeyCode::Backspace,
+            "del" | "delete" => KeyCode::Delete,
+            "insert" => KeyCode::Insert,
+            "space" => {
+                if mods.contains(Mods::CTRL) {
+                    mods.remove(Mods::CTRL);
+                    KeyCode::CtrlSpace
+                } else {
+                    KeyCode::Space
+                }
+            }
+            "nul" | "c-@" => KeyCode::CtrlSpace,
+            "left" => KeyCode::Left,
+            "right" => KeyCode::Right,
+            "up" => KeyCode::Up,
+            "down" => KeyCode::Down,
+            "home" => KeyCode::Home,
+            "end" => KeyCode::End,
+            "pageup" | "pgup" => KeyCode::PageUp,
+            "pagedown" | "pgdn" => KeyCode::PageDown,
+            other => {
+                if let Some(n) = other.strip_prefix('f') {
+                    let n: u8 = n.parse().map_err(|_| bad())?;
+                    if !(1..=24).contains(&n) {
+                        return Err(bad());
+                    }
+                    KeyCode::F(n)
+                } else {
+                    let mut chars = rest.chars();
+                    let c = chars.next().ok_or_else(bad)?;
+                    if chars.next().is_some() {
+                        return Err(bad());
+                    }
+                    KeyCode::Char(c)
+                }
+            }
+        };
+        Ok(Self { code, mods })
+    }
+}
+
+impl std::fmt::Display for Key {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let name = match self.code {
+            KeyCode::Char('<') => return f.write_str("<lt>"),
+            KeyCode::Char(c) if self.mods.is_empty() => return write!(f, "{c}"),
+            KeyCode::Char(c) => return write!(f, "<{}{c}>", mod_prefix(self.mods)),
+            KeyCode::Enter => "CR",
+            KeyCode::Esc => "Esc",
+            KeyCode::Tab => "Tab",
+            KeyCode::Backspace => "BS",
+            KeyCode::Delete => "Del",
+            KeyCode::Insert => "Insert",
+            KeyCode::Space => "Space",
+            KeyCode::Left => "Left",
+            KeyCode::Right => "Right",
+            KeyCode::Up => "Up",
+            KeyCode::Down => "Down",
+            KeyCode::Home => "Home",
+            KeyCode::End => "End",
+            KeyCode::PageUp => "PageUp",
+            KeyCode::PageDown => "PageDown",
+            KeyCode::CtrlSpace => return write!(f, "<C-Space>"),
+            KeyCode::F(n) => return write!(f, "<{}F{n}>", mod_prefix(self.mods)),
+        };
+        write!(f, "<{}{name}>", mod_prefix(self.mods))
+    }
+}
+
+fn mod_prefix(mods: Mods) -> String {
+    let mut s = String::new();
+    if mods.contains(Mods::CTRL) {
+        s.push_str("C-");
+    }
+    if mods.contains(Mods::ALT) {
+        s.push_str("M-");
+    }
+    if mods.contains(Mods::SHIFT) {
+        s.push_str("S-");
+    }
+    s
+}
+
+/// A sequence of keys, as written space-separated in TOML.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub struct Chord(pub Vec<Key>);
+
+impl Chord {
+    /// Parse `"<C-w> s"` or `"g t"` or `"j"`.
+    ///
+    /// `leader` substitutes for the literal `<leader>` token, so rebinding the
+    /// leader moves every binding that uses it.
+    pub fn parse(s: &str, leader: Option<&Key>) -> Result<Self> {
+        let mut keys = Vec::new();
+        for token in s.split_whitespace() {
+            if token.eq_ignore_ascii_case("<leader>") {
+                let l = leader.ok_or_else(|| {
+                    Error::Config("<leader> used but no leader key is configured".into())
+                })?;
+                keys.push(*l);
+            } else {
+                keys.push(Key::parse(token)?);
+            }
+        }
+        if keys.is_empty() {
+            return Err(Error::Config("an empty key sequence cannot be bound".into()));
+        }
+        Ok(Self(keys))
+    }
+
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Whether `self` is a strict prefix of `other`.
+    ///
+    /// Used to detect a shorter binding shadowing a longer one, which would make
+    /// the longer one unreachable.
+    #[must_use]
+    pub fn is_prefix_of(&self, other: &Self) -> bool {
+        self.0.len() < other.0.len() && other.0.starts_with(&self.0)
+    }
+}
+
+impl std::fmt::Display for Chord {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let parts: Vec<String> = self.0.iter().map(ToString::to_string).collect();
+        f.write_str(&parts.join(" "))
+    }
+}
+
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
+)]
+#[serde(rename_all = "kebab-case")]
+pub enum Mode {
+    /// Everything goes to the pane. The default and the only safe one for an
+    /// agent CLI.
+    #[default]
+    Insert,
+    /// Multiplexer commands. Sticky.
+    Normal,
+    Copy,
+    Visual,
+    VisualLine,
+    VisualBlock,
+    PaneResize,
+    Command,
+    Search,
+    Picker,
+    Dashboard,
+}
+
+impl Mode {
+    pub fn parse(s: &str) -> Result<Self> {
+        Ok(match s {
+            "insert" => Self::Insert,
+            "normal" => Self::Normal,
+            "copy" => Self::Copy,
+            "visual" => Self::Visual,
+            "visual-line" => Self::VisualLine,
+            "visual-block" => Self::VisualBlock,
+            "pane-resize" => Self::PaneResize,
+            "command" => Self::Command,
+            "search" => Self::Search,
+            "picker" => Self::Picker,
+            "dashboard" => Self::Dashboard,
+            other => return Err(Error::Config(format!("unknown mode {other:?}"))),
+        })
+    }
+
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Insert => "insert",
+            Self::Normal => "normal",
+            Self::Copy => "copy",
+            Self::Visual => "visual",
+            Self::VisualLine => "visual-line",
+            Self::VisualBlock => "visual-block",
+            Self::PaneResize => "pane-resize",
+            Self::Command => "command",
+            Self::Search => "search",
+            Self::Picker => "picker",
+            Self::Dashboard => "dashboard",
+        }
+    }
+
+    /// What the status bar shows.
+    #[must_use]
+    pub const fn indicator(self) -> &'static str {
+        match self {
+            Self::Insert => "INSERT",
+            Self::Normal => "NORMAL",
+            Self::Copy => "COPY",
+            Self::Visual => "VISUAL",
+            Self::VisualLine => "V-LINE",
+            Self::VisualBlock => "V-BLOCK",
+            Self::PaneResize => "RESIZE",
+            Self::Command => "COMMAND",
+            Self::Search => "SEARCH",
+            Self::Picker => "PICKER",
+            Self::Dashboard => "DASH",
+        }
+    }
+
+    /// Whether keys in this mode reach the pane's child.
+    #[must_use]
+    pub const fn passes_to_pane(self) -> bool {
+        matches!(self, Self::Insert)
+    }
+}
+
+/// Action namespaces, validated at load so a typo is an error rather than a key
+/// that silently does nothing.
+pub const ACTION_NAMESPACES: &[&str] = &[
+    "pane",
+    "tab",
+    "session",
+    "workspace",
+    "copy",
+    "search",
+    "agent",
+    "run",
+    "worktree",
+    "view",
+    "mode",
+    "client",
+    "daemon",
+];
+
+/// Actions with no namespace prefix.
+pub const BARE_ACTIONS: &[&str] = &["sequence", "command", "shell", "nop"];
+
+/// Check an action name is in a known namespace.
+pub fn validate_action(action: &str) -> Result<()> {
+    if BARE_ACTIONS.contains(&action) {
+        return Ok(());
+    }
+    let Some((ns, rest)) = action.split_once('.') else {
+        return Err(Error::Config(format!(
+            "action {action:?} has no namespace; expected one of {}",
+            ACTION_NAMESPACES.join(", ")
+        )));
+    };
+    if rest.is_empty() {
+        return Err(Error::Config(format!("action {action:?} is missing a verb")));
+    }
+    if !ACTION_NAMESPACES.contains(&ns) {
+        // Suggest the closest namespace by shared prefix: a typo is usually one
+        // character, and naming the likely intent beats listing fifteen options.
+        let suggestion = ACTION_NAMESPACES
+            .iter()
+            .filter(|cand| cand.starts_with(&ns[..1.min(ns.len())]))
+            .copied()
+            .collect::<Vec<_>>();
+        return Err(Error::Config(if suggestion.is_empty() {
+            format!("unknown action namespace {ns:?} in {action:?}")
+        } else {
+            format!(
+                "unknown action namespace {ns:?} in {action:?}; did you mean {}?",
+                suggestion.join(" or ")
+            )
+        }));
+    }
+    Ok(())
+}
+
+/// A resolved binding.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Binding {
+    pub action: String,
+    pub args: toml::Table,
+    pub when: toml::Table,
+    pub desc: Option<String>,
+}
+
+/// A problem found by `artm keys check`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KeyProblem {
+    /// A shorter binding is a prefix of a longer one, so firing it costs a
+    /// `keymap.timeout` wait while artm decides which was meant.
+    ///
+    /// Reported but not an error: this is the same trade vim makes for `d`
+    /// versus `dd`, and artm's bracket motions (`[a`, `]w`) rely on it.
+    Ambiguous { mode: Mode, shorter: String, longer: String },
+    /// artm binds a key the program in the pane has reserved.
+    ///
+    /// The reserve list is supplied by the pane at run time — the run's pane is
+    /// a bash shell, and what runs inside it is anybody's guess — rather than
+    /// written in a config file.
+    PaneReserveConflict { mode: Mode, keys: String, source: String },
+    /// artm binds a key that is in the always-passthrough list.
+    PassthroughConflict { mode: Mode, keys: String },
+}
+
+impl std::fmt::Display for KeyProblem {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Ambiguous { mode, shorter, longer } => write!(
+                f,
+                "in {}: {shorter} is a prefix of {longer}, so {shorter} fires only after the \
+                 chord timeout",
+                mode.name()
+            ),
+            Self::PaneReserveConflict { mode, keys, source } => write!(
+                f,
+                "in {}: {keys} is reserved by {source:?} and will not reach it",
+                mode.name()
+            ),
+            Self::PassthroughConflict { mode, keys } => {
+                write!(f, "in {}: {keys} is in the always-passthrough list", mode.name())
+            }
+        }
+    }
+}
+
+impl Default for Key {
+    /// Space, chosen because it is the default leader and is always printable.
+    fn default() -> Self {
+        Self::plain(KeyCode::Space)
+    }
+}
+
+/// The resolved keymap.
+#[derive(Debug, Clone, Default)]
+pub struct Keymap {
+    bindings: BTreeMap<(Mode, Chord), Binding>,
+    pub leader: Key,
+    pub mode_switch: Key,
+    pub prefix: Option<Key>,
+    pub passthrough: Vec<Key>,
+    pub literal_next: Option<Key>,
+}
+
+impl Keymap {
+    /// Build from configuration, starting from the defaults unless
+    /// `base = "replace"`.
+    pub fn resolve(cfg: &crate::schema::KeymapConfig) -> Result<Self> {
+        let leader = Key::parse(&cfg.leader)?;
+        let mode_switch = Key::parse(&cfg.mode_switch)?;
+        let prefix = if cfg.prefix.is_empty() { None } else { Some(Key::parse(&cfg.prefix)?) };
+
+        let mut map = Self {
+            bindings: BTreeMap::new(),
+            leader,
+            mode_switch,
+            prefix,
+            passthrough: cfg
+                .passthrough
+                .always
+                .iter()
+                .map(|s| Key::parse(s))
+                .collect::<Result<Vec<_>>>()?,
+            literal_next: if cfg.passthrough.literal_next.is_empty() {
+                None
+            } else {
+                Some(Key::parse(&cfg.passthrough.literal_next)?)
+            },
+        };
+
+        if cfg.base != "replace" {
+            for (mode, keys, action) in DEFAULT_BINDINGS {
+                let chord = Chord::parse(keys, Some(&leader))?;
+                let m = Mode::parse(mode)?;
+                map.bindings.insert(
+                    (m, chord),
+                    Binding {
+                        action: (*action).to_owned(),
+                        args: toml::Table::new(),
+                        when: toml::Table::new(),
+                        desc: None,
+                    },
+                );
+            }
+        }
+
+        for bind in &cfg.bind {
+            validate_action(&bind.action)?;
+            let chord = Chord::parse(&bind.keys, Some(&leader))?;
+            for mode_name in &bind.mode {
+                let mode = Mode::parse(mode_name)?;
+                map.bindings.insert(
+                    (mode, chord.clone()),
+                    Binding {
+                        action: bind.action.clone(),
+                        args: bind.args.clone(),
+                        when: bind.when.clone(),
+                        desc: bind.desc.clone(),
+                    },
+                );
+            }
+        }
+
+        for unbind in &cfg.unbind {
+            let chord = Chord::parse(&unbind.keys, Some(&leader))?;
+            for mode_name in &unbind.mode {
+                map.bindings.remove(&(Mode::parse(mode_name)?, chord.clone()));
+            }
+        }
+
+        Ok(map)
+    }
+
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.bindings.len()
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.bindings.is_empty()
+    }
+
+    #[must_use]
+    pub fn get(&self, mode: Mode, chord: &Chord) -> Option<&Binding> {
+        self.bindings.get(&(mode, chord.clone()))
+    }
+
+    /// Whether `keys` could still grow into a binding, so the input layer knows
+    /// to wait for more rather than giving up.
+    #[must_use]
+    pub fn is_partial(&self, mode: Mode, keys: &[Key]) -> bool {
+        self.bindings
+            .keys()
+            .any(|(m, c)| *m == mode && c.0.len() > keys.len() && c.0.starts_with(keys))
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (Mode, &Chord, &Binding)> + '_ {
+        self.bindings.iter().map(|((m, c), b)| (*m, c, b))
+    }
+
+    /// Everything `artm keys check` reports.
+    ///
+    /// `pane_reserved` maps a pane's program to the keys it reserves, so a
+    /// binding that would steal a key the program in the pane needs is reported
+    /// rather than discovered in use.
+    #[must_use]
+    pub fn check(&self, pane_reserved: &BTreeMap<String, Vec<Key>>) -> Vec<KeyProblem> {
+        let mut problems = Vec::new();
+
+        let all: Vec<(Mode, &Chord)> = self.bindings.keys().map(|(m, c)| (*m, c)).collect();
+        for (mode, short) in &all {
+            for (other_mode, long) in &all {
+                if mode == other_mode && short.is_prefix_of(long) {
+                    problems.push(KeyProblem::Ambiguous {
+                        mode: *mode,
+                        shorter: short.to_string(),
+                        longer: long.to_string(),
+                    });
+                }
+            }
+        }
+
+        // Both conflict kinds are *insert-mode only*. The passthrough list and a
+        // pane's reserve list describe keys that must reach the pane's child;
+        // in any other mode the user has deliberately left the child's input
+        // context, so binding `<Esc>` in normal mode to return to insert — or
+        // `<C-d>` in copy mode to scroll — is correct rather than a conflict.
+        for (mode, chord) in all.iter().filter(|(m, _)| *m == Mode::Insert) {
+            let Some(first) = chord.0.first() else { continue };
+            if self.passthrough.contains(first) {
+                problems
+                    .push(KeyProblem::PassthroughConflict { mode: *mode, keys: chord.to_string() });
+            }
+            for (source, reserved) in pane_reserved {
+                if reserved.contains(first) {
+                    problems.push(KeyProblem::PaneReserveConflict {
+                        mode: *mode,
+                        keys: chord.to_string(),
+                        source: source.clone(),
+                    });
+                }
+            }
+        }
+
+        problems
+    }
+}
+
+/// The default keymap: `(mode, keys, action)`.
+///
+/// Deliberately `<C-w>`-flavoured so vim knowledge transfers, with the agentic
+/// bindings under `<leader>` where they are discoverable via which-key.
+pub const DEFAULT_BINDINGS: &[(&str, &str, &str)] = &[
+    // --- modes ---
+    ("normal", "i", "mode.insert"),
+    ("normal", "a", "mode.insert"),
+    ("normal", "<CR>", "mode.insert"),
+    ("normal", "<Esc>", "mode.insert"),
+    ("normal", "[", "mode.copy"),
+    ("normal", ":", "mode.command"),
+    ("normal", "r", "mode.pane_resize"),
+    ("copy", "q", "mode.insert"),
+    ("copy", "<Esc>", "mode.insert"),
+    ("copy", "v", "mode.visual"),
+    ("copy", "V", "mode.visual_line"),
+    ("copy", "<C-v>", "mode.visual_block"),
+    // --- pane focus and layout ---
+    ("normal", "h", "pane.focus_left"),
+    ("normal", "j", "pane.focus_down"),
+    ("normal", "k", "pane.focus_up"),
+    ("normal", "l", "pane.focus_right"),
+    ("normal", "H", "pane.swap_left"),
+    ("normal", "J", "pane.swap_down"),
+    ("normal", "K", "pane.swap_up"),
+    ("normal", "L", "pane.swap_right"),
+    ("normal", "<C-w> h", "pane.focus_left"),
+    ("normal", "<C-w> j", "pane.focus_down"),
+    ("normal", "<C-w> k", "pane.focus_up"),
+    ("normal", "<C-w> l", "pane.focus_right"),
+    ("normal", "w", "pane.next"),
+    ("normal", "W", "pane.prev"),
+    ("normal", "s", "pane.split_rows"),
+    ("normal", "v", "pane.split_cols"),
+    ("normal", "S", "pane.split_rows_agent"),
+    ("normal", "V", "pane.split_cols_agent"),
+    ("normal", "z", "pane.zoom_toggle"),
+    ("normal", "x", "pane.close"),
+    ("normal", "o", "pane.close_others"),
+    ("normal", "=", "pane.equalize"),
+    ("normal", "<C-w> >", "pane.resize_right"),
+    ("normal", "<C-w> <lt>", "pane.resize_left"),
+    ("normal", "<C-w> +", "pane.resize_up"),
+    ("normal", "<C-w> -", "pane.resize_down"),
+    // --- tabs and sessions ---
+    ("normal", "t", "tab.new"),
+    ("normal", "g t", "tab.next"),
+    ("normal", "g T", "tab.prev"),
+    ("normal", "d", "client.detach"),
+    ("normal", "Q", "session.kill"),
+    ("normal", "<leader> s", "session.picker"),
+    ("normal", "<leader> S", "session.new"),
+    ("normal", "<leader> w", "workspace.picker"),
+    // --- copy mode motions ---
+    ("copy", "h", "copy.left"),
+    ("copy", "j", "copy.down"),
+    ("copy", "k", "copy.up"),
+    ("copy", "l", "copy.right"),
+    ("copy", "w", "copy.word_forward"),
+    ("copy", "b", "copy.word_back"),
+    ("copy", "e", "copy.word_end"),
+    ("copy", "0", "copy.line_start"),
+    ("copy", "^", "copy.line_first_nonblank"),
+    ("copy", "$", "copy.line_end"),
+    ("copy", "g g", "copy.top"),
+    ("copy", "G", "copy.bottom"),
+    ("copy", "<C-u>", "copy.half_page_up"),
+    ("copy", "<C-d>", "copy.half_page_down"),
+    ("copy", "/", "search.forward"),
+    ("copy", "?", "search.backward"),
+    ("copy", "n", "search.next"),
+    ("copy", "N", "search.prev"),
+    ("copy", "y", "copy.yank"),
+    ("copy", "Y", "copy.yank_line"),
+    ("copy", "g p", "copy.prev_prompt"),
+    ("copy", "g n", "copy.next_prompt"),
+    ("copy", "g o", "copy.open_under_cursor"),
+    // --- the agentic bindings, which are the point of the product ---
+    ("normal", "<leader> a", "agent.picker"),
+    ("normal", "<leader> d", "view.dashboard"),
+    ("normal", "<leader> n", "agent.focus_next_awaiting"),
+    ("normal", "<leader> N", "agent.focus_prev_awaiting"),
+    ("normal", "] a", "agent.next_pane"),
+    ("normal", "[ a", "agent.prev_pane"),
+    ("normal", "] w", "agent.next_changed"),
+    ("normal", "[ w", "agent.prev_changed"),
+    ("normal", "<leader> g", "agent.spawn"),
+    ("normal", "<leader> G", "agent.spawn_in_new_worktree"),
+    ("normal", "<leader> r", "run.restart"),
+    ("normal", "<leader> i", "run.interrupt"),
+    ("normal", "<leader> K", "run.kill"),
+    ("normal", "<leader> l", "run.set_label"),
+    ("normal", "<leader> p", "run.send_prompt"),
+    ("normal", "<leader> b", "agent.broadcast"),
+    ("normal", "<leader> t", "view.transcript"),
+    ("normal", "<leader> e", "view.event_log"),
+    ("normal", "<leader> f", "worktree.picker"),
+    ("normal", "<leader> F", "worktree.new_session"),
+    ("normal", "<leader> c", "run.cancel"),
+    ("normal", "<leader> ?", "view.which_key"),
+    ("normal", "<leader> :", "mode.command"),
+];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::schema::KeymapConfig;
+
+    #[test]
+    fn single_keys_and_named_keys_parse() {
+        assert_eq!(Key::parse("j").unwrap(), Key::char('j'));
+        assert_eq!(Key::parse("<CR>").unwrap(), Key::plain(KeyCode::Enter));
+        assert_eq!(Key::parse("<Esc>").unwrap(), Key::plain(KeyCode::Esc));
+        assert_eq!(Key::parse("<Space>").unwrap(), Key::plain(KeyCode::Space));
+        assert_eq!(Key::parse("<Tab>").unwrap(), Key::plain(KeyCode::Tab));
+        assert_eq!(Key::parse("<F5>").unwrap(), Key::plain(KeyCode::F(5)));
+        assert_eq!(Key::parse("<lt>").unwrap(), Key::char('<'), "<lt> is a literal <");
+    }
+
+    #[test]
+    fn modifiers_parse_in_any_order_and_combination() {
+        assert_eq!(Key::parse("<C-w>").unwrap(), Key::ctrl('w'));
+        assert_eq!(Key::parse("<M-j>").unwrap(), Key::new(KeyCode::Char('j'), Mods::ALT));
+        assert_eq!(
+            Key::parse("<A-j>").unwrap(),
+            Key::new(KeyCode::Char('j'), Mods::ALT),
+            "A- is an alias for M-"
+        );
+        assert_eq!(Key::parse("<S-Tab>").unwrap(), Key::new(KeyCode::Tab, Mods::SHIFT));
+        assert_eq!(
+            Key::parse("<C-S-k>").unwrap(),
+            Key::new(KeyCode::Char('k'), Mods::CTRL | Mods::SHIFT)
+        );
+    }
+
+    /// The default mode switch must be one unambiguous key.
+    #[test]
+    fn ctrl_space_is_its_own_code() {
+        let k = Key::parse("<C-Space>").unwrap();
+        assert_eq!(k, Key::plain(KeyCode::CtrlSpace));
+        assert_eq!(Key::parse("<NUL>").unwrap(), k, "NUL is the same key");
+        assert_eq!(k.to_string(), "<C-Space>");
+    }
+
+    #[test]
+    fn bad_keys_are_rejected_with_an_explanation() {
+        assert!(Key::parse("").is_err());
+        assert!(Key::parse("<C-w").is_err(), "unterminated");
+        assert!(Key::parse("<Nonsense>").is_err());
+        assert!(Key::parse("<F99>").is_err(), "there is no F99");
+        let err = Key::parse("abc").unwrap_err().to_string();
+        assert!(err.contains("several keys"), "the error should explain chords: {err}");
+    }
+
+    #[test]
+    fn keys_roundtrip_through_display() {
+        for text in
+            ["j", "<CR>", "<Esc>", "<C-w>", "<M-j>", "<S-Tab>", "<F12>", "<C-Space>", "<lt>"]
+        {
+            let k = Key::parse(text).unwrap();
+            let shown = k.to_string();
+            assert_eq!(Key::parse(&shown).unwrap(), k, "{text} displayed as {shown}");
+        }
+    }
+
+    #[test]
+    fn chords_parse_space_separated_with_leader_substitution() {
+        let leader = Key::plain(KeyCode::Space);
+        let c = Chord::parse("<C-w> s", Some(&leader)).unwrap();
+        assert_eq!(c.len(), 2);
+        assert_eq!(c.to_string(), "<C-w> s");
+
+        let l = Chord::parse("<leader> n", Some(&leader)).unwrap();
+        assert_eq!(l.0[0], leader, "<leader> must expand to the configured key");
+
+        assert!(Chord::parse("", Some(&leader)).is_err());
+        assert!(Chord::parse("<leader> x", None).is_err(), "no leader configured");
+    }
+
+    #[test]
+    fn prefix_detection_finds_unreachable_bindings() {
+        let l = Key::plain(KeyCode::Space);
+        let short = Chord::parse("g", Some(&l)).unwrap();
+        let long = Chord::parse("g t", Some(&l)).unwrap();
+        assert!(short.is_prefix_of(&long));
+        assert!(!long.is_prefix_of(&short));
+        assert!(!short.is_prefix_of(&short), "a chord is not a strict prefix of itself");
+    }
+
+    #[test]
+    fn modes_roundtrip_and_only_insert_passes_keys_through() {
+        for m in [
+            Mode::Insert,
+            Mode::Normal,
+            Mode::Copy,
+            Mode::Visual,
+            Mode::VisualLine,
+            Mode::VisualBlock,
+            Mode::PaneResize,
+            Mode::Command,
+            Mode::Search,
+            Mode::Picker,
+            Mode::Dashboard,
+        ] {
+            assert_eq!(Mode::parse(m.name()).unwrap(), m);
+            assert!(!m.indicator().is_empty());
+        }
+        assert!(Mode::Insert.passes_to_pane());
+        assert!(!Mode::Normal.passes_to_pane(), "normal mode captures keys; that is the point");
+        assert!(Mode::parse("nonsense").is_err());
+    }
+
+    #[test]
+    fn actions_are_validated_against_the_namespace_list() {
+        assert!(validate_action("pane.split_cols").is_ok());
+        assert!(validate_action("agent.focus_next_awaiting").is_ok());
+        assert!(validate_action("sequence").is_ok());
+        assert!(validate_action("nop").is_ok());
+        assert!(validate_action("split").is_err(), "no namespace");
+        assert!(validate_action("pane.").is_err(), "no verb");
+        let err = validate_action("pane2.split").unwrap_err().to_string();
+        assert!(err.contains("did you mean"), "a near miss should suggest: {err}");
+    }
+
+    /// The default keymap must itself be coherent, or everyone inherits the bug.
+    #[test]
+    fn the_default_keymap_resolves_and_is_free_of_unintended_ambiguity() {
+        let map = Keymap::resolve(&KeymapConfig::default()).expect("defaults must resolve");
+        assert!(map.len() > 60, "expected a substantial default keymap, got {}", map.len());
+
+        let problems = map.check(&BTreeMap::new());
+        assert!(
+            !problems.iter().any(|p| matches!(p, KeyProblem::PassthroughConflict { .. })),
+            "the defaults must never bind a passthrough key: {problems:?}"
+        );
+
+        // The only ambiguity the defaults accept is the bracket prefix: `[`
+        // enters copy mode, while `[a` and `[w` are vim-style "previous thing"
+        // motions. One chord timeout is a fair price for both.
+        for p in &problems {
+            if let KeyProblem::Ambiguous { shorter, longer, .. } = p {
+                assert_eq!(shorter, "[", "unexpected ambiguity: {shorter} is a prefix of {longer}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_prefix_binding_is_reported_as_ambiguous_and_both_remain_reachable() {
+        let map = Keymap::resolve(&KeymapConfig::default()).unwrap();
+        let l = map.leader;
+        let bare = Chord::parse("[", Some(&l)).unwrap();
+        let longer = Chord::parse("[ a", Some(&l)).unwrap();
+        assert_eq!(map.get(Mode::Normal, &bare).unwrap().action, "mode.copy");
+        assert_eq!(map.get(Mode::Normal, &longer).unwrap().action, "agent.prev_pane");
+        assert!(map.is_partial(Mode::Normal, &[Key::char('[')]), "input must wait for more");
+    }
+
+    /// The whole reason `Esc` is not the mode switch.
+    #[test]
+    fn insert_mode_has_no_default_bindings_at_all() {
+        let map = Keymap::resolve(&KeymapConfig::default()).unwrap();
+        let insert: Vec<_> = map.iter().filter(|(m, _, _)| *m == Mode::Insert).collect();
+        assert!(
+            insert.is_empty(),
+            "insert mode must pass everything to the pane, found {insert:?}"
+        );
+    }
+
+    #[test]
+    fn every_default_action_is_in_a_known_namespace() {
+        for (_, keys, action) in DEFAULT_BINDINGS {
+            validate_action(action)
+                .unwrap_or_else(|e| panic!("default binding {keys:?} -> {action:?}: {e}"));
+        }
+    }
+
+    #[test]
+    fn user_bindings_override_defaults_and_unbind_removes_them() {
+        let mut cfg = KeymapConfig::default();
+        cfg.bind.push(crate::schema::BindSpec {
+            mode: vec!["normal".into()],
+            keys: "s".into(),
+            action: "pane.split_cols".into(),
+            ..Default::default()
+        });
+        cfg.unbind
+            .push(crate::schema::UnbindSpec { mode: vec!["normal".into()], keys: "o".into() });
+        let map = Keymap::resolve(&cfg).unwrap();
+        let l = map.leader;
+        let s = Chord::parse("s", Some(&l)).unwrap();
+        assert_eq!(map.get(Mode::Normal, &s).unwrap().action, "pane.split_cols");
+        assert!(map.get(Mode::Normal, &Chord::parse("o", Some(&l)).unwrap()).is_none());
+    }
+
+    #[test]
+    fn base_replace_starts_from_an_empty_map() {
+        let cfg = KeymapConfig { base: "replace".into(), ..KeymapConfig::default() };
+        let map = Keymap::resolve(&cfg).unwrap();
+        assert!(map.is_empty(), "replace must discard the defaults");
+    }
+
+    #[test]
+    fn an_invalid_action_in_a_user_binding_fails_the_load() {
+        let mut cfg = KeymapConfig::default();
+        cfg.bind.push(crate::schema::BindSpec {
+            keys: "Z".into(),
+            action: "nonsense.thing".into(),
+            ..Default::default()
+        });
+        assert!(Keymap::resolve(&cfg).is_err(), "a typo'd action must not load silently");
+    }
+
+    #[test]
+    fn partial_chords_are_recognised_so_input_waits_for_more() {
+        let map = Keymap::resolve(&KeymapConfig::default()).unwrap();
+        assert!(map.is_partial(Mode::Normal, &[Key::ctrl('w')]), "<C-w> starts several chords");
+        assert!(!map.is_partial(Mode::Normal, &[Key::char('h')]), "h is complete on its own");
+        assert!(!map.is_partial(Mode::Normal, &[Key::char('\u{1}')]));
+    }
+
+    /// A binding that steals a key the program in the pane needs must be
+    /// reported.
+    #[test]
+    fn pane_reserved_keys_conflict_only_in_insert_mode() {
+        let mut cfg = KeymapConfig::default();
+        // Deliberately steal Ctrl-R, which readline uses for history search.
+        cfg.bind.push(crate::schema::BindSpec {
+            mode: vec!["insert".into()],
+            keys: "<C-r>".into(),
+            action: "run.restart".into(),
+            ..Default::default()
+        });
+        let map = Keymap::resolve(&cfg).unwrap();
+        let reserved = BTreeMap::from([("bash".to_owned(), vec![Key::ctrl('r')])]);
+        let problems = map.check(&reserved);
+        assert!(
+            problems.iter().any(|p| matches!(p, KeyProblem::PaneReserveConflict { .. })),
+            "stealing a reserved key must be reported: {problems:?}"
+        );
+        // Ctrl-R is also in the default passthrough list.
+        assert!(problems.iter().any(|p| matches!(p, KeyProblem::PassthroughConflict { .. })));
+        assert!(problems.iter().any(|p| p.to_string().contains("bash")));
+    }
+
+    /// Normal and copy mode legitimately bind keys that insert mode must pass
+    /// through: `<Esc>` returns to insert, `<C-d>` scrolls a half page.
+    #[test]
+    fn bindings_outside_insert_mode_are_never_conflicts() {
+        let map = Keymap::resolve(&KeymapConfig::default()).unwrap();
+        let reserved = BTreeMap::from([("bash".to_owned(), vec![Key::char('h')])]);
+        let problems = map.check(&reserved);
+        assert!(
+            !problems.iter().any(|p| matches!(p, KeyProblem::PaneReserveConflict { .. })),
+            "in normal mode the user has deliberately left the child's input context"
+        );
+        assert!(
+            !problems.iter().any(|p| matches!(p, KeyProblem::PassthroughConflict { .. })),
+            "the defaults bind <Esc> in normal mode and <C-d> in copy mode on purpose: {problems:?}"
+        );
+    }
+}

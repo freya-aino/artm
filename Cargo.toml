@@ -1,0 +1,101 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/freya-aino/artm"
+authors = ["freya"]
+
+# Every version here was verified against crates.io on 2026-12-10.
+#
+# The dependency ceiling and the libc ban that used to govern this list were
+# retired when artm became the harness rather than a driver of other harnesses:
+# talking to a model provider means TLS, and TLS means a dependency tree no
+# hand-rolled syscall layer can replace. What survives is the taste behind them
+# -- nothing enters this list to save an afternoon.
+[workspace.dependencies]
+artm-core = { path = "crates/artm-core" }
+artm-config = { path = "crates/artm-config" }
+artm-grid = { path = "crates/artm-grid" }
+artm-pty = { path = "crates/artm-pty" }
+artm-proto = { path = "crates/artm-proto" }
+artm-session = { path = "crates/artm-session" }
+artm-term = { path = "crates/artm-term" }
+artm-worktree = { path = "crates/artm-worktree" }
+artm-sandbox = { path = "crates/artm-sandbox" }
+artm-shell = { path = "crates/artm-shell" }
+artm-provider = { path = "crates/artm-provider" }
+artm-run = { path = "crates/artm-run" }
+# The client. Declared here only so `artmd`'s end-to-end test can drive the real
+# one over a real socket; nothing in the workspace depends on it otherwise.
+artm = { path = "crates/artm" }
+
+bitflags = { version = "2.13.2", default-features = false, features = ["serde"] }
+clap = { version = "4.6.10", features = ["derive", "std", "help", "usage", "error-context"], default-features = false }
+postcard = { version = "1.2.0", features = ["use-std"], default-features = false }
+rustix = { version = "1.1.6", default-features = false }
+serde = { version = "1.0.230", features = ["derive", "std"], default-features = false }
+serde_json = { version = "1.0.157", features = ["std"], default-features = false }
+smallvec = { version = "1.16.6", features = ["union", "const_generics"], default-features = false }
+thiserror = { version = "2.0.21", default-features = false, features = ["std"] }
+toml = { version = "1.2.3", default-features = false, features = ["parse", "display", "serde"] }
+tracing = { version = "0.1.44", default-features = false, features = ["std", "attributes"] }
+tracing-subscriber = { version = "0.3.23", default-features = false, features = ["std", "fmt", "ansi"] }
+unicode-segmentation = { version = "1.14.0", default-features = false }
+unicode-width = { version = "0.2.3", default-features = false }
+vte = { version = "0.15.0", default-features = false, features = ["std"] }
+
+# The async half. artmd runs tokio's CURRENT-THREAD scheduler with a LocalSet:
+# every crate below artmd owns its state behind `&mut self` with no locking, and
+# the multi-threaded scheduler would force `Send + 'static` on every task and
+# therefore a mutex around session state, to buy parallelism the per-pane work
+# does not need. `spawn_local` keeps tasks `!Send` and that invariant intact.
+tokio = { version = "1.54.1", default-features = false, features = ["rt", "macros", "net", "time", "io-util", "sync", "fs", "process", "signal"] }
+reqwest = { version = "0.12.28", default-features = false, features = ["json", "rustls-tls", "charset", "http2"] }
+
+[workspace.lints.rust]
+# The zero-C invariant is retired, but the unsafe discipline is not. artm still
+# makes its own Linux syscalls through rustix's pure-Rust linux_raw backend, and
+# the project contains EXACTLY ONE unsafe block: the pre_exec closure in
+# crates/artm-pty/src/spawn.rs. Exactly one crate relaxes this lint, artm-pty,
+# and even there it is confined to that one file. artm-term used to be the
+# second: `6502acb` removed its panic-hook relaxation once the hook stopped
+# naming a raw descriptor, and the crate now re-states `forbid` locally with the
+# argument for why. scripts/check-unsafe.sh enforces both numbers -- one crate,
+# one file -- so loosening them costs a conversation rather than a line nobody
+# reads. Everything else is forbidden, not merely discouraged.
+unsafe_code = "forbid"
+missing_debug_implementations = "warn"
+unreachable_pub = "warn"
+rust_2018_idioms = { level = "warn", priority = -1 }
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+# A multiplexer is a pile of integer conversions between terminal coordinates,
+# byte counts and syscall returns. These lints are load-bearing here.
+cast_possible_truncation = "warn"
+cast_sign_loss = "warn"
+cast_lossless = "warn"
+undocumented_unsafe_blocks = "warn"
+todo = "deny"
+unimplemented = "deny"
+dbg_macro = "deny"
+print_stdout = "warn"
+print_stderr = "warn"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+# Deliberate: artmd wraps per-client and per-pane work in catch_unwind so one
+# terminal-emulation bug cannot destroy hours of agent state.
+panic = "unwind"
+strip = false
+
+[profile.release-small]
+inherits = "release"
+opt-level = "z"
+lto = "fat"

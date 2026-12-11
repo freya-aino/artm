@@ -1,0 +1,196 @@
+//! What a renderer is asked to do.
+
+use artm_core::{Pos, Size};
+use artm_grid::{CursorShape, Run};
+use smallvec_shim::SmallVec;
+
+/// A tiny local stand-in so this module does not need another dependency.
+mod smallvec_shim {
+    pub(super) type SmallVec<T> = Vec<T>;
+}
+
+/// What this client's terminal can do.
+///
+/// Negotiated at attach rather than guessed from `$TERM`, because artm is
+/// routinely run inside ssh inside another multiplexer, where `$TERM` says very
+/// little about the real terminal at the other end.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct TermCaps {
+    pub truecolor: bool,
+    /// DECSET 2026. Without it, a fast agent produces visible tearing.
+    pub sync_output: bool,
+    pub kitty_kbd: bool,
+    pub mouse: bool,
+    /// The terminal honours a scroll region, so streaming output can be drawn as
+    /// a scroll plus one new line instead of a full repaint.
+    pub scroll_region: bool,
+}
+
+impl TermCaps {
+    /// Everything off: the safe assumption for an unknown terminal.
+    #[must_use]
+    pub const fn minimal() -> Self {
+        Self {
+            truecolor: false,
+            sync_output: false,
+            kitty_kbd: false,
+            mouse: false,
+            scroll_region: false,
+        }
+    }
+
+    /// Guess from the environment.
+    ///
+    /// A starting point only; a real client confirms synchronized output and the
+    /// kitty keyboard protocol by querying the terminal with a timeout, because
+    /// `$TERM` is frequently a lie.
+    #[must_use]
+    pub fn from_env() -> Self {
+        let colorterm = std::env::var("COLORTERM").unwrap_or_default();
+        let term = std::env::var("TERM").unwrap_or_default();
+        let truecolor = colorterm.contains("truecolor")
+            || colorterm.contains("24bit")
+            || term.contains("direct");
+        Self {
+            truecolor,
+            // Conservatively off until queried: claiming it and being wrong means
+            // frames that never get presented.
+            sync_output: false,
+            kitty_kbd: false,
+            mouse: !term.is_empty() && term != "dumb",
+            scroll_region: !term.is_empty() && term != "dumb",
+        }
+    }
+}
+
+/// One drawing instruction.
+///
+/// Deliberately coarse: a backend turns these into bytes, and a test backend
+/// records them so a test can assert on *what* was drawn rather than on an ANSI
+/// byte string.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RenderOp {
+    MoveTo(Pos),
+    /// Cells at the current position, run-length encoded.
+    Cells(SmallVec<Run>),
+    ClearToEol,
+    ClearScreen,
+    /// Shift rows `[top, bot)` by `n`, positive meaning up.
+    ScrollRegion {
+        top: u16,
+        bot: u16,
+        n: i16,
+    },
+    Cursor {
+        pos: Pos,
+        shape: CursorShape,
+        visible: bool,
+    },
+    /// Begin a synchronized update, so the frame appears atomically.
+    SyncBegin,
+    SyncEnd,
+}
+
+/// Something that can present frames.
+///
+/// A trait so the compositor can be tested against a recorder rather than
+/// against a real terminal.
+pub trait RenderBackend: std::fmt::Debug {
+    fn caps(&self) -> TermCaps;
+    fn size(&self) -> Size;
+    fn resize(&mut self, size: Size);
+    fn begin_frame(&mut self) -> artm_core::Result<()>;
+    fn present(&mut self, ops: &[RenderOp]) -> artm_core::Result<()>;
+    /// Flush the whole frame in a single write, so a slow terminal never shows a
+    /// half-drawn screen.
+    fn end_frame(&mut self) -> artm_core::Result<()>;
+}
+
+/// A backend that records ops instead of drawing them.
+#[derive(Debug, Default)]
+pub struct NullBackend {
+    pub ops: Vec<RenderOp>,
+    pub frames: usize,
+    size: Size,
+    caps: TermCaps,
+}
+
+impl NullBackend {
+    #[must_use]
+    pub fn new(size: Size) -> Self {
+        Self { ops: Vec::new(), frames: 0, size, caps: TermCaps::minimal() }
+    }
+
+    #[must_use]
+    pub fn with_caps(size: Size, caps: TermCaps) -> Self {
+        Self { ops: Vec::new(), frames: 0, size, caps }
+    }
+
+    pub fn clear(&mut self) {
+        self.ops.clear();
+    }
+
+    /// How many `Cells` ops were emitted, as a proxy for drawing work.
+    #[must_use]
+    pub fn cell_ops(&self) -> usize {
+        self.ops.iter().filter(|o| matches!(o, RenderOp::Cells(_))).count()
+    }
+}
+
+impl RenderBackend for NullBackend {
+    fn caps(&self) -> TermCaps {
+        self.caps
+    }
+
+    fn size(&self) -> Size {
+        self.size
+    }
+
+    fn resize(&mut self, size: Size) {
+        self.size = size;
+    }
+
+    fn begin_frame(&mut self) -> artm_core::Result<()> {
+        Ok(())
+    }
+
+    fn present(&mut self, ops: &[RenderOp]) -> artm_core::Result<()> {
+        self.ops.extend_from_slice(ops);
+        Ok(())
+    }
+
+    fn end_frame(&mut self) -> artm_core::Result<()> {
+        self.frames += 1;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn minimal_caps_assume_nothing() {
+        let c = TermCaps::minimal();
+        assert!(!c.truecolor && !c.sync_output && !c.kitty_kbd);
+    }
+
+    /// Claiming synchronized output and being wrong means frames that never
+    /// appear, so it must default off and be confirmed by querying.
+    #[test]
+    fn sync_output_is_not_assumed_from_the_environment() {
+        assert!(!TermCaps::from_env().sync_output);
+    }
+
+    #[test]
+    fn the_null_backend_records_what_it_was_asked_to_draw() {
+        let mut b = NullBackend::new(Size::new(80, 24));
+        b.present(&[RenderOp::MoveTo(Pos::new(1, 2)), RenderOp::ClearToEol]).unwrap();
+        b.end_frame().unwrap();
+        assert_eq!(b.ops.len(), 2);
+        assert_eq!(b.frames, 1);
+        assert_eq!(b.size(), Size::new(80, 24));
+        b.clear();
+        assert!(b.ops.is_empty());
+    }
+}

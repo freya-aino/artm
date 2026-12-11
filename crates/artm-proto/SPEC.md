@@ -1,0 +1,354 @@
+# artm-proto — specification
+
+**Status: to-be.** The client/daemon wire protocol, normatively. For what exists
+today, see [README.md](README.md).
+
+## Scope
+
+Messages, framing, codecs, the handshake, and the event stream. This crate
+performs **no I/O**: `FrameReader` is fed bytes and `FrameWriter` is drained
+into a writer, so the framing state machine cannot be caught halfway through a
+syscall. That is what makes it correct under non-blocking sockets and trivially
+unit-testable.
+
+Current version: `PROTO_MAJOR = 0`, `PROTO_MINOR = 2`.
+
+The bump to 2 is the first use of this document's own additive procedure:
+`Reason::ModelAsked` was **appended** to `Reason` so that a daemon reporting
+`AwaitingInput` can say why. Every other variant of `Reason` names something the
+*shell* produced, and after ADR-0030 the state artm exists to surface is set by
+a tool call — so without it a daemon would have had to attach a reason it did
+not observe. It rides no message of its own, so it needs no feature bit: an old
+client decoding a `StateChanged` whose reason is a tag it has never seen fails
+on that one event rather than mis-reading it as another reason.
+
+## ADR-0004 — postcard, not a self-describing format
+
+**Decision.** The default codec is postcard. A JSON codec exists alongside it
+and is negotiated per connection.
+
+**Why.** The hot payload is small-integer-heavy cell deltas at up to 60 Hz.
+Varint encoding and absent field names win decisively on exactly that shape, and
+a protocol that is 3× larger on its hottest path costs real latency on an ssh
+link.
+
+**Cost, accepted.** postcard is not self-describing, which has two consequences
+the rest of the protocol is built around:
+
+1. **Unknown enum variants cannot be skipped.** A peer receiving an unknown
+   variant tag *must* return an error — it cannot step over it. Therefore:
+
+   > **Normative rule.** Every message added to `ClientMsg` or `DaemonMsg` must
+   > be gated behind a negotiated [`Features`](#feature-negotiation) bit. A
+   > variant appended without a feature bit will be **mis-decoded** by an older
+   > peer rather than ignored by it.
+
+   This is the single rule that most constrains changes to this crate. The
+   golden tests exist to enforce it: tags are pinned, so adding a variant in the
+   middle of an enum breaks a test instead of breaking a deployment.
+
+   A corollary that is easy to miss: **adding a field to an existing variant is
+   exactly as breaking as inserting a variant.** A struct is encoded as its
+   fields back to back with nothing between them, so a reader built against the
+   old shape reads the new field's bytes as the next field's. The feature-bit
+   mechanism gates whole *messages*, so a message that needs to grow grows by
+   gaining a sibling variant, not a field. `SpawnRun` is the case this will
+   first apply to.
+
+2. **A hex dump is unreadable.** Hence the JSON codec, selected with
+   `ARTM_WIRE=json`, which yields a readable session at no cost to the postcard
+   path because the codec is negotiated rather than compiled in.
+
+## ADR-0022 — prune the pre-pivot vocabulary now, while nothing speaks it
+
+**Decision.** Remove every message, variant and field whose referent the pivot
+deleted, accepting that discriminants after each removal renumber, and record
+the resulting bytes in the golden tests rather than loosening them.
+
+**Context.** artm used to *drive* other coding-agent CLIs: it launched them from
+declarative harness definitions, brokered MCP servers into them, collected their
+caches, and inferred their state from screen bytes using prioritised regex rules
+with a flap guard. The pivot (`e4b8176`) deleted all of that. artm **is** the
+harness now — it calls a provider, receives a structured turn decision, and runs
+the resulting command in a bash shell it framed itself — and `artm_core`'s task
+vocabulary was rewritten to match: "These are facts, not guesses."
+
+`artm-proto` was not touched by that pivot. It still carried `RunControl`'s
+`ReloadRules` for classifier rules that no longer exist, `Restart` for a foreign
+process that is no longer launched, a `harness: String` on four different
+messages, a `Reason::Rule { name, priority, matched }` describing a regex match,
+`StateFlapping` reporting contradictory rules, and whole `Harness*`, `McpServer*`
+and `Cache*` event families with no owner anywhere in the workspace — all three
+of those families were also deleted from the config schema by its version-2
+rework, which now *refuses* `[mcp]` and `[cache.rule]` rather than ignoring them.
+
+**Why now.** `PROTO_MAJOR` is **0** and the root README's own description of this
+crate is "complete; spoken by nobody". No daemon or client speaks a byte of it,
+so a renumbering costs nothing today and costs a major version every day after
+1.0. **This is the cheap moment, and it does not come again.** Carrying dead
+vocabulary forward would mean freezing it: the 1.0 promise is that every variant
+tag is permanent, and a tag is permanent whether or not anything ever sends it.
+
+**What was removed, and what replaced it.** Nothing was renamed to look busy; a
+concept with no post-pivot mechanism is gone, and a concept whose mechanism
+changed kept its name and had its documentation corrected.
+
+| Removed | Why it has no referent |
+|---|---|
+| `RunAction::ReloadRules` | Classifier rules were deleted with `classify.rs`. |
+| `RunAction::Restart` | Assumed a foreign agent process with an argv to re-run. |
+| `RunAction::SendText` | A harness "submit convention"; typing into a run's shell is `Input`, governed by the lease. Answering a question is turn protocol. |
+| `harness` on `SpawnRun`, `CreateSession`, `PaneSummary`, `RunEvent::Started` | There is no harness to name. artm is the harness. |
+| `SpawnRun::extra_args` | Argv passthrough to a CLI artm no longer launches. |
+| `Reason::Rule` | A named regex rule and the text it matched on. |
+| `Reason::Flapping`, `RunEvent::StateFlapping` | The flap guard existed because rules contradicted each other. Facts do not flap. |
+| `Reason::McpUnavailable`, `Payload::McpServer*` (3), `TopicSet::MCP` | MCP brokering was deleted, and the config schema now refuses `[mcp]`. |
+| `Reason::CpuBusy` | "Quiet but burning CPU" was how a classifier guessed a command was alive. The foreground process group answers it directly now; CPU survives as a metric, not as a reason. |
+| `Payload::Harness*` (2), `TopicSet::HARNESS` | Declarative harness definitions are gone; there is nothing to load or fail to load. |
+| `Payload::Cache*` (3), `TopicSet::CACHE` | The collection rails were deleted and no crate owns caches. |
+| `RunEvent::Progress` | Extracted from screen text alongside a classifier verdict. Turn-level progress (turn *n* of `[run] max_turns`) is turn protocol. |
+
+One variant was **added**, and it is not turn protocol: `Reason::FramingLost`.
+Deleting `Rule` and `Flapping` would otherwise leave no reason that can
+accompany `TaskState::Unknown`, and `artm_core` keeps `Unknown` alive for
+exactly one case, which it names: a shell whose framing broke, where artm would
+rather say "I cannot tell" than assert something false about a run you are
+relying on. `artm_shell::ShellEvent::FramingDegraded` is where that detail comes
+from.
+
+**`PROTO_MINOR` was deliberately not bumped by that pass.** The change was a
+break, not an addition, so calling it a minor bump would have been a lie told in
+the one field a peer is supposed to be able to trust. (It is at 2 now, for the
+`Reason::ModelAsked` *append* described at the top of this document — which is
+the distinction this paragraph is drawing.) Under `PROTO_MAJOR = 0` a break needs no
+signal, because the socket path's `0` is the only compatibility guard there is
+and there is no deployed peer for it to protect. **After 1.0 a change like this
+one requires a major bump, full stop.**
+
+## ADR-0023 — reserve the turn protocol's bits without designing its messages
+
+**Decision.** `Features` bits **8..=15** and `TopicSet` bits **8..=15** are
+reserved for the turn protocol. No message rides them yet, and none is
+specified.
+
+**Why not just specify the messages.** The turn-level vocabulary depends on two
+things. One of them now exists: `artm_provider::Decision` — `Intent(TurnIntent)`
+or `Refusal(Refusal)`, with a `const fn task_state()` projecting the run's state
+from a structured field. The other does not: there is no run state machine in
+`artm-run` to say when a turn is dispatched, what supersedes what, or how a
+refusal becomes a retry.
+
+That second gap is the one that matters here, because the missing piece is
+exactly the part a *protocol* is about. A message set describes a conversation
+between two processes over time — which message answers which, what a client may
+assume after receiving one, what the daemon does with a refusal — and none of
+that can be read off the decision type. A protocol invented against half the
+picture would be rewritten, and a rewritten wire message is the cost this
+crate's whole design exists to avoid. What *is* knowable today is the shape of
+the hole and the rule for filling it.
+
+**Why a reservation is worth anything.** The negotiation mechanism's guarantee
+is that a peer which did not advertise a bit never receives a message riding it.
+That guarantee is only as good as the bit allocation: if someone takes bit 8 for
+a terminal capability next month, the turn protocol either renumbers — breaking
+the guarantee for every peer built in between — or starts at a bit chosen to
+dodge an accident. Reserving costs nothing and removes that choice.
+
+`msg::TURN_PROTOCOL_RESERVED` is `0xff00` and
+`the_turn_protocols_reserved_bits_are_still_unallocated` fails the day a bit in
+that range is taken, so whoever takes one has to read the rule first.
+
+### The rule for adding a turn message
+
+1. **Append** the variant at the end of its enum. Never insert: postcard
+   encodes a bare discriminant, so an insertion renumbers every variant after it
+   and an old peer decodes the wrong one *without erroring*.
+2. Allocate the **next** free bit from the reserved range, lowest first.
+3. Return that bit from `required_feature`. Those matches are exhaustive and
+   **wildcard-free**, so the compiler insists; a `_ => None` arm would silently
+   class the new message as ungated, which is the one mistake the mechanism
+   exists to prevent.
+4. Add goldens: the new variant's tag, and the new bit's value.
+5. Bump `PROTO_MINOR`. Never renumber anything that already exists.
+6. If the message needs to carry `TaskState`, `Confidence`, `OutcomeClass` or
+   `Urgency`, carry **`artm-core`'s** types. Not a copy, not a conversion.
+
+### What the reserved bits are expected to carry
+
+Not a specification — a sketch, so a future reader knows what the space was held
+for. Two crates already own the vocabulary, and between them they are the best
+available guide:
+
+- From `artm-shell`: `TurnIntent` (`Command`/`Question`/`Done`), `TurnRequest`,
+  `TurnOutcome` (`Finished`/`Detached`/`Interrupted`/`ShellUnavailable`/
+  `FramingLost`), `TurnText` with its `TextSource` and `Elision`,
+  `InterruptLevel`'s ladder, `DetachedJob`/`JobState`/`JobOutcome`, and the
+  `Holder`/`HumanInterlude` lease.
+- From `artm-provider`: `Decision`, and `Refusal` with its `RefusalKind`
+  (`SafetyRefusal`, `MaxTokens`, `NoToolCall`, `MultipleToolCalls`,
+  `MalformedToolUse`, unsupported input). These are the **model-decision
+  reasons** that `Reason` deliberately cannot express yet; when a gated turn
+  message carries them, that is where they go.
+
+A client that draws the middle pane needs the lease and the turn stream; a status
+bar needs neither, which is why the topics are separate bits.
+
+**One architectural question is deferred with them, and should be decided
+rather than drifted into.** `artm-proto` today depends only on `artm-core` and
+`artm-grid`. Putting these types on the wire means either this crate taking a
+dependency on `artm-shell` and `artm-provider`, or the shared ones moving down
+into `artm-core` the way `TaskState` already has. The second is almost certainly
+right — `artm-core`'s own doc comment says those types live there because
+"several crates must agree on them" — but it is a change to a crate this one
+does not own, so it is named here and not made.
+
+## The major version lives in the socket path
+
+`socket_path()` embeds `PROTO_MAJOR`. A client built against an incompatible
+major version fails at `connect` with "no such file" rather than mis-decoding a
+frame ten messages in.
+
+This is defence in depth, not redundancy: the handshake *also* refuses a major
+mismatch, and that refusal is tested, but by then bytes have already been sent.
+Failing at `connect` is the diagnosis a user can act on.
+
+## Handshake
+
+Order of checks matters and is normative:
+
+1. **Authorisation first.** An unauthorised peer is refused **before anything
+   else is examined** — before magic, before version, before codec. A peer that
+   should not be talking to this daemon learns nothing about it.
+2. Bad magic is refused.
+3. A first message that is not `Hello` is refused.
+4. A major mismatch is refused.
+5. A minor version ahead of ours is **clamped, not refused** — that is what
+   makes minor versions additive.
+6. A codec the daemon lacks is refused.
+7. A daemon that is shutting down refuses new clients rather than accepting them
+   into a dying process.
+
+A refusal must convert into an **actionable message**, naming what to do about
+it, not a code the user has to look up.
+
+### Feature negotiation
+
+`Features` is a bitflag set occupying bits 0..=7: `TRUECOLOR`, `MOUSE_SGR`,
+`KITTY_KBD`, `SYNC_OUTPUT`, `EVENTS`, `PASSTHROUGH`, `SCROLLBACK`, `JSON_CODEC`.
+Bits 8..=15 are reserved (ADR-0023).
+
+The negotiated set is the **intersection** of what both peers offer. Bit values
+are permanent — pinned by `feature_bits_keep_their_values` — because they are
+exchanged as integers, so a renumbered bit is read as a *different capability*
+rather than as an error.
+
+Two halves make the mechanism work, and both are tested:
+
+- Each gated message **declares** which bit it requires, through a
+  `required_feature` match that is exhaustive and wildcard-free. Adding a
+  message without deciding its bit is a compile error.
+- A peer that withheld a bit is refused **exactly** the messages riding it and
+  no others, for every message and every bit:
+  `a_peer_that_did_not_negotiate_a_bit_is_never_sent_a_message_that_rides_it`.
+  Over-refusing breaks a baseline client; under-refusing sends an old peer bytes
+  it cannot skip.
+
+Baseline messages need no feature bit: attaching without passthrough works on a
+peer that offers nothing. `passthrough` is a *field* rather than a message, so
+its bit is required only when the field is set.
+
+`TopicSet` is the same kind of object — an integer exchanged inside
+`Subscription` — and is governed by the same rules. A client may ask for any
+arrangement of topic bits, because `EVENTS` gates the whole stream.
+
+## Framing
+
+An 8-byte header, payloads up to 16 MiB, and a channel number per frame
+(`CHANNEL_CONTROL = 0`; panes get their own). The layout is
+`u32 len | u8 codec | u8 flags | u16 channel`, little-endian, and every field's
+offset, width and endianness is wire — pinned by
+`the_frame_header_layout_is_pinned`. Requirements:
+
+- Oversized and unknown headers are **rejected**, not clamped.
+- A reader fed one byte at a time, or in random chunk sizes, must produce
+  **exactly the same frames** as one fed whole frames.
+- A writer must survive short writes and `WouldBlock` without losing its
+  position mid-frame.
+- Empty payloads are valid frames.
+- **Urgent frames jump the queue.** A state change the user is waiting on must
+  not sit behind a megabyte of queued cell updates.
+
+## Backpressure
+
+The governing requirement: **a stalled client must never grow the daemon's
+memory or throttle an agent.**
+
+- Each client has a byte budget. Overflow is **reported, not grown into**.
+- On overflow the daemon **drops the queued deltas and requests a resync**: the
+  client is then sent an authoritative snapshot
+  ([artm-grid](../artm-grid/SPEC.md#deltas-and-snapshots)).
+- Dropping the queue **preserves a partially written frame**, because the peer
+  has already seen its header and would otherwise desynchronise.
+
+Deltas are therefore lossy and snapshots authoritative — a client can always be
+made correct again cheaply, which is what makes dropping safe.
+
+## The event stream
+
+Subscribers receive a **monotonically numbered** stream they can resume from,
+and they choose topics **independently of frames**. That split is what makes
+monitoring cheap: a status-bar process or `artm dash` watches run state without
+ever requesting a cell of terminal content.
+
+- Every payload maps to **exactly one** topic, and every topic except `FRAMES`
+  is reachable from some payload. A topic bit that nothing reaches is a wire
+  value that buys nothing.
+- **State changes are never droppable.** `is_droppable` is wildcard-free for the
+  same reason `required_feature` is: "may I lose this?" is a question whoever
+  adds a payload should answer on purpose. Exactly two things are droppable —
+  a metrics sample, and a worktree status that a later read supersedes.
+  `SubscriberLagged`, the event that says events were lost, cannot itself be
+  lost.
+- Metrics are their own topic so they can be declined outright.
+- Filters narrow by run and by session; a run filter must not hide
+  daemon-level events, and an empty filter matches everything.
+- The default subscription is a coalesced monitoring feed — the cheap thing by
+  default.
+
+### `Reason` carries observations, not verdicts
+
+Post-pivot, `Reason` names **what artm observed**, and `artm_core::Confidence`
+says how directly. There is no classifier whose decision needs explaining.
+
+- `Exited` — an exit status read out of band over the control FIFO. The
+  authoritative reason, and the common one.
+- `Quiescence` — no output for longer than `stdin_grace` *and* a foreign process
+  group still in the foreground of the PTY. The name survives from the
+  classifier era; the mechanism does not. Two observations, no inference.
+- `Starting` — the shell has not reached its first prompt, so no turn can have
+  been dispatched.
+- `FramingLost` — the framing channels stopped agreeing. The only reason that
+  accompanies `TaskState::Unknown`.
+
+`Reason` is a *field* of `RunEvent::StateChanged`, not a message, so appending to
+it is a breaking change (see the ADR-0004 corollary). The reasons a model's
+decision produces — a returned question, a safety refusal, a turn truncated at
+`max_tokens` — now have a concrete home in `artm_provider::RefusalKind`, and
+they still wait for a gated turn message rather than being added here. Carrying
+them is a protocol decision, not a type-availability one.
+
+## The task vocabulary is `artm-core`'s
+
+`TaskState`, `Confidence`, `OutcomeClass` and `Urgency` are defined in
+`artm-core` and carried here unchanged: one definition, no conversions. This is
+enforced from two sides, and deliberately so —
+`artm-tests`' `the_task_state_on_the_wire_is_cores_task_state_and_not_a_copy_of_it`
+stops compiling the day somebody defines a local copy to avoid a dependency, and
+this crate's `every_task_state_variant_keeps_its_tag` pins the numbering that
+`artm-core` could otherwise change without noticing it was wire.
+
+## Open decisions
+
+- `PROTO_MAJOR` is still 0, so nothing here is frozen yet. Every pinned tag and
+  feature bit becomes permanent at 1.0, and the golden tests are what will make
+  that promise keepable.

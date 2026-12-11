@@ -1,0 +1,1227 @@
+//! The terminal grid: emulation state, damage accumulation, deltas and snapshots.
+
+use artm_core::{Error, Pos, Region, Result, Size};
+use unicode_width::UnicodeWidthChar;
+
+use crate::cell::{Attrs, Cell, CellText, GraphemeArena};
+use crate::damage::Damage;
+use crate::delta::{Cursor, GridDelta, GridOp, ModeFlags, Snapshot, SnapshotRow};
+use crate::perform::{GridPerform, Unhandled};
+use crate::row::Row;
+use crate::scrollback::{Limits, Scrollback};
+
+/// What to do with content when the grid gets narrower.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Reflow {
+    /// Discard content beyond the new width.
+    ///
+    /// The only policy implemented. Rewrap is the canonical multiplexer bug farm,
+    /// so it is deferred — but every row carries its `wrapped` flag from the first
+    /// commit so adding it later is not a format change.
+    #[default]
+    Truncate,
+    /// Re-wrap logical lines to the new width. Not implemented.
+    Rewrap,
+}
+
+/// Saved cursor state for DECSC/DECRC.
+#[derive(Debug, Clone, Copy)]
+struct SavedCursor {
+    cursor: Cursor,
+    pen: Cell,
+    origin: bool,
+}
+
+/// A terminal screen with scrollback.
+///
+/// The same type is used on both sides of the wire: the daemon mutates it by
+/// feeding PTY bytes, the client mutates it by applying deltas. Because both
+/// paths end in the same primitives, the two grids cannot disagree about what a
+/// delta means.
+pub struct Grid {
+    size: Size,
+    rows: Vec<Row>,
+    scrollback: Scrollback,
+    cursor: Cursor,
+    saved: Option<SavedCursor>,
+    /// The current SGR state, held as a template cell.
+    pen: Cell,
+    /// Inclusive top of the DECSTBM scroll region.
+    scroll_top: u16,
+    /// Exclusive bottom of the DECSTBM scroll region.
+    scroll_bot: u16,
+    modes: ModeFlags,
+    title: String,
+    arena: GraphemeArena,
+    damage: Damage,
+    /// Taken out during `feed` so the performer can borrow the rest; see `feed`.
+    parser: vte::Parser,
+    seq: u64,
+    /// Deferred wrap: a glyph was written in the last column but the cursor has
+    /// not moved yet. Real terminals defer so that writing exactly to the margin
+    /// does not scroll.
+    pending_wrap: bool,
+    unhandled: Unhandled,
+}
+
+/// Hand-written because `vte::Parser` is not `Debug`, and because dumping ten
+/// thousand cells into a log line would be useless anyway.
+impl std::fmt::Debug for Grid {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Grid")
+            .field("size", &self.size)
+            .field("cursor", &self.cursor)
+            .field("scroll_region", &(self.scroll_top, self.scroll_bot))
+            .field("modes", &self.modes)
+            .field("title", &self.title)
+            .field("scrollback_rows", &self.scrollback.len())
+            .field("seq", &self.seq)
+            .field("unhandled", &self.unhandled.total())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Grid {
+    #[must_use]
+    pub fn new(size: Size, limits: Limits) -> Self {
+        let size = Size::new(size.cols.max(1), size.rows.max(1));
+        Self {
+            rows: (0..size.rows).map(|_| Row::new(size.cols)).collect(),
+            scrollback: Scrollback::new(limits),
+            cursor: Cursor::default(),
+            saved: None,
+            pen: Cell::BLANK,
+            scroll_top: 0,
+            scroll_bot: size.rows,
+            modes: ModeFlags::initial(),
+            title: String::new(),
+            arena: GraphemeArena::new(),
+            damage: Damage::new(),
+            parser: vte::Parser::new(),
+            seq: 0,
+            pending_wrap: false,
+            unhandled: Unhandled::default(),
+            size,
+        }
+    }
+
+    #[must_use]
+    pub fn with_size(size: Size) -> Self {
+        Self::new(size, Limits::default())
+    }
+
+    // ---- accessors ----
+
+    #[must_use]
+    pub const fn size(&self) -> Size {
+        self.size
+    }
+
+    #[must_use]
+    pub const fn cursor(&self) -> Cursor {
+        self.cursor
+    }
+
+    #[must_use]
+    pub const fn modes(&self) -> ModeFlags {
+        self.modes
+    }
+
+    #[must_use]
+    pub fn title(&self) -> &str {
+        &self.title
+    }
+
+    #[must_use]
+    pub const fn seq(&self) -> u64 {
+        self.seq
+    }
+
+    #[must_use]
+    pub const fn scrollback(&self) -> &Scrollback {
+        &self.scrollback
+    }
+
+    #[must_use]
+    pub const fn damage(&self) -> &Damage {
+        &self.damage
+    }
+
+    /// Counts of escape sequences recognised but not implemented.
+    ///
+    /// Exposed rather than hidden so `artm debug grid` can report what a pane
+    /// needed that we do not yet do — a to-do list written by real workloads
+    /// rather than guesswork.
+    #[must_use]
+    pub const fn unhandled(&self) -> &Unhandled {
+        &self.unhandled
+    }
+
+    #[must_use]
+    pub fn row(&self, idx: i64) -> Option<&Row> {
+        if idx < 0 {
+            return None;
+        }
+        self.rows.get(usize::try_from(idx).ok()?)
+    }
+
+    /// Text of one line, where negative indices reach into scrollback.
+    #[must_use]
+    pub fn line_text(&self, idx: i64) -> Option<String> {
+        let lookup = |i: u32| self.arena.get(i).map(ToOwned::to_owned);
+        if idx >= 0 {
+            let row = self.rows.get(usize::try_from(idx).ok()?)?;
+            Some(row.text(lookup))
+        } else {
+            let back = usize::try_from(-idx - 1).ok()?;
+            let sr = self.scrollback.row_from_end(back)?;
+            Some(sr.to_row(self.size.cols).text(lookup))
+        }
+    }
+
+    /// The rendered text of a region, newline separated.
+    ///
+    /// This is what the agentic layer's classifiers read. They match on rendered
+    /// text rather than raw bytes so spinner redraws and ANSI noise do not defeat
+    /// them.
+    #[must_use]
+    pub fn text_region(&self, r: Region) -> String {
+        let mut out = String::new();
+        for idx in r.top..r.bot {
+            if let Some(line) = self.line_text(idx) {
+                out.push_str(&line);
+            }
+            if idx + 1 < r.bot {
+                out.push('\n');
+            }
+        }
+        out
+    }
+
+    /// The last `n` lines of the viewport plus scrollback, oldest first.
+    ///
+    /// Trailing blank lines are skipped so "the tail" means the tail of the
+    /// *content*, not of the geometry — which matters because a prompt sitting at
+    /// row 3 of a 50-row pane is still the last thing on screen.
+    #[must_use]
+    pub fn tail_lines(&self, n: usize) -> Vec<String> {
+        let last = (0..i64::from(self.size.rows))
+            .rev()
+            .find(|&i| self.line_text(i).is_some_and(|l| !l.trim().is_empty()));
+        let end = last.map_or(0, |i| i + 1);
+        let start =
+            end - i64::try_from(n).unwrap_or(i64::MAX).min(end + self.scrollback.len() as i64);
+        (start..end).filter_map(|i| self.line_text(i)).collect()
+    }
+
+    // ---- feeding ----
+
+    /// Parse `bytes` and mutate the grid.
+    ///
+    /// The parser is moved out for the duration so the performer can hold `&mut
+    /// self`. It is put back before returning, so escape-sequence state survives
+    /// across calls — which it must, since a sequence can straddle a read
+    /// boundary.
+    pub fn feed(&mut self, bytes: &[u8]) {
+        let mut parser = std::mem::take(&mut self.parser);
+        let mut perform = GridPerform::new(self);
+        parser.advance(&mut perform, bytes);
+        self.parser = parser;
+    }
+
+    // ---- mutation primitives, used by the performer ----
+
+    pub(crate) fn pen_mut(&mut self) -> &mut Cell {
+        &mut self.pen
+    }
+
+    /// The current SGR state, exposed for `artm debug grid`.
+    #[must_use]
+    pub const fn pen(&self) -> Cell {
+        self.pen
+    }
+
+    pub(crate) fn unhandled_mut(&mut self) -> &mut Unhandled {
+        &mut self.unhandled
+    }
+
+    /// A cell for erasing: blank glyph carrying the current background, as real
+    /// terminals do, but no other attributes.
+    pub(crate) fn erase_cell(&self) -> Cell {
+        Cell { text: CellText::BLANK, bg: self.pen.bg, ..Cell::BLANK }
+    }
+
+    pub(crate) fn set_title(&mut self, t: String) {
+        if self.title != t {
+            self.title = t;
+            self.damage.title_changed = true;
+        }
+    }
+
+    pub(crate) fn bell(&mut self) {
+        self.damage.bell = true;
+    }
+
+    pub(crate) fn set_mode(&mut self, m: ModeFlags, on: bool) {
+        let next = if on { self.modes | m } else { self.modes & !m };
+        if next != self.modes {
+            self.modes = next;
+            self.damage.modes_changed = true;
+        }
+    }
+
+    pub(crate) fn set_cursor_shape(&mut self, shape: crate::delta::CursorShape) {
+        if self.cursor.shape != shape {
+            self.cursor.shape = shape;
+            self.damage.cursor_moved = true;
+        }
+    }
+
+    pub(crate) fn set_cursor_visible(&mut self, visible: bool) {
+        if self.cursor.visible != visible {
+            self.cursor.visible = visible;
+            self.damage.cursor_moved = true;
+        }
+    }
+
+    /// Move the cursor, clamped to the grid, cancelling any deferred wrap.
+    pub(crate) fn move_to(&mut self, col: u16, row: u16) {
+        let col = col.min(self.size.cols.saturating_sub(1));
+        let row = row.min(self.size.rows.saturating_sub(1));
+        if self.cursor.pos != Pos::new(col, row) {
+            self.damage.cursor_moved = true;
+        }
+        self.cursor.pos = Pos::new(col, row);
+        self.pending_wrap = false;
+    }
+
+    pub(crate) fn move_col(&mut self, col: u16) {
+        let row = self.cursor.pos.row;
+        self.move_to(col, row);
+    }
+
+    pub(crate) fn move_row(&mut self, row: u16) {
+        let col = self.cursor.pos.col;
+        self.move_to(col, row);
+    }
+
+    pub(crate) fn move_by(&mut self, dcol: i32, drow: i32) {
+        let col = i64::from(self.cursor.pos.col) + i64::from(dcol);
+        let row = i64::from(self.cursor.pos.row) + i64::from(drow);
+        let col = col.clamp(0, i64::from(self.size.cols.saturating_sub(1)));
+        let row = row.clamp(0, i64::from(self.size.rows.saturating_sub(1)));
+        // Both are clamped into u16 range above.
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        self.move_to(col as u16, row as u16);
+    }
+
+    pub(crate) fn save_cursor(&mut self) {
+        self.saved = Some(SavedCursor {
+            cursor: self.cursor,
+            pen: self.pen,
+            origin: self.modes.contains(ModeFlags::ORIGIN),
+        });
+    }
+
+    pub(crate) fn restore_cursor(&mut self) {
+        if let Some(s) = self.saved {
+            self.pen = s.pen;
+            self.set_mode(ModeFlags::ORIGIN, s.origin);
+            self.move_to(s.cursor.pos.col, s.cursor.pos.row);
+            self.cursor.shape = s.cursor.shape;
+        }
+    }
+
+    pub(crate) fn set_scroll_region(&mut self, top: u16, bot: u16) {
+        let bot = bot.min(self.size.rows);
+        if top + 1 < bot {
+            self.scroll_top = top;
+            self.scroll_bot = bot;
+        } else {
+            self.scroll_top = 0;
+            self.scroll_bot = self.size.rows;
+        }
+        self.move_to(0, self.scroll_top);
+    }
+
+    /// The active DECSTBM region as `(top_inclusive, bot_exclusive)`.
+    #[must_use]
+    pub const fn scroll_region(&self) -> (u16, u16) {
+        (self.scroll_top, self.scroll_bot)
+    }
+
+    /// Print one character at the cursor, handling width and deferred wrap.
+    pub(crate) fn print(&mut self, c: char) {
+        let width = c.width().unwrap_or(0);
+
+        if width == 0 {
+            self.combine(c);
+            return;
+        }
+
+        if self.pending_wrap && self.modes.contains(ModeFlags::AUTOWRAP) {
+            self.pending_wrap = false;
+            self.cursor.pos.col = 0;
+            self.line_feed();
+        }
+
+        // A double-width glyph will not fit against the right margin: wrap first.
+        if width == 2 && self.cursor.pos.col + 1 >= self.size.cols {
+            if self.modes.contains(ModeFlags::AUTOWRAP) {
+                self.cursor.pos.col = 0;
+                self.line_feed();
+            } else {
+                return;
+            }
+        }
+
+        let row_idx = self.cursor.pos.row;
+        let col = self.cursor.pos.col;
+        let mut cell = self.pen;
+        cell.text = CellText::from_char(c);
+        if width == 2 {
+            cell.attrs |= Attrs::WIDE;
+        }
+
+        let cols = self.size.cols;
+        if let Some(row) = self.rows.get_mut(row_idx as usize) {
+            row.set(col, cell);
+            if width == 2 {
+                let spacer = Cell { text: CellText::SPACER, ..self.pen };
+                row.set(col + 1, spacer);
+            }
+        }
+
+        // u16 arithmetic is safe: width is 1 or 2 and col < cols <= u16::MAX.
+        let advance = u16::try_from(width).unwrap_or(1);
+        let next = col.saturating_add(advance);
+        if next >= cols {
+            // Sit on the last column and defer the wrap.
+            self.cursor.pos.col = cols.saturating_sub(1);
+            self.pending_wrap = true;
+        } else {
+            self.cursor.pos.col = next;
+        }
+        self.damage.cursor_moved = true;
+    }
+
+    /// Attach a zero-width character to the cell before the cursor.
+    fn combine(&mut self, c: char) {
+        let Some((row_idx, col)) = self.prev_cell() else { return };
+        let lookup = {
+            let Some(row) = self.rows.get(row_idx as usize) else { return };
+            let Some(base) = row.get(col) else { return };
+            base
+        };
+        let mut existing = match lookup.text.intern_index() {
+            Some(i) => self.arena.get(i).unwrap_or_default().to_owned(),
+            None => lookup.text.as_char().map(String::from).unwrap_or_default(),
+        };
+        existing.push(c);
+        // If the arena is full we drop the mark rather than corrupt the cell.
+        let Some(idx) = self.arena.intern(&existing) else {
+            self.unhandled.arena_full += 1;
+            return;
+        };
+        if let Some(row) = self.rows.get_mut(row_idx as usize) {
+            let mut cell = lookup;
+            cell.text = CellText::interned(idx);
+            row.set(col, cell);
+        }
+    }
+
+    /// Position of the cell a combining mark should attach to.
+    fn prev_cell(&self) -> Option<(u16, u16)> {
+        let row_idx = self.cursor.pos.row;
+        let row = self.rows.get(row_idx as usize)?;
+        // With a deferred wrap the cursor still sits on the glyph it wrote.
+        let col = if self.pending_wrap {
+            self.cursor.pos.col
+        } else {
+            self.cursor.pos.col.checked_sub(1)?
+        };
+        // Step back over the right half of a wide glyph.
+        if row.get(col).is_some_and(|c| c.text.is_spacer()) {
+            Some((row_idx, col.checked_sub(1)?))
+        } else {
+            Some((row_idx, col))
+        }
+    }
+
+    /// Move down one line, scrolling the region if already at its bottom.
+    pub(crate) fn line_feed(&mut self) {
+        self.pending_wrap = false;
+        if self.cursor.pos.row + 1 >= self.scroll_bot {
+            if self.cursor.pos.row < self.scroll_bot {
+                self.scroll_up(1);
+            } else if self.cursor.pos.row + 1 < self.size.rows {
+                self.cursor.pos.row += 1;
+            }
+        } else {
+            self.cursor.pos.row += 1;
+        }
+        self.damage.cursor_moved = true;
+    }
+
+    /// Move up one line, scrolling the region down if at its top. CSI RI.
+    pub(crate) fn reverse_index(&mut self) {
+        self.pending_wrap = false;
+        if self.cursor.pos.row <= self.scroll_top {
+            self.scroll_down(1);
+        } else {
+            self.cursor.pos.row -= 1;
+        }
+        self.damage.cursor_moved = true;
+    }
+
+    pub(crate) fn carriage_return(&mut self) {
+        self.pending_wrap = false;
+        if self.cursor.pos.col != 0 {
+            self.cursor.pos.col = 0;
+            self.damage.cursor_moved = true;
+        }
+    }
+
+    pub(crate) fn backspace(&mut self) {
+        self.pending_wrap = false;
+        if self.cursor.pos.col > 0 {
+            self.cursor.pos.col -= 1;
+            self.damage.cursor_moved = true;
+        }
+    }
+
+    /// Advance to the next multiple-of-8 tab stop.
+    pub(crate) fn tab(&mut self) {
+        let next = (self.cursor.pos.col / 8 + 1) * 8;
+        self.move_col(next.min(self.size.cols.saturating_sub(1)));
+    }
+
+    /// Scroll the region up by `n`, pushing lines into scrollback when the region
+    /// starts at the top of a non-alternate screen.
+    pub(crate) fn scroll_up(&mut self, n: u16) {
+        let top = self.scroll_top as usize;
+        let bot = (self.scroll_bot as usize).min(self.rows.len());
+        if top >= bot {
+            return;
+        }
+        let n = (n as usize).min(bot - top);
+        if n == 0 {
+            return;
+        }
+        let archive = self.scroll_top == 0 && !self.modes.contains(ModeFlags::ALT_SCREEN);
+        if archive {
+            for i in top..top + n {
+                let row = self.rows[i].clone();
+                self.scrollback.push(&row);
+            }
+        }
+        self.rows[top..bot].rotate_left(n);
+        let blank = self.erase_cell();
+        for row in &mut self.rows[bot - n..bot] {
+            row.clear(blank);
+        }
+        // `n` is bounded by the region height, so the cast cannot lose data.
+        self.damage.scroll(self.scroll_top, self.scroll_bot, i32::try_from(n).unwrap_or(i32::MAX));
+    }
+
+    /// Scroll the region down by `n`. Never archives: these lines are not leaving
+    /// the screen upward.
+    pub(crate) fn scroll_down(&mut self, n: u16) {
+        let top = self.scroll_top as usize;
+        let bot = (self.scroll_bot as usize).min(self.rows.len());
+        if top >= bot {
+            return;
+        }
+        let n = (n as usize).min(bot - top);
+        if n == 0 {
+            return;
+        }
+        self.rows[top..bot].rotate_right(n);
+        let blank = self.erase_cell();
+        for row in &mut self.rows[top..top + n] {
+            row.clear(blank);
+        }
+        self.damage.scroll(self.scroll_top, self.scroll_bot, -i32::try_from(n).unwrap_or(i32::MAX));
+    }
+
+    pub(crate) fn erase_in_line(&mut self, mode: u16) {
+        let blank = self.erase_cell();
+        let col = self.cursor.pos.col;
+        let cols = self.size.cols;
+        let Some(row) = self.rows.get_mut(self.cursor.pos.row as usize) else { return };
+        match mode {
+            0 => row.fill(col, cols, blank),
+            1 => row.fill(0, col.saturating_add(1), blank),
+            2 => row.fill(0, cols, blank),
+            _ => {}
+        }
+    }
+
+    pub(crate) fn erase_in_display(&mut self, mode: u16) {
+        let blank = self.erase_cell();
+        let cols = self.size.cols;
+        let cur_row = self.cursor.pos.row;
+        let cur_col = self.cursor.pos.col;
+        match mode {
+            // Cursor to end of screen.
+            0 => {
+                if let Some(row) = self.rows.get_mut(cur_row as usize) {
+                    row.fill(cur_col, cols, blank);
+                }
+                for row in self.rows.iter_mut().skip(cur_row as usize + 1) {
+                    row.clear(blank);
+                }
+            }
+            // Start of screen to cursor.
+            1 => {
+                for row in self.rows.iter_mut().take(cur_row as usize) {
+                    row.clear(blank);
+                }
+                if let Some(row) = self.rows.get_mut(cur_row as usize) {
+                    row.fill(0, cur_col.saturating_add(1), blank);
+                }
+            }
+            // Whole screen. Mode 3 also clears scrollback.
+            2 | 3 => {
+                for row in &mut self.rows {
+                    row.clear(blank);
+                }
+                if mode == 3 {
+                    self.scrollback.clear();
+                }
+                self.damage.cleared = true;
+            }
+            _ => {}
+        }
+    }
+
+    pub(crate) fn insert_lines(&mut self, n: u16) {
+        let row = self.cursor.pos.row;
+        if row < self.scroll_top || row >= self.scroll_bot {
+            return;
+        }
+        // Scrolling down within [cursor, scroll_bot) is how IL is defined.
+        let saved = self.scroll_top;
+        self.scroll_top = row;
+        self.scroll_down(n);
+        self.scroll_top = saved;
+    }
+
+    pub(crate) fn delete_lines(&mut self, n: u16) {
+        let row = self.cursor.pos.row;
+        if row < self.scroll_top || row >= self.scroll_bot {
+            return;
+        }
+        let saved = self.scroll_top;
+        self.scroll_top = row;
+        self.scroll_up(n);
+        self.scroll_top = saved;
+    }
+
+    pub(crate) fn insert_cells(&mut self, n: u16) {
+        let blank = self.erase_cell();
+        let col = self.cursor.pos.col;
+        if let Some(row) = self.rows.get_mut(self.cursor.pos.row as usize) {
+            row.insert_cells(col, n, blank);
+        }
+    }
+
+    pub(crate) fn delete_cells(&mut self, n: u16) {
+        let blank = self.erase_cell();
+        let col = self.cursor.pos.col;
+        if let Some(row) = self.rows.get_mut(self.cursor.pos.row as usize) {
+            row.delete_cells(col, n, blank);
+        }
+    }
+
+    /// Overwrite `n` cells with blanks without moving the cursor. CSI ECH.
+    pub(crate) fn erase_cells(&mut self, n: u16) {
+        let blank = self.erase_cell();
+        let col = self.cursor.pos.col;
+        if let Some(row) = self.rows.get_mut(self.cursor.pos.row as usize) {
+            row.fill(col, col.saturating_add(n), blank);
+        }
+    }
+
+    /// Full reset. RIS.
+    pub(crate) fn reset(&mut self) {
+        let blank = Cell::BLANK;
+        for row in &mut self.rows {
+            row.clear(blank);
+        }
+        self.cursor = Cursor::default();
+        self.saved = None;
+        self.pen = Cell::BLANK;
+        self.scroll_top = 0;
+        self.scroll_bot = self.size.rows;
+        self.modes = ModeFlags::initial();
+        self.arena.clear();
+        self.pending_wrap = false;
+        self.damage.cleared = true;
+        self.damage.modes_changed = true;
+        self.damage.cursor_moved = true;
+    }
+
+    // ---- resize ----
+
+    /// Resize, clamping the cursor and the scroll region.
+    ///
+    /// Returns `Unsupported` for [`Reflow::Rewrap`] rather than silently doing
+    /// something else.
+    pub fn resize(&mut self, size: Size, policy: Reflow) -> Result<()> {
+        if policy == Reflow::Rewrap {
+            return Err(Error::Unsupported("Reflow::Rewrap is not implemented".into()));
+        }
+        let size = Size::new(size.cols.max(1), size.rows.max(1));
+        if size == self.size {
+            return Ok(());
+        }
+
+        for row in &mut self.rows {
+            row.resize(size.cols);
+        }
+        if size.rows < self.size.rows {
+            // Shrink from the bottom; rows below the fold are discarded under the
+            // Truncate policy.
+            self.rows.truncate(size.rows as usize);
+        } else {
+            for _ in self.size.rows..size.rows {
+                self.rows.push(Row::new(size.cols));
+            }
+        }
+
+        self.size = size;
+        self.scroll_top = self.scroll_top.min(size.rows.saturating_sub(1));
+        self.scroll_bot = size.rows;
+        self.cursor.pos.col = self.cursor.pos.col.min(size.cols.saturating_sub(1));
+        self.cursor.pos.row = self.cursor.pos.row.min(size.rows.saturating_sub(1));
+        self.pending_wrap = false;
+        self.damage.resized = true;
+        Ok(())
+    }
+
+    // ---- deltas ----
+
+    /// Drain accumulated damage into a delta and bump the sequence number.
+    ///
+    /// Returns an empty delta when nothing changed, which is the common case on a
+    /// frame tick with idle panes.
+    pub fn take_delta(&mut self) -> GridDelta {
+        let base_seq = self.seq;
+        let mut ops = Vec::new();
+
+        if self.damage.resized {
+            ops.push(GridOp::Resize(self.size));
+        }
+
+        if self.damage.needs_full_repaint() {
+            ops.push(GridOp::ClearAll);
+            for (i, row) in self.rows.iter().enumerate() {
+                let trimmed = row.trimmed_len();
+                if trimmed > 0 {
+                    let Ok(r) = u16::try_from(i) else { break };
+                    ops.push(GridOp::Row { row: r, col: 0, runs: row.encode_runs(0, trimmed) });
+                }
+            }
+        } else {
+            if let Some(s) = self.damage.coalesced_scroll()
+                && s.n != 0
+            {
+                // The accumulated n is bounded by the number of line feeds in
+                // one batch; saturate rather than wrap if that is absurd.
+                let n = i16::try_from(s.n).unwrap_or(if s.n > 0 { i16::MAX } else { i16::MIN });
+                ops.push(GridOp::ScrollRegion { top: s.top, bot: s.bot, n });
+            }
+            for (i, row) in self.rows.iter().enumerate() {
+                if let Some((lo, hi)) = row.damage.span() {
+                    let Ok(r) = u16::try_from(i) else { break };
+                    ops.push(GridOp::Row { row: r, col: lo, runs: row.encode_runs(lo, hi) });
+                }
+            }
+        }
+
+        if self.damage.title_changed {
+            ops.push(GridOp::Title(self.title.clone()));
+        }
+        if self.damage.modes_changed {
+            ops.push(GridOp::Modes(self.modes));
+        }
+        if self.damage.cursor_moved || !ops.is_empty() {
+            ops.push(GridOp::Cursor(self.cursor));
+        }
+        if self.damage.bell {
+            ops.push(GridOp::Bell);
+        }
+
+        for row in &mut self.rows {
+            row.damage.reset();
+        }
+        self.damage.reset();
+        if !ops.is_empty() {
+            self.seq += 1;
+        }
+        GridDelta { base_seq, ops }
+    }
+
+    /// Apply a delta produced by another grid.
+    ///
+    /// Deliberately tolerant: an op naming a row outside this grid is clipped
+    /// rather than rejected, because a client may be a different size than the
+    /// delta's producer and degrading beats disconnecting.
+    pub fn apply(&mut self, delta: &GridDelta) -> Result<()> {
+        for op in &delta.ops {
+            match op {
+                GridOp::Resize(size) => self.resize(*size, Reflow::Truncate)?,
+                GridOp::ClearAll => {
+                    let blank = Cell::BLANK;
+                    for row in &mut self.rows {
+                        row.clear(blank);
+                    }
+                    self.damage.cleared = true;
+                }
+                GridOp::ScrollRegion { top, bot, n } => {
+                    let (saved_top, saved_bot) = (self.scroll_top, self.scroll_bot);
+                    self.scroll_top = *top;
+                    self.scroll_bot = (*bot).min(self.size.rows);
+                    if *n > 0 {
+                        self.scroll_up(u16::try_from(*n).unwrap_or(u16::MAX));
+                    } else {
+                        self.scroll_down(u16::try_from(-i32::from(*n)).unwrap_or(u16::MAX));
+                    }
+                    self.scroll_top = saved_top;
+                    self.scroll_bot = saved_bot;
+                }
+                GridOp::Row { row, col, runs } => {
+                    if let Some(r) = self.rows.get_mut(*row as usize) {
+                        r.apply_runs(*col, runs);
+                    }
+                }
+                GridOp::Cursor(c) => {
+                    self.cursor = *c;
+                    self.cursor.pos.col = self.cursor.pos.col.min(self.size.cols.saturating_sub(1));
+                    self.cursor.pos.row = self.cursor.pos.row.min(self.size.rows.saturating_sub(1));
+                    self.damage.cursor_moved = true;
+                }
+                GridOp::Modes(m) => {
+                    self.modes = *m;
+                    self.damage.modes_changed = true;
+                }
+                GridOp::Title(t) => self.set_title(t.clone()),
+                GridOp::Bell => self.damage.bell = true,
+            }
+        }
+        self.seq = delta.base_seq + 1;
+        Ok(())
+    }
+
+    // ---- snapshots ----
+
+    /// A complete, self-contained picture of `region`.
+    ///
+    /// Clamped to the viewport: scrollback is fetched with explicit requests, not
+    /// smuggled into a snapshot, so attach cost stays bounded.
+    #[must_use]
+    pub fn snapshot(&self, region: Region) -> Snapshot {
+        let top = region.top.max(0);
+        let bot = region.bot.min(i64::from(self.size.rows));
+        let rows = (top..bot)
+            .filter_map(|i| self.rows.get(usize::try_from(i).ok()?))
+            .map(|row| SnapshotRow {
+                runs: row.encode_runs(0, row.trimmed_len()),
+                wrapped: row.wrapped,
+            })
+            .collect();
+        Snapshot {
+            size: self.size,
+            region: Region { top, bot, left: 0, right: self.size.cols },
+            rows,
+            cursor: self.cursor,
+            modes: self.modes,
+            title: self.title.clone(),
+            dropped: self.scrollback.dropped(),
+            seq: self.seq,
+        }
+    }
+
+    /// Replace this grid's state with a snapshot's.
+    ///
+    /// This is the resync path: when deltas have been dropped under backpressure,
+    /// the client stops trying to catch up and takes the authoritative picture.
+    pub fn restore(&mut self, snap: &Snapshot) -> Result<()> {
+        self.resize(snap.size, Reflow::Truncate)?;
+        let blank = Cell::BLANK;
+        for row in &mut self.rows {
+            row.clear(blank);
+        }
+        let start = usize::try_from(snap.region.top.max(0)).unwrap_or(0);
+        for (i, srow) in snap.rows.iter().enumerate() {
+            if let Some(row) = self.rows.get_mut(start + i) {
+                row.apply_runs(0, &srow.runs);
+                row.wrapped = srow.wrapped;
+            }
+        }
+        self.cursor = snap.cursor;
+        self.modes = snap.modes;
+        self.title = snap.title.clone();
+        self.seq = snap.seq;
+        self.damage.cleared = true;
+        Ok(())
+    }
+
+    /// Byte cost of the viewport plus scrollback plus arena, for `artm ls --mem`.
+    #[must_use]
+    pub fn memory_bytes(&self) -> usize {
+        self.size.area() * std::mem::size_of::<Cell>()
+            + self.scrollback.bytes()
+            + self.arena.bytes()
+            + self.title.len()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn grid(cols: u16, rows: u16) -> Grid {
+        Grid::with_size(Size::new(cols, rows))
+    }
+
+    /// Dump of everything a client must agree with the daemon about.
+    fn observable(g: &Grid) -> (Snapshot, Cursor, String, ModeFlags) {
+        (g.snapshot(Region::viewport(g.size())), g.cursor(), g.title().to_owned(), g.modes())
+    }
+
+    #[test]
+    fn prints_text_and_wraps_lines() {
+        let mut g = grid(20, 5);
+        g.feed(b"hi\r\nthere");
+        assert_eq!(g.line_text(0).unwrap(), "hi");
+        assert_eq!(g.line_text(1).unwrap(), "there");
+    }
+
+    /// The test the whole rendering architecture rests on.
+    #[test]
+    fn delta_roundtrip_makes_two_grids_identical() {
+        let mut a = grid(40, 10);
+        let mut b = grid(40, 10);
+        a.feed(b"hi\r\nthere\x1b[31m!");
+        let delta = a.take_delta();
+        assert!(!delta.is_empty());
+        b.apply(&delta).unwrap();
+        assert_eq!(observable(&a), observable(&b), "grids diverged after a delta");
+    }
+
+    #[test]
+    fn delta_roundtrip_survives_many_batches() {
+        let mut a = grid(40, 10);
+        let mut b = grid(40, 10);
+        let feeds: [&[u8]; 6] = [
+            b"line one\r\n",
+            b"\x1b[1;34mbold blue\x1b[0m\r\n",
+            b"\x1b[2J\x1b[H cleared ",
+            b"\x1b[5;10Hpositioned",
+            b"\x1b]0;my title\x07",
+            b"tail\r\n",
+        ];
+        for f in feeds {
+            a.feed(f);
+            let d = a.take_delta();
+            b.apply(&d).unwrap();
+            assert_eq!(observable(&a), observable(&b), "diverged after {f:?}");
+        }
+    }
+
+    /// The flood case: streaming lines must produce one scroll op, not a repaint.
+    #[test]
+    fn streaming_output_emits_one_scroll_region_op() {
+        let mut g = grid(40, 10);
+        g.take_delta();
+        let mut payload = Vec::new();
+        for i in 0..200 {
+            payload.extend_from_slice(format!("line {i}\r\n").as_bytes());
+        }
+        g.feed(&payload);
+        let delta = g.take_delta();
+
+        let scrolls: Vec<_> = delta
+            .ops
+            .iter()
+            .filter_map(|op| match op {
+                GridOp::ScrollRegion { n, .. } => Some(*n),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(scrolls.len(), 1, "200 line feeds must coalesce into one scroll op");
+        assert!(!delta.ops.iter().any(|op| matches!(op, GridOp::ClearAll)), "no full repaint");
+        // Only the ten visible rows need patching, not two hundred.
+        let row_ops = delta.ops.iter().filter(|op| matches!(op, GridOp::Row { .. })).count();
+        assert!(row_ops <= 10, "expected <= 10 row patches, got {row_ops}");
+    }
+
+    #[test]
+    fn scroll_delta_roundtrips_to_the_same_content() {
+        let mut a = grid(20, 5);
+        let mut b = grid(20, 5);
+        a.take_delta();
+        a.feed(b"a\r\nb\r\nc\r\nd\r\ne\r\nf\r\ng\r\n");
+        let d = a.take_delta();
+        b.apply(&d).unwrap();
+        assert_eq!(observable(&a), observable(&b), "scrolled grids must match");
+        // The first lines have left the viewport into scrollback.
+        assert!(a.scrollback().len() >= 2);
+    }
+
+    #[test]
+    fn scrolled_lines_land_in_scrollback_and_are_readable() {
+        let mut g = grid(20, 3);
+        g.feed(b"one\r\ntwo\r\nthree\r\nfour\r\n");
+        assert_eq!(g.line_text(-1).unwrap(), "two", "-1 is the newest scrolled-out line");
+        assert_eq!(g.line_text(-2).unwrap(), "one");
+    }
+
+    #[test]
+    fn single_character_edit_patches_a_single_cell() {
+        let mut g = grid(80, 24);
+        g.feed(b"hello world");
+        g.take_delta();
+        g.feed(b"\x1b[1;1HH");
+        let d = g.take_delta();
+        let rows: Vec<_> = d
+            .ops
+            .iter()
+            .filter_map(|op| match op {
+                GridOp::Row { row, col, runs } => Some((*row, *col, runs.len())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(rows.len(), 1, "one edit, one row op");
+        assert_eq!(rows[0].0, 0);
+        let cells = rows[0].2;
+        assert!(cells <= 2, "expected a tiny patch, got {cells} runs");
+    }
+
+    #[test]
+    fn sgr_colors_and_attributes_are_recorded() {
+        let mut g = grid(20, 3);
+        g.feed(b"\x1b[1;31;44mX\x1b[0mY");
+        let row = g.row(0).unwrap();
+        let x = row.get(0).unwrap();
+        assert!(x.attrs.contains(Attrs::BOLD));
+        assert_eq!(x.fg, crate::cell::Color::indexed(1));
+        assert_eq!(x.bg, crate::cell::Color::indexed(4));
+        let y = row.get(1).unwrap();
+        assert!(!y.attrs.contains(Attrs::BOLD), "SGR 0 must reset");
+        assert!(y.fg.is_default());
+    }
+
+    #[test]
+    fn truecolor_sgr_is_parsed_in_both_forms() {
+        let mut g = grid(10, 2);
+        g.feed(b"\x1b[38;2;10;20;30mA");
+        assert_eq!(g.row(0).unwrap().get(0).unwrap().fg, crate::cell::Color::rgb(10, 20, 30));
+        let mut h = grid(10, 2);
+        h.feed(b"\x1b[38:2::40:50:60mB");
+        assert_eq!(h.row(0).unwrap().get(0).unwrap().fg, crate::cell::Color::rgb(40, 50, 60));
+    }
+
+    #[test]
+    fn wide_glyph_occupies_two_cells_with_a_spacer() {
+        let mut g = grid(10, 2);
+        g.feed("\u{4F60}\u{597D}".as_bytes());
+        let row = g.row(0).unwrap();
+        assert!(row.get(0).unwrap().attrs.contains(Attrs::WIDE));
+        assert!(row.get(1).unwrap().text.is_spacer());
+        assert!(row.get(2).unwrap().attrs.contains(Attrs::WIDE));
+        assert_eq!(g.line_text(0).unwrap(), "\u{4F60}\u{597D}", "spacers are skipped in text");
+    }
+
+    #[test]
+    fn combining_mark_attaches_to_the_preceding_cell() {
+        let mut g = grid(10, 2);
+        g.feed("e\u{301}x".as_bytes());
+        assert_eq!(g.line_text(0).unwrap(), "e\u{301}x");
+        assert!(g.row(0).unwrap().get(0).unwrap().text.is_interned());
+    }
+
+    #[test]
+    fn deferred_wrap_does_not_scroll_until_the_next_glyph() {
+        let mut g = grid(4, 3);
+        g.feed(b"abcd");
+        assert_eq!(g.cursor().pos.row, 0, "writing exactly to the margin must not wrap yet");
+        g.feed(b"e");
+        assert_eq!(g.cursor().pos.row, 1, "the next glyph performs the wrap");
+        assert_eq!(g.line_text(0).unwrap(), "abcd");
+        assert_eq!(g.line_text(1).unwrap(), "e");
+    }
+
+    #[test]
+    fn autowrap_off_overwrites_the_last_column() {
+        let mut g = grid(4, 3);
+        g.feed(b"\x1b[?7l");
+        g.feed(b"abcdefg");
+        assert_eq!(g.cursor().pos.row, 0);
+        assert_eq!(g.line_text(0).unwrap(), "abcg", "last column is overwritten in place");
+    }
+
+    #[test]
+    fn cursor_positioning_and_erase_work() {
+        let mut g = grid(10, 4);
+        g.feed(b"aaaa\r\nbbbb\r\ncccc");
+        g.feed(b"\x1b[2;2H");
+        assert_eq!(g.cursor().pos, Pos::new(1, 1), "CUP is 1-based");
+        g.feed(b"\x1b[K");
+        assert_eq!(g.line_text(1).unwrap(), "b", "EL 0 erases to end of line");
+        g.feed(b"\x1b[2J");
+        assert_eq!(g.line_text(0).unwrap(), "", "ED 2 clears the screen");
+    }
+
+    #[test]
+    fn scroll_region_confines_line_feeds() {
+        let mut g = grid(10, 6);
+        g.feed(b"\x1b[2;4r");
+        assert_eq!(g.scroll_region(), (1, 4));
+        g.feed(b"\x1b[2;1Hx\r\ny\r\nz\r\nw");
+        // Row 0 and rows 4..6 are outside the region and must be untouched.
+        assert_eq!(g.line_text(0).unwrap(), "");
+        assert_eq!(g.line_text(4).unwrap(), "");
+    }
+
+    #[test]
+    fn save_and_restore_cursor_roundtrip() {
+        let mut g = grid(20, 5);
+        g.feed(b"\x1b[3;7H\x1b7\x1b[1;1H\x1b8");
+        assert_eq!(g.cursor().pos, Pos::new(6, 2), "DECRC returns to the saved position");
+    }
+
+    #[test]
+    fn title_is_taken_from_osc_zero_and_two() {
+        let mut g = grid(10, 2);
+        g.feed(b"\x1b]0;first\x07");
+        assert_eq!(g.title(), "first");
+        g.feed(b"\x1b]2;second\x1b\\");
+        assert_eq!(g.title(), "second");
+    }
+
+    #[test]
+    fn modes_are_tracked_and_reported_in_deltas() {
+        let mut g = grid(10, 3);
+        g.take_delta();
+        g.feed(b"\x1b[?1049h\x1b[?2004h");
+        assert!(g.modes().contains(ModeFlags::ALT_SCREEN));
+        assert!(g.modes().contains(ModeFlags::BRACKETED_PASTE));
+        let d = g.take_delta();
+        assert!(d.ops.iter().any(|op| matches!(op, GridOp::Modes(_))));
+    }
+
+    #[test]
+    fn bell_is_reported_once_per_batch() {
+        let mut g = grid(10, 2);
+        g.take_delta();
+        g.feed(b"\x07\x07");
+        let d = g.take_delta();
+        assert_eq!(d.ops.iter().filter(|op| matches!(op, GridOp::Bell)).count(), 1);
+    }
+
+    #[test]
+    fn an_idle_grid_produces_an_empty_delta() {
+        let mut g = grid(20, 5);
+        g.feed(b"something");
+        g.take_delta();
+        let d = g.take_delta();
+        assert!(d.is_empty(), "no changes must mean no ops on a frame tick");
+    }
+
+    #[test]
+    fn snapshot_restore_reproduces_the_grid() {
+        let mut a = grid(30, 8);
+        a.feed(b"\x1b[33mhello\x1b[0m\r\nworld\x1b]0;t\x07");
+        let snap = a.snapshot(Region::viewport(a.size()));
+        let mut b = grid(10, 2);
+        b.restore(&snap).unwrap();
+        assert_eq!(observable(&a), observable(&b), "restore must reproduce the source");
+    }
+
+    #[test]
+    fn resize_truncates_and_clamps_the_cursor() {
+        let mut g = grid(20, 6);
+        g.feed(b"0123456789abcdefghij\r\nsecond\r\nthird");
+        g.feed(b"\x1b[6;20H");
+        g.resize(Size::new(10, 3), Reflow::Truncate).unwrap();
+        assert_eq!(g.size(), Size::new(10, 3));
+        assert_eq!(g.line_text(0).unwrap(), "0123456789", "truncated, not rewrapped");
+        assert!(g.cursor().pos.col < 10 && g.cursor().pos.row < 3, "cursor clamped");
+    }
+
+    #[test]
+    fn rewrap_is_refused_rather_than_approximated() {
+        let mut g = grid(20, 5);
+        let err = g.resize(Size::new(10, 5), Reflow::Rewrap).unwrap_err();
+        assert!(matches!(err, Error::Unsupported(_)));
+        assert_eq!(g.size(), Size::new(20, 5), "a refused resize changes nothing");
+    }
+
+    #[test]
+    fn insert_and_delete_lines_respect_the_region() {
+        let mut g = grid(10, 5);
+        g.feed(b"a\r\nb\r\nc\r\nd\r\ne");
+        g.feed(b"\x1b[2;1H\x1b[L");
+        assert_eq!(g.line_text(1).unwrap(), "", "IL opens a blank line");
+        assert_eq!(g.line_text(2).unwrap(), "b", "and pushes the rest down");
+        g.feed(b"\x1b[2;1H\x1b[M");
+        assert_eq!(g.line_text(1).unwrap(), "b", "DL pulls it back");
+    }
+
+    #[test]
+    fn unhandled_sequences_are_counted_not_fatal() {
+        let mut g = grid(10, 3);
+        // A DCS string and a deliberately silly CSI.
+        g.feed(b"\x1bP1$r0m\x1b\\\x1b[9999Z");
+        assert!(g.unhandled().total() > 0, "unknown sequences should be counted");
+        assert_eq!(g.line_text(0).unwrap(), "", "and must not corrupt the grid");
+    }
+
+    #[test]
+    fn escape_sequence_split_across_feeds_is_still_parsed() {
+        let mut g = grid(10, 3);
+        g.feed(b"\x1b[3");
+        g.feed(b"1mZ");
+        assert_eq!(g.row(0).unwrap().get(0).unwrap().fg, crate::cell::Color::indexed(1));
+    }
+
+    #[test]
+    fn tail_lines_returns_content_not_geometry() {
+        let mut g = grid(20, 30);
+        g.feed(b"alpha\r\nbeta\r\ngamma\r\n");
+        let tail = g.tail_lines(2);
+        assert_eq!(tail, vec!["beta".to_owned(), "gamma".to_owned()]);
+    }
+
+    #[test]
+    fn text_region_joins_lines_with_newlines() {
+        let mut g = grid(20, 5);
+        g.feed(b"one\r\ntwo\r\n");
+        let t = g.text_region(Region { top: 0, bot: 2, left: 0, right: 20 });
+        assert_eq!(t, "one\ntwo");
+    }
+
+    #[test]
+    fn memory_accounting_is_reported() {
+        let g = grid(200, 50);
+        let bytes = g.memory_bytes();
+        assert_eq!(bytes, 200 * 50 * 16, "a fresh 200x50 viewport is 160 KiB");
+    }
+
+    #[test]
+    fn a_one_column_grid_does_not_panic() {
+        let mut g = grid(1, 1);
+        g.feed(b"abc\r\ndef\x1b[2J\x1b[H\x1b[10;10H");
+        let _ = g.take_delta();
+        assert_eq!(g.size(), Size::new(1, 1));
+    }
+
+    #[test]
+    fn zero_size_is_clamped_to_one() {
+        let g = Grid::with_size(Size::new(0, 0));
+        assert_eq!(g.size(), Size::new(1, 1), "a zero grid would break every index");
+    }
+}

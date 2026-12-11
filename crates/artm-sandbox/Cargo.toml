@@ -1,0 +1,19 @@
+[package]
+name = "artm-sandbox"
+description = "Ephemeral per-run isolation: the bubblewrap argv builder and its backends"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords = ["sandbox", "bubblewrap", "bwrap", "isolation", "seccomp"]
+categories = ["os::linux-apis", "development-tools"]
+
+[lints]
+workspace = true
+
+[dependencies]
+artm-core.workspace = true
+serde = { workspace = true }
+tracing.workspace = true

@@ -1,0 +1,196 @@
+# artm-worktree — specification
+
+**Status: to-be.** The isolation an agent run gets to work in: a git worktree
+artm created, tracked, sampled and — only when a numbered rule permits it —
+removed. For what exists today, see [README.md](README.md).
+
+This crate was the surviving half of `artm-agent`, which was dissolved in commit
+`e4b8176` when artm became the harness rather than a driver of harnesses
+([ADR-0030](../../SPEC.md#adr-0030--artm-is-the-harness-not-a-driver-of-harnesses),
+[ADR-0035](../../SPEC.md#adr-0035--split-artm-agent-into-five-crates)). The parts
+that were about *guessing* what somebody else's agent CLI was doing — declarative
+harnesses, screen-scraping state detection, MCP injection — were deleted, not
+relocated. The parts that were about **what artm itself did to a repository**
+moved here unchanged, because they never depended on the old stance.
+
+## Scope and stance
+
+Two ideas run through everything here:
+
+1. **artm tracks only the worktrees it made.** A worktree carries an `Origin`,
+   and anything artm did not create is reported rather than managed. That is the
+   first half of [ADR-0009](#adr-0009--track-what-we-made-report-the-rest-redirect-dont-link).
+2. **Destructive operations answer to numbered rules.** The rails are pure
+   functions of observed state, which is what makes them testable without a
+   repository — and they were fully tested long before the `git` calls behind
+   them existed.
+
+What this crate deliberately does **not** do: it has no async, no `tokio`, no
+network, and no terminal. Its entire dependency set is `artm-core`, `serde` and
+`tracing`, plus the `git` binary at run time. Keeping it a separate crate is
+what guarantees that, and it must stay true — a worktree decision should be
+reviewable without reading an executor.
+
+---
+
+# 1. Templates
+
+`${var}` expansion with left-to-right filters: `json`, shell quoting, `slug`,
+`base64`.
+
+The expander outlived the harness files it was written for. It is still here
+because worktree paths and branch names are templated — `branch_slug` and
+`worktree_path` are its only remaining callers in this crate — and because
+`artm-run` will want it for the prompt and command templating the turn loop does.
+
+> **Normative.** An unknown variable is an **error**, never an empty string.
+
+Silently expanding `${worktre_path}` to nothing would put a run's worktree in the
+wrong directory — exactly the class of mistake a type system would normally
+catch, so the expander catches it instead, and the error names the available
+alternatives. An unterminated expression is rejected. An **empty** value is not
+the same as a **missing** one; defaults cover only the latter. Multibyte text is
+preserved, and each filter must be correct against a real parser (the `json`
+filter's output must survive `serde_json`, the base64 filter must match the
+standard encoding).
+
+---
+
+# 2. Worktrees
+
+## ADR-0006 — go through the `git` binary
+
+**Decision.** Both reads and mutations go through the `git` CLI, not a Rust git
+library.
+
+**Why.** `gix` would roughly **triple artm's dependency count** to avoid a fork
+per status sample — a sample that is debounced to once every 15 seconds for a
+status bar. The CLI also honours user hooks, config, credential helpers, LFS and
+sparse-checkout for free, and `git worktree`'s own registration and prune
+bookkeeping **is** the specification; reimplementing it would mean maintaining a
+second opinion about it.
+
+> **One supporting argument has been retracted.** This ADR used to open by ruling
+> `libgit2` out "by the zero-C rule". That invariant was retired in commit
+> `e4b8176` — see
+> [ADR-0034](../../SPEC.md#adr-0034--retire-the-zero-c-invariant-and-the-dependency-ceiling)
+> — so artm links C today regardless. The decision stands without it: the
+> dependency-count argument, the free inheritance of user git configuration, and
+> the "do not hold a second opinion about `git worktree`'s bookkeeping" argument
+> are each sufficient on their own, and none of them mentions C. Recording the
+> retraction matters more than tidying it away, because an ADR whose premises
+> quietly change is how a decision survives past its reasons.
+
+Git versions are parsed and **gated**, because worktree behaviour differs across
+them, and the version is checked before either `worktree list --porcelain` or
+`status --porcelain=v2` is trusted.
+
+**Every invocation is one a user could retype.** That is a design constraint, not
+a side effect: artm shelling out means the user can always reproduce what artm did
+by hand, and `git worktree remove` performs bookkeeping that unlinking a directory
+would silently skip. Removal therefore goes through `git worktree remove`, never
+through `rm -rf`.
+
+**Subprocess failures carry their stderr.** `artm-core` gained
+`Error::Subprocess { program, status, stderr }` in commit `3a0867a` precisely for
+this crate: folding a failed `git` call into `Error::Io` throws away the one line
+that says what went wrong.
+
+## Worktree removal rails
+
+The part that matters most. Each variant of `Refusal` is one numbered rule, and
+`check_removable` is a **pure function of observed state** — which is what makes
+it testable without a repository.
+
+A worktree may be removed only when none of these apply:
+
+1. Any uncommitted change, **including untracked files**.
+2. Unpushed or unmerged commits.
+3. A stash referencing the worktree.
+4. A live process or an artm session inside it.
+5. A git lock on it.
+6. A dangerous path — a denylist, plus a minimum depth of three components, so
+   `/`, `/home` and `/home/user` are all excluded. **`$HOME` itself is refused
+   even at sufficient depth.**
+7. A path git does not know about.
+8. Unknown status — if artm cannot tell, it does not remove.
+9. Not created by artm: **adopted and primary worktrees are never
+   auto-removable**, though an adopted one can be removed explicitly.
+10. Auto-prune is confined to the configured root, and a recent worktree is not
+    auto-pruned (though it may be removed explicitly).
+
+**All applicable refusals are reported together**, not just the first. A user
+fixing one blocker should not discover the next one by trying again. Refusals are
+returned as data rather than strings, so the UI can explain the refusal and offer
+the right remedy.
+
+Branch names become safe path components via the `slug` filter, and the default
+path template puts worktrees **outside** the repository, so a worktree is never
+mistaken for untracked content of its own parent.
+
+## Status sampling is ephemeral
+
+`Status` is a sample, refreshed on a debounce and **never persisted as truth**.
+`parse_status_v2` takes `sampled_ms` as a parameter rather than reading the clock,
+so the parser stays pure and the caller owns the one notion of "now" — the same
+discipline as the rails, for the same reason.
+
+`parse_worktree_list` skips the **bare** stanza: that entry is the repository
+itself rather than a worktree, and listing it as one would make the primary
+checkout look removable. That is a rail enforced in the parser, which is the
+right place for it.
+
+## ADR-0009 — track what we made, report the rest; redirect, don't link
+
+**Decision and stance.** artm tracks only what it **created** or was explicitly
+**told to manage**, and **reports** everything else.
+
+An agent's `.claude` directory is memory, not garbage. `~/.cache/uv` belongs to
+uv. Deleting either because it looked big would be worse than leaving the disk
+full. In this crate that principle is `Origin`: an adopted or primary worktree is
+visible to artm and acted on only when a user says so explicitly.
+
+**Sharing is by redirection.** Point a tool at a shared store with its own
+environment variable: it keeps its own locking, nothing on the filesystem is
+tricked, and unsetting the variable undoes it. Symlink and hardlink strategies
+are **opt-in**, because a tool that writes in place will corrupt the donor.
+Overlayfs and bind mounts are **out of scope**: they need privileges, and a
+multiplexer should not be mounting filesystems.
+
+> **Half of this ADR has lost its subject.** The redirect-don't-link half was
+> written for the cache layer, which was deleted with `artm-agent` —
+> [ADR-0032](../../SPEC.md#adr-0032--drop-the-cache-layer). It is kept here, and
+> kept numbered, for two reasons: the tracking half is live and governs `Origin`,
+> and the redirection stance is the right default for anything `artm-sandbox`
+> later does about sharing state between runs. If the sandbox adopts it, it
+> should cite this number rather than re-argue it.
+
+## Reconciliation
+
+A worktree artm believes in may not be a worktree git believes in.
+`Reconciliation` is how the difference is named rather than papered over: artm's
+record and `git worktree list` are compared, and a disagreement is reported to
+the caller instead of being resolved by assuming one side. Rule 7 above exists
+for the same reason — a path git does not know about is not removable, whatever
+artm's own bookkeeping says.
+
+---
+
+## Open decisions
+
+- **This crate has no consumer.** Nothing creates, samples or removes a worktree,
+  because `artm-run` — the turn loop that would — is a `//! placeholder`. Every
+  decision here is implemented and tested; none of it has ever run in anger.
+- **The removal path is not integration-tested.** `tests/git_cli.rs` covers
+  `version`, `list_worktrees`, `status`, `add_worktree`, `remove_worktree` and
+  `prune` against real scratch repositories, but the rails and the backend have
+  never been exercised *together*: no test builds a `RemovalContext` from a
+  `Status` that `GitCli` actually parsed and then performs the removal. That join
+  is where a mismatch between what the rails expect and what the parser produces
+  would hide, and it is the most valuable test this crate does not have.
+- **`parse_status_v2` does not read lock state.** It is sampled separately, and
+  rule 5 depends on it, so the two must be assembled by a caller that does not
+  exist yet.
+- **`crates/artm-worktree/src/lib.rs` has an unresolved intra-doc link** to
+  `Origin`, which `cargo doc --workspace --no-deps` reports as a warning. It
+  needs a module path.

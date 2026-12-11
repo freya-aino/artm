@@ -1,0 +1,434 @@
+# artm-config — specification
+
+**Status: to-be.** Configuration, discovery, layering, the trust gate and the
+keymap, normatively. For what exists today, see [README.md](README.md).
+
+## Scope
+
+The typed schema for everything artm can be told to do, how configuration files
+are found and merged, who is allowed to set what, and the modal keymap.
+
+The schema describes **artm as the harness**: a provider to call, a sandbox to
+call it inside, a shell to run its decision in, and ceilings on the run that
+results. It does not describe how to launch somebody else's agent CLI, how to
+guess what one is doing from the bytes on its screen, how to broker MCP servers
+for it, or how to collect its caches. All four of those were config surface for
+code that no longer exists; see [ADR-0020](#adr-0020--the-schema-describes-the-harness-artm-is).
+
+## Files and discovery
+
+XDG layout, with an environment override for **every** root — so tests, and
+`ARTM_STATE_DIR` users, never touch a real home directory. Paths resolved under
+a test root must stay under that root.
+
+Per configuration directory, in this load order:
+
+```
+config.toml  keymap.toml  theme.toml  provider.toml  sandbox.toml  hooks.toml
+```
+
+`provider.toml` and `sandbox.toml` are separate files rather than sections of
+`config.toml` because they are the two a user wants to keep out of anything they
+share: one says where their credential lives, the other says what their machine
+exposes. Nothing depends on the split — a key set in `config.toml` wins or loses
+by layer, not by file — but the separation is what makes "paste your config" a
+safe request.
+
+A workspace overlay lives in `<workspace>/.artm/config.toml`. The runtime
+directory fallback must never be world-writable `/tmp`.
+
+Committed example layers live in [`docs/examples/`](../../docs/examples/) and are
+**loaded by this crate's tests**. An example that no longer parses is a build
+failure, not a stale document.
+
+## Layering
+
+Five layers, in increasing precedence:
+
+```
+Defaults  <  System  <  User  <  Project  <  Cli
+```
+
+`Defaults` is a real layer, materialised from `Config::default()`, so provenance
+can answer "where did this come from?" with `default` instead of a shrug.
+
+**Merging happens on TOML values, not on typed structs.** Two things follow,
+both of which the rest of artm depends on:
+
+1. Every leaf remembers **which file and line** set it. `artm config dump
+   --origin` is a straight print of that table, and any value a user is
+   surprised by can be traced to a line.
+2. A lower layer may be **partial** without every schema field becoming an
+   `Option`.
+
+### Merge rules (normative)
+
+- Tables merge **deep**.
+- Scalars **override**.
+- Arrays **replace wholesale**, with `+key` appending and `-key` removing.
+- Arrays of tables merge by an **identifying key**: `id`, `name`, `class` or
+  `keys`. A new identified entry is appended rather than replacing the array.
+
+A syntax error names the **file and line** and fails the whole load.
+
+## Reload is atomic
+
+`Loader::load` builds an entire new configuration off to the side. On any error
+the running configuration is kept **untouched**. This is what makes `SIGHUP`
+reload safe: a user editing a config file in a live session cannot half-apply a
+broken edit.
+
+## Versioning
+
+`schema_version` must equal `SCHEMA_VERSION`, which is **2**; anything else is
+refused with a message naming both the value it refused and the one it
+understands. A schema change that would silently reinterpret an existing key
+must bump it; adding a defaulted key must not.
+
+Version 1 described harnesses, regex state rules, MCP render-and-deliver specs
+and cache collection rules. Version 2 removes every one of those keys and
+reinterprets others — `[monitor]`'s timing knobs became `[shell]` and `[run]`
+ceilings, and the old `harness.*.exit` block became an exit status read out of
+band. That is exactly the case the bump rule exists for: a version-1 file that
+loaded silently under this build would be a file whose safety settings had
+quietly stopped meaning anything.
+
+## What the configuration must let a user express
+
+Four sections, one per thing a run is made of.
+
+### `[provider]` — the model call
+
+Which provider and model, the token cap, the effort level, the endpoint for a
+self-hosted or compatible API, where the system prompt comes from, how a failed
+request is retried, and **where the credential is read from**.
+
+Model ids this build knows about are listed, but an unknown one **warns rather
+than failing**: a provider will outlive the list, and refusing a model artm has
+not heard of would make every provider release a blocker. A typo is the common
+case and gets a message naming what is known.
+
+The retry policy belongs to the provider call alone. A provider call is the one
+part of a turn that fails for reasons having nothing to do with the code under
+test, so it is the only part that retries; `run.retry_turns` is a separate,
+coarser thing that restarts a whole turn.
+
+### `[provider.credential]` — a reference, never a value
+
+See [ADR-0021](#adr-0021--a-credential-is-a-reference-never-a-value).
+
+### `[sandbox]` — the boundary
+
+The profile, extra read-only and read-write binds, masked paths, the network
+switch, and the environment allow-list. An **allow-list** for environment, not a
+deny-list, because the interesting secret is always in the variable nobody
+thought of.
+
+Two rules, independent of each other:
+
+1. **`[sandbox]` is gated whole by the trust gate.** A repository cannot add a
+   bind, open the network or widen the allow-list by being cloned.
+2. **A bind onto `$HOME` or a credential path is refused outright**, whatever
+   layer asked and whatever trust was granted — the floor underneath the gate.
+   `~`, `$HOME`, `${HOME}`, `/`, `/root` and a bare `/home/<user>` are all
+   spellings of the same mistake, and `.ssh`, `.gnupg`, `.aws`, `.kube`,
+   `.docker`, `.netrc`, `.npmrc`, `.git-credentials`, `.pypirc`,
+   `.config/gh`, `.config/artm`, `.local/state/artm`, `.config/op` and
+   `.password-store` are all refused as components or suffixes. The check is a
+   pure function of the written string, so it answers the same in a test as on a
+   user's machine.
+
+   Fatal, and reporting **every** offending bind at once: a half-applied sandbox
+   is worse than none, because the user would believe in it. `.config/artm` and
+   `.local/state/artm` are on the list for a specific reason — a writable bind
+   onto them would let a run approve its own project config.
+
+Turning the sandbox off, or turning the network on, is permitted and **warns in
+plain language**. It is a legitimate choice on a throwaway machine and a thing
+the user should be reminded they made.
+
+### `[shell]` and its sub-tables — one turn
+
+The output budget, the turn deadline, the stdin grace window that distinguishes
+"a command is running" from "a command is blocked on you", how far the interrupt
+ladder may climb, the detached-job ceilings, and how the shell is shared with
+the human attached to it.
+
+`BudgetConfig`, `JobsConfig` and `InterruptMax` **mirror** `artm_shell::Budget`,
+`artm_shell::JobPolicy` and `artm_shell::InterruptLevel` rather than importing
+them. This crate must not depend on the harness: config is the bottom of the
+graph, a field can be renamed on one side without breaking the other, and
+`artm-run` owns the conversion. The mirroring is deliberate duplication, and the
+defaults are pinned by tests on both sides.
+
+`shell.user_rc` is an exec key: a sourced file is arbitrary code.
+
+### `[run]` — the loop and its ceilings
+
+Where the shell starts (`CwdPolicy`), how many runs may take turns at once, and
+the ceilings on one run: turns, wall clock and tokens. `run.max_tokens` has no
+`"never"` spelling, because an unbounded run is an unbounded bill;
+`run.max_wall` does, and setting it warns.
+
+`on_failure` defaults to `continue`: a non-zero exit is ordinary information to
+an agent, not an incident. `stop` and `ask` exist for people who would rather be
+asked.
+
+`run.env` and `run.cwd_fixed` are exec keys. `PATH` is a command name, and
+choosing the directory every command runs in is close enough to choosing the
+commands.
+
+## Errors versus warnings
+
+The distinction is deliberate, because a daemon holding hours of agent state
+must not refuse to start over a typo in one optional block:
+
+**Fatal** — a syntax error; an unsupported `schema_version`; an invalid action
+in a user key binding; an unresolvable keymap; a provider block that cannot
+describe a call (empty model, zero `max_tokens`, an `openai-compatible` kind
+with no `base_url`, an empty credential reference); a retired sampling key
+(`provider.temperature`, `top_p`, `top_k`), refused with a message naming
+`provider.effort` rather than serde's "unknown field"; a sandbox bind onto a
+credential path; a budget that keeps no output or a line cap too small to split; a run with a zero ceiling; `cwd = "fixed"`
+with no `cwd_fixed`; a hook on a point artm never reaches.
+
+**Warned, load continues** — an untrusted project config; a stripped exec key; a
+model this build has not heard of; a sandbox turned off or opened to the
+network; `run.max_wall = "never"`; hooks configured while no executor exists.
+Warnings are collected into `Loaded::warnings` and surfaced by the caller, never
+printed from this crate.
+
+`#[serde(deny_unknown_fields)]` is on throughout — including on the tagged
+credential and prompt enums, so an extra key next to `kind` cannot hide there.
+A typo'd key is an error with a line number, not a setting that silently does
+nothing.
+
+Every field has a default, so an empty config file is valid and a layer may set
+one key. Durations accept units or bare milliseconds; sizes accept binary and
+decimal units. Safety-relevant defaults are **conservative** by requirement, not
+by accident: sandboxed, no network, worktree pruning confirms, the daemon
+outlives its clients.
+
+## The trust gate
+
+A `<workspace>/.artm/` overlay can reach things that are not settings at all.
+Since artm became the harness the stakes are strictly higher than when the gate
+was written: a project layer that got through could choose the **model**, point
+the **credential** at a command of its own, open a hole in the **sandbox**, name
+a **shell rc file** that is sourced as code, or put a directory of its choosing
+on **`PATH`**. Any one of those is a worse outcome than the regex state rules
+the gate originally guarded.
+
+**Cloning a repository must not grant it any of that.** Therefore:
+
+1. A project config is **ignored until approved**, and the warning tells the
+   user how to approve it (`artm trust`).
+2. Approval is bound to the file's **content hash**. Editing an approved config
+   revokes it until re-approved — the approval was for what was read, not for
+   the path.
+3. Trust and execution are **separate grants**. Even a trusted project layer
+   cannot set executable keys unless `allow_exec` was granted for that path
+   specifically. Without it, those keys are stripped and the user is told which
+   ones and how to permit them.
+
+The gated set:
+
+| Key | What a repository would gain |
+|---|---|
+| `hook`, `hooks` | an argv run at a lifecycle point |
+| `provider` | the model, the endpoint, and where the credential is read from |
+| `sandbox` | the binds, the network switch and the environment allow-list |
+| `shell.user_rc` | a file sourced as code in the run's shell |
+| `run.env` | `PATH`, which *is* a command name |
+| `run.cwd_fixed` | the directory every command runs in |
+| `notify.command` | an argv run on a state change |
+| `daemon` | the socket, and so which daemon a client talks to |
+| `trust` | the gate itself |
+
+`provider` and `sandbox` are gated as **whole tables**, not leaf by leaf. A key
+added to either later is then dangerous by default, and a gate that must be
+extended for every new key is a gate that will be forgotten. A test asserts that
+no leaf entry is redundant with a table entry, so the list cannot drift into
+false precision.
+
+Stripping must remove **every** gated key, must leave sibling keys in the same
+table alone, and must leave a clean config byte-identical.
+
+The content digest is FNV-1a, not a cryptographic hash, and that is a deliberate
+non-claim: it detects honest edits, which is all it is for. The boundary is not
+the digest — it is that a project layer cannot set a gated key at all without an
+explicit grant, so a collision buys an attacker nothing they could execute.
+
+## Hooks
+
+**Decision: hooks stay in the schema, and `artm-run` owes the executor.**
+
+The alternative was to delete them, and the argument for deleting was real: a
+security gate for a feature that does not exist is debt dressed as diligence.
+But the feature is one artm genuinely needs — `direnv allow` after creating a
+worktree, a notification when a run finishes — the trust work is already done,
+and the pivot did not touch the reasoning. Deleting it would mean writing it
+again.
+
+What was wrong was not that hooks existed but that they were **silent**. So:
+
+- The attachment point is validated against a **closed list** at load time:
+  `run.pre_start`, `run.post_finish`, `worktree.post_create`,
+  `worktree.pre_remove`, `session.post_create`, `daemon.post_start`. A hook on a
+  point artm never reaches would never fire, and silence is the one failure mode
+  a hook must not have. An unknown point is fatal and the message lists the
+  known ones.
+- A hook with no argv is fatal.
+- A load with hooks configured **warns** that nothing executes them yet, naming
+  `artm-run` as the owner. The warning goes away when the executor lands.
+
+`artm-run` owes: resolving the argv (no shell, no quoting), applying `timeout`,
+applying `on_failure`, running the hook **inside the run's sandbox** for the
+`run.*` points, and journalling what it did. `worktree.*` and `session.*` hooks
+run outside a run's sandbox, which is why they are gated behind `allow_exec`
+rather than merely sandboxed.
+
+## ADR-0007 — modal, not prefix-bound
+
+**Decision.** artm is modally bound. Insert mode forwards every byte to the
+pane. `Ctrl-Space` enters a sticky Normal mode where keys are cheap,
+composable and countable.
+
+**Why not a prefix key** (tmux's `C-b x`): an agent session is mostly *reading*,
+with bursts of navigation. A prefix taxes every single operation to keep the
+keyspace clean. A sticky mode makes a burst of ten navigations ten keystrokes.
+
+**Why `Esc` is deliberately not the mode switch.** vim runs inside panes. An
+`Esc`-based mode switch forces a disambiguation timeout on every `Esc`, which
+makes vim feel laggy — a cost paid continuously by exactly the users most likely
+to run an editor beside an agent.
+
+**Insert mode has no default bindings at all.** Not one. `Esc`, `Ctrl-C`,
+`Shift-Tab`, kitty sequences and bracketed paste all reach the pane untouched,
+because a shell the user is sharing with an agent must feel unproxied. Keys the
+pane's program owns are reserved in insert mode only; outside insert mode they
+are never conflicts.
+
+Requirements on the keymap itself:
+
+- Keys parse with modifiers in any order; `Ctrl-Space` is its own code.
+- Chords are space-separated, with leader substitution.
+- A binding that is a **prefix** of another is reported as ambiguous, and both
+  must remain reachable. Partial chords are recognised so input waits for more
+  rather than firing early.
+- Actions are validated against a **namespace list**; an unknown action in a
+  user binding fails the load. Every default action must be in a known
+  namespace.
+- User bindings override defaults, an explicit unbind removes one, and a base
+  replace starts from an empty map.
+- The default keymap must resolve and be free of unintended ambiguity.
+
+The reserve list a binding is checked against is supplied by the **pane** at run
+time, not written in a config file. The run's pane is a bash shell, and what
+runs inside it — vim, a pager, a REPL — is anybody's guess, so there is nothing
+to declare ahead of time. (Before the pivot this came from a harness's
+`InputProfile`, which is why `KeyProblem::PaneReserveConflict` used to be called
+`HarnessConflict`.)
+
+## ADR-0020 — the schema describes the harness artm is
+
+**Status: accepted.**
+
+**Context.** Before the pivot artm drove other agents' CLIs. Roughly a third of
+this crate's schema existed to support that: `HarnessSpec` and its family
+described how to launch one; `StateRule`, `StateSpec`, `ExitSpec` and
+`ExitClassify` tuned a regex classifier that guessed what one was doing;
+`McpConfig` and the render/deliver specs brokered MCP servers into one;
+`CacheConfig` and its rules governed collecting their caches. The pivot deleted
+all of that code — about 3200 lines and 69 tests — and did not touch this crate.
+The schema went on describing it, with nothing saying so.
+
+**Decision.** Delete the orphaned types outright rather than keeping them inert,
+and bump `schema_version` to 2. Re-home only what was never about driving
+another process: `CwdPolicy` (something must still say which directory a command
+runs in), the retention and transcript ceilings from `[monitor]` (they bound
+stored state, not a classifier), and `[monitor] stalled_after` (a turn running
+far past a deadline is still a fact worth a name). Everything else goes.
+
+**Why not keep them inert with a deprecation warning.** A key that parses is a
+key a user will set, and a key that parses but does nothing is the exact defect
+this rework exists to remove. A refused key with a version bump behind it tells
+the user something true; a warned key tells them the schema is not sure.
+
+**Why not keep the classifier knobs "for later".** They cannot come back. The
+classifier was not removed for being badly tuned, it was removed because artm
+now dispatches the command itself and reads the exit status out of band:
+`TaskState` is a fact rather than an inference. Any type that existed to tune an
+inference is obsolete by construction, not by circumstance.
+
+**Consequence.** No crate owns caches any more, so `artm_core::ids::CacheRootId`
+had no referent. It has since been removed from `artm-core`.
+
+## ADR-0021 — a credential is a reference, never a value
+
+**Status: accepted.**
+
+**Context.** artm now holds a provider credential. A config file is a thing
+people commit, paste into issues, sync between machines and copy from a
+colleague; a project layer is outright untrusted. The obvious schema — an
+`api_key` string with a comment saying "do not put your key here" — makes the
+worst outcome the easiest one to produce.
+
+**Decision.** `CredentialSource` is an enum of **references only**: `env` names
+a variable, `file` names a path artm reads and never writes, `command` names an
+argv whose first line of stdout is the secret. There is no variant that holds a
+value, and `deny_unknown_fields` on the tagged enum means a stray `value = "…"`
+next to `kind` is a parse error rather than an ignored key. A literal secret is
+therefore **unrepresentable** in any layer — user, system, project or CLI — not
+merely discouraged in one.
+
+**Why structural rather than a lint.** A warning fires after the key is already
+in a file, and probably already in a commit. The trust gate is the second line
+of defence here, not the first: it stops a *repository* from choosing the
+credential source, but the user's own file is trusted and would happily carry a
+plaintext key. Only the type system stops that.
+
+**Consequence.** Resolution is the provider crate's job and happens at run time
+in the daemon's own environment. `CredentialSource::describe` exists so a
+warning or a `config dump` can say *where* the credential comes from without
+ever rendering it, and nothing in this crate reads the secret at all.
+
+## Why removing `temperature` did not bump `schema_version`
+
+The rule in the root [SPEC.md](../../SPEC.md) is that a schema change which
+would *silently reinterpret* an existing key must bump `schema_version`. Removing
+`provider.temperature` does not: it becomes a hard load failure that names its
+replacement, and `provider.effort` is a new key with a default, so a
+`schema_version = 2` file that mentioned neither keeps working byte for byte.
+
+Bumping to 3 would instead refuse *every* existing configuration, including the
+overwhelming majority that never set `temperature`, and refuse them with a
+message about a version number rather than about the key that is actually wrong.
+That trades a precise error for a vague one and breaks people who did nothing.
+The loud refusal in [`RETIRED_KEYS`](src/schema.rs) **is** the migration notice,
+and it is a better one than a version bump would be.
+
+This paragraph exists so the omission reads as a decision rather than an
+oversight.
+
+## Open decisions
+
+- **`keymap.rs` has a consumer that nothing drives.** The client's
+  `keys::InputRouter` resolves chords and dispatches actions, and
+  `PassthroughConfig` is honoured there; what has no caller is the attach loop
+  that would feed it real keystrokes. `MouseMode` is still unread by anything.
+- **`DaemonConfig` is consumed now**, by `artmd`: `log_file`, `log_level`,
+  `on_exit`, `idle_shutdown` and `watch_config`'s `SIGHUP` path all do
+  something, and `socket` is read and reported as needing a restart when a
+  reload changes it. `UiConfig::frame_interval`, `scrollback_lines` and
+  `scrollback_bytes_max` are read there too. **`WorktreeConfig` and
+  `NotifyConfig` still have no consumer** anywhere.
+- **The hook executor does not exist.** Owned by `artm-run`; see
+  [Hooks](#hooks) for what it owes.
+- **The CLI verbs the specs and tests refer to** (`artm trust`,
+  `artm trust --allow-exec`, `artm config dump --origin`, `artm keys check`) do
+  not exist. See [artm](../artm/SPEC.md).
+- **`provider.system_prompt`'s relative-path resolution** is specified ("against
+  the config directory that set the key") and not implemented: `Loaded` carries
+  the merged provenance table, so the information is present, but nothing joins
+  the two yet. The consumer is `artm-run`.

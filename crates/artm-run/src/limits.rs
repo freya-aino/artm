@@ -1,0 +1,272 @@
+//! The ceilings that were reported and are now enforced.
+//!
+//! `artm-provider`'s [`artm_provider::Ledger`] counts turns, tokens and
+//! nanodollars honestly and refuses nothing: its own README names this as the
+//! main thing missing and says the decision function belongs there while
+//! enforcement belongs here. This module is the enforcement. It is a **pure
+//! function** of three numbers — turns taken, wall time elapsed, tokens spent —
+//! against three configured ceilings, with no clock of its own: the caller
+//! passes `now`, which is what makes every rule here testable in microseconds.
+//!
+//! ## Where the check happens, and why it is before the call
+//!
+//! [`Limits::check`] runs **before** the provider call, never after. Checking
+//! after would mean the thousandth turn is paid for and then discarded, and a
+//! token ceiling that is only noticed once it has been crossed is a ceiling that
+//! has not been enforced. The consequence is that a run stops at `max_turns`
+//! turns taken rather than at `max_turns + 1` attempted, which is also what the
+//! config comment says: *"Turns one run may take before artm stops it."*
+//!
+//! ## Which state a stopped run lands in
+//!
+//! `Failed`, with a reason naming the key to raise. See ADR-0028. The two
+//! alternatives were both worse: `AwaitingInput` would claim the model asked
+//! something when it did not, and the whole point of the pivot is that
+//! `AwaitingInput` is a fact; and `Stalled` means "a turn has been running far
+//! past any reasonable deadline", which is false of a run that hit a turn count
+//! while making perfectly good progress.
+//!
+//! `max_tokens` is counted against [`artm_provider::Usage::prompt_tokens`] plus output, not
+//! against `input_tokens`: a run that has been going for hours and reports 4K
+//! input tokens is not cheap, it is cached, and billing a ceiling against the
+//! uncached remainder would make a long run effectively unbounded.
+
+use std::time::Duration;
+
+use artm_config::schema::RunConfig;
+use artm_provider::Ledger;
+
+/// The three ceilings on one run.
+///
+/// `None` means "no ceiling", which is how `"never"` and `Millis::NEVER` arrive
+/// from configuration. `run.max_turns` and `run.max_tokens` cannot be `"never"`
+/// in the schema — an unbounded run is an unbounded bill — but the type admits
+/// it so a caller building `Limits` by hand for a one-off is not forced to
+/// invent a number.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Limits {
+    pub max_turns: Option<u32>,
+    pub max_wall: Option<Duration>,
+    pub max_tokens: Option<u64>,
+}
+
+impl Limits {
+    /// No ceilings at all. For a test, or a caller who means it.
+    #[must_use]
+    pub const fn unbounded() -> Self {
+        Self { max_turns: None, max_wall: None, max_tokens: None }
+    }
+
+    #[must_use]
+    pub fn from_config(cfg: &RunConfig) -> Self {
+        Self {
+            max_turns: Some(cfg.max_turns),
+            max_wall: (!cfg.max_wall.is_never()).then(|| cfg.max_wall.to_duration()),
+            max_tokens: Some(cfg.max_tokens),
+        }
+    }
+
+    /// Whether another turn may be taken.
+    ///
+    /// All three ceilings are evaluated and the **first exceeded in this order**
+    /// is reported: turns, wall, tokens. One is reported rather than all three,
+    /// unlike the refusal lists in `artm-sandbox` and `artm-worktree`, and the
+    /// difference is deliberate — those describe a configuration the user must
+    /// fix, where hiding the second problem wastes a round trip, while this
+    /// describes a run that is over, where the second number crossing at the
+    /// same moment adds nothing to the decision.
+    #[must_use]
+    pub fn check(&self, spent: &Spent) -> Option<LimitStop> {
+        if let Some(max) = self.max_turns
+            && spent.turns >= max
+        {
+            return Some(LimitStop::Turns { taken: spent.turns, max });
+        }
+        if let Some(max) = self.max_wall
+            && spent.elapsed >= max
+        {
+            return Some(LimitStop::Wall { elapsed: spent.elapsed, max });
+        }
+        if let Some(max) = self.max_tokens
+            && spent.tokens >= max
+        {
+            return Some(LimitStop::Tokens { used: spent.tokens, max });
+        }
+        None
+    }
+}
+
+/// What a run has used so far.
+///
+/// A plain snapshot rather than a borrow of the ledger, so [`Limits::check`]
+/// stays a pure function of three numbers and a test does not have to build a
+/// `Ledger` to assert on a wall-clock rule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Spent {
+    pub turns: u32,
+    pub elapsed: Duration,
+    pub tokens: u64,
+}
+
+impl Spent {
+    /// Read a ledger, counting the whole prompt rather than the uncached part.
+    #[must_use]
+    pub fn from_ledger(ledger: &Ledger, elapsed: Duration) -> Self {
+        Self {
+            // Calls that produced no usage still cost time and attempts, so a
+            // run that cannot reach the service does not retry for ever.
+            turns: ledger.turns.saturating_add(ledger.failed_turns),
+            elapsed,
+            tokens: ledger.usage.prompt_tokens().saturating_add(ledger.usage.output_tokens),
+        }
+    }
+}
+
+/// Which ceiling stopped the run.
+///
+/// Carries the numbers because the message has to be actionable: "this run took
+/// 200 turns, which is `run.max_turns`" tells the user both what happened and
+/// which key to change, and a bare "limit exceeded" tells them to go reading.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LimitStop {
+    Turns { taken: u32, max: u32 },
+    Wall { elapsed: Duration, max: Duration },
+    Tokens { used: u64, max: u64 },
+}
+
+impl LimitStop {
+    /// The configuration key to raise.
+    #[must_use]
+    pub const fn key(&self) -> &'static str {
+        match self {
+            Self::Turns { .. } => "run.max_turns",
+            Self::Wall { .. } => "run.max_wall",
+            Self::Tokens { .. } => "run.max_tokens",
+        }
+    }
+}
+
+impl std::fmt::Display for LimitStop {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Turns { taken, max } => write!(
+                f,
+                "this run has taken {taken} turns, which is run.max_turns = {max}. \
+                 An agent that cannot finish is the characteristic failure of an agent with \
+                 a shell; raise run.max_turns or answer the run with narrower instructions."
+            ),
+            Self::Wall { elapsed, max } => write!(
+                f,
+                "this run has been going for {}s, which is run.max_wall = {}s.",
+                elapsed.as_secs(),
+                max.as_secs()
+            ),
+            Self::Tokens { used, max } => write!(
+                f,
+                "this run has spent {used} tokens, which is run.max_tokens = {max}. \
+                 That is the whole prompt plus output, so a cached run is not a cheap one."
+            ),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use artm_provider::{Model, TurnSpend, Usage};
+
+    fn limits() -> Limits {
+        Limits::from_config(&RunConfig::default())
+    }
+
+    #[test]
+    fn the_configured_defaults_are_two_hundred_turns_four_hours_and_two_million_tokens() {
+        let l = limits();
+        assert_eq!(l.max_turns, Some(200));
+        assert_eq!(l.max_wall, Some(Duration::from_secs(4 * 3600)));
+        assert_eq!(l.max_tokens, Some(2_000_000));
+    }
+
+    #[test]
+    fn a_run_under_every_ceiling_may_take_another_turn() {
+        let spent = Spent { turns: 199, elapsed: Duration::from_secs(10), tokens: 1 };
+        assert_eq!(limits().check(&spent), None);
+    }
+
+    /// The ceiling is checked before the call, so the two hundredth turn is the
+    /// last one taken rather than the first one wasted.
+    #[test]
+    fn the_turn_ceiling_stops_the_run_before_paying_for_the_turn_that_crosses_it() {
+        let spent = Spent { turns: 200, ..Spent::default() };
+        let stop = limits().check(&spent).expect("the ceiling bites");
+        assert_eq!(stop, LimitStop::Turns { taken: 200, max: 200 });
+        assert_eq!(stop.key(), "run.max_turns");
+    }
+
+    #[test]
+    fn the_wall_clock_ceiling_stops_a_run_that_is_still_making_progress() {
+        let spent = Spent { turns: 3, elapsed: Duration::from_secs(4 * 3600), tokens: 0 };
+        let stop = limits().check(&spent).expect("the ceiling bites");
+        assert!(matches!(stop, LimitStop::Wall { .. }), "{stop:?}");
+        assert_eq!(stop.key(), "run.max_wall");
+    }
+
+    #[test]
+    fn the_token_ceiling_counts_the_whole_prompt_and_not_the_uncached_remainder() {
+        let mut ledger = Ledger::default();
+        ledger.record(TurnSpend::new(
+            Model::Opus55,
+            Usage {
+                input_tokens: 4_000,
+                output_tokens: 1_000,
+                cache_creation_input_tokens: 0,
+                cache_read_input_tokens: 1_996_000,
+            },
+        ));
+        let spent = Spent::from_ledger(&ledger, Duration::ZERO);
+        assert_eq!(spent.tokens, 2_001_000, "a cached run is not a cheap run");
+        let stop = limits().check(&spent).expect("two million tokens is two million tokens");
+        assert_eq!(stop.key(), "run.max_tokens");
+    }
+
+    #[test]
+    fn a_call_that_produced_no_usage_still_counts_as_a_turn_taken() {
+        let mut ledger = Ledger::default();
+        ledger.record_failure();
+        ledger.record_failure();
+        let spent = Spent::from_ledger(&ledger, Duration::ZERO);
+        assert_eq!(spent.turns, 2, "a run that cannot reach the service must still stop");
+    }
+
+    #[test]
+    fn the_turn_ceiling_is_reported_before_the_token_ceiling_when_both_are_crossed() {
+        let spent = Spent { turns: 500, elapsed: Duration::from_secs(99_999), tokens: 9_000_000 };
+        let stop = limits().check(&spent).expect("something bites");
+        assert_eq!(stop.key(), "run.max_turns", "one reason, the cheapest one to act on");
+    }
+
+    #[test]
+    fn an_unbounded_limit_set_never_stops_a_run() {
+        let spent = Spent { turns: u32::MAX, elapsed: Duration::MAX, tokens: u64::MAX };
+        assert_eq!(Limits::unbounded().check(&spent), None);
+    }
+
+    #[test]
+    fn a_never_wall_clock_is_no_ceiling_at_all() {
+        let cfg = RunConfig { max_wall: artm_config::Millis::NEVER, ..RunConfig::default() };
+        assert_eq!(Limits::from_config(&cfg).max_wall, None);
+    }
+
+    #[test]
+    fn every_limit_stop_names_the_key_to_raise() {
+        let stops = [
+            LimitStop::Turns { taken: 1, max: 1 },
+            LimitStop::Wall { elapsed: Duration::ZERO, max: Duration::ZERO },
+            LimitStop::Tokens { used: 1, max: 1 },
+        ];
+        for s in stops {
+            let text = s.to_string();
+            assert!(text.contains(s.key()), "{text}");
+        }
+    }
+}

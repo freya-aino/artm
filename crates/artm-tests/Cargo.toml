@@ -1,0 +1,36 @@
+[package]
+name = "artm-tests"
+description = "Cross-crate integration tests: the seams no single crate's test suite can reach"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish = false
+
+# This crate has no library and no binary. It exists only so that cargo builds
+# and runs the integration tests in `tests/`.
+#
+# That is not a stylistic preference, it is a correctness requirement. The root
+# manifest is a VIRTUAL manifest -- `[workspace]` with `members`, no `[package]`
+# -- and cargo only looks for a `tests/` directory inside a package. A test file
+# placed at `<repo>/tests/` is therefore never compiled and never run, and cargo
+# says nothing about it: `cargo test --workspace` reports success having ignored
+# the file entirely. A test that silently never runs is worse than no test,
+# because it reads like coverage. Hence a real member crate.
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+
+[dev-dependencies]
+artm-core = { workspace = true }
+artm-grid = { workspace = true }
+artm-proto = { workspace = true }
+# Only so the tests can be generic over "a thing that goes on the wire". It adds
+# nothing to the dependency tree: every crate above already pulls it in.
+serde = { workspace = true }
+
+[lints]
+workspace = true

@@ -1,0 +1,3219 @@
+//! The state machine: every piece of mutable state, and no I/O at all.
+//!
+//! One thread owns this. There is no locking anywhere in it, and nothing in it
+//! reads a clock — `now_ms` arrives as an argument, the way it does in
+//! `artm-run`'s decisions, `artm-shell`'s core and `artm-worktree`'s rails.
+//!
+//! ## Fan-out is the thing worth testing
+//!
+//! [`Daemon::handle`] and [`Daemon::tick`] return a list of [`Out`]s, each
+//! addressed to one client. That shape is the point: the hard questions in a
+//! daemon are *who is told* and *who must not be told* — the second client
+//! attached to a session, the monitoring client that negotiated no
+//! `SCROLLBACK`, the client whose socket has stopped draining — and none of
+//! them is visible in a test that can only see one connection.
+//!
+//! The feature check is applied once, centrally, in `Daemon::deliver`: a
+//! message a client did not negotiate is dropped there rather than at each of
+//! the fourteen sites that could produce one. Under postcard an unnegotiated
+//! message is not ignorable by the peer — it mis-decodes — so this is a
+//! correctness filter, not a politeness.
+
+use std::collections::VecDeque;
+
+use artm_core::{
+    ClientId, Confidence, Key, OutcomeClass, PaneId, Region, Result, RunId, SessionId, Size,
+    TaskState, WindowId, WorkspaceId,
+};
+use artm_grid::{GridDelta, Limits};
+use artm_proto::{
+    ClientCaps, ClientMsg, DaemonMsg, ErrorCode, Event, LayoutOp, Negotiated, PaneSummary, Payload,
+    Reason, RunAction, RunEvent, ScrollTarget, SessionSnapshot, SessionSummary, Subscription,
+};
+use artm_pty::{PtyConfig, PtySupervisor, Signal};
+use artm_session::{Axis, NewSession, Pane, PaneKind, Registry};
+
+use crate::clients::{ClientState, ClientTable};
+use crate::runs::{Control, LaunchRequest, Launcher, RunRecord, RunTable, Update};
+
+/// One message, addressed to one client.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Out {
+    pub to: ClientId,
+    pub msg: DaemonMsg,
+}
+
+/// How much may be queued for one client before the daemon stops sending it
+/// deltas and resyncs instead.
+///
+/// The rule is `artm-proto`'s: on overflow, **drop queued deltas and resync
+/// with a snapshot** — never grow, never block a pane's reader. A pane
+/// producing 100 MB/s must not be able to make the daemon's memory a function
+/// of how slowly one client reads its socket.
+pub const CLIENT_QUEUE_BUDGET: usize = 4 * 1024 * 1024;
+
+/// How long a pane's child gets to die before it is killed outright.
+///
+/// A constant rather than a configuration key, because there is no key for it:
+/// `artm-config` has `shell.stdin_grace`, which is how long a *turn* is given
+/// to read stdin, and spending it here would be a different thing wearing the
+/// same number. `artm-pty`'s escalation ladder does the rest.
+pub const KILL_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// How many events are kept for a subscriber that resumes with `since_seq`.
+///
+/// Bounded, because a monitoring client that never reconnects must not cost
+/// unbounded memory. A subscriber asking for a sequence older than the oldest
+/// retained event is told the truth by getting what is left, which is the same
+/// degradation a dropped delta gets: the newest state, not a silent gap.
+pub const JOURNAL_CAPACITY: usize = 4096;
+
+/// A client blocked in `artm wait`.
+#[derive(Debug, Clone)]
+struct Waiting {
+    client: ClientId,
+    run: Option<RunId>,
+    label: Option<String>,
+    state: Option<TaskState>,
+    deadline_ms: Option<u64>,
+}
+
+/// Everything the daemon owns.
+pub struct Daemon {
+    /// The current configuration. Replaced wholesale by a reload, never
+    /// patched, which is what makes `SIGHUP` safe mid-session.
+    pub cfg: artm_config::Loaded,
+    pub reg: Registry,
+    pub clients: ClientTable,
+    pub runs: RunTable,
+    sup: Box<dyn PtySupervisor>,
+    launcher: Box<dyn Launcher>,
+    /// Incremented whenever the daemon's view of a session is rebuilt, so a
+    /// delta computed against the old layout is discarded rather than applied
+    /// to the new one.
+    epoch: u64,
+    seq: u64,
+    journal: VecDeque<Event>,
+    waits: Vec<Waiting>,
+    shutting_down: bool,
+    /// When the daemon last had a session, for `daemon.idle_shutdown`.
+    idle_since_ms: Option<u64>,
+}
+
+impl std::fmt::Debug for Daemon {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Daemon")
+            .field("sessions", &self.reg.len())
+            .field("clients", &self.clients.len())
+            .field("runs", &self.runs.len())
+            .field("epoch", &self.epoch)
+            .field("seq", &self.seq)
+            .field("shutting_down", &self.shutting_down)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Daemon {
+    #[must_use]
+    pub fn new(
+        cfg: artm_config::Loaded,
+        sup: Box<dyn PtySupervisor>,
+        launcher: Box<dyn Launcher>,
+        now_ms: u64,
+    ) -> Self {
+        Self {
+            cfg,
+            reg: Registry::new(),
+            clients: ClientTable::new(),
+            runs: RunTable::new(),
+            sup,
+            launcher,
+            epoch: 1,
+            seq: 0,
+            journal: VecDeque::new(),
+            waits: Vec::new(),
+            shutting_down: false,
+            idle_since_ms: Some(now_ms),
+        }
+    }
+
+    #[must_use]
+    pub const fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    #[must_use]
+    pub const fn seq(&self) -> u64 {
+        self.seq
+    }
+
+    #[must_use]
+    pub const fn is_shutting_down(&self) -> bool {
+        self.shutting_down
+    }
+
+    /// Admit a client whose handshake succeeded.
+    pub fn admit(&mut self, negotiated: Negotiated, version: String, now_ms: u64) -> ClientId {
+        self.clients.insert(ClientState::new(negotiated, version, now_ms))
+    }
+
+    /// Forget a client that hung up.
+    ///
+    /// A crash and a clean detach are indistinguishable here on purpose: the
+    /// session survives either way, which is the reason the daemon exists.
+    pub fn forget(&mut self, client: ClientId, now_ms: u64) -> Vec<Out> {
+        let was = self.clients.remove(client);
+        self.waits.retain(|w| w.client != client);
+        let mut out = Vec::new();
+        if let Some(session) = was.and_then(|c| c.attached) {
+            self.reg.detach_client(client);
+            out.extend(self.publish(
+                Payload::SessionDetached { session, clients: self.clients.attach_count(session) },
+                now_ms,
+            ));
+        }
+        out
+    }
+
+    /// Begin shutting down: refuse new clients and stop the serve loop.
+    ///
+    /// What happens to the children is `daemon.on_exit`'s decision, applied by
+    /// [`Self::stop_children`], not here: a client asking the daemon to stop
+    /// and the daemon deciding what to do with an hour of agent state are two
+    /// different questions.
+    pub fn begin_shutdown(&mut self, now_ms: u64) -> Vec<Out> {
+        self.shutting_down = true;
+        self.publish(Payload::DaemonStopping, now_ms)
+    }
+
+    /// Apply `daemon.on_exit` to every pane's child.
+    ///
+    /// `Keep` is the default and does nothing at all: the children are
+    /// reparented and keep running, because losing an hour of agent work to a
+    /// daemon restart would be worse than leaving an orphan.
+    pub fn stop_children(&mut self) {
+        if self.cfg.config.daemon.on_exit != artm_config::schema::DaemonExitPolicy::Hup {
+            return;
+        }
+        for (_, session) in self.reg.iter_mut() {
+            for pane in session.panes.values() {
+                if let Some(h) = pane.pty
+                    && let Err(e) = self.sup.signal(h, Signal::Hup)
+                {
+                    tracing::warn!(pane = %pane.id, error = %e, "could not hang up a pane");
+                }
+            }
+        }
+    }
+
+    /// Whether the daemon has been idle past `daemon.idle_shutdown`.
+    #[must_use]
+    pub fn idle_expired(&self, now_ms: u64) -> bool {
+        let limit = self.cfg.config.daemon.idle_shutdown;
+        if limit.is_never() {
+            return false;
+        }
+        match self.idle_since_ms {
+            None => false,
+            Some(since) => now_ms.saturating_sub(since) >= limit.as_millis(),
+        }
+    }
+
+    /// Handle one client message.
+    ///
+    /// Never returns `Err`: a request the daemon cannot serve comes back to
+    /// that client as `DaemonMsg::Error` with a code a script can branch on and
+    /// a sentence a human can read. An error returned here would have to be
+    /// turned into exactly that by the caller, one layer further from the
+    /// information.
+    pub fn handle(&mut self, client: ClientId, msg: &ClientMsg, now_ms: u64) -> Vec<Out> {
+        if self.clients.get(client).is_none() {
+            tracing::warn!(?client, "a message arrived for a client that is not in the table");
+            return Vec::new();
+        }
+        let out = match msg {
+            ClientMsg::Hello { .. } => self.reply(
+                client,
+                DaemonMsg::Error {
+                    code: ErrorCode::InvalidRequest,
+                    text: "the handshake is over; a second Hello is a protocol error".into(),
+                },
+            ),
+            ClientMsg::Ping { token } => self.reply(client, DaemonMsg::Pong { token: *token }),
+            ClientMsg::ListSessions => {
+                let list = self.summaries();
+                self.reply(client, DaemonMsg::SessionList(list))
+            }
+            ClientMsg::CreateSession { name, cwd, size, branch, from_ref } => self.create_session(
+                client,
+                name.as_deref(),
+                cwd.as_deref(),
+                *size,
+                branch.as_deref(),
+                from_ref.as_deref(),
+                now_ms,
+            ),
+            ClientMsg::Attach { session, caps, passthrough } => {
+                self.attach(client, *session, *caps, *passthrough, now_ms)
+            }
+            ClientMsg::Detach => self.detach(client, now_ms),
+            ClientMsg::KillSession { session } => self.kill_session(client, *session, now_ms),
+            ClientMsg::KillServer => {
+                let mut out = self.reply(client, DaemonMsg::Detached);
+                out.extend(self.begin_shutdown(now_ms));
+                out
+            }
+            ClientMsg::Input { pane, bytes } => self.input(client, *pane, bytes),
+            ClientMsg::Resize { size } => self.resize(client, *size, now_ms),
+            ClientMsg::SetLayout { window, op } => self.set_layout(client, *window, op, now_ms),
+            ClientMsg::Scroll { pane, to } => self.scroll(client, *pane, *to),
+            ClientMsg::RequestSnapshot { pane, region } => self.snapshot(client, *pane, *region),
+            ClientMsg::Subscribe(sub) => self.subscribe(client, sub, now_ms),
+            ClientMsg::Unsubscribe => {
+                if let Some(c) = self.clients.get_mut(client) {
+                    c.subscription = None;
+                    c.pending_events.clear();
+                }
+                Vec::new()
+            }
+            ClientMsg::SpawnRun { session, pane, prompt, label } => {
+                self.spawn_run(client, *session, *pane, prompt, label.as_deref(), now_ms)
+            }
+            ClientMsg::RunControl { run, action } => self.run_control(client, *run, action, now_ms),
+            ClientMsg::Wait { run, label, state, timeout_ms } => {
+                self.wait(client, *run, label.as_deref(), *state, *timeout_ms, now_ms)
+            }
+        };
+        self.deliver(out)
+    }
+
+    /// Drop anything a client did not negotiate.
+    fn deliver(&self, out: Vec<Out>) -> Vec<Out> {
+        out.into_iter()
+            .filter(|o| match self.clients.get(o.to) {
+                None => false,
+                Some(c) => {
+                    let ok = c.allows(&o.msg);
+                    if !ok {
+                        tracing::debug!(
+                            to = ?o.to,
+                            required = ?o.msg.required_feature(),
+                            "a message was dropped because its feature bit was not negotiated"
+                        );
+                    }
+                    ok
+                }
+            })
+            .collect()
+    }
+
+    fn reply(&self, to: ClientId, msg: DaemonMsg) -> Vec<Out> {
+        vec![Out { to, msg }]
+    }
+
+    fn fail(&self, to: ClientId, code: ErrorCode, text: impl Into<String>) -> Vec<Out> {
+        self.reply(to, DaemonMsg::Error { code, text: text.into() })
+    }
+
+    // ---- sessions ----
+
+    fn summaries(&self) -> Vec<SessionSummary> {
+        self.reg
+            .iter()
+            .map(|(id, _)| self.summary(id))
+            .collect::<Option<Vec<_>>>()
+            .unwrap_or_default()
+    }
+
+    fn summary(&self, id: SessionId) -> Option<SessionSummary> {
+        let s = self.reg.get(id)?;
+        Some(SessionSummary {
+            id,
+            name: s.name.clone(),
+            workspace: s.workspace,
+            worktree: s.worktree,
+            panes: u32::try_from(s.panes.len()).unwrap_or(u32::MAX),
+            windows: u32::try_from(s.windows.len()).unwrap_or(u32::MAX),
+            attached: self.clients.attach_count(id),
+            run_states: self.runs.state_counts(id),
+            created_ms: s.created_ms,
+            last_activity_ms: s.last_activity_ms,
+            memory_bytes: s.memory_bytes(),
+        })
+    }
+
+    fn snapshot_of(&self, id: SessionId) -> Option<SessionSnapshot> {
+        let s = self.reg.get(id)?;
+        let window = s.window()?;
+        let area = self.area_of(id)?;
+        let rects = window.rects(area, s.zoomed);
+        let panes = s
+            .panes
+            .iter()
+            .map(|(pid, p)| PaneSummary {
+                id: pid,
+                window: p.window,
+                title: p.title().to_owned(),
+                size: p.grid.size(),
+                rect: rects
+                    .iter()
+                    .find(|(r, _)| *r == pid)
+                    .map_or(artm_core::Rect::new(0, 0, 0, 0), |(_, rect)| *rect),
+                run: p.run,
+                state: p.run.and_then(|r| self.runs.get(r)).map(|r| r.state),
+                exited: p.exit.map(|e| e.shell_code()),
+            })
+            .collect();
+        Some(SessionSnapshot {
+            summary: self.summary(id)?,
+            panes,
+            focus: s.focus()?,
+            active_window: window.id,
+        })
+    }
+
+    /// The area a session's layout is laid out in.
+    ///
+    /// The size of the *first* pane, which is the size the attaching client's
+    /// terminal set. The daemon decides geometry — a client applies what it is
+    /// sent rather than its own arithmetic — so this is the authoritative
+    /// answer and a client that disagrees is wrong.
+    fn area_of(&self, id: SessionId) -> Option<artm_core::Rect> {
+        let s = self.reg.get(id)?;
+        let size = s.panes.values().next().map(|p| p.grid.size())?;
+        Some(artm_core::Rect::new(0, 0, size.cols, size.rows))
+    }
+
+    fn limits(&self) -> Limits {
+        Limits {
+            max_rows: self.cfg.config.ui.scrollback_lines,
+            max_bytes: usize::try_from(self.cfg.config.ui.scrollback_bytes_max.0)
+                .unwrap_or(usize::MAX),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn create_session(
+        &mut self,
+        client: ClientId,
+        name: Option<&str>,
+        cwd: Option<&str>,
+        size: Size,
+        branch: Option<&str>,
+        from_ref: Option<&str>,
+        now_ms: u64,
+    ) -> Vec<Out> {
+        if branch.is_some() || from_ref.is_some() {
+            return self.fail(
+                client,
+                ErrorCode::InvalidRequest,
+                "this daemon does not create worktrees yet: `branch` and `from_ref` would need \
+                 artm-worktree's create path wired to session creation, and it is not. Create \
+                 the worktree yourself and pass its path as `cwd`.",
+            );
+        }
+        if size.cols == 0 || size.rows == 0 {
+            return self.fail(
+                client,
+                ErrorCode::InvalidRequest,
+                format!("a session cannot be {}x{}", size.cols, size.rows),
+            );
+        }
+        let cwd = cwd.map_or_else(
+            || std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("/")),
+            std::path::PathBuf::from,
+        );
+        let limits = self.limits();
+        let spec = NewSession {
+            name: name.map(ToOwned::to_owned),
+            workspace: WorkspaceId::from_parts(0, 1),
+            worktree: None,
+            cwd: cwd.clone(),
+            size,
+            now_ms,
+        };
+        let pane_cwd = cwd.clone();
+        let created = self.reg.create(spec, |id, window| {
+            Pane::new(id, window, PaneKind::Shell, size, pane_cwd, limits)
+        });
+        let session = match created {
+            Ok(id) => id,
+            Err(e) => return self.fail(client, ErrorCode::AlreadyExists, e.to_string()),
+        };
+        self.idle_since_ms = None;
+
+        // The pty comes after the session exists, so a spawn failure leaves a
+        // session with a dead pane rather than a half-created session: the
+        // registry's invariant is one window with one pane, and unwinding that
+        // on an exec failure would mean a second code path for a case the user
+        // sees as "the shell did not start".
+        let pane_id = self
+            .reg
+            .get(session)
+            .and_then(artm_session::Session::focus)
+            .expect("a new session has one pane");
+        let mut out = Vec::new();
+        if let Err(e) = self.spawn_shell(session, pane_id, size, &cwd) {
+            tracing::error!(error = %e, "the session's shell did not start");
+            out.extend(self.fail(client, ErrorCode::Internal, e.to_string()));
+            return out;
+        }
+
+        let name = self.reg.get(session).map(|s| s.name.clone()).unwrap_or_default();
+        out.extend(self.publish(
+            Payload::SessionCreated { session, name, workspace: WorkspaceId::from_parts(0, 1) },
+            now_ms,
+        ));
+        out.extend(self.publish(Payload::PaneCreated { pane: pane_id, session }, now_ms));
+        match self.snapshot_of(session) {
+            Some(snap) => {
+                out.extend(self.reply(
+                    client,
+                    DaemonMsg::Attached { session: Box::new(snap), epoch: self.epoch },
+                ))
+            }
+            None => out.extend(self.fail(client, ErrorCode::Internal, "the session vanished")),
+        }
+        out
+    }
+
+    /// Fork a login shell onto a pty for one pane.
+    fn spawn_shell(
+        &mut self,
+        session: SessionId,
+        pane: PaneId,
+        size: Size,
+        cwd: &std::path::Path,
+    ) -> Result<()> {
+        let program = std::env::var_os("SHELL").unwrap_or_else(|| "/bin/sh".into());
+        let cfg = PtyConfig::new(program, cwd, size)
+            .env_var(
+                "ARTM_SESSION",
+                self.reg.get(session).map_or(String::new(), |s| s.name.clone()),
+            )
+            .env_var("TERM", "xterm-256color");
+        let handle = self.sup.spawn(&cfg)?;
+        if let Some(s) = self.reg.get_mut(session)
+            && let Some(p) = s.pane_mut(pane)
+        {
+            p.pty = Some(handle);
+        }
+        Ok(())
+    }
+
+    fn attach(
+        &mut self,
+        client: ClientId,
+        session: Option<SessionId>,
+        caps: ClientCaps,
+        passthrough: bool,
+        now_ms: u64,
+    ) -> Vec<Out> {
+        let Some(target) = session.or_else(|| self.reg.most_recent()) else {
+            return self.fail(
+                client,
+                ErrorCode::NotFound,
+                "there is no session to attach to; `artm new` makes one",
+            );
+        };
+        if self.reg.get(target).is_none() {
+            return self.fail(client, ErrorCode::NotFound, format!("no session {target}"));
+        }
+
+        // The client's terminal decides the geometry of the session it attaches
+        // to, and the daemon then owns that decision.
+        let mut out = self.apply_size(target, caps.size, now_ms);
+        if let Some(s) = self.reg.get_mut(target) {
+            if !s.attached.contains(&client) {
+                s.attached.push(client);
+            }
+            s.last_activity_ms = now_ms;
+        }
+        if let Some(c) = self.clients.get_mut(client) {
+            c.attached = Some(target);
+            c.caps = Some(caps);
+            // Only if it was negotiated: the bit is the licence, the field is
+            // the request, and a request without the licence is a client bug
+            // the daemon declines rather than honours.
+            c.passthrough = passthrough && c.negotiated.allows(artm_proto::Features::PASSTHROUGH);
+        }
+        match self.snapshot_of(target) {
+            Some(snap) => {
+                out.extend(self.reply(
+                    client,
+                    DaemonMsg::Attached { session: Box::new(snap), epoch: self.epoch },
+                ))
+            }
+            None => return self.fail(client, ErrorCode::Internal, "the session vanished"),
+        }
+        // Authoritative state before any delta, so the client's mirror has a
+        // base sequence to apply deltas to. Without this a client would hold a
+        // grid it knows is wrong and refuse every delta that followed.
+        out.extend(self.snapshot_all(client, target));
+        out.extend(self.publish(
+            Payload::SessionAttached {
+                session: target,
+                clients: self.clients.attach_count(target),
+            },
+            now_ms,
+        ));
+        out
+    }
+
+    /// Every pane of a session, as a snapshot, to one client.
+    fn snapshot_all(&self, client: ClientId, session: SessionId) -> Vec<Out> {
+        let Some(s) = self.reg.get(session) else { return Vec::new() };
+        s.panes
+            .iter()
+            .map(|(id, p)| Out {
+                to: client,
+                msg: DaemonMsg::Snapshot {
+                    pane: id,
+                    grid: Box::new(p.grid.snapshot(Region::viewport(p.grid.size()))),
+                },
+            })
+            .collect()
+    }
+
+    fn detach(&mut self, client: ClientId, now_ms: u64) -> Vec<Out> {
+        let was = self.clients.get_mut(client).and_then(|c| c.attached.take());
+        let mut out = self.reply(client, DaemonMsg::Detached);
+        if let Some(session) = was {
+            self.reg.detach_client(client);
+            out.extend(self.publish(
+                Payload::SessionDetached { session, clients: self.clients.attach_count(session) },
+                now_ms,
+            ));
+        }
+        out
+    }
+
+    fn kill_session(&mut self, client: ClientId, session: SessionId, now_ms: u64) -> Vec<Out> {
+        if self.reg.get(session).is_none() {
+            return self.fail(client, ErrorCode::NotFound, format!("no session {session}"));
+        }
+        let handles: Vec<_> = self
+            .reg
+            .get(session)
+            .into_iter()
+            .flat_map(|s| s.panes.values().filter_map(|p| p.pty))
+            .collect();
+        for h in handles {
+            if let Err(e) = self.sup.kill_tree(h, KILL_GRACE) {
+                tracing::warn!(error = %e, "a pane's child could not be killed");
+            }
+        }
+        // The runs in it are over with it, and a client waiting on one is
+        // answered rather than left blocked on a session that no longer exists.
+        let run_ids: Vec<RunId> = self.runs.in_session(session).map(|r| r.id).collect();
+        let mut out = Vec::new();
+        for run in run_ids {
+            out.extend(self.conclude_run(
+                run,
+                TaskState::Killed,
+                "the session was killed",
+                None,
+                OutcomeClass::UserAbort,
+                now_ms,
+            ));
+        }
+        let detached: Vec<ClientId> = self.clients.attached_to(session).collect();
+        for other in detached {
+            if let Some(c) = self.clients.get_mut(other) {
+                c.attached = None;
+            }
+            if other != client {
+                out.push(Out { to: other, msg: DaemonMsg::Detached });
+            }
+        }
+        self.reg.remove(session);
+        if self.reg.is_empty() {
+            self.idle_since_ms = Some(now_ms);
+        }
+        out.extend(self.publish(Payload::SessionClosed { session }, now_ms));
+        out.extend(self.reply(client, DaemonMsg::Detached));
+        out
+    }
+
+    // ---- panes ----
+
+    /// A pane, resolved through the session the client is attached to.
+    ///
+    /// Never through `Registry::find_pane`. A `PaneId` comes from a slot map
+    /// *per session*, so the first pane of every session is `pane:0@1` and a
+    /// search across sessions is a coin toss. Resolving through the
+    /// attachment is both the correct lookup and the access check, which is
+    /// why it is one function.
+    fn pane_of(&self, client: ClientId, pane: PaneId) -> Option<&artm_session::Pane> {
+        let session = self.clients.get(client)?.attached?;
+        self.reg.get(session)?.pane(pane)
+    }
+
+    fn input(&mut self, client: ClientId, pane: PaneId, bytes: &[u8]) -> Vec<Out> {
+        let Some(session) = self.clients.get(client).and_then(|c| c.attached) else {
+            return self.fail(
+                client,
+                ErrorCode::InvalidRequest,
+                "input needs an attachment: a client that is not attached has no pane to type into",
+            );
+        };
+        // Checked against the *attached* session: see `pane_of`.
+        if self.pane_of(client, pane).is_none() {
+            return self.fail(
+                client,
+                ErrorCode::NotFound,
+                format!("pane {pane} is not in the session this client is attached to"),
+            );
+        }
+        let handle = self.reg.get(session).and_then(|s| s.pane(pane)).and_then(|p| p.pty);
+        let Some(h) = handle else {
+            return self.fail(
+                client,
+                ErrorCode::InvalidRequest,
+                format!("pane {pane} has no child to type into"),
+            );
+        };
+        let mut sent = 0;
+        while sent < bytes.len() {
+            match self.sup.write(h, &bytes[sent..]) {
+                Ok(0) => break,
+                Ok(n) => sent += n,
+                Err(e) if e.is_would_block() => break,
+                Err(e) => {
+                    tracing::warn!(pane = %pane, error = %e, "input could not be written");
+                    return self.fail(client, ErrorCode::Internal, e.to_string());
+                }
+            }
+        }
+        if sent < bytes.len() {
+            // Not silent: a dropped keystroke is worse than a visible error,
+            // which is the same stance the client's outbound budget takes.
+            return self.fail(
+                client,
+                ErrorCode::Busy,
+                format!("only {sent} of {} input bytes reached the pane", bytes.len()),
+            );
+        }
+        Vec::new()
+    }
+
+    /// Apply a size to a session: its layout, its grids and its ptys.
+    fn apply_size(&mut self, session: SessionId, size: Size, now_ms: u64) -> Vec<Out> {
+        if size.cols == 0 || size.rows == 0 {
+            return Vec::new();
+        }
+        let Some(s) = self.reg.get_mut(session) else { return Vec::new() };
+        // `apply_size` resizes the grids itself and returns only the panes it
+        // changed, so this is the change list and not a list to compare
+        // against: re-checking `p.grid.size()` here would find every pane
+        // already the right size and conclude that nothing had happened.
+        let changed = s.apply_size(size);
+        if changed.is_empty() {
+            return Vec::new();
+        }
+        let mut to_resize = Vec::new();
+        for (pane, pane_size) in &changed {
+            if let Some(p) = s.pane_mut(*pane)
+                && let Some(h) = p.pty
+            {
+                to_resize.push((h, *pane_size));
+            }
+        }
+        for (h, size) in to_resize {
+            // The child is told too, with SIGWINCH: a shell whose idea of the
+            // terminal width is stale wraps its own output somewhere the user
+            // cannot see.
+            if let Err(e) = self.sup.resize(h, size) {
+                tracing::warn!(error = %e, "a pty refused a resize");
+            }
+        }
+        // A resize rebuilds the view, so every delta computed against the old
+        // geometry must be discarded rather than applied to the new one.
+        self.epoch = self.epoch.saturating_add(1);
+        self.rebuilt(session, now_ms)
+    }
+
+    fn resize(&mut self, client: ClientId, size: Size, now_ms: u64) -> Vec<Out> {
+        let Some(session) = self.clients.get(client).and_then(|c| c.attached) else {
+            return self.fail(client, ErrorCode::InvalidRequest, "a resize needs an attachment");
+        };
+        if let Some(c) = self.clients.get_mut(client)
+            && let Some(caps) = c.caps.as_mut()
+        {
+            caps.size = size;
+        }
+        self.apply_size(session, size, now_ms)
+    }
+
+    /// Tell every attached client that a session's layout is new.
+    ///
+    /// `Attached` again, unsolicited, because that is the message that carries
+    /// the layout — and because the client's mirror responds to it by marking
+    /// every pane stale and asking for snapshots, which is exactly right after
+    /// a rebuild.
+    fn rebuilt(&mut self, session: SessionId, _now_ms: u64) -> Vec<Out> {
+        let Some(snap) = self.snapshot_of(session) else { return Vec::new() };
+        let clients: Vec<ClientId> = self.clients.attached_to(session).collect();
+        let mut out = Vec::new();
+        for c in clients {
+            out.push(Out {
+                to: c,
+                msg: DaemonMsg::Attached { session: Box::new(snap.clone()), epoch: self.epoch },
+            });
+            out.extend(self.snapshot_all(c, session));
+        }
+        out
+    }
+
+    fn set_layout(
+        &mut self,
+        client: ClientId,
+        window: WindowId,
+        op: &LayoutOp,
+        now_ms: u64,
+    ) -> Vec<Out> {
+        let Some(session) = self.clients.get(client).and_then(|c| c.attached) else {
+            return self.fail(
+                client,
+                ErrorCode::InvalidRequest,
+                "a layout change needs an attachment",
+            );
+        };
+        let Some(area) = self.area_of(session) else {
+            return self.fail(client, ErrorCode::Internal, "the session has no geometry");
+        };
+        let limits = self.limits();
+        let Some(s) = self.reg.get_mut(session) else {
+            return self.fail(client, ErrorCode::NotFound, "the session vanished");
+        };
+        if s.find_window(window).is_none() {
+            return self.fail(client, ErrorCode::NotFound, format!("no window {window}"));
+        }
+        let mut new_pane = None;
+        let applied = match op {
+            LayoutOp::Split { pane, dir } => {
+                let cwd = s.pane(*pane).map_or_else(|| s.cwd.clone(), |p| p.cwd.clone());
+                let size = s.pane(*pane).map_or(Size::new(80, 24), |p| p.grid.size());
+                // A direction names an edge; a layout tree splits on an
+                // axis. Left and right divide width, up and down divide
+                // height, which is the whole of the translation.
+                let axis = if dir.is_horizontal() { Axis::Cols } else { Axis::Rows };
+                let created = s.split(*pane, axis, |id, win| {
+                    Pane::new(id, win, PaneKind::Shell, size, cwd.clone(), limits)
+                });
+                match created {
+                    Some(id) => {
+                        new_pane = Some((id, size, cwd));
+                        true
+                    }
+                    None => false,
+                }
+            }
+            LayoutOp::Close { pane } => s.close_pane(*pane, area),
+            LayoutOp::Focus { pane } => {
+                if s.pane(*pane).is_some() {
+                    if let Some(w) = s.window_mut() {
+                        w.focus = *pane;
+                    }
+                    true
+                } else {
+                    false
+                }
+            }
+            LayoutOp::FocusDir { dir } => {
+                s.window_mut().and_then(|w| w.focus_dir(area, *dir)).is_some()
+            }
+            LayoutOp::Zoom { pane, on } => {
+                if s.pane(*pane).is_some() {
+                    s.zoomed = if *on { Some(*pane) } else { None };
+                    true
+                } else {
+                    false
+                }
+            }
+            LayoutOp::Resize { .. } | LayoutOp::Swap { .. } | LayoutOp::Equalize => {
+                return self.fail(
+                    client,
+                    ErrorCode::InvalidRequest,
+                    "this daemon serves split, close, focus and zoom; resize, swap and \
+                     equalize need layout-tree operations artm-session does not expose",
+                );
+            }
+        };
+        if !applied {
+            return self.fail(
+                client,
+                ErrorCode::InvalidRequest,
+                format!("{op:?} did not apply to this layout"),
+            );
+        }
+        let mut out = Vec::new();
+        if let Some((pane, size, cwd)) = new_pane {
+            if let Err(e) = self.spawn_shell(session, pane, size, &cwd) {
+                tracing::error!(error = %e, "a split pane's shell did not start");
+            }
+            out.extend(self.publish(Payload::PaneCreated { pane, session }, now_ms));
+        }
+        self.epoch = self.epoch.saturating_add(1);
+        // Geometry is the daemon's, so a split is followed by the sizes it
+        // chose rather than by the client guessing them.
+        let size = self.area_of(session).map_or(Size::new(80, 24), |a| Size::new(a.w, a.h));
+        out.extend(self.apply_size(session, size, now_ms));
+        out.extend(self.rebuilt(session, now_ms));
+        out
+    }
+
+    /// Scrolling, which this daemon cannot serve and says so.
+    ///
+    /// Not an unfinished path: there is no wire type that can carry the answer.
+    /// `ScrollTarget` asks for rows above the viewport, and `Snapshot` is the
+    /// only message that carries rows — but `Grid::snapshot` is documented as
+    /// **clamped to the viewport**, deliberately, so that attach cost stays
+    /// bounded and "scrollback is fetched with explicit requests, not smuggled
+    /// into a snapshot". The explicit request was never added.
+    ///
+    /// So the two honest options were to answer with the viewport, which a
+    /// client would draw as though it were scrollback, or to refuse and name
+    /// what is missing. A terminal that silently ignores a page-up is worse
+    /// than one that says it cannot page up.
+    fn scroll(&mut self, client: ClientId, pane: PaneId, to: ScrollTarget) -> Vec<Out> {
+        if self.pane_of(client, pane).is_none() {
+            return self.fail(
+                client,
+                ErrorCode::NotFound,
+                format!("pane {pane} is not in the session this client is attached to"),
+            );
+        }
+        if matches!(to, ScrollTarget::Bottom) {
+            // The one target that is already true: the viewport *is* the
+            // bottom, so a client returning to it needs nothing but the
+            // snapshot it can already ask for.
+            let Some(p) = self.pane_of(client, pane) else { return Vec::new() };
+            return self.reply(
+                client,
+                DaemonMsg::Snapshot {
+                    pane,
+                    grid: Box::new(p.grid.snapshot(Region::viewport(p.grid.size()))),
+                },
+            );
+        }
+        self.fail(
+            client,
+            ErrorCode::InvalidRequest,
+            "this daemon cannot serve a scroll into scrollback: `Snapshot` is the only message \
+             that carries rows and `artm_grid::Grid::snapshot` is clamped to the viewport by \
+             design, so there is no wire type that can carry the answer. `ScrollTarget::Bottom` \
+             works. See crates/artmd/README.md.",
+        )
+    }
+
+    fn snapshot(&mut self, client: ClientId, pane: PaneId, region: Region) -> Vec<Out> {
+        let Some(p) = self.pane_of(client, pane) else {
+            return self.fail(
+                client,
+                ErrorCode::NotFound,
+                format!("pane {pane} is not in the session this client is attached to"),
+            );
+        };
+        if region.is_empty() {
+            return self.fail(
+                client,
+                ErrorCode::InvalidRequest,
+                format!("{region:?} is empty, so there is nothing to snapshot"),
+            );
+        }
+        if region.top < 0 {
+            // Refused rather than clamped. `Grid::snapshot` would silently
+            // return the viewport, and a client that asked for scrollback and
+            // got the viewport would draw the present as the past.
+            return self.fail(
+                client,
+                ErrorCode::InvalidRequest,
+                format!(
+                    "a region starting at row {} asks for scrollback, and `artm_grid`'s \
+                     snapshot is clamped to the viewport by design: it would answer with the \
+                     live rows instead. Nothing in the protocol can carry scrollback rows yet.",
+                    region.top
+                ),
+            );
+        }
+        self.reply(client, DaemonMsg::Snapshot { pane, grid: Box::new(p.grid.snapshot(region)) })
+    }
+
+    // ---- events ----
+
+    fn subscribe(&mut self, client: ClientId, sub: &Subscription, now_ms: u64) -> Vec<Out> {
+        let since = sub.since_seq;
+        let Some(c) = self.clients.get_mut(client) else { return Vec::new() };
+        c.subscription = Some(sub.clone());
+        c.coalesce_since_ms = now_ms;
+        c.last_seq = since.unwrap_or(self.seq);
+        c.pending_events.clear();
+        // The backlog, for a monitoring client that reconnected. Sent now
+        // rather than on the next tick, because a resuming subscriber asked to
+        // be caught up and `coalesce_ms` is about a live stream.
+        let topics = sub.topics;
+        let filter = sub.filter.clone();
+        let backlog: Vec<Event> = match since {
+            None => Vec::new(),
+            Some(seq) => self
+                .journal
+                .iter()
+                .filter(|e| e.seq > seq && topics.contains(e.topic()) && filter.matches(e))
+                .cloned()
+                .collect(),
+        };
+        if backlog.is_empty() {
+            return Vec::new();
+        }
+        if let Some(last) = backlog.last()
+            && let Some(c) = self.clients.get_mut(client)
+        {
+            c.last_seq = last.seq;
+        }
+        vec![Out { to: client, msg: DaemonMsg::Events(backlog) }]
+    }
+
+    /// Record an event and queue it for every interested subscriber.
+    ///
+    /// Returns the `Out`s a *zero-coalesce* subscriber is owed immediately;
+    /// everything else waits for [`Self::tick`] to close its window. An event
+    /// is journalled whether or not anybody is listening, because a subscriber
+    /// that connects later and asks for `since_seq` must find it.
+    fn publish(&mut self, payload: Payload, now_ms: u64) -> Vec<Out> {
+        self.seq = self.seq.saturating_add(1);
+        let event = Event { seq: self.seq, ts_ms: now_ms, payload };
+        if self.journal.len() >= JOURNAL_CAPACITY {
+            self.journal.pop_front();
+        }
+        self.journal.push_back(event.clone());
+
+        let topic = event.topic();
+        let mut immediate = Vec::new();
+        for (id, c) in self.clients.iter_mut() {
+            let Some(sub) = &c.subscription else { continue };
+            if !sub.topics.contains(topic) || !sub.filter.matches(&event) {
+                continue;
+            }
+            c.pending_events.push(event.clone());
+            if sub.coalesce_ms == 0 {
+                immediate.push((id, std::mem::take(&mut c.pending_events)));
+                c.last_seq = event.seq;
+                c.coalesce_since_ms = now_ms;
+            }
+        }
+        immediate
+            .into_iter()
+            .map(|(to, events)| Out { to, msg: DaemonMsg::Events(events) })
+            .collect()
+    }
+
+    // ---- runs ----
+
+    fn spawn_run(
+        &mut self,
+        client: ClientId,
+        session: SessionId,
+        pane: Option<PaneId>,
+        prompt: &str,
+        label: Option<&str>,
+        now_ms: u64,
+    ) -> Vec<Out> {
+        if prompt.trim().is_empty() {
+            return self.fail(
+                client,
+                ErrorCode::InvalidRequest,
+                "a run needs an objective: artm has to send the model something",
+            );
+        }
+        if self.reg.get(session).is_none() {
+            return self.fail(client, ErrorCode::NotFound, format!("no session {session}"));
+        }
+        let mut out = Vec::new();
+        let (pane, created) = match pane {
+            Some(p) => {
+                if self.reg.get(session).is_none_or(|s| s.pane(p).is_none()) {
+                    return self.fail(
+                        client,
+                        ErrorCode::NotFound,
+                        format!("no pane {p} in {session}"),
+                    );
+                }
+                (p, false)
+            }
+            None => {
+                let limits = self.limits();
+                let Some(s) = self.reg.get_mut(session) else {
+                    return self.fail(client, ErrorCode::NotFound, "the session vanished");
+                };
+                let size = s.panes.values().next().map_or(Size::new(80, 24), |p| p.grid.size());
+                let cwd = s.cwd.clone();
+                // An agent pane, not a shell pane: it has no pty of the
+                // daemon's own, because the run's shell lives inside the
+                // sandbox the turn loop built and its output arrives as
+                // `Update::Output`.
+                let id = s.panes.insert_with(|id| {
+                    let window =
+                        s.windows.first().map_or_else(|| WindowId::from_parts(0, 1), |w| w.id);
+                    Pane::new(id, window, PaneKind::Agent, size, cwd, limits)
+                });
+                (id, true)
+            }
+        };
+        if created {
+            out.extend(self.publish(Payload::PaneCreated { pane, session }, now_ms));
+        }
+
+        let run = self.runs.next_id();
+        let (cwd, size) = self
+            .reg
+            .get(session)
+            .map(|s| {
+                (
+                    s.worktree.map_or_else(|| s.cwd.clone(), |_| s.cwd.clone()),
+                    s.pane(pane).map_or(Size::new(80, 24), |p| p.grid.size()),
+                )
+            })
+            .unwrap_or_else(|| (std::path::PathBuf::from("/"), Size::new(80, 24)));
+        let req = LaunchRequest {
+            run,
+            session,
+            pane,
+            prompt: prompt.to_owned(),
+            label: label.map(ToOwned::to_owned),
+            cwd,
+            size,
+        };
+        let launched = self.launcher.launch(&req);
+        if let Some(s) = self.reg.get_mut(session)
+            && let Some(p) = s.pane_mut(pane)
+        {
+            p.run = Some(run);
+            p.kind = PaneKind::Agent;
+        }
+        let worktree = self.reg.get(session).and_then(|s| s.worktree);
+        self.runs.insert(RunRecord {
+            id: run,
+            session,
+            pane,
+            label: label.map(ToOwned::to_owned),
+            worktree,
+            state: TaskState::Starting,
+            started_ms: now_ms,
+            state_since_ms: now_ms,
+            question: None,
+            summary: None,
+            stop_reason: None,
+            exit_code: None,
+            outcome: None,
+            control: launched.as_ref().ok().and_then(|s| s.control.clone()),
+        });
+        out.extend(self.publish(
+            Payload::Run(RunEvent::Started {
+                run,
+                pane,
+                label: label.map(ToOwned::to_owned),
+                worktree,
+            }),
+            now_ms,
+        ));
+
+        match launched {
+            Ok(_) => {
+                self.idle_since_ms = None;
+                // Not an `Attached`: the client asked to start a run, and the
+                // thing it wants back is the run's identity, which arrives as
+                // the `Started` event it is subscribed to. A client that is not
+                // subscribed learns the run id from the roster.
+                out.extend(self.rebuilt(session, now_ms));
+            }
+            Err(e) => {
+                // The run exists and failed. That is a fact about the run, not
+                // an error about the request: `artm ls` must show it, and a
+                // client waiting on it must be released.
+                let reason = e.to_string();
+                out.extend(self.conclude_run(
+                    run,
+                    TaskState::Failed,
+                    &reason,
+                    None,
+                    OutcomeClass::Failure,
+                    now_ms,
+                ));
+                out.extend(self.fail(client, ErrorCode::Internal, reason));
+            }
+        }
+        out
+    }
+
+    fn run_control(
+        &mut self,
+        client: ClientId,
+        run: RunId,
+        action: &RunAction,
+        now_ms: u64,
+    ) -> Vec<Out> {
+        let Some(record) = self.runs.get_mut(run) else {
+            return self.fail(client, ErrorCode::NotFound, format!("no run {run}"));
+        };
+        match action {
+            RunAction::SetLabel { label } => {
+                record.label = Some(label.clone());
+                Vec::new()
+            }
+            RunAction::Interrupt | RunAction::Kill => {
+                let control = Control::from(action);
+                let Some(tx) = record.control.clone() else {
+                    return self.fail(
+                        client,
+                        ErrorCode::InvalidRequest,
+                        format!(
+                            "run {run} has no live turn loop to {}",
+                            match action {
+                                RunAction::Kill => "kill",
+                                _ => "interrupt",
+                            }
+                        ),
+                    );
+                };
+                if tx.send(control).is_err() {
+                    // The loop is gone but the record outlived it. Conclude the
+                    // run rather than reporting a plumbing failure: from the
+                    // user's side, the thing they asked to stop has stopped.
+                    return self.conclude_run(
+                        run,
+                        TaskState::Killed,
+                        "the run's turn loop had already stopped",
+                        None,
+                        OutcomeClass::UserAbort,
+                        now_ms,
+                    );
+                }
+                Vec::new()
+            }
+        }
+    }
+
+    /// Apply one update from a live turn loop.
+    pub fn apply_update(&mut self, update: &Update, now_ms: u64) -> Vec<Out> {
+        let run = update.run();
+        if self.runs.get(run).is_none() {
+            tracing::warn!(%run, "an update arrived for a run the daemon has forgotten");
+            return Vec::new();
+        }
+        let out = match update {
+            Update::State { to, confidence, reason, .. } => {
+                self.change_state(run, *to, *confidence, reason.clone(), now_ms)
+            }
+            Update::Asked { question, .. } => {
+                if let Some(r) = self.runs.get_mut(run) {
+                    r.question = Some(question.clone());
+                }
+                self.change_state(
+                    run,
+                    TaskState::AwaitingInput,
+                    Confidence::Certain,
+                    Reason::ModelAsked,
+                    now_ms,
+                )
+            }
+            Update::Finished { summary, outcome, code, .. } => {
+                if let Some(r) = self.runs.get_mut(run) {
+                    r.summary = Some(summary.clone());
+                }
+                self.conclude_run(run, TaskState::Finished, summary, *code, *outcome, now_ms)
+            }
+            Update::Failed { reason, .. } => self.conclude_run(
+                run,
+                TaskState::Failed,
+                reason,
+                None,
+                OutcomeClass::Failure,
+                now_ms,
+            ),
+            Update::Output { bytes, .. } => {
+                // Through the run's *session*, not through `find_pane_mut`: a
+                // `PaneId` is minted by a per-session slot map, so the first
+                // pane of every session has the same id and a search across
+                // sessions can find the wrong one. See `README.md`.
+                let at = self.runs.get(run).map(|r| (r.session, r.pane));
+                if let Some((session, pane)) = at
+                    && let Some(s) = self.reg.get_mut(session)
+                    && let Some(p) = s.pane_mut(pane)
+                {
+                    p.feed(bytes);
+                }
+                Vec::new()
+            }
+        };
+        self.deliver(out)
+    }
+
+    fn change_state(
+        &mut self,
+        run: RunId,
+        to: TaskState,
+        confidence: Confidence,
+        reason: Reason,
+        now_ms: u64,
+    ) -> Vec<Out> {
+        let Some(ev) = self.runs.change_state(run, to, confidence, reason, now_ms) else {
+            return Vec::new();
+        };
+        let mut out = self.publish(Payload::Run(ev), now_ms);
+        out.extend(self.settle_waits(now_ms));
+        out
+    }
+
+    /// End a run: its state, its record, its event, and anybody waiting on it.
+    fn conclude_run(
+        &mut self,
+        run: RunId,
+        state: TaskState,
+        reason: &str,
+        code: Option<i32>,
+        outcome: OutcomeClass,
+        now_ms: u64,
+    ) -> Vec<Out> {
+        let started = self.runs.get(run).map_or(now_ms, |r| r.started_ms);
+        if let Some(r) = self.runs.get_mut(run) {
+            r.exit_code = code;
+            r.outcome = Some(outcome);
+            if state != TaskState::Finished {
+                r.stop_reason = Some(reason.to_owned());
+            }
+            r.control = None;
+        }
+        let mut out = Vec::new();
+        if let Some(ev) = self.runs.change_state(
+            run,
+            state,
+            Confidence::Certain,
+            Reason::Exited { code, signal: None },
+            now_ms,
+        ) {
+            out.extend(self.publish(Payload::Run(ev), now_ms));
+        }
+        out.extend(self.publish(
+            Payload::Run(RunEvent::Finished {
+                run,
+                code,
+                signal: None,
+                outcome,
+                duration_ms: now_ms.saturating_sub(started),
+                // Not asked: answering it means two independent reads of git
+                // state, and `artm-worktree` refuses to guess. A run whose
+                // worktree the daemon did not create has none to be dirty.
+                worktree_dirty: false,
+            }),
+            now_ms,
+        ));
+        out.extend(self.settle_waits(now_ms));
+        out
+    }
+
+    // ---- waits ----
+
+    fn wait(
+        &mut self,
+        client: ClientId,
+        run: Option<RunId>,
+        label: Option<&str>,
+        state: Option<TaskState>,
+        timeout_ms: Option<u64>,
+        now_ms: u64,
+    ) -> Vec<Out> {
+        if run.is_none() && label.is_none() {
+            return self.fail(
+                client,
+                ErrorCode::InvalidRequest,
+                "a wait needs a run id or a label to name what it is waiting for",
+            );
+        }
+        let waiting = Waiting {
+            client,
+            run,
+            label: label.map(ToOwned::to_owned),
+            state,
+            deadline_ms: timeout_ms.map(|t| now_ms.saturating_add(t)),
+        };
+        // Already satisfied is the common case for a script that polls, and
+        // answering it now rather than on the next tick is what makes
+        // `artm wait` usable in a loop.
+        if let Some(out) = self.satisfy(&waiting) {
+            return vec![out];
+        }
+        self.waits.push(waiting);
+        Vec::new()
+    }
+
+    /// The `WaitResult` a wait is owed, if it is owed one.
+    fn satisfy(&self, w: &Waiting) -> Option<Out> {
+        let record = match (w.run, w.label.as_deref()) {
+            (Some(run), _) => self.runs.get(run)?,
+            (None, Some(label)) => self.runs.by_label(label)?,
+            (None, None) => return None,
+        };
+        let reached = match w.state {
+            // No state named: any end of the run will do, which is what
+            // `artm wait <run>` with no `--state` means.
+            None => {
+                matches!(record.state, TaskState::Finished | TaskState::Failed | TaskState::Killed)
+            }
+            Some(want) => record.state == want,
+        };
+        if !reached {
+            return None;
+        }
+        Some(Out {
+            to: w.client,
+            msg: DaemonMsg::WaitResult {
+                run: record.id,
+                state: record.state,
+                code: record.exit_code,
+                timed_out: false,
+            },
+        })
+    }
+
+    /// Answer every wait that has been satisfied or has expired.
+    fn settle_waits(&mut self, now_ms: u64) -> Vec<Out> {
+        let mut out = Vec::new();
+        let mut keep = Vec::new();
+        for w in std::mem::take(&mut self.waits) {
+            if let Some(o) = self.satisfy(&w) {
+                out.push(o);
+                continue;
+            }
+            if w.deadline_ms.is_some_and(|d| now_ms >= d) {
+                // The run's current state, not a fabricated one: a timed-out
+                // wait reports what the run is actually doing, and the client
+                // exits 124 because of the flag rather than because of the
+                // state.
+                let record = match (w.run, w.label.as_deref()) {
+                    (Some(run), _) => self.runs.get(run),
+                    (None, Some(label)) => self.runs.by_label(label),
+                    (None, None) => None,
+                };
+                let (id, state, code) = record.map_or_else(
+                    || (w.run.unwrap_or_else(|| RunId::from_parts(0, 1)), TaskState::Unknown, None),
+                    |r| (r.id, r.state, r.exit_code),
+                );
+                out.push(Out {
+                    to: w.client,
+                    msg: DaemonMsg::WaitResult { run: id, state, code, timed_out: true },
+                });
+                continue;
+            }
+            keep.push(w);
+        }
+        self.waits = keep;
+        out
+    }
+
+    // ---- the frame tick ----
+
+    /// One tick: drain the ptys, then send each client at most one frame.
+    ///
+    /// The whole reason deltas exist is that this is the only place terminal
+    /// content reaches a socket. A pane producing 100 MB/s costs sixty deltas a
+    /// second here, not 100 MB/s, and that property belongs to `artm-grid` —
+    /// the daemon's job is not to defeat it by queueing per write.
+    pub fn tick(&mut self, now_ms: u64) -> Vec<Out> {
+        let mut out = self.drain_ptys(now_ms);
+        out.extend(self.frame(now_ms));
+        out.extend(self.flush_events(now_ms));
+        out.extend(self.settle_waits(now_ms));
+        self.deliver(out)
+    }
+
+    /// Read what the children have written, and reap the ones that are gone.
+    fn drain_ptys(&mut self, now_ms: u64) -> Vec<Out> {
+        let mut buf = [0u8; 64 * 1024];
+        let panes: Vec<(SessionId, PaneId, artm_pty::PtyHandle)> = self
+            .reg
+            .iter()
+            .flat_map(|(sid, s)| {
+                s.panes.values().filter_map(move |p| p.pty.map(|h| (sid, p.id, h)))
+            })
+            .collect();
+        let mut out = Vec::new();
+        for (session, pane, handle) in panes {
+            let mut passthrough: Vec<u8> = Vec::new();
+            loop {
+                match self.sup.read(handle, &mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        if let Some(s) = self.reg.get_mut(session)
+                            && let Some(p) = s.pane_mut(pane)
+                        {
+                            p.feed(&buf[..n]);
+                            if p.passthrough {
+                                passthrough.extend_from_slice(&buf[..n]);
+                            }
+                        }
+                        if n < buf.len() {
+                            break;
+                        }
+                    }
+                    Err(e) if e.is_would_block() => break,
+                    Err(e) => {
+                        tracing::debug!(%pane, error = %e, "a pty read ended");
+                        break;
+                    }
+                }
+            }
+            if !passthrough.is_empty() {
+                for c in self.clients.attached_to(session).collect::<Vec<_>>() {
+                    if self.clients.get(c).is_some_and(|c| c.passthrough) {
+                        out.push(Out {
+                            to: c,
+                            msg: DaemonMsg::Passthrough { pane, bytes: passthrough.clone() },
+                        });
+                    }
+                }
+            }
+            if let Ok(Some(status)) = self.sup.reap(handle) {
+                out.extend(self.pane_exited(session, pane, handle, status, now_ms));
+            }
+        }
+        out
+    }
+
+    fn pane_exited(
+        &mut self,
+        session: SessionId,
+        pane: PaneId,
+        handle: artm_pty::PtyHandle,
+        status: artm_pty::ExitStatus,
+        now_ms: u64,
+    ) -> Vec<Out> {
+        if let Some(s) = self.reg.get_mut(session)
+            && let Some(p) = s.pane_mut(pane)
+        {
+            if p.exit.is_some() {
+                return Vec::new();
+            }
+            p.exit = Some(status);
+            p.pty = None;
+            p.dirty = true;
+        }
+        if let Err(e) = self.sup.close(handle) {
+            tracing::debug!(error = %e, "closing a reaped pty");
+        }
+        let mut out = Vec::new();
+        for c in self.clients.attached_to(session).collect::<Vec<_>>() {
+            out.push(Out {
+                to: c,
+                msg: DaemonMsg::PaneExit { pane, code: Some(status.shell_code()), signal: None },
+            });
+        }
+        out.extend(self.publish(
+            Payload::PaneExited { pane, code: Some(status.shell_code()), signal: None },
+            now_ms,
+        ));
+        out
+    }
+
+    /// One delta batch per session, fanned out to its attached clients.
+    fn frame(&mut self, _now_ms: u64) -> Vec<Out> {
+        let sessions: Vec<SessionId> = self.reg.iter().map(|(id, _)| id).collect();
+        let mut out = Vec::new();
+        for session in sessions {
+            if self.clients.attach_count(session) == 0 {
+                // Nobody is looking. The grids are still fed — a session
+                // survives client exit, which is the reason the daemon exists —
+                // but the damage is left to accumulate rather than being
+                // diffed for nobody. The next attach sends snapshots anyway.
+                continue;
+            }
+            // Taken once per pane, not once per client: `take_delta` resets the
+            // grid's damage, so computing it per client would hand the second
+            // client an empty delta and leave its screen behind forever.
+            let mut deltas: Vec<(PaneId, GridDelta)> = Vec::new();
+            let mut focus = None;
+            if let Some(s) = self.reg.get_mut(session) {
+                focus = s.focus();
+                for p in s.panes.values_mut() {
+                    if !p.dirty {
+                        continue;
+                    }
+                    let delta = p.grid.take_delta();
+                    p.dirty = false;
+                    if !delta.is_empty() {
+                        deltas.push((p.id, delta));
+                    }
+                }
+            }
+            if deltas.is_empty() {
+                continue;
+            }
+            let Some(focus) = focus else { continue };
+            let weight: usize = deltas.iter().map(|(_, d)| d.weight()).sum();
+            for client in self.clients.attached_to(session).collect::<Vec<_>>() {
+                let over = self
+                    .clients
+                    .get(client)
+                    .is_some_and(|c| c.queued_bytes.saturating_add(weight) > CLIENT_QUEUE_BUDGET);
+                if over {
+                    // The rule is never grow and never block: this client is
+                    // owed a snapshot instead, and the pane's reader is not
+                    // slowed down for it.
+                    tracing::info!(
+                        ?client,
+                        weight,
+                        "a client is behind; resyncing with snapshots instead of queueing deltas"
+                    );
+                    if let Some(c) = self.clients.get_mut(client) {
+                        for (pane, _) in &deltas {
+                            if !c.owes_snapshot.contains(pane) {
+                                c.owes_snapshot.push(*pane);
+                            }
+                        }
+                    }
+                    continue;
+                }
+                out.push(Out {
+                    to: client,
+                    msg: DaemonMsg::FrameDelta { epoch: self.epoch, panes: deltas.clone(), focus },
+                });
+            }
+            // Whatever a client was owed, it gets now that its queue has room.
+            out.extend(self.pay_snapshots(session));
+        }
+        out
+    }
+
+    /// Send the snapshots a client is owed after a dropped delta.
+    fn pay_snapshots(&mut self, session: SessionId) -> Vec<Out> {
+        let mut out = Vec::new();
+        for client in self.clients.attached_to(session).collect::<Vec<_>>() {
+            let owed = match self.clients.get(client) {
+                Some(c) if c.queued_bytes < CLIENT_QUEUE_BUDGET / 2 => c.owes_snapshot.clone(),
+                _ => continue,
+            };
+            if owed.is_empty() {
+                continue;
+            }
+            for pane in &owed {
+                if let Some((_, p)) = self.reg.find_pane(*pane) {
+                    out.push(Out {
+                        to: client,
+                        msg: DaemonMsg::Snapshot {
+                            pane: *pane,
+                            grid: Box::new(p.grid.snapshot(Region::viewport(p.grid.size()))),
+                        },
+                    });
+                }
+            }
+            if let Some(c) = self.clients.get_mut(client) {
+                c.owes_snapshot.clear();
+            }
+        }
+        out
+    }
+
+    /// Send each subscriber whatever its coalesce window has collected.
+    fn flush_events(&mut self, now_ms: u64) -> Vec<Out> {
+        let mut out = Vec::new();
+        for (id, c) in self.clients.iter_mut() {
+            if c.pending_events.is_empty() || !c.coalesce_elapsed(now_ms) {
+                continue;
+            }
+            let events = std::mem::take(&mut c.pending_events);
+            if let Some(last) = events.last() {
+                c.last_seq = last.seq;
+            }
+            c.coalesce_since_ms = now_ms;
+            out.push(Out { to: id, msg: DaemonMsg::Events(events) });
+        }
+        out
+    }
+
+    /// The event every subscriber gets first.
+    pub fn started(&mut self, now_ms: u64) -> Vec<Out> {
+        self.publish(Payload::DaemonStarted { version: crate::DAEMON_VERSION.to_owned() }, now_ms)
+    }
+
+    /// Replace the configuration, atomically.
+    ///
+    /// Whole-value replacement is the atomicity: a reload that got half-way
+    /// would be worse than a stale configuration, which is why `Loader::load`
+    /// either returns a complete `Loaded` or an error and this takes the
+    /// finished value.
+    pub fn reload(&mut self, loaded: artm_config::Loaded, now_ms: u64) -> Vec<Out> {
+        let socket_changed = loaded.config.daemon.socket != self.cfg.config.daemon.socket;
+        let exit_changed = loaded.config.daemon.on_exit != self.cfg.config.daemon.on_exit;
+        let mut errors = Vec::new();
+        if socket_changed {
+            errors.push(
+                "daemon.socket changed, which this daemon cannot apply while running; restart it"
+                    .to_owned(),
+            );
+        }
+        if exit_changed {
+            errors.push(
+                "daemon.on_exit changed and will apply from now on, not to children already \
+                 running"
+                    .to_owned(),
+            );
+        }
+        self.cfg = loaded;
+        self.publish(Payload::ConfigReloaded { ok: true, errors }, now_ms)
+    }
+
+    /// Record how many bytes a client's socket still has not taken.
+    ///
+    /// Reported by the serve loop rather than counted here, because the queue
+    /// lives next to the socket. The frame logic reads it to decide whether to
+    /// send this tick's delta or to resync instead.
+    pub fn note_queue(&mut self, client: ClientId, bytes: usize) {
+        if let Some(c) = self.clients.get_mut(client) {
+            c.queued_bytes = bytes;
+        }
+    }
+
+    /// Record that a client lost a frame and is owed a snapshot of these panes.
+    pub fn owe_snapshot(&mut self, client: ClientId, panes: Vec<PaneId>) {
+        let Some(c) = self.clients.get_mut(client) else { return };
+        c.queued_bytes = CLIENT_QUEUE_BUDGET;
+        for pane in panes {
+            if !c.owes_snapshot.contains(&pane) {
+                c.owes_snapshot.push(pane);
+            }
+        }
+    }
+
+    /// Report a configuration reload that did not happen.
+    ///
+    /// A separate entry point from [`Self::reload`] because the two outcomes
+    /// are genuinely different: a failed reload changes nothing at all, and the
+    /// event has to say so rather than claiming a config that was not applied.
+    pub fn reload_failed(&mut self, error: &str, now_ms: u64) -> Vec<Out> {
+        let out = self
+            .publish(Payload::ConfigReloaded { ok: false, errors: vec![error.to_owned()] }, now_ms);
+        self.deliver(out)
+    }
+
+    /// What to write to `state.json`.
+    #[must_use]
+    pub fn state_snapshot(&self, now_ms: u64) -> crate::persist::State {
+        let sessions = self
+            .reg
+            .iter()
+            .map(|(id, s)| crate::persist::SessionState {
+                id,
+                name: s.name.clone(),
+                cwd: s.cwd.clone(),
+                size: s.panes.values().next().map_or(Size::new(80, 24), |p| p.grid.size()),
+                created_ms: s.created_ms,
+                last_activity_ms: s.last_activity_ms,
+                panes: s
+                    .panes
+                    .iter()
+                    .map(|(pid, p)| crate::persist::PaneState {
+                        id: pid,
+                        size: p.grid.size(),
+                        cwd: p.cwd.clone(),
+                        agent: p.is_agent(),
+                        run: p.run,
+                    })
+                    .collect(),
+            })
+            .collect();
+        let runs = self
+            .runs
+            .iter()
+            .map(|r| crate::persist::RunState {
+                id: r.id,
+                session: r.session,
+                pane: r.pane,
+                label: r.label.clone(),
+                state: r.state,
+                started_ms: r.started_ms,
+                summary: r.summary.clone(),
+                stop_reason: r.stop_reason.clone(),
+                exit_code: r.exit_code,
+                outcome: r.outcome,
+            })
+            .collect();
+        crate::persist::State {
+            version: crate::persist::STATE_VERSION,
+            saved_ms: now_ms,
+            sessions,
+            runs,
+            next_run_slot: self.runs.next_slot(),
+        }
+    }
+
+    /// Adopt what a previous daemon wrote down.
+    ///
+    /// Run *records* come back and sessions do not, and the asymmetry is not an
+    /// omission. A pty is a file descriptor and a child is a process; neither
+    /// survives the process that owned them, so a session read back from disk
+    /// would have panes with no children. Presenting one as attachable would be
+    /// presenting something that cannot work, so the sessions that were lost
+    /// are reported as warnings and the runs that were live come back
+    /// `Orphaned` — which is the event that exists for exactly this.
+    ///
+    /// The run id counter is restored too, because a `RunId` in a journal must
+    /// never come to mean a different run.
+    pub fn restore(
+        &mut self,
+        state: &crate::persist::State,
+        now_ms: u64,
+    ) -> (Vec<Out>, Vec<String>) {
+        let mut warnings = Vec::new();
+        if !state.sessions.is_empty() {
+            warnings.push(format!(
+                "{} session(s) from the previous daemon did not survive its exit; their panes'                  children were reparented and cannot be re-attached",
+                state.sessions.len()
+            ));
+        }
+        self.runs.restore_slot(state.next_run_slot);
+        let mut out = Vec::new();
+        for r in &state.runs {
+            let was_live = r.was_live();
+            self.runs.insert(RunRecord {
+                id: r.id,
+                session: r.session,
+                pane: r.pane,
+                label: r.label.clone(),
+                worktree: None,
+                state: if was_live { TaskState::Killed } else { r.state },
+                started_ms: r.started_ms,
+                state_since_ms: now_ms,
+                question: None,
+                summary: r.summary.clone(),
+                stop_reason: if was_live {
+                    Some("the daemon restarted and this run's process is gone".to_owned())
+                } else {
+                    r.stop_reason.clone()
+                },
+                exit_code: r.exit_code,
+                outcome: r.outcome,
+                control: None,
+            });
+            if was_live {
+                out.extend(self.publish(Payload::Run(RunEvent::Orphaned { run: r.id }), now_ms));
+            }
+        }
+        (out, warnings)
+    }
+
+    /// Whether anything needs the tick to keep running at frame rate.
+    ///
+    /// A daemon with no live pane and no attached client has nothing to drain
+    /// and nothing to draw, so it can sleep much longer than a frame. This is
+    /// the mitigation for draining ptys on the tick rather than on an `epoll`
+    /// wake: the cost is paid only while there is something to read.
+    #[must_use]
+    pub fn wants_frames(&self) -> bool {
+        self.reg.iter().any(|(_, s)| s.panes.values().any(|p| p.pty.is_some()))
+            || self.clients.iter().any(|(_, c)| c.attached.is_some())
+    }
+}
+
+impl From<&RunAction> for Control {
+    fn from(a: &RunAction) -> Self {
+        match a {
+            RunAction::Kill => Self::Kill,
+            _ => Self::Interrupt,
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use crate::runs::{RefusingLauncher, Spawned};
+    use artm_proto::{ClientCaps, Codec, Features, Subscription, TopicSet};
+    use artm_pty::{MockSupervisor, Script};
+
+    const SIZE: Size = Size::new(80, 24);
+
+    /// A launcher that records what it was asked for and succeeds.
+    ///
+    /// Not a mock daemon and not a stub turn loop: it answers the one question
+    /// the daemon asks a launcher — "did this start?" — and hands back a
+    /// control channel the test can read, which is how a `RunControl` is
+    /// checked without a sandbox.
+    #[derive(Debug, Default)]
+    struct ScriptedLauncher {
+        launched: std::rc::Rc<std::cell::RefCell<Vec<LaunchRequest>>>,
+        control:
+            std::rc::Rc<std::cell::RefCell<Vec<tokio::sync::mpsc::UnboundedReceiver<Control>>>>,
+    }
+
+    impl Launcher for ScriptedLauncher {
+        fn launch(&mut self, req: &LaunchRequest) -> Result<Spawned> {
+            self.launched.borrow_mut().push(req.clone());
+            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            self.control.borrow_mut().push(rx);
+            Ok(Spawned { control: Some(tx) })
+        }
+    }
+
+    fn config() -> artm_config::Loaded {
+        artm_config::Loader::new(artm_config::Paths::rooted(std::path::Path::new(
+            "/nonexistent-artmd-config-root",
+        )))
+        .load()
+        .expect("the defaults must load")
+    }
+
+    fn daemon_with(sup: MockSupervisor, launcher: Box<dyn Launcher>) -> Daemon {
+        Daemon::new(config(), Box::new(sup), launcher, 0)
+    }
+
+    fn daemon() -> Daemon {
+        let mut sup = MockSupervisor::new();
+        // Every pane this daemon spawns gets a shell that says something, so a
+        // frame has content to carry.
+        for _ in 0..8 {
+            sup.push_script(Script::say("$ "));
+        }
+        daemon_with(sup, Box::new(RefusingLauncher))
+    }
+
+    /// A daemon with nothing in it, for `crate::serve`'s interval test.
+    pub(crate) fn idle_daemon() -> Daemon {
+        Daemon::new(config(), Box::new(MockSupervisor::new()), Box::new(RefusingLauncher), 0)
+    }
+
+    fn negotiated(features: Features) -> Negotiated {
+        Negotiated { features, codec: Codec::Postcard, proto_minor: artm_proto::PROTO_MINOR }
+    }
+
+    /// A client with everything negotiated, which is what the real client
+    /// offers.
+    fn join(d: &mut Daemon) -> ClientId {
+        d.admit(negotiated(Features::daemon_default()), "test".into(), 0)
+    }
+
+    fn caps() -> ClientCaps {
+        ClientCaps { size: SIZE, truecolor: true, sync_output: true, kitty_kbd: false, mouse: true }
+    }
+
+    fn create(d: &mut Daemon, client: ClientId, name: &str) -> SessionId {
+        let out = d.handle(
+            client,
+            &ClientMsg::CreateSession {
+                name: Some(name.to_owned()),
+                cwd: Some("/tmp".to_owned()),
+                size: SIZE,
+                branch: None,
+                from_ref: None,
+            },
+            10,
+        );
+        out.iter()
+            .find_map(|o| match &o.msg {
+                DaemonMsg::Attached { session, .. } => Some(session.summary.id),
+                DaemonMsg::Error { text, .. } => panic!("create failed: {text}"),
+                _ => None,
+            })
+            .expect("a create answers with the session it made")
+    }
+
+    fn only(out: &[Out], to: ClientId) -> Vec<&DaemonMsg> {
+        out.iter().filter(|o| o.to == to).map(|o| &o.msg).collect()
+    }
+
+    // ---- the basics ----
+
+    #[test]
+    fn a_ping_is_answered_to_the_client_that_sent_it_and_to_nobody_else() {
+        let mut d = daemon();
+        let a = join(&mut d);
+        let b = join(&mut d);
+        let out = d.handle(a, &ClientMsg::Ping { token: 7 }, 0);
+        assert_eq!(out, vec![Out { to: a, msg: DaemonMsg::Pong { token: 7 } }]);
+        assert!(only(&out, b).is_empty());
+    }
+
+    #[test]
+    fn a_message_from_a_client_that_hung_up_is_dropped_rather_than_answered() {
+        let mut d = daemon();
+        let gone = join(&mut d);
+        d.forget(gone, 0);
+        assert!(d.handle(gone, &ClientMsg::Ping { token: 1 }, 0).is_empty());
+    }
+
+    #[test]
+    fn a_second_hello_is_a_protocol_error_rather_than_a_second_handshake() {
+        let mut d = daemon();
+        let c = join(&mut d);
+        let out = d.handle(
+            c,
+            &artm_proto::handshake::hello(Codec::Postcard, Features::empty(), "again"),
+            0,
+        );
+        match &out[0].msg {
+            DaemonMsg::Error { code, text } => {
+                assert_eq!(*code, ErrorCode::InvalidRequest);
+                assert!(text.contains("handshake is over"), "{text}");
+            }
+            other => panic!("expected an error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn listing_sessions_reports_what_was_created() {
+        let mut d = daemon();
+        let c = join(&mut d);
+        let out = d.handle(c, &ClientMsg::ListSessions, 0);
+        match &out[0].msg {
+            DaemonMsg::SessionList(list) => assert!(list.is_empty()),
+            other => panic!("{other:?}"),
+        }
+        create(&mut d, c, "work");
+        let out = d.handle(c, &ClientMsg::ListSessions, 0);
+        match &out[0].msg {
+            DaemonMsg::SessionList(list) => {
+                assert_eq!(list.len(), 1);
+                assert_eq!(list[0].name, "work");
+                assert_eq!(list[0].panes, 1);
+                assert_eq!(list[0].attached, 0, "creating a session does not attach to it");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_session_name_that_is_taken_is_refused_by_name() {
+        let mut d = daemon();
+        let c = join(&mut d);
+        create(&mut d, c, "work");
+        let out = d.handle(
+            c,
+            &ClientMsg::CreateSession {
+                name: Some("work".into()),
+                cwd: None,
+                size: SIZE,
+                branch: None,
+                from_ref: None,
+            },
+            0,
+        );
+        match &out[0].msg {
+            DaemonMsg::Error { code, text } => {
+                assert_eq!(*code, ErrorCode::AlreadyExists);
+                assert!(text.contains("work"), "{text}");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// Not a refusal of a feature artm will not have: a worktree per session is
+    /// specified. Refusing it by name is the alternative to accepting the
+    /// request and silently running somewhere else.
+    #[test]
+    fn asking_for_a_worktree_is_refused_with_what_to_do_instead() {
+        let mut d = daemon();
+        let c = join(&mut d);
+        let out = d.handle(
+            c,
+            &ClientMsg::CreateSession {
+                name: None,
+                cwd: None,
+                size: SIZE,
+                branch: Some("feature".into()),
+                from_ref: None,
+            },
+            0,
+        );
+        match &out[0].msg {
+            DaemonMsg::Error { code, text } => {
+                assert_eq!(*code, ErrorCode::InvalidRequest);
+                assert!(text.contains("worktree"), "{text}");
+                assert!(text.contains("cwd"), "the refusal must say what to do instead: {text}");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    // ---- attaching, and the fan-out ----
+
+    #[test]
+    fn attaching_sends_the_layout_and_then_authoritative_state() {
+        let mut d = daemon();
+        let c = join(&mut d);
+        let session = create(&mut d, c, "work");
+        let out = d.handle(
+            c,
+            &ClientMsg::Attach { session: Some(session), caps: caps(), passthrough: false },
+            20,
+        );
+        let msgs = only(&out, c);
+        let attached = msgs.iter().position(|m| matches!(m, DaemonMsg::Attached { .. }));
+        let snapshot = msgs.iter().position(|m| matches!(m, DaemonMsg::Snapshot { .. }));
+        assert!(attached.is_some(), "{msgs:?}");
+        assert!(
+            snapshot > attached,
+            "a snapshot before the layout would arrive for a pane the client has not heard of"
+        );
+    }
+
+    #[test]
+    fn attaching_with_no_session_named_takes_the_most_recent() {
+        let mut d = daemon();
+        let c = join(&mut d);
+        create(&mut d, c, "first");
+        let second = create(&mut d, c, "second");
+        let out =
+            d.handle(c, &ClientMsg::Attach { session: None, caps: caps(), passthrough: false }, 0);
+        let got = out.iter().find_map(|o| match &o.msg {
+            DaemonMsg::Attached { session, .. } => Some(session.summary.id),
+            _ => None,
+        });
+        assert_eq!(got, Some(second));
+    }
+
+    #[test]
+    fn attaching_when_there_is_nothing_to_attach_to_says_how_to_make_one() {
+        let mut d = daemon();
+        let c = join(&mut d);
+        let out =
+            d.handle(c, &ClientMsg::Attach { session: None, caps: caps(), passthrough: false }, 0);
+        match &out[0].msg {
+            DaemonMsg::Error { code, text } => {
+                assert_eq!(*code, ErrorCode::NotFound);
+                assert!(text.contains("artm new"), "{text}");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// The fan-out property a single-connection test cannot see: two clients on
+    /// one session both get the frame, and the delta is computed once.
+    #[test]
+    fn both_clients_attached_to_one_session_get_the_same_frame() {
+        let mut d = daemon();
+        let a = join(&mut d);
+        let b = join(&mut d);
+        let session = create(&mut d, a, "work");
+        d.handle(
+            a,
+            &ClientMsg::Attach { session: Some(session), caps: caps(), passthrough: false },
+            0,
+        );
+        d.handle(
+            b,
+            &ClientMsg::Attach { session: Some(session), caps: caps(), passthrough: false },
+            0,
+        );
+        // Drain the attach-time frame so the next tick is about new output.
+        d.tick(1);
+
+        let pane = d.reg.get(session).and_then(artm_session::Session::focus).unwrap();
+        d.reg.get_mut(session).unwrap().pane_mut(pane).unwrap().feed(b"hello");
+
+        let out = d.tick(2);
+        let deltas: Vec<&DaemonMsg> = out
+            .iter()
+            .filter(|o| matches!(o.msg, DaemonMsg::FrameDelta { .. }))
+            .map(|o| &o.msg)
+            .collect();
+        assert_eq!(deltas.len(), 2, "one delta per attached client: {out:?}");
+        assert_eq!(deltas[0], deltas[1], "and the same delta, computed once");
+    }
+
+    /// `take_delta` resets the grid's damage, so a daemon that computed one per
+    /// client would hand the second an empty delta and leave its screen behind
+    /// forever. This is that bug, pinned.
+    #[test]
+    fn the_second_client_is_not_left_with_an_empty_delta() {
+        let mut d = daemon();
+        let a = join(&mut d);
+        let b = join(&mut d);
+        let session = create(&mut d, a, "work");
+        for c in [a, b] {
+            d.handle(
+                c,
+                &ClientMsg::Attach { session: Some(session), caps: caps(), passthrough: false },
+                0,
+            );
+        }
+        d.tick(1);
+        let pane = d.reg.get(session).and_then(artm_session::Session::focus).unwrap();
+        d.reg.get_mut(session).unwrap().pane_mut(pane).unwrap().feed(b"x");
+        let out = d.tick(2);
+        for client in [a, b] {
+            let got = only(&out, client);
+            let delta = got.iter().find_map(|m| match m {
+                DaemonMsg::FrameDelta { panes, .. } => Some(panes),
+                _ => None,
+            });
+            let panes = delta.unwrap_or_else(|| panic!("{client:?} got no frame: {got:?}"));
+            assert!(!panes[0].1.is_empty(), "{client:?} got an empty delta");
+        }
+    }
+
+    #[test]
+    fn a_tick_with_nothing_new_sends_nothing() {
+        let mut d = daemon();
+        let c = join(&mut d);
+        let session = create(&mut d, c, "work");
+        d.handle(
+            c,
+            &ClientMsg::Attach { session: Some(session), caps: caps(), passthrough: false },
+            0,
+        );
+        d.tick(1);
+        assert!(
+            d.tick(2).iter().all(|o| !matches!(o.msg, DaemonMsg::FrameDelta { .. })),
+            "an idle session must not cost a frame"
+        );
+    }
+
+    #[test]
+    fn a_session_nobody_is_watching_is_still_fed_but_not_diffed() {
+        let mut d = daemon();
+        let c = join(&mut d);
+        let session = create(&mut d, c, "work");
+        let pane = d.reg.get(session).and_then(artm_session::Session::focus).unwrap();
+        d.reg.get_mut(session).unwrap().pane_mut(pane).unwrap().feed(b"work carries on");
+        let out = d.tick(1);
+        assert!(out.iter().all(|o| !matches!(o.msg, DaemonMsg::FrameDelta { .. })));
+        let drawn =
+            d.reg.get(session).unwrap().pane(pane).unwrap().grid.line_text(0).unwrap_or_default();
+        assert!(
+            drawn.contains("work carries on"),
+            "the session survives client exit, which is the reason the daemon exists: {drawn:?}"
+        );
+    }
+
+    // ---- what a client is allowed to be told ----
+
+    #[test]
+    fn a_client_without_the_scrollback_bit_is_never_sent_a_snapshot() {
+        let mut d = daemon();
+        let full = join(&mut d);
+        let narrow = d.admit(negotiated(Features::TRUECOLOR), "narrow".into(), 0);
+        let session = create(&mut d, full, "work");
+        let out = d.handle(
+            narrow,
+            &ClientMsg::Attach { session: Some(session), caps: caps(), passthrough: false },
+            0,
+        );
+        assert!(
+            out.iter().all(|o| !matches!(o.msg, DaemonMsg::Snapshot { .. })),
+            "postcard cannot skip an unnegotiated message, so sending one is a mis-decode: {out:?}"
+        );
+        assert!(out.iter().any(|o| matches!(o.msg, DaemonMsg::Attached { .. })), "{out:?}");
+    }
+
+    #[test]
+    fn passthrough_is_refused_to_a_client_that_did_not_negotiate_the_bit() {
+        let mut d = daemon();
+        let narrow = d.admit(
+            negotiated(Features::daemon_default() & !Features::PASSTHROUGH),
+            "narrow".into(),
+            0,
+        );
+        let session = create(&mut d, narrow, "work");
+        d.handle(
+            narrow,
+            &ClientMsg::Attach { session: Some(session), caps: caps(), passthrough: true },
+            0,
+        );
+        assert!(
+            !d.clients.get(narrow).unwrap().passthrough,
+            "the bit is the licence and the field is the request"
+        );
+    }
+
+    // ---- input ----
+
+    #[test]
+    fn input_reaches_the_pane_it_names() {
+        let mut sup = MockSupervisor::new();
+        sup.push_script(Script::say(""));
+        let mut d = daemon_with(sup, Box::new(RefusingLauncher));
+        let c = join(&mut d);
+        let session = create(&mut d, c, "work");
+        d.handle(
+            c,
+            &ClientMsg::Attach { session: Some(session), caps: caps(), passthrough: false },
+            0,
+        );
+        let pane = d.reg.get(session).and_then(artm_session::Session::focus).unwrap();
+        let out = d.handle(c, &ClientMsg::Input { pane, bytes: b"ls\r".to_vec() }, 0);
+        assert!(out.is_empty(), "input is not answered: {out:?}");
+    }
+
+    #[test]
+    fn input_from_a_client_that_is_not_attached_is_refused() {
+        let mut d = daemon();
+        let a = join(&mut d);
+        let session = create(&mut d, a, "work");
+        let pane = d.reg.get(session).and_then(artm_session::Session::focus).unwrap();
+        let b = join(&mut d);
+        let out = d.handle(b, &ClientMsg::Input { pane, bytes: b"rm -rf /".to_vec() }, 0);
+        match &out[0].msg {
+            DaemonMsg::Error { code, text } => {
+                assert_eq!(*code, ErrorCode::InvalidRequest);
+                assert!(text.contains("attachment"), "{text}");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// Pane ids are only unique *within* a session: `Registry::create` gives
+    /// each session its own slot map, so the first pane of every session is
+    /// `pane:0@1`. This test is here to pin that, because it is the reason
+    /// every pane lookup in this crate goes through `pane_of` rather than
+    /// `Registry::find_pane` — a daemon that searched across sessions would
+    /// write one session's input into another's pane by numeric coincidence.
+    #[test]
+    fn a_pane_id_is_only_unique_within_its_session() {
+        let mut d = daemon();
+        let a = join(&mut d);
+        let b = join(&mut d);
+        let mine = create(&mut d, a, "mine");
+        let yours = create(&mut d, b, "yours");
+        let first = d.reg.get(mine).and_then(artm_session::Session::focus).unwrap();
+        let second = d.reg.get(yours).and_then(artm_session::Session::focus).unwrap();
+        assert_eq!(first, second, "two sessions, one pane id");
+
+        // So a client attached to neither has no pane at all, which is the
+        // check that actually protects a pane.
+        let c = join(&mut d);
+        let out = d.handle(c, &ClientMsg::Input { pane: first, bytes: b"x".to_vec() }, 0);
+        match &out[0].msg {
+            DaemonMsg::Error { code, text } => {
+                assert_eq!(*code, ErrorCode::InvalidRequest);
+                assert!(text.contains("attachment"), "{text}");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    // ---- geometry ----
+
+    #[test]
+    fn a_resize_rebuilds_the_view_and_bumps_the_epoch() {
+        let mut d = daemon();
+        let c = join(&mut d);
+        let session = create(&mut d, c, "work");
+        d.handle(
+            c,
+            &ClientMsg::Attach { session: Some(session), caps: caps(), passthrough: false },
+            0,
+        );
+        let before = d.epoch();
+        let out = d.handle(c, &ClientMsg::Resize { size: Size::new(100, 30) }, 0);
+        assert!(d.epoch() > before, "a delta against the old geometry must be discarded");
+        let msgs = only(&out, c);
+        assert!(msgs.iter().any(|m| matches!(m, DaemonMsg::Attached { .. })), "{msgs:?}");
+        assert!(msgs.iter().any(|m| matches!(m, DaemonMsg::Snapshot { .. })), "{msgs:?}");
+        let pane = d.reg.get(session).and_then(artm_session::Session::focus).unwrap();
+        assert_eq!(
+            d.reg.get(session).unwrap().pane(pane).unwrap().grid.size(),
+            Size::new(100, 30),
+            "the daemon owns the geometry and applies it"
+        );
+    }
+
+    #[test]
+    fn a_resize_to_the_size_it_already_is_changes_nothing() {
+        let mut d = daemon();
+        let c = join(&mut d);
+        let session = create(&mut d, c, "work");
+        d.handle(
+            c,
+            &ClientMsg::Attach { session: Some(session), caps: caps(), passthrough: false },
+            0,
+        );
+        let before = d.epoch();
+        let out = d.handle(c, &ClientMsg::Resize { size: SIZE }, 0);
+        assert!(out.is_empty(), "{out:?}");
+        assert_eq!(d.epoch(), before);
+    }
+
+    #[test]
+    fn splitting_a_pane_spawns_a_shell_in_it_and_tells_every_attached_client() {
+        let mut d = daemon();
+        let a = join(&mut d);
+        let b = join(&mut d);
+        let session = create(&mut d, a, "work");
+        for c in [a, b] {
+            d.handle(
+                c,
+                &ClientMsg::Attach { session: Some(session), caps: caps(), passthrough: false },
+                0,
+            );
+        }
+        let pane = d.reg.get(session).and_then(artm_session::Session::focus).unwrap();
+        let window = d.reg.get(session).unwrap().window().unwrap().id;
+        let out = d.handle(
+            a,
+            &ClientMsg::SetLayout {
+                window,
+                op: LayoutOp::Split { pane, dir: artm_core::Dir::Right },
+            },
+            0,
+        );
+        assert_eq!(d.reg.get(session).unwrap().panes.len(), 2);
+        assert!(
+            d.reg.get(session).unwrap().panes.values().all(|p| p.pty.is_some()),
+            "a split pane with no child is a pane that can never show anything"
+        );
+        for c in [a, b] {
+            assert!(
+                only(&out, c).iter().any(|m| matches!(m, DaemonMsg::Attached { .. })),
+                "{c:?} was not told the layout changed"
+            );
+        }
+    }
+
+    #[test]
+    fn a_layout_operation_this_daemon_does_not_serve_says_which_ones_it_does() {
+        let mut d = daemon();
+        let c = join(&mut d);
+        let session = create(&mut d, c, "work");
+        d.handle(
+            c,
+            &ClientMsg::Attach { session: Some(session), caps: caps(), passthrough: false },
+            0,
+        );
+        let window = d.reg.get(session).unwrap().window().unwrap().id;
+        let out = d.handle(c, &ClientMsg::SetLayout { window, op: LayoutOp::Equalize }, 0);
+        match &out[0].msg {
+            DaemonMsg::Error { code, text } => {
+                assert_eq!(*code, ErrorCode::InvalidRequest);
+                assert!(text.contains("equalize"), "{text}");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    // ---- scrollback ----
+
+    /// The gap this names is real and is not in this crate: `Snapshot` is the
+    /// only message that carries rows, and `Grid::snapshot` is clamped to the
+    /// viewport on purpose. Answering a page-up with the live viewport would
+    /// be drawing the present as the past.
+    #[test]
+    fn scrolling_into_scrollback_is_refused_with_what_is_missing() {
+        let mut d = daemon();
+        let c = join(&mut d);
+        let session = create(&mut d, c, "work");
+        d.handle(
+            c,
+            &ClientMsg::Attach { session: Some(session), caps: caps(), passthrough: false },
+            0,
+        );
+        let pane = d.reg.get(session).and_then(artm_session::Session::focus).unwrap();
+        for i in 0..60 {
+            d.reg
+                .get_mut(session)
+                .unwrap()
+                .pane_mut(pane)
+                .unwrap()
+                .feed(format!("line {i}\r\n").as_bytes());
+        }
+        assert!(
+            !d.reg.get(session).unwrap().pane(pane).unwrap().grid.scrollback().is_empty(),
+            "the rows are there; it is the wire that cannot carry them"
+        );
+        let out = d.handle(c, &ClientMsg::Scroll { pane, to: ScrollTarget::Pages(-1) }, 0);
+        match &out[0].msg {
+            DaemonMsg::Error { code, text } => {
+                assert_eq!(*code, ErrorCode::InvalidRequest);
+                assert!(text.contains("clamped to the viewport"), "{text}");
+            }
+            other => panic!("expected a refusal naming what is missing, got {other:?}"),
+        }
+
+        // Returning to the bottom is the one target that can be answered.
+        let out = d.handle(c, &ClientMsg::Scroll { pane, to: ScrollTarget::Bottom }, 0);
+        match &out[0].msg {
+            DaemonMsg::Snapshot { grid, .. } => assert_eq!(grid.region.top, 0),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_snapshot_of_a_negative_region_is_refused_rather_than_answered_with_the_viewport() {
+        let mut d = daemon();
+        let c = join(&mut d);
+        let session = create(&mut d, c, "work");
+        d.handle(
+            c,
+            &ClientMsg::Attach { session: Some(session), caps: caps(), passthrough: false },
+            0,
+        );
+        let pane = d.reg.get(session).and_then(artm_session::Session::focus).unwrap();
+        let out = d.handle(
+            c,
+            &ClientMsg::RequestSnapshot {
+                pane,
+                region: Region { top: -10, bot: 14, left: 0, right: 80 },
+            },
+            0,
+        );
+        match &out[0].msg {
+            DaemonMsg::Error { text, .. } => {
+                assert!(text.contains("scrollback"), "{text}");
+            }
+            other => panic!("a clamped answer would draw the present as the past: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn an_empty_snapshot_region_is_refused_rather_than_answered_with_nothing() {
+        let mut d = daemon();
+        let c = join(&mut d);
+        let session = create(&mut d, c, "work");
+        d.handle(
+            c,
+            &ClientMsg::Attach { session: Some(session), caps: caps(), passthrough: false },
+            0,
+        );
+        let pane = d.reg.get(session).and_then(artm_session::Session::focus).unwrap();
+        let out = d.handle(
+            c,
+            &ClientMsg::RequestSnapshot {
+                pane,
+                region: Region { top: 5, bot: 5, left: 0, right: 0 },
+            },
+            0,
+        );
+        match &out[0].msg {
+            DaemonMsg::Error { code, .. } => assert_eq!(*code, ErrorCode::InvalidRequest),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    // ---- events ----
+
+    #[test]
+    fn a_subscriber_gets_the_events_its_topics_ask_for_and_not_the_others() {
+        let mut d = daemon();
+        let c = join(&mut d);
+        d.handle(
+            c,
+            &ClientMsg::Subscribe(Subscription {
+                topics: TopicSet::SESSION,
+                since_seq: None,
+                filter: artm_proto::EventFilter::default(),
+                coalesce_ms: 0,
+            }),
+            0,
+        );
+        let out = d.handle(
+            c,
+            &ClientMsg::CreateSession {
+                name: Some("work".into()),
+                cwd: Some("/tmp".into()),
+                size: SIZE,
+                branch: None,
+                from_ref: None,
+            },
+            5,
+        );
+        let events: Vec<&Event> = out
+            .iter()
+            .filter_map(|o| match &o.msg {
+                DaemonMsg::Events(e) => Some(e),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        assert!(
+            events.iter().any(|e| matches!(e.payload, Payload::SessionCreated { .. })),
+            "{events:?}"
+        );
+        assert!(
+            events.iter().all(|e| !matches!(e.payload, Payload::PaneCreated { .. })),
+            "PANE was not subscribed to: {events:?}"
+        );
+    }
+
+    #[test]
+    fn a_coalescing_subscriber_waits_for_its_window_and_then_gets_the_batch() {
+        let mut d = daemon();
+        let c = join(&mut d);
+        d.handle(
+            c,
+            &ClientMsg::Subscribe(Subscription {
+                topics: TopicSet::all(),
+                since_seq: None,
+                filter: artm_proto::EventFilter::default(),
+                coalesce_ms: 100,
+            }),
+            0,
+        );
+        let out = d.handle(
+            c,
+            &ClientMsg::CreateSession {
+                name: None,
+                cwd: Some("/tmp".into()),
+                size: SIZE,
+                branch: None,
+                from_ref: None,
+            },
+            10,
+        );
+        assert!(
+            out.iter().all(|o| !matches!(o.msg, DaemonMsg::Events(_))),
+            "the window has not elapsed: {out:?}"
+        );
+        assert!(
+            d.tick(50).iter().all(|o| !matches!(o.msg, DaemonMsg::Events(_))),
+            "and still has not"
+        );
+        let out = d.tick(200);
+        let batch = out
+            .iter()
+            .find_map(|o| match &o.msg {
+                DaemonMsg::Events(e) => Some(e),
+                _ => None,
+            })
+            .expect("the batch arrives once the window closes");
+        assert!(batch.len() >= 2, "a window's worth of events arrives as one message: {batch:?}");
+    }
+
+    #[test]
+    fn a_resuming_subscriber_is_caught_up_from_the_sequence_it_names() {
+        let mut d = daemon();
+        let c = join(&mut d);
+        create(&mut d, c, "one");
+        let after_first = d.seq();
+        create(&mut d, c, "two");
+        let out = d.handle(
+            c,
+            &ClientMsg::Subscribe(Subscription {
+                topics: TopicSet::all(),
+                since_seq: Some(after_first),
+                filter: artm_proto::EventFilter::default(),
+                coalesce_ms: 100,
+            }),
+            0,
+        );
+        let backlog = out
+            .iter()
+            .find_map(|o| match &o.msg {
+                DaemonMsg::Events(e) => Some(e),
+                _ => None,
+            })
+            .expect("a resuming subscriber is caught up at once, not on the next tick");
+        assert!(backlog.iter().all(|e| e.seq > after_first), "{backlog:?}");
+        assert!(
+            backlog.iter().any(
+                |e| matches!(&e.payload, Payload::SessionCreated { name, .. } if name == "two")
+            ),
+            "{backlog:?}"
+        );
+    }
+
+    #[test]
+    fn unsubscribing_stops_the_stream() {
+        let mut d = daemon();
+        let c = join(&mut d);
+        d.handle(
+            c,
+            &ClientMsg::Subscribe(Subscription {
+                coalesce_ms: 0,
+                topics: TopicSet::all(),
+                ..Subscription::default()
+            }),
+            0,
+        );
+        d.handle(c, &ClientMsg::Unsubscribe, 0);
+        let out = create_out(&mut d, c);
+        assert!(out.iter().all(|o| !matches!(o.msg, DaemonMsg::Events(_))), "{out:?}");
+    }
+
+    fn create_out(d: &mut Daemon, client: ClientId) -> Vec<Out> {
+        d.handle(
+            client,
+            &ClientMsg::CreateSession {
+                name: None,
+                cwd: Some("/tmp".into()),
+                size: SIZE,
+                branch: None,
+                from_ref: None,
+            },
+            1,
+        )
+    }
+
+    // ---- runs ----
+
+    #[test]
+    fn spawning_a_run_makes_an_agent_pane_and_publishes_that_it_started() {
+        let launcher = ScriptedLauncher::default();
+        let seen = std::rc::Rc::clone(&launcher.launched);
+        let mut d = daemon_with(
+            {
+                let mut s = MockSupervisor::new();
+                s.push_script(Script::say("$ "));
+                s
+            },
+            Box::new(launcher),
+        );
+        let c = join(&mut d);
+        d.handle(
+            c,
+            &ClientMsg::Subscribe(Subscription {
+                coalesce_ms: 0,
+                topics: TopicSet::all(),
+                ..Subscription::default()
+            }),
+            0,
+        );
+        let session = create(&mut d, c, "work");
+        let out = d.handle(
+            c,
+            &ClientMsg::SpawnRun {
+                session,
+                pane: None,
+                prompt: "fix the test".into(),
+                label: Some("fix".into()),
+            },
+            30,
+        );
+        assert_eq!(seen.borrow().len(), 1, "the launcher was asked once");
+        assert_eq!(seen.borrow()[0].prompt, "fix the test");
+        assert_eq!(d.runs.len(), 1);
+        let record = d.runs.iter().next().unwrap();
+        assert_eq!(record.label.as_deref(), Some("fix"));
+        assert_eq!(record.state, TaskState::Starting);
+        assert!(
+            d.reg.get(session).unwrap().pane(record.pane).unwrap().is_agent(),
+            "a run's pane is an agent pane"
+        );
+        let started = out.iter().any(|o| match &o.msg {
+            DaemonMsg::Events(e) => {
+                e.iter().any(|e| matches!(&e.payload, Payload::Run(RunEvent::Started { .. })))
+            }
+            _ => false,
+        });
+        assert!(started, "{out:?}");
+    }
+
+    #[test]
+    fn a_run_with_no_objective_is_refused_because_artm_must_send_the_model_something() {
+        let mut d = daemon();
+        let c = join(&mut d);
+        let session = create(&mut d, c, "work");
+        let out = d.handle(
+            c,
+            &ClientMsg::SpawnRun { session, pane: None, prompt: "   ".into(), label: None },
+            0,
+        );
+        match &out[0].msg {
+            DaemonMsg::Error { code, text } => {
+                assert_eq!(*code, ErrorCode::InvalidRequest);
+                assert!(text.contains("objective"), "{text}");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// A launcher that cannot start is not a failed *request*: the run exists
+    /// and its failure is part of its record, which is what `artm ls` has to
+    /// show and what a `wait` has to be released by.
+    #[test]
+    fn a_run_that_could_not_start_is_recorded_as_a_failed_run() {
+        let mut d = daemon();
+        let c = join(&mut d);
+        let session = create(&mut d, c, "work");
+        let out = d.handle(
+            c,
+            &ClientMsg::SpawnRun { session, pane: None, prompt: "go".into(), label: None },
+            40,
+        );
+        assert_eq!(d.runs.len(), 1, "the run exists even though it never ran");
+        let record = d.runs.iter().next().unwrap();
+        assert_eq!(record.state, TaskState::Failed);
+        assert!(record.stop_reason.as_deref().unwrap_or_default().contains("runs disabled"));
+        assert!(
+            out.iter().any(|o| matches!(&o.msg, DaemonMsg::Error { .. })),
+            "and the client is told why: {out:?}"
+        );
+    }
+
+    #[test]
+    fn an_update_from_a_turn_loop_becomes_a_published_transition() {
+        let launcher = ScriptedLauncher::default();
+        let mut d = daemon_with(MockSupervisor::new(), Box::new(launcher));
+        let c = join(&mut d);
+        d.handle(
+            c,
+            &ClientMsg::Subscribe(Subscription {
+                coalesce_ms: 0,
+                topics: TopicSet::all(),
+                ..Subscription::default()
+            }),
+            0,
+        );
+        let session = create(&mut d, c, "work");
+        d.handle(
+            c,
+            &ClientMsg::SpawnRun { session, pane: None, prompt: "go".into(), label: None },
+            50,
+        );
+        let run = d.runs.iter().next().unwrap().id;
+
+        let out = d.apply_update(&Update::Asked { run, question: "which branch?".into() }, 60);
+        assert_eq!(d.runs.get(run).unwrap().state, TaskState::AwaitingInput);
+        assert_eq!(d.runs.get(run).unwrap().question.as_deref(), Some("which branch?"));
+        let urgency = out.iter().find_map(|o| match &o.msg {
+            DaemonMsg::Events(e) => e.iter().find_map(|e| match &e.payload {
+                Payload::Run(RunEvent::StateChanged { urgency, reason, .. }) => {
+                    Some((*urgency, reason.clone()))
+                }
+                _ => None,
+            }),
+            _ => None,
+        });
+        assert_eq!(
+            urgency,
+            Some((artm_core::Urgency::High, Reason::ModelAsked)),
+            "the state the product exists to surface must say why, and loudly"
+        );
+    }
+
+    #[test]
+    fn a_runs_output_lands_in_its_pane() {
+        let launcher = ScriptedLauncher::default();
+        let mut d = daemon_with(MockSupervisor::new(), Box::new(launcher));
+        let c = join(&mut d);
+        let session = create(&mut d, c, "work");
+        d.handle(
+            c,
+            &ClientMsg::SpawnRun { session, pane: None, prompt: "go".into(), label: None },
+            0,
+        );
+        let (run, pane) = {
+            let r = d.runs.iter().next().unwrap();
+            (r.id, r.pane)
+        };
+        d.apply_update(&Update::Output { run, bytes: b"artm: working".to_vec() }, 1);
+        let text = d.reg.get(session).unwrap().pane(pane).unwrap().grid.line_text(0);
+        assert_eq!(text.as_deref().map(str::trim_end), Some("artm: working"));
+    }
+
+    // ---- waits ----
+
+    #[test]
+    fn a_wait_on_a_run_that_has_already_finished_is_answered_at_once() {
+        let launcher = ScriptedLauncher::default();
+        let mut d = daemon_with(MockSupervisor::new(), Box::new(launcher));
+        let c = join(&mut d);
+        let session = create(&mut d, c, "work");
+        d.handle(
+            c,
+            &ClientMsg::SpawnRun {
+                session,
+                pane: None,
+                prompt: "go".into(),
+                label: Some("job".into()),
+            },
+            0,
+        );
+        let run = d.runs.iter().next().unwrap().id;
+        d.apply_update(
+            &Update::Finished {
+                run,
+                summary: "done".into(),
+                outcome: OutcomeClass::Success,
+                code: Some(0),
+            },
+            10,
+        );
+        let out = d.handle(
+            c,
+            &ClientMsg::Wait { run: Some(run), label: None, state: None, timeout_ms: None },
+            20,
+        );
+        match &out[0].msg {
+            DaemonMsg::WaitResult { state, timed_out, code, .. } => {
+                assert_eq!(*state, TaskState::Finished);
+                assert!(!*timed_out);
+                assert_eq!(*code, Some(0));
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_wait_is_released_by_the_transition_it_was_waiting_for() {
+        let launcher = ScriptedLauncher::default();
+        let mut d = daemon_with(MockSupervisor::new(), Box::new(launcher));
+        let c = join(&mut d);
+        let session = create(&mut d, c, "work");
+        d.handle(
+            c,
+            &ClientMsg::SpawnRun {
+                session,
+                pane: None,
+                prompt: "go".into(),
+                label: Some("job".into()),
+            },
+            0,
+        );
+        let run = d.runs.iter().next().unwrap().id;
+        let out = d.handle(
+            c,
+            &ClientMsg::Wait {
+                run: None,
+                label: Some("job".into()),
+                state: Some(TaskState::AwaitingInput),
+                timeout_ms: None,
+            },
+            10,
+        );
+        assert!(out.is_empty(), "nothing to say yet: {out:?}");
+
+        let out = d.apply_update(&Update::Asked { run, question: "?".into() }, 20);
+        let answered = out.iter().any(|o| {
+            o.to == c && matches!(&o.msg, DaemonMsg::WaitResult { state, .. } if *state == TaskState::AwaitingInput)
+        });
+        assert!(answered, "{out:?}");
+    }
+
+    #[test]
+    fn a_wait_that_times_out_reports_the_state_the_run_is_actually_in() {
+        let launcher = ScriptedLauncher::default();
+        let mut d = daemon_with(MockSupervisor::new(), Box::new(launcher));
+        let c = join(&mut d);
+        let session = create(&mut d, c, "work");
+        d.handle(
+            c,
+            &ClientMsg::SpawnRun { session, pane: None, prompt: "go".into(), label: None },
+            0,
+        );
+        let run = d.runs.iter().next().unwrap().id;
+        d.handle(
+            c,
+            &ClientMsg::Wait {
+                run: Some(run),
+                label: None,
+                state: Some(TaskState::Finished),
+                timeout_ms: Some(1_000),
+            },
+            0,
+        );
+        assert!(d.tick(500).iter().all(|o| !matches!(o.msg, DaemonMsg::WaitResult { .. })));
+        let out = d.tick(1_001);
+        match out.iter().find_map(|o| match &o.msg {
+            DaemonMsg::WaitResult { state, timed_out, .. } => Some((*state, *timed_out)),
+            _ => None,
+        }) {
+            Some((state, timed_out)) => {
+                assert!(timed_out);
+                assert_eq!(state, TaskState::Starting, "not a fabricated state");
+            }
+            None => panic!("the wait was never answered: {out:?}"),
+        }
+    }
+
+    #[test]
+    fn a_wait_naming_nothing_is_refused() {
+        let mut d = daemon();
+        let c = join(&mut d);
+        let out = d.handle(
+            c,
+            &ClientMsg::Wait { run: None, label: None, state: None, timeout_ms: None },
+            0,
+        );
+        match &out[0].msg {
+            DaemonMsg::Error { code, .. } => assert_eq!(*code, ErrorCode::InvalidRequest),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_client_that_hangs_up_takes_its_waits_with_it() {
+        let launcher = ScriptedLauncher::default();
+        let mut d = daemon_with(MockSupervisor::new(), Box::new(launcher));
+        let c = join(&mut d);
+        let session = create(&mut d, c, "work");
+        d.handle(
+            c,
+            &ClientMsg::SpawnRun { session, pane: None, prompt: "go".into(), label: None },
+            0,
+        );
+        let run = d.runs.iter().next().unwrap().id;
+        d.handle(
+            c,
+            &ClientMsg::Wait { run: Some(run), label: None, state: None, timeout_ms: Some(10) },
+            0,
+        );
+        d.forget(c, 1);
+        assert!(d.tick(100).is_empty(), "a reply for a client that is gone is not computed");
+    }
+
+    // ---- backpressure ----
+
+    #[test]
+    fn a_client_whose_socket_is_full_gets_a_snapshot_instead_of_a_delta() {
+        let mut d = daemon();
+        let c = join(&mut d);
+        let session = create(&mut d, c, "work");
+        d.handle(
+            c,
+            &ClientMsg::Attach { session: Some(session), caps: caps(), passthrough: false },
+            0,
+        );
+        d.tick(1);
+        let pane = d.reg.get(session).and_then(artm_session::Session::focus).unwrap();
+        d.reg.get_mut(session).unwrap().pane_mut(pane).unwrap().feed(b"a lot of output");
+
+        d.note_queue(c, CLIENT_QUEUE_BUDGET);
+        let out = d.tick(2);
+        assert!(
+            out.iter().all(|o| !matches!(o.msg, DaemonMsg::FrameDelta { .. })),
+            "never grow and never block: the delta goes: {out:?}"
+        );
+        assert_eq!(d.clients.get(c).unwrap().owes_snapshot, vec![pane]);
+
+        // Once the socket drains, the snapshot is what restores coherence.
+        d.note_queue(c, 0);
+        d.reg.get_mut(session).unwrap().pane_mut(pane).unwrap().feed(b"more");
+        let out = d.tick(3);
+        assert!(
+            out.iter().any(|o| matches!(o.msg, DaemonMsg::Snapshot { .. })),
+            "the snapshot that was owed: {out:?}"
+        );
+        assert!(d.clients.get(c).unwrap().owes_snapshot.is_empty());
+    }
+
+    // ---- shutdown and idleness ----
+
+    #[test]
+    fn killing_the_server_answers_the_client_and_then_stops_accepting() {
+        let mut d = daemon();
+        let c = join(&mut d);
+        assert!(!d.is_shutting_down());
+        let out = d.handle(c, &ClientMsg::KillServer, 0);
+        assert!(out.iter().any(|o| o.to == c && o.msg == DaemonMsg::Detached), "{out:?}");
+        assert!(d.is_shutting_down());
+    }
+
+    #[test]
+    fn killing_a_session_detaches_everybody_and_ends_its_runs() {
+        let launcher = ScriptedLauncher::default();
+        let mut d = daemon_with(
+            {
+                let mut s = MockSupervisor::new();
+                s.push_script(Script::say("$ "));
+                s
+            },
+            Box::new(launcher),
+        );
+        let a = join(&mut d);
+        let b = join(&mut d);
+        let session = create(&mut d, a, "work");
+        for c in [a, b] {
+            d.handle(
+                c,
+                &ClientMsg::Attach { session: Some(session), caps: caps(), passthrough: false },
+                0,
+            );
+        }
+        d.handle(
+            a,
+            &ClientMsg::SpawnRun { session, pane: None, prompt: "go".into(), label: None },
+            0,
+        );
+        let run = d.runs.iter().next().unwrap().id;
+
+        let out = d.handle(a, &ClientMsg::KillSession { session }, 100);
+        assert!(d.reg.get(session).is_none());
+        assert_eq!(d.runs.get(run).unwrap().state, TaskState::Killed);
+        assert!(d.runs.get(run).unwrap().is_over());
+        for c in [a, b] {
+            assert!(
+                only(&out, c).iter().any(|m| **m == DaemonMsg::Detached),
+                "{c:?} was not detached: {out:?}"
+            );
+            assert!(d.clients.get(c).unwrap().attached.is_none());
+        }
+    }
+
+    #[test]
+    fn a_daemon_with_no_sessions_expires_when_idle_shutdown_says_so() {
+        let mut d = daemon();
+        d.cfg.config.daemon.idle_shutdown = artm_config::schema::Millis(1_000);
+        assert!(!d.idle_expired(500));
+        assert!(d.idle_expired(1_500));
+
+        let c = join(&mut d);
+        create(&mut d, c, "work");
+        assert!(!d.idle_expired(100_000), "a daemon with a session is not idle");
+    }
+
+    #[test]
+    fn idle_shutdown_defaults_to_never_because_runs_outlive_clients() {
+        let d = daemon();
+        assert!(d.cfg.config.daemon.idle_shutdown.is_never());
+        assert!(!d.idle_expired(u64::MAX));
+    }
+
+    #[test]
+    fn a_daemon_with_nothing_running_does_not_ask_for_frames() {
+        let mut d = daemon();
+        assert!(!d.wants_frames());
+        let c = join(&mut d);
+        create(&mut d, c, "work");
+        assert!(
+            d.wants_frames(),
+            "a live pane has to be drained whether or not anybody is looking"
+        );
+    }
+
+    // ---- configuration ----
+
+    #[test]
+    fn a_reload_that_changes_the_socket_reports_that_it_needs_a_restart() {
+        let mut d = daemon();
+        let c = join(&mut d);
+        d.handle(
+            c,
+            &ClientMsg::Subscribe(Subscription {
+                coalesce_ms: 0,
+                topics: TopicSet::all(),
+                ..Subscription::default()
+            }),
+            0,
+        );
+        let mut next = config();
+        next.config.daemon.socket = Some(std::path::PathBuf::from("/tmp/elsewhere.sock"));
+        let out = d.reload(next, 10);
+        let errors = out.iter().find_map(|o| match &o.msg {
+            DaemonMsg::Events(e) => e.iter().find_map(|e| match &e.payload {
+                Payload::ConfigReloaded { errors, .. } => Some(errors.clone()),
+                _ => None,
+            }),
+            _ => None,
+        });
+        let errors = errors.expect("a reload is published");
+        assert!(errors.iter().any(|e| e.contains("restart")), "{errors:?}");
+    }
+
+    #[test]
+    fn a_reload_that_failed_says_so_rather_than_claiming_a_config_it_did_not_apply() {
+        let mut d = daemon();
+        let c = join(&mut d);
+        d.handle(
+            c,
+            &ClientMsg::Subscribe(Subscription {
+                coalesce_ms: 0,
+                topics: TopicSet::all(),
+                ..Subscription::default()
+            }),
+            0,
+        );
+        let out = d.reload_failed("line 4: unknown key `harness`", 10);
+        let ok = out.iter().find_map(|o| match &o.msg {
+            DaemonMsg::Events(e) => e.iter().find_map(|e| match &e.payload {
+                Payload::ConfigReloaded { ok, .. } => Some(*ok),
+                _ => None,
+            }),
+            _ => None,
+        });
+        assert_eq!(ok, Some(false));
+    }
+
+    // ---- persistence ----
+
+    #[test]
+    fn a_restart_brings_back_the_run_record_and_not_the_session() {
+        let launcher = ScriptedLauncher::default();
+        let mut first = daemon_with(MockSupervisor::new(), Box::new(launcher));
+        let c = join(&mut first);
+        let session = create(&mut first, c, "work");
+        first.handle(
+            c,
+            &ClientMsg::SpawnRun {
+                session,
+                pane: None,
+                prompt: "go".into(),
+                label: Some("job".into()),
+            },
+            0,
+        );
+        let run = first.runs.iter().next().unwrap().id;
+        first.apply_update(
+            &Update::State {
+                run,
+                to: TaskState::Working,
+                confidence: Confidence::Certain,
+                reason: Reason::Starting,
+            },
+            1,
+        );
+        let saved = first.state_snapshot(2);
+
+        let mut second = daemon();
+        let (_, warnings) = second.restore(&saved, 100);
+        assert_eq!(second.reg.len(), 0, "a pane with no child is not a session to attach to");
+        assert!(warnings.iter().any(|w| w.contains("did not survive")), "{warnings:?}");
+        let record = second.runs.get(run).expect("the run record survived");
+        assert_eq!(record.state, TaskState::Killed);
+        assert!(record.stop_reason.as_deref().unwrap_or_default().contains("daemon restarted"));
+        assert_eq!(record.label.as_deref(), Some("job"));
+    }
+
+    #[test]
+    fn a_restart_never_mints_a_run_id_the_previous_daemon_handed_out() {
+        let launcher = ScriptedLauncher::default();
+        let mut first = daemon_with(MockSupervisor::new(), Box::new(launcher));
+        let c = join(&mut first);
+        let session = create(&mut first, c, "work");
+        for _ in 0..3 {
+            first.handle(
+                c,
+                &ClientMsg::SpawnRun { session, pane: None, prompt: "go".into(), label: None },
+                0,
+            );
+        }
+        let saved = first.state_snapshot(1);
+        let ids: Vec<RunId> = first.runs.iter().map(|r| r.id).collect();
+
+        let mut second = daemon();
+        second.restore(&saved, 10);
+        let next = second.runs.next_id();
+        assert!(!ids.contains(&next), "a RunId in a journal must not come to mean another run");
+    }
+
+    #[test]
+    fn an_orphaned_run_is_published_so_a_dashboard_stops_showing_it_as_working() {
+        let launcher = ScriptedLauncher::default();
+        let mut first = daemon_with(MockSupervisor::new(), Box::new(launcher));
+        let c = join(&mut first);
+        let session = create(&mut first, c, "work");
+        first.handle(
+            c,
+            &ClientMsg::SpawnRun { session, pane: None, prompt: "go".into(), label: None },
+            0,
+        );
+        let saved = first.state_snapshot(1);
+
+        let mut second = daemon();
+        let watcher = join(&mut second);
+        second.handle(
+            watcher,
+            &ClientMsg::Subscribe(Subscription {
+                coalesce_ms: 0,
+                topics: TopicSet::all(),
+                ..Subscription::default()
+            }),
+            0,
+        );
+        let (out, _) = second.restore(&saved, 10);
+        let orphaned = out.iter().any(|o| match &o.msg {
+            DaemonMsg::Events(e) => {
+                e.iter().any(|e| matches!(&e.payload, Payload::Run(RunEvent::Orphaned { .. })))
+            }
+            _ => false,
+        });
+        assert!(orphaned, "{out:?}");
+    }
+}

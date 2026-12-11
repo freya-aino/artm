@@ -1,0 +1,24 @@
+[package]
+name = "artm-grid"
+description = "Terminal grid emulation, RLE scrollback, damage tracking and grid deltas"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords = ["terminal", "ansi", "vte", "emulator", "scrollback"]
+categories = ["command-line-interface", "text-processing"]
+
+[lints]
+workspace = true
+
+[dependencies]
+artm-core.workspace = true
+bitflags.workspace = true
+serde = { workspace = true }
+smallvec.workspace = true
+tracing.workspace = true
+unicode-segmentation.workspace = true
+unicode-width.workspace = true
+vte.workspace = true

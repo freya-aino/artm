@@ -1,0 +1,243 @@
+//! Resolving a `CredentialSource` into a `Credential`.
+//!
+//! `artm-config`'s [`CredentialSource`] is deliberately a *reference* and never
+//! a value: there is no variant holding a secret, because a config file is a
+//! thing people commit, paste into issues and share between machines.
+//! `artm-provider`'s [`Credential`] is the resolved secret, takes an
+//! already-resolved value in `AnthropicProvider::new`, and redacts itself in
+//! `Debug`. The step between the two is owned here, and `artm-provider`'s README
+//! says so: *"`artm-config`'s `CredentialSource` can also name a file or a
+//! command, and resolving those is owed by `artm-run`."*
+//!
+//! ## Rules
+//!
+//! 1. **Nothing in this module logs a value.** Every `tracing` call names the
+//!    source — `environment variable $X`, `file /path` — which is exactly what
+//!    [`CredentialSource::describe`] produces and exactly what a user needs to
+//!    debug a 401. A credential that reaches a log is a credential that has to
+//!    be rotated.
+//! 2. **The first line, trimmed, and nothing else.** A `pass`-style helper
+//!    prints the secret followed by metadata; a key file ends in a newline. Both
+//!    are ordinary, and a trailing `\n` in an `x-api-key` header is a 401 whose
+//!    message does not mention whitespace.
+//! 3. **Empty is an error, not an empty key.** An unset variable, a zero-length
+//!    file and a helper that printed nothing are all the same mistake, and
+//!    sending `x-api-key: ` produces a 401 that blames the key rather than the
+//!    configuration.
+//! 4. **A command runs with no shell.** The argv is the argv. There is nothing
+//!    to quote and nothing to inject into, which is the same rule the hook
+//!    executor follows.
+//! 5. **The token form is chosen by the variable name, not guessed.** Sending an
+//!    OAuth token as `x-api-key` is a 401, so a source named
+//!    `ANTHROPIC_AUTH_TOKEN` resolves to [`Credential::OAuthToken`] and
+//!    everything else to [`Credential::ApiKey`]. A file or a command has no name
+//!    to read, so it is an API key unless `oauth` appears in the path or the
+//!    program — stated here rather than discovered at the 401.
+
+use std::path::Path;
+use std::process::{Command, Stdio};
+
+use artm_config::CredentialSource;
+use artm_core::{Error, Result};
+use artm_provider::Credential;
+
+/// The environment variable whose contents are an OAuth bearer token rather
+/// than an API key.
+pub const OAUTH_ENV_VAR: &str = "ANTHROPIC_AUTH_TOKEN";
+
+/// Resolve a configured source into a usable credential.
+///
+/// `Err` is always [`Error::Config`] naming the source and what was wrong with
+/// it, because every failure here is artm being unable to start rather than a
+/// fact about a turn.
+pub fn resolve(source: &CredentialSource) -> Result<Credential> {
+    let described = source.describe();
+    tracing::debug!(source = %described, "resolving the provider credential");
+    let (secret, oauth) = match source {
+        CredentialSource::Env { var } => {
+            let value = std::env::var(var).map_err(|_| {
+                Error::Config(format!(
+                    "the provider credential is {described}, which is not set in the daemon's \
+                     environment"
+                ))
+            })?;
+            (value, var == OAUTH_ENV_VAR)
+        }
+        CredentialSource::File { path } => (read_file(path)?, looks_like_oauth(path)),
+        CredentialSource::Command { run } => {
+            let (first, rest) = run.split_first().ok_or_else(|| {
+                Error::Config("the provider credential names a command with no argv".into())
+            })?;
+            (run_command(first, rest)?, first.contains("oauth"))
+        }
+    };
+
+    let secret = first_line(&secret);
+    if secret.is_empty() {
+        return Err(Error::Config(format!(
+            "the provider credential is {described}, which produced nothing. An empty key is \
+             a 401 that blames the key rather than the configuration."
+        )));
+    }
+    tracing::info!(source = %described, oauth, "provider credential resolved");
+    Ok(if oauth { Credential::OAuthToken(secret) } else { Credential::ApiKey(secret) })
+}
+
+/// The first line, trimmed.
+///
+/// Public because it is the rule, and a rule worth being able to test on its own
+/// rather than through a filesystem.
+#[must_use]
+pub fn first_line(raw: &str) -> String {
+    raw.lines().next().unwrap_or("").trim().to_owned()
+}
+
+fn read_file(path: &Path) -> Result<String> {
+    std::fs::read_to_string(path).map_err(|e| {
+        Error::Config(format!(
+            "the provider credential is file {}, which could not be read: {e}",
+            path.display()
+        ))
+    })
+}
+
+/// Run a credential helper and take its stdout.
+///
+/// No shell: the argv is passed through. stdin is `/dev/null` so a helper that
+/// would otherwise prompt for a passphrase fails instead of hanging the daemon
+/// for ever on a read nobody can answer — a `pass` with a locked key is the
+/// common case, and a hung daemon is a worse diagnosis than an error.
+fn run_command(program: &str, args: &[String]) -> Result<String> {
+    let out = Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stderr(Stdio::piped())
+        .output()
+        .map_err(|e| {
+            Error::Config(format!(
+                "the provider credential names command {program:?}, which could not be run: {e}"
+            ))
+        })?;
+    if !out.status.success() {
+        return Err(Error::Subprocess {
+            program: program.to_owned(),
+            status: out.status.code().map_or_else(|| "signal".to_owned(), |c| c.to_string()),
+            // The helper's stderr, which is the only thing that ever explains a
+            // locked keyring. Its stdout is the secret and is never reported.
+            stderr: String::from_utf8_lossy(&out.stderr).trim().to_owned(),
+        });
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+fn looks_like_oauth(path: &Path) -> bool {
+    path.to_string_lossy().to_lowercase().contains("oauth")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A unique scratch path. No `tempfile` dependency for three tests.
+    fn scratch(tag: &str) -> std::path::PathBuf {
+        let n = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        std::env::temp_dir().join(format!("artm-cred-{tag}-{}-{n}", std::process::id()))
+    }
+
+    #[test]
+    fn only_the_first_line_is_taken_and_it_is_trimmed() {
+        assert_eq!(first_line("sk-abc\n"), "sk-abc");
+        assert_eq!(first_line("  sk-abc  \nmetadata: whatever\n"), "sk-abc");
+        assert_eq!(first_line(""), "");
+        assert_eq!(first_line("\n\n"), "");
+    }
+
+    /// A trailing newline in an `x-api-key` header is a 401 whose message does
+    /// not mention whitespace, which is why this is enforced rather than hoped
+    /// for.
+    #[test]
+    fn a_key_file_with_a_trailing_newline_resolves_to_the_key_without_it() {
+        let path = scratch("file");
+        std::fs::write(&path, "sk-ant-secret\n").expect("write");
+        let c = resolve(&CredentialSource::File { path: path.clone() }).expect("resolved");
+        assert!(matches!(c, Credential::ApiKey(ref k) if k == "sk-ant-secret"), "{c:?}");
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn an_empty_credential_is_a_config_error_rather_than_an_empty_key() {
+        let path = scratch("empty");
+        std::fs::write(&path, "\n").expect("write");
+        let e = resolve(&CredentialSource::File { path: path.clone() }).expect_err("empty");
+        assert!(matches!(e, Error::Config(_)), "{e:?}");
+        assert!(e.to_string().contains("produced nothing"), "{e}");
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn a_missing_file_names_the_file_and_not_a_bare_io_error() {
+        let path = scratch("absent");
+        let e = resolve(&CredentialSource::File { path: path.clone() }).expect_err("absent");
+        assert!(e.to_string().contains(&path.display().to_string()), "{e}");
+    }
+
+    #[test]
+    fn an_unset_environment_variable_names_the_variable() {
+        let e = resolve(&CredentialSource::Env {
+            var: "ARTM_RUN_TEST_CREDENTIAL_THAT_IS_NOT_SET".into(),
+        })
+        .expect_err("not set");
+        assert!(e.to_string().contains("ARTM_RUN_TEST_CREDENTIAL_THAT_IS_NOT_SET"), "{e}");
+    }
+
+    /// Sending an OAuth token as `x-api-key` is a 401, so the form is read from
+    /// the variable's name rather than guessed from the value's shape.
+    #[test]
+    fn the_oauth_variable_resolves_to_a_bearer_token_and_everything_else_to_an_api_key() {
+        assert_eq!(OAUTH_ENV_VAR, "ANTHROPIC_AUTH_TOKEN");
+        assert!(looks_like_oauth(Path::new("/home/x/.config/artm/oauth-token")));
+        assert!(!looks_like_oauth(Path::new("/home/x/.config/artm/api-key")));
+    }
+
+    /// The thing a credential must never do, checked on the type this module
+    /// produces as well as on the one it consumes.
+    #[test]
+    fn nothing_this_module_produces_prints_its_secret() {
+        let c = Credential::ApiKey("sk-ant-do-not-print-me".into());
+        let text = format!("{c:?}");
+        assert!(!text.contains("do-not-print-me"), "{text}");
+        assert!(text.contains("redacted"), "{text}");
+
+        let o = Credential::OAuthToken("oat-do-not-print-me".into());
+        let text = format!("{o:?}");
+        assert!(!text.contains("do-not-print-me"), "{text}");
+
+        // And the describe() artm logs instead names the source, never a value.
+        let d = CredentialSource::Env { var: "ANTHROPIC_API_KEY".into() }.describe();
+        assert!(d.contains("ANTHROPIC_API_KEY"), "{d}");
+        assert!(!d.contains("sk-"), "{d}");
+    }
+
+    #[test]
+    fn a_command_source_with_no_argv_is_a_config_error() {
+        let e = resolve(&CredentialSource::Command { run: Vec::new() }).expect_err("no argv");
+        assert!(matches!(e, Error::Config(_)), "{e:?}");
+    }
+
+    /// Ignored because it forks: `Command::output` on a missing binary is
+    /// harmless, but this crate composes the three things in artm that touch the
+    /// real world and the house rule is that nothing of mine spawns a process by
+    /// default. Run it deliberately:
+    /// `cargo test -p artm-run credential -- --ignored`.
+    #[test]
+    #[ignore = "spawns a process; nothing in artm-run's default test run forks"]
+    fn a_credential_helper_that_cannot_be_run_names_the_program() {
+        let e = resolve(&CredentialSource::Command {
+            run: vec!["artm-no-such-credential-helper".into()],
+        })
+        .expect_err("absent");
+        assert!(e.to_string().contains("artm-no-such-credential-helper"), "{e}");
+    }
+}

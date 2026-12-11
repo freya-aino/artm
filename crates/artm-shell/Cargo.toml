@@ -1,0 +1,34 @@
+[package]
+name = "artm-shell"
+description = "The bash turn harness: one persistent shell per run, framed so turns are facts"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords = ["bash", "shell", "pty", "harness"]
+categories = ["command-line-interface"]
+
+[lints]
+workspace = true
+
+[features]
+# The decision logic is synchronous and runtime-free so it can be driven by the
+# transcript tests with no executor at all. `tokio` adds the thin async driver
+# that artmd uses; nothing in the core depends on it.
+default = []
+tokio = ["dep:tokio"]
+
+[dependencies]
+artm-core.workspace = true
+artm-grid.workspace = true
+artm-pty.workspace = true
+rustix = { workspace = true, features = ["std", "rand", "fs", "pipe", "process", "termios"] }
+serde = { workspace = true }
+tracing.workspace = true
+tokio = { workspace = true, optional = true }
+
+[dev-dependencies]
+# The real-bash tests need the live supervisor and a FIFO; both are opt-in.
+rustix = { workspace = true, features = ["std", "fs", "pipe", "process", "termios", "rand"] }

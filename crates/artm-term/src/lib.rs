@@ -1,0 +1,24 @@
+//! The client's terminal: raw mode, input decoding, compositing and rendering.
+//!
+//! Two decisions shape this crate:
+//!
+//! - **Insert mode forwards bytes untouched.** artm does not decode and re-encode
+//!   what the user typed; the decoder in [`input`] exists for the modal layer, and
+//!   anything it does not recognise is passed through rather than swallowed. An
+//!   agent CLI has to feel unproxied.
+//! - **There are two diff stages, on purpose.** The daemon's grid delta says what
+//!   changed in the model; [`compositor`] says what *this* terminal needs written
+//!   to it. Only the second stage knows this client's capabilities, and the two
+//!   legitimately diverge on resize, reattach and resync.
+
+pub mod ansi;
+pub mod compositor;
+pub mod input;
+pub mod render;
+pub mod tty;
+
+pub use ansi::AnsiBackend;
+pub use compositor::{Chrome, Compositor, Screen};
+pub use input::{InputDecoder, InputEvent, MouseEvent, bracketed_paste, encode};
+pub use render::{NullBackend, RenderBackend, RenderOp, TermCaps};
+pub use tty::{RealTerminal, TtyGuard};

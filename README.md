@@ -1,0 +1,323 @@
+# artm
+
+**A terminal multiplexer that is the agent harness.**
+
+Most coding agents are a CLI you talk to. artm inverts that: it calls the model
+provider itself, receives a structured turn decision, and runs the resulting
+command in a bash shell it framed — inside a bubblewrap sandbox, in a git
+worktree it made — then feeds the result back as the next turn. You attach to a
+session the way you attach to tmux, and what you see is the agent's real shell,
+not a transcript of one.
+
+The point of *being* the harness rather than wrapping one is that artm never has
+to guess. When the roster says a run is waiting on you, it is because the model
+called `ask_user`; when it says a command failed, it is because artm read the
+exit status out of band. There is no screen-scraping and no heuristic anywhere
+in the tree.
+
+Linux, Rust, 15 crates, 1,151 tests.
+
+> **Status: it runs, and it has never called a model.** `artmd` serves clients,
+> owns PTYs and streams frames; `artm` talks to it; a shell in a pane reaches
+> your screen. But the machine this was built on has no API key, so the turn
+> loop has been assembled, wired and tested — and never driven in anger. That is
+> [gap 1](#what-is-missing), and it is the one thing standing between artm and
+> being useful. Treat this as a working skeleton with an untested heart, not as
+> a tool to adopt.
+
+## Installing
+
+Linux, x86-64 or aarch64. Needs `bash` and `git` on `PATH`; `bwrap`
+(bubblewrap) is optional, and without it a run's sandbox degrades to no
+isolation and says so rather than pretending.
+
+**A release tarball** — two statically linked binaries, no toolchain, no glibc
+floor:
+
+```sh
+tar xzf artm-v0.1.0-x86_64-linux-musl.tar.gz
+install -Dm755 artm-*/artm artm-*/artmd -t ~/.local/bin
+```
+
+**With Nix**, which also puts `bash`, `git` and `bwrap` where artm looks for
+them — necessary on NixOS, where there is no `/usr/bin/git`:
+
+```sh
+nix run github:freya-aino/artm -- ls          # no install
+nix profile install github:freya-aino/artm    # or keep it
+```
+
+**From source**, needing Rust 1.99 or newer:
+
+```sh
+cargo install --git https://github.com/freya-aino/artm artm artmd
+```
+
+## Trying it
+
+```sh
+cargo build --release          # if you are working on it rather than using it
+
+# The daemon. It does not claim a terminal, and it logs to a file rather than to
+# stderr: a log line written onto a composed screen corrupts the compositor's
+# front buffer with nothing downstream able to detect it.
+./target/release/artmd --log-file /tmp/artmd.log &
+
+# The client.
+./target/release/artm new work          # a session with a real shell in it
+./target/release/artm ls --mem          # what exists, and what it costs
+./target/release/artm run "fix the failing test" --label fix
+./target/release/artm wait --label fix --timeout-ms 60000
+./target/release/artm kill work
+./target/release/artm kill-server
+```
+
+`artm run` needs `ANTHROPIC_API_KEY` in the **daemon's** environment and fails
+with a sentence naming it when it is missing. `artmd --no-runs` serves
+everything else and refuses runs up front instead of per run.
+
+`artm attach` is **not implemented**: it connects, claims the terminal, and
+returns an error. Everything it needs — the mirror, the compositor, the key
+router, the three-pane layout — is built and tested; the loop that drives them
+off one poll is not written. It is the client's only remaining gap.
+
+## How it is put together
+
+Fifteen crates. Counts are from a run of `scripts/test.sh` on 2026-12-11; none
+is a `grep -c '#[test]'`.
+
+| Crate | What it owns | Tests |
+|---|---|---|
+| [artm-core](crates/artm-core/README.md) | Ids, geometry, the task vocabulary, slot maps | 30 |
+| [artm-config](crates/artm-config/README.md) | Layered configuration, the trust gate, the keymap | 95 |
+| [artm-grid](crates/artm-grid/README.md) | Terminal emulation, scrollback, grid deltas | 67 |
+| [artm-pty](crates/artm-pty/README.md) | Forking onto a PTY; child exit as a `pidfd` | 23 |
+| [artm-proto](crates/artm-proto/README.md) | The wire protocol, framing, negotiation | 78 |
+| [artm-session](crates/artm-session/README.md) | Sessions, windows, panes, the layout tree | 46 |
+| [artm-worktree](crates/artm-worktree/README.md) | Worktree lifecycle and the removal rails | 51 |
+| [artm-shell](crates/artm-shell/README.md) | The framed bash: dispatch, capture, the lease | 141 |
+| [artm-sandbox](crates/artm-sandbox/README.md) | The bubblewrap profile, its rails and its argv | 59 |
+| [artm-term](crates/artm-term/README.md) | The local terminal: TTY, compositor, input | 69 |
+| [artm-provider](crates/artm-provider/README.md) | The model call, SSE, interpretation, cost | 141 |
+| `artm-run` | The turn loop, the floor queue, the ceilings | 84 |
+| [artm](crates/artm/README.md) | The client: CLI, protocol, three panes | 173 |
+| [artmd](crates/artmd/README.md) | The daemon: the loop that uses all of it | 89 |
+| [artm-tests](crates/artm-tests/README.md) | Cross-crate vocabulary tests | 5 |
+
+**1,151 tests pass and none fail**, with 23 more `#[ignore]`d because they fork
+a real `bash`, a real `bwrap`, or reach the real Anthropic API.
+
+Eight of `artmd`'s are **end to end over a real unix socket**, driving the real
+client against the real daemon: a handshake, a session, a shell forked onto a
+PTY, and what that shell printed arriving in the client's own mirror as a delta
+it applied. Nothing in that path is substituted.
+
+## Decisions worth knowing before reading the code
+
+The full set is indexed in [SPEC.md](SPEC.md#decision-record). These six explain
+most of the shape.
+
+**artm is the harness, not a driver of harnesses**
+([ADR-0030](SPEC.md#adr-0030--artm-is-the-harness-not-a-driver-of-harnesses)).
+artm used to drive *other people's* agent CLIs through a PTY and infer their
+state from the bytes on screen: twenty-four rules, a priority order, a debounce
+window and a flap guard, to answer one question — *is this agent waiting for
+me?* Commit `e4b8176` deleted all of it, about 3,200 lines. The answer is now a
+field copied from a tool call. If something in these documents sounds like the
+old design, it is a bug in the document.
+
+**What artm reports, it either did or observed.** `TaskState` opens with "these
+are facts, not guesses". `Confidence` survives but was redefined: it no longer
+grades how far to trust a classifier, it grades how *directly* the fact was
+obtained. `Unknown` survives for exactly one case — a shell whose framing broke
+— because artm would rather say "I cannot tell" than assert something false
+about a run you are relying on.
+
+**Two diff stages, on purpose** ([ADR-0013](SPEC.md#decision-record)). The
+daemon sends *grid* deltas over the socket; the client composes three panes and
+diffs *that* against its own screen. A pane producing 100 MB/s therefore costs
+sixty deltas a second on the socket rather than 100 MB/s.
+
+**The sandbox shares the PID namespace**
+([ADR-0016](crates/artm-sandbox/SPEC.md#adr-0016--share-the-pid-namespace-do-not-unshare-it-by-default)).
+The one decision that *narrows* isolation, and it was measured rather than
+assumed: `--unshare-pid` gives the run's shell `$$ == 2`, after which "the shell
+is at a prompt" can never be detected, and a detached job's pgid arrives as a
+namespace-local integer that a host `kill` would aim at an unrelated process.
+The stronger isolation would have cost the harness its ability to tell the truth.
+
+**A credential is a reference, never a value**
+([ADR-0021](crates/artm-config/SPEC.md#adr-0021--a-credential-is-a-reference-never-a-value)).
+Configuration names an environment variable, a file or a command; it never holds
+a secret, so `artm config dump` is always safe to paste.
+
+**One thread owns all mutable state**
+([ADR-0033](SPEC.md#adr-0033--tokios-current-thread-scheduler-with-a-localset)).
+The daemon runs tokio's current-thread scheduler with a `LocalSet`. There is no
+locking anywhere in `artmd`, and every crate below it owns its state behind
+`&mut self`.
+
+## What is missing
+
+1. **No model has ever been called outside a test.** `artmd`'s `launch.rs`
+   assembles the real run — credential, sandbox backend, a framed bash on a PTY
+   inside it, the provider, the turn loop — and orders every pre-fork failure
+   onto the caller's thread, so a run that cannot start fails at `artm run` with
+   a sentence. That much is confirmed. Everything after it is untried.
+2. **`artm attach` is not implemented**, as above.
+3. **Scrollback has no path to a client.** `ScrollTarget` asks for rows above
+   the viewport, `Snapshot` is the only message that carries rows, and
+   `Grid::snapshot` is clamped to the viewport *by design* so that attach cost
+   stays bounded. The explicit scrollback request that design assumed was never
+   added, so the daemon refuses a page-up and names what is missing rather than
+   answering with the live viewport.
+4. **A `PaneId` is only unique within its session.** Each session gets its own
+   slot map, so the first pane of every session is `pane:0@1` — and
+   `Registry::find_pane`, offered for exactly that lookup, searches an ambiguous
+   key space. `artmd` resolves panes through the session a client is attached to
+   instead, which is also the access check. The ambiguity is `artm-session`'s to
+   fix.
+5. **A panic still takes the whole daemon.** The release profile sets
+   `panic = "unwind"` so that per-client work can be wrapped in `catch_unwind`,
+   and `artmd/SPEC.md` requires it. It is the one requirement there that was
+   read and deliberately not done: resuming after a panic inside
+   `Daemon::handle` means resuming on a possibly half-updated `Registry`.
+6. **No hook has ever fired.** `artm-config` parses, validates and trust-gates
+   `HookSpec`, `artm-run` has the executor, and the daemon calls neither.
+7. **No worktree is created for a session.** `CreateSession` carries `branch`
+   and `from_ref`, `artm-worktree` is complete including the real `git` backend,
+   and nothing joins them: the daemon refuses those two fields and says to pass
+   the worktree's path as `cwd`.
+8. **`artm-run` has no `README.md` or `SPEC.md`**, which breaks this project's
+   own documentation convention and is recorded as such in
+   [SPEC.md](SPEC.md#open-decisions-at-workspace-level).
+9. **artm-term is not wired to the wire.** It declares `artm-proto` and uses
+   nothing from it; the client mirrors and the daemon diffs. That is a question
+   of which crate should own the job rather than a missing capability.
+
+Smaller holes are in each crate's README, and two of those are worth reading in
+their own right rather than summarised:
+[artm-shell's *Limitations that are documented rather than asserted away*](crates/artm-shell/README.md#limitations-that-are-documented-rather-than-asserted-away)
+— where artm cannot see what happened — and
+[artm-sandbox's *Known gaps*](crates/artm-sandbox/README.md#known-gaps): no
+seccomp filter, no uid mapping.
+
+## Gates
+
+CI is [`.github/workflows/ci.yml`](.github/workflows/ci.yml): six jobs over ten
+gates, no third-party actions beyond checkout and the toolchain, and every gate
+either a `cargo` invocation or a script in `scripts/` so that a contributor can
+run the identical check locally. All ten pass as of 2026-12-11; five of them
+landed red on purpose, and were fixed rather than softened — the project's
+position being that a gate introduced green is worth less than one that names a
+real defect on the day it lands.
+
+| Gate | State on 2026-12-11 |
+|---|---|
+| Build, Lints (`-D warnings`), Tests, Docs, Formatting | pass |
+| Markdown links, Licences, Unsafe audit | pass — `unsafe` in 1 crate, 1 file, `artm-pty` only |
+| Dependency ceiling | pass — 16 direct / 174 lock, ceilings 20 / 190 |
+| Duplicate lock versions | pass — one documented exception, `base64` |
+
+The duplicate gate is the one with an asterisk. It used to count duplicates by
+grepping `Cargo.lock` — and the lock is the union over every target and feature,
+so it was failing on `windows-sys`, `getrandom` and `embedded-io`, none of which
+any Linux build compiles. It now asks `cargo tree --target` what is actually
+built, across all three targets artm ships to, which leaves exactly one real
+duplicate: `base64` 0.22.1 against 0.23.1, inside reqwest's own tree. That one
+is a documented exception, and the exception is **self-expiring** — the gate
+fails if the duplicate disappears while the entry remains, so it cannot outlive
+its reason.
+
+## Releases
+
+A release train, in four steps and no bot commits:
+
+```text
+feature PR  ->  main  ->  [standing PR]  ->  release/next  ->  tag + tarball
+```
+
+Work lands on `main`. One pull request from `main` into `release/next` stays
+open and accumulates everything merged after it — automatically, because its
+head *is* `main`, so there is no state for
+[`release-pr.yml`](.github/workflows/release-pr.yml) to keep. Merging it moves
+`release/next`, and [`release.yml`](.github/workflows/release.yml) reads the
+version out of `Cargo.toml`, refuses to move a tag that already exists, builds
+a static musl binary, checks that it really is static, and publishes the tag
+with a tarball and a checksum.
+
+It needs one repository setting that the workflow cannot grant itself:
+*Settings → Actions → General → Workflow permissions → "Allow GitHub Actions to
+create and approve pull requests"*. That toggle is a repository-level veto over
+the token's own `pull-requests: write`, so without it the job fails with
+`GitHub Actions is not permitted to create or approve pull requests`.
+
+Nothing in that train writes to the tree. The version is a one-line human
+change in an ordinary pull request, which is also what decides the next tag's
+name; the tag itself lands on `release/next`, so `main` is never rewritten by
+automation. Releases stay marked pre-release until
+[gap 1](#what-is-missing) closes.
+
+Upgrading needs `artm kill-server`: the running daemon is still the old binary,
+and sessions outliving clients is the reason it exists. A client and daemon
+that disagree about `PROTO_MAJOR` cannot half-talk to each other — the major
+version is part of the socket path, so the client finds no socket rather than
+mis-decoding a frame.
+
+`Cargo.toml` used to claim "Linux, Rust, no C". That is no longer true: `libc`
+arrives by two independent routes, `tokio → signal-hook-registry` and
+`reqwest → rustls → ring`. The zero-C invariant was **deliberately spent** on
+being able to speak TLS to a model provider —
+[ADR-0034](SPEC.md#adr-0034--retire-the-zero-c-invariant-and-the-dependency-ceiling)
+argues it and `scripts/check-deps.sh` enforces what replaced it. artm's own
+syscalls still go through `rustix`'s pure-Rust backend, which is the part of the
+rule that survives.
+
+## Testing
+
+```sh
+./scripts/test.sh                       # all of it
+./scripts/test.sh artm-core artm-shell  # or one crate at a time
+```
+
+**Use the script.** This code puts terminals into raw mode, forks children with
+`pre_exec` and spawns shells; running its tests naively has twice killed the
+session that started the run. The script encodes the rules once, in code: per
+crate, both streams redirected to a log, stdin detached, timeout-bounded,
+`setsid` where a crate forks real children, and `artm-term` under a hard memory
+cap (`MEM_CAP_MB`, default 2048) because that suite is the one that proved a
+`timeout` and a redirect do not bound the damage a test can do. CI calls the
+same script, so a green local run and a green CI run mean the same thing. The
+history is in [AGENT.md](AGENT.md), which is also the rule set for AI agents
+working in this tree.
+
+Two suites are `#[ignore]`d and run deliberately:
+`crates/artm-shell/tests/real_bash.rs` (via `crates/artm-shell/ci/real-bash.sh`)
+and `crates/artm-sandbox/tests/real_bwrap.rs`.
+
+## Layout
+
+```
+SPEC.md             product-level to-be state and the decision index
+AGENT.md            rules for agents working here, terminal safety first
+flake.nix           the Nix package and the dev shell
+.github/workflows/  ci.yml, and the two-step release train
+crates/*/SPEC.md    per-component to-be state
+crates/*/README.md  per-component current state
+scripts/            the CI gates, each runnable on its own
+docs/examples/      committed configuration layers
+```
+
+Every component carries both documents beside its code: `SPEC.md` for what must
+hold of it, `README.md` for what exists. There is no separate specification
+directory, and an architecture decision lives in the spec of the component it
+governs.
+
+## Licence
+
+Dual-licensed under either of
+
+- the MIT licence ([LICENSE-MIT](LICENSE-MIT)), or
+- the Apache Licence, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE)),
+
+at your option.

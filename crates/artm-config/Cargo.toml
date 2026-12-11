@@ -1,0 +1,22 @@
+[package]
+name = "artm-config"
+description = "Config schema, keymap, XDG discovery, layering with provenance, and the trust gate"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+keywords = ["terminal", "multiplexer", "config", "toml", "keymap"]
+categories = ["config"]
+
+[lints]
+workspace = true
+
+[dependencies]
+artm-core.workspace = true
+bitflags.workspace = true
+serde = { workspace = true }
+serde_json.workspace = true
+toml.workspace = true
+tracing.workspace = true

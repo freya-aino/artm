@@ -1,0 +1,659 @@
+//! From mirrored grids to render ops.
+//!
+//! This is the second of ADR-0013's two diff stages, and the first time
+//! anything in the workspace has driven it from the wire. [`crate::mirror`]
+//! answers "what changed in the model"; [`Compositor`] answers "what does
+//! *this* terminal need written to it"; and this module is the ten lines in
+//! between that nobody had written, plus the decisions those ten lines force.
+//!
+//! The decisions:
+//!
+//! - **A stale pane is drawn as stale.** A mirror waiting for a snapshot has a
+//!   grid whose contents are known not to match the daemon's, and compositing
+//!   it would put a plausible screen in front of the user. [`Painter`] draws a
+//!   placeholder instead. This is the whole reason
+//!   [`PaneMirror::is_primed`](crate::mirror::PaneMirror::is_primed) exists.
+//! - **The locally composed panes go through a local `Grid`.** The roster and
+//!   the turn pane are text, and the natural thing would be to write them
+//!   straight into the compositor's back buffer. artm-term does not expose one:
+//!   its buffers are read-only from outside and `Chrome::overlays` writes at
+//!   column zero, which is no use to a pane that starts at column 24. So each
+//!   text pane owns a `Grid` of its own rect's size and is rendered by feeding
+//!   that grid cursor-addressing sequences — the same path the daemon's panes
+//!   take. It costs a terminal emulator per text pane, which is more than this
+//!   needs; the alternative was a change to a crate this group does not own.
+//!   The seam that would remove it is noted in `README.md`.
+//! - **Text from a label is sanitized before it is fed.** A run's label comes
+//!   from a model or a user, and a label containing `\x1b[2J` must not be able
+//!   to drive the local emulator. Control bytes are stripped rather than
+//!   escaped, because there is no legitimate reason for one to be in a roster
+//!   line.
+//! - **A frame that changed nothing is not presented.** `Compositor::diff`
+//!   already returns an empty op list in that case, and this module honours it
+//!   by skipping `begin_frame`/`end_frame` entirely, because a backend's
+//!   `end_frame` is a write and a write to a terminal sixty times a second for
+//!   no reason is the thing the frame budget exists to avoid.
+//! - **The cursor is placed last and only for the focused pane.** artm-term's
+//!   compositor appends the cursor op after the cell ops for exactly this
+//!   reason, and a client that set a cursor per pane would leave it wherever
+//!   the last pane's grid happened to point.
+
+use artm_core::{Pos, Rect, Result, Size};
+use artm_grid::{Cell, CursorShape, Grid};
+use artm_term::compositor::Chrome;
+use artm_term::{Compositor, RenderBackend, RenderOp, TermCaps};
+
+use crate::mirror::Mirror;
+use crate::status::Roster;
+use crate::workbench::{PaneRole, Workbench};
+
+/// A pane's content as the painter needs it.
+#[derive(Debug)]
+pub enum PaneContent<'a> {
+    /// A mirrored grid, fresh enough to draw.
+    Grid(&'a Grid),
+    /// Locally composed lines.
+    Lines(Vec<String>),
+    /// Known stale: a placeholder, not a guess.
+    ///
+    /// The string says *why*, because "waiting for the daemon" and "the
+    /// protocol refused a delta" are different things to a user trying to work
+    /// out whether artm or the network is broken.
+    Waiting(String),
+}
+
+/// Composes the three panes and diffs them against the screen.
+#[derive(Debug)]
+pub struct Painter {
+    compositor: Compositor,
+    /// Cached so a resize can be detected rather than announced.
+    size: Size,
+    /// One grid per locally composed pane. Kept across frames so a 60 Hz
+    /// repaint does not allocate three terminal emulators per tick.
+    text: std::collections::BTreeMap<PaneRole, Grid>,
+}
+
+/// The style the status overlay uses.
+fn plain() -> Cell {
+    Cell::BLANK
+}
+
+/// Strip anything that could steer the local emulator.
+///
+/// A roster line is assembled from a label the model or the user chose, so this
+/// is not paranoia about artm's own strings: it is the boundary where untrusted
+/// text stops being data and starts being bytes an emulator will obey.
+fn sanitize(line: &str) -> String {
+    line.chars().filter(|c| !c.is_control()).collect()
+}
+
+impl Painter {
+    #[must_use]
+    pub fn new(size: Size, caps: TermCaps) -> Self {
+        Self { compositor: Compositor::new(size, caps), size, text: Default::default() }
+    }
+
+    #[must_use]
+    pub const fn size(&self) -> Size {
+        self.size
+    }
+
+    /// Force a full repaint.
+    ///
+    /// The honest answer whenever artm cannot know what is on the screen: after
+    /// a reattach, a resync, or anything that wrote to the tty behind its back.
+    pub fn invalidate(&mut self) {
+        self.compositor.invalidate();
+    }
+
+    pub fn resize(&mut self, size: Size) {
+        self.size = size;
+        self.compositor.resize(size);
+    }
+
+    /// The screen as presented, for tests and for `artm debug tap`.
+    ///
+    /// The *front* buffer: `Compositor::diff` adopts the frame it composed as
+    /// the front one, so after a `paint` the back buffer holds the frame before
+    /// last and reading it would report that nothing had been drawn.
+    #[must_use]
+    pub const fn screen(&self) -> &artm_term::Screen {
+        self.compositor.front_buffer()
+    }
+
+    /// What one row of the composed screen reads as.
+    ///
+    /// Exists so a test can assert on the screen a user would see rather than
+    /// on an op list, which is the difference between a test that catches a
+    /// layout bug and one that restates the code.
+    #[must_use]
+    pub fn row_text(&self, row: u16) -> String {
+        let size = self.screen().size();
+        (0..size.cols)
+            .map(|col| self.screen().get(col, row).and_then(|c| c.text.as_char()).unwrap_or(' '))
+            .collect::<String>()
+            .trim_end()
+            .to_owned()
+    }
+
+    /// Compose one frame and present the difference.
+    ///
+    /// Returns the ops presented, which is empty when nothing changed. A caller
+    /// that wants to know whether it drew anything checks `is_empty()` rather
+    /// than counting backend writes.
+    pub fn paint<B: RenderBackend>(
+        &mut self,
+        backend: &mut B,
+        bench: &Workbench,
+        content: &[(PaneRole, PaneContent<'_>)],
+        status: &str,
+        cursor: Option<(PaneRole, Pos, CursorShape, bool)>,
+    ) -> Result<Vec<RenderOp>> {
+        let (_, status_row) = Workbench::split_status(self.size)?;
+        let rects = bench.rects(self.size)?;
+
+        // Every locally composed pane is rendered into its own grid first, so
+        // that `compose` can treat all three panes alike.
+        for (role, rect) in &rects {
+            let lines = match content.iter().find(|(r, _)| r == role) {
+                Some((_, PaneContent::Lines(lines))) => lines.clone(),
+                Some((_, PaneContent::Waiting(why))) => vec![format!("… {why}")],
+                _ => continue,
+            };
+            self.render_text(*role, *rect, bench.focus() == *role, &lines);
+        }
+
+        let mut grids: Vec<(Rect, &Grid)> = Vec::new();
+        for (role, rect) in &rects {
+            match content.iter().find(|(r, _)| r == role) {
+                Some((_, PaneContent::Grid(g))) => grids.push((*rect, g)),
+                Some(_) => {
+                    if let Some(g) = self.text.get(role) {
+                        grids.push((*rect, g));
+                    }
+                }
+                None => {}
+            }
+        }
+
+        let mut chrome = Chrome::default();
+        if !status.is_empty() {
+            chrome.overlays.push((status_row, sanitize(status), plain()));
+        }
+        self.compositor.compose(&grids, &chrome);
+
+        if let Some((role, pos, shape, visible)) = cursor
+            && let Some((_, rect)) = rects.iter().find(|(r, _)| *r == role)
+        {
+            let at = Pos::new(
+                rect.x.saturating_add(pos.col).min(self.size.cols.saturating_sub(1)),
+                rect.y.saturating_add(pos.row).min(status_row.saturating_sub(1)),
+            );
+            self.compositor.set_cursor(at, shape, visible);
+        }
+
+        let ops = self.compositor.diff();
+        if ops.is_empty() {
+            return Ok(ops);
+        }
+        backend.begin_frame()?;
+        backend.present(&ops)?;
+        backend.end_frame()?;
+        Ok(ops)
+    }
+
+    /// Render a locally composed pane into its own grid.
+    ///
+    /// Through the emulator rather than into cells directly, because artm-term
+    /// exposes no writable screen. The grid is the pane's size, so a line that
+    /// would overflow is clipped here and cannot bleed into the neighbouring
+    /// pane: the compositor copies `rect.w.min(grid.cols)` columns, and if the
+    /// grid were the screen's width the clip would be the screen's edge rather
+    /// than the pane's.
+    fn render_text(&mut self, role: PaneRole, rect: Rect, focused: bool, lines: &[String]) {
+        if rect.w == 0 || rect.h == 0 {
+            return;
+        }
+        let size = Size::new(rect.w, rect.h);
+        let grid =
+            self.text.entry(role).or_insert_with(|| Grid::new(size, artm_grid::Limits::tiny()));
+        if grid.size() != size {
+            // A resize is not a reflow here: the content is recomputed from
+            // state every frame, so truncating and redrawing is both correct
+            // and cheaper than reflowing text that is about to be replaced.
+            let _ = grid.resize(size, artm_grid::Reflow::Truncate);
+        }
+        // Home, erase, then one absolutely positioned line at a time. No
+        // newlines: a newline at the last row would scroll the pane.
+        let mut out = String::from("\x1b[H\x1b[2J");
+        let title = if focused { 4 } else { 8 };
+        out.push_str(&format!("\x1b[1;1H\x1b[1m\x1b[38;5;{title}m{}\x1b[0m", role.title()));
+        for (i, line) in lines.iter().enumerate() {
+            let Ok(row) = u16::try_from(i + 2) else { break };
+            if row > rect.h {
+                break;
+            }
+            let clipped: String = sanitize(line).chars().take(usize::from(rect.w)).collect();
+            out.push_str(&format!("\x1b[{row};1H{clipped}"));
+        }
+        grid.feed(out.as_bytes());
+    }
+}
+
+/// Assemble the three panes' content from the client's state.
+///
+/// A free function rather than a method so the decision of *what* each pane
+/// shows is testable without a backend: the interesting cases are a stale
+/// shell and an empty roster, and neither needs a terminal.
+#[must_use]
+pub fn compose_panes<'a>(
+    bench: &Workbench,
+    mirror: &'a Mirror,
+    roster: &Roster,
+    turn: &[String],
+    pane_size: Size,
+) -> Vec<(PaneRole, PaneContent<'a>)> {
+    let shell = match bench.shell_pane().and_then(|p| mirror.get(p)) {
+        None => PaneContent::Waiting("not attached".to_owned()),
+        Some(m) if !m.is_primed() => {
+            PaneContent::Waiting("waiting for the first snapshot".to_owned())
+        }
+        Some(m) if m.is_stale() => {
+            PaneContent::Waiting("a delta was lost; waiting for a resync".to_owned())
+        }
+        Some(m) => PaneContent::Grid(m.grid()),
+    };
+    vec![
+        (
+            PaneRole::Roster,
+            PaneContent::Lines(roster.render(pane_size.cols, pane_size.rows.saturating_sub(1))),
+        ),
+        (PaneRole::Shell, shell),
+        (PaneRole::Turn, PaneContent::Lines(turn.to_vec())),
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::workbench::LeaseView;
+    use artm_core::{Key, PaneId, Region};
+    use artm_grid::Limits;
+    use artm_term::NullBackend;
+
+    const SCREEN: Size = Size::new(120, 24);
+
+    fn caps() -> TermCaps {
+        TermCaps { truecolor: true, ..TermCaps::minimal() }
+    }
+
+    fn pane(n: u32) -> PaneId {
+        PaneId::from_parts(n, 1)
+    }
+
+    /// What one row of a pane reads as, counted in columns.
+    ///
+    /// Byte slicing a row is a trap these tests fell into: a waiting pane's
+    /// placeholder starts with `…`, so a row's byte offsets and its columns
+    /// stop agreeing the moment anything non-ASCII is on screen, and
+    /// `row[rect.x..]` then reads from the middle of a character or panics.
+    fn pane_row(painter: &Painter, rect: Rect, row: u16) -> String {
+        painter
+            .row_text(rect.y.saturating_add(row))
+            .chars()
+            .skip(usize::from(rect.x))
+            .take(usize::from(rect.w))
+            .collect::<String>()
+            .trim_end()
+            .to_owned()
+    }
+
+    fn producer(size: Size, text: &[u8]) -> Grid {
+        let mut g = Grid::new(size, Limits::tiny());
+        g.feed(text);
+        g
+    }
+
+    /// The end-to-end path this crate exists to close: a producer grid, a
+    /// delta, a mirror, a compositor, and ops on a backend.
+    #[test]
+    fn a_delta_arriving_on_the_wire_turns_into_render_ops() {
+        let bench = {
+            let mut b = Workbench::new();
+            b.bind_shell(pane(1));
+            b
+        };
+        let shell_size = bench.shell_size(SCREEN).unwrap();
+
+        let mut daemon = producer(shell_size, b"");
+        let mut mirror = Mirror::new();
+        mirror.ensure(pane(1), shell_size);
+        mirror.apply_snapshot(pane(1), &daemon.snapshot(Region::viewport(shell_size))).unwrap();
+
+        let mut painter = Painter::new(SCREEN, caps());
+        let mut backend = NullBackend::with_caps(SCREEN, caps());
+        let roster = Roster::new();
+
+        // First frame: everything is new, so it repaints.
+        let panes = compose_panes(&bench, &mirror, &roster, &[], shell_size);
+        let ops = painter.paint(&mut backend, &bench, &panes, "status", None).unwrap();
+        assert!(!ops.is_empty(), "the first frame must draw");
+        assert!(matches!(ops[0], RenderOp::ClearScreen), "a first frame is a full repaint");
+        assert_eq!(backend.frames, 1);
+
+        // Now the daemon says something.
+        daemon.feed(b"$ cargo test");
+        let delta = daemon.take_delta();
+        let verdicts = mirror.apply_frame(0, &[(pane(1), delta)], pane(1)).unwrap();
+        assert_eq!(verdicts[0].1, crate::Applied::Ok);
+
+        let panes = compose_panes(&bench, &mirror, &roster, &[], shell_size);
+        let ops = painter.paint(&mut backend, &bench, &panes, "status", None).unwrap();
+        assert!(!ops.is_empty(), "a delta that changed the grid must change the screen");
+        assert_eq!(backend.frames, 2);
+
+        // And the text is where the shell pane is.
+        let shell_rect = bench.rect_of(SCREEN, PaneRole::Shell).unwrap();
+        let row = pane_row(&painter, shell_rect, 0);
+        assert!(
+            row.starts_with("$ cargo test"),
+            "the shell's output must land in the shell pane: {row:?}"
+        );
+    }
+
+    /// The op budget is the reason deltas exist at all, so a tick with nothing
+    /// new must cost nothing.
+    #[test]
+    fn a_frame_with_nothing_new_presents_no_ops_and_no_write() {
+        let mut bench = Workbench::new();
+        bench.bind_shell(pane(1));
+        let shell_size = bench.shell_size(SCREEN).unwrap();
+        let daemon = producer(shell_size, b"steady");
+        let mut mirror = Mirror::new();
+        mirror.apply_snapshot(pane(1), &daemon.snapshot(Region::viewport(shell_size))).unwrap();
+
+        let mut painter = Painter::new(SCREEN, caps());
+        let mut backend = NullBackend::with_caps(SCREEN, caps());
+        let roster = Roster::new();
+        let panes = compose_panes(&bench, &mirror, &roster, &[], shell_size);
+        painter.paint(&mut backend, &bench, &panes, "s", None).unwrap();
+        let after_first = backend.frames;
+
+        let panes = compose_panes(&bench, &mirror, &roster, &[], shell_size);
+        let ops = painter.paint(&mut backend, &bench, &panes, "s", None).unwrap();
+        assert!(ops.is_empty(), "an idle tick must produce no ops: {ops:?}");
+        assert_eq!(backend.frames, after_first, "an idle tick must not even start a frame");
+    }
+
+    /// A pane known to be out of date must not be drawn as though it were
+    /// current. A plausible wrong screen is the worst outcome available here.
+    #[test]
+    fn a_stale_pane_is_drawn_as_waiting_rather_than_with_its_old_contents() {
+        let mut bench = Workbench::new();
+        bench.bind_shell(pane(1));
+        let shell_size = bench.shell_size(SCREEN).unwrap();
+
+        let mut daemon = producer(shell_size, b"old contents");
+        let mut mirror = Mirror::new();
+        mirror.apply_snapshot(pane(1), &daemon.snapshot(Region::viewport(shell_size))).unwrap();
+        // A lost delta.
+        daemon.feed(b"lost");
+        let _ = daemon.take_delta();
+        daemon.feed(b"arrived");
+        mirror.apply_frame(0, &[(pane(1), daemon.take_delta())], pane(1)).unwrap();
+        assert!(mirror.get(pane(1)).unwrap().is_stale());
+
+        let panes = compose_panes(&bench, &mirror, &Roster::new(), &[], shell_size);
+        let shell = panes.iter().find(|(r, _)| *r == PaneRole::Shell).unwrap();
+        match &shell.1 {
+            PaneContent::Waiting(why) => assert!(why.contains("resync"), "{why}"),
+            other => panic!("a stale pane must not be composed as a grid: {other:?}"),
+        }
+
+        let mut painter = Painter::new(SCREEN, caps());
+        let mut backend = NullBackend::with_caps(SCREEN, caps());
+        painter.paint(&mut backend, &bench, &panes, "", None).unwrap();
+        let shell_rect = bench.rect_of(SCREEN, PaneRole::Shell).unwrap();
+        assert!(
+            (0..shell_rect.h).all(|r| !painter.row_text(r).contains("old contents")),
+            "the old contents must not be anywhere on screen"
+        );
+        let drawn = pane_row(&painter, shell_rect, 1);
+        assert!(drawn.contains("resync"), "{drawn:?}");
+    }
+
+    #[test]
+    fn an_unattached_shell_pane_says_so_rather_than_drawing_a_blank_terminal() {
+        let bench = Workbench::new();
+        let empty = Mirror::new();
+        let panes = compose_panes(&bench, &empty, &Roster::new(), &[], Size::new(60, 20));
+        match &panes.iter().find(|(r, _)| *r == PaneRole::Shell).unwrap().1 {
+            PaneContent::Waiting(why) => assert!(why.contains("not attached"), "{why}"),
+            other => panic!("expected a placeholder, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn an_attached_but_unsnapshotted_pane_waits_for_its_snapshot() {
+        let mut bench = Workbench::new();
+        bench.bind_shell(pane(1));
+        let mut mirror = Mirror::new();
+        mirror.ensure(pane(1), Size::new(60, 20));
+        let panes = compose_panes(&bench, &mirror, &Roster::new(), &[], Size::new(60, 20));
+        match &panes.iter().find(|(r, _)| *r == PaneRole::Shell).unwrap().1 {
+            PaneContent::Waiting(why) => assert!(why.contains("first snapshot"), "{why}"),
+            other => panic!("expected a placeholder, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_status_bar_is_drawn_on_the_reserved_row_and_over_nothing_else() {
+        let mut bench = Workbench::new();
+        bench.bind_shell(pane(1));
+        bench.set_lease(LeaseView::Blocked);
+        let shell_size = bench.shell_size(SCREEN).unwrap();
+        let mut daemon = producer(shell_size, b"");
+        for i in 0..40 {
+            daemon.feed(format!("line {i}\r\n").as_bytes());
+        }
+        let mut mirror = Mirror::new();
+        mirror.apply_snapshot(pane(1), &daemon.snapshot(Region::viewport(shell_size))).unwrap();
+
+        let mut painter = Painter::new(SCREEN, caps());
+        let mut backend = NullBackend::with_caps(SCREEN, caps());
+        let panes = compose_panes(&bench, &mirror, &Roster::new(), &[], shell_size);
+        painter.paint(&mut backend, &bench, &panes, "INSERT  waiting on you", None).unwrap();
+
+        let (_, status_row) = Workbench::split_status(SCREEN).unwrap();
+        assert_eq!(painter.row_text(status_row), "INSERT  waiting on you");
+        assert!(
+            !painter.row_text(status_row - 1).contains("INSERT"),
+            "the status bar must not be drawn twice"
+        );
+    }
+
+    #[test]
+    fn the_roster_pane_shows_run_lines_in_its_own_column() {
+        use artm_core::{Confidence, RunId, TaskState, Urgency};
+        use artm_proto::{Event, Payload, Reason, RunEvent};
+
+        let mut roster = Roster::new();
+        roster.apply(&Event {
+            seq: 1,
+            ts_ms: 0,
+            payload: Payload::Run(RunEvent::Started {
+                run: RunId::from_parts(1, 1),
+                pane: pane(9),
+                label: Some("review".into()),
+                worktree: None,
+            }),
+        });
+        roster.apply(&Event {
+            seq: 2,
+            ts_ms: 0,
+            payload: Payload::Run(RunEvent::StateChanged {
+                run: RunId::from_parts(1, 1),
+                from: TaskState::Working,
+                to: TaskState::AwaitingInput,
+                confidence: Confidence::Certain,
+                reason: Reason::Starting,
+                duration_in_prev_ms: 0,
+                urgency: Urgency::High,
+            }),
+        });
+
+        let bench = Workbench::new();
+        let mut painter = Painter::new(SCREEN, caps());
+        let mut backend = NullBackend::with_caps(SCREEN, caps());
+        let roster_rect = bench.rect_of(SCREEN, PaneRole::Roster).unwrap();
+        let empty = Mirror::new();
+        let panes =
+            compose_panes(&bench, &empty, &roster, &[], Size::new(roster_rect.w, roster_rect.h));
+        painter.paint(&mut backend, &bench, &panes, "", None).unwrap();
+
+        assert_eq!(pane_row(&painter, roster_rect, 0), "runs", "the roster header");
+        let found =
+            (1..roster_rect.h).any(|r| pane_row(&painter, roster_rect, r).contains("review"));
+        assert!(found, "the waiting run must be visible in the roster pane's own columns");
+    }
+
+    #[test]
+    fn the_cursor_is_placed_inside_the_focused_panes_rect() {
+        let mut bench = Workbench::new();
+        bench.bind_shell(pane(1));
+        let shell_size = bench.shell_size(SCREEN).unwrap();
+        let daemon = producer(shell_size, b"$ ");
+        let mut mirror = Mirror::new();
+        mirror.apply_snapshot(pane(1), &daemon.snapshot(Region::viewport(shell_size))).unwrap();
+
+        let mut painter = Painter::new(SCREEN, caps());
+        let mut backend = NullBackend::with_caps(SCREEN, caps());
+        let panes = compose_panes(&bench, &mirror, &Roster::new(), &[], shell_size);
+        let ops = painter
+            .paint(
+                &mut backend,
+                &bench,
+                &panes,
+                "",
+                Some((PaneRole::Shell, Pos::new(2, 0), CursorShape::Bar, true)),
+            )
+            .unwrap();
+
+        let shell_rect = bench.rect_of(SCREEN, PaneRole::Shell).unwrap();
+        let cursor = ops
+            .iter()
+            .rev()
+            .find_map(|o| match o {
+                RenderOp::Cursor { pos, .. } => Some(*pos),
+                _ => None,
+            })
+            .expect("a focused pane must place the cursor");
+        assert_eq!(cursor, Pos::new(shell_rect.x + 2, shell_rect.y));
+        assert!(
+            matches!(ops.last(), Some(RenderOp::Cursor { .. })),
+            "the cursor op comes last so it is not moved again: {:?}",
+            ops.last()
+        );
+    }
+
+    #[test]
+    fn a_resize_invalidates_the_screen_so_the_next_frame_repaints() {
+        let bench = Workbench::new();
+        let mut painter = Painter::new(SCREEN, caps());
+        let mut backend = NullBackend::with_caps(SCREEN, caps());
+        let empty = Mirror::new();
+        let panes = compose_panes(&bench, &empty, &Roster::new(), &[], Size::new(60, 20));
+        painter.paint(&mut backend, &bench, &panes, "", None).unwrap();
+
+        painter.resize(Size::new(100, 30));
+        backend.resize(Size::new(100, 30));
+        assert_eq!(painter.size(), Size::new(100, 30));
+        let empty = Mirror::new();
+        let panes = compose_panes(&bench, &empty, &Roster::new(), &[], Size::new(50, 20));
+        let ops = painter.paint(&mut backend, &bench, &panes, "", None).unwrap();
+        assert!(
+            ops.iter().any(|o| matches!(o, RenderOp::ClearScreen)),
+            "a resize must repaint rather than diff against a differently shaped screen"
+        );
+    }
+
+    #[test]
+    fn painting_a_terminal_too_small_for_the_layout_is_refused_not_drawn() {
+        let bench = Workbench::new();
+        let mut painter = Painter::new(Size::new(30, 10), caps());
+        let mut backend = NullBackend::with_caps(Size::new(30, 10), caps());
+        let err = painter.paint(&mut backend, &bench, &[], "", None).unwrap_err();
+        assert!(matches!(err, artm_core::Error::Unsupported(_)), "{err:?}");
+        assert_eq!(backend.frames, 0, "nothing may be drawn on a screen that cannot hold it");
+    }
+
+    /// Synchronized output is what keeps a fast agent from tearing, and it is
+    /// a per-client capability, so the ops must carry it when the client has it
+    /// and not when it does not.
+    #[test]
+    fn a_client_with_synchronized_output_gets_its_frames_wrapped() {
+        let bench = Workbench::new();
+        let sync = TermCaps { sync_output: true, ..TermCaps::minimal() };
+        let mut painter = Painter::new(SCREEN, sync);
+        let mut backend = NullBackend::with_caps(SCREEN, sync);
+        let empty = Mirror::new();
+        let panes = compose_panes(&bench, &empty, &Roster::new(), &[], Size::new(60, 20));
+        let ops = painter.paint(&mut backend, &bench, &panes, "x", None).unwrap();
+        assert!(matches!(ops.first(), Some(RenderOp::SyncBegin)), "{:?}", ops.first());
+        assert!(matches!(ops.last(), Some(RenderOp::SyncEnd)), "{:?}", ops.last());
+
+        let mut painter = Painter::new(SCREEN, caps());
+        let ops = painter.paint(&mut backend, &bench, &panes, "x", None).unwrap();
+        assert!(!ops.iter().any(|o| matches!(o, RenderOp::SyncBegin)));
+    }
+
+    /// A pane wider than the terminal gets clipped rather than bleeding into
+    /// the pane beside it, which is what the degrade-rather-than-fail rule
+    /// amounts to once there is a layout.
+    #[test]
+    fn a_grid_larger_than_its_pane_is_clipped_to_the_pane() {
+        let mut bench = Workbench::new();
+        bench.bind_shell(pane(1));
+        let shell_rect = bench.rect_of(SCREEN, PaneRole::Shell).unwrap();
+        let oversized = Size::new(shell_rect.w * 2, shell_rect.h);
+
+        let daemon = producer(oversized, &b"x".repeat(usize::from(oversized.cols)));
+        let mut mirror = Mirror::new();
+        mirror.apply_snapshot(pane(1), &daemon.snapshot(Region::viewport(oversized))).unwrap();
+
+        let mut painter = Painter::new(SCREEN, caps());
+        let mut backend = NullBackend::with_caps(SCREEN, caps());
+        let panes = compose_panes(&bench, &mirror, &Roster::new(), &[], oversized);
+        painter.paint(&mut backend, &bench, &panes, "", None).unwrap();
+
+        let turn_rect = bench.rect_of(SCREEN, PaneRole::Turn).unwrap();
+        let turn = pane_row(&painter, turn_rect, 0);
+        assert!(
+            turn.starts_with("turn"),
+            "the oversized grid overwrote the turn pane's header: {turn:?}"
+        );
+        let shell = pane_row(&painter, shell_rect, 0);
+        assert_eq!(
+            shell.chars().count(),
+            usize::from(shell_rect.w),
+            "the grid must fill its own pane and stop: {shell:?}"
+        );
+    }
+
+    #[test]
+    fn the_turn_pane_shows_the_lines_it_is_given() {
+        let bench = Workbench::new();
+        let mut painter = Painter::new(SCREEN, caps());
+        let mut backend = NullBackend::with_caps(SCREEN, caps());
+        let turn = vec!["cargo test -p artm".to_owned(), "running 12s".to_owned()];
+        let empty = Mirror::new();
+        let panes = compose_panes(&bench, &empty, &Roster::new(), &turn, Size::new(60, 20));
+        painter.paint(&mut backend, &bench, &panes, "", None).unwrap();
+
+        let rect = bench.rect_of(SCREEN, PaneRole::Turn).unwrap();
+        let first = pane_row(&painter, rect, 1);
+        let second = pane_row(&painter, rect, 2);
+        assert!(first.starts_with("cargo test"), "{first:?}");
+        assert!(second.starts_with("running 12s"), "{second:?}");
+    }
+}

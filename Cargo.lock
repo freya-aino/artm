@@ -97,6 +97,7 @@ name = "artm-provider"
 version = "0.0.1"
 dependencies = [
  "artm-core",
+ "artm-shell",
  "reqwest",
  "serde",
  "serde_json",

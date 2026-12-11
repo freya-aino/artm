@@ -21,9 +21,51 @@
 //! J <job> <pgid> <leader> <state>        a job was backgrounded
 //! ```
 
-use std::path::PathBuf;
+use std::os::fd::OwnedFd;
+use std::path::{Path, PathBuf};
 
 use crate::framing::TurnSeq;
+
+/// Create the control FIFO and open artm's end of it.
+///
+/// Opened **read-write**, which looks odd and is load-bearing twice over. A
+/// read-only open blocks until a writer arrives, so artm could not open the
+/// FIFO before launching the shell that writes to it; and once open it would
+/// see EOF every time the shell's last writer closed, which happens whenever a
+/// subshell exits. With a writer of artm's own permanently present there is
+/// neither problem, and the fd stays readable-or-empty for the life of the run.
+///
+/// Mode 0600: control records carry the working directory and every command a
+/// human typed in the shell.
+///
+/// An existing FIFO at `path` is reused rather than refused, so relaunching a
+/// shell into the same run directory works.
+pub fn open_fifo(path: &Path) -> Result<OwnedFd, artm_core::Error> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+
+    match rustix::fs::mknodat(
+        rustix::fs::CWD,
+        path,
+        rustix::fs::FileType::Fifo,
+        rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
+        0,
+    ) {
+        Ok(()) | Err(rustix::io::Errno::EXIST) => {}
+        Err(e) => return Err(artm_core::Error::Io(std::io::Error::from(e))),
+    }
+
+    let f = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        // Non-blocking from the start: this fd is read from an event loop, and
+        // one blocking read would stall every other shell in the daemon.
+        .custom_flags(
+            i32::try_from(rustix::fs::OFlags::NONBLOCK.bits())
+                .map_err(|_| artm_core::Error::Config("O_NONBLOCK does not fit an i32".into()))?,
+        )
+        .open(path)?;
+    Ok(OwnedFd::from(f))
+}
 
 /// Who is driving the shell for this record.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

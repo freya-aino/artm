@@ -22,7 +22,9 @@
 //! - **The decision logic is synchronous.** Everything here is a state machine
 //!   over byte slices plus the `PtySupervisor` seam: no timers, no executor, no
 //!   I/O of its own. The async driver is a thin wrapper, so the transcript tests
-//!   run with no runtime at all and the runtime choice stays reversible.
+//!   run with no runtime at all and the runtime choice stays reversible. It
+//!   lives in the `driver` module, behind the `tokio` feature, and does nothing but read,
+//!   write and wait: every event it hands back came out of the core.
 //!
 //! There is no security boundary between a command and its framing — the command
 //! *is* the shell, and can forge any mark it likes. The boundary is the sandbox,
@@ -32,6 +34,8 @@
 pub mod budget;
 pub mod capture;
 pub mod ctl;
+#[cfg(feature = "tokio")]
+pub mod driver;
 pub mod decode;
 pub mod framing;
 pub mod jobs;
@@ -42,6 +46,8 @@ pub mod turn;
 
 pub use budget::{Budget, Elision};
 pub use capture::{Capture, TextSource};
+#[cfg(feature = "tokio")]
+pub use driver::{DriverConfig, ShellDriver};
 pub use ctl::{Actor, CtlError, Record};
 pub use decode::{Decoder, Event};
 pub use jobs::{DetachedJob, JobId, JobOutcome, JobPolicy, JobState};

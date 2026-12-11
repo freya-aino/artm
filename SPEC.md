@@ -266,7 +266,7 @@ quietly inflate a count.
 | Formatting | `cargo fmt --all --check` | **Fails, 766 diff sites across 67 files**, and the number grows with every crate that lands. There is no `rustfmt.toml`, and the tree is written throughout in a compact style default rustfmt rejects. Adding `use_small_heuristics = "Max"` — which is what that style actually asks for — was measured to cut it to roughly 152, so most of this is a missing config file and the rest is genuine drift. Resolving it is two commits, one adding the config and one running `cargo fmt --all`, and both touch every crate at once, which is why it waits for the code passes to finish |
 | Tests | `scripts/test.sh` — per-crate, redirected, stdin detached, timeout-bounded | **Passes: 559 tests** over 10 crates, plus 17 `#[ignore]`d. artm-shell 133, artm-config 94, artm-grid 67, artm-sandbox 59, artm-proto 52, artm-worktree 51, artm-session 45, artm-core 30, artm-pty 23, artm-tests 5. Four crates have no tests at all: artm, artmd, artm-provider, artm-run. artm-shell declares 8 more behind its `tokio` feature, which the default runner does not build. artm-term refused; see below |
 | Dependency ceiling | `scripts/check-deps.sh` — 20 direct, 190 third-party lock packages | **Passes**: 16 direct, 175 third-party of 190 `[[package]]` entries |
-| Duplicate versions | `scripts/check-dup-lock.sh` — no crate appears twice in `Cargo.lock` | **Fails, 4 crates** (this document said 2): `base64` 0.22.1 + 0.23.1, `embedded-io` 0.4.0 + 0.6.1, `getrandom` 0.2.17 + 0.4.4, `windows-sys` 0.52.0 + 0.61.2. `syn` was the fifth until a dependency update resolved it |
+| Duplicate versions | `scripts/check-dup-lock.sh` — no crate is *compiled* at two versions for a supported target | **Passes**, with one self-expiring exception: `base64` 0.22.1 + 0.23.1, inside reqwest's own tree. `syn` was resolved by a dependency update; `embedded-io`, `getrandom` and `windows-sys` are in the lock but compiled by no target artm ships to |
 | Unsafe audit | `scripts/check-unsafe.sh` — exactly **one** crate relaxes `unsafe_code`, and only `artm-pty/src/spawn.rs` contains `unsafe` | **Passes.** One relaxation (`crates/artm-pty/Cargo.toml`), one block (`spawn.rs:145`). This document said "exactly two" of each, and is wrong in the *tighter* direction |
 | Docs | `RUSTDOCFLAGS=-D warnings cargo doc --workspace --no-deps --locked` | **Fails, 2** unresolved intra-doc links: `crates/artm-worktree/src/lib.rs:6` (`[`Origin`]`, wants `worktree::Origin`) and `crates/artm-shell/src/capture.rs:125` (`[`Self::feed`]`, no such method) |
 | Markdown links | `python3 scripts/check-md-links.py` — every relative link and anchor resolves | **Fails, 1** of 221 relative links across 29 files, down from 19. The eighteen that are fixed all pointed into the deleted `crates/artm-agent/`; the one that remains points at `crates/artm-provider/SPEC.md`, which does not exist because the crate does not |
@@ -726,25 +726,32 @@ span the workspace:
   the sandbox and the worktree, and until they exist **nothing has ever
   dispatched a turn outside a test**. `artm-tests` carries a `README.md` and no
   `SPEC.md`, which is a smaller instance of the same convention breach.
-- **Duplicate lock versions, now five** where this document said two.
-  `base64` 0.22.1 + 0.23.1 (`reqwest` against `hyper-util`), `embedded-io`
-  0.4.0 + 0.6.1, `getrandom` 0.2.17 + 0.4.4 (`ring` against `rand` and
-  `quinn-proto`), `syn` 2.0.119 + 3.0.10, and `windows-sys` 0.52.0 + 0.61.2.
-  Four of the five are downstream of the TLS and async trees the pivot bought,
-  so resolving them means bumping or dropping a direct dependency rather than
-  editing the lock.
+- **Duplicate lock versions: one, not five**, and the correction is the
+  interesting part. This document said two, the gate found five by grepping
+  `Cargo.lock`, and the gate was measuring the wrong thing. `Cargo.lock` is the
+  union over every target and every feature — it says what *could* be resolved
+  somewhere, not what any build compiles. Asking `cargo tree --target` instead,
+  across all three targets artm ships to and including build and dev edges,
+  leaves exactly one: `base64` 0.22.1 + 0.23.1, where `reqwest 0.12.28` wants
+  0.22 and its own `hyper-util 0.1.22` wants 0.23.
 
-  **`embedded-io` is not actionable at all**: `postcard 1.2.0` depends on *both*
-  versions itself, so nothing on artm's side can fix it short of a postcard
-  release or dropping postcard, which [ADR-0004](crates/artm-proto/SPEC.md#adr-0004--postcard-not-a-self-describing-format)
-  is not about to do. Recording that distinction matters more than the count: a
-  gate whose failures are all unfixable gets switched off.
+  The three that fell away are worth naming, because the old list presented them
+  as defects: `windows-sys` 0.52 + 0.61 is Windows, and artm is Linux-only;
+  `getrandom` 0.2 + 0.4 is reachable only through non-Linux paths; and
+  `embedded-io` 0.4 + 0.6 is `postcard 1.2.0` depending on both versions itself
+  through feature paths no Linux build takes. A CVE in `windows-sys` 0.52 cannot
+  reach a binary that never compiles it, so the audit-surface argument that
+  justified counting them in fact points the other way. `syn` 2.0.119 + 3.0.10
+  was real and was resolved by a dependency update.
 
-  Also worth recording, because it is a trap: **`cargo tree -d` is insufficient
-  here.** On this host target it finds only `base64` and `syn`; `embedded-io`,
-  `getrandom` and `windows-sys` never appear, because their duplication is
-  feature- and platform-conditional. `scripts/check-dup-lock.sh` reads
-  `Cargo.lock` directly for exactly that reason.
+  The survivor is not actionable from here either — the only lever is
+  `reqwest 0.13`, which unifies `base64` and which was measured and rejected for
+  adding 25 packages, a C toolchain in the release path, and three platforms'
+  certificate verifiers to a Linux-only project. It is therefore a **documented,
+  self-expiring exception**: `check-dup-lock.sh` fails if an allowed duplicate
+  *stops* being duplicated, so the list cannot outlive the problems it
+  describes. That property is what distinguishes it from switching the gate off,
+  which is the failure mode a gate whose failures are all unfixable invites.
 - **One markdown link is broken**, down from 19. All 18 of the others pointed
   into the deleted `crates/artm-agent/` and are fixed. The survivor is
   `crates/artm-shell/SPEC.md:14`, which links to `../artm-provider/SPEC.md` — a

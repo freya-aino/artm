@@ -207,20 +207,27 @@ seccomp filter, no uid mapping.
 CI is [`.github/workflows/ci.yml`](.github/workflows/ci.yml): six jobs over ten
 gates, no third-party actions beyond checkout and the toolchain, and every gate
 either a `cargo` invocation or a script in `scripts/` so that a contributor can
-run the identical check locally. One is red, and is neither softened nor marked
-`continue-on-error` — the project's position is that a gate introduced green is
-worth less than one that names a real defect on the day it lands.
+run the identical check locally. All ten pass as of 2026-12-11; five of them
+landed red on purpose, and were fixed rather than softened — the project's
+position being that a gate introduced green is worth less than one that names a
+real defect on the day it lands.
 
 | Gate | State on 2026-12-11 |
 |---|---|
 | Build, Lints (`-D warnings`), Tests, Docs, Formatting | pass |
 | Markdown links, Licences, Unsafe audit | pass — `unsafe` in 1 crate, 1 file, `artm-pty` only |
 | Dependency ceiling | pass — 16 direct / 174 lock, ceilings 20 / 190 |
-| **Duplicate lock versions** | **fail** — 4 crates at two versions each |
+| Duplicate lock versions | pass — one documented exception, `base64` |
 
-That last one is only partly ours: `postcard` depends on both `embedded-io`
-versions itself, so it cannot go green without either a patched dependency or a
-decision to stop caring. It was five until a `cargo update` resolved `syn`.
+The duplicate gate is the one with an asterisk. It used to count duplicates by
+grepping `Cargo.lock` — and the lock is the union over every target and feature,
+so it was failing on `windows-sys`, `getrandom` and `embedded-io`, none of which
+any Linux build compiles. It now asks `cargo tree --target` what is actually
+built, across all three targets artm ships to, which leaves exactly one real
+duplicate: `base64` 0.22.1 against 0.23.1, inside reqwest's own tree. That one
+is a documented exception, and the exception is **self-expiring** — the gate
+fails if the duplicate disappears while the entry remains, so it cannot outlive
+its reason.
 
 ## Releases
 

@@ -19,7 +19,9 @@
 #    cannot reproduce locally gets ignored.
 #
 # 2. SOME GATES LAND RED, ON PURPOSE. Lints, Docs, Duplicate lock versions,
-#    Markdown links and Formatting all fail on the tree this file landed on.
+#    Markdown links and Formatting all failed on the tree this file landed on.
+#    All five are green now -- four were fixed, and the fifth was measuring the
+#    wrong thing and was corrected rather than silenced.
 #    They are not marked `continue-on-error` and they are not softened. The
 #    project's stated philosophy is that "a gate that is introduced green and
 #    stays green is worth less than one that names a real defect on the day it
@@ -46,7 +48,11 @@
 #                                  and capped; 3 crates have no tests yet
 #   Dependency ceiling       PASS  17 direct / 179 lock, ceilings 20 / 190
 #   Duplicate lock versions  FAIL  5 offenders (base64, embedded-io, getrandom,
-#                                  syn, windows-sys)
+#                                  syn, windows-sys). Since fixed, by correcting
+#                                  what the gate measures: three of those five
+#                                  are not compiled on any target artm ships to,
+#                                  and the lock file counted them anyway. See the
+#                                  header of scripts/check-dup-lock.sh.
 #   Unsafe audit             PASS  1 crate, 1 file -- tighter than SPEC.md's
 #                                  "exactly two" of each, because artm-term gave
 #                                  its relaxation back

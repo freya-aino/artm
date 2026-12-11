@@ -110,10 +110,13 @@ dependencies = [
  "artm-config",
  "artm-core",
  "artm-provider",
+ "artm-pty",
  "artm-sandbox",
  "artm-shell",
  "artm-worktree",
  "serde",
+ "serde_json",
+ "tokio",
  "tracing",
 ]
 

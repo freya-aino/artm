@@ -1,0 +1,790 @@
+//! The run state machine: where the pivot's claim gets paid off.
+//!
+//! artm used to read a pane of bytes and guess whether the agent inside it was
+//! waiting for you. Twenty-four screen rules, a priority order, a debounce
+//! window and a flap guard, all approximating one question. The answer is now a
+//! field, and this module is the one place that turns it into a
+//! [`TaskState`]: [`Run::record_decision`] copies
+//! [`artm_provider::Decision::task_state`] and copies nothing else. There is no
+//! rule here that reads output, no timer that promotes a state, and no
+//! heuristic. `AwaitingInput` is set because the model called `ask_user`.
+//!
+//! Three invariants are enforced rather than documented.
+//!
+//! **`Certain` survives only when nothing was derived.** The provider already
+//! computes this with [`artm_provider::confidence_for`], and this module
+//! recomputes it from the `Derivation` list rather than trusting the field. Two
+//! independent calculations of the same honesty rule is cheap; a provider bug
+//! that promotes a guess to a fact in the roster is not.
+//!
+//! **Every `tool_use` id gets a `tool_result`, or the turn cannot be
+//! completed.** A `tool_use` block with no matching result in the next user
+//! message is a 400 on the *next* request, which is a failure that shows up one
+//! turn away from its cause. [`Run::finish_turn`] refuses instead, naming the
+//! ids, and it batches every result into a **single** user message because two
+//! adjacent user messages are also a 400 — `Conversation::validate` checks for
+//! exactly that, and the run loop assembling tool results is the kind of code
+//! where an early `continue` leaves two of them side by side.
+//!
+//! **`Finished` is resumable and `Failed` is not.** [`TaskState::is_terminal`]
+//! excludes `Finished` on purpose: answering a finished run puts it back to
+//! work, which is why `finish` is a decision and not an exit.
+
+use std::time::{Duration, Instant};
+
+use artm_core::{Confidence, OutcomeClass, RunId, TaskState};
+use artm_provider::{Conversation, Decision, Ledger, Message, TurnDecision};
+use artm_shell::{TurnIntent, TurnOutcome};
+
+use crate::limits::{LimitStop, Spent};
+use crate::settings::RunSettings;
+
+/// One answer to one `tool_use` block.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolResult {
+    pub tool_use_id: String,
+    pub text: String,
+    /// The documented way to tell the model its tool call failed, which lets it
+    /// recover instead of repeating itself.
+    pub is_error: bool,
+}
+
+impl ToolResult {
+    #[must_use]
+    pub fn ok(id: impl Into<String>, text: impl Into<String>) -> Self {
+        Self { tool_use_id: id.into(), text: text.into(), is_error: false }
+    }
+
+    #[must_use]
+    pub fn error(id: impl Into<String>, text: impl Into<String>) -> Self {
+        Self { tool_use_id: id.into(), text: text.into(), is_error: true }
+    }
+}
+
+/// One agent run.
+///
+/// Owns the conversation and the state, and nothing else: no provider, no
+/// shell, no sandbox. That separation is what lets the whole state machine be
+/// tested without a pty and without a network, and it is the same split
+/// `artm-shell` draws between its core and its driver.
+#[derive(Debug)]
+pub struct Run {
+    id: RunId,
+    settings: RunSettings,
+    conversation: Conversation,
+
+    state: TaskState,
+    confidence: Confidence,
+    /// Every state this run has asserted, in order, including repeats.
+    ///
+    /// Repeats are kept because two consecutive `Working` turns are two facts
+    /// rather than one: the roster shows a state, but the transcript shows a
+    /// run, and a timeline that collapsed them would hide a turn.
+    timeline: Vec<TaskState>,
+
+    started: Instant,
+    /// When the current turn's model call or command began. `None` between
+    /// turns and while suspended.
+    turn_started: Option<Instant>,
+    turns: u32,
+
+    description: String,
+    question: Option<String>,
+    summary: Option<String>,
+    outcome: Option<OutcomeClass>,
+    stop_reason: Option<String>,
+
+    /// `tool_use` ids from the last assistant turn that still need answering.
+    pending: Vec<String>,
+}
+
+impl Run {
+    /// A run that has been launched and not yet taken a turn.
+    #[must_use]
+    pub fn new(id: RunId, settings: RunSettings, conversation: Conversation, now: Instant) -> Self {
+        Self {
+            id,
+            settings,
+            conversation,
+            state: TaskState::Starting,
+            // Starting is observed: artm launched it. Nothing was derived.
+            confidence: Confidence::Certain,
+            timeline: vec![TaskState::Starting],
+            started: now,
+            turn_started: None,
+            turns: 0,
+            description: String::new(),
+            question: None,
+            summary: None,
+            outcome: None,
+            stop_reason: None,
+            pending: Vec::new(),
+        }
+    }
+
+    #[must_use]
+    pub const fn id(&self) -> RunId {
+        self.id
+    }
+
+    #[must_use]
+    pub const fn settings(&self) -> &RunSettings {
+        &self.settings
+    }
+
+    #[must_use]
+    pub const fn state(&self) -> TaskState {
+        self.state
+    }
+
+    #[must_use]
+    pub const fn confidence(&self) -> Confidence {
+        self.confidence
+    }
+
+    #[must_use]
+    pub fn timeline(&self) -> &[TaskState] {
+        &self.timeline
+    }
+
+    #[must_use]
+    pub const fn turns(&self) -> u32 {
+        self.turns
+    }
+
+    /// One line for the roster — what you read when you glance left to see what
+    /// six agents are doing.
+    #[must_use]
+    pub fn description(&self) -> &str {
+        &self.description
+    }
+
+    /// The question the model asked, when the run is `AwaitingInput` because it
+    /// called `ask_user`.
+    ///
+    /// `None` for an `AwaitingInput` that came from a blocked command rather
+    /// than from a question, which is a distinction the user needs: one has an
+    /// answer to type into artm, the other has an answer to type into the
+    /// shell.
+    #[must_use]
+    pub fn question(&self) -> Option<&str> {
+        self.question.as_deref()
+    }
+
+    /// What the model said it did, once it called `finish`.
+    #[must_use]
+    pub fn summary(&self) -> Option<&str> {
+        self.summary.as_deref()
+    }
+
+    #[must_use]
+    pub const fn outcome(&self) -> Option<OutcomeClass> {
+        self.outcome
+    }
+
+    /// Why the run stopped, when artm stopped it rather than the model.
+    #[must_use]
+    pub fn stop_reason(&self) -> Option<&str> {
+        self.stop_reason.as_deref()
+    }
+
+    #[must_use]
+    pub const fn conversation(&self) -> &Conversation {
+        &self.conversation
+    }
+
+    /// `tool_use` ids still waiting for a result.
+    #[must_use]
+    pub fn pending_tool_results(&self) -> &[String] {
+        &self.pending
+    }
+
+    #[must_use]
+    pub fn elapsed(&self, now: Instant) -> Duration {
+        now.saturating_duration_since(self.started)
+    }
+
+    /// How long the current turn has been going, if one is.
+    #[must_use]
+    pub fn turn_elapsed(&self, now: Instant) -> Option<Duration> {
+        self.turn_started.map(|t| now.saturating_duration_since(t))
+    }
+
+    /// What this run has used, read from the provider's own ledger.
+    #[must_use]
+    pub fn spent(&self, ledger: &Ledger, now: Instant) -> Spent {
+        Spent::from_ledger(ledger, self.elapsed(now))
+    }
+
+    /// Whether the run is waiting on the human rather than on artm.
+    #[must_use]
+    pub const fn is_suspended(&self) -> bool {
+        matches!(self.state, TaskState::AwaitingInput | TaskState::Finished)
+    }
+
+    // --------------------------------------------------------------- turns
+
+    /// Check the ceilings and open a turn, or say which ceiling stopped the run.
+    ///
+    /// The check is here, before the model call, because checking afterwards
+    /// means paying for the turn that crosses the line. A refusal puts the run
+    /// in `Failed` with a reason naming the key to raise — see ADR-0028.
+    pub fn begin_turn(
+        &mut self,
+        ledger: &Ledger,
+        now: Instant,
+    ) -> std::result::Result<(), LimitStop> {
+        if let Some(stop) = self.settings.limits.check(&self.spent(ledger, now)) {
+            self.stop_at_limit(stop);
+            return Err(stop);
+        }
+        self.turn_started = Some(now);
+        Ok(())
+    }
+
+    /// Record a model turn: append its reply verbatim and adopt its decision.
+    ///
+    /// The reply goes in unchanged. Thinking blocks on this model generation are
+    /// signed and bound to the conversation that produced them, so an edit to
+    /// history is a 400 rather than a cache miss, and the way not to edit it is
+    /// to append what arrived.
+    pub fn record_decision(&mut self, decision: &TurnDecision, now: Instant) {
+        self.conversation.push_assistant(decision.reply.clone());
+        self.pending = decision.tool_use_ids.clone();
+        self.turns = self.turns.saturating_add(1);
+        self.turn_started = Some(now);
+        self.description = decision.description.clone();
+        self.question = None;
+        self.summary = None;
+
+        // Recomputed rather than copied. `Certain` is a claim about the whole
+        // product's central promise, and it costs nothing to check it twice.
+        self.confidence = if decision.derivations.is_empty() {
+            decision.confidence
+        } else {
+            decision.confidence.min(Confidence::Medium)
+        };
+
+        match &decision.decision {
+            Decision::Act(TurnIntent::Command { .. }) => {}
+            Decision::Act(TurnIntent::Question { text }) => {
+                self.question = Some(text.clone());
+            }
+            Decision::Act(TurnIntent::Done { summary }) => {
+                self.summary = Some(summary.clone());
+                self.outcome = Some(OutcomeClass::Success);
+            }
+            Decision::Refused(refusal) => {
+                self.outcome = Some(OutcomeClass::Failure);
+                self.stop_reason = Some(refusal.reason.clone());
+            }
+        }
+
+        self.enter(decision.task_state());
+    }
+
+    /// What the shell did with a dispatched command.
+    ///
+    /// This does **not** set the state: the model's decision already did, and a
+    /// non-zero exit is ordinary information to an agent rather than a run-level
+    /// failure. What an outcome can do is lower the confidence, and one of them
+    /// does: a turn whose framing channels disagreed is exactly
+    /// [`Confidence::Low`]'s definition — contradicting evidence — so the run
+    /// says so rather than reporting the command's exit as a fact.
+    pub fn record_outcome(&mut self, outcome: &TurnOutcome) {
+        match outcome {
+            TurnOutcome::FramingLost { reason, .. } => {
+                tracing::warn!(run = %self.id, %reason, "framing lost; the turn is not a fact");
+                self.confidence = Confidence::Low;
+            }
+            TurnOutcome::Interrupted { note, .. } => {
+                tracing::info!(run = %self.id, %note, "the turn was interrupted");
+            }
+            TurnOutcome::ShellUnavailable { holder } => {
+                tracing::info!(run = %self.id, %holder, "nothing was dispatched");
+            }
+            TurnOutcome::Finished { .. } | TurnOutcome::Detached { .. } => {}
+        }
+        if let Some(text) = outcome.text()
+            && text.confidence < self.confidence
+        {
+            self.confidence = text.confidence;
+        }
+    }
+
+    /// Answer every outstanding `tool_use` id and close the turn.
+    ///
+    /// One user message, whatever the number of results, because two adjacent
+    /// user messages are a 400. `note` is appended as a trailing text block —
+    /// the live-jobs preamble, or what a human did to the shell while the model
+    /// was not driving.
+    ///
+    /// Refuses, rather than sending, when an id is unanswered or unknown: both
+    /// are a 400 on the next request, one turn away from the mistake.
+    pub fn finish_turn(
+        &mut self,
+        results: &[ToolResult],
+        note: Option<&str>,
+    ) -> artm_core::Result<()> {
+        for r in results {
+            if !self.pending.contains(&r.tool_use_id) {
+                return Err(artm_core::Error::Protocol(format!(
+                    "tool_result for {:?}, which the last assistant turn did not ask for; \
+                     an unmatched tool_result is a 400",
+                    r.tool_use_id
+                )));
+            }
+        }
+        let unanswered: Vec<&str> = self
+            .pending
+            .iter()
+            .map(String::as_str)
+            .filter(|id| !results.iter().any(|r| r.tool_use_id == *id))
+            .collect();
+        if !unanswered.is_empty() {
+            return Err(artm_core::Error::Protocol(format!(
+                "no tool_result for {}: every tool_use block in the replayed assistant turn \
+                 needs one or the next request is a 400",
+                unanswered.join(", ")
+            )));
+        }
+
+        let mut content = Vec::with_capacity(results.len() + 1);
+        for r in results {
+            // Built through the provider's own constructor so the block shape,
+            // including `is_error`, has exactly one definition.
+            content.extend(Message::tool_result(&r.tool_use_id, &r.text, r.is_error).content);
+        }
+        if let Some(note) = note.filter(|n| !n.trim().is_empty()) {
+            content.extend(Message::user_text(note).content);
+        }
+        self.conversation.push(Message { role: artm_provider::Role::User, content });
+        self.pending.clear();
+        self.turn_started = None;
+        self.conversation.validate().map_err(artm_core::Error::Protocol)
+    }
+
+    // ------------------------------------------------------------- the human
+
+    /// The human answers. A suspended run goes back to work.
+    ///
+    /// The answer *is* the `tool_result` for the `ask_user` or `finish` call
+    /// that suspended the run, which is why this is one method and not two: a
+    /// separate "push a user message" path would leave the tool call
+    /// unanswered and 400 on the next turn.
+    ///
+    /// Refused for a run that is neither `AwaitingInput` nor `Finished`, and for
+    /// a terminal one. `Failed` and `Killed` are over; `Finished` is not.
+    pub fn answer(&mut self, text: impl Into<String>, now: Instant) -> artm_core::Result<()> {
+        if !self.is_suspended() {
+            return Err(artm_core::Error::Refused(format!(
+                "this run is {}, not waiting on you; there is nothing to answer",
+                self.state
+            )));
+        }
+        let text = text.into();
+        let pending = std::mem::take(&mut self.pending);
+        if pending.is_empty() {
+            self.conversation.push(Message::user_text(text));
+        } else {
+            let mut content = Vec::with_capacity(pending.len());
+            for (i, id) in pending.iter().enumerate() {
+                let body = if i == 0 {
+                    text.clone()
+                } else {
+                    // A turn refused for carrying two calls still has two ids to
+                    // answer, and the second one gets the truth about why.
+                    "Not acted on: this turn carried more than one decision.".to_owned()
+                };
+                content.extend(Message::tool_result(id, body, i != 0).content);
+            }
+            self.conversation.push(Message { role: artm_provider::Role::User, content });
+        }
+        self.question = None;
+        self.summary = None;
+        self.outcome = None;
+        self.stop_reason = None;
+        self.turn_started = Some(now);
+        self.enter(TaskState::Working);
+        self.conversation.validate().map_err(artm_core::Error::Protocol)
+    }
+
+    // ----------------------------------------------------------- artm's own
+
+    /// A turn that has outlived `run.stalled_after`.
+    ///
+    /// Returns whether the state changed, so a caller does not publish an event
+    /// per tick. `Stalled` is not terminal: the turn may still end, and if it
+    /// does the next decision replaces this.
+    pub fn check_stall(&mut self, now: Instant) -> bool {
+        let Some(after) = self.settings.turn.stalled_after else { return false };
+        let Some(elapsed) = self.turn_elapsed(now) else { return false };
+        if elapsed < after || self.state == TaskState::Stalled {
+            return false;
+        }
+        self.stop_reason = Some(format!(
+            "no turn boundary for {}s, past run.stalled_after = {}s",
+            elapsed.as_secs(),
+            after.as_secs()
+        ));
+        // Observed, not derived: artm dispatched the turn and holds the clock.
+        self.confidence = Confidence::Certain;
+        self.enter(TaskState::Stalled);
+        true
+    }
+
+    /// Stop the run because a ceiling was reached.
+    pub fn stop_at_limit(&mut self, stop: LimitStop) {
+        tracing::info!(run = %self.id, key = stop.key(), "run stopped by a limit");
+        self.stop_reason = Some(stop.to_string());
+        self.outcome = Some(match stop {
+            LimitStop::Wall { .. } => OutcomeClass::Timeout,
+            LimitStop::Turns { .. } | LimitStop::Tokens { .. } => OutcomeClass::Failure,
+        });
+        self.confidence = Confidence::Certain;
+        self.description = format!("stopped: {}", stop.key());
+        self.enter(TaskState::Failed);
+    }
+
+    /// Stop the run because artm itself is wrong — an `Err` from the provider,
+    /// a shell that cannot be relaunched, a sandbox that cannot be built.
+    pub fn fail(&mut self, reason: impl std::fmt::Display) {
+        let reason = reason.to_string();
+        tracing::error!(run = %self.id, %reason, "run failed");
+        self.stop_reason = Some(reason);
+        self.outcome = Some(OutcomeClass::Failure);
+        self.enter(TaskState::Failed);
+    }
+
+    /// The user, or artm's teardown, killed it.
+    pub fn kill(&mut self, reason: impl std::fmt::Display) {
+        let reason = reason.to_string();
+        tracing::info!(run = %self.id, %reason, "run killed");
+        self.stop_reason = Some(reason);
+        self.outcome = Some(OutcomeClass::UserAbort);
+        self.confidence = Confidence::Certain;
+        self.enter(TaskState::Killed);
+    }
+
+    /// The run's shell is unusable and artm cannot say what the run is doing.
+    ///
+    /// `Unknown` survives for exactly this: a shell whose framing broke, where
+    /// artm would rather say "I cannot tell" than assert something false about
+    /// a run you are relying on.
+    pub fn lose_the_thread(&mut self, reason: impl std::fmt::Display) {
+        let reason = reason.to_string();
+        tracing::warn!(run = %self.id, %reason, "cannot determine this run's state");
+        self.stop_reason = Some(reason);
+        self.confidence = Confidence::Low;
+        self.enter(TaskState::Unknown);
+    }
+
+    fn enter(&mut self, state: TaskState) {
+        if self.state != state {
+            tracing::debug!(run = %self.id, from = %self.state, to = %state, "run state");
+        }
+        self.state = state;
+        self.timeline.push(state);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use artm_provider::{
+        Derivation, OutputBrief, Refusal, RefusalKind, StopReason, SystemPrompt, ToolSet,
+        TurnSpend, Usage,
+    };
+    use artm_shell::{Budget, TurnText};
+    use serde_json::json;
+
+    fn run() -> Run {
+        run_with(RunSettings::default())
+    }
+
+    fn run_with(settings: RunSettings) -> Run {
+        let brief: OutputBrief = Budget::default().into();
+        let convo = Conversation::new(
+            SystemPrompt::harness(ToolSet::full(), brief),
+            "fix the build",
+        );
+        Run::new(
+            <RunId as artm_core::Key>::from_parts(0, 1),
+            settings,
+            convo,
+            Instant::now(),
+        )
+    }
+
+    fn decision(d: Decision, derivations: Vec<Derivation>, ids: &[&str]) -> TurnDecision {
+        TurnDecision {
+            confidence: artm_provider::confidence_for(&derivations),
+            decision: d,
+            derivations,
+            stop: StopReason::ToolUse,
+            description: "a turn".into(),
+            narration: None,
+            reply: ids
+                .iter()
+                .map(|id| json!({ "type": "tool_use", "id": id, "name": "bash", "input": {} }))
+                .collect(),
+            tool_use_ids: ids.iter().map(|s| (*s).to_owned()).collect(),
+            spend: TurnSpend::new(artm_provider::Model::Opus55, Usage::default()),
+            latency: Duration::ZERO,
+            request_id: None,
+        }
+    }
+
+    fn command(ids: &[&str]) -> TurnDecision {
+        decision(
+            Decision::Act(TurnIntent::Command { command: "cargo test".into(), async_after: None }),
+            Vec::new(),
+            ids,
+        )
+    }
+
+    fn question(ids: &[&str]) -> TurnDecision {
+        decision(
+            Decision::Act(TurnIntent::Question { text: "rebase or merge?".into() }),
+            Vec::new(),
+            ids,
+        )
+    }
+
+    fn done(ids: &[&str]) -> TurnDecision {
+        decision(Decision::Act(TurnIntent::Done { summary: "green".into() }), Vec::new(), ids)
+    }
+
+    /// The claim of the whole product, as one test.
+    #[test]
+    fn an_ask_user_call_is_awaiting_input_as_a_fact_not_a_guess() {
+        let mut r = run();
+        r.record_decision(&question(&["toolu_1"]), Instant::now());
+        assert_eq!(r.state(), TaskState::AwaitingInput);
+        assert_eq!(r.confidence(), Confidence::Certain);
+        assert_eq!(r.question(), Some("rebase or merge?"));
+        assert!(r.is_suspended());
+    }
+
+    #[test]
+    fn a_derived_decision_is_never_reported_as_certain_even_if_the_provider_says_so() {
+        let mut d = question(&["toolu_1"]);
+        d.derivations = vec![Derivation::TextOnlyTurnReadAsQuestion];
+        // A provider bug: a derivation recorded and the confidence left at
+        // Certain. The roster must not repeat it.
+        d.confidence = Confidence::Certain;
+        let mut r = run();
+        r.record_decision(&d, Instant::now());
+        assert_eq!(r.confidence(), Confidence::Medium);
+    }
+
+    #[test]
+    fn a_finished_run_is_not_terminal_and_can_be_answered_back_into_work() {
+        let mut r = run();
+        r.record_decision(&done(&["toolu_1"]), Instant::now());
+        assert_eq!(r.state(), TaskState::Finished);
+        assert!(!r.state().is_terminal());
+        assert_eq!(r.outcome(), Some(OutcomeClass::Success));
+        r.answer("also run clippy", Instant::now()).expect("a finished run is answerable");
+        assert_eq!(r.state(), TaskState::Working);
+        assert_eq!(r.outcome(), None, "resuming clears the outcome: it is not over after all");
+    }
+
+    #[test]
+    fn a_failed_run_cannot_be_answered_because_it_is_over() {
+        let mut r = run();
+        r.fail("the credential could not be resolved");
+        assert!(r.state().is_terminal());
+        let e = r.answer("try again", Instant::now()).expect_err("a failed run is not answerable");
+        assert!(matches!(e, artm_core::Error::Refused(_)), "{e:?}");
+    }
+
+    #[test]
+    fn a_working_run_cannot_be_answered_because_nothing_asked_you_anything() {
+        let mut r = run();
+        r.record_decision(&command(&["toolu_1"]), Instant::now());
+        assert!(r.answer("hello", Instant::now()).is_err());
+    }
+
+    /// Every id, not just the one that produced the decision.
+    #[test]
+    fn every_tool_use_id_must_get_a_result_or_the_turn_cannot_be_closed() {
+        let mut r = run();
+        r.record_decision(&command(&["toolu_1", "toolu_2"]), Instant::now());
+        let e = r
+            .finish_turn(&[ToolResult::ok("toolu_1", "ok")], None)
+            .expect_err("an unanswered tool_use is a 400 on the next request");
+        let text = e.to_string();
+        assert!(text.contains("toolu_2"), "{text}");
+        r.finish_turn(
+            &[ToolResult::ok("toolu_1", "ok"), ToolResult::error("toolu_2", "not acted on")],
+            None,
+        )
+        .expect("answering all of them closes the turn");
+        assert!(r.pending_tool_results().is_empty());
+    }
+
+    #[test]
+    fn a_tool_result_for_an_id_nobody_asked_about_is_refused() {
+        let mut r = run();
+        r.record_decision(&command(&["toolu_1"]), Instant::now());
+        let e = r
+            .finish_turn(
+                &[ToolResult::ok("toolu_1", "ok"), ToolResult::ok("toolu_9", "?")],
+                None,
+            )
+            .expect_err("an unmatched tool_result is also a 400");
+        assert!(e.to_string().contains("toolu_9"), "{e}");
+    }
+
+    /// Two adjacent user messages are a 400 too, so every result from one turn
+    /// has to share one message.
+    #[test]
+    fn all_of_a_turns_tool_results_go_in_one_user_message() {
+        let mut r = run();
+        r.record_decision(&command(&["toolu_1", "toolu_2"]), Instant::now());
+        r.finish_turn(
+            &[ToolResult::ok("toolu_1", "a"), ToolResult::ok("toolu_2", "b")],
+            Some("[job 1: running]"),
+        )
+        .expect("closed");
+        let last = r.conversation().messages().last().expect("a message");
+        assert_eq!(last.role, artm_provider::Role::User);
+        assert_eq!(last.content.len(), 3, "two results and the note, in one message");
+        r.conversation().validate().expect("roles alternate");
+    }
+
+    #[test]
+    fn a_refusal_becomes_a_failed_run_carrying_the_models_own_reason() {
+        let mut r = run();
+        let d = decision(
+            Decision::Refused(Refusal::permanent(
+                RefusalKind::PolicyDecline { category: Some("cyber".into()) },
+                "the model declined",
+            )),
+            Vec::new(),
+            &["toolu_1"],
+        );
+        r.record_decision(&d, Instant::now());
+        assert_eq!(r.state(), TaskState::Failed);
+        assert_eq!(r.stop_reason(), Some("the model declined"));
+        assert_eq!(r.outcome(), Some(OutcomeClass::Failure));
+    }
+
+    /// Even a refused turn has results to supply, or the next request 400s.
+    #[test]
+    fn a_refused_turn_still_has_every_tool_call_to_answer() {
+        let mut r = run();
+        let d = decision(
+            Decision::Refused(Refusal::permanent(RefusalKind::Ambiguous { calls: 2 }, "two")),
+            Vec::new(),
+            &["toolu_1", "toolu_2"],
+        );
+        r.record_decision(&d, Instant::now());
+        assert_eq!(r.pending_tool_results().len(), 2);
+    }
+
+    #[test]
+    fn lost_framing_drops_the_run_to_low_confidence_rather_than_reporting_an_exit() {
+        let mut r = run();
+        r.record_decision(&command(&["toolu_1"]), Instant::now());
+        assert_eq!(r.confidence(), Confidence::Certain);
+        r.record_outcome(&TurnOutcome::FramingLost {
+            reason: "no end record".into(),
+            text: TurnText::empty(80),
+        });
+        assert_eq!(r.confidence(), Confidence::Low, "the channels disagreed; say so");
+        assert_eq!(r.state(), TaskState::Working, "but the decision still stands");
+    }
+
+    #[test]
+    fn a_turns_own_text_confidence_lowers_the_runs() {
+        let mut r = run();
+        r.record_decision(&command(&["toolu_1"]), Instant::now());
+        let mut text = TurnText::empty(80);
+        text.confidence = Confidence::Medium;
+        r.record_outcome(&TurnOutcome::Finished {
+            exit: 0,
+            text,
+            wall: Duration::from_secs(1),
+        });
+        assert_eq!(r.confidence(), Confidence::Medium);
+    }
+
+    #[test]
+    fn a_turn_past_the_stall_deadline_is_stalled_and_says_for_how_long() {
+        let mut r = run();
+        let t0 = Instant::now();
+        r.record_decision(&command(&["toolu_1"]), t0);
+        assert!(!r.check_stall(t0 + Duration::from_secs(60)));
+        assert!(r.check_stall(t0 + Duration::from_secs(16 * 60)));
+        assert_eq!(r.state(), TaskState::Stalled);
+        assert!(r.stop_reason().expect("a reason").contains("stalled_after"));
+        assert!(!r.check_stall(t0 + Duration::from_secs(17 * 60)), "reported once");
+        assert!(!r.state().is_terminal(), "a stalled turn may still end");
+    }
+
+    #[test]
+    fn a_run_with_no_turn_in_flight_cannot_be_stalled() {
+        let mut r = run();
+        assert!(!r.check_stall(Instant::now() + Duration::from_secs(86_400)));
+        assert_eq!(r.state(), TaskState::Starting);
+    }
+
+    #[test]
+    fn the_turn_ceiling_refuses_the_turn_and_fails_the_run_naming_the_key() {
+        let mut settings = RunSettings::default();
+        settings.limits.max_turns = Some(1);
+        let mut r = run_with(settings);
+        let ledger = {
+            let mut l = Ledger::default();
+            l.record(TurnSpend::new(artm_provider::Model::Opus55, Usage::default()));
+            l
+        };
+        let stop = r.begin_turn(&ledger, Instant::now()).expect_err("the ceiling bites");
+        assert_eq!(stop.key(), "run.max_turns");
+        assert_eq!(r.state(), TaskState::Failed);
+        assert_eq!(r.outcome(), Some(OutcomeClass::Failure));
+        assert!(r.stop_reason().expect("a reason").contains("run.max_turns"));
+    }
+
+    #[test]
+    fn a_wall_clock_stop_is_a_timeout_rather_than_a_plain_failure() {
+        let mut r = run();
+        r.stop_at_limit(LimitStop::Wall {
+            elapsed: Duration::from_secs(5),
+            max: Duration::from_secs(1),
+        });
+        assert_eq!(r.outcome(), Some(OutcomeClass::Timeout));
+    }
+
+    #[test]
+    fn a_run_whose_framing_is_gone_is_unknown_rather_than_a_guess() {
+        let mut r = run();
+        r.lose_the_thread("the shell closed its terminal");
+        assert_eq!(r.state(), TaskState::Unknown);
+        assert_eq!(r.confidence(), Confidence::Low);
+    }
+
+    #[test]
+    fn the_timeline_records_every_state_the_run_asserted_including_repeats() {
+        let mut r = run();
+        let now = Instant::now();
+        r.record_decision(&command(&["a"]), now);
+        r.finish_turn(&[ToolResult::ok("a", "ok")], None).expect("closed");
+        r.record_decision(&command(&["b"]), now);
+        r.finish_turn(&[ToolResult::ok("b", "ok")], None).expect("closed");
+        r.record_decision(&done(&["c"]), now);
+        assert_eq!(
+            r.timeline(),
+            [
+                TaskState::Starting,
+                TaskState::Working,
+                TaskState::Working,
+                TaskState::Finished
+            ],
+            "two working turns are two facts, not one"
+        );
+        assert_eq!(r.turns(), 3);
+    }
+}

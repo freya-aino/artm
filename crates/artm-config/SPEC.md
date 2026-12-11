@@ -68,6 +68,17 @@ both of which the rest of artm depends on:
 - Arrays **replace wholesale**, with `+key` appending and `-key` removing.
 - Arrays of tables merge by an **identifying key**: `id`, `name`, `class` or
   `keys`. A new identified entry is appended rather than replacing the array.
+- A table that is an **internally tagged enum** — `[provider.credential]` and
+  `[provider.system_prompt]`, the schema's `#[serde(tag = "kind")]` types — is
+  **replaced wholesale when its tag changes**, and merges deep when it does
+  not. The other keys of such a table belong to the variant its tag names, so
+  merging a new variant onto an old one yields the union of two variants'
+  fields; with `deny_unknown_fields` on every one of them, that union does not
+  merely look odd, it fails the load with the name of a key the user never
+  wrote. The rule is keyed on the **path**, not on the key name, because
+  `[provider]` has an ordinary field called `kind` and replacing that table
+  would silently reset the model a lower layer chose. `layer::TAGGED_TABLES`
+  holds the list and a test fails when the schema grows one it does not name.
 
 A syntax error names the **file and line** and fails the whole load.
 

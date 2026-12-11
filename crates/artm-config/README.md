@@ -23,7 +23,7 @@ yet, because `artm-run`, `artmd` and `artm` are empty. The rules are in
 | `keymap` | `Keymap`, `Chord`, `Key`, `Mode`, `Mods`, `KeyProblem` | 19 |
 | `lib` | `Loader`, `Loaded`, `LAYER_FILES` — assembling the layers | 22 |
 
-**94 tests, all passing** (was 63 before the rework).
+**100 tests, all passing** (was 63 before the rework).
 
 ## The configuration surface
 
@@ -98,6 +98,10 @@ worth more than a comment:
 
 Layering and provenance: `tables_merge_deep_and_scalars_override`,
 `plus_appends_and_minus_removes`, `arrays_of_tables_merge_by_identity`,
+`a_tagged_table_whose_kind_changes_replaces_the_variant_below_it`,
+`a_tagged_table_whose_kind_is_unchanged_still_merges_field_by_field`,
+`a_table_with_an_ordinary_field_called_kind_still_merges`,
+`every_tagged_table_in_the_schema_is_listed_here`,
 `provenance_points_at_the_winning_file`,
 `the_dump_explains_where_each_value_came_from`,
 `layers_apply_in_precedence_order_with_provenance`,

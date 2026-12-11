@@ -47,25 +47,28 @@ only safe way to run this project's tests — see [AGENT.md](AGENT.md).
 | [artm-worktree](crates/artm-worktree/README.md) | Complete, including the real `git` backend | 51 |
 | [artm-shell](crates/artm-shell/README.md) | Complete, core and async driver both | 141 (+9 ignored) |
 | [artm-sandbox](crates/artm-sandbox/README.md) | Decisions and argv complete; no caller | 59 (+9 ignored) |
-| [artm-term](crates/artm-term/README.md) | Complete, not wired to the protocol | 68 |
+| [artm-term](crates/artm-term/README.md) | Complete, not wired to the protocol | 69 |
 | [artm-tests](crates/artm-tests/README.md) | Cross-crate vocabulary tests | 5 |
 | [artm-provider](crates/artm-provider/README.md) | Complete: Anthropic backend, SSE, interpretation, retry, cost, replay | 141 (+2 ignored) |
 | `artm-run` | **The turn loop exists**, nine modules; no caller | 84 (+3 ignored) |
-| [artm](crates/artm/README.md) | **The client exists**, ten modules; **11 tests fail** | 154 of 165 |
+| [artm](crates/artm/README.md) | **The client exists**, ten modules, suite green | 172 |
 | [artmd](crates/artmd/README.md) | **`fn main() {}`** | 0 |
 
-**1041 tests pass and 11 fail** across the fourteen crates that have any, with
-23 more `#[ignore]`d because they fork a real `bash`, a real `bwrap` or reach
-the real Anthropic API. Every number in that table was observed in a run of
-`scripts/test.sh` on 2026-12-11; none is a `grep -c '#\[test\]'`.
+**1060 tests pass and none fail** across the fourteen crates that have any,
+with 23 more `#[ignore]`d because they fork a real `bash`, a real `bwrap` or
+reach the real Anthropic API. Every number in that table was observed in a run
+of `scripts/test.sh` on 2026-12-11; none is a `grep -c '#\[test\]'`.
 
-**The eleven failures are all in `artm`**, the client, and they are that crate's
-own unfinished edges rather than drift: six in `paint`, three in `keys`, one
-each in `cli` and `mirror`. `crates/artm/tests/safety.rs` carries three more
-that a default run never reaches, because cargo stops at the first failing
-target; one is `main.rs must claim the terminal exactly once, found 2 mentions`.
-They are committed failing and named here on purpose — this is the first time
-that crate's suite has been runnable at all.
+The client arrived with eleven failures and three more in its safety suite that
+cargo never reached. All fourteen are fixed, and four of them were the code
+rather than the test: `Painter::screen` read the compositor's *back* buffer
+after `diff` had swapped it, so every single-frame test asserted against the
+frame before the one it had just drawn; `InputRouter::feed`'s verbatim fast path
+forwarded a buffer that completed a sequence started in an earlier read, sending
+a bare `A` where an arrow key was pressed; a count prefix over the cap was
+refused and then silently restarted from the digits still arriving, so `99999j`
+moved nine panes; and `human_bytes` stopped scaling at ten of a unit, printing
+`3072MiB` for 3 GiB and overrunning its own width guarantee at `u64::MAX`.
 
 artm-term's 68 had **never been observed in full** until that day. The bug that
 stopped it — an infinite, allocating loop in `Compositor::diff` that got the
@@ -91,8 +94,10 @@ changes the shape of what is missing.
    provider's decision to the shell, the sandbox and the worktree, and its 84
    tests cover that joining, but nothing has ever called it from a process that
    was not a test binary.
-3. **The client has eleven failing tests**, listed above, plus three in its
-   safety suite. These are the nearest thing to shovel-ready work in the tree.
+3. **The client has never spoken to another process.** Its suite is green, but
+   every test of the protocol half runs against `transport::loopback`, an
+   in-process peer. What happens on a real `UnixStream` is unknown and no test
+   in that crate can find out.
 4. **artm-term is still not wired to the wire.** It declares `artm-proto` and
    uses nothing from it: no code in that crate applies an arriving `GridDelta`
    or `Snapshot` to a compositor. The client does its own mirroring in

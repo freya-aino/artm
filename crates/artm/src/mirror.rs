@@ -634,7 +634,12 @@ mod tests {
     #[test]
     fn the_dropped_row_count_from_a_snapshot_is_kept_so_a_gap_can_be_drawn() {
         let mut daemon = Grid::new(Size::new(10, 2), Limits::tiny());
-        for i in 0..40 {
+        // Enough rows to fill a scrollback *chunk*, not merely to pass
+        // `Limits::tiny`'s row budget. Eviction is chunk-granular and never
+        // drops the newest chunk, so a grid that has scrolled forty lines has
+        // dropped nothing however tight its limits are, and this test used to
+        // assert against a snapshot whose `dropped` was flatly zero.
+        for i in 0..600 {
             daemon.feed(format!("row {i}\r\n").as_bytes());
         }
         let snap = daemon.snapshot(Region::viewport(Size::new(10, 2)));

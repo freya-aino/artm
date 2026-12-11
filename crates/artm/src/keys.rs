@@ -84,6 +84,9 @@ pub struct InputRouter {
     pending: Vec<Key>,
     /// A count prefix being typed, as in `3j`.
     count: Option<u32>,
+    /// A count has gone over [`MAX_COUNT`] and the digits still arriving are
+    /// the tail of it. See where it is set.
+    count_overflowed: bool,
     /// Armed by `literal_next`: the next key goes to the pane whatever it is.
     literal_armed: bool,
     /// Keys the program in the focused pane has declared it needs, by source.
@@ -110,6 +113,7 @@ impl InputRouter {
             mode: Mode::default(),
             pending: Vec::new(),
             count: None,
+            count_overflowed: false,
             literal_armed: false,
             reserved: BTreeMap::new(),
             respect_reserve,
@@ -151,6 +155,7 @@ impl InputRouter {
         self.mode = mode;
         self.pending.clear();
         self.count = None;
+        self.count_overflowed = false;
     }
 
     pub fn set_app_cursor_keys(&mut self, on: bool) {
@@ -190,6 +195,12 @@ impl InputRouter {
     /// The fast path returns the slice verbatim; see the module doc for why
     /// that matters and what the slow path costs.
     pub fn feed(&mut self, bytes: &[u8]) -> Vec<Dispatch> {
+        // The fast path forwards `bytes` itself, which is only the whole story
+        // when the decoder was not already holding the front of a sequence from
+        // an earlier feed. A terminal is free to deliver `\x1b[` and `A` in two
+        // reads, and forwarding the second read verbatim sends the pane a bare
+        // `A` where an arrow key was pressed.
+        let straddles_a_feed = self.decoder.is_mid_sequence();
         let mut events = Vec::new();
         self.decoder.feed(bytes, &mut events);
         if events.is_empty() {
@@ -246,7 +257,7 @@ impl InputRouter {
             // The fast path: artm took nothing out of this buffer, so the
             // buffer goes to the pane exactly as the terminal wrote it. No
             // re-encoding, and an unfamiliar sequence survives intact.
-            if consumed_anything {
+            if consumed_anything || straddles_a_feed {
                 out.push(Dispatch::ToPane(pass));
             } else {
                 out.push(Dispatch::ToPane(bytes.to_vec()));
@@ -314,21 +325,31 @@ impl InputRouter {
             && let KeyCode::Char(c) = key.code
             && key.mods.is_empty()
             && c.is_ascii_digit()
-            && !(c == '0' && self.count.is_none())
+            && (self.count_overflowed || !(c == '0' && self.count.is_none()))
         {
-            {
-                let digit = u32::from(c as u8 - b'0');
-                let next = self.count.unwrap_or(0).saturating_mul(10).saturating_add(digit);
-                if next <= MAX_COUNT {
-                    self.count = Some(next);
-                    return KeyOutcome::Consumed(None);
-                }
-                // Over the cap: forget the whole count rather than
-                // silently honouring a prefix of what was typed.
-                self.count = None;
-                return KeyOutcome::Consumed(Some(Dispatch::Unbound(format!("{next}"))));
+            if self.count_overflowed {
+                // The rest of the digits the user was already typing when the
+                // count went over the cap. Swallowed, and silently: one
+                // refusal per run of digits rather than one per keystroke.
+                // Without this the run restarts a fresh count from the digits
+                // after the cap was hit, so `99999j` moved nine panes -- the
+                // partial application the refusal exists to prevent.
+                return KeyOutcome::Consumed(None);
             }
+            let digit = u32::from(c as u8 - b'0');
+            let next = self.count.unwrap_or(0).saturating_mul(10).saturating_add(digit);
+            if next <= MAX_COUNT {
+                self.count = Some(next);
+                return KeyOutcome::Consumed(None);
+            }
+            // Over the cap: forget the whole count rather than silently
+            // honouring a prefix of what was typed.
+            self.count = None;
+            self.count_overflowed = true;
+            return KeyOutcome::Consumed(Some(Dispatch::Unbound(format!("{next}"))));
         }
+        // Any other key ends the run of digits, refused or not.
+        self.count_overflowed = false;
 
         self.pending.push(key);
         let chord = Chord(self.pending.clone());
@@ -479,7 +500,17 @@ mod tests {
         // Still forwarded, because nothing is bound to <C-w> alone in insert
         // mode — but no longer because of the reserve list.
         assert_eq!(only_pane(&r.feed(b"\x17")), b"\x17".to_vec());
-        assert!(r.problems().is_empty(), "insert mode binds nothing the reserve list claims");
+        // Not `problems().is_empty()`: the default keymap is deliberately
+        // ambiguous -- `[` is a prefix of `[a` and `[w` -- and `KeyProblem`
+        // says so in as many words. A reserve conflict is the only kind this
+        // test is about.
+        assert!(
+            !r.problems()
+                .iter()
+                .any(|p| matches!(p, artm_config::KeyProblem::PaneReserveConflict { .. })),
+            "insert mode binds nothing the reserve list claims: {:?}",
+            r.problems()
+        );
     }
 
     /// `artm keys check`'s whole output, now reachable.

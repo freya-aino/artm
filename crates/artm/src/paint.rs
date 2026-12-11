@@ -16,7 +16,7 @@
 //! - **The locally composed panes go through a local `Grid`.** The roster and
 //!   the turn pane are text, and the natural thing would be to write them
 //!   straight into the compositor's back buffer. artm-term does not expose one:
-//!   `Compositor::back_buffer` is read-only and `Chrome::overlays` writes at
+//!   its buffers are read-only from outside and `Chrome::overlays` writes at
 //!   column zero, which is no use to a pane that starts at column 24. So each
 //!   text pane owns a `Grid` of its own rect's size and is rendered by feeding
 //!   that grid cursor-addressing sequences — the same path the daemon's panes
@@ -111,10 +111,14 @@ impl Painter {
         self.compositor.resize(size);
     }
 
-    /// The back buffer, for tests and for `artm debug tap`.
+    /// The screen as presented, for tests and for `artm debug tap`.
+    ///
+    /// The *front* buffer: `Compositor::diff` adopts the frame it composed as
+    /// the front one, so after a `paint` the back buffer holds the frame before
+    /// last and reading it would report that nothing had been drawn.
     #[must_use]
     pub const fn screen(&self) -> &artm_term::Screen {
-        self.compositor.back_buffer()
+        self.compositor.front_buffer()
     }
 
     /// What one row of the composed screen reads as.
@@ -291,6 +295,23 @@ mod tests {
         PaneId::from_parts(n, 1)
     }
 
+    /// What one row of a pane reads as, counted in columns.
+    ///
+    /// Byte slicing a row is a trap these tests fell into: a waiting pane's
+    /// placeholder starts with `…`, so a row's byte offsets and its columns
+    /// stop agreeing the moment anything non-ASCII is on screen, and
+    /// `row[rect.x..]` then reads from the middle of a character or panics.
+    fn pane_row(painter: &Painter, rect: Rect, row: u16) -> String {
+        painter
+            .row_text(rect.y.saturating_add(row))
+            .chars()
+            .skip(usize::from(rect.x))
+            .take(usize::from(rect.w))
+            .collect::<String>()
+            .trim_end()
+            .to_owned()
+    }
+
     fn producer(size: Size, text: &[u8]) -> Grid {
         let mut g = Grid::new(size, Limits::tiny());
         g.feed(text);
@@ -339,9 +360,9 @@ mod tests {
 
         // And the text is where the shell pane is.
         let shell_rect = bench.rect_of(SCREEN, PaneRole::Shell).unwrap();
-        let row = painter.row_text(0);
+        let row = pane_row(&painter, shell_rect, 0);
         assert!(
-            row[usize::from(shell_rect.x)..].starts_with("$ cargo test"),
+            row.starts_with("$ cargo test"),
             "the shell's output must land in the shell pane: {row:?}"
         );
     }
@@ -403,12 +424,12 @@ mod tests {
         let mut backend = NullBackend::with_caps(SCREEN, caps());
         painter.paint(&mut backend, &bench, &panes, "", None).unwrap();
         let shell_rect = bench.rect_of(SCREEN, PaneRole::Shell).unwrap();
-        let drawn = painter.row_text(1);
         assert!(
-            !drawn.contains("old contents"),
-            "the old contents must not be on screen: {drawn:?}"
+            (0..shell_rect.h).all(|r| !painter.row_text(r).contains("old contents")),
+            "the old contents must not be anywhere on screen"
         );
-        assert!(drawn[usize::from(shell_rect.x)..].contains("resync"), "{drawn:?}");
+        let drawn = pane_row(&painter, shell_rect, 1);
+        assert!(drawn.contains("resync"), "{drawn:?}");
     }
 
     #[test]
@@ -507,9 +528,9 @@ mod tests {
         );
         painter.paint(&mut backend, &bench, &panes, "", None).unwrap();
 
-        assert_eq!(painter.row_text(0).trim_start(), "runs", "the roster header");
-        let found = (1..roster_rect.h).any(|r| painter.row_text(r).contains("review"));
-        assert!(found, "the waiting run must be visible in the roster pane");
+        assert_eq!(pane_row(&painter, roster_rect, 0), "runs", "the roster header");
+        let found = (1..roster_rect.h).any(|r| pane_row(&painter, roster_rect, r).contains("review"));
+        assert!(found, "the waiting run must be visible in the roster pane's own columns");
     }
 
     #[test]
@@ -626,12 +647,16 @@ mod tests {
         painter.paint(&mut backend, &bench, &panes, "", None).unwrap();
 
         let turn_rect = bench.rect_of(SCREEN, PaneRole::Turn).unwrap();
-        let row = painter.row_text(0);
-        let chars: Vec<char> = row.chars().collect();
+        let turn = pane_row(&painter, turn_rect, 0);
+        assert!(
+            turn.starts_with("turn"),
+            "the oversized grid overwrote the turn pane's header: {turn:?}"
+        );
+        let shell = pane_row(&painter, shell_rect, 0);
         assert_eq!(
-            chars.get(usize::from(turn_rect.x)).copied(),
-            Some('t'),
-            "the oversized grid overwrote the turn pane's header: {row:?}"
+            shell.chars().count(),
+            usize::from(shell_rect.w),
+            "the grid must fill its own pane and stop: {shell:?}"
         );
     }
 
@@ -646,8 +671,10 @@ mod tests {
         painter.paint(&mut backend, &bench, &panes, "", None).unwrap();
 
         let rect = bench.rect_of(SCREEN, PaneRole::Turn).unwrap();
-        let x = usize::from(rect.x);
-        assert!(painter.row_text(1)[x..].starts_with("cargo test"), "{:?}", painter.row_text(1));
-        assert!(painter.row_text(2)[x..].starts_with("running 12s"), "{:?}", painter.row_text(2));
+        let first = pane_row(&painter, rect, 1);
+        let second = pane_row(&painter, rect, 2);
+        assert!(first.starts_with("cargo test"), "{first:?}");
+        assert!(second.starts_with("running 12s"), "{second:?}");
     }
+
 }

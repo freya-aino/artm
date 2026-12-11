@@ -276,10 +276,26 @@ impl Compositor {
         ops
     }
 
-    /// The composed screen, for tests and for `artm debug tap`.
+    /// The screen just composed, before [`Self::diff`] has been called.
+    ///
+    /// After a `compose`/`diff` pair this is the *previous* frame: `diff`
+    /// adopts the composed back buffer as the new front one and the old front
+    /// becomes the scratch side of the pair. A caller that wants to know what
+    /// the user is looking at wants [`Self::front_buffer`].
     #[must_use]
     pub const fn back_buffer(&self) -> &Screen {
         &self.back
+    }
+
+    /// What the terminal is showing, for tests and for `artm debug tap`.
+    ///
+    /// The front buffer is by definition the screen the ops have been (or are
+    /// about to be) written to bring up to date, so once `diff` has run and
+    /// swapped, this is the composed frame. Asserting on this rather than on an
+    /// op list is how a test checks the screen a user would see.
+    #[must_use]
+    pub const fn front_buffer(&self) -> &Screen {
+        &self.front
     }
 }
 
@@ -305,6 +321,30 @@ mod tests {
             .collect::<String>()
             .trim_end()
             .to_owned()
+    }
+
+    /// The two buffers are not interchangeable and which one a caller wants
+    /// depends on whether `diff` has run since the `compose`. This is not
+    /// pedantry: the client's painter read `back_buffer` after presenting and
+    /// so asserted against the frame *before* the one it had just drawn, which
+    /// read as "nothing was painted" on every first frame.
+    #[test]
+    fn diff_adopts_the_composed_frame_as_the_front_buffer() {
+        let mut c = Compositor::new(Size::new(10, 2), caps());
+        let g = grid_with("hello", Size::new(10, 2));
+        c.compose(&[(Rect::new(0, 0, 10, 2), &g)], &Chrome::default());
+        assert_eq!(
+            c.back_buffer().get(0, 0).unwrap().text.as_char(),
+            Some('h'),
+            "before the diff, the composed frame is the back buffer"
+        );
+
+        assert!(!c.diff().is_empty());
+        assert_eq!(
+            c.front_buffer().get(0, 0).unwrap().text.as_char(),
+            Some('h'),
+            "after the diff, it is the front buffer"
+        );
     }
 
     #[test]

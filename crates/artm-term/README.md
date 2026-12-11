@@ -23,13 +23,17 @@ declares `artm-proto` and uses nothing from it. The design is in
 |---|---|---|
 | `tty` | `TtyGuard`, `RealTerminal` — raw mode, restore on drop, panic hook | 14 |
 | `input` | `InputDecoder`, `InputEvent`, `MouseEvent`, `encode`, `bracketed_paste` | 21 |
-| `compositor` | `Compositor`, `Screen`, `Chrome` — compose and diff | 16 |
+| `compositor` | `Compositor`, `Screen`, `Chrome` — compose and diff | 17 |
 | `render` | `RenderOp`, `RenderBackend`, `TermCaps`, `NullBackend` | 3 |
 | `ansi` | `AnsiBackend` — ops to bytes | 14 |
 
-**68 tests, all 68 observed passing** on 2026-12-11, single-threaded, in 0.01s.
-That is the first full run this crate has ever had; the audit of what used to
-stop it is [below](#the-killed-test-runs-what-the-source-says).
+**69 tests, all 69 observed passing** on 2026-12-11, single-threaded, in 0.01s.
+The 68th full run was this crate's first ever; the audit of what used to stop it
+is [below](#the-killed-test-runs-what-the-source-says). The 69th test came from
+the client: `diff` swaps the front and back buffers, so `back_buffer()` after a
+`diff` is the frame *before* last, and the client read it as though it were the
+one just drawn. `front_buffer()` now exists for that caller and the swap is
+pinned by a test.
 
 ## What the tests pin down
 
@@ -210,8 +214,9 @@ up to three matching cells is still bridged because a later differing cell pushe
 
 ### Running this crate's tests
 
-**68 passed, 0 failed, 0 ignored** — 2026-12-11, single-threaded, 0.01s. First
-full run in the crate's history.
+**69 passed, 0 failed, 0 ignored** — 2026-12-11, single-threaded, 0.01s. The
+first full run in the crate's history was the 68 of them that existed that
+morning.
 
 Use `./scripts/test.sh`, which no longer refuses this crate and instead runs it
 under a hard memory cap: it builds the test binaries outside the cap, then runs

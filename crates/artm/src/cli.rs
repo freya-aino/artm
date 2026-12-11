@@ -299,13 +299,19 @@ pub fn render_sessions(out: &mut Output, sessions: &[SessionSummary], mem: bool)
     Ok(())
 }
 
-/// Bytes, rounded, for a column a human reads.
+/// Bytes, floored to a whole unit, for a column a human reads.
+///
+/// Floored rather than rounded, so the column never reports more memory than a
+/// session is using. The unit list runs all the way to exbibytes, which no
+/// session will ever reach but `u64::MAX` can express: stopping at tebibytes
+/// made the widest output `16777215TiB`, three characters past the width this
+/// is supposed to guarantee.
 #[must_use]
 pub fn human_bytes(n: u64) -> String {
-    const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
+    const UNITS: [&str; 7] = ["B", "KiB", "MiB", "GiB", "TiB", "PiB", "EiB"];
     let mut value = n;
     let mut unit = 0;
-    while value >= 10 * 1024 && unit + 1 < UNITS.len() {
+    while value >= 1024 && unit + 1 < UNITS.len() {
         value /= 1024;
         unit += 1;
     }
@@ -964,7 +970,10 @@ mod tests {
         assert_eq!(human_bytes(512), "512B");
         assert_eq!(human_bytes(12 * 1024 * 1024), "12MiB");
         assert_eq!(human_bytes(3 * 1024 * 1024 * 1024), "3GiB");
-        for n in [0u64, 1, 1023, 1 << 20, 1 << 40, u64::MAX] {
+        assert_eq!(human_bytes(1023), "1023B", "a unit is not left early");
+        assert_eq!(human_bytes(2047 * 1024 * 1024), "1GiB", "floored, never overstated");
+        assert_eq!(human_bytes(u64::MAX), "15EiB");
+        for n in [0u64, 1, 1023, 1024, (1 << 20) - 1, 1 << 20, 1 << 40, u64::MAX] {
             assert!(human_bytes(n).len() <= 8, "{} is too wide", human_bytes(n));
         }
     }

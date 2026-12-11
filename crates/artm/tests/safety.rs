@@ -22,6 +22,14 @@
 //! - Plain text output must go through `out::Output`, not `println!` or
 //!   `std::io::stdout()`. A `stdout()` write in this project has already been a
 //!   real bug once.
+//!
+//! They scan *code*, not comments. [`sources`] strips whole-line `//` comments
+//! before matching, because the file that performs a dangerous call is exactly
+//! the file whose module doc should explain it, and a guard that forbids
+//! naming `enter_stdin` in prose is a guard that forbids documenting the one
+//! call it exists to protect. A `//` that trails code on the same line is left
+//! alone: stripping it would mean parsing string literals, and `"https://"` is
+//! not a comment.
 
 use std::path::{Path, PathBuf};
 
@@ -29,14 +37,26 @@ fn crate_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
 }
 
-/// Every Rust file in this crate, with its path.
+/// Every Rust file in this crate, with its path and its whole-line comments
+/// removed. See the module doc for why they are removed.
 fn sources() -> Vec<(PathBuf, String)> {
     let mut out = Vec::new();
     for dir in ["src", "tests"] {
         collect(&crate_root().join(dir), &mut out);
     }
     assert!(out.len() >= 8, "the source scan found only {} files, which cannot be right", out.len());
+    for (_, text) in &mut out {
+        *text = code_only(text);
+    }
     out
+}
+
+/// A file's lines with the ones that are nothing but a comment dropped.
+fn code_only(text: &str) -> String {
+    text.lines()
+        .filter(|line| !line.trim_start().starts_with("//"))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 fn collect(dir: &Path, out: &mut Vec<(PathBuf, String)>) {
@@ -57,7 +77,8 @@ fn collect(dir: &Path, out: &mut Vec<(PathBuf, String)>) {
 /// Not "from the binary": from `main.rs`, in one function, which is short
 /// enough that a reviewer can see what it does. Anywhere else is a test or a
 /// library path, and neither has any business asserting that this process is a
-/// terminal client.
+/// terminal client. One *call*: `main.rs` is also where the witness is
+/// explained, and the module doc there names it.
 #[test]
 fn the_real_terminal_is_claimed_only_from_the_binarys_entry_point() {
     for (path, text) in sources() {
@@ -131,7 +152,13 @@ fn plain_text_output_goes_through_the_owned_sink_and_not_through_stdout() {
         if name == "safety.rs" {
             continue;
         }
-        for forbidden in ["println!", "print!", "eprintln!", "eprint!", "io::stdout()"] {
+        // `std::io::stdout(`, not `io::stdout()`: the latter also matches
+        // `rustix::stdio::stdout()`, which is how `Output::standard` gets the
+        // descriptor it duplicates -- the sanctioned path, flagged by the guard
+        // meant to protect it.
+        for forbidden in
+            ["println!", "print!", "eprintln!", "eprint!", "std::io::stdout(", "std::io::stderr("]
+        {
             assert!(
                 !text.contains(forbidden),
                 "{} uses {forbidden}; plain text goes through out::Output and frames go \
@@ -155,6 +182,28 @@ fn no_placeholder_macros_survive_in_the_client() {
             assert!(!text.contains(forbidden), "{} contains {forbidden}", path.display());
         }
     }
+}
+
+/// The stripping these guards rely on, checked directly.
+///
+/// Without this, a later change that made `code_only` a no-op would turn every
+/// guard above green by accident rather than red, and nothing would say so.
+#[test]
+fn the_source_scan_reads_code_and_not_comments() {
+    let sample = "// enter_stdin in a doc line\nlet x = 1;\n    //! and in an inner one\n";
+    let stripped = code_only(sample);
+    assert_eq!(stripped.trim(), "let x = 1;");
+    assert!(!stripped.contains("enter_stdin"));
+    assert!(
+        !code_only("let fd = rustix::io::dup(rustix::stdio::stdout())?;")
+            .contains("std::io::stdout("),
+        "the descriptor `Output` duplicates is not a `std::io::stdout()` write"
+    );
+    assert_eq!(
+        code_only("let url = \"https://example.invalid\"; // trailing"),
+        "let url = \"https://example.invalid\"; // trailing",
+        "only whole-line comments go"
+    );
 }
 
 /// The workspace forbids `unsafe` outside artm-pty, and this crate adds none.

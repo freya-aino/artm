@@ -105,25 +105,39 @@ macro_rules! define_id {
 
 define_id!(
     /// A workspace: a project root, usually a git repository.
-    WorkspaceId, "ws");
+    WorkspaceId,
+    "ws"
+);
 define_id!(
     /// A git worktree belonging to a workspace.
-    WorktreeId, "wt");
+    WorktreeId,
+    "wt"
+);
 define_id!(
     /// A detachable session. Survives client exit.
-    SessionId, "sess");
+    SessionId,
+    "sess"
+);
 define_id!(
     /// A tab within a session.
-    WindowId, "win");
+    WindowId,
+    "win"
+);
 define_id!(
     /// A single terminal pane, owning one PTY.
-    PaneId, "pane");
+    PaneId,
+    "pane"
+);
 define_id!(
     /// One agent invocation in a pane.
-    RunId, "run");
+    RunId,
+    "run"
+);
 define_id!(
     /// A connected client.
-    ClientId, "client");
+    ClientId,
+    "client"
+);
 #[cfg(test)]
 mod tests {
     use super::*;

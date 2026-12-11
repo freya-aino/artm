@@ -305,7 +305,11 @@ impl<W: Write + std::fmt::Debug> RenderBackend for AnsiBackend<W> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use artm_grid::Run;
+    // The backend itself never needs to build a `CellText`; it only reads the
+    // ones the grid handed it. The tests do construct cells, so the import lives
+    // here rather than at module scope, where it would be an unused import in
+    // every non-test build.
+    use artm_grid::{CellText, Run};
 
     fn cell(c: char) -> Cell {
         Cell { text: CellText::from_char(c), ..Cell::BLANK }

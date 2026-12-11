@@ -35,7 +35,7 @@ isolation and says so rather than pretending.
 floor:
 
 ```sh
-tar xzf artm-v0.1.0-x86_64-linux-musl.tar.gz
+tar xzf artm-v0.1.1-x86_64-linux-musl.tar.gz
 install -Dm755 artm-*/artm artm-*/artmd -t ~/.local/bin
 ```
 

@@ -1,0 +1,184 @@
+//! [`ShellSide`] over `artm-shell`'s async driver. Behind the `tokio` feature.
+//!
+//! The only module in this crate that needs a reactor, and it does nothing but
+//! turn a dispatch plus a stream of [`ShellEvent`]s into one awaited
+//! [`TurnOutcome`]. Every decision it appears to make came out of
+//! `AgentShell`: it dispatches through the core, steps the driver until the
+//! core says the turn ended, and hands back what the core said.
+//!
+//! Two things it does own, because nothing below it can.
+//!
+//! **The turn deadline.** `AgentShell` bounds a command only by `async_after`,
+//! which *detaches* rather than interrupts, so `shell.turn_deadline` has no
+//! field anywhere in `artm-shell`. This module races the step loop against the
+//! deadline and calls `AgentShell::interrupt` when it expires — at the
+//! configured ceiling, not at `Int`, because a user who set
+//! `interrupt_max = "int"` asked for the ladder to stop there. The escalation
+//! *after* that first rung is `AgentShell::on_deadline`'s, which climbs to
+//! `Kill` regardless; see `README.md` § Rough edges.
+//!
+//! **Nothing here requires `Send`.** The supervisor arrives as a per-call
+//! `&mut dyn`, exactly as `ShellDriver` takes it, so one `spawn_local` task per
+//! run is all the daemon needs and the no-locking invariant is never put under
+//! pressure.
+
+use std::time::{Duration, Instant};
+
+use artm_core::{Error, Result};
+use artm_pty::PtySupervisor;
+use artm_shell::{
+    InterruptLevel, ShellDriver, ShellEvent, TurnOutcome, TurnRequest, TurnSeq,
+};
+
+use crate::turn::{DispatchFuture, ShellSide};
+
+/// `ShellSide` over a live `ShellDriver`.
+///
+/// Holds the supervisor rather than taking it per call, which is the one place
+/// this crate departs from `artm-shell`'s shape: [`ShellSide::dispatch`] is an
+/// `async fn` whose future is boxed, and a future that borrowed both the driver
+/// and a supervisor passed in beside it would need two lifetimes on a
+/// dyn-compatible trait. One owner, one borrow.
+#[derive(Debug)]
+pub struct DriverShell<S: PtySupervisor> {
+    driver: ShellDriver,
+    sup: S,
+    events: Vec<ShellEvent>,
+}
+
+impl<S: PtySupervisor> DriverShell<S> {
+    #[must_use]
+    pub const fn new(driver: ShellDriver, sup: S) -> Self {
+        Self { driver, sup, events: Vec::new() }
+    }
+
+    /// Events the core produced that were not a turn boundary — a cwd change, a
+    /// job finishing, a human command, framing degrading.
+    ///
+    /// Drained by the caller, because what to do with them is the daemon's
+    /// business: artmd publishes them, a test collects them, and this crate has
+    /// no opinion.
+    pub fn drain_events(&mut self) -> Vec<ShellEvent> {
+        std::mem::take(&mut self.events)
+    }
+
+    #[must_use]
+    pub const fn driver(&self) -> &ShellDriver {
+        &self.driver
+    }
+
+    pub fn driver_mut(&mut self) -> &mut ShellDriver {
+        &mut self.driver
+    }
+
+    /// Step until the shell reports its first prompt, or `within` elapses.
+    ///
+    /// A turn dispatched before the first prompt is typed into a half-started
+    /// shell, which is how a shell gets wedged, so the loop refuses to dispatch
+    /// until this has returned.
+    pub async fn wait_until_ready(&mut self, within: Duration) -> Result<()> {
+        let deadline = Instant::now() + within;
+        while !self.driver.shell().is_ready() {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(Error::Unsupported(format!(
+                    "the run's shell drew no prompt within {}s; its rc file may not have been \
+                     sourced",
+                    within.as_secs()
+                )));
+            }
+            if let Ok(events) = tokio::time::timeout(left, self.driver.step(&mut self.sup)).await
+            {
+                self.sort(events?, None);
+            }
+        }
+        Ok(())
+    }
+
+    /// Separate turn boundaries from everything else.
+    fn sort(&mut self, events: Vec<ShellEvent>, seq: Option<TurnSeq>) -> Option<TurnOutcome> {
+        let mut out = None;
+        for e in events {
+            match e {
+                ShellEvent::TurnEnded(s, outcome) if Some(s) == seq => out = Some(outcome),
+                other => self.events.push(other),
+            }
+        }
+        out
+    }
+
+    async fn run_turn(
+        &mut self,
+        req: &TurnRequest,
+        deadline: Option<Duration>,
+        ceiling: InterruptLevel,
+    ) -> Result<TurnOutcome> {
+        let now = Instant::now();
+        let seq = self.driver.shell_mut().dispatch(&mut self.sup, req, now)?;
+        let until = deadline.map(|d| now + d);
+        let mut interrupted = false;
+
+        loop {
+            let wait = until.map(|u| u.saturating_duration_since(Instant::now()));
+            let events = match wait {
+                // Already past the deadline: interrupt once, then keep
+                // stepping, because the outcome still has to come out of the
+                // core.
+                Some(w) if w.is_zero() && !interrupted => {
+                    interrupted = true;
+                    tracing::info!(%seq, "the turn outlived shell.turn_deadline; interrupting");
+                    self.driver.shell_mut().interrupt(&mut self.sup, ceiling)?
+                }
+                Some(w) if !w.is_zero() => {
+                    match tokio::time::timeout(w, self.driver.step(&mut self.sup)).await {
+                        Ok(r) => r?,
+                        Err(_elapsed) => Vec::new(),
+                    }
+                }
+                _ => self.driver.step(&mut self.sup).await?,
+            };
+            let broken = events
+                .iter()
+                .find_map(|e| match e {
+                    ShellEvent::Broken { reason } => Some(reason.clone()),
+                    _ => None,
+                });
+            if let Some(outcome) = self.sort(events, Some(seq)) {
+                return Ok(outcome);
+            }
+            if let Some(reason) = broken {
+                // Nothing further will arrive, so the turn's text is whatever
+                // was captured and the framing is lost by definition.
+                return Ok(TurnOutcome::FramingLost {
+                    reason,
+                    text: artm_shell::TurnText::empty(0),
+                });
+            }
+        }
+    }
+}
+
+impl<S: PtySupervisor> ShellSide for DriverShell<S> {
+    fn is_ready(&self) -> bool {
+        self.driver.shell().is_ready()
+    }
+
+    fn dispatch<'a>(
+        &'a mut self,
+        req: &'a TurnRequest,
+        deadline: Option<Duration>,
+        ceiling: InterruptLevel,
+    ) -> DispatchFuture<'a> {
+        Box::pin(self.run_turn(req, deadline, ceiling))
+    }
+
+    fn interrupt(&mut self, ceiling: InterruptLevel) -> Result<()> {
+        let events = self.driver.shell_mut().interrupt(&mut self.sup, ceiling)?;
+        self.events.extend(events);
+        Ok(())
+    }
+
+    fn note(&mut self) -> String {
+        self.driver.shell().jobs_preamble(Instant::now())
+    }
+}

@@ -11,12 +11,35 @@ authors.workspace = true
 [lints]
 workspace = true
 
+[features]
+# The state machine, the turn loop, the floor queue, the limits, the hook
+# executor and the conversions are all runtime-free: the shell arrives as a
+# `&mut dyn ShellSide` and the provider as a `&mut dyn Provider`, so the whole
+# crate can be driven with nothing but something that polls two futures.
+# `tokio` adds the one piece that genuinely needs a reactor -- `DriverShell`,
+# which is `ShellSide` over `artm_shell::ShellDriver` -- and it is on by default
+# because artmd is the only consumer and it has a runtime already.
+default = ["tokio"]
+tokio = ["dep:tokio", "artm-shell/tokio"]
+
 [dependencies]
 artm-core.workspace = true
 artm-config.workspace = true
 artm-provider.workspace = true
+# For the `PtySupervisor` seam alone. `DriverShell` is generic over it and the
+# end-to-end test drives `MockSupervisor` through it, so this crate names the
+# trait but allocates no pty of its own.
+artm-pty.workspace = true
 artm-sandbox.workspace = true
 artm-shell.workspace = true
 artm-worktree.workspace = true
 serde = { workspace = true }
 tracing.workspace = true
+tokio = { workspace = true, optional = true }
+
+[dev-dependencies]
+# The decision's `reply` is a list of raw JSON blocks -- opaque on purpose, so
+# that a block type this build has never heard of is replayed unchanged -- and
+# building one in a test means building a `serde_json::Value`.
+serde_json = { workspace = true }
+tokio = { workspace = true }

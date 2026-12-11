@@ -2,11 +2,25 @@
 //!
 //! Ignored by default and run deliberately: it forks a shell onto a pty, and the
 //! repository's rules require tty-touching tests to be opt-in, redirected and
-//! timeout-bounded. Run it with
+//! timeout-bounded. There is exactly one supported way to run it, and
+//! `ci/real-bash.sh` is it:
 //!
 //! ```text
-//! cargo test -p artm-shell --test real_bash -- --ignored --nocapture
+//! ./crates/artm-shell/ci/real-bash.sh
 //! ```
+//!
+//! which expands to
+//!
+//! ```text
+//! setsid timeout 120 cargo test -p artm-shell --test real_bash -- --ignored \
+//!     --color never >"$LOG" 2>&1 </dev/null
+//! ```
+//!
+//! and then prints the log. **Never `--nocapture`.** Capture is the only thing
+//! keeping a test that forks a shell onto a pty from writing that shell's bytes
+//! at the session's terminal, and `AGENT.md` rule 3 forbids it outright; an
+//! earlier version of this very comment suggested it, which is how a rule gets
+//! broken by somebody following the instructions.
 //!
 //! Its job is the one thing no amount of unit testing covers: that the rendered
 //! rc file is still valid bash and still emits what the parser expects. The
@@ -42,27 +56,13 @@ impl Drop for Scratch {
     }
 }
 
-/// Open the control FIFO read end `O_RDWR`.
+/// Open the control FIFO read end, through the crate's own helper.
 ///
-/// Read-only would see EOF every time the shell's last writer closed, and
-/// would block on open until the shell arrived. With a writer of our own always
-/// present there is neither problem.
+/// Deliberately not a second implementation: `ctl::open_fifo` is what artmd
+/// uses, and a test with its own `mkfifo` would stop testing the thing that
+/// ships the moment the flags diverged.
 fn open_ctl(path: &std::path::Path) -> std::fs::File {
-    use std::os::unix::fs::OpenOptionsExt as _;
-    rustix::fs::mknodat(
-        rustix::fs::CWD,
-        path,
-        rustix::fs::FileType::Fifo,
-        rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
-        0,
-    )
-    .expect("mkfifo");
-    std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32)
-        .open(path)
-        .expect("open ctl")
+    std::fs::File::from(artm_shell::ctl::open_fifo(path).expect("open the control fifo"))
 }
 
 /// Drive a real bash to completion of one scripted session.
@@ -116,18 +116,17 @@ impl Real {
                 _ => {}
             }
             let mut cbuf = [0u8; 8192];
-            if let Ok(n) = self.ctl.read(&mut cbuf) {
-                if n > 0 {
-                    for line in cbuf[..n].split(|&b| b == b'\n') {
-                        if line.is_empty() {
-                            continue;
-                        }
-                        let evs =
-                            self.shell.on_ctl_line(&mut self.sup, line, Instant::now());
-                        self.events.extend(evs);
+            if let Ok(n) = self.ctl.read(&mut cbuf)
+                && n > 0
+            {
+                for line in cbuf[..n].split(|&b| b == b'\n') {
+                    if line.is_empty() {
+                        continue;
                     }
-                    quiet = false;
+                    let evs = self.shell.on_ctl_line(&mut self.sup, line, Instant::now());
+                    self.events.extend(evs);
                 }
+                quiet = false;
             }
             if quiet {
                 std::thread::sleep(Duration::from_millis(10));
@@ -144,6 +143,11 @@ impl Real {
         self.shell.dispatch(&mut self.sup, &req, Instant::now()).expect("dispatch")
     }
 
+    /// The shell's own pid, so a test can check the fixture cleaned up after it.
+    fn pid(&self) -> i32 {
+        self.sup.pid(self.handle).expect("a live child has a pid")
+    }
+
     fn last_outcome(&self) -> Option<&TurnOutcome> {
         self.events.iter().rev().find_map(|e| match e {
             ShellEvent::TurnEnded(_, o) => Some(o),
@@ -154,7 +158,17 @@ impl Real {
 
 impl Drop for Real {
     fn drop(&mut self) {
+        // `kill_tree` only sends `SIGHUP` and *schedules* the escalation to TERM
+        // and KILL for a later tick of the daemon's event loop — a loop no test
+        // runs. On its own it therefore guarantees nothing: a bash that ignores
+        // the HUP, or a `sleep` suspended by the detach test, survives the test
+        // binary and keeps a pty open for as long as the machine is up.
+        //
+        // `close` is the call that finishes the job: it kills and then *waits*,
+        // so the fixture leaves neither a live child nor a zombie, including
+        // when a test panics half way through.
         let _ = self.sup.kill_tree(self.handle, Duration::from_millis(200));
+        let _ = self.sup.close(self.handle);
     }
 }
 
@@ -167,9 +181,16 @@ fn the_rc_file_is_valid_bash() {
             .expect("prepare");
     // `bash -n` parses without executing, which is the cheapest way to catch a
     // syntax error introduced by an edit to render_rc.
+    // All three streams are accounted for explicitly rather than by relying on
+    // what `output()` happens to default to: this is a test suite whose other
+    // half forks shells onto ptys, and a child of this process that inherits a
+    // terminal is the exact failure this repository has been bitten by twice.
     let out = std::process::Command::new("bash")
         .arg("-n")
         .arg(&plan.rc_path)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
         .output()
         .expect("run bash -n");
     assert!(
@@ -321,4 +342,44 @@ fn the_marks_a_real_bash_emits_are_the_ones_the_parser_expects() {
     ));
     assert_eq!(f.parse_osc(b"133;B"), Some(Mark::PromptEnd));
     assert!(r.shell.is_ready(), "a real prompt was recognised");
+}
+
+#[test]
+#[ignore = "forks a real bash on a pty; run deliberately"]
+fn the_fixture_kills_and_reaps_its_shell_even_when_a_test_panics() {
+    // The hazard this guards: a panic half way through a pty test used to leave
+    // a bash alive, because the fixture's only cleanup was a `kill_tree` whose
+    // escalation to TERM and KILL never runs outside the daemon's event loop. A
+    // leaked interactive bash holds a pty open for as long as the machine is up,
+    // and the next run of this suite starts in a dirtier world than the last.
+    let pid = std::panic::catch_unwind(|| {
+        let mut r = Real::new("panic");
+        r.pump(Duration::from_secs(2));
+        let pid = r.pid();
+        // Unwinds through `Drop for Real`, which is the case under test.
+        panic!("deliberate panic, pid {pid}");
+    })
+    .map_or_else(
+        |e| {
+            let msg = e
+                .downcast_ref::<String>()
+                .cloned()
+                .unwrap_or_else(|| "no message".to_owned());
+            msg.rsplit(' ')
+                .next()
+                .and_then(|n| n.parse::<i32>().ok())
+                .expect("the panic carried the pid")
+        },
+        |()| panic!("the closure was supposed to panic"),
+    );
+
+    // Insist the process is gone, not merely signalled — and not a zombie,
+    // which `/proc` would still show.
+    for _ in 0..50 {
+        if !std::path::Path::new(&format!("/proc/{pid}")).exists() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    panic!("pid {pid} outlived the fixture");
 }

@@ -143,8 +143,16 @@ it, `passthrough` is the child's own modes, `artm` takes click and drag for the
 client. artm used to claim drag tracking on every attach and then discard every
 drag, which took selection away from the user and gave a mouse to nobody.
 
-Two more things are worth knowing before you attach. **It serves twelve of the
-keymap's chords** and every other binding names itself on the status row
+Under `artm` it now has a selection of its own: drag in the shell pane and what
+you cover is highlighted as you go, and letting go copies it with an OSC 52, so
+the text lands on the clipboard of the machine in front of you even across ssh.
+Nothing replies to an OSC 52, so the status row says what artm sent rather than
+claiming your terminal took it. A selection goes away when the pane's output
+scrolls under it, because there is no scrollback in a client to anchor it to —
+what was already copied stays copied.
+
+Two more things are worth knowing before you attach. **It serves thirteen of
+the keymap's chords** and every other binding names itself on the status row
 instead of doing nothing. And **it will not type into a pane that has a run in
 it**: nothing on the wire carries artm-shell's lease holder, so a run's pane is
 read-only and says so, while a pane with no run is yours. See

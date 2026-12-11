@@ -8,7 +8,7 @@
 //! them off one poll. This module is that driver and nothing else: it owns no
 //! terminal state, no protocol knowledge and no layout arithmetic of its own.
 //!
-//! Five decisions, each of which is a thing the loop could plausibly have done
+//! Six decisions, each of which is a thing the loop could plausibly have done
 //! differently:
 //!
 //! - **One poll, two descriptors, no threads.** [`Driver`] waits on the
@@ -36,6 +36,15 @@
 //!   and works. The consequence is deliberate and visible: attach to a session
 //!   you made with `artm new` and you can type; attach to a pane a run owns and
 //!   the status row says artm will not type blind.
+//! - **The selection is a model and this is its driver.** The mouse arrives
+//!   here and nothing else does: [`crate::select`] holds anchor, head and phase
+//!   and answers in rects and text, and this loop turns reports into
+//!   [`Selection::begin`]/[`extend`](Selection::extend)/[`settle`](Selection::settle),
+//!   asks for the highlight and hands the text to the backend. Keeping the
+//!   arithmetic out of the loop is what makes it testable without a terminal;
+//!   keeping the *terminal* out of the model is why a settled selection leaves
+//!   its text in `Attachment::copy_request` for the pass to perform rather
+//!   than copying where the gesture finishes.
 //! - **An unimplemented action says so on the status row.** The default keymap
 //!   binds well over a hundred chords and this loop serves a dozen of them. The
 //!   rest report their own name rather than doing nothing, because a key that
@@ -52,6 +61,7 @@ use crate::client::Client;
 use crate::keys::{Dispatch, InputRouter};
 use crate::mirror::Mirror;
 use crate::paint::Painter;
+use crate::select::{Phase, Selection};
 use crate::status::{Roster, StateGlyph};
 use crate::transport::Duplex;
 use crate::workbench::{LeaseView, PaneRole, Workbench};
@@ -367,6 +377,23 @@ pub struct Attachment<D: Duplex> {
     note: String,
     /// What `ui.mouse` says the mouse is for. See [`Attachment::follow_modes`].
     mouse: artm_config::schema::MouseMode,
+    /// The selection in the shell pane, in that pane's own coordinates.
+    ///
+    /// One at a time: a second press replaces the first, which is what a
+    /// terminal does. See [`Attachment::select`].
+    selection: Option<Selection>,
+    /// Text waiting to go on the clipboard.
+    ///
+    /// A deliberate hop rather than a copy made where the gesture finishes.
+    /// Putting text on the clipboard is a write to the terminal, and the
+    /// terminal is the backend, which [`Self::dispatch`] does not hold —
+    /// `dispatch` is reached from a chord expiring as well as from a read, so
+    /// threading a backend through it would thread it through the keymap too.
+    /// Instead a settled selection leaves its text here and
+    /// [`Self::flush_copy`] performs it later in the same pass, which is also
+    /// where the one status line about it is written. The field is the whole
+    /// coupling, and it is at most one copy per pass.
+    copy_request: Option<String>,
     needs_paint: bool,
     exit: Option<Exit>,
     chord_timeout: Duration,
@@ -408,6 +435,8 @@ impl<D: Duplex> Attachment<D> {
             pending: String::new(),
             note: String::new(),
             mouse: loaded.config.ui.mouse,
+            selection: None,
+            copy_request: None,
             needs_paint: true,
             exit: None,
             chord_timeout: Duration::from_millis(loaded.config.keymap.timeout.0),
@@ -529,6 +558,7 @@ impl<D: Duplex> Attachment<D> {
             self.absorb_input(driver)?;
         }
         self.expire_chord()?;
+        self.flush_copy(backend)?;
         self.follow_modes(backend)?;
         self.check_size(driver, backend)?;
         Ok(self.exit)
@@ -587,6 +617,19 @@ impl<D: Duplex> Attachment<D> {
     fn absorb(&mut self, msg: &DaemonMsg) -> Result<()> {
         if let Some(verdicts) = self.mirror.handle(msg)? {
             if !verdicts.is_empty() {
+                self.needs_paint = true;
+            }
+            // A selection is of what is on the screen, and the screen under it
+            // just moved. There is no scrollback in a client, so there is
+            // nothing to anchor the selection to as the content scrolls out
+            // from under it — and a highlight left in place would mark cells
+            // that no longer hold the text it was made of, which is worse than
+            // losing it. Whatever was already sent to the clipboard stays
+            // there; this drops the highlight, not the copy.
+            if let Some(shell) = self.bench.shell_pane()
+                && verdicts.iter().any(|(pane, _)| *pane == shell)
+                && self.selection.take().is_some()
+            {
                 self.needs_paint = true;
             }
             if verdicts.iter().any(|(_, a)| a.needs_resync()) {
@@ -732,27 +775,135 @@ impl<D: Duplex> Attachment<D> {
                 self.note = format!("{chord} is bound to nothing here");
                 self.needs_paint = true;
             }
-            // Click to focus, routed by position through the layout's own rects
-            // so it agrees with what is on the screen by construction.
-            //
-            // Only reachable under `ui.mouse = "artm"`: in the other two modes
-            // the decoder does not turn a report into an event at all, and the
-            // bytes go to the pane or are never asked for. See `follow_modes`.
-            Dispatch::Mouse(m) => {
-                if m.pressed
-                    && let Ok(rects) = self.bench.rects(self.screen)
-                    && let Some((role, _)) =
-                        rects.into_iter().find(|(_, r)| r.contains(Pos::new(m.col, m.row)))
-                {
-                    self.bench.focus_role(role);
-                    self.needs_paint = true;
-                }
-            }
+            Dispatch::Mouse(m) => self.mouse(m),
             // The terminal gained or lost focus. Nothing on screen depends on
             // it yet, and reporting it would be a status line that flickers.
             Dispatch::Focus(_) => {}
         }
         Ok(())
+    }
+
+    /// One mouse report: click to focus, drag to select, release to copy.
+    ///
+    /// Only reachable under `ui.mouse = "artm"`: in the other two modes the
+    /// decoder does not turn a report into an event at all, and the bytes go to
+    /// the pane or are never asked for. See [`Self::follow_modes`].
+    ///
+    /// The click half is routed by position through the layout's own rects, so
+    /// it agrees with what is on the screen by construction. The selection half
+    /// is the shell pane's alone: the other two panes are artm's own text, and
+    /// a selection there would be a selection of a roster line, which is a
+    /// different feature with a different answer (the run's id, probably) and
+    /// no demand behind it.
+    ///
+    /// A **wheel** report is ignored, and that is a decision rather than an
+    /// omission: the obvious thing for it to do is scroll the shell pane, which
+    /// needs scrollback, which has no path to a client. Acting on it as a
+    /// *click* is what the decoder used to make it look like, and it would have
+    /// had a scroll silently replace the user's selection.
+    fn mouse(&mut self, m: artm_term::MouseEvent) {
+        if m.wheel.is_some() {
+            return;
+        }
+        if m.is_press() {
+            if let Ok(rects) = self.bench.rects(self.screen)
+                && let Some((role, _)) =
+                    rects.into_iter().find(|(_, r)| r.contains(Pos::new(m.col, m.row)))
+            {
+                self.bench.focus_role(role);
+                self.needs_paint = true;
+            }
+            // A press replaces whatever was selected, wherever it lands: a
+            // click outside the shell pane is still the end of a selection in
+            // it, which is what the user means by clicking somewhere else.
+            self.selection = self.shell_pos(m).map(Selection::begin);
+            self.needs_paint = true;
+            return;
+        }
+        let Some(pos) = self.shell_pos(m) else { return };
+        if m.is_drag() {
+            if let Some(sel) = self.selection.as_mut() {
+                sel.extend(pos);
+                self.needs_paint = true;
+            }
+            return;
+        }
+        if m.is_release()
+            && let Some(sel) = self.selection.as_mut()
+            && sel.phase() == Phase::Dragging
+        {
+            sel.extend(pos);
+            sel.settle();
+            self.needs_paint = true;
+            // Copy on select, which is the request. An empty selection — a
+            // plain click — is deliberately not a copy: see `yank`.
+            self.yank();
+        }
+    }
+
+    /// Where a mouse report is in the shell pane's own coordinates.
+    ///
+    /// Clamped into the pane rather than rejected outside it, because a drag
+    /// that leaves the pane means "keep going to the edge" and not "stop
+    /// selecting" — which is what every terminal does and what a user who
+    /// overshoots expects. `None` only when there is no shell pane to be in.
+    fn shell_pos(&self, m: artm_term::MouseEvent) -> Option<Pos> {
+        let rect = self.bench.rect_of(self.screen, PaneRole::Shell).ok()?;
+        if rect.is_empty() {
+            return None;
+        }
+        let col = m.col.clamp(rect.x, rect.x.saturating_add(rect.w - 1));
+        let row = m.row.clamp(rect.y, rect.y.saturating_add(rect.h - 1));
+        Some(Pos::new(col - rect.x, row - rect.y))
+    }
+
+    /// Queue the current selection's text for the clipboard.
+    ///
+    /// An empty selection queues nothing *and clears nothing*. A single click
+    /// is a focus gesture, and a clipboard emptied by one would lose whatever
+    /// the user copied a minute ago for a click they made to look at something
+    /// — so the honest answer to "copy nothing" is to leave the clipboard
+    /// alone. `copy.yank` from the keymap lands here too, and says so when
+    /// there is nothing selected, because a key that silently does nothing is
+    /// indistinguishable from a key artm never received.
+    fn yank(&mut self) {
+        let text = self
+            .selection
+            .filter(|s| !s.is_empty())
+            .and_then(|s| {
+                let m = self.bench.shell_pane().and_then(|p| self.mirror.get(p))?;
+                Some(s.text(m.grid()))
+            })
+            .unwrap_or_default();
+        if text.is_empty() {
+            self.note = artm_term::Copied::Nothing.describe();
+            self.needs_paint = true;
+            return;
+        }
+        self.copy_request = Some(text);
+    }
+
+    /// Hand a queued copy to the terminal and say what happened.
+    ///
+    /// The report is what artm *did*: an OSC 52 has no reply, so a terminal
+    /// that does not implement it — or has it switched off, which is both a
+    /// sensible default and a common one, since the same mechanism can be used
+    /// to *read* a clipboard — is indistinguishable from one that obliged.
+    /// Claiming the text was copied would be a claim about the terminal that
+    /// nothing in this process is in a position to make.
+    fn flush_copy<B: RenderBackend>(&mut self, backend: &mut B) -> Result<()> {
+        let Some(text) = self.copy_request.take() else { return Ok(()) };
+        self.note = backend.set_clipboard(&text)?.describe();
+        self.needs_paint = true;
+        Ok(())
+    }
+
+    /// The selection's highlight, as rects in the shell pane's coordinates.
+    #[must_use]
+    fn highlight(&self) -> Vec<(PaneRole, artm_core::Rect)> {
+        let Some(sel) = self.selection else { return Vec::new() };
+        let Ok(rect) = self.bench.rect_of(self.screen, PaneRole::Shell) else { return Vec::new() };
+        sel.rects(rect.size()).into_iter().map(|r| (PaneRole::Shell, r)).collect()
     }
 
     /// Forward bytes to the agent's shell, or say why not.
@@ -841,6 +992,12 @@ impl<D: Duplex> Attachment<D> {
             }
             "agent.focus_next_awaiting" => self.jump_awaiting(false),
             "agent.focus_prev_awaiting" => self.jump_awaiting(true),
+            // The keyboard half, taken because it fell out of the model: the
+            // mouse was the request, and `copy.yank` was already in the keymap
+            // with nothing behind it. It copies whatever the mouse selected. A
+            // keyboard way to *make* a selection is copy mode, which needs
+            // scrollback and is deliberately not started here.
+            "copy.yank" => self.yank(),
             "run.interrupt" => self.control(RunAction::Interrupt)?,
             "run.kill" => self.control(RunAction::Kill)?,
             "view.which_key" => {
@@ -966,6 +1123,10 @@ impl<D: Duplex> Attachment<D> {
             return Ok(());
         }
         self.screen = size;
+        // The panes moved, so the cells a selection named are not the cells it
+        // was made of any more. Dropping it is the same decision as dropping it
+        // when the content scrolls, for the same reason.
+        self.selection = None;
         self.painter.resize(size);
         self.painter.invalidate();
         backend.resize(size);
@@ -1004,7 +1165,8 @@ impl<D: Duplex> Attachment<D> {
             &turn,
             Size::new(roster_rect.w, roster_rect.h),
         );
-        self.painter.paint(backend, &self.bench, &content, &status, cursor)?;
+        let highlight = self.highlight();
+        self.painter.paint(backend, &self.bench, &content, &status, cursor, &highlight)?;
         Ok(())
     }
 
@@ -1270,6 +1432,42 @@ mod tests {
         let g = grid_with("the shell is here", Size::new(60, 39));
         let (a, p) = attached(vec![pane(0, None)], &[(pane_id(0), &g)]);
         (a, p, g)
+    }
+
+    /// Attached with the mouse claimed by artm, which is what a selection
+    /// needs: under the default `passthrough` the decoder leaves a mouse report
+    /// alone and the bytes go to the pane, so no selection is possible and that
+    /// is the point of the setting.
+    fn attached_for_the_mouse(g: &Grid) -> (Attachment<Loopback>, Peer) {
+        let (end, mut peer) = loopback();
+        let mut client = Client::new(end, AnyCodec::default());
+        client.offer(Features::client_default()).expect("the offer must go out");
+        let hello = peer.expect_one().expect("a Hello must arrive");
+        peer.answer_hello(&hello, Features::daemon_default(), true, false)
+            .expect("the peer must answer");
+        client.settle().expect("the handshake must settle");
+        peer.say(&DaemonMsg::Attached {
+            session: Box::new(snapshot(vec![pane(0, None)])),
+            epoch: 1,
+        })
+        .expect("the peer must say Attached");
+        peer.say(&DaemonMsg::Snapshot { pane: pane_id(0), grid: Box::new(snap_of(g)) })
+            .expect("authoritative state");
+
+        let mut cfg = config();
+        cfg.config.ui.mouse = artm_config::schema::MouseMode::Artm;
+        let mut a = Attachment::new(client, &cfg, SCREEN, TermCaps::minimal());
+        a.attach(None, false).expect("attach must succeed");
+        (a, peer)
+    }
+
+    /// An SGR mouse report, in the encoding the client asks the terminal for.
+    ///
+    /// Screen coordinates, zero-based here and one-based on the wire, which is
+    /// the off-by-one every mouse bug in a terminal client is made of.
+    fn sgr(button: u16, col: u16, row: u16, press: bool) -> Vec<u8> {
+        format!("\x1b[<{button};{};{}{}", col + 1, row + 1, if press { 'M' } else { 'm' })
+            .into_bytes()
     }
 
     fn drive(a: &mut Attachment<Loopback>, keys: &[&[u8]]) -> (Exit, NullBackend) {
@@ -1858,6 +2056,274 @@ mod tests {
             a.status_line()
         );
         assert_eq!(a.router.mode(), artm_config::Mode::Insert, "and typing resumes");
+    }
+
+    // ------------------------------------------- selecting with the mouse
+
+    /// The request, end to end: drag over text in the shell pane, and let go.
+    /// The text is on the clipboard and the cells it came from are in reverse
+    /// video on the screen.
+    #[test]
+    fn dragging_in_the_shell_pane_highlights_the_text_and_copying_happens_on_release() {
+        let g = grid_with("cargo test -p artm", Size::new(60, 39));
+        let (mut a, _peer) = attached_for_the_mouse(&g);
+        let rect = a.bench.rect_of(SCREEN, PaneRole::Shell).expect("the layout fits");
+
+        // Press on the `c`, drag to the `o` of `cargo`, release there.
+        let press = sgr(0, rect.x, rect.y, true);
+        let drag = sgr(32, rect.x + 4, rect.y, true);
+        let release = sgr(0, rect.x + 4, rect.y, false);
+        let (_exit, backend) = drive(&mut a, &[&press, &drag, &release]);
+
+        assert_eq!(
+            backend.clipboard,
+            vec!["cargo".to_owned()],
+            "selecting something must put it on the clipboard"
+        );
+        let cell = a.painter().screen().get(rect.x, rect.y).expect("a cell in the shell pane");
+        assert_eq!(cell.text.as_char(), Some('c'));
+        assert!(
+            cell.attrs.contains(artm_grid::Attrs::REVERSE),
+            "an invisible selection is worse than none: {cell:?}"
+        );
+        assert!(
+            !a.painter()
+                .screen()
+                .get(rect.x + 5, rect.y)
+                .expect("a cell past the selection")
+                .attrs
+                .contains(artm_grid::Attrs::REVERSE),
+            "and the highlight must end where the drag did"
+        );
+    }
+
+    /// The highlight is there *during* the drag, not only after it. A selection
+    /// that only appears once the button comes up is a selection the user makes
+    /// blind.
+    #[test]
+    fn the_highlight_is_on_the_screen_while_the_button_is_still_down() {
+        let g = grid_with("selectable text", Size::new(60, 39));
+        let (mut a, _peer) = attached_for_the_mouse(&g);
+        let rect = a.bench.rect_of(SCREEN, PaneRole::Shell).expect("fits");
+        let mut backend = NullBackend::new(SCREEN);
+        let mut driver =
+            Scripted::new(&[&sgr(0, rect.x, rect.y, true), &sgr(32, rect.x + 7, rect.y, true)]);
+        for _ in 0..3 {
+            a.step(&mut driver, &mut backend).expect("step");
+        }
+        assert_eq!(a.selection.map(Selection::phase), Some(Phase::Dragging));
+        assert!(
+            a.painter()
+                .screen()
+                .get(rect.x + 7, rect.y)
+                .expect("a cell under the pointer")
+                .attrs
+                .contains(artm_grid::Attrs::REVERSE),
+            "the highlight must follow the pointer rather than wait for the release"
+        );
+        assert!(backend.clipboard.is_empty(), "and nothing is copied until the button comes up");
+    }
+
+    /// A plain click is a focus gesture. Emptying the clipboard over one would
+    /// lose whatever the user copied a minute ago.
+    #[test]
+    fn a_click_that_selects_nothing_leaves_the_clipboard_alone_and_says_so() {
+        let g = grid_with("$ ", Size::new(60, 39));
+        let (mut a, _peer) = attached_for_the_mouse(&g);
+        let rect = a.bench.rect_of(SCREEN, PaneRole::Shell).expect("fits");
+        let press = sgr(0, rect.x + 3, rect.y + 2, true);
+        let release = sgr(0, rect.x + 3, rect.y + 2, false);
+        let (_exit, backend) = drive(&mut a, &[&press, &release]);
+        assert!(backend.clipboard.is_empty(), "an empty selection is not a copy of nothing");
+        assert!(a.status_line().contains("nothing selected"), "{}", a.status_line());
+        assert_eq!(a.bench.focus(), PaneRole::Shell, "and the click still moved focus");
+    }
+
+    /// Click to focus must keep working: it was the one thing the mouse did
+    /// before there was a selection, and a selection that broke it would be a
+    /// regression in exchange for a feature.
+    #[test]
+    fn a_click_in_another_pane_still_focuses_it_and_ends_the_selection() {
+        let g = grid_with("text", Size::new(60, 39));
+        let (mut a, _peer) = attached_for_the_mouse(&g);
+        let shell = a.bench.rect_of(SCREEN, PaneRole::Shell).expect("fits");
+        let roster = a.bench.rect_of(SCREEN, PaneRole::Roster).expect("fits");
+        let in_shell = sgr(0, shell.x, shell.y, true);
+        let drag = sgr(32, shell.x + 3, shell.y, true);
+        let in_roster = sgr(0, roster.x + 1, roster.y + 1, true);
+        let (_exit, _b) = drive(&mut a, &[&in_shell, &drag, &in_roster]);
+        assert_eq!(a.bench.focus(), PaneRole::Roster);
+        assert!(
+            a.selection.is_none_or(Selection::is_empty),
+            "clicking somewhere else is how a user clears a selection"
+        );
+    }
+
+    /// The scroll wheel is reported through the same mechanism as a click and
+    /// used to decode as one. A user scrolling to look at something must not
+    /// find their selection silently replaced by a one-cell one.
+    #[test]
+    fn scrolling_does_not_disturb_a_selection() {
+        let g = grid_with("precious selection", Size::new(60, 39));
+        let (mut a, _peer) = attached_for_the_mouse(&g);
+        let rect = a.bench.rect_of(SCREEN, PaneRole::Shell).expect("fits");
+        let press = sgr(0, rect.x, rect.y, true);
+        let drag = sgr(32, rect.x + 7, rect.y, true);
+        let release = sgr(0, rect.x + 7, rect.y, false);
+        let wheel_up = sgr(64, rect.x + 2, rect.y + 2, true);
+        let (_exit, backend) = drive(&mut a, &[&press, &drag, &release, &wheel_up]);
+        assert_eq!(backend.clipboard, vec!["precious".to_owned()]);
+        assert_eq!(
+            a.selection.map(Selection::span),
+            Some((Pos::new(0, 0), Pos::new(7, 0))),
+            "a wheel notch is not a press and must not re-anchor anything"
+        );
+    }
+
+    /// The scroll-underneath question, answered. There is no scrollback in a
+    /// client, so there is nothing to anchor a selection to as the content
+    /// moves; a highlight left in place would mark cells that no longer hold
+    /// the text it was made of. The copy already on the clipboard stays.
+    #[test]
+    fn a_selection_is_dropped_when_the_panes_content_changes_under_it() {
+        let mut g = grid_with("first line", Size::new(60, 39));
+        let (mut a, mut peer) = attached_for_the_mouse(&g);
+        let rect = a.bench.rect_of(SCREEN, PaneRole::Shell).expect("fits");
+        let mut backend = NullBackend::new(SCREEN);
+        // A wheel notch last, which this loop ignores: the script must still
+        // have something in it, because an exhausted one reads zero bytes, that
+        // is a detach, and a detached loop returns before it reads the wire.
+        let mut driver = Scripted::new(&[
+            &sgr(0, rect.x, rect.y, true),
+            &sgr(32, rect.x + 4, rect.y, true),
+            &sgr(0, rect.x + 4, rect.y, false),
+            &sgr(64, rect.x, rect.y, true),
+        ]);
+        for _ in 0..3 {
+            a.step(&mut driver, &mut backend).expect("step");
+        }
+        assert_eq!(backend.clipboard, vec!["first".to_owned()], "copied before anything moved");
+        assert!(a.selection.is_some());
+
+        // The shell says something, which is what a shell does.
+        g.feed(b"\r\nsecond line");
+        peer.say(&DaemonMsg::FrameDelta {
+            epoch: 1,
+            panes: vec![(pane_id(0), g.take_delta())],
+            focus: pane_id(0),
+        })
+        .expect("say");
+        a.step(&mut driver, &mut backend).expect("step");
+        assert!(a.selection.is_none(), "the screen under the highlight moved");
+        assert_eq!(
+            backend.clipboard,
+            vec!["first".to_owned()],
+            "and what was already copied stays copied"
+        );
+    }
+
+    /// `copy.yank` was in the keymap with nothing behind it. It copies what the
+    /// mouse selected, and names the gap when there is nothing to copy rather
+    /// than doing nothing.
+    #[test]
+    fn copy_yank_copies_the_mouse_selection_and_says_so_when_there_is_none() {
+        let g = grid_with("yank me", Size::new(60, 39));
+        let (mut a, _peer) = attached_for_the_mouse(&g);
+        let rect = a.bench.rect_of(SCREEN, PaneRole::Shell).expect("fits");
+        let mut backend = NullBackend::new(SCREEN);
+
+        // Two taps of `<C-Space>` for normal mode — one tap is the one-shot
+        // leader chord — then `[` into copy mode and `y`. `copy.yank` is bound
+        // in copy mode and nowhere else, which is the keymap's own decision:
+        // there was no leader binding for this to take.
+        let mut driver = Scripted::new(&[b"\x00", b"\x00", b"[", b"y"]);
+        for _ in 0..4 {
+            a.step(&mut driver, &mut backend).expect("step");
+        }
+        assert!(backend.clipboard.is_empty());
+        assert!(a.status_line().contains("nothing selected"), "{}", a.status_line());
+
+        let mut driver = Scripted::new(&[
+            &sgr(0, rect.x, rect.y, true),
+            &sgr(32, rect.x + 3, rect.y, true),
+            &sgr(0, rect.x + 3, rect.y, false),
+            b"y",
+        ]);
+        for _ in 0..4 {
+            a.step(&mut driver, &mut backend).expect("step");
+        }
+        assert_eq!(
+            backend.clipboard,
+            vec!["yank".to_owned(), "yank".to_owned()],
+            "once on release and once for the key, which is still in copy mode"
+        );
+    }
+
+    /// Nothing comes back from an OSC 52, so the one thing artm must not do is
+    /// claim the clipboard was set.
+    #[test]
+    fn what_the_status_row_says_about_a_copy_is_what_artm_sent_and_not_what_the_terminal_did() {
+        let g = grid_with("hello", Size::new(60, 39));
+        let (mut a, _peer) = attached_for_the_mouse(&g);
+        let rect = a.bench.rect_of(SCREEN, PaneRole::Shell).expect("fits");
+        let (_exit, _b) = drive(
+            &mut a,
+            &[
+                &sgr(0, rect.x, rect.y, true),
+                &sgr(32, rect.x + 4, rect.y, true),
+                &sgr(0, rect.x + 4, rect.y, false),
+            ],
+        );
+        let line = a.status_line();
+        assert!(line.contains("sent to the clipboard"), "{line}");
+        assert!(line.contains("cannot confirm"), "{line}");
+    }
+
+    /// Under `passthrough`, the default, the mouse is the pane's and the
+    /// terminal's. artm must not grow a selection that steals it back.
+    #[test]
+    fn the_default_mouse_mode_makes_no_selection_and_sends_the_report_to_the_pane() {
+        let g = grid_with("not mine", Size::new(60, 39));
+        let (mut a, mut peer) = attached(vec![pane(0, None)], &[(pane_id(0), &g)]);
+        let _ = peer.received();
+        let rect = a.bench.rect_of(SCREEN, PaneRole::Shell).expect("fits");
+        let press = sgr(0, rect.x, rect.y, true);
+        let (_exit, backend) = drive(&mut a, &[&press]);
+        assert!(a.selection.is_none(), "passthrough means artm does not act on the mouse");
+        assert!(backend.clipboard.is_empty());
+        let sent = peer.received().expect("decode");
+        assert!(
+            sent.iter().any(|m| matches!(m, ClientMsg::Input { bytes, .. } if *bytes == press)),
+            "and the report reaches the pane byte for byte"
+        );
+    }
+
+    /// A drag that leaves the pane means "keep going to the edge", which is
+    /// what every terminal does, and the highlight must not reach the pane
+    /// beside it on the way.
+    #[test]
+    fn a_drag_out_of_the_pane_clamps_to_it_rather_than_selecting_the_pane_beside_it() {
+        let g = grid_with("abcdefghij", Size::new(60, 39));
+        let (mut a, _peer) = attached_for_the_mouse(&g);
+        let shell = a.bench.rect_of(SCREEN, PaneRole::Shell).expect("fits");
+        let turn = a.bench.rect_of(SCREEN, PaneRole::Turn).expect("fits");
+        let press = sgr(0, shell.x, shell.y, true);
+        let drag = sgr(32, turn.x + 5, shell.y, true);
+        let (_exit, _b) = drive(&mut a, &[&press, &drag]);
+        assert_eq!(
+            a.selection.map(Selection::head),
+            Some(Pos::new(shell.w - 1, 0)),
+            "the head stops at the pane's last column"
+        );
+        assert!(
+            !a.painter()
+                .screen()
+                .get(turn.x, turn.y)
+                .expect("a cell in the turn pane")
+                .attrs
+                .contains(artm_grid::Attrs::REVERSE),
+            "and the turn pane is not part of anybody's selection"
+        );
     }
 
     /// `<leader> n` and `<leader> N` must be inverses.

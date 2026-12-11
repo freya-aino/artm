@@ -79,6 +79,51 @@ impl Screen {
     }
 }
 
+/// A change to the styling of cells that are already composed.
+///
+/// Why a restyle rather than a cell write: a selection highlight has to keep
+/// the glyphs *and* keep whatever colours the program in the pane chose for
+/// them, because a highlight that repainted the text in one colour would erase
+/// the syntax colouring of the thing being selected. So this says what to
+/// change and leaves the rest alone.
+///
+/// `flip` is XORed into each cell's own attributes, which is what makes
+/// [`Self::reverse`] theme-independent: it swaps whatever foreground and
+/// background the cell already had instead of naming colours artm would have
+/// to guess. It also composes correctly over a cell that is *already* reversed
+/// — a selected cursor line comes back to normal video, which is what a
+/// terminal's own selection does there too.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Restyle {
+    /// Attributes to XOR into each cell's.
+    pub flip: artm_grid::Attrs,
+    /// A foreground to force, where the caller has one in mind.
+    pub fg: Option<artm_grid::Color>,
+    /// A background to force.
+    pub bg: Option<artm_grid::Color>,
+}
+
+impl Restyle {
+    /// Swap foreground and background: the selection highlight.
+    #[must_use]
+    pub const fn reverse() -> Self {
+        Self { flip: artm_grid::Attrs::REVERSE, fg: None, bg: None }
+    }
+
+    /// Apply this to one cell.
+    #[must_use]
+    pub fn applied_to(self, mut cell: Cell) -> Cell {
+        cell.attrs ^= self.flip;
+        if let Some(fg) = self.fg {
+            cell.fg = fg;
+        }
+        if let Some(bg) = self.bg {
+            cell.bg = bg;
+        }
+        cell
+    }
+}
+
 /// Decoration drawn around and over the panes.
 #[derive(Debug, Clone, Default)]
 pub struct Chrome {
@@ -180,6 +225,57 @@ impl Compositor {
         self.back.write_str(right, rect.y, "\u{2510}", style);
         self.back.write_str(rect.x, bottom, "\u{2514}", style);
         self.back.write_str(right, bottom, "\u{2518}", style);
+    }
+
+    /// Write a caller's own cells into a rect of the frame just composed.
+    ///
+    /// `cells` is row-major and `rect.w * rect.h` long; a short slice draws as
+    /// far as it reaches, and anything past the screen's edge or the rect's own
+    /// is dropped rather than wrapping.
+    ///
+    /// This and [`Self::restyle`] are the seam this compositor did not have.
+    /// Everything it drew used to come from a `Grid`, which left a caller with
+    /// text of its own two options: `Chrome::overlays`, which writes at column
+    /// zero and is therefore no use to a pane starting at column 24, or a whole
+    /// terminal emulator per text pane — which is what
+    /// `crates/artm/src/paint.rs` does, and says so, and names this as the
+    /// change that would delete it.
+    ///
+    /// Call it **after** `compose` and **before** `diff`: `compose` clears the
+    /// back buffer, and `diff` adopts it. That ordering is the whole contract,
+    /// and it is why these are methods rather than more fields on [`Chrome`] —
+    /// a caller that wants its cells under the status bar composes first, and
+    /// one that wants them over a border patches after. Nothing here guesses.
+    pub fn patch(&mut self, rect: Rect, cells: &[Cell]) {
+        for row in 0..rect.h {
+            for col in 0..rect.w {
+                let i = usize::from(row) * usize::from(rect.w) + usize::from(col);
+                let Some(cell) = cells.get(i) else { return };
+                self.back.set(rect.x.saturating_add(col), rect.y.saturating_add(row), *cell);
+            }
+        }
+    }
+
+    /// Restyle every cell in a rect of the frame just composed.
+    ///
+    /// The glyphs are kept; see [`Restyle`] for why that is the point. Out-of
+    /// -bounds columns and rows are skipped, so a caller may hand over a rect
+    /// that hangs off the screen — which a selection dragged past the last row
+    /// routinely does — without clipping it first.
+    ///
+    /// A region of any shape is a set of rects, which is how a text selection's
+    /// three parts (the tail of its first row, the block between, the head of
+    /// its last) reach this: as three calls. That keeps the shape of a
+    /// *selection* in the client that has one and out of a compositor that
+    /// should not need to know what text selection means.
+    pub fn restyle(&mut self, rect: Rect, edit: Restyle) {
+        for row in rect.y..rect.y.saturating_add(rect.h) {
+            for col in rect.x..rect.x.saturating_add(rect.w) {
+                if let Some(cell) = self.back.get(col, row) {
+                    self.back.set(col, row, edit.applied_to(cell));
+                }
+            }
+        }
     }
 
     /// Where the cursor should end up.
@@ -544,6 +640,109 @@ mod tests {
         c.compose(&[(Rect::new(0, 0, 10, 3), &g)], &Chrome::default());
         let row = text_at(&c, 0);
         assert_eq!(row, "0123456789", "content must not escape the rect");
+    }
+
+    // -------------------------------------------- writing and restyling a rect
+
+    /// The seam: cells written where a caller wants them, not at column zero.
+    #[test]
+    fn a_caller_can_write_its_own_cells_into_a_rect_of_the_frame() {
+        let mut c = Compositor::new(Size::new(30, 5), caps());
+        let g = grid_with("pane", Size::new(30, 5));
+        c.compose(&[(Rect::new(0, 0, 30, 5), &g)], &Chrome::default());
+        let cells: Vec<Cell> = "hi"
+            .chars()
+            .map(|ch| Cell { text: artm_grid::CellText::from_char(ch), ..Cell::BLANK })
+            .collect();
+        c.patch(Rect::new(24, 2, 2, 1), &cells);
+        assert_eq!(c.back_buffer().get(24, 2).unwrap().text.as_char(), Some('h'));
+        assert_eq!(c.back_buffer().get(25, 2).unwrap().text.as_char(), Some('i'));
+        assert_eq!(
+            c.back_buffer().get(23, 2).unwrap().text.as_char(),
+            Some(' '),
+            "a patch must not bleed to the left of its rect"
+        );
+    }
+
+    /// A patch that would run off the screen is clipped rather than wrapping on
+    /// to the next row, which is the failure mode of writing into a flat buffer
+    /// by index.
+    #[test]
+    fn a_patch_is_clipped_to_the_screen_rather_than_wrapping() {
+        let mut c = Compositor::new(Size::new(6, 3), caps());
+        c.compose(&[], &Chrome::default());
+        let cells = vec![Cell { text: artm_grid::CellText::from_char('x'), ..Cell::BLANK }; 8];
+        c.patch(Rect::new(4, 0, 4, 1), &cells);
+        assert_eq!(c.back_buffer().get(5, 0).unwrap().text.as_char(), Some('x'));
+        assert_eq!(
+            c.back_buffer().get(0, 1).unwrap().text.as_char(),
+            Some(' '),
+            "the overflow must be dropped, not wrapped on to row 1"
+        );
+    }
+
+    /// A highlight keeps the glyphs and the pane's own colours and changes only
+    /// the video, because repainting selected text in one colour would erase
+    /// the colouring of the thing being selected.
+    #[test]
+    fn restyling_a_region_keeps_its_glyphs_and_flips_its_video() {
+        let mut c = Compositor::new(Size::new(20, 3), caps());
+        let g = grid_with("\x1b[31mred text", Size::new(20, 3));
+        c.compose(&[(Rect::new(0, 0, 20, 3), &g)], &Chrome::default());
+        let before = c.back_buffer().get(1, 0).unwrap();
+        c.restyle(Rect::new(0, 0, 3, 1), Restyle::reverse());
+        let after = c.back_buffer().get(1, 0).unwrap();
+        assert_eq!(after.text.as_char(), before.text.as_char(), "the glyph must survive");
+        assert_eq!(after.fg, before.fg, "and so must the colour the program chose");
+        assert!(after.attrs.contains(artm_grid::Attrs::REVERSE));
+        assert!(
+            !c.back_buffer().get(3, 0).unwrap().attrs.contains(artm_grid::Attrs::REVERSE),
+            "and the cell past the region must be untouched"
+        );
+    }
+
+    /// XOR rather than set, so a highlight over already-reversed text is
+    /// visible instead of invisible. A cursor line in `vim` is exactly that.
+    #[test]
+    fn a_highlight_over_already_reversed_text_comes_back_to_normal_video() {
+        let mut c = Compositor::new(Size::new(10, 2), caps());
+        let g = grid_with("\x1b[7mrev", Size::new(10, 2));
+        c.compose(&[(Rect::new(0, 0, 10, 2), &g)], &Chrome::default());
+        assert!(c.back_buffer().get(0, 0).unwrap().attrs.contains(artm_grid::Attrs::REVERSE));
+        c.restyle(Rect::new(0, 0, 3, 1), Restyle::reverse());
+        assert!(
+            !c.back_buffer().get(0, 0).unwrap().attrs.contains(artm_grid::Attrs::REVERSE),
+            "two reverses are not more reverse; they are a distinguishable cell"
+        );
+    }
+
+    /// A selection dragged past the last row hands over a rect that hangs off
+    /// the screen every time, so clipping belongs here rather than in each
+    /// caller.
+    #[test]
+    fn restyling_a_region_that_hangs_off_the_screen_is_clipped_not_refused() {
+        let mut c = Compositor::new(Size::new(8, 2), caps());
+        let g = grid_with("abcd", Size::new(8, 2));
+        c.compose(&[(Rect::new(0, 0, 8, 2), &g)], &Chrome::default());
+        c.restyle(Rect::new(6, 1, 40, 40), Restyle::reverse());
+        assert!(c.back_buffer().get(6, 1).unwrap().attrs.contains(artm_grid::Attrs::REVERSE));
+        assert_eq!(c.back_buffer().size(), Size::new(8, 2), "and the screen did not grow");
+    }
+
+    /// A restyle is part of the frame, so it has to reach the terminal as ops
+    /// like anything else does.
+    #[test]
+    fn a_restyled_region_is_diffed_onto_the_screen() {
+        let mut c = Compositor::new(Size::new(20, 2), caps());
+        let g = grid_with("select me", Size::new(20, 2));
+        c.compose(&[(Rect::new(0, 0, 20, 2), &g)], &Chrome::default());
+        c.diff();
+
+        c.compose(&[(Rect::new(0, 0, 20, 2), &g)], &Chrome::default());
+        c.restyle(Rect::new(0, 0, 6, 1), Restyle::reverse());
+        let ops = c.diff();
+        assert!(!ops.is_empty(), "the same text in different video is a different screen");
+        assert!(c.front_buffer().get(0, 0).unwrap().attrs.contains(artm_grid::Attrs::REVERSE));
     }
 
     #[test]

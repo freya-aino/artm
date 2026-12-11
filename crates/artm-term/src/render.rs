@@ -118,6 +118,22 @@ pub trait RenderBackend: std::fmt::Debug {
     /// Implementations diff against what they last emitted, so calling this
     /// every frame with an unchanged value costs nothing.
     fn set_input_modes(&mut self, modes: artm_grid::ModeFlags) -> artm_core::Result<()>;
+
+    /// Ask the terminal to put `text` on the user's clipboard, by OSC 52.
+    ///
+    /// Returns what artm *did*, because that is all that can be known: nothing
+    /// replies to an OSC 52, so a terminal that does not implement it — or has
+    /// it switched off, which is a sensible default and a common one — is
+    /// indistinguishable from one that quietly obliged. A caller reports
+    /// [`crate::clipboard::Copied`] rather than announcing a copy.
+    ///
+    /// The size limit lives in [`crate::clipboard`] and is enforced here, so a
+    /// caller cannot emit a sequence long enough for the terminal to truncate
+    /// into garbage by forgetting to check. Like `set_input_modes` this is
+    /// written outside a frame and flushed at once: it is not part of what the
+    /// screen looks like.
+    fn set_clipboard(&mut self, text: &str) -> artm_core::Result<crate::clipboard::Copied>;
+
     fn begin_frame(&mut self) -> artm_core::Result<()>;
     fn present(&mut self, ops: &[RenderOp]) -> artm_core::Result<()>;
     /// Flush the whole frame in a single write, so a slow terminal never shows a
@@ -136,6 +152,10 @@ pub struct NullBackend {
     /// How many times that was asked for, which is how a test catches a client
     /// re-emitting an unchanged mode every frame.
     pub mode_writes: usize,
+    /// Every text the clipboard was asked to hold, in order, so a test can
+    /// assert what a selection would have put there without a terminal to
+    /// read it back from — there is none, OSC 52 having no reply.
+    pub clipboard: Vec<String>,
     size: Size,
     caps: TermCaps,
 }
@@ -148,6 +168,7 @@ impl NullBackend {
             frames: 0,
             input_modes: artm_grid::ModeFlags::empty(),
             mode_writes: 0,
+            clipboard: Vec::new(),
             size,
             caps: TermCaps::minimal(),
         }
@@ -160,6 +181,7 @@ impl NullBackend {
             frames: 0,
             input_modes: artm_grid::ModeFlags::empty(),
             mode_writes: 0,
+            clipboard: Vec::new(),
             size,
             caps,
         }
@@ -193,6 +215,17 @@ impl RenderBackend for NullBackend {
         self.input_modes = modes;
         self.mode_writes += 1;
         Ok(())
+    }
+
+    fn set_clipboard(&mut self, text: &str) -> artm_core::Result<crate::clipboard::Copied> {
+        let verdict = crate::clipboard::verdict(text);
+        // Recorded only when a real backend would have written something, so a
+        // test asserting on this list is asserting about the terminal rather
+        // than about the call.
+        if matches!(verdict, crate::clipboard::Copied::Sent(_)) {
+            self.clipboard.push(text.to_owned());
+        }
+        Ok(verdict)
     }
 
     fn begin_frame(&mut self) -> artm_core::Result<()> {

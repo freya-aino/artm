@@ -275,6 +275,20 @@ impl<W: Write + std::fmt::Debug> RenderBackend for AnsiBackend<W> {
         self.out.flush().map_err(artm_core::Error::Io)
     }
 
+    fn set_clipboard(&mut self, text: &str) -> Result<crate::clipboard::Copied> {
+        let verdict = crate::clipboard::verdict(text);
+        // `osc52` refuses the same payloads `verdict` calls `TooLarge`, so the
+        // two cannot disagree about what was written.
+        if let Some(seq) = crate::clipboard::osc52(text) {
+            // Straight out rather than into the frame buffer: this is not part
+            // of the picture, and a pane with nothing happening in it may not
+            // present a frame for seconds.
+            self.out.write_all(&seq).map_err(artm_core::Error::Io)?;
+            self.out.flush().map_err(artm_core::Error::Io)?;
+        }
+        Ok(verdict)
+    }
+
     fn begin_frame(&mut self) -> Result<()> {
         self.buf.clear();
         self.in_frame = true;

@@ -12,7 +12,8 @@ declares `artm-proto` and uses nothing from it. The design is in
 > 2026-12-11: an infinite loop in `Compositor::diff` that allocated two render
 > ops per turn until `systemd-oomd` killed the cgroup — which, for a test
 > launched from a terminal, is the terminal's own scope.** `setsid` never helped
-> because it changes the session and not the cgroup. The suite now passes 68/68.
+> because it changes the session and not the cgroup. The suite passed 68/68 when
+> the fix landed, and 90/90 now.
 > `./scripts/test.sh` now runs this crate under a hard memory cap; see
 > [Running this crate's tests](#running-this-crates-tests) and
 > [AGENT.md](../../AGENT.md).
@@ -22,13 +23,36 @@ declares `artm-proto` and uses nothing from it. The design is in
 | Module | Contents | Tests |
 |---|---|---|
 | `tty` | `TtyGuard`, `RealTerminal` — raw mode, restore on drop, panic hook | 14 |
-| `input` | `InputDecoder`, `InputEvent`, `MouseEvent`, `encode`, `bracketed_paste` | 21 |
-| `compositor` | `Compositor`, `Screen`, `Chrome` — compose and diff | 17 |
+| `input` | `InputDecoder`, `InputEvent`, `MouseEvent`, `Wheel`, `encode`, `bracketed_paste` | 24 |
+| `compositor` | `Compositor`, `Screen`, `Chrome`, `Restyle` — compose, patch, restyle and diff | 23 |
+| `clipboard` | `osc52`, `base64`, `Copied` — the clipboard, and what artm can honestly claim about it | 7 |
 | `render` | `RenderOp`, `RenderBackend`, `TermCaps`, `NullBackend` | 3 |
-| `ansi` | `AnsiBackend` — ops to bytes, and the input-reporting modes | 19 |
+| `ansi` | `AnsiBackend` — ops to bytes, the input-reporting modes, the clipboard | 19 |
 
-**74 tests, all passing** on 2026-12-12, single-threaded. Five are new, and
-they pin a behaviour that was wrong rather than missing: `enter_sequences` used
+**90 tests, all passing** on 2026-12-12 through `./scripts/test.sh artm-term`,
+which runs the suite under the memory cap. Sixteen of those are new, and they
+cover the three things copy-on-select needed from this crate and did not have:
+
+- **A frame a caller can write into and restyle.** `Compositor::patch` and
+  `Compositor::restyle`, applied between `compose` and `diff`. This was the
+  seam `crates/artm/README.md` named: there was no writable screen here, so a
+  client with content or a highlight of its own had `Chrome::overlays` at
+  column zero or an emulator per region. The highlight is a `Restyle` rather
+  than a cell write because it has to keep the glyphs *and* the pane's own
+  colours; see [SPEC.md](SPEC.md#a-composed-frame-is-writable-and-restylable-by-rect).
+- **A clipboard, by OSC 52,** with a base64 encoder checked against the vectors
+  in RFC 4648 (a dependency would have gone against the workspace's ceiling for
+  twenty lines of code). Nothing replies to an OSC 52, so `Copied` makes a
+  caller say what artm *sent*; text over the limit is refused rather than
+  truncated, because half a command on the clipboard looks like a whole one.
+- **A mouse report that can tell a drag from a press.** `MouseEvent` masked the
+  button to two bits and so dropped the motion bit and the wheel bit; a drag
+  looked like a press and a wheel notch looked like a left click. `motion`,
+  `wheel` and the modifier bits are decoded now, with `is_press`, `is_drag` and
+  `is_release` over them.
+
+The five tests before those pin a behaviour that was wrong rather than missing,
+and are the other half of the same story: `enter_sequences` used
 to turn on drag tracking at attach whatever anybody wanted, and the client then
 discarded every drag. A terminal whose drags go to an application stops making
 its own selection, so the user lost select-and-copy and no program gained a

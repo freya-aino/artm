@@ -63,6 +63,89 @@ Requirements on the compositor:
   rather than panicking.
 - A degenerate border is skipped rather than drawn wrong.
 
+## A composed frame is writable and restylable, by rect
+
+Everything the compositor drew used to come from a `Grid`, and a caller with
+content of its own had two options: `Chrome::overlays`, which writes at column
+zero, or an emulator of its own per region. The client took the second and
+`crates/artm/src/paint.rs` still carries the cost — a terminal emulator per
+text pane — and named this the seam that would remove it.
+
+It is now two methods, applied to the frame **after `compose` and before
+`diff`**:
+
+- `Compositor::patch(rect, &[Cell])` writes a caller's own cells, row-major,
+  clipped to the rect and to the screen. A short slice draws as far as it
+  reaches; overflow is dropped rather than wrapped on to the next row.
+- `Compositor::restyle(rect, Restyle)` changes the styling of cells already
+  composed and keeps their glyphs.
+
+Methods rather than more fields on `Chrome`, because the ordering against the
+panes, the borders and the overlays is the whole question and a data field
+would have to answer it once for every caller. A caller that wants its cells
+under the status bar composes first; one that wants them over a border patches
+after.
+
+`Restyle` XORs attributes into each cell's own and may force either colour.
+`Restyle::reverse()` is therefore theme-independent — it swaps whatever colours
+the cell already had rather than naming colours artm would have to guess — and
+it composes over already-reversed text, which comes back to normal video, the
+same thing a terminal's own selection does to a reversed cursor line.
+
+> **Normative.** A highlight **keeps the glyph and the pane's own colours.** A
+> selection drawn by repainting its text in one colour would erase the
+> colouring of the thing being selected, which is most of what makes a shell's
+> output readable.
+
+A region of any shape is a set of rects, and that is deliberate: it keeps the
+meaning of a *text* selection — the tail of its first row, the block between,
+the head of its last — in the client that has one, and out of a compositor
+that should not need to know what a selection is.
+
+## The clipboard is an OSC 52, and nothing comes back
+
+`RenderBackend::set_clipboard` asks the terminal to set the user's clipboard.
+OSC 52 rather than a clipboard library because artm is routinely a client at
+the far end of an ssh connection, where there is no display at either end that
+a library could reach and the clipboard the user means is the one in front of
+them. The sequence crosses ssh, screen and another multiplexer for free, and
+needs nothing but the terminal the client already owns.
+
+> **Normative.** A caller reports what artm **sent**, never that the clipboard
+> was set. There is no reply to an OSC 52, so a terminal that does not
+> implement it — or has it switched off, which is a sensible default and a
+> common one, since the same mechanism can be used to *read* a clipboard — is
+> indistinguishable from one that obliged. `clipboard::Copied` exists so that
+> distinction cannot be lost in a `bool`.
+
+> **Normative.** Text over `clipboard::MAX_BYTES` is **refused, not
+> truncated**, and nothing is written. Past the terminal's limit the tail is
+> dropped and whatever is left of the base64 is pasted as garbage or printed on
+> the screen. Truncating to fit is worse than refusing: half a command on the
+> clipboard looks like a whole one, and the user finds out by running it. The
+> limit is derived from the longest sequence this crate will emit, so the two
+> cannot drift, and it is enforced in the backend rather than at the call site
+> so a caller cannot bypass it by forgetting.
+
+The base64 is written here rather than taken from a crate: the workspace has a
+dependency ceiling (`scripts/check-deps.sh`), this is twenty lines, and the
+test checks it against the vectors printed in RFC 4648 rather than against
+another implementation.
+
+## A mouse report carries what a selection needs
+
+`MouseEvent` used to mask the button to its low two bits, which threw away the
+SGR report's motion bit (32) and its wheel bit (64). A drag was therefore
+indistinguishable from a press and a wheel notch decoded as a left click, so a
+client that anchored a selection on a press and extended it on anything else
+would have had the user's scroll silently replace their selection. `motion`,
+`wheel` and the modifier bits are now decoded, and `is_press` / `is_drag` /
+`is_release` are the three questions a selection asks.
+
+Passthrough is unaffected and still lossless by *not decoding*: under
+`ui.mouse = "passthrough"` the decoder leaves the sequence alone and the bytes
+reach the pane exactly as the terminal wrote them.
+
 ## Capabilities are negotiated, not guessed
 
 `TermCaps` is negotiated at attach, **not inferred from `$TERM`**. artm is

@@ -108,7 +108,49 @@ socket path rather than in either of them.
 A pane whose child has exited is a related and separate case: the client
 **must** answer typing into it itself, naming the exit and a way out, rather
 than relaying the daemon's per-keystroke refusal.
+## Selecting with the mouse, and the clipboard
 
+Under `ui.mouse = "artm"` the client takes click and drag tracking for itself,
+and what it does with them is: click to focus a pane, drag in the shell pane to
+select, release to copy. Requirements, in the order they bite:
+
+- **A selection is visible or it does not exist.** The highlight goes up while
+  the button is still down, through
+  [`Compositor::restyle`](../artm-term/SPEC.md#a-composed-frame-is-writable-and-restylable-by-rect),
+  which keeps the glyphs and the pane's own colours. An invisible selection is
+  worse than none: the user cannot tell it from a dead mouse.
+- **The model is plain and the loop is a driver.** `src/select.rs` is anchor,
+  head and phase in the *pane's* coordinate space, with no pane, socket or
+  backend in it. Screen coordinates would be wrong after a resize moved the
+  pane; grid coordinates would need the grid in order to draw.
+- **A selection is a run of text, not a block:** the tail of its first row, the
+  rows between, the head of its last, with each row's trailing blanks dropped.
+  A grid row is padded to the pane's width, so keeping the padding would make
+  every multi-row selection useless.
+- **An empty or whitespace-only selection copies nothing and clears nothing.** A
+  single click is a focus gesture, and a clipboard emptied by one loses what
+  the user copied a minute ago.
+- **A selection does not survive the pane's content moving.** There is no
+  scrollback in a client ([gap 3](../../README.md#what-is-missing)), so there is
+  nothing to anchor a selection to as output scrolls under it, and a highlight
+  left in place would mark cells that no longer hold the text it was made of.
+  The same answer covers a resize. What was already copied stays copied.
+- **The copy is an OSC 52, and the status row says what artm *sent*.** Nothing
+  replies, so a terminal without the feature is indistinguishable from one that
+  obliged, and artm must not claim otherwise. Too much text is refused rather
+  than truncated. Both rules are artm-term's and
+  [specified there](../artm-term/SPEC.md#the-clipboard-is-an-osc-52-and-nothing-comes-back);
+  a selection of one viewport cannot reach the limit, which is why the limit
+  lives where it can be tested.
+- **`ui.mouse = "passthrough"`, the default, keeps all of this off.** The mouse
+  then belongs to the program in the pane, or, when nothing has asked for it,
+  to the terminal — which is where its own copy-on-select lives, and taking
+  that away to offer a worse copy of it would be a bad trade.
+
+`copy.yank` is served and copies the mouse's selection; it is bound in copy
+mode, which is the only place the default keymap puts it. Copy mode **proper**
+— a keyboard way to make a selection, with motions — needs scrollback and is
+not here.
 ## CLI surface
 
 These verbs are already referred to by doc comments and tests elsewhere in the

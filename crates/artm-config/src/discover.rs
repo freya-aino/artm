@@ -14,7 +14,7 @@ pub struct Paths {
     pub system_config: PathBuf,
     /// `$XDG_STATE_HOME/artm` — sessions, runs, journals, worktrees.
     pub state: PathBuf,
-    /// `$XDG_CACHE_HOME/artm` — shared stores and the GC trash.
+    /// `$XDG_CACHE_HOME/artm` — regenerable scratch artm may delete freely.
     pub cache: PathBuf,
     /// `$XDG_DATA_HOME/artm`
     pub data: PathBuf,
@@ -82,13 +82,13 @@ impl Paths {
     }
 
     #[must_use]
-    pub fn mcp_file(&self) -> PathBuf {
-        self.config.join("mcp.toml")
+    pub fn provider_file(&self) -> PathBuf {
+        self.config.join("provider.toml")
     }
 
     #[must_use]
-    pub fn harness_dir(&self) -> PathBuf {
-        self.config.join("harnesses")
+    pub fn sandbox_file(&self) -> PathBuf {
+        self.config.join("sandbox.toml")
     }
 
     #[must_use]
@@ -117,10 +117,12 @@ impl Paths {
         self.data.join("wt")
     }
 
-    /// Where GC moves directories before unlinking them.
+    /// Per-run scratch: the shell's rc file, its control FIFO, turn scripts and
+    /// spill logs. Under the state root rather than the cache root, because a
+    /// turn's log is the only copy of output the model was shown.
     #[must_use]
-    pub fn trash_dir(&self) -> PathBuf {
-        self.cache.join("trash")
+    pub fn run_dir(&self, run_id: &str) -> PathBuf {
+        self.runs_dir().join(run_id)
     }
 
     /// The per-project overlay directory inside a workspace.
@@ -141,8 +143,8 @@ mod tests {
             assert!(path.starts_with("/tmp/x"), "{path:?} escaped the root");
         }
         assert_eq!(p.config_file(), Path::new("/tmp/x/config/config.toml"));
-        assert_eq!(p.harness_dir(), Path::new("/tmp/x/config/harnesses"));
-        assert_eq!(p.trash_dir(), Path::new("/tmp/x/cache/trash"));
+        assert_eq!(p.provider_file(), Path::new("/tmp/x/config/provider.toml"));
+        assert_eq!(p.run_dir("r7"), Path::new("/tmp/x/state/runs/r7"));
     }
 
     #[test]

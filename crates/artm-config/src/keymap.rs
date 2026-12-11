@@ -344,8 +344,8 @@ impl Mode {
 /// Action namespaces, validated at load so a typo is an error rather than a key
 /// that silently does nothing.
 pub const ACTION_NAMESPACES: &[&str] = &[
-    "pane", "tab", "session", "workspace", "copy", "search", "agent", "run", "worktree", "cache",
-    "mcp", "view", "mode", "client", "daemon",
+    "pane", "tab", "session", "workspace", "copy", "search", "agent", "run", "worktree", "view",
+    "mode", "client", "daemon",
 ];
 
 /// Actions with no namespace prefix.
@@ -400,8 +400,12 @@ pub enum KeyProblem {
     /// Reported but not an error: this is the same trade vim makes for `d`
     /// versus `dd`, and artm's bracket motions (`[a`, `]w`) rely on it.
     Ambiguous { mode: Mode, shorter: String, longer: String },
-    /// artm binds a key a loaded harness reserves.
-    HarnessConflict { mode: Mode, keys: String, harness: String },
+    /// artm binds a key the program in the pane has reserved.
+    ///
+    /// The reserve list is supplied by the pane at run time — the run's pane is
+    /// a bash shell, and what runs inside it is anybody's guess — rather than
+    /// written in a config file.
+    PaneReserveConflict { mode: Mode, keys: String, source: String },
     /// artm binds a key that is in the always-passthrough list.
     PassthroughConflict { mode: Mode, keys: String },
 }
@@ -415,9 +419,9 @@ impl std::fmt::Display for KeyProblem {
                  chord timeout",
                 mode.name()
             ),
-            Self::HarnessConflict { mode, keys, harness } => write!(
+            Self::PaneReserveConflict { mode, keys, source } => write!(
                 f,
-                "in {}: {keys} is reserved by harness {harness:?} and will not reach it",
+                "in {}: {keys} is reserved by {source:?} and will not reach it",
                 mode.name()
             ),
             Self::PassthroughConflict { mode, keys } => {
@@ -544,11 +548,11 @@ impl Keymap {
 
     /// Everything `artm keys check` reports.
     ///
-    /// `harness_reserved` maps a harness id to the keys it reserves, so a binding
-    /// that would steal a key an agent CLI needs is reported rather than
-    /// discovered in use.
+    /// `pane_reserved` maps a pane's program to the keys it reserves, so a
+    /// binding that would steal a key the program in the pane needs is reported
+    /// rather than discovered in use.
     #[must_use]
-    pub fn check(&self, harness_reserved: &BTreeMap<String, Vec<Key>>) -> Vec<KeyProblem> {
+    pub fn check(&self, pane_reserved: &BTreeMap<String, Vec<Key>>) -> Vec<KeyProblem> {
         let mut problems = Vec::new();
 
         let all: Vec<(Mode, &Chord)> = self.bindings.keys().map(|(m, c)| (*m, c)).collect();
@@ -565,7 +569,7 @@ impl Keymap {
         }
 
         // Both conflict kinds are *insert-mode only*. The passthrough list and a
-        // harness's reserve list describe keys that must reach the pane's child;
+        // pane's reserve list describe keys that must reach the pane's child;
         // in any other mode the user has deliberately left the child's input
         // context, so binding `<Esc>` in normal mode to return to insert — or
         // `<C-d>` in copy mode to scroll — is correct rather than a conflict.
@@ -577,12 +581,12 @@ impl Keymap {
                     keys: chord.to_string(),
                 });
             }
-            for (harness, reserved) in harness_reserved {
+            for (source, reserved) in pane_reserved {
                 if reserved.contains(first) {
-                    problems.push(KeyProblem::HarnessConflict {
+                    problems.push(KeyProblem::PaneReserveConflict {
                         mode: *mode,
                         keys: chord.to_string(),
-                        harness: harness.clone(),
+                        source: source.clone(),
                     });
                 }
             }
@@ -689,11 +693,9 @@ pub const DEFAULT_BINDINGS: &[(&str, &str, &str)] = &[
     ("normal", "<leader> b", "agent.broadcast"),
     ("normal", "<leader> t", "view.transcript"),
     ("normal", "<leader> e", "view.event_log"),
-    ("normal", "<leader> m", "view.mcp_status"),
     ("normal", "<leader> f", "worktree.picker"),
     ("normal", "<leader> F", "worktree.new_session"),
-    ("normal", "<leader> c", "view.cache_report"),
-    ("normal", "<leader> C", "cache.propose_gc"),
+    ("normal", "<leader> c", "run.cancel"),
     ("normal", "<leader> ?", "view.which_key"),
     ("normal", "<leader> :", "mode.command"),
 ];
@@ -916,11 +918,12 @@ mod tests {
         assert!(!map.is_partial(Mode::Normal, &[Key::char('\u{1}')]));
     }
 
-    /// A binding that steals a key an agent CLI needs must be reported.
+    /// A binding that steals a key the program in the pane needs must be
+    /// reported.
     #[test]
-    fn harness_reserved_keys_conflict_only_in_insert_mode() {
+    fn pane_reserved_keys_conflict_only_in_insert_mode() {
         let mut cfg = KeymapConfig::default();
-        // Deliberately steal Ctrl-R, which Claude Code and readline both use.
+        // Deliberately steal Ctrl-R, which readline uses for history search.
         cfg.bind.push(crate::schema::BindSpec {
             mode: vec!["insert".into()],
             keys: "<C-r>".into(),
@@ -928,16 +931,15 @@ mod tests {
             ..Default::default()
         });
         let map = Keymap::resolve(&cfg).unwrap();
-        let reserved =
-            BTreeMap::from([("claude".to_owned(), vec![Key::ctrl('r')])]);
+        let reserved = BTreeMap::from([("bash".to_owned(), vec![Key::ctrl('r')])]);
         let problems = map.check(&reserved);
         assert!(
-            problems.iter().any(|p| matches!(p, KeyProblem::HarnessConflict { .. })),
+            problems.iter().any(|p| matches!(p, KeyProblem::PaneReserveConflict { .. })),
             "stealing a reserved key must be reported: {problems:?}"
         );
         // Ctrl-R is also in the default passthrough list.
         assert!(problems.iter().any(|p| matches!(p, KeyProblem::PassthroughConflict { .. })));
-        assert!(problems.iter().any(|p| p.to_string().contains("claude")));
+        assert!(problems.iter().any(|p| p.to_string().contains("bash")));
     }
 
     /// Normal and copy mode legitimately bind keys that insert mode must pass
@@ -945,10 +947,10 @@ mod tests {
     #[test]
     fn bindings_outside_insert_mode_are_never_conflicts() {
         let map = Keymap::resolve(&KeymapConfig::default()).unwrap();
-        let reserved = BTreeMap::from([("claude".to_owned(), vec![Key::char('h')])]);
+        let reserved = BTreeMap::from([("bash".to_owned(), vec![Key::char('h')])]);
         let problems = map.check(&reserved);
         assert!(
-            !problems.iter().any(|p| matches!(p, KeyProblem::HarnessConflict { .. })),
+            !problems.iter().any(|p| matches!(p, KeyProblem::PaneReserveConflict { .. })),
             "in normal mode the user has deliberately left the child's input context"
         );
         assert!(

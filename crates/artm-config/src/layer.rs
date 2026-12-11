@@ -75,8 +75,8 @@ impl Layer {
 
 /// Keys that, in an array of tables, identify an entry for merging.
 ///
-/// This is what lets a user file redefine one harness rule by name without
-/// restating the whole list.
+/// This is what lets a user file redefine one entry of an identified array by
+/// name without restating the whole list.
 const IDENTITY_KEYS: &[&str] = &["id", "name", "class", "keys", "server"];
 
 /// A parsed configuration layer.
@@ -338,29 +338,29 @@ mod tests {
     #[test]
     fn plain_arrays_replace_wholesale() {
         let mut m = Merged::new();
-        m.apply(&doc("[cache]\nexclude = [\"a\", \"b\"]\n", "a", Layer::System));
-        m.apply(&doc("[cache]\nexclude = [\"c\"]\n", "b", Layer::User));
-        let arr = m.get("cache.exclude").unwrap().as_array().unwrap();
+        m.apply(&doc("[sandbox]\nenv_allow = [\"a\", \"b\"]\n", "a", Layer::System));
+        m.apply(&doc("[sandbox]\nenv_allow = [\"c\"]\n", "b", Layer::User));
+        let arr = m.get("sandbox.env_allow").unwrap().as_array().unwrap();
         assert_eq!(arr.len(), 1, "arrays replace rather than merging");
     }
 
     #[test]
     fn plus_appends_and_minus_removes() {
         let mut m = Merged::new();
-        m.apply(&doc("[cache]\nexclude = [\"a\", \"b\"]\n", "a", Layer::System));
-        m.apply(&doc("[cache]\n\"+exclude\" = [\"c\", \"a\"]\n", "b", Layer::User));
+        m.apply(&doc("[sandbox]\nenv_allow = [\"a\", \"b\"]\n", "a", Layer::System));
+        m.apply(&doc("[sandbox]\n\"+env_allow\" = [\"c\", \"a\"]\n", "b", Layer::User));
         let arr: Vec<&str> =
-            m.get("cache.exclude").unwrap().as_array().unwrap().iter().filter_map(|v| v.as_str()).collect();
+            m.get("sandbox.env_allow").unwrap().as_array().unwrap().iter().filter_map(|v| v.as_str()).collect();
         assert_eq!(arr, vec!["a", "b", "c"], "append must not duplicate an existing entry");
 
-        m.apply(&doc("[cache]\n\"-exclude\" = [\"b\"]\n", "c", Layer::Project));
+        m.apply(&doc("[sandbox]\n\"-env_allow\" = [\"b\"]\n", "c", Layer::Project));
         let arr: Vec<&str> =
-            m.get("cache.exclude").unwrap().as_array().unwrap().iter().filter_map(|v| v.as_str()).collect();
+            m.get("sandbox.env_allow").unwrap().as_array().unwrap().iter().filter_map(|v| v.as_str()).collect();
         assert_eq!(arr, vec!["a", "c"]);
     }
 
-    /// The property that lets a user override one harness rule without restating
-    /// the whole set.
+    /// The property that lets a user override one entry of an identified array
+    /// without restating the whole set.
     #[test]
     fn arrays_of_tables_merge_by_identity() {
         let mut m = Merged::new();

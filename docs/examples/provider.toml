@@ -1,0 +1,55 @@
+# An example provider layer: `~/.config/artm/provider.toml`.
+#
+# Kept in its own file because it is the one layer you do not want to paste into
+# an issue: it says which model you pay for and where your credential lives.
+#
+# A project layer can never set anything in this file's section. `[provider]` is
+# gated whole by the trust gate, so cloning a repository cannot change your
+# model, your endpoint or where your key is read from. See
+# `crates/artm-config/SPEC.md`.
+
+[provider]
+kind = "anthropic"
+# claude-opus-5-5, claude-sonnet-5-5, claude-haiku-5-5, claude-fable-5-2.
+# Sonnet is the default: the turn loop makes a provider call per command.
+model = "claude-sonnet-5-5"
+max_tokens = 8192
+temperature = 1.0
+
+# Where the credential is *read from*. There is deliberately no way to write the
+# secret itself in a config file — no variant of this table holds a value — so
+# "the key is in this file" is unrepresentable rather than discouraged.
+[provider.credential]
+kind = "env"
+var = "ANTHROPIC_API_KEY"
+
+# Or, with a password manager:
+#
+#   [provider.credential]
+#   kind = "command"
+#   run = ["pass", "show", "anthropic/api-key"]
+#
+# Or a file you own and chmod 600; artm only ever reads it:
+#
+#   [provider.credential]
+#   kind = "file"
+#   path = "/home/you/.secrets/anthropic"
+
+[provider.system_prompt]
+# artm's own prompt teaches the bash-only tool surface and the shape of a turn
+# decision, which are artm's contract rather than your preference. `append` adds
+# what is specific to you without giving that up.
+kind = "append"
+text = """
+This machine's repositories are cargo workspaces. Prefer `cargo check` over
+`cargo build` when you only need to know whether something compiles.
+"""
+
+[provider.retry]
+# A provider call is the one part of a turn that fails for reasons having
+# nothing to do with the code under test, so it is the only part that retries.
+max_attempts = 4
+initial_backoff = "500ms"
+max_backoff = "30s"
+request_timeout = "120s"
+respect_retry_after = true

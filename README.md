@@ -239,6 +239,12 @@ version out of `Cargo.toml`, refuses to move a tag that already exists, builds
 a static musl binary, checks that it really is static, and publishes the tag
 with a tarball and a checksum.
 
+It needs one repository setting that the workflow cannot grant itself:
+*Settings → Actions → General → Workflow permissions → "Allow GitHub Actions to
+create and approve pull requests"*. That toggle is a repository-level veto over
+the token's own `pull-requests: write`, so without it the job fails with
+`GitHub Actions is not permitted to create or approve pull requests`.
+
 Nothing in that train writes to the tree. The version is a one-line human
 change in an ordinary pull request, which is also what decides the next tag's
 name; the tag itself lands on `release/next`, so `main` is never rewritten by

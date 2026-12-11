@@ -12,7 +12,20 @@
 #
 # Merging that pull request moves `release/next`, and `release.yml` takes over.
 #
-# Two consequences worth knowing before reading the file:
+# ONE REPOSITORY SETTING HAS TO BE ON, and the `permissions:` block below is
+# not enough on its own: Settings -> Actions -> General -> Workflow permissions
+# -> "Allow GitHub Actions to create and approve pull requests". Without it
+# `gh pr create` fails with
+#
+#     GraphQL: GitHub Actions is not permitted to create or approve pull
+#     requests (createPullRequest)
+#
+# which is a repository-level veto over the token's own grant, so the workflow
+# looks correct and fails anyway. The job is idempotent, so switching the
+# setting on and re-running is all it takes -- `release/next` is created on the
+# first attempt and reused afterwards.
+#
+# Two further consequences worth knowing before reading the file:
 #
 # 1. NOTHING HERE WRITES TO THE REPOSITORY except to create `release/next` the
 #    first time. No version bumps, no changelog commits, no bot-authored

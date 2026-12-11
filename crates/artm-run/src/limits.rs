@@ -1,6 +1,6 @@
 //! The ceilings that were reported and are now enforced.
 //!
-//! `artm-provider`'s [`Ledger`](artm_provider::Ledger) counts turns, tokens and
+//! `artm-provider`'s [`artm_provider::Ledger`] counts turns, tokens and
 //! nanodollars honestly and refuses nothing: its own README names this as the
 //! main thing missing and says the decision function belongs there while
 //! enforcement belongs here. This module is the enforcement. It is a **pure
@@ -26,7 +26,7 @@
 //! past any reasonable deadline", which is false of a run that hit a turn count
 //! while making perfectly good progress.
 //!
-//! `max_tokens` is counted against [`Usage::prompt_tokens`] plus output, not
+//! `max_tokens` is counted against [`artm_provider::Usage::prompt_tokens`] plus output, not
 //! against `input_tokens`: a run that has been going for hours and reports 4K
 //! input tokens is not cheap, it is cached, and billing a ceiling against the
 //! uncached remainder would make a long run effectively unbounded.

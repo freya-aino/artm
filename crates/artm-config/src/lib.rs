@@ -26,7 +26,7 @@ pub use discover::Paths;
 pub use keymap::{Chord, Key, KeyCode, KeyProblem, Keymap, Mode, Mods};
 pub use layer::{Document, Layer, Merged, Origin};
 pub use schema::{
-    BudgetConfig, Bytes, Config, CredentialSource, CwdPolicy, DaemonConfig, Defaults,
+    BudgetConfig, Bytes, Config, CredentialSource, CwdPolicy, DaemonConfig, Defaults, EffortLevel,
     FailurePolicy, HookFailure, HookSpec, InterruptMax, JobsConfig, KeymapConfig, LeaseConfig,
     Millis, NotifyConfig, PromptSource, ProviderConfig, ProviderKind, RetryConfig, RunConfig,
     SandboxConfig, SandboxProfile, ShellConfig, UiConfig, WorktreeConfig, SCHEMA_VERSION,

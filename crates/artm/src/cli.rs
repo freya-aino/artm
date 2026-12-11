@@ -9,7 +9,7 @@
 //!   be printed by `artm config dump --origin`. Both were tested and
 //!   unreachable by a user until now.
 //! - **Daemon verbs** need a socket. Every one of them is implemented as a pure
-//!   [`Verb::request`] — the `ClientMsg` it sends — plus a renderer for the
+//!   [`request`] — the `ClientMsg` it sends — plus a renderer for the
 //!   reply. That split is not for tidiness: it is what makes the whole daemon
 //!   half testable against [`crate::transport::loopback`] while `artmd` is
 //!   still `fn main() {}`. `artm ls` is tested end to end today against an

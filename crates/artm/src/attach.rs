@@ -1403,8 +1403,9 @@ mod tests {
             },
         ]))
         .expect("say");
-        // `<C-Space>` to normal mode, then `<Space> n`.
-        let (_exit, _b) = drive(&mut a, &[b"\x00", b" ", b"n"]);
+        // `<C-Space> n` from insert mode: the one-shot prefix, which is what
+        // this gesture costs now. In normal mode it is `<Space> n`.
+        let (_exit, _b) = drive(&mut a, &[b"\x00", b"n"]);
         assert_eq!(
             a.workbench().shell_pane(),
             Some(pane_id(1)),
@@ -1453,11 +1454,11 @@ mod tests {
     #[test]
     fn an_action_the_loop_does_not_serve_names_itself_rather_than_doing_nothing() {
         let (mut a, _peer, _g) = plain_shell();
-        // `<C-Space>` to normal mode, then `t` — `tab.new`, which needs windows
-        // this client does not draw.
+        // `<C-Space> t` is `<leader> t` — `view.transcript`, which needs a
+        // transcript view this client does not draw.
         let (_exit, _b) = drive(&mut a, &[b"\x00", b"t"]);
         let line = a.status_line();
-        assert!(line.contains("tab.new"), "the action must name itself: {line}");
+        assert!(line.contains("view.transcript"), "the action must name itself: {line}");
         assert!(line.contains("not wired"), "{line}");
     }
 
@@ -1535,18 +1536,19 @@ mod tests {
         let (mut a, _peer) = attached(vec![pane(0, None)], &[(pane_id(0), &g)]);
         a.chord_timeout = Duration::ZERO;
         let mut backend = NullBackend::new(SCREEN);
-        // `<C-Space>` to normal mode, then `g`, which is a prefix of `g t` and
-        // nothing on its own.
-        let mut driver = Quiet([b"\x00".to_vec(), b"g".to_vec()].into_iter().collect());
+        // The one-shot prefix, pressed and then abandoned. It must not strand
+        // the client in another mode or leave the chord armed.
+        let mut driver = Quiet([b"\x00".to_vec()].into_iter().collect());
         for _ in 0..3 {
             assert!(a.step(&mut driver, &mut backend).expect("step").is_none());
         }
         assert!(!a.router.is_pending(), "the chord must have been resolved, not left armed");
         assert!(
-            a.status_line().contains("g is bound to nothing"),
+            a.status_line().contains("<C-Space> is bound to nothing"),
             "and resolving it must say what happened: {}",
             a.status_line()
         );
+        assert_eq!(a.router.mode(), artm_config::Mode::Insert, "and typing resumes");
     }
 
     /// `<leader> n` and `<leader> N` must be inverses.

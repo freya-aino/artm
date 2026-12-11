@@ -4,7 +4,7 @@ The artm client: the CLI, the client half of the wire protocol, and the
 three-pane terminal.
 
 **Current state: every verb served, including `attach`.** Twelve modules,
-**219 tests, all passing** — 211 unit tests and eight source-scanning safety
+**226 tests, all passing** — 218 unit tests and eight source-scanning safety
 tests — observed on 2026-12-11 in a run of `scripts/test.sh`. The daemon verbs
 are additionally driven against the real `artmd` over a real socket by
 `crates/artmd/tests/socket.rs`, and so, now, is the attach loop: one test there
@@ -30,11 +30,12 @@ own echo arrives as a delta and is composed onto the screen.
 ## What is missing
 
 **Most of the keymap.** `DEFAULT_BINDINGS` is 120-odd chords and
-[`attach`](src/attach.rs) serves twelve of them: the mode switches (which the
-router handles on its own), `h`/`j`/`k`/`l` focus, `=` and `<C-w>`-flavoured
-resize, `d` detach, `Q` session kill, `<leader> n`/`<leader> N` to jump to
-whatever is waiting, and `<leader> i`/`<leader> K` to interrupt or kill the
-selected run. Everything else — copy mode and its motions, tabs, the pickers,
+[`attach`](src/attach.rs) serves twelve of them: the mode switches and the
+one-shot prefix (which [`keys`](src/keys.rs) handles on its own),
+`h`/`j`/`k`/`l` focus, `=` and `<C-w>`-flavoured resize, `d` detach, `Q`
+session kill, `<leader> n`/`<leader> N` to jump to whatever is waiting, and
+`<leader> i`/`<leader> K` to interrupt or kill the selected run. Each leader
+chord is reachable from insert mode as `<C-Space> <key>`. Everything else — copy mode and its motions, tabs, the pickers,
 splits, which-key, the transcript and event-log views — names itself on the
 status row rather than doing nothing, because a key that silently does nothing
 is indistinguishable from a key artm never received. Copy mode in particular

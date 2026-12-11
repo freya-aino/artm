@@ -309,6 +309,28 @@ composable and countable.
 with bursts of navigation. A prefix taxes every single operation to keep the
 keyspace clean. A sticky mode makes a burst of ten navigations ten keystrokes.
 
+**Amended: a one-shot prefix is served, and is on by default.** The argument
+above is about a *burst*, and it holds: ten navigations under a prefix cost
+twenty keystrokes. It says nothing about the **single** operation, which is the
+common case from a shell prompt — "show me the run that is waiting" is one
+action, and reaching it modally costs three keystrokes (`<C-Space>`, `<Space>`,
+the key) of which two are ceremony.
+
+So `keymap.prefix` — declared in the schema from the beginning and read by
+nothing — is implemented and defaults to `<C-Space>`. Pressing it in insert
+mode opens a chord against Normal mode's **leader** bindings and returns to
+insert when the chord resolves. It is the same key as `mode_switch` and they do
+not collide: **one tap opens a chord, two is the sticky switch.** Nothing is
+decided by a timeout, because a mode that depends on how fast you type is a
+mode you cannot trust.
+
+The decision this amends was never about the mechanism being wrong, it was
+about `<C-b>`: readline owns it and nested tmux owns it twice, which is why the
+key was left empty rather than the feature left out. `<C-Space>` is owned by
+nothing. `prefix = ""` restores this ADR exactly as first written, and
+`crates/artm/src/keys.rs` has that configuration under test beside the
+default.
+
 **Why `Esc` is deliberately not the mode switch.** vim runs inside panes. An
 `Esc`-based mode switch forces a disambiguation timeout on every `Esc`, which
 makes vim feel laggy — a cost paid continuously by exactly the users most likely

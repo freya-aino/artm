@@ -607,9 +607,12 @@ fn the_attach_loop_draws_what_the_shell_echoes_and_detaches_without_killing_it()
     );
     assert!(backend.frames > 0, "a frame must have been presented to the backend");
 
-    // `<C-Space>` leaves insert mode and `d` is `client.detach` in the default
-    // keymap, so this is the user's own gesture rather than a method call.
-    std::io::Write::write_all(&mut { &keyboard }, b"\x00d")
+    // `<C-Space> <C-Space>` is the sticky mode switch -- one tap would open a
+    // one-shot chord and `<leader> d` is `view.dashboard`, not detach -- and
+    // then `d` is `client.detach`. The user's own gesture rather than a method
+    // call, which is why this test is the one that notices when the gesture
+    // changes.
+    std::io::Write::write_all(&mut { &keyboard }, b"\x00\x00d")
         .expect("the detach keystrokes must reach the stand-in terminal");
     let mut exit = None;
     let deadline = Instant::now() + Duration::from_secs(10);

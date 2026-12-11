@@ -15,7 +15,7 @@ called `ask_user`; when it says a command failed, it is because artm read the
 exit status out of band. There is no screen-scraping and no heuristic anywhere
 in the tree.
 
-Linux, Rust, 15 crates, 1,223 tests.
+Linux, Rust, 15 crates, 1,230 tests.
 
 > **Status: it runs, you can attach to it, and it has never called a model.**
 > `artmd` serves clients, owns PTYs and streams frames; `artm` talks to it; and
@@ -124,9 +124,19 @@ leaves insert mode and `d` detaches without touching a run. It is driven
 against the real daemon by a test that types `echo` into a real bash and asserts
 the shell's own echo reaches the composed screen.
 
-Two things about it are worth knowing before you attach. **It serves twelve of
-the keymap's chords** — focus, resize, detach, session kill, jump-to-waiting,
-interrupt and kill — and every other binding names itself on the status row
+Typing goes to your shell — `$SHELL`, not bash — because insert mode forwards
+every byte untouched. Commands are reached with **`<C-Space>`**, which does two
+things and lets no timeout decide between them: **one tap** opens a chord
+against the leader bindings and returns you to the shell when it resolves, so
+`<C-Space> n` jumps to whichever run is waiting on you; **two taps** enter the
+sticky normal mode, where `h j k l` move focus, `=` equalises, `d` detaches and
+`Q` kills the session. That one-tap prefix is ADR-0007's amendment: the ADR's
+case against a prefix was about a *burst* of ten navigations, and it still
+holds, but it said nothing about the single operation that is the common case
+from a prompt.
+
+Two more things are worth knowing before you attach. **It serves twelve of the
+keymap's chords** and every other binding names itself on the status row
 instead of doing nothing. And **it will not type into a pane that has a run in
 it**: nothing on the wire carries artm-shell's lease holder, so a run's pane is
 read-only and says so, while a pane with no run is yours. See
@@ -151,11 +161,11 @@ is a `grep -c '#[test]'`.
 | [artm-term](crates/artm-term/README.md) | The local terminal: TTY, compositor, input | 69 |
 | [artm-provider](crates/artm-provider/README.md) | The model call, SSE, interpretation, cost, the probe | 151 |
 | `artm-run` | The turn loop, the floor queue, the ceilings | 84 |
-| [artm](crates/artm/README.md) | The client: CLI, protocol, three panes, the attach loop | 219 |
+| [artm](crates/artm/README.md) | The client: CLI, protocol, three panes, the attach loop | 226 |
 | [artmd](crates/artmd/README.md) | The daemon: the loop that uses all of it | 99 |
 | [artm-tests](crates/artm-tests/README.md) | Cross-crate vocabulary tests | 5 |
 
-**1,223 tests pass and none fail**, with 23 more `#[ignore]`d because they fork
+**1,230 tests pass and none fail**, with 23 more `#[ignore]`d because they fork
 a real `bash`, a real `bwrap`, or reach the real Anthropic API.
 
 Ten of `artmd`'s are **end to end over a real unix socket**, driving the real

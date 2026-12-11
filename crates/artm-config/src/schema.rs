@@ -1311,8 +1311,18 @@ pub struct KeymapConfig {
     /// Insert to normal. Not `Esc`: vim runs inside panes, and an `Esc`-based
     /// mode switch forces a timeout that makes every `Esc` feel laggy.
     pub mode_switch: String,
-    /// Optional tmux-style one-shot prefix. Empty by default, because `<C-b>`
-    /// collides with readline and with nested tmux.
+    /// A one-shot prefix, reached from insert mode.
+    ///
+    /// Pressing it in insert mode starts a chord against the **normal** mode's
+    /// leader bindings and returns to insert when the chord resolves, so
+    /// `<C-Space> n` from a shell prompt is one keystroke shorter than leaving
+    /// insert mode, pressing the leader and coming back.
+    ///
+    /// `<C-Space>`, which is also [`Self::mode_switch`], and the two do not
+    /// collide: pressing it twice is the sticky switch. It was empty by default
+    /// for a reason that was about `<C-b>` — readline owns it, and nested tmux
+    /// owns it twice — rather than about prefixes, and `<C-Space>` is owned by
+    /// nothing. Empty disables it and leaves artm purely modal.
     pub prefix: String,
     pub timeout: Millis,
     pub timeout_leader: Millis,
@@ -1329,7 +1339,7 @@ impl Default for KeymapConfig {
             base: "extend".into(),
             leader: "<Space>".into(),
             mode_switch: "<C-Space>".into(),
-            prefix: String::new(),
+            prefix: "<C-Space>".into(),
             timeout: Millis(600),
             timeout_leader: Millis(2000),
             which_key_delay: Millis(400),
@@ -1376,7 +1386,11 @@ mod tests {
         assert_eq!(c.ui.mouse, MouseMode::Passthrough);
         assert_eq!(c.shell.stdin_grace.0, 10_000);
         assert_eq!(c.keymap.mode_switch, "<C-Space>");
-        assert!(c.keymap.prefix.is_empty(), "the prefix layer must be off by default");
+        // The one-shot prefix is on, and it is the mode switch: one tap opens a
+        // chord against the leader bindings, two is the sticky switch. It was
+        // empty until ADR-0007's amendment, for a reason that was about `<C-b>`
+        // rather than about prefixes.
+        assert_eq!(c.keymap.prefix, c.keymap.mode_switch);
     }
 
     /// Defaults that encode a deliberate decision, pinned so they cannot drift.

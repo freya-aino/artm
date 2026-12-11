@@ -300,7 +300,7 @@ either a 400 on at least one of the four or a conditional artm has no use for.
 
 ---
 
-# ADR-0016 — The decision composes with `TurnIntent` rather than restating it
+# ADR-0017 — The decision composes with `TurnIntent` rather than restating it
 
 **Decision.** `Decision::Act` carries an `artm_shell::TurnIntent`.
 `artm-provider` depends on `artm-shell`, and there is no second
@@ -340,7 +340,7 @@ loop's job shrinks to a budget and a call.
 
 ---
 
-# ADR-0016b — `Pin<Box<dyn Future>>`, not `async fn` in the trait
+# ADR-0017b — `Pin<Box<dyn Future>>`, not `async fn` in the trait
 
 **Decision.** `Provider::turn` returns `Pin<Box<dyn Future<Output = Result<TurnDecision>> + 'a>>`,
 with no `Send` bound.

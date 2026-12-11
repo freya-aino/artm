@@ -40,7 +40,7 @@ pub enum Decision {
 
 Two variants, not four: the three actionable decisions are already an enum in
 artm-shell, and the fourth case is not an intent but the absence of one. See
-ADR-0016 for why this composes rather than restating.
+ADR-0017 for why this composes rather than restating.
 
 `Decision::task_state()` is a `const fn` match — `Command → Working`,
 `Question → AwaitingInput`, `Done → Finished`, `Refused → Failed`.

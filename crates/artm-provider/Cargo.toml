@@ -17,7 +17,7 @@ artm-core.workspace = true
 # with the harness's vocabulary rather than defining a parallel one is the whole
 # point: a second Command/Question/Done enum would need a mapping function in
 # artm-run, and that function is exactly where a fourth variant goes missing.
-# See ADR-0016 in SPEC.md.
+# See ADR-0017 in SPEC.md.
 artm-shell.workspace = true
 reqwest.workspace = true
 serde = { workspace = true }

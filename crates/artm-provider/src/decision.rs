@@ -26,7 +26,7 @@
 //! The decision *composes* with [`artm_shell::TurnIntent`] rather than
 //! restating it. A second three-variant enum here would need a conversion in
 //! artm-run, and a conversion is precisely where a fourth variant quietly stops
-//! being handled. See ADR-0016.
+//! being handled. See ADR-0017.
 
 use std::time::Duration;
 

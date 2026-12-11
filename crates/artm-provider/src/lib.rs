@@ -29,7 +29,7 @@
 //!   restating it.** [`Decision::Act`] carries an [`artm_shell::TurnIntent`],
 //!   the type artm-shell already dispatches. A second Command/Question/Done
 //!   enum would need a conversion in the run loop, and a conversion is where a
-//!   fourth variant quietly stops being handled. See ADR-0016 in `SPEC.md`.
+//!   fourth variant quietly stops being handled. See ADR-0017 in `SPEC.md`.
 //! - **Everything that decides anything is a pure function.** The retry rails
 //!   ([`retry::classify`]), the response reading ([`interpret::interpret`]), the
 //!   request body ([`anthropic::build_request`]), the SSE state machine

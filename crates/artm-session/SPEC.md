@@ -96,7 +96,7 @@ Naming is a user-facing surface and is specified tightly:
 
 The registry also answers the cross-cutting questions the agentic layer asks:
 which sessions use a given worktree, which panes live inside a path (both needed
-by [worktree removal](../artm-agent/SPEC.md#worktree-removal-rails)), where a
+by [worktree removal](../artm-worktree/SPEC.md#worktree-removal-rails)), where a
 pane is across all sessions, and how many runs are in each state.
 
 Detaching a client removes it **everywhere** — no dangling client ids in

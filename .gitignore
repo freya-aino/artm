@@ -19,6 +19,14 @@ perf.data
 perf.data.old
 flamegraph.svg
 
+# Nix. This is a Nix machine: `nix build` drops a `result` symlink beside the
+# flake, and direnv caches its evaluated environment in `.direnv/`. Neither is
+# project content, and a committed `result` is a dangling symlink on anybody
+# else's machine.
+/result
+/result-*
+/.direnv/
+
 # Editor and OS noise.
 .DS_Store
 *.swp
@@ -27,5 +35,6 @@ flamegraph.svg
 .vscode/
 
 # Local, machine-specific overrides. The committed config layers live in
-# docs/examples/; a developer's own `.artm/` overlay is theirs alone.
+# docs/examples/ -- which now exists, so this comment has stopped being a
+# forward reference; a developer's own `.artm/` overlay is theirs alone.
 /.artm/

@@ -9,35 +9,48 @@ current state. There is no separate specification tree.
 
 ## What artm is
 
-A terminal multiplexer built for driving coding agents, rather than a general
-multiplexer with agents running inside it.
+A terminal multiplexer that **is** the agent harness, rather than one that
+drives somebody else's coding-agent CLI through a pty.
 
-The difference shows up in what it knows about: a pane is not just a terminal
-but possibly an **agent run**, with a state, a harness, a worktree, a set of MCP
-servers and an outcome. The single most important thing artm does is notice that
-an agent is **waiting for you** and tell you so — `AwaitingInput` is the state
-the whole product exists to surface.
+That is a change of kind, not of degree, and it is recorded as
+[ADR-0030](#adr-0030--artm-is-the-harness-not-a-driver-of-harnesses). artm calls
+a model provider itself, receives a **structured turn decision**, and runs the
+resulting command in a bash shell it framed. Everything it reports about a run is
+therefore something it did or observed out of band, not something it inferred
+from the bytes on a screen.
 
-Everything else follows from wanting that to be true without lying: honest
-state detection, safety rails in front of destructive operations, and a daemon
-your agents outlive.
+The difference shows up in what a pane knows about itself: not just a terminal
+but possibly an **agent run**, with a task state, a worktree, a sandbox and an
+outcome. The single most important thing artm does is still to notice that a run
+is **waiting for you** and tell you so — `AwaitingInput` is the state the whole
+product exists to surface. What changed is that it is now a fact. artm holds the
+turn decision, so `AwaitingInput` means *the model returned a question*, not that
+a regex matched a prompt-shaped line.
+
+Everything else follows from wanting that to be true without lying: framing a
+shell well enough that a turn is observable, safety rails in front of
+destructive operations, isolation around what the model asked for, and a daemon
+your runs outlive.
 
 ## Architecture
 
 ```
-artm (client)  ──unix socket──  artmd (daemon)  ──pty──  agent CLI
-    │                                │
- artm-term                     artm-session, artm-agent, artm-grid, artm-pty
-    │                                │
+artm (client)  ──unix socket──  artmd (daemon)  ──pty──  bash (the run's shell)
+    │                                │                        │
+ artm-term                     artm-session, artm-grid    artm-shell
+    │                          artm-run ─┬─ artm-provider ──→ model API
+    │                                    ├─ artm-sandbox
+    │                                    ├─ artm-worktree
+    │                                    └─ artm-shell ── artm-pty
     └────────── artm-proto ──────────┘
                      │
             artm-core, artm-config
 ```
 
 Two processes. The daemon owns every pty, runs terminal emulation, holds session
-and run state, and serves clients. The client owns the user's terminal and
-nothing else. **Sessions survive client exit** — that is the reason for the
-split.
+and run state, calls the model provider, and serves clients. The client owns the
+user's terminal and nothing else. **Sessions survive client exit** — that is the
+reason for the split.
 
 | Crate | Role | Spec |
 |---|---|---|
@@ -47,59 +60,156 @@ split.
 | `artm-pty` | PTY allocation and child supervision | [SPEC](crates/artm-pty/SPEC.md) |
 | `artm-proto` | Wire protocol: messages, framing, codecs, events | [SPEC](crates/artm-proto/SPEC.md) |
 | `artm-session` | Session, window, pane model and layout algebra | [SPEC](crates/artm-session/SPEC.md) |
-| `artm-agent` | Harnesses, state detection, MCP, worktrees, caches | [SPEC](crates/artm-agent/SPEC.md) |
+| `artm-worktree` | Git worktree lifecycle, origin tracking, removal rails | [SPEC](crates/artm-worktree/SPEC.md) |
+| `artm-shell` | The bash turn harness: framing, capture, leases, budget | *owed* |
+| `artm-provider` | Model providers: the call that returns a turn decision | *owed* |
+| `artm-run` | The turn loop that joins provider, shell, sandbox, worktree | *owed* |
+| `artm-sandbox` | Bubblewrap isolation around a run and its commands | *owed* |
 | `artm-term` | Client terminal: raw mode, input, compositing, ANSI | [SPEC](crates/artm-term/SPEC.md) |
 | `artmd` | The daemon binary | [SPEC](crates/artmd/SPEC.md) |
 | `artm` | The client binary and CLI | [SPEC](crates/artm/SPEC.md) |
+
+Four of the fourteen crates carry **no `SPEC.md` and no `README.md`**, which is
+a violation of this project's own documentation convention and is listed as a
+gate below rather than tolerated quietly. `artm-shell` is 130 KB of implemented,
+tested code with no specification beside it; `artm-provider`, `artm-run` and
+`artm-sandbox` are each a single `//! placeholder` line.
 
 ## Cross-cutting rules
 
 These hold everywhere and are not negotiable per crate.
 
-**Zero C.** artm makes Linux syscalls through `rustix`'s `linux_raw` backend,
-which issues them directly from Rust, so no artm code needs a C library.
+**~~Zero C.~~ Retired, 2026-12-11.** This document asserted in three places that
+no artm code needs a C library, because every Linux syscall went through
+`rustix`'s pure-Rust `linux_raw` backend. **The invariant is gone, deliberately
+spent**, and it is retracted here rather than deleted: a specification that loses
+an invariant should say it lost one, and say what it bought.
 
-> **Measured, 2026-12-10: the invariant is currently broken.** `libc 0.2.191` is
-> in the graph as a *normal* dependency of `artmd`, by way of
-> `signal-hook → signal-hook-registry → errno → libc`. `rustix` itself is
-> clean. The daemon binary would therefore link C today. See
-> [ADR-0015](#adr-0015--proposed-handle-signals-without-signal-hook).
+The root `Cargo.toml` records the reasoning, and it is quoted rather than
+restated because the manifest is where the decision is enforced:
 
-**`unsafe_code = "forbid"`, with two audited exceptions.** The `pre_exec`
-closure in [artm-pty](crates/artm-pty/SPEC.md#what-pre_exec-must-do) and the
-panic-hook tty restore in
-[artm-term](crates/artm-term/SPEC.md#giving-the-terminal-back). Both relax the
-lint at crate level and set `undocumented_unsafe_blocks = "deny"`. Nowhere else.
+> The dependency ceiling and the libc ban that used to govern this list were
+> retired when artm became the harness rather than a driver of other harnesses:
+> talking to a model provider means TLS, and TLS means a dependency tree no
+> hand-rolled syscall layer can replace. What survives is the taste behind them
+> — nothing enters this list to save an afternoon.
 
-**A dependency ceiling.** The workspace dependency list is kept deliberately
-short and every version is pinned and verified against crates.io. "It would be
-one more crate" is an argument against a feature here, and it is why
-[ADR-0006](crates/artm-agent/SPEC.md#adr-0006--go-through-the-git-binary) shells
-out to `git` rather than adopting a Rust git implementation.
+Measured on 2026-12-11 at commit `6502acb`, with
+`cargo tree -i libc --color never`: `libc 0.2.191` is a **normal** dependency,
+reached by two independent routes. The first is
+`tokio → signal-hook-registry → errno → libc`, so every crate that uses tokio
+links C whether or not it wants signals. The second is the whole TLS stack:
+`reqwest → hyper-rustls → rustls → ring → getrandom → libc`, plus `mio`,
+`socket2`, `h2`, `hyper-util` and `tokio-util`. `rustix` itself is still clean,
+and that still matters — see [ADR-0034](#adr-0034--retire-the-zero-c-invariant-and-the-dependency-ceiling)
+for what was kept and why.
 
-The measured baseline, as of 2026-12-10: **16 direct third-party crates**
-expanding to **59 third-party packages** in `Cargo.lock`, alongside the 10 artm
-packages. Those two numbers are the ceiling; raising either requires an ADR
-saying why, not a judgement call in review.
+What survives of the rule: **artm's own syscalls still go through `rustix`**, not
+through `libc` bindings artm writes. The invariant was about artm's code, and
+that part of it is unchanged. What is retracted is the claim about the linked
+binary, which was always the stronger and more quotable half.
 
-**No async runtime.** The daemon is a single-threaded `epoll` loop; one thread
-owns all mutable state, so there is no locking. This is also why the MCP shim is
-a plain JSON-RPC relay rather than an SDK client.
+**`unsafe_code = "forbid"`, with one audited exception.** The `pre_exec` closure
+in [artm-pty](crates/artm-pty/SPEC.md#what-pre_exec-must-do), which cannot be
+written any other way. That crate relaxes the lint at crate level and sets
+`undocumented_unsafe_blocks`. Nowhere else.
+
+This was two exceptions until commit `6502acb`. artm-term relaxed the lint for
+its panic-hook tty restore; Group A's fix replaced the raw `i32` in the
+registration with a `Weak<OwnedFd>`, which removed the crate's last `unsafe`
+block, and the relaxation was taken back in the following commit. The workspace
+now contains **exactly one `unsafe` block**, at `crates/artm-pty/src/spawn.rs:145`.
+An audited exception with nothing left to audit is a door left open, and that one
+opened onto the most dangerous code in the project.
+
+**Dependencies are spent, not accumulated.** The numeric ceiling this section
+used to state — 16 direct third-party crates, 59 third-party lock packages — was
+retired with the zero-C rule, by the same decision and for the same reason: the
+pivot bought a TLS and async stack that no ceiling set before it could
+accommodate. Retiring a limit is not the same as having none, so the replacement
+is an argued one: **nothing enters `[workspace.dependencies]` to save an
+afternoon**, every version is pinned and verified against crates.io, and a new
+direct dependency wants a sentence in a spec saying what it does that artm should
+not do itself. It is still why
+[ADR-0006](crates/artm-worktree/SPEC.md#adr-0006--go-through-the-git-binary)
+shells out to `git` rather than adopting a Rust git implementation — that
+argument was never about the count.
+
+The measured baseline, as of **2026-12-11** at commit `6502acb`: **17 direct
+third-party crates** in `[workspace.dependencies]` (every crate in the workspace
+takes its dependencies from there — no member declares a version of its own),
+expanding to **179 third-party packages** in `Cargo.lock` alongside the 14 artm
+packages, 193 in total. The jump from 59 to 179 is almost entirely
+`reqwest`/`hyper`/`rustls`/`tokio` and their transitive graphs.
+
+> A **numeric** CI ceiling is deliberately not set in this document. Pinning one
+> here and another in the workflow is how the stale 16/59 pair survived three
+> commits past its own retirement. The CI pass owns the number; this section owns
+> the measured baseline and the argument.
+
+**No locking below artmd, and therefore a current-thread runtime.** This
+document used to say "no async runtime; the daemon is a single-threaded `epoll`
+loop". The first half is retired and the second half is reshaped, by
+[ADR-0033](#adr-0033--tokios-current-thread-scheduler-with-a-localset). `artmd`
+runs **tokio's current-thread scheduler with a `LocalSet`**. The manifest states
+the reasoning, and it is the invariant that drove the choice rather than a
+preference about executors:
+
+> every crate below artmd owns its state behind `&mut self` with no locking, and
+> the multi-threaded scheduler would force `Send + 'static` on every task and
+> therefore a mutex around session state, to buy parallelism the per-pane work
+> does not need. `spawn_local` keeps tasks `!Send` and that invariant intact.
+
+So **one thread still owns all mutable state and there is still no locking** —
+which was always the substance of the old rule. What changed is that the thread
+is driven by an executor instead of a hand-written `epoll` loop, because a run
+now makes an HTTPS call to a model provider, and `reqwest` is not something a
+single `epoll` loop drives.
+
+The old corollary — "this is why the MCP shim is a plain JSON-RPC relay rather
+than an SDK client" — is doubly dead: MCP brokering was deleted with `artm-agent`
+([ADR-0031](#adr-0031--drop-mcp-brokering)), so there is no shim to justify.
 
 **`todo!`, `unimplemented!` and `dbg!` are `deny`.** An unfinished path returns
 `Error::Unsupported` with a message naming what is missing. A half-built artm
 must fail cleanly, never panic — and must say what it cannot do rather than
 pretending.
 
-**Heuristics declare themselves.** Anything inferred carries a `Confidence` and
-a reason, and `Unknown` is always available. artm does not assert something
-false about an agent you are relying on.
+**What artm reports about a run, it either did or observed.** This replaces the
+old rule, "heuristics declare themselves". That rule existed because artm used to
+guess: it read the rendered screen tail, matched regexes against it, and carried a
+`Confidence` so a consumer could discount the guess. artm dispatches the command
+now, so [`TaskState`](crates/artm-core/SPEC.md#task-state) opens with the
+sentence that replaced the whole stance:
 
-**Destructive operations answer to numbered rules.** Removal and collection
-decisions are pure functions of observed state, they report **all** applicable
-refusals at once, and each refusal names the rule that produced it. See the
-[worktree](crates/artm-agent/SPEC.md#worktree-removal-rails) and
-[cache](crates/artm-agent/SPEC.md#collection-rails) rails.
+> These are facts, not guesses.
+
+`TaskState::Unknown` survives, and is still a real answer, but its scope has
+narrowed to one case: a shell whose framing broke. It should now be rare enough
+that seeing it is worth investigating, where it used to be the honest answer to
+an ordinary ambiguity.
+
+`Confidence` survives too, redefined along the same axis. It no longer grades how
+much to trust a classifier; it grades **how directly the fact was obtained**.
+`Certain` is observed — an exit status read out of band, a child that exited, a
+field the model stated. `Medium` is derived — a turn's text whose cursor motion
+was resolved rather than honoured, or substituted from the rendered screen.
+`Low` means something was inconsistent and artm is reporting its best reading:
+the shell's framing channels disagreed, or a rendered fallback had to be taken
+from a pane resized mid-turn. Where `artm-shell`'s three framing channels
+disagree, **the turn says so** rather than averaging them.
+
+**Destructive operations answer to numbered rules.** Removal decisions are pure
+functions of observed state, they report **all** applicable refusals at once, and
+each refusal names the rule that produced it. See the
+[worktree removal rails](crates/artm-worktree/SPEC.md#worktree-removal-rails),
+which survive the pivot unchanged and are the pattern for anything added later.
+
+The cache collection rails were **deleted** with `artm-agent`
+([ADR-0032](#adr-0032--drop-the-cache-layer)), so this rule currently governs one
+set of rails rather than two. `artm-sandbox` is where the next set belongs — the
+decisions about what a model-dispatched command may reach — and it is a
+`//! placeholder` today.
 
 **Configuration a repository supplies is untrusted.** Cloning a repository must
 not grant it the ability to run commands. Trust is bound to file content, and
@@ -129,29 +239,40 @@ key must bump it; adding a defaulted key must not.
 
 ## What CI must enforce
 
-There is no CI yet, and `Cargo.toml` already claims there is. These are the
-gates it owes:
+There is no CI in this tree, and `Cargo.toml` no longer claims there is. These
+are the gates it owes. The **Today** column was re-measured on 2026-12-11 at
+commit `6502acb`, each by the command in the Check column.
 
 | Gate | Check | Today |
 |---|---|---|
-| Dependency ceiling | ≤ 16 direct third-party crates, ≤ 59 third-party lock packages | At the limit |
-| libc ban | `cargo tree -i libc` finds nothing in a normal dependency of any artm crate | **Fails** — see ADR-0015 |
-| Duplicate versions | No crate appears twice in `Cargo.lock` | **Fails** — `syn` 2.0.119 + 3.0.10, `embedded-io` 0.4.0 + 0.6.1 |
-| Unsafe audit | Exactly two crates relax `unsafe_code`, and only `artm-pty/src/spawn.rs` and `artm-term/src/tty.rs` contain `unsafe` | Passes |
-| Lints | `cargo clippy --workspace --all-targets` clean under the workspace lint set | 2 warnings in artm-term |
-| Docs | `cargo doc --workspace --no-deps` with no unresolved links | Passes |
-| Markdown | Every relative link and anchor across the spec set resolves | Passes (39 anchored links) |
-| Tests | Per-crate, each redirected and timeout-bounded | artm-term excluded; see below |
+| Dependency baseline | The direct and lock counts are stated in a spec and move only with an ADR | 17 direct, 179 third-party lock packages, 193 total. The numeric ceiling is retired — see [ADR-0034](#adr-0034--retire-the-zero-c-invariant-and-the-dependency-ceiling) |
+| ~~libc ban~~ | — | **Retired** with the zero-C invariant. `libc 0.2.191` is a normal dependency via `tokio → signal-hook-registry → errno` and via `reqwest → rustls → ring → getrandom` |
+| Duplicate versions | No crate appears twice in `Cargo.lock` | **Fails, 5 crates** (was 2): `base64` 0.22.1 + 0.23.1, `embedded-io` 0.4.0 + 0.6.1, `getrandom` 0.2.17 + 0.4.4, `syn` 2.0.119 + 3.0.10, `windows-sys` 0.52.0 + 0.61.2 |
+| Unsafe audit | Exactly **one** crate relaxes `unsafe_code`, and only `artm-pty/src/spawn.rs` contains `unsafe` | **Passes.** One relaxation (`crates/artm-pty/Cargo.toml`), one block (`spawn.rs:145`) |
+| Compile | `cargo check --workspace --all-targets` exits 0 with no warnings | **Passes.** It was failing before the artm-term fix landed |
+| Lints | `cargo clippy --workspace --all-targets` clean under the workspace lint set | **Fails, 50 warnings**: artm-core 20, artm-shell 8, artm-worktree 8, artm-grid 4, artm-pty 3, artm-session 3, artm-config 2, artm-proto 2, **artm-term 0**. Mostly `collapsible_if` (16) and infallible-`From` cast suggestions (20) |
+| Docs | `cargo doc --workspace --no-deps` with no unresolved links | **Fails, 2**: `Origin` in `artm-worktree/src/lib.rs`, `Self::feed` in artm-shell |
+| Markdown | Every relative link and anchor across the document set resolves | **Fails, 7** (was 19): all of them links to the deleted `crates/artm-agent/`, remaining in artm-grid, artm-pty, artmd (×2), artm-config, artm-session and artm specs |
+| Component docs | Every crate carries both a `SPEC.md` and a `README.md` | **Fails, 4 crates**: artm-shell, artm-provider, artm-run, artm-sandbox have neither |
+| Tests | Per-crate, each redirected and timeout-bounded | **457 pass** across 8 crates, 7 `#[ignore]`d. artm-term excluded; see below |
+| Licence files | `LICENSE-MIT` and `LICENSE-APACHE` exist at the root | **Fails** at this commit; see [Licensing](#licensing) |
 
-The duplicate-version and libc gates would both fail on the current tree. They
-are specified as gates anyway: a gate that is introduced green and stays green
-is worth less than one that names a real defect on the day it lands.
+Five of these fail on the current tree. They are specified as gates anyway: a
+gate introduced green and kept green is worth less than one that names a real
+defect on the day it lands — and the stale 16/59 ceiling in the row above is the
+argument's own best illustration, because a number nobody re-measured outlived
+its subject by three commits.
 
 **artm-term is excluded from the test gate** until its test binary stops killing
 its controlling session (see [AGENT.md](AGENT.md)). An excluded crate is a
 standing defect, not a settled arrangement, and the exclusion carries the
-measured facts with it: 53 of 62 tests observed passing, the run killed under
-`setsid` with every descriptor redirected away from the terminal.
+measured facts with it: the crate declares **68** tests at this commit (62 before
+Group A's fix added 6); 53 of the original 62 were observed passing, and both
+killed runs died under `setsid` with every descriptor redirected away from the
+terminal. The recycled-descriptor mechanism behind the kills is now fixed, but
+the fix is a **partial and unconfirmed** explanation — neither killed run reported
+a panic, and the hook only fired on one. The evidence that would settle it is in
+[artm-term's README](crates/artm-term/README.md#does-the-fix-explain-the-kills).
 
 ## Testing strategy
 
@@ -161,14 +282,24 @@ Four kinds of test, each with a different job:
   (`stale_key_does_not_alias_a_recycled_slot`). A requirement in a spec should be
   findable as a test name, and the specs cite them for that reason.
 - **Golden byte tests** for anything whose encoding is a promise to another
-  process — currently the wire protocol. These exist to fail when a variant is
-  inserted in the middle of an enum.
+  process — the wire protocol, and now also the bash rc file `artm-shell`
+  renders. These exist to fail when a variant is inserted in the middle of an
+  enum, or when the rc file stops emitting what the parser expects.
 - **Property tests** where the invariant is universal rather than exemplary: the
   layout tiling in [artm-session](crates/artm-session/SPEC.md#the-tiling-invariant),
   and frame reassembly under arbitrary chunk boundaries.
-- **Transcript replay** for anything heuristic. A recorded agent session replayed
-  through [`MockSupervisor`](crates/artm-pty/SPEC.md#the-test-seam) is how state
-  detection stays reviewable instead of becoming a matter of opinion.
+- **Transcript replay for anything whose counterparty is another program.** This
+  bullet used to read "for anything heuristic", and replayed a recorded agent
+  session through the state classifier. There is no classifier to tune now. What
+  replay is for instead is the **protocol between artm and the shell it framed**:
+  `crates/artm-shell/tests/transcript.rs` drives the turn harness end to end
+  against a `FakeShell` that reads what artm actually wrote into
+  [`MockSupervisor`](crates/artm-pty/SPEC.md#the-test-seam) and answers with the
+  bytes and control records a real bash produces. Every scenario is replayed at
+  several chunk sizes, because a mark split across two reads is the classic way
+  framing breaks. That is a stronger reason for `MockSupervisor` than the old
+  one: the rc file is a promise to another program, and nothing else checks that
+  both halves still agree.
 
 **Cross-crate integration tests belong in their own member crate**
 (`crates/artm-tests`, when there is a daemon to test against), not in a
@@ -177,101 +308,400 @@ never builds such a directory and a test placed there is silently never run.
 
 Anything that forks, spawns, or touches a terminal runs redirected, detached and
 timeout-bounded. That is a hard rule for agents and a strong default for people;
-[AGENT.md](AGENT.md) is normative for the former.
+[AGENT.md](AGENT.md) is normative for the former. Two suites fork real programs:
+`crates/artm-shell/tests/real_bash.rs`, whose 7 tests are `#[ignore]`d precisely
+so that forking a bash onto a pty is a deliberate act, and
+`crates/artm-worktree/tests/git_cli.rs`, whose 7 tests spawn `git` against
+scratch repositories.
 
 ## Licensing
 
-`MIT OR Apache-2.0`, as the manifest declares. `LICENSE-MIT` and
-`LICENSE-APACHE` are owed at the repository root, and the dual licence should be
-stated in `README.md` — the manifest promising a licence whose text is absent is
-a packaging defect, and `cargo publish` will reject it.
+`MIT OR Apache-2.0`, as the manifest declares. Measured at commit `6502acb`,
+**neither `LICENSE-MIT` nor `LICENSE-APACHE` is in the tree**: a manifest
+promising a licence whose text is absent is a packaging defect, and
+`cargo publish` will reject it. The files and the licence statement in
+`README.md` are owed, and the CI pass owns adding them.
 
 ## Decision record
 
 Architecture decisions live in the spec of the component they govern, rather than
 in a separate decisions directory. Numbers are kept as they were first cited in
-the code.
+the code, and **0001–0003 and 0008 are permanently unassigned** (see
+[below](#open-decisions-at-workspace-level)).
 
 | ADR | Decision | Where |
 |---|---|---|
 | 0004 | postcard on the wire, not a self-describing format | [artm-proto](crates/artm-proto/SPEC.md#adr-0004--postcard-not-a-self-describing-format) |
 | 0005 | Transport grid deltas, not raw terminal bytes | [artm-grid](crates/artm-grid/SPEC.md#adr-0005--transport-grid-deltas-not-raw-terminal-bytes) |
-| 0006 | Go through the `git` binary for worktrees | [artm-agent](crates/artm-agent/SPEC.md#adr-0006--go-through-the-git-binary) |
+| 0006 | Go through the `git` binary for worktrees | [artm-worktree](crates/artm-worktree/SPEC.md#adr-0006--go-through-the-git-binary) |
 | 0007 | Modal keybindings, not a prefix key | [artm-config](crates/artm-config/SPEC.md#adr-0007--modal-not-prefix-bound) |
-| 0009 | Track what we made; redirect, don't link | [artm-agent](crates/artm-agent/SPEC.md#adr-0009--track-what-we-made-report-the-rest-redirect-dont-link) |
-
-The decisions below were argued in the code and in these specs but carried no
-number; they are recorded here in this pass. Numbering resumes at 0010 because
-0001–0003 and 0008 are unassigned (see below) and must not be reused.
-
-| ADR | Decision | Where |
-|---|---|---|
+| 0009 | Track what we made; redirect, don't link | [artm-worktree](crates/artm-worktree/SPEC.md#adr-0009--track-what-we-made-report-the-rest-redirect-dont-link) |
 | 0010 | Two processes: a daemon that outlives its clients | [artmd § Scope](crates/artmd/SPEC.md#scope) |
-| 0011 | Single-threaded `epoll`; no async runtime, no locking | [artmd § The event loop](crates/artmd/SPEC.md#the-event-loop) |
+| 0011 | ~~Single-threaded `epoll`; no async runtime, no locking~~ | **Superseded by [ADR-0033](#adr-0033--tokios-current-thread-scheduler-with-a-localset)** |
 | 0012 | Child exit arrives as a `pidfd`, not as `SIGCHLD` | [artm-pty § Exit is an fd](crates/artm-pty/SPEC.md#exit-is-an-fd-not-a-signal) |
 | 0013 | Two diff stages: grid delta, then compositor diff | [artm-term § Two diff stages](crates/artm-term/SPEC.md#two-diff-stages-on-purpose) |
-| 0014 | Declarative harnesses; the escape hatch is a wrapper script | [artm-agent § Harnesses](crates/artm-agent/SPEC.md#1-harnesses) |
+| 0014 | ~~Declarative harnesses; the escape hatch is a wrapper script~~ | **Superseded by [ADR-0030](#adr-0030--artm-is-the-harness-not-a-driver-of-harnesses)** |
+| 0015 | ~~*Proposed*: handle signals without `signal-hook`~~ | **Resolved by [ADR-0034](#adr-0034--retire-the-zero-c-invariant-and-the-dependency-ceiling)** |
+| 0030 | artm is the harness, not a driver of harnesses | [below](#adr-0030--artm-is-the-harness-not-a-driver-of-harnesses) |
+| 0031 | Drop MCP brokering | [below](#adr-0031--drop-mcp-brokering) |
+| 0032 | Drop the cache layer | [below](#adr-0032--drop-the-cache-layer) |
+| 0033 | tokio's current-thread scheduler with a `LocalSet` | [below](#adr-0033--tokios-current-thread-scheduler-with-a-localset) |
+| 0034 | Retire the zero-C invariant and the dependency ceiling | [below](#adr-0034--retire-the-zero-c-invariant-and-the-dependency-ceiling) |
+| 0035 | Split `artm-agent` into five crates | [below](#adr-0035--split-artm-agent-into-five-crates) |
 
-### ADR-0015 — *proposed*: handle signals without `signal-hook`
+The six decisions below were made in commits `3a0867a` and `e4b8176` and lived
+only in those commit messages and a `Cargo.toml` comment until this pass.
+Numbering starts at **0030**, leaving 0016–0029 for the crate-local ADRs being
+written alongside this document, so that a number is never guessed twice.
 
-**Status: open.** This is the one decision in this document that is not yet
-made, and it is recorded rather than quietly resolved because it trades one
-stated invariant against one dependency.
+### ADR-0030 — artm is the harness, not a driver of harnesses
 
-**Problem.** `signal-hook` pulls `libc` into `artmd`'s normal dependency graph
-(`signal-hook → signal-hook-registry → errno → libc`), breaking the
-[zero-C invariant](#cross-cutting-rules) that the manifest, this document and
-artm-pty's spec all assert. Measured 2026-12-10.
+**Status: accepted** (commit `e4b8176`). Supersedes
+[ADR-0014](#decision-record).
 
-**What the daemon actually needs.** Very little: notice `SIGHUP`, `SIGTERM` and
-`SIGINT`, and write to the `eventfd`. There is no `SIGCHLD` handler, by
-[ADR-0012](#decision-record), so none of `signal-hook`'s async-signal-safety
-machinery is load-bearing here.
+**Decision.** artm calls a model provider itself, receives a structured turn
+decision, and runs the resulting command in a bash shell it framed. It no longer
+launches a third-party coding-agent CLI and watches it.
 
-**Options.**
+**Context.** The original design was a multiplexer *around* agents. A harness
+file described how to launch some vendor's CLI; artm spawned it on a pty, scraped
+the rendered screen tail, and matched regexes to guess what it was doing. Every
+hard problem in the project descended from that one stance. State was a guess, so
+it needed a confidence, a debounce window and a flap guard to keep two
+contradicting rules from averaging into a plausible lie. MCP servers had to be
+brokered *into* a program artm did not control, which meant a render/deliver
+matrix per vendor. The product's central promise — telling you a run is waiting
+for you — rested on a regex.
 
-1. **Drop `signal-hook`; use `rustix` directly** — a `signalfd` registered with
-   `epoll` fits the loop's existing shape exactly and needs no handler at all.
-   Keeps the invariant, removes 3 packages, costs a little code.
-2. **Keep `signal-hook`; retract the invariant** — then "artm links no C" comes
-   out of the manifest, this document and artm-pty's spec, and the libc CI gate
-   is never written.
+**Why this is better, and not merely different.** The guessing was never a
+missing feature; it was the cost of not being the thing that dispatched the
+command. A harness that issued the command does not need to infer what the
+command did: it holds the turn decision, and it reads the exit status out of band.
+`AwaitingInput` stops being the output of a classifier and becomes a field.
+`crates/artm-core/src/task.rs` now opens "These are facts, not guesses", and
+3,200 lines of inference machinery were deleted rather than improved.
 
-**Recommendation: option 1.** The invariant is advertised in three places and is
-part of why `rustix` was chosen over `nix` throughout; spending it on a
-convenience the daemon barely uses is the worse trade. `artmd` does not yet use
-`signal-hook` at all, so the cost of deciding now is zero.
+**What it costs.** artm can no longer front an agent CLI somebody else ships, and
+that was a real selling point: it worked with whatever you already used. artm now
+has opinions about the model call, the shell and the sandbox, and must be good at
+all three. It also buys a TLS and async dependency stack and spends two stated
+invariants to do it — see [ADR-0033](#adr-0033--tokios-current-thread-scheduler-with-a-localset)
+and [ADR-0034](#adr-0034--retire-the-zero-c-invariant-and-the-dependency-ceiling).
+
+**What survives.** Everything that was never about guessing: the pty layer, the
+grid, the protocol, the session and layout model, the worktree lifecycle and its
+removal rails, and the taste behind the retired invariants.
+
+**Consequences for the shell.** Being the harness means framing bash well enough
+that a turn is observable. `artm-shell` does that with three channels: nonce-signed
+OSC 133 marks in band, exit status and cwd out of band over a control FIFO, and
+the model's text from a parallel capture. Command text never crosses the pty — it
+is written to a file and sourced by one short fixed line, because a canonical-mode
+terminal line caps at 4,096 bytes and an unclosed quote typed at a prompt wedges
+the shell forever. Where the channels disagree, the turn reports the disagreement.
+
+### ADR-0031 — drop MCP brokering
+
+**Status: accepted** (commit `e4b8176`).
+
+**Decision.** artm does not broker MCP servers. `mcp.rs`, the render/deliver
+injection primitives, the shared-server pooling and the `artm mcp-shim` relay are
+deleted.
+
+**Why.** MCP brokering existed to solve a problem that only exists when you are
+*not* the harness. artm held one registry of servers and had to get it into
+somebody else's agent process, which no two vendors accept the same way — hence
+splitting injection into render and deliver so a new CLI was a TOML file rather
+than a code change. That was a good design for the problem. Under
+[ADR-0030](#adr-0030--artm-is-the-harness-not-a-driver-of-harnesses) the problem
+is gone: artm makes the model call, so tools are artm's own concern, passed
+in-process to the provider rather than injected into a child.
+
+**What this gives up.** Tool use via MCP servers is not merely deferred; the
+mechanism is gone, and the agent's only tool today is bash. Re-adding MCP would be
+a new decision, made as a client of the protocol rather than as a broker of other
+people's clients — a much smaller surface, and worth a fresh ADR when a second
+tool is wanted.
+
+**Corollary.** The claim that the no-async-runtime rule was *why* the shim was a
+plain JSON-RPC relay dies with it. `crates/artm/SPEC.md` still documents the
+shim; removing that is the client pass's job.
+
+### ADR-0032 — drop the cache layer
+
+**Status: accepted** (commit `e4b8176`).
+
+**Decision.** artm does not manage shared tool caches. `cache.rs`, the
+managed/observed/reported tier model, the eleven collection rails, the trash and
+TTL sweep, and the share strategies are deleted.
+
+**Why.** The cache layer was the weakest-motivated part of the old design. It
+existed because running many agents in many worktrees duplicates package caches,
+and that is a real annoyance — but it is not the annoyance artm is for, and it
+made artm responsible for deleting other programs' data. The stance it adopted
+(track only what artm made, report everything else, share by redirection) was the
+right stance for a feature that should not have been in scope.
+
+**What is lost, and what is kept.** The collection rails were genuinely good code
+— eleven numbered rules, pure functions of observed state, 18 tests, "the reported
+tier is never collectable" as the rule the whole thing rested on. They are lost.
+What is kept is the *shape*: the `check_collectable` pattern is what
+[`check_removable`](crates/artm-worktree/SPEC.md#worktree-removal-rails) still
+uses, and it is the pattern the sandbox should use for deciding what a
+model-dispatched command may reach.
+
+**Known residue.** `artm-config` still carries the cache schema — `CacheConfig`,
+`ShareStrategy`, `allow_unsafe_share` and the warning when an unsafe strategy is
+requested — parsed and validated for a consumer that no longer exists, with
+tests pinning it down. That is a defect of this decision, not of the config
+crate, and `crates/artm-config/SPEC.md` still has a *Harness, MCP and cache
+schemas* section describing all three deleted subjects.
+
+### ADR-0033 — tokio's current-thread scheduler with a `LocalSet`
+
+**Status: accepted** (commit `e4b8176`). Supersedes
+[ADR-0011](#decision-record).
+
+**Decision.** `artmd` runs tokio's **current-thread** scheduler and spawns its
+tasks onto a `LocalSet` with `spawn_local`.
+
+**What ADR-0011 said, and what was right about it.** ADR-0011 was "single-threaded
+`epoll`; no async runtime, no locking". Its substance was the third clause. One
+thread owning all mutable state is what lets every crate below artmd hold its
+state behind `&mut self` with no `Mutex`, no `Arc`, and no lock-ordering rules —
+and a terminal multiplexer is exactly the workload where that pays, because
+per-pane work is small and the shared state is a graph of sessions, windows and
+panes that is miserable to shard.
+
+**Why it had to change.** A run now makes an HTTPS call to a model provider.
+`reqwest` is an async client over `hyper` and `rustls`; it is not something a
+hand-written `epoll` loop drives. Writing a blocking provider call would stall
+every other pane and every connected client, which is the exact failure the
+non-blocking rule exists to prevent.
+
+**Why the current-thread scheduler specifically.** The multi-threaded scheduler
+would force `Send + 'static` on every spawned task, and therefore a mutex around
+session state — buying parallelism the per-pane work does not need, at the price
+of the one invariant that makes the crates below simple. `spawn_local` keeps tasks
+`!Send`, so the no-locking invariant is preserved *by the type system* rather than
+by discipline. `tokio` is also declared with `default-features = false` and an
+explicit feature list, so the multi-threaded scheduler is not even compiled in.
+
+**What is given up.** CPU-bound work — terminal emulation on a very busy pane —
+cannot be moved off the loop without `spawn_blocking` and an explicit handoff, and
+one slow synchronous section blocks everything. That was already true under
+ADR-0011; the runtime does not make it worse, and `catch_unwind` around per-client
+and per-pane work still bounds the damage from a single bug.
+
+**Cost.** `tokio` pulls `mio`, `socket2` and `signal-hook-registry`, and the last
+of those is what finally pulled `libc` into the graph by a route
+[ADR-0015](#decision-record) never considered — see
+[ADR-0034](#adr-0034--retire-the-zero-c-invariant-and-the-dependency-ceiling).
+
+### ADR-0034 — retire the zero-C invariant and the dependency ceiling
+
+**Status: accepted** (commit `e4b8176`). Resolves
+[ADR-0015](#decision-record).
+
+**Decision.** The zero-C invariant, the libc CI gate it implied, and the numeric
+dependency ceiling (16 direct, 59 lock packages) are all retired. `reqwest` with
+`rustls-tls` is adopted as the HTTP client.
+
+**How this resolves ADR-0015.** ADR-0015 was the one open decision in this
+document. It framed the problem as `signal-hook` versus the zero-C invariant and
+recommended **option 1**: drop `signal-hook`, use a `rustix` `signalfd` registered
+with the existing `epoll` loop, keep the invariant, remove three packages. That
+recommendation was correct on the facts it had, and is now moot on both sides.
+
+What happened is **option 2 — retract the invariant — by a route the ADR did not
+anticipate**. It is worth recording why the recommendation did not survive,
+because the failure mode is instructive:
+
+1. ADR-0015 assumed `signal-hook` was a *convenience* artmd barely used, so
+   dropping it was nearly free. It is now reached through `tokio`, as
+   `tokio → signal-hook-registry → errno → libc`. There is no direct dependency
+   to drop, and no `rustix` substitution available: the only way out would be to
+   drop tokio, which [ADR-0033](#adr-0033--tokios-current-thread-scheduler-with-a-localset)
+   needs.
+2. It assumed the signal path was the *only* breach. Talking to a model provider
+   means TLS, and `reqwest → hyper-rustls → rustls → ring → getrandom → libc` is
+   a second, entirely independent route — plus `mio`, `socket2`, `h2`,
+   `hyper-util` and `tokio-util`. Even a perfect signalfd would have left the
+   invariant broken.
+3. It assumed deciding early was free, "because `artmd` does not yet use
+   `signal-hook` at all". That was true and still missed the point: the cost of
+   the decision was never the code, it was that one unmeasured dependency edge
+   had made a three-places-advertised invariant false already.
+
+**Why TLS was not negotiable.** A hand-rolled syscall layer does not replace a
+TLS stack. The alternatives were to shell out to `curl` (an external binary on
+the hot path of every turn, with no streaming and no typed errors), to implement
+TLS (not a thing a multiplexer does), or to talk to providers over plaintext (not
+a thing anything does). `rustls` was chosen over OpenSSL because it is pure Rust
+apart from `ring`'s assembly, which is the nearest thing to the old invariant that
+survives, and `reqwest` is declared `default-features = false` with
+`rustls-tls` so no system TLS is linked.
+
+**Why the numeric ceiling went with it.** 16 and 59 were measured against a
+workspace with no HTTP client and no runtime. Today's figures are 17 direct and
+179 third-party lock packages. A ceiling that must be multiplied by three is not
+a ceiling; keeping it as a number would have meant either a permanently red gate
+or a number re-raised on each merge, and both teach reviewers to ignore it.
+
+**What survives, and must survive.** The taste. Nothing enters
+`[workspace.dependencies]` to save an afternoon; every version is pinned and
+verified; `rustix` is still how artm makes its own syscalls, so the pure-Rust
+`linux_raw` backend still covers every line artm wrote;
+[ADR-0006](crates/artm-worktree/SPEC.md#adr-0006--go-through-the-git-binary) still
+shells out to `git` rather than adding a git library, and that argument never
+depended on the count. What is lost is the ability to state the discipline as a
+number a CI job can check without judgement, which is a real loss and the reason
+this ADR exists rather than a quiet deletion.
+
+**Consequence.** `cargo tree -i libc` is no longer a gate. The duplicate-version
+gate becomes more valuable in its place, and it now names five crates instead of
+two.
+
+### ADR-0035 — split `artm-agent` into five crates
+
+**Status: accepted** (commit `e4b8176`).
+
+**Decision.** `artm-agent` is dissolved. What survives becomes `artm-worktree`;
+four new crates take the responsibilities the pivot created: `artm-shell`,
+`artm-provider`, `artm-run` and `artm-sandbox`.
+
+**Why not one crate.** `artm-agent` was "the agentic domain", and that was a name
+for a bag rather than a boundary: harnesses, state detection, MCP, worktrees and
+caches shared a crate because they shared an adjective. Each of the new crates has
+a dependency signature that argues for its own boundary, which is the test that
+matters:
+
+- **`artm-worktree`** — `artm-core`, `serde`, `tracing`. Pure decisions plus
+  `git` subprocesses. It must not gain tokio, and keeping it separate is what
+  guarantees that.
+- **`artm-shell`** — `artm-core`, `artm-grid`, `artm-pty`, `rustix`. The bash
+  turn harness. Its decision logic is deliberately **synchronous**: a state
+  machine over byte slices plus the `PtySupervisor` seam, no timers and no I/O of
+  its own, with the async driver a thin wrapper. That is what lets the transcript
+  tests run with no runtime at all and keeps the runtime choice reversible.
+- **`artm-provider`** — `reqwest`, `tokio`. The only crate that talks to the
+  network, and the only one that needs TLS. Confining the dependency stack from
+  [ADR-0034](#adr-0034--retire-the-zero-c-invariant-and-the-dependency-ceiling)
+  to one leaf is most of the point of the split.
+- **`artm-run`** — the turn loop, depending on provider, shell, sandbox and
+  worktree and on none of the terminal stack. It is where "artm is the harness"
+  actually lives.
+- **`artm-sandbox`** — bubblewrap isolation around a run and its commands. A
+  separate crate because the isolation boundary must be reviewable on its own
+  terms, not read out of the loop that happens to call it.
+
+**Status, measured at commit `6502acb`.** `artm-worktree` and `artm-shell` are
+implemented and tested (51 and 126 tests, plus 7 `#[ignore]`d real-bash tests).
+`artm-provider`, `artm-run` and `artm-sandbox` are each a single
+`//! placeholder` line with their dependency sets declared. The split is
+therefore a claim about structure that three of the five crates have not yet
+earned, and saying so is the honest version.
+
+**Also from commit `3a0867a`, in support.** `artm-core` gained
+`Error::Subprocess { program, status, stderr }`, because artm shells out to `git`
+and `bwrap` by design and folding those into `Error::Io` throws away the stderr
+that says what broke. `artm-pty`'s `PtySupervisor` gained three methods the shell
+harness needs — see the note on
+[ADR-0012](#does-adr-0012-still-hold) below.
+
+### Does ADR-0012 still hold?
+
+**Yes, and its reasoning now covers more ground than when it was written.**
+
+ADR-0012 said child exit arrives as a `pidfd`, not as `SIGCHLD`: every child gets
+a `pidfd` registered with the loop, so artm installs no `SIGCHLD` handler and
+inherits none of the async-signal-safety problems that come with one. A reaper
+that must be careful about what it may call is replaced by an ordinary readable
+fd.
+
+Commit `3a0867a` added three methods to `PtySupervisor`, and all three extend that
+argument rather than straining it:
+
+- **`watch_pid`** generalises the ADR from "the child artm spawned" to "any
+  process artm must wait on", which is what a backgrounded job in the agent's
+  shell is. A detached job becomes an ordinary readable descriptor on the same
+  loop, by the same mechanism, with no second waiting strategy. The
+  implementation also records the one case where the mechanism is unavailable —
+  `pidfd_open` failing inside a PID namespace — as `Error::Unsupported` naming
+  the pid, because "the job is real but invisible from here" must make the caller
+  fall back rather than conclude the job died.
+- **`foreground_pgrp`** reads `tcgetpgrp` on the controller side, which answers
+  "is a command running, or is the shell at a prompt?" **without trusting the
+  byte stream**. That is the same instinct as the ADR: prefer a kernel fact over
+  an inference. It is the strongest single argument that the pivot and ADR-0012
+  agree with each other.
+- **`signal_pgrp`** interrupts a command without killing the shell that holds
+  every turn's accumulated state — a distinction that only exists because a run
+  now has one long-lived shell. It proves the handle is live before signalling, so
+  a recycled slot cannot let a stale pgid be signalled through a new pane.
+
+Signals are therefore still *sent*, and still not *handled* for child exit. What
+has grown is the set of things artm learns from a descriptor rather than from a
+handler or from the screen. The ADR's text in
+[artm-pty's spec](crates/artm-pty/SPEC.md#exit-is-an-fd-not-a-signal) is accurate
+as written; extending it to say so explicitly is the pty pass's job.
 
 ## Open decisions at workspace level
 
 Per-component gaps live in each crate's `SPEC.md`, under *Open decisions*. These
 span the workspace:
 
-- **[ADR-0015](#adr-0015--proposed-handle-signals-without-signal-hook)** —
-  `signal-hook` versus the zero-C invariant. Blocking the libc CI gate.
-- **Duplicate lock versions.** `syn` 2.0.119 + 3.0.10 and `embedded-io` 0.4.0 +
-  0.6.1. Both come from transitive macro and serialisation crates, so resolving
-  them means bumping or dropping a direct dependency, not editing the lock.
-- **No CI exists**, while `Cargo.toml` claims it enforces two of the gates
-  above. Either the workflow lands or the comment stops asserting it.
+- **Four crates have no specification.** `artm-shell` is implemented and tested
+  with no `SPEC.md` or `README.md` beside it, and `artm-provider`, `artm-run` and
+  `artm-sandbox` have neither document and no code. This project's documentation
+  convention is part of the product, so this is the largest documentation defect
+  in the tree after the one this pass fixed.
+- **Duplicate lock versions, now five.** `base64` 0.22.1 + 0.23.1, `embedded-io`
+  0.4.0 + 0.6.1, `getrandom` 0.2.17 + 0.4.4, `syn` 2.0.119 + 3.0.10, and
+  `windows-sys` 0.52.0 + 0.61.2. All arrive through transitive macro,
+  serialisation and TLS crates, so resolving them means bumping or dropping a
+  direct dependency, not editing the lock. Three of the five are new with the TLS
+  stack.
+- **Seven markdown links still point into the deleted `crates/artm-agent/`**,
+  in the specs for artm-grid, artm-pty, artmd (two), artm-config, artm-session
+  and artm. Each crate's own pass owns its file.
+- **`cargo clippy --workspace --all-targets` is not clean** — 50 warnings under
+  the workspace lint set, none of them in artm-term. Most are mechanical
+  (`collapsible_if`, infallible `From` casts), but `cast_possible_truncation`
+  fires three times and those are the ones the workspace lint set exists for.
+- **`cargo doc` has two unresolved intra-doc links**, in
+  `crates/artm-worktree/src/lib.rs` (`Origin`, which needs a module path) and in
+  artm-shell (`Self::feed`).
+- **No CI exists.** The `Cargo.toml` comment that used to claim it enforced a
+  dependency ceiling and a libc ban has been corrected, and both of those gates
+  are now retired, so what CI owes is the list in
+  [What CI must enforce](#what-ci-must-enforce).
 - **No licence files**, while the manifest declares `MIT OR Apache-2.0`.
+- **artm-term's suite is unverified**, and the fix for the mechanism that killed
+  two sessions is unconfirmed. A human must run it once in a throwaway terminal.
+- **The root `Cargo.toml` lint comment is stale**: it still says "artm-term is
+  allowed unsafe for the panic-hook tty restore path", which commit `6502acb`
+  undid. So is `crates/artm-pty/SPEC.md`, which asserts the zero-C rule as live
+  and refers to "the two crates that relax `unsafe_code`", and
+  `crates/artm-term/SPEC.md`, which says the crate relaxes the lint.
 - **ADR-0001–0003 and ADR-0008 are cited by no code in the tree.** The numbering
   implies they were planned; their subjects are not recoverable from what
   exists, so they are **unassigned** rather than lost. Do not reuse the numbers.
   If a future decision wants one of those slots, it takes the next free number
-  instead.
+  instead. ADR-0016–0029 are reserved for the crate-local decision records being
+  written alongside this pass.
 
 ## Where the original spec files went
 
 The code used to cite a `docs/spec/` tree that was never written. Those subjects
-now live with their components:
+now live with their components, or no longer exist:
 
 | Was | Now |
 |---|---|
-| `10-harness.md` | [artm-agent § Harnesses](crates/artm-agent/SPEC.md#1-harnesses) |
-| `12-state-detection.md` | [artm-agent § State detection](crates/artm-agent/SPEC.md#2-state-detection) |
-| `13-worktrees.md` | [artm-agent § Worktrees](crates/artm-agent/SPEC.md#4-worktrees) |
-| `14-cache.md` | [artm-agent § Caches](crates/artm-agent/SPEC.md#5-caches) |
+| `10-harness.md` | **Gone.** Declarative harnesses were killed by [ADR-0030](#adr-0030--artm-is-the-harness-not-a-driver-of-harnesses); artm *is* the harness. The shell half of the subject is `crates/artm-shell`, whose spec is owed |
+| `12-state-detection.md` | **Gone.** There is no classifier. `TaskState` is a fact: [artm-core § Task state](crates/artm-core/SPEC.md#task-state) |
+| `13-worktrees.md` | [artm-worktree § Worktrees](crates/artm-worktree/SPEC.md#worktrees) |
+| `14-cache.md` | **Gone**, with the crate: [ADR-0032](#adr-0032--drop-the-cache-layer) |
 | `20-wire-protocol.md` | [artm-proto/SPEC.md](crates/artm-proto/SPEC.md) |
 | `21-terminal-model.md` | [artm-grid/SPEC.md](crates/artm-grid/SPEC.md) |
 | `22-keymap.md` | [artm-config § ADR-0007](crates/artm-config/SPEC.md#adr-0007--modal-not-prefix-bound) |

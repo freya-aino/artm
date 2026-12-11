@@ -264,7 +264,6 @@ impl AgentShell {
         self.cwd.as_deref()
     }
 
-    #[must_use]
     pub fn jobs(&self) -> impl Iterator<Item = &DetachedJob> {
         self.jobs.iter()
     }
@@ -530,11 +529,11 @@ impl AgentShell {
 
                 // A turn whose end record never came, but whose shell is back at
                 // a prompt, is over and artm cannot say how.
-                if let Some(t) = self.active.as_ref() {
-                    if t.saw_start_mark || t.mark_exit.is_some() {
-                        let reason = "the shell returned to a prompt without an end record".into();
-                        self.finish_turn(None, false, Some(reason), now);
-                    }
+                if let Some(t) = self.active.as_ref()
+                    && (t.saw_start_mark || t.mark_exit.is_some())
+                {
+                    let reason = "the shell returned to a prompt without an end record".into();
+                    self.finish_turn(None, false, Some(reason), now);
                 }
             }
             Record::Began { seq, actor, command } => {
@@ -576,12 +575,12 @@ impl AgentShell {
 
     /// A detached job exited, as reported by the driver's pidfd.
     pub fn on_job_exit(&mut self, job: JobId, st: ExitStatus, _now: Instant) -> Vec<ShellEvent> {
-        if let Some(j) = self.jobs.iter_mut().find(|j| j.id == job) {
-            if j.is_live() {
-                j.state = JobState::Done(JobOutcome::Finished(st));
-                self.events
-                    .push_back(ShellEvent::JobFinished(job, JobOutcome::Finished(st)));
-            }
+        if let Some(j) = self.jobs.iter_mut().find(|j| j.id == job)
+            && j.is_live()
+        {
+            j.state = JobState::Done(JobOutcome::Finished(st));
+            self.events
+                .push_back(ShellEvent::JobFinished(job, JobOutcome::Finished(st)));
         }
         self.take_events()
     }
@@ -599,10 +598,10 @@ impl AgentShell {
         if let Some(t) = self.active.as_ref() {
             if let Some(at) = t.interrupt_at {
                 take(at);
-            } else if let Some(d) = t.async_after {
-                if !t.detaching {
-                    take(t.started + d);
-                }
+            } else if let Some(d) = t.async_after
+                && !t.detaching
+            {
+                take(t.started + d);
             }
             if !t.stdin_reported {
                 take(t.last_output + self.plan.config.stdin_grace);
@@ -782,13 +781,14 @@ impl AgentShell {
         // Cross-check the two channels. Disagreement is reported, never
         // averaged: an exit status artm is unsure of is worse than one it admits
         // it could not read.
-        if let (Some(mark), Some(ctl)) = (t.mark_exit, ctl_exit) {
-            if mark != ctl && !stopped {
-                lost = Some(format!(
-                    "the in-band mark reported exit {mark} and the control channel \
-                     reported exit {ctl}"
-                ));
-            }
+        if let (Some(mark), Some(ctl)) = (t.mark_exit, ctl_exit)
+            && mark != ctl
+            && !stopped
+        {
+            lost = Some(format!(
+                "the in-band mark reported exit {mark} and the control channel \
+                 reported exit {ctl}"
+            ));
         }
         if !t.saw_start_mark && ctl_exit.is_some() {
             self.degrade("a turn completed with no in-band marks at all".into());

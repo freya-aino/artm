@@ -127,7 +127,7 @@ fn group(n: u64) -> String {
     for (i, c) in s.chars().enumerate() {
         // Group from the right: a separator goes before every position whose
         // distance to the end is a multiple of three.
-        if i > 0 && (len - i) % 3 == 0 {
+        if i > 0 && (len - i).is_multiple_of(3) {
             out.push('_');
         }
         out.push(c);

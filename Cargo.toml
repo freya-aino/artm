@@ -57,9 +57,14 @@ reqwest = { version = "0.12.28", default-features = false, features = ["json", "
 [workspace.lints.rust]
 # The zero-C invariant is retired, but the unsafe discipline is not. artm still
 # makes its own Linux syscalls through rustix's pure-Rust linux_raw backend, and
-# the ONLY substantive unsafe in the project is the pre_exec closure in
-# artm-pty. artm-term is allowed unsafe for the panic-hook tty restore path.
-# Everything else is forbidden, not merely discouraged.
+# the project contains EXACTLY ONE unsafe block: the pre_exec closure in
+# crates/artm-pty/src/spawn.rs. Exactly one crate relaxes this lint, artm-pty,
+# and even there it is confined to that one file. artm-term used to be the
+# second: `6502acb` removed its panic-hook relaxation once the hook stopped
+# naming a raw descriptor, and the crate now re-states `forbid` locally with the
+# argument for why. scripts/check-unsafe.sh enforces both numbers -- one crate,
+# one file -- so loosening them costs a conversation rather than a line nobody
+# reads. Everything else is forbidden, not merely discouraged.
 unsafe_code = "forbid"
 missing_debug_implementations = "warn"
 unreachable_pub = "warn"

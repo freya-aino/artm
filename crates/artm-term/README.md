@@ -23,10 +23,17 @@ declares `artm-proto` and uses nothing from it. The design is in
 | `render` | `RenderOp`, `RenderBackend`, `TermCaps`, `NullBackend` | 3 |
 | `ansi` | `AnsiBackend` — ops to bytes | 14 |
 
-68 tests. Of the 62 that existed before, 53 were observed passing, including all
-8 `tty` tests; the run was killed before the remaining 9 (all in `compositor`)
-reported. **The suite is therefore unverified as a whole** — see the warning
-above and [the audit below](#the-killed-test-runs-what-the-source-says).
+68 tests, measured rather than remembered: `grep -c '#\[test\]'` over `src/`
+gives 14 + 21 + 16 + 3 + 14, which is what the table above sums to. The 62 that
+appear in `AGENT.md`, `scripts/test.sh` and the CI comments are the count as it
+stood *before* Group A's tty rework added six; those are history and are correct
+as history, not a disagreement with this table.
+
+Of those 62, 53 were observed passing, including all 8 `tty` tests that existed
+then; the run was killed before the remaining 9 (all in `compositor`) reported.
+**The suite is therefore unverified as a whole**, and the six tty tests added
+since have never been executed at all — see the warning above and
+[the audit below](#the-killed-test-runs-what-the-source-says).
 
 ## What the tests pin down
 
@@ -196,8 +203,14 @@ the hard rule in [AGENT.md](../../AGENT.md) stands unchanged.
 - `render.rs` ships a `smallvec_shim` placeholder (`type SmallVec<T> = Vec<T>`)
   while `smallvec` is already a dependency.
 - `unicode-width` and `tracing` are declared and unused.
-- The `Cargo.toml` lint comment cites `src/spawn.rs`, which is in artm-pty, not
-  here. It also still relaxes `unsafe_code` to `allow`, which this crate no
-  longer needs: there is no `unsafe` left in `src/`. Tightening it is a
-  workspace-lint decision rather than a local one, so it is left alone and noted
-  here.
+- `unsafe_code` is **no longer relaxed here**: `6502acb` set it back to the
+  workspace-wide `forbid` once Group A removed the crate's last `unsafe`, and
+  `[lints.rust]` in `Cargo.toml` now re-states `forbid` with the argument for
+  why the relaxation is not needed. Earlier copies of this section claimed the
+  crate still allowed `unsafe` and that the lint comment cited artm-pty's
+  `src/spawn.rs`; neither is true at this commit, and
+  `scripts/check-unsafe.sh` is the gate that would notice if it stopped being
+  true — it expects exactly one crate relaxing the lint (artm-pty) and exactly
+  one file containing an `unsafe` construct (`crates/artm-pty/src/spawn.rs`).
+  Note that the gate counts a locally re-stated `forbid` as *not* a relaxation,
+  which is precisely the case this crate is.

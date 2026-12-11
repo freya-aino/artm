@@ -34,8 +34,8 @@ daemon's event loop decodes on every wakeup. Alongside them:
   `display_is_short_and_typeable_debug_shows_generation`,
   `serde_is_transparent`.
 - Task state: `default_state_is_unknown_not_a_guess`,
-  `only_failed_and_killed_are_terminal` (`Finished` is not — a REPL harness can
-  resume), `confidence_orders_from_low_to_certain`.
+  `only_failed_and_killed_are_terminal` (`Finished` is not — answering a
+  finished run puts it back to work), `confidence_orders_from_low_to_certain`.
 - Tokens: `unknown_kind_decodes_to_none_rather_than_panicking`.
 
 ## Known gaps

@@ -39,8 +39,11 @@ pub enum TaskState {
     Failed,
     /// Killed by artm or by a signal.
     Killed,
-    /// Cannot be determined — no rule matched, or the rules are contradicting
-    /// each other (see flap detection).
+    /// Cannot be determined, for the one case that can still produce it: a
+    /// shell whose framing broke, which `artm-proto` reports as
+    /// `Reason::FramingLost`. This is not "no rule matched" and not
+    /// "the rules disagreed" — there are no rules to match or disagree. It is
+    /// artm declining to assert a fact it no longer has a channel for.
     #[default]
     Unknown,
 }
@@ -124,11 +127,14 @@ impl std::str::FromStr for TaskState {
     }
 }
 
-/// How much to trust a classification.
+/// How directly a reported fact was observed.
 ///
-/// Carried alongside every inferred state so consumers can choose: a status bar
-/// shows a low-confidence guess, while a desktop notification does not fire on
-/// one.
+/// Not the confidence of a classification: nothing classifies anything any more.
+/// What varies is how far a report sits from the thing it describes — an exit
+/// status read out of band is the thing itself, a turn's text recovered from a
+/// rendered screen is a reading of it. Carried alongside every reported state so
+/// consumers can choose: a status bar shows `Low` and says so, while a desktop
+/// notification does not fire on it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Confidence {
@@ -211,8 +217,8 @@ mod tests {
         assert!(!TaskState::Idle.is_busy());
     }
 
-    /// Finished is deliberately not terminal: a REPL harness can be soft-finished
-    /// by a regex and then resume.
+    /// Finished is deliberately not terminal: a finished run can be resumed,
+    /// because answering it puts it back to work.
     #[test]
     fn only_failed_and_killed_are_terminal() {
         assert!(TaskState::Failed.is_terminal());

@@ -11,8 +11,13 @@ keywords = ["pty", "tty", "terminal", "process"]
 categories = ["os::unix-apis", "os::linux-apis"]
 
 [lints.rust]
-# Relaxed from the workspace-wide `forbid`; see src/spawn.rs (pre_exec) and
-# src/tty.rs (panic-hook restore). Both are audited and unit-covered.
+# Relaxed from the workspace-wide `forbid` for exactly one block: the pre_exec
+# closure in src/spawn.rs, which is now the only `unsafe` construct in the whole
+# workspace. It is audited and unit-covered. An earlier version of this comment
+# also cited src/tty.rs as a second site; that file is artm-term's and this
+# crate has never had one, so the citation was boilerplate shared between the
+# two crates that used to relax this lint. artm-term no longer does.
+# scripts/check-unsafe.sh pins both numbers at one.
 unsafe_code = "allow"
 missing_debug_implementations = "warn"
 unreachable_pub = "warn"

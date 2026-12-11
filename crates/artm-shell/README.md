@@ -285,6 +285,3 @@ preference to a test that defines the gap out of existence.
 - **Unbounded in one place: `AgentShell::jobs` grows.** Finished jobs are kept
   for the roster and never evicted. Over a long run that is a slow leak of a few
   hundred bytes per detached job.
-- **`cargo check --workspace --all-targets` does not pass**, because
-  `artm-term`'s targets do not compile. Nothing in this crate depends on that,
-  and `cargo check --workspace` does pass.

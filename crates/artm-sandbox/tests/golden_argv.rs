@@ -48,10 +48,7 @@ fn profile() -> SandboxProfile {
 
 /// One argument per line, which is how a diff stays readable.
 fn lines(profile: &SandboxProfile, env: &Environment) -> String {
-    build_argv(profile, env)
-        .iter()
-        .map(|a| format!("{}\n", a.to_string_lossy()))
-        .collect()
+    build_argv(profile, env).iter().map(|a| format!("{}\n", a.to_string_lossy())).collect()
 }
 
 fn pin(actual: &str, expected: &str) {

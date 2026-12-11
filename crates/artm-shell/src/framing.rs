@@ -242,7 +242,9 @@ pub fn render_rc(p: &RcParams<'_>) -> String {
     s.push_str("  exec {__ARTM_CTL}>\"$__ARTM_CTL_PATH\" && __ARTM_READY=1\n");
     s.push_str("fi\n\n");
 
-    s.push_str("__artm_ctl() { [[ -n ${__ARTM_READY:-} ]] && printf '%s\\n' \"$*\" >&\"$__ARTM_CTL\"; }\n");
+    s.push_str(
+        "__artm_ctl() { [[ -n ${__ARTM_READY:-} ]] && printf '%s\\n' \"$*\" >&\"$__ARTM_CTL\"; }\n",
+    );
     s.push_str("__artm_mark() { printf '\\033]133;%s\\007' \"$1\"; }\n\n");
 
     // A cheap fingerprint of the exported environment. The point is to tell the
@@ -290,7 +292,9 @@ pub fn render_rc(p: &RcParams<'_>) -> String {
 
     s.push_str("__artm_prompt() {\n");
     s.push_str("  local __e=$?\n");
-    s.push_str("  __artm_ctl \"A ${__ARTM_SEQ:-0} ${__ARTM_ACTOR:-human} ${PWD@Q} $(__artm_envhash)\"\n");
+    s.push_str(
+        "  __artm_ctl \"A ${__ARTM_SEQ:-0} ${__ARTM_ACTOR:-human} ${PWD@Q} $(__artm_envhash)\"\n",
+    );
     s.push_str("  return $__e\n");
     s.push_str("}\n");
     // An array element, not a string: a user's PROMPT_COMMAND must keep working,
@@ -469,10 +473,7 @@ mod tests {
         let ours = rc.find("__artm_turn()").expect("integration is installed");
         let ps1 = rc.find("PS1=").expect("PS1 is set");
         assert!(user < ours, "the user's rc must run before ours");
-        assert!(
-            user < ps1,
-            "our PS1 must be set after theirs, or starship wins the race"
-        );
+        assert!(user < ps1, "our PS1 must be set after theirs, or starship wins the race");
     }
 
     #[test]

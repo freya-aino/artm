@@ -110,7 +110,9 @@ impl Verdict {
                 path.display(),
                 path.display()
             ),
-            Self::Trusted => format!("project config {} is trusted (no command execution)", path.display()),
+            Self::Trusted => {
+                format!("project config {} is trusted (no command execution)", path.display())
+            }
             Self::TrustedExec => format!("project config {} is trusted with exec", path.display()),
         }
     }

@@ -127,10 +127,7 @@ impl ClientTable {
 
     /// The clients attached to one session.
     pub fn attached_to(&self, session: SessionId) -> impl Iterator<Item = ClientId> + '_ {
-        self.inner
-            .iter()
-            .filter(move |(_, c)| c.attached == Some(session))
-            .map(|(id, _)| id)
+        self.inner.iter().filter(move |(_, c)| c.attached == Some(session)).map(|(id, _)| id)
     }
 
     /// How many clients are attached to one session.
@@ -214,5 +211,4 @@ mod tests {
         assert!(!s.coalesce_elapsed(100));
         assert!(s.coalesce_elapsed(150));
     }
-
 }

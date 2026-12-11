@@ -172,7 +172,8 @@ impl LayoutTree {
                 let w = children[i].weight.max(2);
                 let half = w / 2;
                 children[i].weight = w - half;
-                children.insert(i + 1, Child { tree: Self::Leaf(new), weight: half.max(MIN_WEIGHT) });
+                children
+                    .insert(i + 1, Child { tree: Self::Leaf(new), weight: half.max(MIN_WEIGHT) });
                 return true;
             }
             return children.iter_mut().any(|c| c.tree.split(target, axis, new));
@@ -254,7 +255,8 @@ impl LayoutTree {
                             inner.iter().map(|c| u32::from(c.weight.max(MIN_WEIGHT))).sum();
                         for ic in inner {
                             // Rescale so the subtree keeps its overall share.
-                            let scaled = u32::from(child.weight) * u32::from(ic.weight.max(MIN_WEIGHT))
+                            let scaled = u32::from(child.weight)
+                                * u32::from(ic.weight.max(MIN_WEIGHT))
                                 / inner_total.max(1);
                             flat.push(Child {
                                 tree: ic.tree,
@@ -456,7 +458,10 @@ mod tests {
         // Inside the area.
         for &(p, r) in &rects {
             assert!(
-                r.x >= area.x && r.y >= area.y && r.right() <= area.right() && r.bottom() <= area.bottom(),
+                r.x >= area.x
+                    && r.y >= area.y
+                    && r.right() <= area.right()
+                    && r.bottom() <= area.bottom(),
                 "pane {p} rect {r:?} escapes {area:?}"
             );
         }

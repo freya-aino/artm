@@ -268,12 +268,7 @@ impl Capture {
         body.push_str(&String::from_utf8_lossy(&self.head));
 
         let elision = if elided_bytes > 0 || elided_lines > 0 {
-            let e = Elision {
-                bytes: elided_bytes,
-                lines: elided_lines,
-                log_path,
-                log_truncated,
-            };
+            let e = Elision { bytes: elided_bytes, lines: elided_lines, log_path, log_truncated };
             body.push_str(&e.marker());
             Some(e)
         } else {
@@ -473,7 +468,12 @@ mod tests {
     #[test]
     fn the_line_cap_bounds_output_even_when_the_byte_cap_would_not() {
         // Short lines: bytes stay well under budget, so only the line cap bites.
-        let b = Budget { head_bytes: 1 << 20, tail_bytes: 1 << 20, max_lines: 20, spill_bytes: 1 << 20 };
+        let b = Budget {
+            head_bytes: 1 << 20,
+            tail_bytes: 1 << 20,
+            max_lines: 20,
+            spill_bytes: 1 << 20,
+        };
         let mut c = Pipe::new(b);
         for _ in 0..500 {
             c.feed(b"x\n");

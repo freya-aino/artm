@@ -47,7 +47,10 @@ impl<T: Read + Write + fmt::Debug> Duplex for T {}
 /// — which is the whole reason the version is in the path. That makes the
 /// "missing" case ambiguous between *no daemon* and *a daemon speaking another
 /// major version*, and the error says both rather than guessing.
-pub fn connect(runtime_dir: &std::path::Path, name: &str) -> Result<std::os::unix::net::UnixStream> {
+pub fn connect(
+    runtime_dir: &std::path::Path,
+    name: &str,
+) -> Result<std::os::unix::net::UnixStream> {
     let path = artm_proto::socket_path(runtime_dir, name);
     match std::os::unix::net::UnixStream::connect(&path) {
         Ok(s) => Ok(s),
@@ -505,9 +508,7 @@ mod tests {
         let msgs = [
             DaemonMsg::Pong { token: 1 },
             DaemonMsg::Detached,
-            DaemonMsg::PaneBell {
-                pane: <artm_core::PaneId as artm_core::Key>::from_parts(4, 2),
-            },
+            DaemonMsg::PaneBell { pane: <artm_core::PaneId as artm_core::Key>::from_parts(4, 2) },
         ];
 
         // Take the wire image straight off a loopback rather than

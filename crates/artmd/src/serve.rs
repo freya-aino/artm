@@ -37,7 +37,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use artm_core::{ClientId, Error, Result};
-use artm_proto::{AnyCodec, ClientMsg, DaemonMsg, FlushState, Features, Negotiated, handshake};
+use artm_proto::{AnyCodec, ClientMsg, DaemonMsg, Features, FlushState, Negotiated, handshake};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{mpsc, oneshot};
 
@@ -113,9 +113,15 @@ enum Incoming {
         handle: Handle,
         id: oneshot::Sender<ClientId>,
     },
-    Request { client: ClientId, msg: ClientMsg },
+    Request {
+        client: ClientId,
+        msg: ClientMsg,
+    },
     /// The client went away, or its connection failed in a way that ends it.
-    Gone { client: Option<ClientId>, why: String },
+    Gone {
+        client: Option<ClientId>,
+        why: String,
+    },
 }
 
 /// Run the daemon until it is told to stop.
@@ -140,8 +146,8 @@ pub async fn serve(
         .map_err(Error::Io)?;
     let mut sigint = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())
         .map_err(Error::Io)?;
-    let mut sighup =
-        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()).map_err(Error::Io)?;
+    let mut sighup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())
+        .map_err(Error::Io)?;
 
     let frame = frame_interval(&daemon);
     let mut ticker = tokio::time::interval(frame);
@@ -295,9 +301,8 @@ const DRAIN_GRACE: Duration = Duration::from_millis(500);
 async fn drain_outbound(handles: &HashMap<ClientId, Handle>) {
     let deadline = tokio::time::Instant::now() + DRAIN_GRACE;
     while tokio::time::Instant::now() < deadline {
-        let queued = handles
-            .values()
-            .any(|h| h.tx.capacity() < OUTBOUND_FRAMES || h.queued.get() > 0);
+        let queued =
+            handles.values().any(|h| h.tx.capacity() < OUTBOUND_FRAMES || h.queued.get() > 0);
         if !queued {
             return;
         }
@@ -544,10 +549,8 @@ pub fn block_on_serve(
     cfg: ServeConfig,
     updates: mpsc::UnboundedReceiver<Update>,
 ) -> Result<()> {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(Error::Io)?;
+    let runtime =
+        tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(Error::Io)?;
     let local = tokio::task::LocalSet::new();
     local.block_on(&runtime, serve(daemon, lock, cfg, updates))
 }

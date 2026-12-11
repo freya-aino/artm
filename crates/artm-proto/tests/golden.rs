@@ -289,11 +289,8 @@ fn every_daemon_msg() -> Vec<DaemonMsg> {
 }
 
 fn every_run_action() -> Vec<RunAction> {
-    let all = vec![
-        RunAction::Interrupt,
-        RunAction::Kill,
-        RunAction::SetLabel { label: "l".to_owned() },
-    ];
+    let all =
+        vec![RunAction::Interrupt, RunAction::Kill, RunAction::SetLabel { label: "l".to_owned() }];
     for a in &all {
         match a {
             RunAction::Interrupt | RunAction::Kill | RunAction::SetLabel { .. } => {}
@@ -486,12 +483,7 @@ fn every_payload() -> Vec<Payload> {
         Payload::Run(RunEvent::Orphaned { run: run() }),
         Payload::WorktreeCreated { worktree: worktree(), path: "/p".to_owned(), branch: None },
         Payload::WorktreeRemoved { worktree: worktree(), path: "/p".to_owned() },
-        Payload::WorktreeStatusChanged {
-            worktree: worktree(),
-            dirty: true,
-            ahead: 1,
-            behind: 0,
-        },
+        Payload::WorktreeStatusChanged { worktree: worktree(), dirty: true, ahead: 1, behind: 0 },
         Payload::WorktreeStatusConflict { worktree: worktree(), detail: "d".to_owned() },
         Payload::Notify { urgency: Urgency::Low, title: "t".to_owned(), body: "b".to_owned() },
         Payload::SubscriberLagged { dropped: 1, resume_seq: 2 },
@@ -965,12 +957,8 @@ fn a_peer_that_did_not_negotiate_a_bit_is_never_sent_a_message_that_rides_it() {
     // And the floor: a peer that negotiated nothing at all still gets every
     // ungated message, because attaching must work against a peer that offers
     // nothing.
-    let bare =
-        Negotiated { features: Features::empty(), codec: Codec::Postcard, proto_minor: 0 };
-    let gated = every_daemon_msg()
-        .iter()
-        .filter(|m| !bare.allows(m.required_feature()))
-        .count();
+    let bare = Negotiated { features: Features::empty(), codec: Codec::Postcard, proto_minor: 0 };
+    let gated = every_daemon_msg().iter().filter(|m| !bare.allows(m.required_feature())).count();
     assert_eq!(gated, 3, "Events, Passthrough and Snapshot are the gated daemon messages");
     assert!(bare.allows(DaemonMsg::Detached.required_feature()));
 }

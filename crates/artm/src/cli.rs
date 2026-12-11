@@ -259,12 +259,7 @@ pub fn request(verb: &Verb, session: Option<artm_core::SessionId>) -> Option<Cli
 /// Nothing in the crate constructs a `RunControl` at all — there is no `artm
 /// interrupt` or `artm kill-run` verb yet.
 fn spawn_run(session: artm_core::SessionId, a: &RunArgs) -> ClientMsg {
-    ClientMsg::SpawnRun {
-        session,
-        pane: None,
-        label: a.label.clone(),
-        prompt: a.prompt.clone(),
-    }
+    ClientMsg::SpawnRun { session, pane: None, label: a.label.clone(), prompt: a.prompt.clone() }
 }
 
 /// Render a `SessionList` reply the way `artm ls` prints it.
@@ -290,8 +285,7 @@ pub fn render_sessions(out: &mut Output, sessions: &[SessionSummary], mem: bool)
                 .collect::<Vec<_>>()
                 .join(" ")
         };
-        let mut line =
-            format!("{}\t{}\t{}\t{}\t{states}", s.name, s.panes, s.windows, s.attached);
+        let mut line = format!("{}\t{}\t{}\t{}\t{states}", s.name, s.panes, s.windows, s.attached);
         if mem {
             line.push_str(&format!("\t{}", human_bytes(s.memory_bytes)));
         }
@@ -396,7 +390,9 @@ pub fn resolve_session<D: crate::transport::Duplex>(
 ) -> Result<Option<artm_core::SessionId>> {
     let Some(name) = name else { return Ok(None) };
     let DaemonMsg::SessionList(list) = client.exchange(&ClientMsg::ListSessions)? else {
-        return Err(Error::protocol("the daemon answered ListSessions with something else".to_owned()));
+        return Err(Error::protocol(
+            "the daemon answered ListSessions with something else".to_owned(),
+        ));
     };
     match list.iter().find(|s| s.name == name) {
         Some(s) => Ok(Some(s.id)),
@@ -420,8 +416,7 @@ pub fn run_remote(out: &mut Output, cli: &Cli) -> Result<()> {
     let paths = artm_config::Paths::from_env();
     // The socket is named for the *daemon*, which is `--session` on artmd and
     // defaults to the same constant on both sides.
-    let socket_name =
-        cli.session.clone().unwrap_or_else(|| artm_proto::DEFAULT_SESSION.to_owned());
+    let socket_name = cli.session.clone().unwrap_or_else(|| artm_proto::DEFAULT_SESSION.to_owned());
     let stream = crate::transport::connect(&paths.runtime, &socket_name)?;
     stream.set_read_timeout(Some(REPLY_TIMEOUT)).map_err(Error::Io)?;
     let mut client = crate::Client::new(stream, artm_proto::AnyCodec::default());
@@ -557,7 +552,11 @@ pub fn run_local(out: &mut Output, cli: &Cli) -> Result<()> {
 
 /// Resolve `artm trust <path>` to the file that is actually trusted.
 fn trust_target(path: &std::path::Path) -> std::path::PathBuf {
-    if path.is_dir() { artm_config::Paths::project_dir(path).join("config.toml") } else { path.to_owned() }
+    if path.is_dir() {
+        artm_config::Paths::project_dir(path).join("config.toml")
+    } else {
+        path.to_owned()
+    }
 }
 
 fn now_ms() -> u64 {
@@ -713,7 +712,11 @@ mod tests {
             vec!["config", "dump"],
             vec!["keys", "check"],
         ] {
-            assert!(!needs_tty(&parse(&args).command), "`artm {}` must be scriptable", args.join(" "));
+            assert!(
+                !needs_tty(&parse(&args).command),
+                "`artm {}` must be scriptable",
+                args.join(" ")
+            );
         }
         assert!(needs_tty(&parse(&["attach"]).command));
     }
@@ -754,8 +757,16 @@ mod tests {
     #[test]
     fn new_carries_every_argument_it_was_given() {
         let cli = parse(&[
-            "new", "review", "--cwd", "/tmp/x", "--branch", "topic", "--from-ref", "main",
-            "--size", "100x30",
+            "new",
+            "review",
+            "--cwd",
+            "/tmp/x",
+            "--branch",
+            "topic",
+            "--from-ref",
+            "main",
+            "--size",
+            "100x30",
         ]);
         let ClientMsg::CreateSession { name, cwd, size, branch, from_ref } =
             request(&cli.command, None).unwrap()
@@ -813,7 +824,8 @@ mod tests {
     #[test]
     fn wait_carries_its_state_and_its_timeout() {
         let cli = parse(&["wait", "--label", "l", "--state", "finished", "--timeout-ms", "5000"]);
-        let ClientMsg::Wait { label, state, timeout_ms, run } = request(&cli.command, None).unwrap()
+        let ClientMsg::Wait { label, state, timeout_ms, run } =
+            request(&cli.command, None).unwrap()
         else {
             panic!("wait must wait");
         };
@@ -945,9 +957,8 @@ mod tests {
     #[test]
     fn a_reply_of_the_wrong_kind_is_reported_by_name() {
         let (mut out, _cap) = Output::buffer();
-        let err =
-            render_reply(&mut out, &parse(&["ls"]).command, &DaemonMsg::Pong { token: 1 })
-                .unwrap_err();
+        let err = render_reply(&mut out, &parse(&["ls"]).command, &DaemonMsg::Pong { token: 1 })
+            .unwrap_err();
         assert!(err.to_string().contains("Pong"), "{err}");
     }
 

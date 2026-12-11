@@ -344,9 +344,15 @@ mod tests {
     #[test]
     fn an_unauthorized_client_is_told_the_socket_belongs_to_someone_else() {
         let (mut c, mut p) = pair();
-        let err =
-            shake(&mut c, &mut p, Features::client_default(), Features::daemon_default(), false, false)
-                .unwrap_err();
+        let err = shake(
+            &mut c,
+            &mut p,
+            Features::client_default(),
+            Features::daemon_default(),
+            false,
+            false,
+        )
+        .unwrap_err();
         assert!(err.to_string().contains("another user"), "{err}");
         assert!(c.negotiated().is_none(), "a refused handshake must not leave a usable client");
     }
@@ -354,8 +360,8 @@ mod tests {
     #[test]
     fn a_shutting_down_daemon_refusal_reaches_the_user_as_such() {
         let (mut c, mut p) = pair();
-        let err =
-            shake(&mut c, &mut p, Features::client_default(), Features::all(), true, true).unwrap_err();
+        let err = shake(&mut c, &mut p, Features::client_default(), Features::all(), true, true)
+            .unwrap_err();
         assert!(err.to_string().contains("shutting down"), "{err}");
     }
 
@@ -389,10 +395,8 @@ mod tests {
         let (mut c, mut p) = pair();
         c.offer(Features::client_default()).unwrap();
         let _ = p.expect_one().unwrap();
-        p.say(&DaemonMsg::HelloErr {
-            reason: HelloError::UnsupportedCodec { codec: Codec::Json },
-        })
-        .unwrap();
+        p.say(&DaemonMsg::HelloErr { reason: HelloError::UnsupportedCodec { codec: Codec::Json } })
+            .unwrap();
         let err = c.settle().unwrap_err();
         assert!(err.to_string().contains("Json"), "{err}");
     }
@@ -469,15 +473,8 @@ mod tests {
     #[test]
     fn an_ungated_message_goes_out_once_the_handshake_is_done() {
         let (mut c, mut p) = pair();
-        shake(
-            &mut c,
-            &mut p,
-            Features::client_default(),
-            Features::daemon_default(),
-            true,
-            false,
-        )
-        .unwrap();
+        shake(&mut c, &mut p, Features::client_default(), Features::daemon_default(), true, false)
+            .unwrap();
         c.request(&ClientMsg::ListSessions).unwrap();
         assert_eq!(p.expect_one().unwrap(), ClientMsg::ListSessions);
     }
@@ -485,15 +482,8 @@ mod tests {
     #[test]
     fn a_daemon_error_reply_becomes_the_matching_error_kind() {
         let (mut c, mut p) = pair();
-        shake(
-            &mut c,
-            &mut p,
-            Features::client_default(),
-            Features::daemon_default(),
-            true,
-            false,
-        )
-        .unwrap();
+        shake(&mut c, &mut p, Features::client_default(), Features::daemon_default(), true, false)
+            .unwrap();
         p.say(&DaemonMsg::Error {
             code: artm_proto::ErrorCode::NotFound,
             text: "no session named 'review'".into(),
@@ -507,15 +497,8 @@ mod tests {
     #[test]
     fn a_refusal_code_becomes_a_refusal_and_not_a_generic_failure() {
         let (mut c, mut p) = pair();
-        shake(
-            &mut c,
-            &mut p,
-            Features::client_default(),
-            Features::daemon_default(),
-            true,
-            false,
-        )
-        .unwrap();
+        shake(&mut c, &mut p, Features::client_default(), Features::daemon_default(), true, false)
+            .unwrap();
         p.say(&DaemonMsg::Error {
             code: artm_proto::ErrorCode::Refused,
             text: "that worktree is dirty".into(),
@@ -528,30 +511,16 @@ mod tests {
     #[test]
     fn pumping_a_quiet_connection_yields_nothing_rather_than_an_error() {
         let (mut c, mut p) = pair();
-        shake(
-            &mut c,
-            &mut p,
-            Features::client_default(),
-            Features::daemon_default(),
-            true,
-            false,
-        )
-        .unwrap();
+        shake(&mut c, &mut p, Features::client_default(), Features::daemon_default(), true, false)
+            .unwrap();
         assert!(c.pump().unwrap().is_empty(), "an idle tick is not a failure");
     }
 
     #[test]
     fn one_pump_collects_every_message_that_arrived_together() {
         let (mut c, mut p) = pair();
-        shake(
-            &mut c,
-            &mut p,
-            Features::client_default(),
-            Features::daemon_default(),
-            true,
-            false,
-        )
-        .unwrap();
+        shake(&mut c, &mut p, Features::client_default(), Features::daemon_default(), true, false)
+            .unwrap();
         for i in 0..5u64 {
             p.say(&DaemonMsg::Pong { token: i }).unwrap();
         }

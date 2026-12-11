@@ -210,16 +210,15 @@ fn decide(
                 tool: other.to_string(),
                 detail: "offered but not handled".into(),
             },
-            format!("artm offered the tool {other:?} and does not know what to do with a call to it"),
+            format!(
+                "artm offered the tool {other:?} and does not know what to do with a call to it"
+            ),
         ))),
     }
 }
 
 /// The bash tool's two input shapes.
-fn bash(
-    input: &Value,
-    policy: CommandPolicy,
-) -> std::result::Result<Decision, WireFailure> {
+fn bash(input: &Value, policy: CommandPolicy) -> std::result::Result<Decision, WireFailure> {
     // `{"restart": true}` resets the shell session. artm-shell has no intent
     // for it: the shell is a leased, framed, human-shared resource, and
     // restarting it would throw away every variable and every `cd` the run has
@@ -227,10 +226,7 @@ fn bash(
     // silently ignored.
     if input.get("restart").and_then(Value::as_bool) == Some(true) {
         return Ok(Decision::Refused(Refusal::permanent(
-            RefusalKind::UnsupportedToolInput {
-                tool: BASH_TOOL.into(),
-                detail: "restart".into(),
-            },
+            RefusalKind::UnsupportedToolInput { tool: BASH_TOOL.into(), detail: "restart".into() },
             "artm cannot restart the shell: it is shared with the human and holds this run's \
              accumulated state. If the shell is wedged, say so with ask_user.",
         )));
@@ -316,8 +312,8 @@ fn describe(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use artm_core::{Confidence, TaskState};
     use crate::cost::Usage;
+    use artm_core::{Confidence, TaskState};
     use serde_json::json;
 
     fn response(content: Vec<Value>, stop: StopReason) -> MessagesResponse {
@@ -355,10 +351,7 @@ mod tests {
         let d = run(&r).expect("a bash call is a decision");
         assert_eq!(
             d.decision,
-            Decision::Act(TurnIntent::Command {
-                command: "cargo test".into(),
-                async_after: None
-            })
+            Decision::Act(TurnIntent::Command { command: "cargo test".into(), async_after: None })
         );
         assert_eq!(d.task_state(), TaskState::Working);
         assert_eq!(d.confidence, Confidence::Certain);
@@ -417,10 +410,8 @@ mod tests {
     /// Rail 3.
     #[test]
     fn a_turn_truncated_at_max_tokens_goes_to_the_retry_rails_not_to_a_decision() {
-        let r = response(
-            vec![tool(BASH_TOOL, json!({"command": "cargo tes"}))],
-            StopReason::MaxTokens,
-        );
+        let r =
+            response(vec![tool(BASH_TOOL, json!({"command": "cargo tes"}))], StopReason::MaxTokens);
         let e = run(&r).expect_err("a truncated turn is not a decision");
         assert_eq!(
             e,
@@ -501,10 +492,8 @@ mod tests {
     /// it degrades rather than failing.
     #[test]
     fn a_finish_with_no_summary_degrades_rather_than_failing() {
-        let r = response(
-            vec![text("All green."), tool(FINISH_TOOL, json!({}))],
-            StopReason::ToolUse,
-        );
+        let r =
+            response(vec![text("All green."), tool(FINISH_TOOL, json!({}))], StopReason::ToolUse);
         let d = run(&r).expect("a finish without a summary is still a finish");
         assert_eq!(d.decision, Decision::Act(TurnIntent::Done { summary: "All green.".into() }));
         assert_eq!(d.confidence, Confidence::Medium);
@@ -565,10 +554,7 @@ mod tests {
     #[test]
     fn a_long_description_is_clipped_to_one_line_for_the_roster() {
         let long = "x".repeat(200);
-        let r = response(
-            vec![text(&format!("{long}\nsecond line"))],
-            StopReason::EndTurn,
-        );
+        let r = response(vec![text(&format!("{long}\nsecond line"))], StopReason::EndTurn);
         let d = run(&r).expect("decision");
         assert_eq!(d.description.chars().count(), 72);
         assert!(d.description.ends_with('…'));
@@ -579,10 +565,8 @@ mod tests {
     /// for.
     #[test]
     fn a_turn_served_by_a_fallback_model_is_priced_at_that_models_rates() {
-        let mut r = response(
-            vec![tool(FINISH_TOOL, json!({"summary": "done"}))],
-            StopReason::ToolUse,
-        );
+        let mut r =
+            response(vec![tool(FINISH_TOOL, json!({"summary": "done"}))], StopReason::ToolUse);
         r.model = "claude-haiku-5-5".into();
         r.usage = Usage { input_tokens: 1_000, output_tokens: 1_000, ..Usage::default() };
         let d = interpret(
@@ -599,10 +583,8 @@ mod tests {
 
     #[test]
     fn a_model_id_this_build_cannot_price_falls_back_to_the_one_asked_for() {
-        let mut r = response(
-            vec![tool(FINISH_TOOL, json!({"summary": "done"}))],
-            StopReason::ToolUse,
-        );
+        let mut r =
+            response(vec![tool(FINISH_TOOL, json!({"summary": "done"}))], StopReason::ToolUse);
         r.model = "claude-opus-6".into();
         let d = run(&r).expect("an unknown model must not lose the turn");
         assert_eq!(d.spend.model, Model::Opus55);
@@ -631,7 +613,8 @@ mod tests {
 
     #[test]
     fn the_async_after_policy_is_artms_and_not_the_models() {
-        let r = response(vec![tool(BASH_TOOL, json!({"command": "sleep 100"}))], StopReason::ToolUse);
+        let r =
+            response(vec![tool(BASH_TOOL, json!({"command": "sleep 100"}))], StopReason::ToolUse);
         let d = interpret(
             &r,
             ToolSet::full(),

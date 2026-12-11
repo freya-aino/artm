@@ -126,7 +126,11 @@ impl InputRouter {
     #[must_use]
     pub fn from_config(loaded: &artm_config::Loaded) -> Self {
         let pt = &loaded.config.keymap.passthrough;
-        Self::new(loaded.keymap.clone(), pt.respect_pane_reserve, loaded.config.keymap.count_enabled)
+        Self::new(
+            loaded.keymap.clone(),
+            pt.respect_pane_reserve,
+            loaded.config.keymap.count_enabled,
+        )
     }
 
     #[must_use]
@@ -214,10 +218,9 @@ impl InputRouter {
         for event in &events {
             match event {
                 InputEvent::Key(key) => match self.key(*key) {
-                    KeyOutcome::Pass => pass.extend_from_slice(&artm_term::encode(
-                        *key,
-                        self.app_cursor_keys,
-                    )),
+                    KeyOutcome::Pass => {
+                        pass.extend_from_slice(&artm_term::encode(*key, self.app_cursor_keys))
+                    }
                     KeyOutcome::Consumed(d) => {
                         consumed_anything = true;
                         if !pass.is_empty() {

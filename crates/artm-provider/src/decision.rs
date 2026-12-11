@@ -236,7 +236,10 @@ pub enum StopReason {
     MaxTokens,
     StopSequence,
     /// A safety classifier declined. `stop_details` is populated only here.
-    Refusal { category: Option<String>, explanation: Option<String> },
+    Refusal {
+        category: Option<String>,
+        explanation: Option<String>,
+    },
     /// A server tool needs the turn to continue. artm declares no server tools,
     /// so this should not arrive; it is represented so that it cannot be
     /// mistaken for `EndTurn`.
@@ -359,13 +362,7 @@ impl TurnDecision {
         if self.derivations.is_empty() {
             return None;
         }
-        Some(
-            self.derivations
-                .iter()
-                .map(|d| d.as_str().to_string())
-                .collect::<Vec<_>>()
-                .join("; "),
-        )
+        Some(self.derivations.iter().map(|d| d.as_str().to_string()).collect::<Vec<_>>().join("; "))
     }
 }
 
@@ -408,10 +405,8 @@ mod tests {
     /// The claim of the whole crate, as one test.
     #[test]
     fn each_decision_projects_to_exactly_one_task_state() {
-        let cmd = Decision::Act(TurnIntent::Command {
-            command: "cargo test".into(),
-            async_after: None,
-        });
+        let cmd =
+            Decision::Act(TurnIntent::Command { command: "cargo test".into(), async_after: None });
         let q = Decision::Act(TurnIntent::Question { text: "which crate?".into() });
         let done = Decision::Act(TurnIntent::Done { summary: "green".into() });
         let no = Decision::Refused(Refusal::permanent(RefusalKind::NoDecision, "said nothing"));
@@ -488,7 +483,10 @@ mod tests {
         );
         let req = cmd.into_request(budget).expect("a command is a shell turn");
         assert_eq!(req.description, "a turn");
-        assert_eq!(req.intent, TurnIntent::Command { command: "cargo test".into(), async_after: None });
+        assert_eq!(
+            req.intent,
+            TurnIntent::Command { command: "cargo test".into(), async_after: None }
+        );
 
         let q = decision(Decision::Act(TurnIntent::Question { text: "?".into() }), Vec::new());
         assert!(q.into_request(budget).is_none());

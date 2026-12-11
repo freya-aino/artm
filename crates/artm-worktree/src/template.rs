@@ -92,8 +92,7 @@ fn filter(name: &str, value: &str) -> Result<String> {
 
 /// Standard base64, written out rather than taken as a dependency for one use.
 fn base64(bytes: &[u8]) -> String {
-    const ALPHABET: &[u8; 64] =
-        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
     for chunk in bytes.chunks(3) {
         let b = [chunk[0], *chunk.get(1).unwrap_or(&0), *chunk.get(2).unwrap_or(&0)];
@@ -137,9 +136,7 @@ pub fn expand(template: &str, vars: &Vars) -> Result<String> {
             continue;
         }
         let Some(close) = template[i + 2..].find('}') else {
-            return Err(Error::Config(format!(
-                "unterminated ${{...}} in template {template:?}"
-            )));
+            return Err(Error::Config(format!("unterminated ${{...}} in template {template:?}")));
         };
         let expr = &template[i + 2..i + 2 + close];
         i += 2 + close + 1;
@@ -284,7 +281,10 @@ mod tests {
     #[test]
     fn multibyte_text_is_preserved() {
         let v = Vars::new().set("x", "yes");
-        assert_eq!(expand("\u{4F60}\u{597D} ${x} \u{1F980}", &v).unwrap(), "\u{4F60}\u{597D} yes \u{1F980}");
+        assert_eq!(
+            expand("\u{4F60}\u{597D} ${x} \u{1F980}", &v).unwrap(),
+            "\u{4F60}\u{597D} yes \u{1F980}"
+        );
     }
 
     #[test]

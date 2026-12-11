@@ -66,7 +66,10 @@ impl Budget {
             return Err("agent.shell budget keeps no output at all".into());
         }
         if self.max_lines < 4 {
-            return Err(format!("agent.shell max_lines = {} is too small to split", self.max_lines));
+            return Err(format!(
+                "agent.shell max_lines = {} is too small to split",
+                self.max_lines
+            ));
         }
         Ok(())
     }
@@ -94,11 +97,8 @@ impl Elision {
     /// `grep` is the whole API. No second tool, no protocol addition.
     #[must_use]
     pub fn marker(&self) -> String {
-        let mut s = format!(
-            "\n[artm: elided {} bytes / {} lines.",
-            group(self.bytes),
-            group(self.lines)
-        );
+        let mut s =
+            format!("\n[artm: elided {} bytes / {} lines.", group(self.bytes), group(self.lines));
         if let Some(p) = &self.log_path {
             let p = p.display();
             if self.log_truncated {

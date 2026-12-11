@@ -34,9 +34,9 @@
 pub mod budget;
 pub mod capture;
 pub mod ctl;
+pub mod decode;
 #[cfg(feature = "tokio")]
 pub mod driver;
-pub mod decode;
 pub mod framing;
 pub mod jobs;
 pub mod lease;
@@ -46,12 +46,12 @@ pub mod turn;
 
 pub use budget::{Budget, Elision};
 pub use capture::{Capture, TextSource};
-#[cfg(feature = "tokio")]
-pub use driver::{DriverConfig, ShellDriver};
 pub use ctl::{Actor, CtlError, Record};
 pub use decode::{Decoder, Event};
+#[cfg(feature = "tokio")]
+pub use driver::{DriverConfig, ShellDriver};
+pub use framing::{Framing, Mark, RcParams, ShellNonce, TurnSeq, render_rc};
 pub use jobs::{DetachedJob, JobId, JobOutcome, JobPolicy, JobState};
 pub use lease::{Holder, HumanEntry, HumanInterlude};
 pub use shell::{AgentShell, ShellConfig, ShellEvent, ShellPlan};
 pub use turn::{InterruptLevel, TurnIntent, TurnOutcome, TurnRequest, TurnText};
-pub use framing::{Framing, Mark, RcParams, ShellNonce, TurnSeq, render_rc};

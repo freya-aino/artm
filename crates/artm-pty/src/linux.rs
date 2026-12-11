@@ -419,8 +419,9 @@ mod tests {
         // The pidfd becomes readable on exit, which is how the daemon learns about
         // it without a SIGCHLD handler.
         let mut fds = [rustix::event::PollFd::new(&fd, rustix::event::PollFlags::IN)];
-        let n = rustix::event::poll(&mut fds, Some(&rustix::fs::Timespec { tv_sec: 5, tv_nsec: 0 }))
-            .expect("poll should work");
+        let n =
+            rustix::event::poll(&mut fds, Some(&rustix::fs::Timespec { tv_sec: 5, tv_nsec: 0 }))
+                .expect("poll should work");
         assert_eq!(n, 1, "pidfd must become readable when the child exits");
 
         let st = wait_for_exit(&mut sup, h);

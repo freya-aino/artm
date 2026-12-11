@@ -129,7 +129,9 @@ impl WireFailure {
     pub fn into_error(self) -> Error {
         match self {
             Self::Status { code, message, .. } => match code {
-                400 | 422 => Error::Protocol(format!("the provider rejected the request: {message}")),
+                400 | 422 => {
+                    Error::Protocol(format!("the provider rejected the request: {message}"))
+                }
                 401 => Error::Config(format!(
                     "the provider rejected the credential: {message}. Set ANTHROPIC_API_KEY, \
                      or ANTHROPIC_AUTH_TOKEN for an OAuth token."
@@ -221,12 +223,7 @@ pub enum Attempt {
 /// that differs between concurrent runs — a run id works, and so does a request
 /// id — and only perturbs the jitter.
 #[must_use]
-pub fn classify(
-    failure: &WireFailure,
-    attempt: u32,
-    policy: RetryPolicy,
-    seed: u64,
-) -> Attempt {
+pub fn classify(failure: &WireFailure, attempt: u32, policy: RetryPolicy, seed: u64) -> Attempt {
     // Rule 5, first: a configuration fault must not be retried and must not be
     // softened into a failed turn either.
     if failure.is_configuration_fault() {
@@ -287,9 +284,7 @@ pub fn classify(
         ));
     }
 
-    let after = retryable_after
-        .flatten()
-        .unwrap_or_else(|| backoff(attempt, policy, seed));
+    let after = retryable_after.flatten().unwrap_or_else(|| backoff(attempt, policy, seed));
     Attempt::Retry { after }
 }
 
@@ -369,10 +364,7 @@ mod tests {
             message: "overloaded".into(),
         };
         let policy = RetryPolicy::default();
-        assert_eq!(
-            classify(&f, 1, policy, SEED),
-            Attempt::Retry { after: policy.max_retry_after }
-        );
+        assert_eq!(classify(&f, 1, policy, SEED), Attempt::Retry { after: policy.max_retry_after });
     }
 
     /// The one 429 that is not transient at all.
@@ -496,7 +488,9 @@ mod tests {
             ..RetryPolicy::default()
         };
         // Full-jitter floor is half the window, so compare against bounds.
-        for (attempt, lo, hi) in [(1, 500, 1_000), (2, 1_000, 2_000), (3, 2_000, 4_000), (9, 2_000, 4_000)] {
+        for (attempt, lo, hi) in
+            [(1, 500, 1_000), (2, 1_000, 2_000), (3, 2_000, 4_000), (9, 2_000, 4_000)]
+        {
             let d = backoff(attempt, policy, SEED).as_millis();
             assert!(d >= lo && d <= hi, "attempt {attempt}: {d}ms not in {lo}..={hi}");
         }

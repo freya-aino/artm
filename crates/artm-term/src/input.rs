@@ -266,8 +266,7 @@ fn decode_csi(seq: &[u8]) -> Option<InputEvent> {
         }));
     }
 
-    let params: Vec<u16> =
-        params_text.split(';').map(|p| p.parse().unwrap_or(0)).collect();
+    let params: Vec<u16> = params_text.split(';').map(|p| p.parse().unwrap_or(0)).collect();
     let mods = params.get(1).copied().map_or(Mods::empty(), decode_mods);
 
     let code = match final_byte {
@@ -508,7 +507,8 @@ mod tests {
 
     #[test]
     fn a_runaway_sequence_does_not_buffer_forever() {
-        let long: Vec<u8> = b"\x1b[".iter().copied().chain(std::iter::repeat_n(b'1', 200)).collect();
+        let long: Vec<u8> =
+            b"\x1b[".iter().copied().chain(std::iter::repeat_n(b'1', 200)).collect();
         let evs = decode(&long);
         assert!(!evs.is_empty(), "the decoder must give up and pass the bytes on");
         assert!(matches!(evs[0], InputEvent::Raw(_)));

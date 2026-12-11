@@ -288,10 +288,10 @@ impl Mirror {
         focus: PaneId,
     ) -> Result<Vec<(PaneId, Applied)>> {
         if epoch != self.epoch {
-            return Ok(panes.iter().map(|(p, _)| (*p, Applied::StaleEpoch {
-                attached: self.epoch,
-                got: epoch,
-            })).collect());
+            return Ok(panes
+                .iter()
+                .map(|(p, _)| (*p, Applied::StaleEpoch { attached: self.epoch, got: epoch }))
+                .collect());
         }
         self.focus = Some(focus);
         let mut out = Vec::with_capacity(panes.len());
@@ -312,7 +312,10 @@ impl Mirror {
     ///
     /// Returns `None` for a message that is not about grid content, so a caller
     /// can hand everything it pumped to one place and deal with the remainder.
-    pub fn handle(&mut self, msg: &artm_proto::DaemonMsg) -> Result<Option<Vec<(PaneId, Applied)>>> {
+    pub fn handle(
+        &mut self,
+        msg: &artm_proto::DaemonMsg,
+    ) -> Result<Option<Vec<(PaneId, Applied)>>> {
         use artm_proto::DaemonMsg as M;
         match msg {
             M::Attached { session, epoch } => {
@@ -347,11 +350,7 @@ impl Mirror {
     /// Panes that must be resynced, with the region to ask for.
     #[must_use]
     pub fn needing_snapshot(&self) -> Vec<(PaneId, Region)> {
-        self.panes
-            .iter()
-            .filter(|(_, m)| m.stale)
-            .map(|(id, m)| (*id, m.resync_region()))
-            .collect()
+        self.panes.iter().filter(|(_, m)| m.stale).map(|(id, m)| (*id, m.resync_region())).collect()
     }
 
     /// The requests that resync everything stale.

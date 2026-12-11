@@ -139,11 +139,8 @@ impl TtyGuard {
 
         let fd = Arc::new(fd);
         let generation = NEXT_GENERATION.fetch_add(1, Ordering::Relaxed);
-        *SAVED.lock().unwrap_or_else(|e| e.into_inner()) = Some(Saved {
-            fd: Arc::downgrade(&fd),
-            original: original.clone(),
-            generation,
-        });
+        *SAVED.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some(Saved { fd: Arc::downgrade(&fd), original: original.clone(), generation });
         install_panic_hook();
 
         Ok(Self { fd, original, generation, restored: false })
@@ -442,10 +439,7 @@ mod tests {
     #[test]
     fn the_leave_sequences_undo_what_a_client_turns_on() {
         for seq in ["?2004l", "?1006l", "?1000l", "?25h", "?1049l", "0m"] {
-            assert!(
-                LEAVE_SEQUENCES.contains(seq),
-                "leaving the terminal must undo {seq}"
-            );
+            assert!(LEAVE_SEQUENCES.contains(seq), "leaving the terminal must undo {seq}");
         }
     }
 
@@ -484,14 +478,11 @@ mod tests {
         let mut seen = Vec::new();
         let mut buf = [0_u8; 256];
         while seen.len() < LEAVE_SEQUENCES.len() {
-            let mut fds = [rustix::event::PollFd::new(
-                controller,
-                rustix::event::PollFlags::IN,
-            )];
-            match rustix::event::poll(&mut fds, Some(&rustix::event::Timespec {
-                tv_sec: 1,
-                tv_nsec: 0,
-            })) {
+            let mut fds = [rustix::event::PollFd::new(controller, rustix::event::PollFlags::IN)];
+            match rustix::event::poll(
+                &mut fds,
+                Some(&rustix::event::Timespec { tv_sec: 1, tv_nsec: 0 }),
+            ) {
                 Ok(0) => break,
                 Ok(_) => {}
                 Err(rustix::io::Errno::INTR) => continue,
@@ -529,11 +520,8 @@ mod tests {
 
         {
             let fd = Arc::new(user);
-            *SAVED.lock().unwrap_or_else(|e| e.into_inner()) = Some(Saved {
-                fd: Arc::downgrade(&fd),
-                original,
-                generation: 0,
-            });
+            *SAVED.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some(Saved { fd: Arc::downgrade(&fd), original, generation: 0 });
             // Closes the descriptor while the registration stays behind, which
             // is exactly the state the old code could reach.
         }
@@ -632,7 +620,9 @@ mod tests {
     #[test]
     fn the_restore_path_names_no_raw_descriptor_and_opens_no_unchecked_block() {
         let src = include_str!("tty.rs");
-        for forbidden in [concat!("borrow", "_raw"), concat!("from", "_raw_fd"), concat!("un", "safe {")] {
+        for forbidden in
+            [concat!("borrow", "_raw"), concat!("from", "_raw_fd"), concat!("un", "safe {")]
+        {
             assert!(
                 !src.contains(forbidden),
                 "`{forbidden}` is back in tty.rs; the panic hook must reach its \

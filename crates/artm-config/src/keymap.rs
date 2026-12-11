@@ -261,7 +261,9 @@ impl std::fmt::Display for Chord {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
+)]
 #[serde(rename_all = "kebab-case")]
 pub enum Mode {
     /// Everything goes to the pane. The default and the only safe one for an
@@ -344,8 +346,19 @@ impl Mode {
 /// Action namespaces, validated at load so a typo is an error rather than a key
 /// that silently does nothing.
 pub const ACTION_NAMESPACES: &[&str] = &[
-    "pane", "tab", "session", "workspace", "copy", "search", "agent", "run", "worktree", "view",
-    "mode", "client", "daemon",
+    "pane",
+    "tab",
+    "session",
+    "workspace",
+    "copy",
+    "search",
+    "agent",
+    "run",
+    "worktree",
+    "view",
+    "mode",
+    "client",
+    "daemon",
 ];
 
 /// Actions with no namespace prefix.
@@ -376,7 +389,10 @@ pub fn validate_action(action: &str) -> Result<()> {
         return Err(Error::Config(if suggestion.is_empty() {
             format!("unknown action namespace {ns:?} in {action:?}")
         } else {
-            format!("unknown action namespace {ns:?} in {action:?}; did you mean {}?", suggestion.join(" or "))
+            format!(
+                "unknown action namespace {ns:?} in {action:?}; did you mean {}?",
+                suggestion.join(" or ")
+            )
         }));
     }
     Ok(())
@@ -576,10 +592,8 @@ impl Keymap {
         for (mode, chord) in all.iter().filter(|(m, _)| *m == Mode::Insert) {
             let Some(first) = chord.0.first() else { continue };
             if self.passthrough.contains(first) {
-                problems.push(KeyProblem::PassthroughConflict {
-                    mode: *mode,
-                    keys: chord.to_string(),
-                });
+                problems
+                    .push(KeyProblem::PassthroughConflict { mode: *mode, keys: chord.to_string() });
             }
             for (source, reserved) in pane_reserved {
                 if reserved.contains(first) {
@@ -719,19 +733,13 @@ mod tests {
     #[test]
     fn modifiers_parse_in_any_order_and_combination() {
         assert_eq!(Key::parse("<C-w>").unwrap(), Key::ctrl('w'));
-        assert_eq!(
-            Key::parse("<M-j>").unwrap(),
-            Key::new(KeyCode::Char('j'), Mods::ALT)
-        );
+        assert_eq!(Key::parse("<M-j>").unwrap(), Key::new(KeyCode::Char('j'), Mods::ALT));
         assert_eq!(
             Key::parse("<A-j>").unwrap(),
             Key::new(KeyCode::Char('j'), Mods::ALT),
             "A- is an alias for M-"
         );
-        assert_eq!(
-            Key::parse("<S-Tab>").unwrap(),
-            Key::new(KeyCode::Tab, Mods::SHIFT)
-        );
+        assert_eq!(Key::parse("<S-Tab>").unwrap(), Key::new(KeyCode::Tab, Mods::SHIFT));
         assert_eq!(
             Key::parse("<C-S-k>").unwrap(),
             Key::new(KeyCode::Char('k'), Mods::CTRL | Mods::SHIFT)
@@ -759,7 +767,9 @@ mod tests {
 
     #[test]
     fn keys_roundtrip_through_display() {
-        for text in ["j", "<CR>", "<Esc>", "<C-w>", "<M-j>", "<S-Tab>", "<F12>", "<C-Space>", "<lt>"] {
+        for text in
+            ["j", "<CR>", "<Esc>", "<C-w>", "<M-j>", "<S-Tab>", "<F12>", "<C-Space>", "<lt>"]
+        {
             let k = Key::parse(text).unwrap();
             let shown = k.to_string();
             assert_eq!(Key::parse(&shown).unwrap(), k, "{text} displayed as {shown}");
@@ -793,8 +803,16 @@ mod tests {
     #[test]
     fn modes_roundtrip_and_only_insert_passes_keys_through() {
         for m in [
-            Mode::Insert, Mode::Normal, Mode::Copy, Mode::Visual, Mode::VisualLine,
-            Mode::VisualBlock, Mode::PaneResize, Mode::Command, Mode::Search, Mode::Picker,
+            Mode::Insert,
+            Mode::Normal,
+            Mode::Copy,
+            Mode::Visual,
+            Mode::VisualLine,
+            Mode::VisualBlock,
+            Mode::PaneResize,
+            Mode::Command,
+            Mode::Search,
+            Mode::Picker,
             Mode::Dashboard,
         ] {
             assert_eq!(Mode::parse(m.name()).unwrap(), m);
@@ -834,10 +852,7 @@ mod tests {
         // motions. One chord timeout is a fair price for both.
         for p in &problems {
             if let KeyProblem::Ambiguous { shorter, longer, .. } = p {
-                assert_eq!(
-                    shorter, "[",
-                    "unexpected ambiguity: {shorter} is a prefix of {longer}"
-                );
+                assert_eq!(shorter, "[", "unexpected ambiguity: {shorter} is a prefix of {longer}");
             }
         }
     }
@@ -881,10 +896,8 @@ mod tests {
             action: "pane.split_cols".into(),
             ..Default::default()
         });
-        cfg.unbind.push(crate::schema::UnbindSpec {
-            mode: vec!["normal".into()],
-            keys: "o".into(),
-        });
+        cfg.unbind
+            .push(crate::schema::UnbindSpec { mode: vec!["normal".into()], keys: "o".into() });
         let map = Keymap::resolve(&cfg).unwrap();
         let l = map.leader;
         let s = Chord::parse("s", Some(&l)).unwrap();

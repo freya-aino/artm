@@ -60,22 +60,12 @@ pub enum Control {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Update {
     /// The loop moved the run to a new state.
-    State {
-        run: RunId,
-        to: TaskState,
-        confidence: Confidence,
-        reason: Reason,
-    },
+    State { run: RunId, to: TaskState, confidence: Confidence, reason: Reason },
     /// The model called `ask_user`. The run is `AwaitingInput`.
     Asked { run: RunId, question: String },
     /// The model called `finish`. Not terminal: an answer puts the run back to
     /// work.
-    Finished {
-        run: RunId,
-        summary: String,
-        outcome: OutcomeClass,
-        code: Option<i32>,
-    },
+    Finished { run: RunId, summary: String, outcome: OutcomeClass, code: Option<i32> },
     /// artm could not run this at all: no credential, no sandbox, a shell that
     /// would not start. The text is for the human reading the roster.
     Failed { run: RunId, reason: String },
@@ -127,8 +117,7 @@ pub struct RefusingLauncher;
 impl Launcher for RefusingLauncher {
     fn launch(&mut self, _req: &LaunchRequest) -> Result<Spawned> {
         Err(artm_core::Error::Unsupported(
-            "this daemon was started with runs disabled, so there is no turn loop to start"
-                .into(),
+            "this daemon was started with runs disabled, so there is no turn loop to start".into(),
         ))
     }
 }
@@ -379,7 +368,9 @@ mod tests {
             .change_state(run, TaskState::Working, Confidence::Certain, Reason::Starting, 1_500)
             .expect("the state changed");
         match ev {
-            artm_proto::RunEvent::StateChanged { from, to, duration_in_prev_ms, urgency, .. } => {
+            artm_proto::RunEvent::StateChanged {
+                from, to, duration_in_prev_ms, urgency, ..
+            } => {
                 assert_eq!(from, TaskState::Starting);
                 assert_eq!(to, TaskState::Working);
                 assert_eq!(duration_in_prev_ms, 1_500);

@@ -139,9 +139,7 @@ pub trait SandboxBackend: std::fmt::Debug {
         if let Some(message) = setup_failure(&captured) {
             return Err(Error::Subprocess {
                 program: spec.display(),
-                status: captured
-                    .code
-                    .map_or_else(|| "signal".to_owned(), |c| c.to_string()),
+                status: captured.code.map_or_else(|| "signal".to_owned(), |c| c.to_string()),
                 stderr: message,
             });
         }
@@ -223,9 +221,9 @@ fn launch_io_error(program: &OsString, e: &std::io::Error) -> Error {
             "sandbox binary {program:?} not found; artm needs bubblewrap >= {}.{}.{}",
             MIN_BWRAP_VERSION.0, MIN_BWRAP_VERSION.1, MIN_BWRAP_VERSION.2
         )),
-        std::io::ErrorKind::PermissionDenied => Error::Unsupported(format!(
-            "sandbox binary {program:?} is not executable by this user"
-        )),
+        std::io::ErrorKind::PermissionDenied => {
+            Error::Unsupported(format!("sandbox binary {program:?} is not executable by this user"))
+        }
         _ => Error::Io(std::io::Error::new(e.kind(), format!("spawning {program:?}: {e}"))),
     }
 }
@@ -661,8 +659,11 @@ mod tests {
         assert!(message.contains("Can't find source path"));
 
         // A command that merely failed is not a sandbox failure.
-        let command_failed =
-            Captured { code: Some(2), stdout: String::new(), stderr: "cc: no such file".to_owned() };
+        let command_failed = Captured {
+            code: Some(2),
+            stdout: String::new(),
+            stderr: "cc: no such file".to_owned(),
+        };
         assert_eq!(setup_failure(&command_failed), None);
         assert_eq!(
             setup_failure(&Captured {

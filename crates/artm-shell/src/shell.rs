@@ -18,13 +18,13 @@ use crate::budget::Budget;
 use crate::capture::Capture;
 use crate::ctl::{Actor, Record};
 use crate::decode::{Decoder, Event};
-use crate::framing::{Framing, Mark, ShellNonce, TurnSeq, render_rc, RcParams};
+use crate::framing::{Framing, Mark, RcParams, ShellNonce, TurnSeq, render_rc};
 use crate::jobs::{
     DetachedJob, JobId, JobOutcome, JobPolicy, JobState, RULE_MAX_DETACHED, RULE_MAX_LIFETIME,
 };
 use crate::lease::{Holder, HumanEntry, HumanInterlude};
 use crate::spill::SpillLog;
-use crate::turn::{InterruptLevel, TurnIntent, TurnOutcome, TurnRequest, TurnText, SUSPEND_BYTE};
+use crate::turn::{InterruptLevel, SUSPEND_BYTE, TurnIntent, TurnOutcome, TurnRequest, TurnText};
 
 /// Timings that are policy rather than mechanism.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -84,12 +84,8 @@ impl ShellPlan {
         let rc_path = dir.join("rc");
         let nonce = ShellNonce::generate()?;
 
-        let rc = render_rc(&RcParams {
-            nonce: &nonce,
-            artm_dir: &dir,
-            ctl_path: &ctl_path,
-            user_rc,
-        });
+        let rc =
+            render_rc(&RcParams { nonce: &nonce, artm_dir: &dir, ctl_path: &ctl_path, user_rc });
         std::fs::write(&rc_path, rc)?;
 
         Ok(Self { dir, ctl_path, rc_path, budget, config, nonce, cols })
@@ -120,19 +116,29 @@ pub enum ShellEvent {
     TurnBegan(TurnSeq),
     TurnEnded(TurnSeq, TurnOutcome),
     /// A job was backgrounded. The driver should watch `leader` with a pidfd.
-    JobDetached { job: JobId, pgid: Option<i32>, leader: Option<i32> },
+    JobDetached {
+        job: JobId,
+        pgid: Option<i32>,
+        leader: Option<i32>,
+    },
     JobFinished(JobId, JobOutcome),
     /// A human ran something in this shell.
     HumanCommand(HumanEntry),
     Cwd(PathBuf),
     /// A command is waiting on terminal input. The state the product exists to
     /// surface, and here it is observed rather than guessed.
-    AwaitingStdin { seq: TurnSeq },
+    AwaitingStdin {
+        seq: TurnSeq,
+    },
     /// The framing channels stopped agreeing. Turns still complete, at reduced
     /// confidence, and this says why.
-    FramingDegraded { reason: String },
+    FramingDegraded {
+        reason: String,
+    },
     /// The shell is unusable and must be relaunched.
-    Broken { reason: String },
+    Broken {
+        reason: String,
+    },
 }
 
 /// A turn in flight.
@@ -308,9 +314,7 @@ impl AgentShell {
         now: Instant,
     ) -> Result<TurnSeq> {
         let TurnIntent::Command { command, async_after } = &req.intent else {
-            return Err(Error::Refused(
-                "only a command intent is dispatched to the shell".into(),
-            ));
+            return Err(Error::Refused("only a command intent is dispatched to the shell".into()));
         };
         if !self.holder.agent_may_dispatch() {
             return Err(Error::Refused(format!("the shell is held by {}", self.holder)));
@@ -344,10 +348,7 @@ impl AgentShell {
         write_all(sup, self.handle, line.as_bytes())?;
 
         self.at_prompt = false;
-        self.holder = Holder::Agent {
-            seq,
-            deadline: async_after.map(|d| now + d),
-        };
+        self.holder = Holder::Agent { seq, deadline: async_after.map(|d| now + d) };
         self.active = Some(ActiveTurn {
             seq,
             started: now,
@@ -361,12 +362,7 @@ impl AgentShell {
             interrupted_with: None,
             interrupt_at: None,
             detaching: false,
-            contaminated_by: self
-                .jobs
-                .iter()
-                .filter(|j| j.is_live())
-                .map(|j| j.id)
-                .collect(),
+            contaminated_by: self.jobs.iter().filter(|j| j.is_live()).map(|j| j.id).collect(),
             stdin_reported: false,
         });
         self.events.push_back(ShellEvent::TurnBegan(seq));
@@ -579,8 +575,7 @@ impl AgentShell {
             && j.is_live()
         {
             j.state = JobState::Done(JobOutcome::Finished(st));
-            self.events
-                .push_back(ShellEvent::JobFinished(job, JobOutcome::Finished(st)));
+            self.events.push_back(ShellEvent::JobFinished(job, JobOutcome::Finished(st)));
         }
         self.take_events()
     }
@@ -622,11 +617,10 @@ impl AgentShell {
         self.expire_jobs(sup, now);
 
         // Escalate an interrupt that did not take.
-        let escalate = self.active.as_ref().and_then(|t| {
-            t.interrupt_at
-                .filter(|at| *at <= now)
-                .and(t.interrupted_with)
-        });
+        let escalate = self
+            .active
+            .as_ref()
+            .and_then(|t| t.interrupt_at.filter(|at| *at <= now).and(t.interrupted_with));
         if let Some(level) = escalate {
             match level.escalate() {
                 Some(next) => self.send_interrupt(sup, next, now)?,
@@ -875,9 +869,9 @@ impl AgentShell {
     /// so nobody takes over a running command by accident.
     pub fn acquire_human(&mut self, client: ClientId, now: Instant) -> Result<()> {
         match self.holder {
-            Holder::Agent { seq, .. } => Err(Error::Refused(format!(
-                "turn {seq} is running; interrupt it first"
-            ))),
+            Holder::Agent { seq, .. } => {
+                Err(Error::Refused(format!("turn {seq} is running; interrupt it first")))
+            }
             Holder::Human { client: c, .. } if c != client => {
                 Err(Error::Refused("another client holds this shell".into()))
             }

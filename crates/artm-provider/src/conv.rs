@@ -270,8 +270,7 @@ impl SystemPrompt {
     /// the second is harder to notice.
     #[must_use]
     pub fn is_worth_caching(&self, model: Model, tools: ToolSet) -> bool {
-        let tools_bytes: usize =
-            serde_json::to_string(&tools.render()).map_or(0, |s| s.len());
+        let tools_bytes: usize = serde_json::to_string(&tools.render()).map_or(0, |s| s.len());
         let bytes = tools_bytes.saturating_add(self.static_part.len());
         let estimated_tokens = u64::try_from(bytes / 4).unwrap_or(u64::MAX);
         estimated_tokens >= u64::from(model.cache_minimum_tokens())
@@ -323,10 +322,7 @@ impl Message {
     /// A plain text message from the user.
     #[must_use]
     pub fn user_text(text: impl Into<String>) -> Self {
-        Self {
-            role: Role::User,
-            content: vec![json!({ "type": "text", "text": text.into() })],
-        }
+        Self { role: Role::User, content: vec![json!({ "type": "text", "text": text.into() })] }
     }
 
     /// An assistant turn, verbatim as it arrived.
@@ -339,7 +335,11 @@ impl Message {
     /// tool call failed, and it lets the model recover instead of repeating
     /// itself.
     #[must_use]
-    pub fn tool_result(tool_use_id: impl Into<String>, text: impl Into<String>, is_error: bool) -> Self {
+    pub fn tool_result(
+        tool_use_id: impl Into<String>,
+        text: impl Into<String>,
+        is_error: bool,
+    ) -> Self {
         let mut block = json!({
             "type": "tool_result",
             "tool_use_id": tool_use_id.into(),
@@ -511,7 +511,10 @@ mod tests {
             let name = t["name"].as_str().unwrap();
             assert_eq!(t["strict"], true, "{name}");
             assert_eq!(t["input_schema"]["additionalProperties"], false, "{name}");
-            assert!(t["input_schema"]["required"].as_array().is_some_and(|r| !r.is_empty()), "{name}");
+            assert!(
+                t["input_schema"]["required"].as_array().is_some_and(|r| !r.is_empty()),
+                "{name}"
+            );
         }
     }
 
@@ -582,10 +585,8 @@ mod tests {
         // the tool list that renders in front of it.
         let bytes = serde_json::to_string(&ToolSet::full().render()).unwrap().len();
         let shortfall = 512 * 4 - bytes.min(512 * 4);
-        let prompt = SystemPrompt {
-            static_part: "x".repeat(shortfall + 8),
-            volatile_part: String::new(),
-        };
+        let prompt =
+            SystemPrompt { static_part: "x".repeat(shortfall + 8), volatile_part: String::new() };
         assert!(
             bytes > 400,
             "the three tool definitions are a substantial part of the prefix: {bytes} bytes"
@@ -655,9 +656,9 @@ mod tests {
             .iter()
             .enumerate()
             .filter(|(_, m)| {
-                m["content"].as_array().is_some_and(|blocks| {
-                    blocks.iter().any(|b| b.get("cache_control").is_some())
-                })
+                m["content"]
+                    .as_array()
+                    .is_some_and(|blocks| blocks.iter().any(|b| b.get("cache_control").is_some()))
             })
             .map(|(i, _)| i)
             .collect();

@@ -56,7 +56,7 @@ impl Screen {
         if let Some(slot) = self.cells.get_mut(i) {
             *slot = cell;
         }
-        }
+    }
 
     fn row(&self, row: u16) -> &[Cell] {
         let w = self.size.cols as usize;
@@ -409,7 +409,9 @@ mod tests {
         let cells: usize = ops
             .iter()
             .filter_map(|o| match o {
-                RenderOp::Cells(runs) => Some(runs.iter().map(|r| usize::from(r.len)).sum::<usize>()),
+                RenderOp::Cells(runs) => {
+                    Some(runs.iter().map(|r| usize::from(r.len)).sum::<usize>())
+                }
                 _ => None,
             })
             .sum();
@@ -453,22 +455,21 @@ mod tests {
     fn overlays_are_drawn_over_the_panes() {
         let mut c = Compositor::new(Size::new(30, 5), caps());
         let g = grid_with("pane content here", Size::new(30, 5));
-        let chrome = Chrome {
-            overlays: vec![(0, "STATUS".into(), Cell::BLANK)],
-            ..Chrome::default()
-        };
+        let chrome =
+            Chrome { overlays: vec![(0, "STATUS".into(), Cell::BLANK)], ..Chrome::default() };
         c.compose(&[(Rect::new(0, 0, 30, 5), &g)], &chrome);
-        assert!(text_at(&c, 0).starts_with("STATUS"), "the status bar must win: {:?}", text_at(&c, 0));
+        assert!(
+            text_at(&c, 0).starts_with("STATUS"),
+            "the status bar must win: {:?}",
+            text_at(&c, 0)
+        );
     }
 
     #[test]
     fn borders_are_drawn_with_corners() {
         let mut c = Compositor::new(Size::new(10, 4), caps());
         let g = grid_with("", Size::new(10, 4));
-        let chrome = Chrome {
-            borders: vec![(Rect::new(0, 0, 10, 4), true)],
-            ..Chrome::default()
-        };
+        let chrome = Chrome { borders: vec![(Rect::new(0, 0, 10, 4), true)], ..Chrome::default() };
         c.compose(&[(Rect::new(1, 1, 8, 2), &g)], &chrome);
         assert_eq!(c.back_buffer().get(0, 0).unwrap().text.as_char(), Some('\u{250C}'));
         assert_eq!(c.back_buffer().get(9, 0).unwrap().text.as_char(), Some('\u{2510}'));

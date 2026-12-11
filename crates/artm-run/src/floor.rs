@@ -380,12 +380,8 @@ mod tests {
         let mut f = FloorQueue::new(4);
         let refusal =
             Refusal::transient(RefusalKind::Transport { attempts: 3 }, "429 rate_limit_error");
-        let effect = f.apply_refusal(
-            &refusal,
-            Some(Duration::from_secs(30)),
-            Duration::from_secs(5),
-            now,
-        );
+        let effect =
+            f.apply_refusal(&refusal, Some(Duration::from_secs(30)), Duration::from_secs(5), now);
         assert_eq!(effect, FloorEffect::CooledDown { attempts: 3 });
 
         for n in 1..=4 {
@@ -435,7 +431,8 @@ mod tests {
         assert!(f.is_closed());
         assert!(f.closed_reason().expect("a reason").contains("spend limit"));
 
-        let w = f.admit(id(1), now + Duration::from_secs(3600)).expect_err("an hour changes nothing");
+        let w =
+            f.admit(id(1), now + Duration::from_secs(3600)).expect_err("an hour changes nothing");
         assert!(matches!(w, Wait::Closed { .. }), "{w:?}");
 
         f.reopen();

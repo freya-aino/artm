@@ -208,13 +208,16 @@ impl Ledger {
     /// One line for the status bar.
     #[must_use]
     pub fn summary(&self) -> String {
-        let cache = self.usage.cache_hit_percent().map_or_else(
-            || "no prompt".to_string(),
-            |pct| format!("{pct}% cached"),
-        );
+        let cache = self
+            .usage
+            .cache_hit_percent()
+            .map_or_else(|| "no prompt".to_string(), |pct| format!("{pct}% cached"));
         format!(
             "{} over {} turn(s), {} in / {} out, {cache}",
-            self.cost, self.turns, self.usage.prompt_tokens(), self.usage.output_tokens
+            self.cost,
+            self.turns,
+            self.usage.prompt_tokens(),
+            self.usage.output_tokens
         )
     }
 }

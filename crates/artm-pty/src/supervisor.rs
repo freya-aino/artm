@@ -95,9 +95,7 @@ impl PtyConfig {
 
     /// The program to execute, or an error if `argv` is empty.
     pub fn program(&self) -> Result<&OsString> {
-        self.argv
-            .first()
-            .ok_or_else(|| artm_core::Error::Config("PtyConfig.argv is empty".into()))
+        self.argv.first().ok_or_else(|| artm_core::Error::Config("PtyConfig.argv is empty".into()))
     }
 }
 

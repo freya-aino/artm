@@ -76,8 +76,16 @@ pub enum RenderOp {
     ClearToEol,
     ClearScreen,
     /// Shift rows `[top, bot)` by `n`, positive meaning up.
-    ScrollRegion { top: u16, bot: u16, n: i16 },
-    Cursor { pos: Pos, shape: CursorShape, visible: bool },
+    ScrollRegion {
+        top: u16,
+        bot: u16,
+        n: i16,
+    },
+    Cursor {
+        pos: Pos,
+        shape: CursorShape,
+        visible: bool,
+    },
     /// Begin a synchronized update, so the frame appears atomically.
     SyncBegin,
     SyncEnd,

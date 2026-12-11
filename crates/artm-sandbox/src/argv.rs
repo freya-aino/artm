@@ -144,11 +144,7 @@ pub fn build_argv(profile: &SandboxProfile, parent: &Environment) -> Vec<OsStrin
         }),
         TmpPolicy::HostTmp => mounts.push(Mount {
             dst: OsString::from("/tmp"),
-            args: vec![
-                OsString::from("--bind"),
-                OsString::from("/tmp"),
-                OsString::from("/tmp"),
-            ],
+            args: vec![OsString::from("--bind"), OsString::from("/tmp"), OsString::from("/tmp")],
         }),
     }
 

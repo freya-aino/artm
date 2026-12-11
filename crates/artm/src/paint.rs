@@ -130,12 +130,7 @@ impl Painter {
     pub fn row_text(&self, row: u16) -> String {
         let size = self.screen().size();
         (0..size.cols)
-            .map(|col| {
-                self.screen()
-                    .get(col, row)
-                    .and_then(|c| c.text.as_char())
-                    .unwrap_or(' ')
-            })
+            .map(|col| self.screen().get(col, row).and_then(|c| c.text.as_char()).unwrap_or(' '))
             .collect::<String>()
             .trim_end()
             .to_owned()
@@ -220,7 +215,8 @@ impl Painter {
             return;
         }
         let size = Size::new(rect.w, rect.h);
-        let grid = self.text.entry(role).or_insert_with(|| Grid::new(size, artm_grid::Limits::tiny()));
+        let grid =
+            self.text.entry(role).or_insert_with(|| Grid::new(size, artm_grid::Limits::tiny()));
         if grid.size() != size {
             // A resize is not a reflow here: the content is recomputed from
             // state every frame, so truncating and redrawing is both correct
@@ -332,9 +328,7 @@ mod tests {
         let mut daemon = producer(shell_size, b"");
         let mut mirror = Mirror::new();
         mirror.ensure(pane(1), shell_size);
-        mirror
-            .apply_snapshot(pane(1), &daemon.snapshot(Region::viewport(shell_size)))
-            .unwrap();
+        mirror.apply_snapshot(pane(1), &daemon.snapshot(Region::viewport(shell_size))).unwrap();
 
         let mut painter = Painter::new(SCREEN, caps());
         let mut backend = NullBackend::with_caps(SCREEN, caps());
@@ -376,9 +370,7 @@ mod tests {
         let shell_size = bench.shell_size(SCREEN).unwrap();
         let daemon = producer(shell_size, b"steady");
         let mut mirror = Mirror::new();
-        mirror
-            .apply_snapshot(pane(1), &daemon.snapshot(Region::viewport(shell_size)))
-            .unwrap();
+        mirror.apply_snapshot(pane(1), &daemon.snapshot(Region::viewport(shell_size))).unwrap();
 
         let mut painter = Painter::new(SCREEN, caps());
         let mut backend = NullBackend::with_caps(SCREEN, caps());
@@ -403,9 +395,7 @@ mod tests {
 
         let mut daemon = producer(shell_size, b"old contents");
         let mut mirror = Mirror::new();
-        mirror
-            .apply_snapshot(pane(1), &daemon.snapshot(Region::viewport(shell_size)))
-            .unwrap();
+        mirror.apply_snapshot(pane(1), &daemon.snapshot(Region::viewport(shell_size))).unwrap();
         // A lost delta.
         daemon.feed(b"lost");
         let _ = daemon.take_delta();
@@ -467,9 +457,7 @@ mod tests {
             daemon.feed(format!("line {i}\r\n").as_bytes());
         }
         let mut mirror = Mirror::new();
-        mirror
-            .apply_snapshot(pane(1), &daemon.snapshot(Region::viewport(shell_size)))
-            .unwrap();
+        mirror.apply_snapshot(pane(1), &daemon.snapshot(Region::viewport(shell_size))).unwrap();
 
         let mut painter = Painter::new(SCREEN, caps());
         let mut backend = NullBackend::with_caps(SCREEN, caps());
@@ -519,17 +507,13 @@ mod tests {
         let mut backend = NullBackend::with_caps(SCREEN, caps());
         let roster_rect = bench.rect_of(SCREEN, PaneRole::Roster).unwrap();
         let empty = Mirror::new();
-        let panes = compose_panes(
-            &bench,
-            &empty,
-            &roster,
-            &[],
-            Size::new(roster_rect.w, roster_rect.h),
-        );
+        let panes =
+            compose_panes(&bench, &empty, &roster, &[], Size::new(roster_rect.w, roster_rect.h));
         painter.paint(&mut backend, &bench, &panes, "", None).unwrap();
 
         assert_eq!(pane_row(&painter, roster_rect, 0), "runs", "the roster header");
-        let found = (1..roster_rect.h).any(|r| pane_row(&painter, roster_rect, r).contains("review"));
+        let found =
+            (1..roster_rect.h).any(|r| pane_row(&painter, roster_rect, r).contains("review"));
         assert!(found, "the waiting run must be visible in the roster pane's own columns");
     }
 
@@ -540,9 +524,7 @@ mod tests {
         let shell_size = bench.shell_size(SCREEN).unwrap();
         let daemon = producer(shell_size, b"$ ");
         let mut mirror = Mirror::new();
-        mirror
-            .apply_snapshot(pane(1), &daemon.snapshot(Region::viewport(shell_size)))
-            .unwrap();
+        mirror.apply_snapshot(pane(1), &daemon.snapshot(Region::viewport(shell_size))).unwrap();
 
         let mut painter = Painter::new(SCREEN, caps());
         let mut backend = NullBackend::with_caps(SCREEN, caps());
@@ -637,9 +619,7 @@ mod tests {
 
         let daemon = producer(oversized, &b"x".repeat(usize::from(oversized.cols)));
         let mut mirror = Mirror::new();
-        mirror
-            .apply_snapshot(pane(1), &daemon.snapshot(Region::viewport(oversized)))
-            .unwrap();
+        mirror.apply_snapshot(pane(1), &daemon.snapshot(Region::viewport(oversized))).unwrap();
 
         let mut painter = Painter::new(SCREEN, caps());
         let mut backend = NullBackend::with_caps(SCREEN, caps());
@@ -676,5 +656,4 @@ mod tests {
         assert!(first.starts_with("cargo test"), "{first:?}");
         assert!(second.starts_with("running 12s"), "{second:?}");
     }
-
 }

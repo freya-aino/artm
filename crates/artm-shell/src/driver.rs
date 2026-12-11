@@ -324,9 +324,7 @@ impl ShellDriver {
                     // The child closed the terminal. Nothing more will ever
                     // arrive, so this is reported once and the driver stops.
                     self.stopped = true;
-                    out.push(ShellEvent::Broken {
-                        reason: "the shell closed its terminal".into(),
-                    });
+                    out.push(ShellEvent::Broken { reason: "the shell closed its terminal".into() });
                     return Ok(());
                 }
                 Ok(n) => {
@@ -460,8 +458,7 @@ impl ShellDriver {
             .iter()
             .filter(|w| w.fd.is_none())
             .filter(|w| {
-                w.pid
-                    .is_some_and(|pid| !std::path::Path::new(&format!("/proc/{pid}")).exists())
+                w.pid.is_some_and(|pid| !std::path::Path::new(&format!("/proc/{pid}")).exists())
             })
             .map(|w| w.job)
             .collect();
@@ -567,8 +564,7 @@ mod tests {
             let n = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |d| d.as_nanos());
-            let p = std::env::temp_dir()
-                .join(format!("artm-drv-{tag}-{}-{n}", std::process::id()));
+            let p = std::env::temp_dir().join(format!("artm-drv-{tag}-{}-{n}", std::process::id()));
             std::fs::create_dir_all(&p).expect("scratch dir");
             Self(p)
         }
@@ -606,9 +602,7 @@ mod tests {
         fn read(&mut self, _h: PtyHandle, buf: &mut [u8]) -> Result<usize> {
             match rustix::io::read(self.read.as_fd(), buf) {
                 Ok(n) => Ok(n),
-                Err(e)
-                    if e == rustix::io::Errno::AGAIN || e == rustix::io::Errno::WOULDBLOCK =>
-                {
+                Err(e) if e == rustix::io::Errno::AGAIN || e == rustix::io::Errno::WOULDBLOCK => {
                     Err(Error::WouldBlock)
                 }
                 Err(e) => Err(Error::Io(std::io::Error::from(e))),
@@ -685,7 +679,8 @@ mod tests {
             let mut sup = PipeSupervisor::new(
                 pty_r.try_clone().expect("dup the pty read end for the supervisor"),
             );
-            let handle = sup.spawn(&PtyConfig::new("bash", &scratch.0, Size { rows: 24, cols: 80 }))
+            let handle = sup
+                .spawn(&PtyConfig::new("bash", &scratch.0, Size { rows: 24, cols: 80 }))
                 .expect("spawn");
             let plan = ShellPlan {
                 dir: scratch.0.clone(),
@@ -735,13 +730,10 @@ mod tests {
         /// One step, with a hard ceiling so a wrong test hangs the test rather
         /// than the suite.
         async fn step(&mut self) {
-            let evs = tokio::time::timeout(
-                Duration::from_secs(5),
-                self.driver.step(&mut self.sup),
-            )
-            .await
-            .expect("the driver stepped within five seconds")
-            .expect("step");
+            let evs = tokio::time::timeout(Duration::from_secs(5), self.driver.step(&mut self.sup))
+                .await
+                .expect("the driver stepped within five seconds")
+                .expect("step");
             self.events.extend(evs);
         }
 
@@ -779,10 +771,7 @@ mod tests {
                 description: "a turn".into(),
                 budget: Budget::default(),
             };
-            self.driver
-                .shell_mut()
-                .dispatch(&mut self.sup, &req, Instant::now())
-                .expect("dispatch")
+            self.driver.shell_mut().dispatch(&mut self.sup, &req, Instant::now()).expect("dispatch")
         }
     }
 
@@ -790,8 +779,7 @@ mod tests {
     async fn the_driver_feeds_the_pty_and_the_control_fifo_to_the_same_core() {
         let mut r = Rig::new("turn", DriverConfig::default());
         r.prompt();
-        r.until("ready", |e| e.iter().any(|e| matches!(e, ShellEvent::Ready)))
-            .await;
+        r.until("ready", |e| e.iter().any(|e| matches!(e, ShellEvent::Ready))).await;
         assert!(r.driver.shell().is_ready());
 
         let seq = r.dispatch("echo hi", None);
@@ -800,10 +788,8 @@ mod tests {
         r.pty(format!("\x1b]133;C;artm={NONCE}:{seq}\x07hi\n").as_bytes());
         r.pty(format!("\x1b]133;D;0;artm={NONCE}:{seq}\x07").as_bytes());
         r.ctl(&format!("E {seq} 0 -"));
-        r.until("the turn to end", |e| {
-            e.iter().any(|e| matches!(e, ShellEvent::TurnEnded(..)))
-        })
-        .await;
+        r.until("the turn to end", |e| e.iter().any(|e| matches!(e, ShellEvent::TurnEnded(..))))
+            .await;
 
         match r.last_outcome() {
             Some(TurnOutcome::Finished { exit, text, .. }) => {
@@ -820,8 +806,7 @@ mod tests {
         // sleeps. This is the half that sleeps.
         let mut r = Rig::new("deadline", DriverConfig::default());
         r.prompt();
-        r.until("ready", |e| e.iter().any(|e| matches!(e, ShellEvent::Ready)))
-            .await;
+        r.until("ready", |e| e.iter().any(|e| matches!(e, ShellEvent::Ready))).await;
 
         let seq = r.dispatch("sleep 60", Some(Duration::from_millis(50)));
         r.pty(format!("\x1b]133;C;artm={NONCE}:{seq}\x07starting\n").as_bytes());
@@ -849,8 +834,7 @@ mod tests {
         assert!(!r.driver.shell().is_ready(), "half a record is not a prompt");
 
         r.ctl_bytes(b"' 12345\n");
-        r.until("ready", |e| e.iter().any(|e| matches!(e, ShellEvent::Ready)))
-            .await;
+        r.until("ready", |e| e.iter().any(|e| matches!(e, ShellEvent::Ready))).await;
         assert_eq!(r.driver.shell().cwd(), Some(std::path::Path::new(&cwd)));
     }
 
@@ -858,8 +842,7 @@ mod tests {
     async fn the_shell_closing_its_terminal_is_reported_as_broken_and_stops_the_driver() {
         let mut r = Rig::new("eof", DriverConfig::default());
         r.prompt();
-        r.until("ready", |e| e.iter().any(|e| matches!(e, ShellEvent::Ready)))
-            .await;
+        r.until("ready", |e| e.iter().any(|e| matches!(e, ShellEvent::Ready))).await;
 
         // Drop every writer: the next read is EOF, which for a PTY means the
         // child closed the terminal.

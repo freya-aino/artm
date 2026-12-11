@@ -149,7 +149,9 @@ pub enum RunEvent {
         worktree_dirty: bool,
     },
     /// The daemon restarted and this run's process is gone.
-    Orphaned { run: RunId },
+    Orphaned {
+        run: RunId,
+    },
 }
 
 impl RunEvent {
@@ -180,36 +182,89 @@ impl RunEvent {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Payload {
-    DaemonStarted { version: String },
+    DaemonStarted {
+        version: String,
+    },
     DaemonStopping,
-    ConfigReloaded { ok: bool, errors: Vec<String> },
+    ConfigReloaded {
+        ok: bool,
+        errors: Vec<String>,
+    },
 
-    SessionCreated { session: SessionId, name: String, workspace: WorkspaceId },
-    SessionClosed { session: SessionId },
-    SessionAttached { session: SessionId, clients: u32 },
-    SessionDetached { session: SessionId, clients: u32 },
+    SessionCreated {
+        session: SessionId,
+        name: String,
+        workspace: WorkspaceId,
+    },
+    SessionClosed {
+        session: SessionId,
+    },
+    SessionAttached {
+        session: SessionId,
+        clients: u32,
+    },
+    SessionDetached {
+        session: SessionId,
+        clients: u32,
+    },
 
-    PaneCreated { pane: PaneId, session: SessionId },
-    PaneClosed { pane: PaneId },
-    PaneTitleChanged { pane: PaneId, title: String },
-    PaneExited { pane: PaneId, code: Option<i32>, signal: Option<i32> },
-    PaneBell { pane: PaneId },
+    PaneCreated {
+        pane: PaneId,
+        session: SessionId,
+    },
+    PaneClosed {
+        pane: PaneId,
+    },
+    PaneTitleChanged {
+        pane: PaneId,
+        title: String,
+    },
+    PaneExited {
+        pane: PaneId,
+        code: Option<i32>,
+        signal: Option<i32>,
+    },
+    PaneBell {
+        pane: PaneId,
+    },
 
     Run(RunEvent),
 
-    WorktreeCreated { worktree: WorktreeId, path: String, branch: Option<String> },
-    WorktreeRemoved { worktree: WorktreeId, path: String },
-    WorktreeStatusChanged { worktree: WorktreeId, dirty: bool, ahead: u32, behind: u32 },
+    WorktreeCreated {
+        worktree: WorktreeId,
+        path: String,
+        branch: Option<String>,
+    },
+    WorktreeRemoved {
+        worktree: WorktreeId,
+        path: String,
+    },
+    WorktreeStatusChanged {
+        worktree: WorktreeId,
+        dirty: bool,
+        ahead: u32,
+        behind: u32,
+    },
     /// Two independent readers of git state disagreed, so no destructive action
     /// will be taken. See the worktree removal rails in `artm-worktree`'s
     /// `SPEC.md`.
-    WorktreeStatusConflict { worktree: WorktreeId, detail: String },
+    WorktreeStatusConflict {
+        worktree: WorktreeId,
+        detail: String,
+    },
 
-    Notify { urgency: Urgency, title: String, body: String },
+    Notify {
+        urgency: Urgency,
+        title: String,
+        body: String,
+    },
 
     /// This subscriber fell behind and events were discarded. Sent instead of
     /// silently diverging, so a client always knows to resync.
-    SubscriberLagged { dropped: u64, resume_seq: u64 },
+    SubscriberLagged {
+        dropped: u64,
+        resume_seq: u64,
+    },
 }
 
 impl Payload {
@@ -536,8 +591,13 @@ mod tests {
         let r = run_id(5);
         assert_eq!(RunEvent::Orphaned { run: r }.run(), r);
         assert_eq!(
-            RunEvent::Started { run: r, pane: PaneId::from_parts(1, 1), label: None, worktree: None }
-                .run(),
+            RunEvent::Started {
+                run: r,
+                pane: PaneId::from_parts(1, 1),
+                label: None,
+                worktree: None
+            }
+            .run(),
             r
         );
     }

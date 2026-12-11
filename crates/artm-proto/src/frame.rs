@@ -87,7 +87,9 @@ impl FrameHeader {
         }
         let len = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
         if len as usize > MAX_PAYLOAD {
-            return Err(Error::protocol(format!("frame of {len} bytes exceeds the {MAX_PAYLOAD} cap")));
+            return Err(Error::protocol(format!(
+                "frame of {len} bytes exceeds the {MAX_PAYLOAD} cap"
+            )));
         }
         let codec = Codec::from_u8(bytes[4])
             .ok_or_else(|| Error::protocol(format!("unknown codec {}", bytes[4])))?;
@@ -424,7 +426,10 @@ mod tests {
         }
 
         let mut w = FrameWriter::new(1024);
-        assert_eq!(w.push(FrameHeader::new(11, Codec::Postcard), b"hello world"), PushResult::Queued);
+        assert_eq!(
+            w.push(FrameHeader::new(11, Codec::Postcard), b"hello world"),
+            PushResult::Queued
+        );
         let mut sink = Trickle(Vec::new());
         assert_eq!(w.flush_to(&mut sink).unwrap(), FlushState::Drained);
         assert_eq!(&sink.0[HEADER_LEN..], b"hello world");
@@ -523,12 +528,8 @@ mod tests {
     fn urgent_frames_jump_the_queue() {
         let mut w = FrameWriter::new(4096);
         w.push(FrameHeader::new(1, Codec::Postcard), b"a");
-        let urgent = FrameHeader {
-            len: 1,
-            codec: Codec::Postcard,
-            flags: FrameFlags::URGENT,
-            channel: 0,
-        };
+        let urgent =
+            FrameHeader { len: 1, codec: Codec::Postcard, flags: FrameFlags::URGENT, channel: 0 };
         w.push(urgent, b"u");
         let mut sink = Vec::new();
         w.flush_to(&mut sink).unwrap();

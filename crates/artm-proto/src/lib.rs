@@ -26,9 +26,9 @@ pub mod frame;
 pub mod handshake;
 pub mod msg;
 
-pub use codec::{AnyCodec, MessageCodec, PostcardCodec};
 #[cfg(feature = "json")]
 pub use codec::JsonCodec;
+pub use codec::{AnyCodec, MessageCodec, PostcardCodec};
 pub use event::{Event, EventFilter, Payload, Reason, RunEvent, Subscription, TopicSet};
 pub use frame::{
     CHANNEL_CONTROL, Codec, FlushState, FrameFlags, FrameHeader, FrameReader, FrameWriter,

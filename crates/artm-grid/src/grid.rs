@@ -209,7 +209,8 @@ impl Grid {
             .rev()
             .find(|&i| self.line_text(i).is_some_and(|l| !l.trim().is_empty()));
         let end = last.map_or(0, |i| i + 1);
-        let start = end - i64::try_from(n).unwrap_or(i64::MAX).min(end + self.scrollback.len() as i64);
+        let start =
+            end - i64::try_from(n).unwrap_or(i64::MAX).min(end + self.scrollback.len() as i64);
         (start..end).filter_map(|i| self.line_text(i)).collect()
     }
 
@@ -887,12 +888,7 @@ mod tests {
 
     /// Dump of everything a client must agree with the daemon about.
     fn observable(g: &Grid) -> (Snapshot, Cursor, String, ModeFlags) {
-        (
-            g.snapshot(Region::viewport(g.size())),
-            g.cursor(),
-            g.title().to_owned(),
-            g.modes(),
-        )
+        (g.snapshot(Region::viewport(g.size())), g.cursor(), g.title().to_owned(), g.modes())
     }
 
     #[test]

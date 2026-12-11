@@ -136,8 +136,7 @@ impl Scrollback {
     pub fn push(&mut self, row: &Row) {
         let sr = ScrollRow::from_row(row);
         let cost = sr.bytes();
-        let need_new_chunk =
-            self.chunks.back().is_none_or(|c| c.rows.len() >= CHUNK_ROWS);
+        let need_new_chunk = self.chunks.back().is_none_or(|c| c.rows.len() >= CHUNK_ROWS);
         if need_new_chunk {
             self.chunks.push_back(Chunk::default());
         }
@@ -212,7 +211,10 @@ pub fn truncation_marker(dropped: u64, cols: u16) -> Row {
         if col >= cols {
             break;
         }
-        row.set(col, Cell { text: CellText::from_char(c), attrs: crate::cell::Attrs::DIM, ..Cell::BLANK });
+        row.set(
+            col,
+            Cell { text: CellText::from_char(c), attrs: crate::cell::Attrs::DIM, ..Cell::BLANK },
+        );
     }
     row
 }

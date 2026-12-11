@@ -54,10 +54,10 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 
-use artm_config::schema::{HookFailure, HookSpec, HOOK_POINTS};
+use artm_config::schema::{HOOK_POINTS, HookFailure, HookSpec};
 use artm_core::{Error, Result};
 use artm_sandbox::{Environment, ProfileContext, SandboxBackend, SandboxProfile};
-use artm_worktree::template::{expand, Vars};
+use artm_worktree::template::{Vars, expand};
 use serde::{Deserialize, Serialize};
 
 /// How long to wait between `try_wait` polls while a hook runs.
@@ -112,12 +112,19 @@ pub enum HookOutcome {
     Ok,
     /// Ran and exited non-zero. `stderr` is trimmed and capped: it is a
     /// diagnostic, not a transcript.
-    Failed { code: Option<i32>, stderr: String },
+    Failed {
+        code: Option<i32>,
+        stderr: String,
+    },
     /// Outlived `timeout` and was signalled.
-    TimedOut { after_ms: u64 },
+    TimedOut {
+        after_ms: u64,
+    },
     /// Never ran: the argv would not resolve, the gate refused it, or the
     /// sandbox would not build.
-    NotRun { reason: String },
+    NotRun {
+        reason: String,
+    },
 }
 
 impl HookOutcome {
@@ -142,15 +149,12 @@ pub fn resolve_argv(spec: &HookSpec, vars: &Vars) -> Result<Vec<String>> {
     spec.validate().map_err(Error::Config)?;
     let mut out = Vec::with_capacity(spec.run.len());
     for word in &spec.run {
-        out.push(expand(word, vars).map_err(|e| {
-            Error::Config(format!("hook on {:?}: {e}", spec.on))
-        })?);
+        out.push(
+            expand(word, vars).map_err(|e| Error::Config(format!("hook on {:?}: {e}", spec.on)))?,
+        );
     }
     if out.iter().all(|w| w.trim().is_empty()) {
-        return Err(Error::Config(format!(
-            "hook on {:?} resolved to an empty command",
-            spec.on
-        )));
+        return Err(Error::Config(format!("hook on {:?} resolved to an empty command", spec.on)));
     }
     Ok(out)
 }
@@ -359,10 +363,7 @@ fn spawn_and_wait(
         return HookOutcome::NotRun { reason: "an empty argv".into() };
     };
     let mut cmd = std::process::Command::new(program);
-    cmd.args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped());
+    cmd.args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
     if cwd.is_dir() {
         cmd.current_dir(cwd);
     }
@@ -606,10 +607,8 @@ mod tests {
     #[ignore = "spawns a process; nothing in artm-run's default test run forks"]
     fn a_host_hook_with_allow_exec_runs_and_a_failing_one_keeps_its_stderr() {
         let mut x = HookExecutor::new(true);
-        let hooks = vec![
-            spec("session.post_create", &["true"]),
-            spec("session.post_create", &["false"]),
-        ];
+        let hooks =
+            vec![spec("session.post_create", &["true"]), spec("session.post_create", &["false"])];
         let ran = x.run_point("session.post_create", &hooks, &vars(), None, None).expect("warn");
         assert_eq!(ran, 1);
         assert_eq!(x.journal()[0].outcome, HookOutcome::Ok);

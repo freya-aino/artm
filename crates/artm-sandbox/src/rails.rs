@@ -153,10 +153,11 @@ impl PathFacts {
         use std::os::unix::fs::MetadataExt as _;
 
         let mut facts = Self::plain(path);
-        facts.is_symlink = std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink())
-            || path.ancestors().skip(1).any(|a| {
-                std::fs::symlink_metadata(a).is_ok_and(|m| m.file_type().is_symlink())
-            });
+        facts.is_symlink =
+            std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink())
+                || path.ancestors().skip(1).any(|a| {
+                    std::fs::symlink_metadata(a).is_ok_and(|m| m.file_type().is_symlink())
+                });
         if let Ok(real) = std::fs::canonicalize(path) {
             facts.resolves_outside_tree = !real.starts_with(tree);
         }
@@ -306,13 +307,18 @@ fn depth(path: &Path) -> usize {
 /// Rule 1, applied to one path.
 fn check_path(path: &Path, label: &str) -> Option<Refusal> {
     if path.as_os_str().is_empty() {
-        return Some(Refusal::UnsafePath { path: path.to_owned(), reason: format!("empty {label}") });
+        return Some(Refusal::UnsafePath {
+            path: path.to_owned(),
+            reason: format!("empty {label}"),
+        });
     }
     if !path.is_absolute() {
         return Some(Refusal::UnsafePath {
             path: path.to_owned(),
-            reason: format!("{label} is relative; a bind is resolved in two namespaces and a \
-                             relative path means something different in each"),
+            reason: format!(
+                "{label} is relative; a bind is resolved in two namespaces and a \
+                             relative path means something different in each"
+            ),
         });
     }
     if path.components().any(|c| matches!(c, Component::ParentDir)) {
@@ -450,10 +456,7 @@ fn check_bind(
     // completely as a writable one.
     for secret in secrets {
         if overlaps(&bind.src, secret) {
-            refusals.push(Refusal::SecretExposed {
-                src: bind.src.clone(),
-                secret: secret.clone(),
-            });
+            refusals.push(Refusal::SecretExposed { src: bind.src.clone(), secret: secret.clone() });
         }
     }
     // `$HOME` itself, or anything above it. A worktree *under* `$HOME` is
@@ -469,10 +472,7 @@ fn check_bind(
 
     // Rule 2.
     if !p.is_writable_root(&bind.dst) {
-        refusals.push(Refusal::WritableEscapesRun {
-            dst: bind.dst.clone(),
-            src: bind.src.clone(),
-        });
+        refusals.push(Refusal::WritableEscapesRun { dst: bind.dst.clone(), src: bind.src.clone() });
     }
 
     // Rule 1's depth clause, writable binds only.
@@ -541,8 +541,7 @@ fn check_bind(
 /// defeats the point of reporting them together.
 #[must_use]
 pub fn refusal_error(refusals: &[Refusal]) -> artm_core::Error {
-    let joined =
-        refusals.iter().map(ToString::to_string).collect::<Vec<_>>().join("; ");
+    let joined = refusals.iter().map(ToString::to_string).collect::<Vec<_>>().join("; ");
     artm_core::Error::Refused(format!("sandbox profile refused: {joined}"))
 }
 
@@ -607,9 +606,9 @@ mod tests {
         p.binds.retain(|b| b.dst != Path::new(RUN));
         let refusals = check(&p, &plain_facts());
         assert!(
-            refusals.iter().any(
-                |r| matches!(r, Refusal::NotWritable { what, .. } if what == "run directory")
-            ),
+            refusals
+                .iter()
+                .any(|r| matches!(r, Refusal::NotWritable { what, .. } if what == "run directory")),
             "got {refusals:?}"
         );
     }
@@ -757,7 +756,8 @@ mod tests {
 
     #[test]
     fn a_mask_over_the_worktree_is_refused() {
-        for mask in [Mask::Dir(PathBuf::from(WT)), Mask::File(PathBuf::from(format!("{RUN}/ctl")))] {
+        for mask in [Mask::Dir(PathBuf::from(WT)), Mask::File(PathBuf::from(format!("{RUN}/ctl")))]
+        {
             let p = profile().with_mask(mask);
             let refusals = check(&p, &plain_facts());
             assert!(

@@ -54,7 +54,11 @@ pub struct TurnPrompt<'a> {
 impl<'a> TurnPrompt<'a> {
     #[must_use]
     pub const fn new(conversation: &'a Conversation) -> Self {
-        Self { conversation, tools: ToolSet { bash: true }, policy: CommandPolicy { async_after: None } }
+        Self {
+            conversation,
+            tools: ToolSet { bash: true },
+            policy: CommandPolicy { async_after: None },
+        }
     }
 }
 

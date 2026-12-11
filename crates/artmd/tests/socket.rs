@@ -22,7 +22,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use artm::transport::Connection;
-use artm::{Client, CLIENT_VERSION};
+use artm::{CLIENT_VERSION, Client};
 use artm_core::Size;
 use artm_proto::{AnyCodec, ClientCaps, ClientMsg, DaemonMsg, Features, Subscription, TopicSet};
 
@@ -68,9 +68,9 @@ impl Harness {
                 runtime_dir: runtime_for_thread.clone(),
                 state_dir: state_for_thread,
                 session_name: "e2e".to_owned(),
-                loader: artm_config::Loader::new(artm_config::Paths::rooted(
-                    std::path::Path::new("/nonexistent-artmd-e2e-config"),
-                )),
+                loader: artm_config::Loader::new(artm_config::Paths::rooted(std::path::Path::new(
+                    "/nonexistent-artmd-e2e-config",
+                ))),
             };
             // The socket exists from here on: `serve` binds before it awaits.
             drop(ready_tx);
@@ -110,9 +110,7 @@ impl Harness {
         let stream = artm::transport::connect(&self.runtime, "e2e").expect("connect");
         // A read timeout, so a daemon that says nothing is a failed test rather
         // than a hung one.
-        stream
-            .set_read_timeout(Some(Duration::from_secs(5)))
-            .expect("read timeout");
+        stream.set_read_timeout(Some(Duration::from_secs(5))).expect("read timeout");
         let mut client = Client::new(stream, AnyCodec::default());
         let negotiated = client.handshake(Features::client_default()).expect("handshake");
         assert_eq!(negotiated.codec, artm_proto::Codec::Postcard);
@@ -293,9 +291,7 @@ fn what_the_shell_prints_reaches_the_client_as_a_delta_it_can_apply() {
                 _ => {}
             }
         }
-        if primed
-            && let Some(m) = mirror.get(snapshot_pane)
-        {
+        if primed && let Some(m) = mirror.get(snapshot_pane) {
             saw_marker = (0..i64::from(m.grid().size().rows))
                 .filter_map(|r| m.grid().line_text(r))
                 .any(|line| line.contains(marker));
@@ -400,8 +396,7 @@ fn a_run_this_daemon_cannot_start_is_refused_with_a_sentence() {
 #[test]
 fn a_second_daemon_on_the_same_socket_is_refused_by_the_lock() {
     let h = Harness::start();
-    let err = artmd::SingleInstance::acquire(&h.runtime, "e2e")
-        .expect_err("one daemon per socket");
+    let err = artmd::SingleInstance::acquire(&h.runtime, "e2e").expect_err("one daemon per socket");
     assert!(err.to_string().contains("kill-server"), "{err}");
     assert!(h.state.exists());
 }

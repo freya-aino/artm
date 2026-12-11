@@ -192,10 +192,7 @@ impl Model {
             // MTok = 10 nanodollars. Recorded as a derivation, not as a fact.
             Self::Haiku55 => Pricing {
                 base: Price { input: 100, output: 500, cache_read: 10 },
-                long_context: Some((
-                    100_000,
-                    Price { input: 500, output: 2_500, cache_read: 50 },
-                )),
+                long_context: Some((100_000, Price { input: 500, output: 2_500, cache_read: 50 })),
             },
             // $8 / $40 per MTok, cache reads $0.20 (0.025x -- the cheapest
             // read-to-miss ratio of the four, which is why a keep-alive beats

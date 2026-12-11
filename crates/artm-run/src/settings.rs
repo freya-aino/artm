@@ -45,10 +45,10 @@
 
 use std::time::Duration;
 
+use artm_config::Config;
 use artm_config::schema::{
     BudgetConfig, EffortLevel, InterruptMax, JobsConfig, LeaseConfig, ProviderConfig, RunConfig,
 };
-use artm_config::Config;
 use artm_provider::{AnthropicConfig, Effort, Model, RetryPolicy};
 use artm_shell::{Budget, InterruptLevel, JobPolicy, ShellConfig};
 
@@ -158,8 +158,7 @@ impl TurnPolicy {
         Self {
             deadline: (!shell.turn_deadline.is_never()).then(|| shell.turn_deadline.to_duration()),
             interrupt_ceiling: interrupt_ceiling(shell.interrupt_max),
-            stalled_after: (!run.stalled_after.is_never())
-                .then(|| run.stalled_after.to_duration()),
+            stalled_after: (!run.stalled_after.is_never()).then(|| run.stalled_after.to_duration()),
         }
     }
 }
@@ -345,7 +344,8 @@ mod tests {
 
     #[test]
     fn a_never_lease_release_is_none_rather_than_a_three_hundred_million_year_timer() {
-        let cfg = LeaseConfig { idle_release: artm_config::Millis::NEVER, ..LeaseConfig::default() };
+        let cfg =
+            LeaseConfig { idle_release: artm_config::Millis::NEVER, ..LeaseConfig::default() };
         assert_eq!(LeasePolicy::from_config(&cfg).idle_release, None);
         assert!(LeasePolicy::default().idle_release.is_some());
     }

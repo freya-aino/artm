@@ -15,11 +15,11 @@ use std::time::{Duration, Instant};
 
 use artm_core::{ClientId, Confidence, Key};
 use artm_pty::{MockSupervisor, PtyConfig, PtyHandle, PtySupervisor};
+use artm_shell::Budget;
 use artm_shell::capture::TextSource;
 use artm_shell::framing::{ShellNonce, TurnSeq};
 use artm_shell::shell::{AgentShell, ShellConfig, ShellEvent, ShellPlan};
 use artm_shell::turn::{TurnIntent, TurnOutcome, TurnRequest};
-use artm_shell::Budget;
 
 const NONCE: &str = "0123456789abcdef0123456789abcdef";
 
@@ -442,10 +442,7 @@ fn a_command_that_outlives_its_timeout_detaches_and_the_shell_stays_usable() {
             "chunk {c}: the shell itself was never signalled"
         );
         // And the job's identity arrived.
-        assert!(
-            h.has_event(|e| matches!(e, ShellEvent::JobDetached { .. })),
-            "chunk {c}"
-        );
+        assert!(h.has_event(|e| matches!(e, ShellEvent::JobDetached { .. })), "chunk {c}");
         assert_eq!(h.shell.live_jobs(), 1);
 
         // The whole point: the next turn goes straight through.
@@ -499,10 +496,10 @@ fn a_detached_job_that_outlives_the_policy_is_killed_and_the_rule_is_named() {
     let mut h = Harness::with_config(
         "policy",
         64,
-        ShellConfig { jobs: artm_shell::JobPolicy {
-            max_detached: 4,
-            max_lifetime: Duration::from_secs(60),
-        }, ..ShellConfig::default() },
+        ShellConfig {
+            jobs: artm_shell::JobPolicy { max_detached: 4, max_lifetime: Duration::from_secs(60) },
+            ..ShellConfig::default()
+        },
     );
     h.start();
     h.expect(Behaviour::Hang);
@@ -514,11 +511,13 @@ fn a_detached_job_that_outlives_the_policy_is_killed_and_the_rule_is_named() {
 
     h.advance(Duration::from_secs(120));
     assert_eq!(h.shell.live_jobs(), 0, "the ceiling bit");
-    let killed = h.events.iter().any(|e| matches!(
-        e,
-        ShellEvent::JobFinished(_, artm_shell::JobOutcome::KilledByPolicy { rule })
-            if rule.contains("detached_max_ms")
-    ));
+    let killed = h.events.iter().any(|e| {
+        matches!(
+            e,
+            ShellEvent::JobFinished(_, artm_shell::JobOutcome::KilledByPolicy { rule })
+                if rule.contains("detached_max_ms")
+        )
+    });
     assert!(killed, "a kill you can argue with: {:?}", h.events);
     // Targeted at the job's group, not the shell.
     let pg = h.sup.pgrp_signals(h.handle).unwrap_or_default();
@@ -731,11 +730,7 @@ fn a_silent_shell_at_a_prompt_is_not_reported_as_blocked_on_input() {
 
     // MockSupervisor defaults the foreground group to the shell's own pid.
     h.advance(Duration::from_secs(30));
-    assert!(
-        !h.has_event(|e| matches!(e, ShellEvent::AwaitingStdin { .. })),
-        "{:?}",
-        h.events
-    );
+    assert!(!h.has_event(|e| matches!(e, ShellEvent::AwaitingStdin { .. })), "{:?}", h.events);
 }
 
 #[test]

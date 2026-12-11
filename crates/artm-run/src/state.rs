@@ -504,16 +504,9 @@ mod tests {
 
     fn run_with(settings: RunSettings) -> Run {
         let brief: OutputBrief = Budget::default().into();
-        let convo = Conversation::new(
-            SystemPrompt::harness(ToolSet::full(), brief),
-            "fix the build",
-        );
-        Run::new(
-            <RunId as artm_core::Key>::from_parts(0, 1),
-            settings,
-            convo,
-            Instant::now(),
-        )
+        let convo =
+            Conversation::new(SystemPrompt::harness(ToolSet::full(), brief), "fix the build");
+        Run::new(<RunId as artm_core::Key>::from_parts(0, 1), settings, convo, Instant::now())
     }
 
     fn decision(d: Decision, derivations: Vec<Derivation>, ids: &[&str]) -> TurnDecision {
@@ -629,10 +622,7 @@ mod tests {
         let mut r = run();
         r.record_decision(&command(&["toolu_1"]), Instant::now());
         let e = r
-            .finish_turn(
-                &[ToolResult::ok("toolu_1", "ok"), ToolResult::ok("toolu_9", "?")],
-                None,
-            )
+            .finish_turn(&[ToolResult::ok("toolu_1", "ok"), ToolResult::ok("toolu_9", "?")], None)
             .expect_err("an unmatched tool_result is also a 400");
         assert!(e.to_string().contains("toolu_9"), "{e}");
     }
@@ -703,11 +693,7 @@ mod tests {
         r.record_decision(&command(&["toolu_1"]), Instant::now());
         let mut text = TurnText::empty(80);
         text.confidence = Confidence::Medium;
-        r.record_outcome(&TurnOutcome::Finished {
-            exit: 0,
-            text,
-            wall: Duration::from_secs(1),
-        });
+        r.record_outcome(&TurnOutcome::Finished { exit: 0, text, wall: Duration::from_secs(1) });
         assert_eq!(r.confidence(), Confidence::Medium);
     }
 
@@ -777,12 +763,7 @@ mod tests {
         r.record_decision(&done(&["c"]), now);
         assert_eq!(
             r.timeline(),
-            [
-                TaskState::Starting,
-                TaskState::Working,
-                TaskState::Working,
-                TaskState::Finished
-            ],
+            [TaskState::Starting, TaskState::Working, TaskState::Working, TaskState::Finished],
             "two working turns are two facts, not one"
         );
         assert_eq!(r.turns(), 3);

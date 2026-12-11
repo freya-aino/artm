@@ -30,7 +30,9 @@ pub enum JobOutcome {
     Finished(ExitStatus),
     /// artm killed it, and names the rule that said so. A refusal or a kill
     /// that cannot say which rule it came from is one you cannot argue with.
-    KilledByPolicy { rule: &'static str },
+    KilledByPolicy {
+        rule: &'static str,
+    },
     /// The run ended while it was still live, so it died with the process group.
     DiedWithRun,
 }
@@ -87,10 +89,8 @@ impl DetachedJob {
             }
             JobState::Done(JobOutcome::DiedWithRun) => "died with the run".to_owned(),
         };
-        let log = self
-            .log_path
-            .as_ref()
-            .map_or_else(String::new, |p| format!(", log {}", p.display()));
+        let log =
+            self.log_path.as_ref().map_or_else(String::new, |p| format!(", log {}", p.display()));
         format!("[job {}: {state}, {secs}s, {} bytes{log}]", self.id, self.bytes)
     }
 }

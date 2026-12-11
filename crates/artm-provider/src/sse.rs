@@ -152,11 +152,7 @@ impl MessagesResponse {
         }
         Ok(Self {
             id: v.get("id").and_then(Value::as_str).unwrap_or_default().to_string(),
-            model: v
-                .get("model")
-                .and_then(Value::as_str)
-                .ok_or_else(|| bad("model"))?
-                .to_string(),
+            model: v.get("model").and_then(Value::as_str).ok_or_else(|| bad("model"))?.to_string(),
             stop_reason: stop,
             content: v
                 .get("content")
@@ -347,8 +343,7 @@ impl Assembler {
                 }
             }
             "tool_use" => {
-                let name =
-                    obj.get("name").and_then(Value::as_str).unwrap_or("unknown").to_string();
+                let name = obj.get("name").and_then(Value::as_str).unwrap_or("unknown").to_string();
                 // A tool with no arguments sends no deltas at all, and
                 // `content_block_start` already carries `"input": {}`.
                 if !buf.partial_json.is_empty() {
@@ -384,10 +379,7 @@ impl Assembler {
 }
 
 fn index_of(v: &Value) -> usize {
-    v.get("index")
-        .and_then(Value::as_u64)
-        .and_then(|i| usize::try_from(i).ok())
-        .unwrap_or(0)
+    v.get("index").and_then(Value::as_u64).and_then(|i| usize::try_from(i).ok()).unwrap_or(0)
 }
 
 fn push_str_field(into: &mut String, delta: &Value, field: &str) {

@@ -367,7 +367,9 @@ impl CredentialSource {
         match self {
             Self::Env { var } => format!("environment variable ${var}"),
             Self::File { path } => format!("file {}", path.display()),
-            Self::Command { run } => format!("command {:?}", run.first().map_or("", String::as_str)),
+            Self::Command { run } => {
+                format!("command {:?}", run.first().map_or("", String::as_str))
+            }
         }
     }
 
@@ -931,7 +933,7 @@ impl ShellConfig {
         }
         if self.degrade_after_prompts == 0 {
             return Err(
-                "shell.degrade_after_prompts = 0 would declare framing degraded immediately".into()
+                "shell.degrade_after_prompts = 0 would declare framing degraded immediately".into(),
             );
         }
         Ok(())
@@ -1050,7 +1052,9 @@ impl RunConfig {
     pub fn warnings(&self) -> Vec<String> {
         let mut out = Vec::new();
         if self.max_wall.is_never() {
-            out.push("run.max_wall is \"never\": nothing will stop a run that cannot finish".into());
+            out.push(
+                "run.max_wall is \"never\": nothing will stop a run that cannot finish".into(),
+            );
         }
         out
     }
@@ -1343,7 +1347,10 @@ mod tests {
         assert!(!c.sandbox.network, "a model with a shell and a network is a different risk");
         assert!(c.worktree.prune_requires_confirm);
         assert!(!c.worktree.include_adopted_in_prune, "adopted worktrees are never auto-pruned");
-        assert!(!c.worktree.delete_branch_on_remove, "removing a worktree must not delete a branch");
+        assert!(
+            !c.worktree.delete_branch_on_remove,
+            "removing a worktree must not delete a branch"
+        );
         assert!(c.daemon.idle_shutdown.is_never(), "the daemon must outlive clients by default");
         assert_eq!(c.daemon.on_exit, DaemonExitPolicy::Keep);
         assert!(!c.run.max_wall.is_never(), "an unbounded run is an unbounded bill");
@@ -1433,12 +1440,21 @@ value = "sk-ant-secret""#,
     #[test]
     fn every_credential_source_names_where_it_reads_from_and_never_the_secret() {
         for (text, needle) in [
-            (r#"kind = "env"
-var = "ANTHROPIC_API_KEY""#, "ANTHROPIC_API_KEY"),
-            (r#"kind = "file"
-path = "/home/u/.secrets/anthropic""#, ".secrets/anthropic"),
-            (r#"kind = "command"
-run = ["pass", "show", "anthropic"]"#, "pass"),
+            (
+                r#"kind = "env"
+var = "ANTHROPIC_API_KEY""#,
+                "ANTHROPIC_API_KEY",
+            ),
+            (
+                r#"kind = "file"
+path = "/home/u/.secrets/anthropic""#,
+                ".secrets/anthropic",
+            ),
+            (
+                r#"kind = "command"
+run = ["pass", "show", "anthropic"]"#,
+                "pass",
+            ),
         ] {
             let c: CredentialSource = toml::from_str(text).expect("should parse");
             assert!(c.describe().contains(needle), "{}", c.describe());
@@ -1674,10 +1690,7 @@ idle_release = "2m"
     fn every_hook_point_is_namespaced_so_the_owner_of_each_is_obvious() {
         for point in HOOK_POINTS {
             let (ns, rest) = point.split_once('.').expect("every point is <subject>.<moment>");
-            assert!(
-                ["run", "worktree", "session", "daemon"].contains(&ns),
-                "{point} has no owner"
-            );
+            assert!(["run", "worktree", "session", "daemon"].contains(&ns), "{point} has no owner");
             assert!(!rest.is_empty());
         }
     }
@@ -1686,7 +1699,10 @@ idle_release = "2m"
     fn passthrough_defaults_protect_the_keys_a_pane_program_owns() {
         let p = PassthroughConfig::default();
         for key in ["<Esc>", "<C-c>", "<S-Tab>", "<C-r>"] {
-            assert!(p.always.contains(&key.to_owned()), "{key} must never be stolen in insert mode");
+            assert!(
+                p.always.contains(&key.to_owned()),
+                "{key} must never be stolen in insert mode"
+            );
         }
         assert!(p.respect_pane_reserve);
     }

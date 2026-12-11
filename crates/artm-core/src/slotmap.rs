@@ -192,10 +192,8 @@ impl<K: Key, V> SlotMap<K, V> {
 
     /// Remove every entry for which `keep` returns false.
     pub fn retain(&mut self, mut keep: impl FnMut(K, &mut V) -> bool) {
-        let doomed: Vec<K> = self
-            .iter_mut()
-            .filter_map(|(k, v)| if keep(k, v) { None } else { Some(k) })
-            .collect();
+        let doomed: Vec<K> =
+            self.iter_mut().filter_map(|(k, v)| if keep(k, v) { None } else { Some(k) }).collect();
         for k in doomed {
             self.remove(k);
         }

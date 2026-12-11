@@ -119,7 +119,9 @@ impl EpollToken {
 impl std::fmt::Debug for EpollToken {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self.kind() {
-            Some(k) => write!(f, "EpollToken({k:?}, slot={}, gen={})", self.slot(), self.generation()),
+            Some(k) => {
+                write!(f, "EpollToken({k:?}, slot={}, gen={})", self.slot(), self.generation())
+            }
             None => write!(f, "EpollToken(invalid, raw={:#x})", self.0),
         }
     }
@@ -146,7 +148,11 @@ mod tests {
                     let t = EpollToken::new(kind, slot, generation);
                     let raw = t.raw();
                     let back = EpollToken::from_raw(raw);
-                    assert_eq!(back.decode(), Some((kind, slot, generation)), "{kind:?} {slot} {generation}");
+                    assert_eq!(
+                        back.decode(),
+                        Some((kind, slot, generation)),
+                        "{kind:?} {slot} {generation}"
+                    );
                 }
             }
         }

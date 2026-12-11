@@ -128,7 +128,9 @@ pub fn finish(reply: &DaemonMsg, codec: Codec) -> Result<Negotiated> {
             Ok(Negotiated { features: *features, codec, proto_minor: *proto_minor })
         }
         DaemonMsg::HelloErr { reason } => Err(artm_core::Error::protocol(match reason {
-            HelloError::BadMagic => "the daemon did not recognise this as an artm client".to_owned(),
+            HelloError::BadMagic => {
+                "the daemon did not recognise this as an artm client".to_owned()
+            }
             HelloError::MajorMismatch { daemon, client } => format!(
                 "protocol mismatch: daemon speaks v{daemon}, this client speaks v{client}. \
                  Restart the daemon with `artm kill-server`."
@@ -136,14 +138,12 @@ pub fn finish(reply: &DaemonMsg, codec: Codec) -> Result<Negotiated> {
             HelloError::UnsupportedCodec { codec } => {
                 format!("the daemon does not accept the {codec:?} codec")
             }
-            HelloError::Unauthorized => {
-                "this socket belongs to another user".to_owned()
-            }
+            HelloError::Unauthorized => "this socket belongs to another user".to_owned(),
             HelloError::ServerShuttingDown => "the daemon is shutting down".to_owned(),
         })),
-        other => Err(artm_core::Error::protocol(format!(
-            "expected a handshake reply, got {other:?}"
-        ))),
+        other => {
+            Err(artm_core::Error::protocol(format!("expected a handshake reply, got {other:?}")))
+        }
     }
 }
 
@@ -282,9 +282,8 @@ mod tests {
 
     #[test]
     fn finish_turns_a_refusal_into_an_actionable_message() {
-        let reply = DaemonMsg::HelloErr {
-            reason: HelloError::MajorMismatch { daemon: 1, client: 0 },
-        };
+        let reply =
+            DaemonMsg::HelloErr { reason: HelloError::MajorMismatch { daemon: 1, client: 0 } };
         let err = finish(&reply, Codec::Postcard).unwrap_err();
         let text = err.to_string();
         assert!(text.contains("protocol mismatch"), "{text}");

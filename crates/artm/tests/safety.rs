@@ -44,7 +44,11 @@ fn sources() -> Vec<(PathBuf, String)> {
     for dir in ["src", "tests"] {
         collect(&crate_root().join(dir), &mut out);
     }
-    assert!(out.len() >= 8, "the source scan found only {} files, which cannot be right", out.len());
+    assert!(
+        out.len() >= 8,
+        "the source scan found only {} files, which cannot be right",
+        out.len()
+    );
     for (_, text) in &mut out {
         *text = code_only(text);
     }
@@ -53,10 +57,7 @@ fn sources() -> Vec<(PathBuf, String)> {
 
 /// A file's lines with the ones that are nothing but a comment dropped.
 fn code_only(text: &str) -> String {
-    text.lines()
-        .filter(|line| !line.trim_start().starts_with("//"))
-        .collect::<Vec<_>>()
-        .join("\n")
+    text.lines().filter(|line| !line.trim_start().starts_with("//")).collect::<Vec<_>>().join("\n")
 }
 
 fn collect(dir: &Path, out: &mut Vec<(PathBuf, String)>) {
@@ -92,11 +93,7 @@ fn the_real_terminal_is_claimed_only_from_the_binarys_entry_point() {
         } else if name == "safety.rs" {
             // This file names it in prose and in this test.
         } else {
-            assert_eq!(
-                hits, 0,
-                "{} names claim_from_main; only main.rs may",
-                path.display()
-            );
+            assert_eq!(hits, 0, "{} names claim_from_main; only main.rs may", path.display());
         }
     }
 }

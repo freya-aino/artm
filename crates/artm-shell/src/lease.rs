@@ -139,10 +139,7 @@ impl HumanInterlude {
             }
         }
         if let Some(cwd) = &self.cwd_changed {
-            s.push_str(&format!(
-                "[artm: your working directory is now {}.]\n",
-                cwd.display()
-            ));
+            s.push_str(&format!("[artm: your working directory is now {}.]\n", cwd.display()));
         }
         if self.env_changed {
             s.push_str("[artm: exported variables in your shell changed.]\n");

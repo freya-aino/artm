@@ -327,7 +327,12 @@ impl AnthropicProvider {
     }
 
     /// A refused turn, for the paths where there is no response to price.
-    fn refused(&self, refusal: Refusal, latency: Duration, request_id: Option<String>) -> TurnDecision {
+    fn refused(
+        &self,
+        refusal: Refusal,
+        latency: Duration,
+        request_id: Option<String>,
+    ) -> TurnDecision {
         let description = refusal.kind.label();
         let decision = Decision::Refused(refusal);
         TurnDecision {
@@ -470,10 +475,7 @@ fn transport_failure(e: &reqwest::Error, connect_timeout: Duration) -> WireFailu
 fn status_failure(code: u16, retry_after: Option<Duration>, body: &str) -> WireFailure {
     let parsed: Option<Value> = serde_json::from_str(body).ok();
     let error = parsed.as_ref().and_then(|v| v.get("error"));
-    let kind = error
-        .and_then(|e| e.get("type"))
-        .and_then(Value::as_str)
-        .map(ToString::to_string);
+    let kind = error.and_then(|e| e.get("type")).and_then(Value::as_str).map(ToString::to_string);
     let error_code = error
         .and_then(|e| e.get("details"))
         .and_then(|d| d.get("error_code"))
@@ -631,7 +633,9 @@ mod tests {
     /// A credential in a log is a credential that has to be rotated.
     #[test]
     fn a_credential_never_prints_its_secret() {
-        for c in [Credential::ApiKey("sk-ant-SECRET".into()), Credential::OAuthToken("SECRET".into())] {
+        for c in
+            [Credential::ApiKey("sk-ant-SECRET".into()), Credential::OAuthToken("SECRET".into())]
+        {
             let s = format!("{c:?}");
             assert!(!s.contains("SECRET"), "{s}");
             assert!(s.contains("redacted"), "{s}");

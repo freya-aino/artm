@@ -114,24 +114,43 @@ pub enum Reconciliation {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Refusal {
     /// Rule 2: uncommitted work, including untracked files.
-    Dirty { modified: u32, staged: u32, untracked: u32, conflicted: u32 },
+    Dirty {
+        modified: u32,
+        staged: u32,
+        untracked: u32,
+        conflicted: u32,
+    },
     /// Rule 3: commits that exist nowhere else.
-    UnpushedWork { ahead: u32, unmerged: u32 },
+    UnpushedWork {
+        ahead: u32,
+        unmerged: u32,
+    },
     /// Rule 4: a process is working in there.
-    InUse { detail: String },
+    InUse {
+        detail: String,
+    },
     /// Rule 5: not created by artm.
     NotArtmCreated,
     Locked,
     /// Rule 5: the repository's own main worktree.
     PrimaryWorktree,
     /// Rule 1 / 6: the path fails a sanity check.
-    UnsafePath { reason: String },
+    UnsafePath {
+        reason: String,
+    },
     /// A live session still references it.
-    SessionActive { sessions: usize },
+    SessionActive {
+        sessions: usize,
+    },
     /// Younger than `--older-than`.
-    TooRecent { age_ms: u64, required_ms: u64 },
+    TooRecent {
+        age_ms: u64,
+        required_ms: u64,
+    },
     /// Stashes referencing this worktree would be orphaned.
-    HasStashes { count: u32 },
+    HasStashes {
+        count: u32,
+    },
     /// Status could not be read, so cleanliness is unknown.
     StatusUnknown,
 }
@@ -263,9 +282,7 @@ pub fn check_removable(ctx: &RemovalContext<'_>) -> Vec<Refusal> {
     // Rule 6: git must agree this is a worktree, so artm never deletes a
     // directory git does not consider its own.
     if !ctx.listed_by_git {
-        refusals.push(Refusal::UnsafePath {
-            reason: "not listed by `git worktree list`".into(),
-        });
+        refusals.push(Refusal::UnsafePath { reason: "not listed by `git worktree list`".into() });
     }
     if ctx.active_sessions > 0 {
         refusals.push(Refusal::SessionActive { sessions: ctx.active_sessions });
@@ -288,10 +305,8 @@ pub fn check_removable(ctx: &RemovalContext<'_>) -> Vec<Refusal> {
                 });
             }
             if st.has_unpushed_work() {
-                refusals.push(Refusal::UnpushedWork {
-                    ahead: st.ahead,
-                    unmerged: st.unmerged_commits,
-                });
+                refusals
+                    .push(Refusal::UnpushedWork { ahead: st.ahead, unmerged: st.unmerged_commits });
             }
             if st.stash_count > 0 {
                 refusals.push(Refusal::HasStashes { count: st.stash_count });
@@ -342,7 +357,13 @@ pub trait GitBackend: std::fmt::Debug {
     fn version(&self) -> Result<String>;
     fn list_worktrees(&self, repo: &Path) -> Result<Vec<(PathBuf, Option<String>, String)>>;
     fn status(&self, worktree: &Path) -> Result<Status>;
-    fn add_worktree(&self, repo: &Path, path: &Path, branch: &str, from: Option<&str>) -> Result<()>;
+    fn add_worktree(
+        &self,
+        repo: &Path,
+        path: &Path,
+        branch: &str,
+        from: Option<&str>,
+    ) -> Result<()>;
     /// Must shell out to `git worktree remove`, never unlink directly.
     fn remove_worktree(&self, repo: &Path, path: &Path) -> Result<()>;
     fn prune(&self, repo: &Path) -> Result<()>;
@@ -566,21 +587,29 @@ impl GitBackend for GitCli {
         // failure degrades the sample rather than failing the call: a status we
         // cannot fully take is still worth more than no status at all.
         if let Ok(s) = self.run(Some(worktree), &["stash", "list"]) {
-            st.stash_count = u32::try_from(s.lines().filter(|l| !l.is_empty()).count())
-                .unwrap_or(u32::MAX);
+            st.stash_count =
+                u32::try_from(s.lines().filter(|l| !l.is_empty()).count()).unwrap_or(u32::MAX);
         }
         if !st.has_upstream {
             // Commits reachable from HEAD but from no remote-tracking ref: the
             // work that would vanish with the worktree. This is the number the
             // removal rails consult when there is no upstream to compare to.
-            if let Ok(s) = self.run(Some(worktree), &["rev-list", "--count", "HEAD", "--not", "--remotes"]) {
+            if let Ok(s) =
+                self.run(Some(worktree), &["rev-list", "--count", "HEAD", "--not", "--remotes"])
+            {
                 st.unmerged_commits = s.trim().parse().unwrap_or(0);
             }
         }
         Ok(st)
     }
 
-    fn add_worktree(&self, repo: &Path, path: &Path, branch: &str, from: Option<&str>) -> Result<()> {
+    fn add_worktree(
+        &self,
+        repo: &Path,
+        path: &Path,
+        branch: &str,
+        from: Option<&str>,
+    ) -> Result<()> {
         let p = path.to_string_lossy();
         // Creating the branch and checking out an existing one are different
         // commands, and guessing wrong fails with a confusing git error. Ask
@@ -693,8 +722,7 @@ mod tests {
 
         // No upstream at all: commits not reachable from the default branch are
         // just as lost.
-        let no_upstream =
-            Status { has_upstream: false, unmerged_commits: 2, ..Default::default() };
+        let no_upstream = Status { has_upstream: false, unmerged_commits: 2, ..Default::default() };
         assert!(
             check_removable(&ctx(&wt, Some(no_upstream)))
                 .iter()
@@ -724,9 +752,7 @@ mod tests {
     #[test]
     fn adopted_and_primary_worktrees_are_not_auto_removable() {
         let adopted = worktree(Origin::Adopted);
-        assert!(
-            check_removable(&ctx(&adopted, Some(clean()))).contains(&Refusal::NotArtmCreated)
-        );
+        assert!(check_removable(&ctx(&adopted, Some(clean()))).contains(&Refusal::NotArtmCreated));
 
         let primary = worktree(Origin::PrimaryRepo);
         let refusals = check_removable(&ctx(&primary, Some(clean())));
@@ -850,7 +876,10 @@ mod tests {
     fn all_applicable_refusals_are_reported_together() {
         let mut wt = worktree(Origin::Adopted);
         wt.locked = true;
-        let mut c = ctx(&wt, Some(Status { modified: 1, ahead: 1, has_upstream: true, ..Default::default() }));
+        let mut c = ctx(
+            &wt,
+            Some(Status { modified: 1, ahead: 1, has_upstream: true, ..Default::default() }),
+        );
         c.active_sessions = 1;
         let refusals = check_removable(&c);
         assert!(refusals.len() >= 5, "expected the whole picture, got {refusals:?}");
@@ -914,9 +943,7 @@ mod tests {
         if git.version().is_err() {
             return; // no git here; the version test above covers that case
         }
-        let err = git
-            .list_worktrees(Path::new("/nonexistent/definitely-not-a-repo"))
-            .unwrap_err();
+        let err = git.list_worktrees(Path::new("/nonexistent/definitely-not-a-repo")).unwrap_err();
         match err {
             Error::Subprocess { ref program, ref stderr, .. } => {
                 assert!(program.starts_with("git worktree list"), "{program}");

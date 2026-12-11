@@ -147,9 +147,7 @@ fn init_logging(path: Option<&std::path::Path>, level: &str, stderr: bool) {
         return;
     }
     if stderr {
-        let _ = tracing_subscriber::fmt()
-            .with_max_level(level)
-            .with_writer(std::io::stderr)
-            .try_init();
+        let _ =
+            tracing_subscriber::fmt().with_max_level(level).with_writer(std::io::stderr).try_init();
     }
 }

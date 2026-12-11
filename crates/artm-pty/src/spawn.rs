@@ -35,8 +35,9 @@ pub struct PtyPair {
 /// can be replaced between the two calls) and needs no `/dev/pts` lookup. It is
 /// Linux 4.13 and later, which is fine for a Linux-only tool.
 pub fn open_pty(size: Size) -> Result<PtyPair> {
-    let controller = rustix::pty::openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY | OpenptFlags::CLOEXEC)
-        .map_err(io_err)?;
+    let controller =
+        rustix::pty::openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY | OpenptFlags::CLOEXEC)
+            .map_err(io_err)?;
     rustix::pty::grantpt(&controller).map_err(io_err)?;
     rustix::pty::unlockpt(&controller).map_err(io_err)?;
 
@@ -51,12 +52,7 @@ pub fn open_pty(size: Size) -> Result<PtyPair> {
 
 /// Set the window size, which also sends `SIGWINCH` to the foreground group.
 pub fn set_winsize(fd: BorrowedFd<'_>, size: Size) -> Result<()> {
-    let ws = Winsize {
-        ws_row: size.rows,
-        ws_col: size.cols,
-        ws_xpixel: 0,
-        ws_ypixel: 0,
-    };
+    let ws = Winsize { ws_row: size.rows, ws_col: size.cols, ws_xpixel: 0, ws_ypixel: 0 };
     rustix::termios::tcsetwinsize(fd, ws).map_err(io_err)
 }
 

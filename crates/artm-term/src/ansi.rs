@@ -370,16 +370,31 @@ mod tests {
 
     #[test]
     fn colors_use_the_shortest_correct_form() {
-        let out = render(truecolor(), &[RenderOp::Cells(vec![Run::new(1, styled('a', Color::indexed(1), Attrs::empty()))])]);
+        let out = render(
+            truecolor(),
+            &[RenderOp::Cells(vec![Run::new(1, styled('a', Color::indexed(1), Attrs::empty()))])],
+        );
         assert!(out.contains("\x1b[31m"), "the first eight have short forms: {out:?}");
 
-        let bright = render(truecolor(), &[RenderOp::Cells(vec![Run::new(1, styled('a', Color::indexed(9), Attrs::empty()))])]);
+        let bright = render(
+            truecolor(),
+            &[RenderOp::Cells(vec![Run::new(1, styled('a', Color::indexed(9), Attrs::empty()))])],
+        );
         assert!(bright.contains("\x1b[91m"), "9..16 are the bright range: {bright:?}");
 
-        let indexed = render(truecolor(), &[RenderOp::Cells(vec![Run::new(1, styled('a', Color::indexed(200), Attrs::empty()))])]);
+        let indexed = render(
+            truecolor(),
+            &[RenderOp::Cells(vec![Run::new(1, styled('a', Color::indexed(200), Attrs::empty()))])],
+        );
         assert!(indexed.contains("\x1b[38;5;200m"), "{indexed:?}");
 
-        let rgb = render(truecolor(), &[RenderOp::Cells(vec![Run::new(1, styled('a', Color::rgb(10, 20, 30), Attrs::empty()))])]);
+        let rgb = render(
+            truecolor(),
+            &[RenderOp::Cells(vec![Run::new(
+                1,
+                styled('a', Color::rgb(10, 20, 30), Attrs::empty()),
+            )])],
+        );
         assert!(rgb.contains("\x1b[38;2;10;20;30m"), "{rgb:?}");
     }
 
@@ -388,7 +403,13 @@ mod tests {
     #[test]
     fn truecolor_degrades_to_the_256_color_cube() {
         let caps = TermCaps { truecolor: false, ..TermCaps::minimal() };
-        let out = render(caps, &[RenderOp::Cells(vec![Run::new(1, styled('a', Color::rgb(255, 0, 0), Attrs::empty()))])]);
+        let out = render(
+            caps,
+            &[RenderOp::Cells(vec![Run::new(
+                1,
+                styled('a', Color::rgb(255, 0, 0), Attrs::empty()),
+            )])],
+        );
         assert!(!out.contains("38;2;"), "must not claim truecolor: {out:?}");
         assert!(out.contains("38;5;"), "should fall back to the cube: {out:?}");
     }
@@ -450,11 +471,16 @@ mod tests {
 
     #[test]
     fn wide_cells_advance_two_columns_and_spacers_emit_nothing() {
-        let wide = Cell { text: CellText::from_char('\u{4F60}'), attrs: Attrs::WIDE, ..Cell::BLANK };
+        let wide =
+            Cell { text: CellText::from_char('\u{4F60}'), attrs: Attrs::WIDE, ..Cell::BLANK };
         let spacer = Cell { text: CellText::SPACER, ..Cell::BLANK };
         let out = render(
             truecolor(),
-            &[RenderOp::Cells(vec![Run::new(1, wide), Run::new(1, spacer), Run::new(1, cell('X'))])],
+            &[RenderOp::Cells(vec![
+                Run::new(1, wide),
+                Run::new(1, spacer),
+                Run::new(1, cell('X')),
+            ])],
         );
         assert!(out.contains('\u{4F60}'));
         assert!(out.contains('X'));

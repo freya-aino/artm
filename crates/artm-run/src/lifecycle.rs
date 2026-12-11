@@ -49,7 +49,7 @@ use artm_sandbox::{
     Environment, LaunchSpec, PathFacts, ProfileContext, SandboxBackend, SandboxProfile,
 };
 use artm_shell::{Budget, ShellConfig, ShellPlan};
-use artm_worktree::{check_removable, RemovalContext};
+use artm_worktree::{RemovalContext, check_removable};
 
 use crate::settings::RunSettings;
 
@@ -109,13 +109,7 @@ pub fn plan_shell(
 ) -> Result<LaunchedShell> {
     let home = prepare_run_dir(run_dir)?;
     let shell_dir = run_dir.join("shell");
-    let plan = ShellPlan::prepare(
-        &shell_dir,
-        user_rc,
-        settings.budget,
-        settings.shell,
-        cols,
-    )?;
+    let plan = ShellPlan::prepare(&shell_dir, user_rc, settings.budget, settings.shell, cols)?;
     let ctl = open_control_fifo(&plan)?;
 
     let profile = run_profile(worktree, run_dir, &plan);
@@ -194,8 +188,7 @@ mod tests {
             let n = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |d| d.as_nanos());
-            let p = std::env::temp_dir()
-                .join(format!("artm-run-{tag}-{}-{n}", std::process::id()));
+            let p = std::env::temp_dir().join(format!("artm-run-{tag}-{}-{n}", std::process::id()));
             std::fs::create_dir_all(&p).expect("scratch");
             Self(p)
         }

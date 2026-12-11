@@ -84,10 +84,7 @@ fn attach(cli: &Cli) -> artm_core::Result<()> {
 
     let caps = artm_term::TermCaps::from_env();
     let runtime = artm_config::Paths::from_env().runtime;
-    let name = cli
-        .session
-        .clone()
-        .unwrap_or_else(|| artm_proto::DEFAULT_SESSION.to_owned());
+    let name = cli.session.clone().unwrap_or_else(|| artm_proto::DEFAULT_SESSION.to_owned());
 
     // Everything above is cheap and reversible. The terminal is claimed only
     // once there is something to attach to, so a failed connect never leaves a

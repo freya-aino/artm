@@ -77,11 +77,21 @@ fn bash() -> PathBuf {
 }
 
 /// Run `script` in a sandbox built from the default profile.
-fn run_script(scratch: &Scratch, script: &str, tweak: impl FnOnce(&mut SandboxProfile)) -> Captured {
+fn run_script(
+    scratch: &Scratch,
+    script: &str,
+    tweak: impl FnOnce(&mut SandboxProfile),
+) -> Captured {
     let mut profile = SandboxProfile::for_run(
         scratch.worktree(),
         scratch.run_dir(),
-        vec![bash().into_os_string(), "--noprofile".into(), "--norc".into(), "-c".into(), script.into()],
+        vec![
+            bash().into_os_string(),
+            "--noprofile".into(),
+            "--norc".into(),
+            "-c".into(),
+            script.into(),
+        ],
     );
     // Not a pty here: these are one-shot captured runs, so rule 10 does not
     // apply and `--new-session` would be legal (it is still not used).
@@ -137,10 +147,7 @@ fn the_users_home_directory_is_invisible_from_inside() {
          printf 'HOME=%s\\n' \"$HOME\""
     );
     let out = run_script(&s, &script, |_| {});
-    assert!(
-        out.stdout.contains("home-hidden"),
-        "the real home must not be reachable: {out:?}"
-    );
+    assert!(out.stdout.contains("home-hidden"), "the real home must not be reachable: {out:?}");
     assert!(
         out.stdout.contains(&s.run_dir().display().to_string()),
         "$HOME must point at the scratch home: {out:?}"
@@ -169,9 +176,8 @@ fn tmp_is_private_so_one_run_cannot_see_anothers_leftovers() {
     let s = Scratch::new("tmp");
     let marker = format!("/tmp/artm-leak-probe-{}", std::process::id());
     std::fs::write(&marker, b"host").expect("host marker");
-    let script = format!(
-        "if [[ -e '{marker}' ]]; then printf 'LEAKED\\n'; else printf 'private\\n'; fi"
-    );
+    let script =
+        format!("if [[ -e '{marker}' ]]; then printf 'LEAKED\\n'; else printf 'private\\n'; fi");
     let out = run_script(&s, &script, |_| {});
     let _ = std::fs::remove_file(&marker);
     assert!(out.stdout.contains("private"), "/tmp must be a fresh tmpfs: {out:?}");

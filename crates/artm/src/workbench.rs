@@ -320,15 +320,13 @@ impl Workbench {
 
     /// One role's rect.
     pub fn rect_of(&self, screen: Size, role: PaneRole) -> artm_core::Result<Rect> {
-        self.rects(screen)?
-            .into_iter()
-            .find(|(r, _)| *r == role)
-            .map(|(_, rect)| rect)
-            .ok_or_else(|| {
+        self.rects(screen)?.into_iter().find(|(r, _)| *r == role).map(|(_, rect)| rect).ok_or_else(
+            || {
                 artm_core::Error::Unsupported(format!(
                     "{role:?} is not in this layout, which should be impossible"
                 ))
-            })
+            },
+        )
     }
 
     /// The size the daemon should give the shell pane.

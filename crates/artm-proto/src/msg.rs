@@ -223,8 +223,13 @@ pub enum HelloError {
     BadMagic,
     /// Should be unreachable in practice, since `proto_major` is in the socket
     /// path — but checked anyway rather than trusted.
-    MajorMismatch { daemon: u16, client: u16 },
-    UnsupportedCodec { codec: Codec },
+    MajorMismatch {
+        daemon: u16,
+        client: u16,
+    },
+    UnsupportedCodec {
+        codec: Codec,
+    },
     /// `SO_PEERCRED` said this connection belongs to another user.
     Unauthorized,
     ServerShuttingDown,

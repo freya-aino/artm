@@ -155,7 +155,8 @@ pub fn parse(line: &[u8]) -> Result<Record, CtlError> {
         'E' => {
             let seq = opt_seq(&mut rest, 'E')?
                 .ok_or(CtlError::MissingField { kind: 'E', field: "seq" })?;
-            let exit_tok = take(&mut rest).ok_or(CtlError::MissingField { kind: 'E', field: "exit" })?;
+            let exit_tok =
+                take(&mut rest).ok_or(CtlError::MissingField { kind: 'E', field: "exit" })?;
             let exit = exit_tok.parse().map_err(|_| CtlError::BadField {
                 kind: 'E',
                 field: "exit",
@@ -168,7 +169,8 @@ pub fn parse(line: &[u8]) -> Result<Record, CtlError> {
         }
         'J' => {
             let job = num(&mut rest, 'J', "job")?;
-            let pgid = opt_i32(&mut rest).ok_or(CtlError::MissingField { kind: 'J', field: "pgid" })?;
+            let pgid =
+                opt_i32(&mut rest).ok_or(CtlError::MissingField { kind: 'J', field: "pgid" })?;
             let leader =
                 opt_i32(&mut rest).ok_or(CtlError::MissingField { kind: 'J', field: "leader" })?;
             let state = take(&mut rest).unwrap_or_else(|| "running".into());
@@ -194,9 +196,11 @@ fn opt_seq(rest: &mut &str, kind: char) -> Result<Option<TurnSeq>, CtlError> {
     if tok == "-" {
         return Ok(None);
     }
-    tok.parse()
-        .map(|n| Some(TurnSeq(n)))
-        .map_err(|_| CtlError::BadField { kind, field: "seq", got: tok })
+    tok.parse().map(|n| Some(TurnSeq(n))).map_err(|_| CtlError::BadField {
+        kind,
+        field: "seq",
+        got: tok,
+    })
 }
 
 fn num(rest: &mut &str, kind: char, field: &'static str) -> Result<u64, CtlError> {
@@ -410,11 +414,7 @@ mod tests {
         let r = parse(b"C - human 'echo hello'").unwrap();
         assert_eq!(
             r,
-            Record::Began {
-                seq: None,
-                actor: Actor::Human,
-                command: Some("echo hello".into())
-            }
+            Record::Began { seq: None, actor: Actor::Human, command: Some("echo hello".into()) }
         );
     }
 
@@ -491,7 +491,10 @@ mod tests {
         assert_eq!(parse(b"Z 1 2 3").unwrap_err(), CtlError::UnknownKind('Z'));
         assert!(matches!(parse(b"E 1 notanumber -"), Err(CtlError::BadField { .. })));
         assert!(matches!(parse(b"E").unwrap_err(), CtlError::MissingField { .. }));
-        assert!(matches!(parse(b"A 1 robot '/x' 0"), Err(CtlError::BadField { field: "actor", .. })));
+        assert!(matches!(
+            parse(b"A 1 robot '/x' 0"),
+            Err(CtlError::BadField { field: "actor", .. })
+        ));
     }
 
     #[test]

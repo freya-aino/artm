@@ -30,7 +30,14 @@ pub struct Unhandled {
 impl Unhandled {
     #[must_use]
     pub const fn total(&self) -> u64 {
-        self.csi + self.esc + self.osc + self.dcs + self.mode + self.sgr + self.query + self.arena_full
+        self.csi
+            + self.esc
+            + self.osc
+            + self.dcs
+            + self.mode
+            + self.sgr
+            + self.query
+            + self.arena_full
     }
 }
 
@@ -117,7 +124,13 @@ impl vte::Perform for GridPerform<'_> {
         }
     }
 
-    fn csi_dispatch(&mut self, params: &vte::Params, intermediates: &[u8], ignore: bool, action: char) {
+    fn csi_dispatch(
+        &mut self,
+        params: &vte::Params,
+        intermediates: &[u8],
+        ignore: bool,
+        action: char,
+    ) {
         if ignore {
             self.g.unhandled_mut().csi += 1;
             return;
@@ -352,10 +365,9 @@ fn parse_extended(rest: &[u16]) -> Option<Color> {
 /// Parse the separate-parameter form, returning how many extra groups were used.
 fn parse_extended_flat(rest: &[u16]) -> (Option<Color>, usize) {
     match rest.first().copied() {
-        Some(2) if rest.len() >= 4 => (
-            Some(Color::rgb(clamp_u8(rest[1]), clamp_u8(rest[2]), clamp_u8(rest[3]))),
-            4,
-        ),
+        Some(2) if rest.len() >= 4 => {
+            (Some(Color::rgb(clamp_u8(rest[1]), clamp_u8(rest[2]), clamp_u8(rest[3]))), 4)
+        }
         Some(5) if rest.len() >= 2 => (Some(Color::indexed(clamp_u8(rest[1]))), 2),
         _ => (None, 0),
     }
@@ -377,7 +389,11 @@ mod tests {
     #[test]
     fn extended_color_parses_both_rgb_spellings() {
         assert_eq!(parse_extended(&[2, 1, 2, 3]), Some(Color::rgb(1, 2, 3)));
-        assert_eq!(parse_extended(&[2, 0, 4, 5, 6]), Some(Color::rgb(4, 5, 6)), "with colourspace id");
+        assert_eq!(
+            parse_extended(&[2, 0, 4, 5, 6]),
+            Some(Color::rgb(4, 5, 6)),
+            "with colourspace id"
+        );
         assert_eq!(parse_extended(&[5, 200]), Some(Color::indexed(200)));
         assert_eq!(parse_extended(&[2, 1]), None, "truncated rgb is rejected");
         assert_eq!(parse_extended(&[9]), None);
@@ -397,7 +413,8 @@ mod tests {
 
     #[test]
     fn unhandled_total_sums_every_bucket() {
-        let u = Unhandled { csi: 1, esc: 2, osc: 3, dcs: 4, mode: 5, sgr: 6, query: 7, arena_full: 8 };
+        let u =
+            Unhandled { csi: 1, esc: 2, osc: 3, dcs: 4, mode: 5, sgr: 6, query: 7, arena_full: 8 };
         assert_eq!(u.total(), 36);
         assert_eq!(Unhandled::default().total(), 0);
     }

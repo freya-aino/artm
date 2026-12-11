@@ -46,10 +46,13 @@ fn recordings() -> Vec<Recording> {
     // own trailing newline, and an SSE frame is not a frame until a blank line
     // closes it -- which is exactly the truncated-stream failure, arriving here
     // as a property of the test harness rather than of the wire.
-    turns.into_iter().map(|mut t| {
-        t.push('\n');
-        Recording::Stream(t)
-    }).collect()
+    turns
+        .into_iter()
+        .map(|mut t| {
+            t.push('\n');
+            Recording::Stream(t)
+        })
+        .collect()
 }
 
 fn conversation() -> Conversation {
@@ -93,11 +96,7 @@ fn run() -> (Vec<(TaskState, Confidence, String)>, ReplayProvider) {
             let prompt = TurnPrompt::new(&convo);
             block_on(provider.turn(&prompt)).expect("a recorded turn decides something")
         };
-        timeline.push((
-            decision.task_state(),
-            decision.confidence,
-            decision.description.clone(),
-        ));
+        timeline.push((decision.task_state(), decision.confidence, decision.description.clone()));
         // Append-only: the assistant turn goes back verbatim, and every tool
         // call it contains gets a result.
         convo.push_assistant(decision.reply.clone());
@@ -117,9 +116,8 @@ fn the_fixture_holds_five_complete_turns_that_decode() {
     let recordings = recordings();
     assert_eq!(recordings.len(), 5, "the fixture splits into five turns");
     for (i, r) in recordings.iter().enumerate() {
-        let response = r
-            .response()
-            .unwrap_or_else(|e| panic!("turn {} does not decode: {e:?}", i + 1));
+        let response =
+            r.response().unwrap_or_else(|e| panic!("turn {} does not decode: {e:?}", i + 1));
         assert_eq!(response.model, "claude-opus-5-5", "turn {}", i + 1);
         assert!(!response.content.is_empty(), "turn {} has no content", i + 1);
     }
@@ -246,7 +244,8 @@ fn a_thinking_block_survives_the_whole_round_trip_unchanged() {
     let found = rendered.iter().any(|m| {
         m["content"].as_array().is_some_and(|blocks| {
             blocks.iter().any(|b| {
-                b["type"] == "thinking" && b["signature"] == "EXAMPLE_SIGNATURE_NOT_FROM_A_REAL_CALL"
+                b["type"] == "thinking"
+                    && b["signature"] == "EXAMPLE_SIGNATURE_NOT_FROM_A_REAL_CALL"
             })
         })
     });

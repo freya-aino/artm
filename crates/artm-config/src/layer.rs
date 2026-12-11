@@ -90,15 +90,14 @@ impl Document {
     /// Parse `text` as one layer.
     pub fn parse(text: &str, file: impl Into<PathBuf>, layer: Layer) -> Result<Self> {
         let file = file.into();
-        let value: toml::Value = text.parse::<toml::Table>().map(toml::Value::Table).map_err(|e| {
-            // TOML errors carry a span; turn it into a line number so the message
-            // points at the place a human has to edit.
-            let line = e
-                .span()
-                .map(|s| text[..s.start.min(text.len())].lines().count())
-                .unwrap_or(0);
-            Error::Config(format!("{}:{}: {}", file.display(), line.max(1), e.message()))
-        })?;
+        let value: toml::Value =
+            text.parse::<toml::Table>().map(toml::Value::Table).map_err(|e| {
+                // TOML errors carry a span; turn it into a line number so the message
+                // points at the place a human has to edit.
+                let line =
+                    e.span().map(|s| text[..s.start.min(text.len())].lines().count()).unwrap_or(0);
+                Error::Config(format!("{}:{}: {}", file.display(), line.max(1), e.message()))
+            })?;
         Ok(Self { value, origin: Origin { file, line: 0, layer } })
     }
 
@@ -349,13 +348,25 @@ mod tests {
         let mut m = Merged::new();
         m.apply(&doc("[sandbox]\nenv_allow = [\"a\", \"b\"]\n", "a", Layer::System));
         m.apply(&doc("[sandbox]\n\"+env_allow\" = [\"c\", \"a\"]\n", "b", Layer::User));
-        let arr: Vec<&str> =
-            m.get("sandbox.env_allow").unwrap().as_array().unwrap().iter().filter_map(|v| v.as_str()).collect();
+        let arr: Vec<&str> = m
+            .get("sandbox.env_allow")
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
         assert_eq!(arr, vec!["a", "b", "c"], "append must not duplicate an existing entry");
 
         m.apply(&doc("[sandbox]\n\"-env_allow\" = [\"b\"]\n", "c", Layer::Project));
-        let arr: Vec<&str> =
-            m.get("sandbox.env_allow").unwrap().as_array().unwrap().iter().filter_map(|v| v.as_str()).collect();
+        let arr: Vec<&str> = m
+            .get("sandbox.env_allow")
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
         assert_eq!(arr, vec!["a", "c"]);
     }
 
@@ -427,7 +438,9 @@ regex = "esc to interrupt"
         assert!(Layer::User < Layer::Project);
         assert!(Layer::Project < Layer::Cli);
         assert!(!Layer::Project.may_execute(), "a repo must not be able to run commands");
-        for l in [Layer::Defaults, Layer::System, Layer::User, Layer::Env, Layer::Cli, Layer::Runtime] {
+        for l in
+            [Layer::Defaults, Layer::System, Layer::User, Layer::Env, Layer::Cli, Layer::Runtime]
+        {
             assert!(l.may_execute(), "{l:?} should be allowed to specify commands");
         }
     }

@@ -364,9 +364,9 @@ mod tests {
             .unwrap()
             .iter()
             .filter(|m| {
-                m["content"].as_array().is_some_and(|b| {
-                    b.iter().any(|blk| blk.get("cache_control").is_some())
-                })
+                m["content"]
+                    .as_array()
+                    .is_some_and(|b| b.iter().any(|blk| blk.get("cache_control").is_some()))
             })
             .count();
         assert_eq!(marked, 1, "exactly one sliding breakpoint in the messages");
@@ -474,9 +474,12 @@ mod tests {
             "\n\n",
         );
         let c = convo();
-        let mut streamed = ReplayProvider::new(Model::Opus55, vec![Recording::Stream(stream.into())]);
-        let mut parsed =
-            ReplayProvider::new(Model::Opus55, vec![body(bash_call("cargo test"), "tool_use", usage())]);
+        let mut streamed =
+            ReplayProvider::new(Model::Opus55, vec![Recording::Stream(stream.into())]);
+        let mut parsed = ReplayProvider::new(
+            Model::Opus55,
+            vec![body(bash_call("cargo test"), "tool_use", usage())],
+        );
         let a = {
             let prompt = TurnPrompt::new(&c);
             block_on(streamed.turn(&prompt)).expect("streamed")

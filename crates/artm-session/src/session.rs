@@ -3,7 +3,9 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use artm_core::{ClientId, Dir, PaneId, Rect, SessionId, Size, SlotMap, WindowId, WorkspaceId, WorktreeId};
+use artm_core::{
+    ClientId, Dir, PaneId, Rect, SessionId, Size, SlotMap, WindowId, WorkspaceId, WorktreeId,
+};
 
 use crate::layout::{Axis, LayoutTree};
 use crate::pane::Pane;
@@ -114,11 +116,8 @@ impl Session {
         let area = Rect::new(0, 0, size.cols, size.rows);
         let zoomed = self.zoomed;
         let mut changed = Vec::new();
-        let assignments: Vec<(PaneId, Rect)> = self
-            .windows
-            .get(self.active_window)
-            .map(|w| w.rects(area, zoomed))
-            .unwrap_or_default();
+        let assignments: Vec<(PaneId, Rect)> =
+            self.windows.get(self.active_window).map(|w| w.rects(area, zoomed)).unwrap_or_default();
         for (id, rect) in assignments {
             if let Some(p) = self.panes.get_mut(id) {
                 let want = rect.size();
@@ -187,9 +186,9 @@ impl Session {
             return false;
         }
         if w.focus == id {
-            w.focus = successor.filter(|p| w.layout.contains(*p)).unwrap_or_else(|| {
-                w.layout.panes().first().copied().unwrap_or(id)
-            });
+            w.focus = successor
+                .filter(|p| w.layout.contains(*p))
+                .unwrap_or_else(|| w.layout.panes().first().copied().unwrap_or(id));
         }
         if self.zoomed == Some(id) {
             self.zoomed = None;
@@ -211,7 +210,14 @@ mod tests {
     use artm_core::Key;
 
     fn shell(id: PaneId, window: WindowId) -> Pane {
-        Pane::new(id, window, PaneKind::Shell, Size::new(80, 24), "/tmp".into(), artm_grid::Limits::default())
+        Pane::new(
+            id,
+            window,
+            PaneKind::Shell,
+            Size::new(80, 24),
+            "/tmp".into(),
+            artm_grid::Limits::default(),
+        )
     }
 
     /// A one-pane session, plus that pane's id.
@@ -297,7 +303,11 @@ mod tests {
         s.split(a, Axis::Cols, shell);
         let changed = s.apply_size(Size::new(100, 30));
         assert_eq!(changed.len(), 2, "both panes should be resized");
-        assert_eq!(changed.iter().map(|(_, sz)| sz.cols).sum::<u16>(), 100, "panes still tile the width");
+        assert_eq!(
+            changed.iter().map(|(_, sz)| sz.cols).sum::<u16>(),
+            100,
+            "panes still tile the width"
+        );
         assert!(changed.iter().all(|(_, sz)| sz.rows == 30));
     }
 

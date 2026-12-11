@@ -210,9 +210,7 @@ mod tests {
 
     #[test]
     fn only_a_command_needs_the_shell() {
-        assert!(
-            TurnIntent::Command { command: "ls".into(), async_after: None }.needs_shell()
-        );
+        assert!(TurnIntent::Command { command: "ls".into(), async_after: None }.needs_shell());
         assert!(!TurnIntent::Question { text: "which db?".into() }.needs_shell());
         assert!(!TurnIntent::Done { summary: "done".into() }.needs_shell());
     }
@@ -285,10 +283,8 @@ mod tests {
 
     #[test]
     fn lost_framing_does_not_claim_the_shell_is_ready() {
-        let o = TurnOutcome::FramingLost {
-            reason: "no end record".into(),
-            text: TurnText::empty(80),
-        };
+        let o =
+            TurnOutcome::FramingLost { reason: "no end record".into(), text: TurnText::empty(80) };
         assert!(!o.shell_is_free(), "an unknown shell state is not a free shell");
         assert!(o.text().is_some(), "but what was captured is still worth having");
     }

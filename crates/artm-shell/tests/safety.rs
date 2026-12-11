@@ -126,11 +126,7 @@ fn no_documented_command_in_this_crate_suggests_nocapture() {
                 // The prohibition may be stated; it may not be offered.
                 .filter(|l| !l.contains("Never") && !l.contains("never") && !l.contains("forbid"))
                 .collect();
-            assert!(
-                mentions.is_empty(),
-                "{} suggests {needle}: {mentions:?}",
-                path.display()
-            );
+            assert!(mentions.is_empty(), "{} suggests {needle}: {mentions:?}", path.display());
         }
     }
     let script = std::fs::read_to_string(crate_dir().join("ci/real-bash.sh")).expect("ci script");
@@ -150,7 +146,8 @@ fn every_command_this_crate_spawns_accounts_for_all_three_streams() {
         for (at, _) in text.match_indices("Command::new") {
             let window = &text[at..(at + 600).min(text.len())];
             assert!(
-                window.contains(".stdin(") && window.contains(".stdout(")
+                window.contains(".stdin(")
+                    && window.contains(".stdout(")
                     && window.contains(".stderr("),
                 "{} spawns a command without redirecting all three streams",
                 path.display()
@@ -203,10 +200,7 @@ fn the_pty_fixture_kills_and_reaps_rather_than_only_signalling() {
     // bash and is therefore ignored by default; this one always runs, because
     // the regression is an edit to four lines of cleanup code.
     let real = std::fs::read_to_string(crate_dir().join("tests/real_bash.rs")).expect("the suite");
-    let drop_impl = real
-        .split_once("impl Drop for Real")
-        .expect("the fixture has a Drop impl")
-        .1;
+    let drop_impl = real.split_once("impl Drop for Real").expect("the fixture has a Drop impl").1;
     let body = &drop_impl[..drop_impl.find("\n}").unwrap_or(drop_impl.len())];
     assert!(body.contains("kill_tree"), "the fixture must signal the process group");
     assert!(

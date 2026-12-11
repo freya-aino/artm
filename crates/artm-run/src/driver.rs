@@ -26,9 +26,7 @@ use std::time::{Duration, Instant};
 
 use artm_core::{Error, Result};
 use artm_pty::PtySupervisor;
-use artm_shell::{
-    InterruptLevel, ShellDriver, ShellEvent, TurnOutcome, TurnRequest, TurnSeq,
-};
+use artm_shell::{InterruptLevel, ShellDriver, ShellEvent, TurnOutcome, TurnRequest, TurnSeq};
 
 use crate::turn::{DispatchFuture, ShellSide};
 
@@ -87,8 +85,7 @@ impl<S: PtySupervisor> DriverShell<S> {
                     within.as_secs()
                 )));
             }
-            if let Ok(events) = tokio::time::timeout(left, self.driver.step(&mut self.sup)).await
-            {
+            if let Ok(events) = tokio::time::timeout(left, self.driver.step(&mut self.sup)).await {
                 self.sort(events?, None);
             }
         }
@@ -137,12 +134,10 @@ impl<S: PtySupervisor> DriverShell<S> {
                 }
                 _ => self.driver.step(&mut self.sup).await?,
             };
-            let broken = events
-                .iter()
-                .find_map(|e| match e {
-                    ShellEvent::Broken { reason } => Some(reason.clone()),
-                    _ => None,
-                });
+            let broken = events.iter().find_map(|e| match e {
+                ShellEvent::Broken { reason } => Some(reason.clone()),
+                _ => None,
+            });
             if let Some(outcome) = self.sort(events, Some(seq)) {
                 return Ok(outcome);
             }

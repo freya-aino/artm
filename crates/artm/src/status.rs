@@ -276,7 +276,9 @@ impl Roster {
                     None => self.entries.push(entry),
                 }
             }
-            RunEvent::StateChanged { run, to, confidence, urgency, duration_in_prev_ms, .. } => {
+            RunEvent::StateChanged {
+                run, to, confidence, urgency, duration_in_prev_ms, ..
+            } => {
                 if let Some(e) = self.entries.iter_mut().find(|e| e.run == *run) {
                     e.state = *to;
                     e.confidence = *confidence;
@@ -295,11 +297,8 @@ impl Roster {
                     // A reaped child is the definition of observed.
                     e.confidence = Confidence::Certain;
                     e.exit_code = *code;
-                    e.urgency = if e.state == TaskState::Failed {
-                        Urgency::High
-                    } else {
-                        Urgency::Normal
-                    };
+                    e.urgency =
+                        if e.state == TaskState::Failed { Urgency::High } else { Urgency::Normal };
                 }
             }
             RunEvent::Orphaned { run } => {

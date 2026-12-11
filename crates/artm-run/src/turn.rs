@@ -46,7 +46,7 @@ use std::time::{Duration, Instant};
 
 use artm_core::{Result, TaskState};
 use artm_provider::{
-    CommandPolicy, Decision, OutputBrief, Provider, TurnPrompt, TurnDecision, ToolSet,
+    CommandPolicy, Decision, OutputBrief, Provider, ToolSet, TurnDecision, TurnPrompt,
 };
 use artm_shell::{InterruptLevel, TurnOutcome, TurnRequest};
 
@@ -155,9 +155,7 @@ pub async fn step(
     if run.is_suspended() {
         return Ok(match run.question() {
             Some(q) => Step::Suspended { question: q.to_owned() },
-            None => Step::Finished {
-                summary: run.summary().unwrap_or_default().to_owned(),
-            },
+            None => Step::Finished { summary: run.summary().unwrap_or_default().to_owned() },
         });
     }
     if run.state().is_terminal() {
@@ -191,10 +189,9 @@ pub async fn step(
         Some(req) => {
             if !shell.is_ready() {
                 // Nothing was dispatched, so nothing is owed an exit status.
-                let reason =
-                    "the run's shell has not reached its first prompt, so no turn can be \
+                let reason = "the run's shell has not reached its first prompt, so no turn can be \
                      dispatched into it"
-                        .to_owned();
+                    .to_owned();
                 answer_all(run, &decision, &reason, true, shell)?;
                 run.lose_the_thread(&reason);
                 return Ok(Step::Stopped { state: run.state(), reason });

@@ -98,9 +98,17 @@ pub enum GridOp {
     /// This op is why a streaming agent is cheap: a thousand lines of output is
     /// one `ScrollRegion` plus the newly exposed rows, not a thousand full-row
     /// repaints.
-    ScrollRegion { top: u16, bot: u16, n: i16 },
+    ScrollRegion {
+        top: u16,
+        bot: u16,
+        n: i16,
+    },
     /// Replace `runs` starting at `(row, col)`.
-    Row { row: u16, col: u16, runs: Vec<Run> },
+    Row {
+        row: u16,
+        col: u16,
+        runs: Vec<Run>,
+    },
     Cursor(Cursor),
     Modes(ModeFlags),
     Title(String),
@@ -200,7 +208,11 @@ mod tests {
         let small = GridDelta { base_seq: 0, ops: vec![GridOp::Bell] };
         let big = GridDelta {
             base_seq: 0,
-            ops: vec![GridOp::Row { row: 0, col: 0, runs: vec![Run::new(1, crate::cell::Cell::BLANK); 50] }],
+            ops: vec![GridOp::Row {
+                row: 0,
+                col: 0,
+                runs: vec![Run::new(1, crate::cell::Cell::BLANK); 50],
+            }],
         };
         assert!(big.weight() > small.weight());
         assert!(small.len() == 1 && !small.is_empty());

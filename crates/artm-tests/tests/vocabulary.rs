@@ -15,7 +15,7 @@
 //! change must be gated behind a feature bit, because unknown variants cannot be
 //! skipped. Both claims span crates. This is where they get checked.
 
-use artm_core::{Confidence, RunId, Region, Size, TaskState, Urgency};
+use artm_core::{Confidence, Region, RunId, Size, TaskState, Urgency};
 use artm_grid::{Grid, GridDelta, Limits, Snapshot};
 use artm_proto::{MessageCodec, PostcardCodec, Reason, RunEvent};
 

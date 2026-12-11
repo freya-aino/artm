@@ -97,11 +97,7 @@ pub struct Row {
 impl Row {
     #[must_use]
     pub fn new(cols: u16) -> Self {
-        Self {
-            cells: vec![Cell::BLANK; cols as usize],
-            wrapped: false,
-            damage: RowDamage::clean(),
-        }
+        Self { cells: vec![Cell::BLANK; cols as usize], wrapped: false, damage: RowDamage::clean() }
     }
 
     #[must_use]

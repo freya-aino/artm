@@ -123,17 +123,8 @@ impl Launcher for RealLauncher {
 
         tokio::task::spawn_local(async move {
             let outcome = drive_run(
-                run_id,
-                settings,
-                anthropic,
-                credential,
-                seed,
-                launched,
-                cwd,
-                size,
-                prompt,
-                control_rx,
-                &updates,
+                run_id, settings, anthropic, credential, seed, launched, cwd, size, prompt,
+                control_rx, &updates,
             )
             .await;
             if let Err(e) = outcome {
@@ -176,7 +167,8 @@ async fn drive_run(
     let handle = sup.spawn(&pty)?;
 
     let shell = AgentShell::attach(&sup, handle, launched.plan.clone());
-    let driver = ShellDriver::attach(&sup, shell, launched.ctl, artm_shell::DriverConfig::default())?;
+    let driver =
+        ShellDriver::attach(&sup, shell, launched.ctl, artm_shell::DriverConfig::default())?;
     let mut side = DriverShell::new(driver, sup);
     side.wait_until_ready(READY_TIMEOUT).await?;
 
@@ -225,7 +217,8 @@ async fn drive_run(
             Err(mpsc::error::TryRecvError::Disconnected) => {}
         }
 
-        let step = artm_run::step(&mut run, &mut provider, &mut side, shape, Instant::now()).await?;
+        let step =
+            artm_run::step(&mut run, &mut provider, &mut side, shape, Instant::now()).await?;
         for event in side.drain_events() {
             tracing::debug!(run = %run_id, ?event, "shell event");
         }

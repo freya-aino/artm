@@ -32,10 +32,10 @@ use std::time::{Duration, Instant};
 
 use artm_core::Size;
 use artm_pty::{LinuxPtySupervisor, PtyConfig, PtySupervisor};
+use artm_shell::Budget;
 use artm_shell::framing::{Framing, Mark, TurnSeq};
 use artm_shell::shell::{AgentShell, ShellConfig, ShellEvent, ShellPlan};
 use artm_shell::turn::{TurnIntent, TurnOutcome, TurnRequest};
-use artm_shell::Budget;
 
 struct Scratch(std::path::PathBuf);
 
@@ -176,9 +176,8 @@ impl Drop for Real {
 #[ignore = "forks a real bash on a pty; run deliberately"]
 fn the_rc_file_is_valid_bash() {
     let scratch = Scratch::new("syntax");
-    let plan =
-        ShellPlan::prepare(&scratch.0, None, Budget::default(), ShellConfig::default(), 80)
-            .expect("prepare");
+    let plan = ShellPlan::prepare(&scratch.0, None, Budget::default(), ShellConfig::default(), 80)
+        .expect("prepare");
     // `bash -n` parses without executing, which is the cheapest way to catch a
     // syntax error introduced by an edit to render_rc.
     // All three streams are accounted for explicitly rather than by relying on
@@ -286,7 +285,8 @@ fn a_long_command_detaches_and_the_shell_survives() {
     r.dispatch("echo starting; sleep 60; echo never", Some(Duration::from_millis(500)));
     r.pump(Duration::from_millis(800));
     // Drive the deadline the way the async driver would.
-    let evs = r.shell.on_deadline(&mut r.sup, Instant::now() + Duration::from_secs(1)).expect("deadline");
+    let evs =
+        r.shell.on_deadline(&mut r.sup, Instant::now() + Duration::from_secs(1)).expect("deadline");
     r.events.extend(evs);
     r.pump(Duration::from_secs(2));
 
@@ -314,10 +314,7 @@ fn a_long_command_detaches_and_the_shell_survives() {
 fn colour_and_progress_bars_are_stripped_from_real_output() {
     let mut r = Real::new("noise");
     r.pump(Duration::from_secs(2));
-    r.dispatch(
-        "printf '\\033[32m 10%%\\033[0m\\r\\033[32m100%%\\033[0m\\ndone\\n'",
-        None,
-    );
+    r.dispatch("printf '\\033[32m 10%%\\033[0m\\r\\033[32m100%%\\033[0m\\ndone\\n'", None);
     r.pump(Duration::from_secs(2));
     match r.last_outcome() {
         Some(TurnOutcome::Finished { text, .. }) => {
@@ -361,10 +358,8 @@ fn the_fixture_kills_and_reaps_its_shell_even_when_a_test_panics() {
     })
     .map_or_else(
         |e| {
-            let msg = e
-                .downcast_ref::<String>()
-                .cloned()
-                .unwrap_or_else(|| "no message".to_owned());
+            let msg =
+                e.downcast_ref::<String>().cloned().unwrap_or_else(|| "no message".to_owned());
             msg.rsplit(' ')
                 .next()
                 .and_then(|n| n.parse::<i32>().ok())

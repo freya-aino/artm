@@ -15,7 +15,6 @@ fn main() {
         vec!["bash".into(), "--noprofile".into(), "-i".into()],
     );
     let argv = artm_sandbox::build_argv(&profile, &artm_sandbox::Environment::from_parent());
-    let text: String =
-        argv.iter().map(|a| format!("{}\n", a.to_string_lossy())).collect();
+    let text: String = argv.iter().map(|a| format!("{}\n", a.to_string_lossy())).collect();
     std::fs::write(&out, text).expect("write argv");
 }

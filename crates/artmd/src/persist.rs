@@ -149,11 +149,16 @@ pub fn load(state_dir: &Path) -> (State, Vec<String>) {
     let path = state_file(state_dir);
     let bytes = match std::fs::read(&path) {
         Ok(b) => b,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (State::default(), Vec::new()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return (State::default(), Vec::new());
+        }
         Err(e) => {
             return (
                 State::default(),
-                vec![format!("{} could not be read ({e}); starting with no prior state", path.display())],
+                vec![format!(
+                    "{} could not be read ({e}); starting with no prior state",
+                    path.display()
+                )],
             );
         }
     };

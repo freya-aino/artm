@@ -135,10 +135,7 @@ impl Registry {
     /// The session a new client should attach to: the most recently active one.
     #[must_use]
     pub fn most_recent(&self) -> Option<SessionId> {
-        self.sessions
-            .iter()
-            .max_by_key(|(_, s)| s.last_activity_ms)
-            .map(|(id, _)| id)
+        self.sessions.iter().max_by_key(|(_, s)| s.last_activity_ms).map(|(id, _)| id)
     }
 
     pub fn remove(&mut self, id: SessionId) -> Option<Session> {
@@ -175,10 +172,7 @@ impl Registry {
     /// Used before pruning: more than one live session referencing a worktree
     /// blocks automatic removal.
     pub fn sessions_using(&self, worktree: WorktreeId) -> impl Iterator<Item = SessionId> + '_ {
-        self.sessions
-            .iter()
-            .filter(move |(_, s)| s.worktree == Some(worktree))
-            .map(|(id, _)| id)
+        self.sessions.iter().filter(move |(_, s)| s.worktree == Some(worktree)).map(|(id, _)| id)
     }
 
     /// Whether any session has a pane whose cwd lies inside `path`.
@@ -186,15 +180,15 @@ impl Registry {
     /// One of the checks that blocks removing a worktree out from under live work.
     #[must_use]
     pub fn any_pane_under(&self, path: &Path) -> bool {
-        self.sessions
-            .values()
-            .flat_map(|s| s.panes.values())
-            .any(|p| p.cwd.starts_with(path))
+        self.sessions.values().flat_map(|s| s.panes.values()).any(|p| p.cwd.starts_with(path))
     }
 
     /// Per-state run counts across every session, for the status bar.
     #[must_use]
-    pub fn run_state_counts(&self, states: &dyn Fn(PaneId) -> Option<TaskState>) -> Vec<(TaskState, u32)> {
+    pub fn run_state_counts(
+        &self,
+        states: &dyn Fn(PaneId) -> Option<TaskState>,
+    ) -> Vec<(TaskState, u32)> {
         let mut counts: BTreeMap<&'static str, (TaskState, u32)> = BTreeMap::new();
         for (_, s) in self.sessions.iter() {
             for (id, _) in s.panes.iter() {
@@ -214,7 +208,14 @@ mod tests {
     use artm_core::Key;
 
     fn shell(id: PaneId, window: WindowId) -> Pane {
-        Pane::new(id, window, PaneKind::Shell, Size::new(80, 24), "/tmp".into(), artm_grid::Limits::default())
+        Pane::new(
+            id,
+            window,
+            PaneKind::Shell,
+            Size::new(80, 24),
+            "/tmp".into(),
+            artm_grid::Limits::default(),
+        )
     }
 
     /// A `NewSession` with everything but the name at a sensible default, so a
@@ -334,7 +335,10 @@ mod tests {
         let mut reg = Registry::new();
         let wt = WorktreeId::from_parts(4, 1);
         let id = reg
-            .create(NewSession { worktree: Some(wt), cwd: "/tmp/wt".into(), ..spec(Some("w")) }, shell)
+            .create(
+                NewSession { worktree: Some(wt), cwd: "/tmp/wt".into(), ..spec(Some("w")) },
+                shell,
+            )
             .unwrap();
         assert_eq!(reg.sessions_using(wt).collect::<Vec<_>>(), vec![id]);
         assert_eq!(reg.sessions_using(WorktreeId::from_parts(5, 1)).count(), 0);

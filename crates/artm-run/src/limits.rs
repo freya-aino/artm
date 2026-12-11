@@ -117,10 +117,7 @@ impl Spent {
             // run that cannot reach the service does not retry for ever.
             turns: ledger.turns.saturating_add(ledger.failed_turns),
             elapsed,
-            tokens: ledger
-                .usage
-                .prompt_tokens()
-                .saturating_add(ledger.usage.output_tokens),
+            tokens: ledger.usage.prompt_tokens().saturating_add(ledger.usage.output_tokens),
         }
     }
 }
@@ -243,8 +240,7 @@ mod tests {
 
     #[test]
     fn the_turn_ceiling_is_reported_before_the_token_ceiling_when_both_are_crossed() {
-        let spent =
-            Spent { turns: 500, elapsed: Duration::from_secs(99_999), tokens: 9_000_000 };
+        let spent = Spent { turns: 500, elapsed: Duration::from_secs(99_999), tokens: 9_000_000 };
         let stop = limits().check(&spent).expect("something bites");
         assert_eq!(stop.key(), "run.max_turns", "one reason, the cheapest one to act on");
     }

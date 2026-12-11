@@ -7,9 +7,12 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 authors.workspace = true
-# Not published. `src/main.rs` is still `fn main() {}`: the three-pane client does
-# not exist yet, and a 0.0.1 on crates.io that runs nothing squats a name and
-# teaches the first user that artm is vapour. Flip this when the binary works.
+# Not published. The reason is no longer the one that used to be written here —
+# `src/main.rs` was `fn main() {}` then, and every verb including `attach` is
+# served now. It is that artm has never driven a model outside a test (gap 1 in
+# README.md), and a crates.io release teaches whoever installs it that the thing
+# works. Installing from a path or from the flake is the honest way in until
+# that gap closes.
 publish = false
 
 [lints]
@@ -23,6 +26,10 @@ artm-proto.workspace = true
 artm-session.workspace = true
 artm-term.workspace = true
 clap.workspace = true
-rustix = { workspace = true, features = ["std", "fs", "net", "event", "process"] }
+# `stdio` is for `out::Output`, which owns a duplicate of fd 1, and for the
+# attach path's duplicate of stdin. Declared rather than inherited from
+# artm-term for the same reason as in artmd: a per-package build is how this
+# crate is installed.
+rustix = { workspace = true, features = ["std", "fs", "net", "event", "process", "stdio"] }
 tracing.workspace = true
 tracing-subscriber.workspace = true

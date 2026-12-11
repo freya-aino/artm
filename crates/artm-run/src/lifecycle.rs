@@ -177,7 +177,6 @@ pub fn teardown_error(refusals: &[artm_worktree::Refusal]) -> Option<Error> {
 }
 
 /// A budget for a one-off shell, for a caller that has no configuration yet.
-#[must_use]
 pub fn default_plan(dir: &Path, cols: u16) -> Result<ShellPlan> {
     ShellPlan::prepare(dir, None, Budget::default(), ShellConfig::default(), cols)
 }

@@ -10,15 +10,21 @@
 //!
 //! Three things in here are decisions rather than transcription.
 //!
-//! **`provider.temperature` is not read, mapped, or plumbed anywhere.**
+//! **`provider.effort` is the only quality knob, and it is mapped here.**
 //! `temperature`, `top_p` and `top_k` are a `400 invalid_request_error` on every
 //! model on API version `2026-10-21` and are removed outright on the Claude 5
-//! generation. The only quality knob is `output_config.effort`, which is
-//! [`artm_provider::Effort`]. `[provider]` currently has **no `effort` key**, so
-//! the effort sent is [`artm_provider::Model::default_effort`] — pinned
-//! explicitly rather than left to the server — and the field a user would reach
-//! for does nothing. That is a schema gap, recorded in `README.md`, not
-//! something to work around by sending a parameter that 400s.
+//! generation, so there is no sampling parameter to plumb. The knob that does
+//! exist is `output_config.effort`, which is [`artm_provider::Effort`].
+//!
+//! This module was written against a schema whose `[provider]` had no `effort`
+//! key and a dead `temperature` one, and it therefore pinned
+//! [`artm_provider::Model::default_effort`] and documented the absence as a
+//! schema gap. The gap was closed on main by `06d13cb`, which replaced
+//! `provider.temperature` with `provider.effort`. So the conversion now reads
+//! the user's choice, and [`effort`] is the one-to-one map from
+//! [`artm_config::EffortLevel`] onto [`artm_provider::Effort`] — total, so
+//! adding a level to either enum is a compile error here rather than a silent
+//! downgrade.
 //!
 //! **`provider.retry.request_timeout` becomes an inactivity deadline, not a
 //! total one.** See ADR-0029 in `SPEC.md`. The config comment calls it a
@@ -40,7 +46,7 @@
 use std::time::Duration;
 
 use artm_config::schema::{
-    BudgetConfig, InterruptMax, JobsConfig, LeaseConfig, ProviderConfig, RunConfig,
+    BudgetConfig, EffortLevel, InterruptMax, JobsConfig, LeaseConfig, ProviderConfig, RunConfig,
 };
 use artm_config::Config;
 use artm_provider::{AnthropicConfig, Effort, Model, RetryPolicy};
@@ -203,14 +209,33 @@ pub fn retry_policy(cfg: &artm_config::schema::RetryConfig) -> RetryPolicy {
 /// and `Model::from_str` names the alternatives. `artm-config` only *warns*
 /// about an unknown id because a provider outlives this list; by the time a
 /// request is being built, there is no request to build.
+/// `artm-config`'s effort level as `artm-provider`'s.
+///
+/// Two enums with the same five variants, mapped by hand rather than by a
+/// numeric cast or a string round-trip. The schema crate does not depend on the
+/// provider crate -- that is the same separation the four mirrored `artm-shell`
+/// types exist for -- so one of them has to own the map, and a total `match` is
+/// what makes a level added on either side a compile error here instead of a
+/// silent downgrade to `high`.
+#[must_use]
+pub const fn effort_of(level: EffortLevel) -> Effort {
+    match level {
+        EffortLevel::Low => Effort::Low,
+        EffortLevel::Medium => Effort::Medium,
+        EffortLevel::High => Effort::High,
+        EffortLevel::XHigh => Effort::XHigh,
+        EffortLevel::Max => Effort::Max,
+    }
+}
+
 pub fn anthropic_config(cfg: &ProviderConfig) -> artm_core::Result<AnthropicConfig> {
     let model: Model = cfg.model.parse()?;
     let mut out = AnthropicConfig {
         model,
-        // No `provider.effort` key exists yet, so the model's own default,
-        // pinned explicitly. Deliberately NOT derived from `temperature`: see
-        // the module docs.
-        effort: Some(model.default_effort()),
+        // The user's choice, pinned explicitly rather than left to the server.
+        // `provider.effort` defaults to `high` in the schema, so this is never
+        // the absence of a decision -- see the module docs.
+        effort: Some(effort(cfg)),
         max_tokens: cfg.max_tokens,
         retry: retry_policy(&cfg.retry),
         ..AnthropicConfig::default()
@@ -230,9 +255,19 @@ pub fn anthropic_config(cfg: &ProviderConfig) -> artm_core::Result<AnthropicConf
 }
 
 /// The effort that will be sent, for a status line that wants to show it.
+///
+/// `anthropic_config` calls this same function rather than mapping the level
+/// itself, so what the status line shows and what the request carries cannot
+/// drift apart.
+///
+/// It used to read `cfg.model.parse::<Model>().map_or(Effort::Medium,
+/// Model::default_effort)`, from a schema with no `effort` key: the effort came
+/// from the model, and an unparseable model id quietly became `medium`. Both
+/// halves of that are gone. The level is the user's, and it does not depend on
+/// the model parsing.
 #[must_use]
-pub fn effort(cfg: &ProviderConfig) -> Effort {
-    cfg.model.parse::<Model>().map_or(Effort::Medium, Model::default_effort)
+pub const fn effort(cfg: &ProviderConfig) -> Effort {
+    effort_of(cfg.effort)
 }
 
 /// Everything one run needs from a configuration, converted once.
@@ -328,18 +363,44 @@ mod tests {
         );
     }
 
-    /// The correctness fact this crate must not design around: `temperature`
-    /// 400s on every current model, so nothing may read it.
+    /// This replaces `the_provider_conversion_never_reads_temperature`, which
+    /// asserted that two `ProviderConfig`s differing only in `temperature`
+    /// produced the same request. That test cannot be written any more, and for
+    /// the best possible reason: `06d13cb` deleted the field, so there is no
+    /// longer a dial to be wired to nothing. What needs pinning now is the
+    /// opposite property -- that the knob which *does* exist is actually read.
     #[test]
-    fn the_provider_conversion_never_reads_temperature() {
-        let hot = ProviderConfig { temperature: 0.1, ..ProviderConfig::default() };
-        let cold = ProviderConfig { temperature: 1.9, ..ProviderConfig::default() };
-        let a = anthropic_config(&hot).expect("a valid provider config");
-        let b = anthropic_config(&cold).expect("a valid provider config");
-        assert_eq!(a.effort(), b.effort(), "temperature must not reach the request");
-        assert_eq!(a.max_tokens, b.max_tokens);
-        // And what it maps instead is the one knob that works.
-        assert_eq!(a.effort(), Model::Sonnet55.default_effort());
+    fn the_configured_effort_reaches_the_request() {
+        for (level, want) in [
+            (EffortLevel::Low, Effort::Low),
+            (EffortLevel::Medium, Effort::Medium),
+            (EffortLevel::High, Effort::High),
+            (EffortLevel::XHigh, Effort::XHigh),
+            (EffortLevel::Max, Effort::Max),
+        ] {
+            let cfg = ProviderConfig { effort: level, ..ProviderConfig::default() };
+            let out = anthropic_config(&cfg).expect("a valid provider config");
+            assert_eq!(
+                out.effort(),
+                want,
+                "provider.effort = {level:?} must reach the request as {want:?}"
+            );
+            assert_eq!(
+                effort(&cfg),
+                out.effort(),
+                "the status line must show what the request carries"
+            );
+        }
+    }
+
+    /// The schema's default is `high`, one level above what Claude Opus 5.5
+    /// picks on its own, and that choice is deliberate -- a turn decision is
+    /// dearer to get wrong than a paragraph. A default that silently became the
+    /// model's own would spend less thinking than the config promises.
+    #[test]
+    fn the_default_config_asks_for_high_effort_rather_than_the_models_own() {
+        let out = anthropic_config(&ProviderConfig::default()).expect("the default config");
+        assert_eq!(out.effort(), Effort::High);
     }
 
     #[test]

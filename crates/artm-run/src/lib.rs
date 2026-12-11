@@ -44,7 +44,7 @@
 //! | [`state`] | [`Run`]: the state machine, the conversation, the tool-result accounting |
 //! | [`floor`] | [`FloorQueue`]: turn slots, fairness, and the shared provider gate |
 //! | [`limits`] | [`Limits`]: the ceilings that were reported and are now enforced |
-//! | [`settings`] | Configuration in, components out. Nothing reads `provider.temperature` |
+//! | [`settings`] | Configuration in, components out; `provider.effort` is mapped here |
 //! | [`credential`] | `CredentialSource` → `Credential`, without logging a secret |
 //! | [`hooks`] | The executor `artm-config` says this crate owes |
 //! | [`lifecycle`] | Worktree → profile → sandbox → framed shell, and the teardown rails |

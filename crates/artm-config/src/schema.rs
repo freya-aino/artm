@@ -649,7 +649,7 @@ pub fn forbidden_bind(path: &str) -> Option<&'static str> {
     if matches!(bare, "" | "~" | "$HOME" | "${HOME}" | "/" | "/home" | "/root") {
         return Some("sandbox.bind.home_or_root");
     }
-    // `/home/fey`, `~/`, `$HOME/` with nothing further: the whole home directory.
+    // `/home/u`, `~/`, `$HOME/` with nothing further: the whole home directory.
     let rest = bare
         .strip_prefix("$HOME")
         .or_else(|| bare.strip_prefix("${HOME}"))
@@ -1503,7 +1503,7 @@ env_set = { CARGO_TERM_COLOR = "never" }
 
     #[test]
     fn a_sandbox_bind_that_would_expose_the_home_directory_is_refused() {
-        for path in ["~", "$HOME", "${HOME}", "/home/fey", "/home/fey/", "/", "/root"] {
+        for path in ["~", "$HOME", "${HOME}", "/home/u", "/home/u/", "/", "/root"] {
             assert_eq!(
                 forbidden_bind(path),
                 Some("sandbox.bind.home_or_root"),
@@ -1521,12 +1521,12 @@ env_set = { CARGO_TERM_COLOR = "never" }
         for path in [
             "~/.ssh",
             "$HOME/.ssh/id_ed25519",
-            "/home/fey/.aws/credentials",
-            "/home/fey/.gnupg",
+            "/home/u/.aws/credentials",
+            "/home/u/.gnupg",
             "~/.config/gh",
             "~/.config/artm",
             "~/.local/state/artm",
-            "/home/fey/.netrc",
+            "/home/u/.netrc",
         ] {
             assert_eq!(
                 forbidden_bind(path),
@@ -1542,7 +1542,7 @@ env_set = { CARGO_TERM_COLOR = "never" }
             "/usr/share/zoneinfo",
             "/var/tmp/shared-target",
             "${worktree}",
-            "/home/fey/src/project",
+            "/home/u/src/project",
             "/nix/store",
         ] {
             assert_eq!(forbidden_bind(path), None, "{path:?} is harmless");
@@ -1553,7 +1553,7 @@ env_set = { CARGO_TERM_COLOR = "never" }
     fn every_offending_bind_is_reported_at_once_rather_than_one_per_load() {
         let s = SandboxConfig {
             bind_ro: vec!["~/.ssh".into()],
-            bind_rw: vec!["$HOME".into(), "/home/fey/.aws".into()],
+            bind_rw: vec!["$HOME".into(), "/home/u/.aws".into()],
             ..SandboxConfig::default()
         };
         let e = s.validate().expect_err("refused");

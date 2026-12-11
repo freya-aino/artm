@@ -56,7 +56,7 @@ fn conversation() -> Conversation {
     let brief: OutputBrief = Budget::default().into();
     Conversation::new(
         SystemPrompt::harness(ToolSet::full(), brief)
-            .with_volatile("Working directory: /home/fey/Programming/artm"),
+            .with_volatile("Working directory: /home/u/src/project"),
         "artm-grid's tests are failing. Find out why and fix it.",
     )
 }

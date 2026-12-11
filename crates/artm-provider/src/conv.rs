@@ -540,10 +540,10 @@ mod tests {
     #[test]
     fn the_cached_prefix_contains_nothing_that_changes_between_turns() {
         let a = SystemPrompt::harness(ToolSet::full(), brief())
-            .with_volatile("cwd: /home/fey/a")
+            .with_volatile("cwd: /home/u/a")
             .with_volatile("run: 7");
         let b = SystemPrompt::harness(ToolSet::full(), brief())
-            .with_volatile("cwd: /home/fey/b")
+            .with_volatile("cwd: /home/u/b")
             .with_volatile("run: 8");
         assert_eq!(a.static_part, b.static_part, "the static half must be byte-identical");
         assert_ne!(a.volatile_part, b.volatile_part);
@@ -552,8 +552,8 @@ mod tests {
         assert_eq!(blocks.len(), 2);
         assert!(blocks[0].get("cache_control").is_some(), "the breakpoint is on the static half");
         assert!(blocks[1].get("cache_control").is_none());
-        assert!(blocks[1]["text"].as_str().unwrap().contains("/home/fey/a"));
-        assert!(!blocks[0]["text"].as_str().unwrap().contains("/home/fey/a"));
+        assert!(blocks[1]["text"].as_str().unwrap().contains("/home/u/a"));
+        assert!(!blocks[0]["text"].as_str().unwrap().contains("/home/u/a"));
     }
 
     #[test]

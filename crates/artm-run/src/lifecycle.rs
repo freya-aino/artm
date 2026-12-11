@@ -274,7 +274,7 @@ mod tests {
         let p = run_profile(Path::new("/w/proj/feat"), Path::new("/state/run/7"), &plan);
         assert!(p.is_writable_root(Path::new("/w/proj/feat/src/main.rs")));
         assert!(p.is_writable_root(Path::new("/state/run/7/shell/rc")));
-        assert!(!p.is_writable_root(Path::new("/home/fey/.ssh/id_ed25519")));
+        assert!(!p.is_writable_root(Path::new("/home/u/.ssh/id_ed25519")));
         assert!(p.host_pids_visible(), "ADR-0016: the shell's pgrp must mean something");
         assert!(p.on_pty, "the shell is on a pty and must keep its controlling terminal");
     }

@@ -11,16 +11,25 @@ read and write its bytes, resize it, signal it, and learn when it exits.
 This is the riskiest code in artm and the only place with substantive `unsafe`.
 Everything above the `PtySupervisor` trait is testable without forking.
 
-## The zero-C rule
+## The syscall rule, and the invariant it used to serve
 
 artm makes Linux syscalls through `rustix`'s `linux_raw` backend, which issues
-them directly from Rust on x86-64 and aarch64, so **no code in artm needs a C
+them directly from Rust on x86-64 and aarch64, so **no code artm wrote needs a C
 library**. This crate is where that claim is won or lost in terms of *syscalls*,
-so it carries the only relaxation of the workspace's `unsafe_code = "forbid"`.
+and it carries the **only** relaxation of the workspace's
+`unsafe_code = "forbid"` — one block, the `pre_exec` closure in `spawn.rs`.
+artm-term gave its relaxation back when its panic hook stopped holding a raw
+descriptor, so "the two crates that relax `unsafe_code`" is now one.
 
-It is not, however, where the claim is currently lost. `libc` reaches the graph
-through `artmd`'s unused `signal-hook` dependency; `rustix` is clean. See
-[ADR-0015](../../SPEC.md#adr-0015--proposed-handle-signals-without-signal-hook).
+> **The wider zero-C invariant is retired**, and this section no longer asserts
+> it. `libc 0.2.191` is a normal dependency of the workspace by two independent
+> routes — `tokio -> signal-hook-registry -> errno` and
+> `reqwest -> hyper-rustls -> rustls -> ring -> getrandom` — because talking to a
+> model provider means TLS. It was spent deliberately; see
+> [ADR-0034](../../SPEC.md#adr-0034--retire-the-zero-c-invariant-and-the-dependency-ceiling),
+> which also supersedes the ADR-0015 this paragraph used to point at. What
+> survives, and what this crate is still accountable for, is the narrower claim
+> above: artm's own syscalls stay in pure Rust.
 
 `fork` is the one thing `rustix` deliberately does not expose, and hand-rolling
 `forkpty` would be a mistake. Instead `std::process::Command` performs the fork
@@ -98,11 +107,18 @@ a caller comparing against 130 for an interrupt sees what it expects.
 and `MockSupervisor` (scripted byte streams, injectable spawn failures,
 recorded writes and signals).
 
-The mock is not a convenience. It is how the session, daemon and agent layers
-get tested without forking, and in particular how **harness state detection
-becomes reviewable instead of a matter of opinion**: a recorded transcript
-replays through a mock pane and the resulting state timeline is asserted. See
-[artm-agent](../artm-agent/SPEC.md).
+The mock is not a convenience. It is how the layers above get tested without
+forking, and the reason is now stronger than the one originally given here. That
+reason was that a recorded transcript replayed through a mock pane made *state
+detection* reviewable rather than a matter of opinion; there is no classifier to
+make reviewable any more. What replay is for instead is the **protocol between
+artm and the shell it framed**: `crates/artm-shell/tests/transcript.rs` drives a
+whole multi-turn session through `MockSupervisor`, reading back what artm
+actually wrote and answering with the bytes and control records a real bash
+produces, at several chunk sizes — because a mark split across two reads is the
+classic way framing breaks. The rc file is a promise to another program, and
+nothing else checks that both halves still agree. See
+[artm-shell](../artm-shell/SPEC.md).
 
 ## Open decisions
 

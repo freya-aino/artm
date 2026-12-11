@@ -72,9 +72,19 @@ For pooled servers, artm inserts `artm mcp-shim` as the agent's MCP server
 command. The shim is a **plain JSON-RPC stdio relay**: it reads framed JSON-RPC
 on stdin, forwards to the pooled server, and relays replies back.
 
-It deliberately uses **no MCP SDK**, which is what keeps the daemon free of an
-async runtime. artm is not an MCP server in this pass; see
-[artm-agent](../artm-agent/SPEC.md#3-the-mcp-broker).
+It deliberately uses **no MCP SDK**, which is what kept the daemon free of an
+async runtime.
+
+> **This whole section describes something that no longer exists.** MCP
+> brokering was deleted with `artm-agent`
+> ([ADR-0031](../../SPEC.md#adr-0031--drop-mcp-brokering)): artm makes the model
+> call itself now, so tools are its own concern rather than something to inject
+> into a child process it does not control. The justification above is dead
+> twice over, because the no-async-runtime rule it appeals to was also retired
+> ([ADR-0033](../../SPEC.md#adr-0033--tokios-current-thread-scheduler-with-a-localset)).
+> Deleting the `mcp-shim` subcommand from this spec, and from the CLI surface it
+> lists, belongs to this crate's own pass; it is flagged here rather than done
+> quietly by a documentation sweep.
 
 The shim must be transparent: an agent must not be able to tell it is talking
 through a relay, and a relay failure must surface as a server error the agent

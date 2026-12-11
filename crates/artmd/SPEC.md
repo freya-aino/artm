@@ -91,11 +91,16 @@ the daemon's job is not to defeat it by queueing per write.
 
 ## Run state
 
-The daemon samples each agent pane and feeds
-[the classifier](../artm-agent/SPEC.md#2-state-detection): rendered screen tail,
-quiet time, CPU share, exit status, required-MCP liveness. It owns the
-`StateMachine` per run, including the debounce and flap windows from
-`MonitorConfig`.
+> **Superseded by the pivot, and not yet rewritten.** This section described
+> the daemon sampling each agent pane and feeding a classifier — rendered screen
+> tail, quiet time, CPU share, exit status, required-MCP liveness — and owning a
+> `StateMachine` per run with debounce and flap windows. None of that exists.
+> artm is the harness
+> ([ADR-0030](../../SPEC.md#adr-0030--artm-is-the-harness-not-a-driver-of-harnesses)):
+> it dispatches the command and reads the exit status out of band, so
+> `TaskState` is a fact rather than a verdict, `MonitorConfig` is gone from the
+> schema, and what the daemon owns per run is the turn loop in `artm-run`.
+> Rewriting this section is this crate's own pass's job.
 
 Transitions are persisted and published. `AwaitingInput` at high urgency must
 reach a subscriber **without waiting for the debounce window** — a user waiting
@@ -152,20 +157,29 @@ Writes are atomic (write-then-rename). A corrupt state file must degrade to
 | Terminal emulation and deltas | [artm-grid](../artm-grid/README.md) — done |
 | Pty spawning and supervision | [artm-pty](../artm-pty/README.md) — done |
 | Wire protocol and framing | [artm-proto](../artm-proto/README.md) — done |
-| Harness prep, classification, rails | [artm-agent](../artm-agent/README.md) — decisions done, I/O stubbed |
+| Worktree lifecycle and removal rails | [artm-worktree](../artm-worktree/README.md) — done, including the real `git` backend |
+| The bash turn harness | [artm-shell](../artm-shell/README.md) — done, core and async driver both |
+| Sandbox profile, rails and argv | [artm-sandbox](../artm-sandbox/README.md) — done; no caller |
+| The model call | `artm-provider` — **`//! placeholder`** |
+| The turn loop | `artm-run` — **`//! placeholder`** |
 | Configuration and trust | [artm-config](../artm-config/README.md) — done |
 | **The loop that uses all of it** | **this crate — nothing** |
 
 ## Open decisions
 
-- **Signal handling versus the zero-C invariant.** `signal-hook` is a declared
-  dependency of this crate, unused, and it is the sole reason `libc` is in
-  artm's dependency graph. The daemon's actual need — notice `SIGHUP`,
-  `SIGTERM`, `SIGINT`, write to the `eventfd` — is served by a `rustix`
-  `signalfd` that fits this loop's shape better than a handler does. See
-  [ADR-0015](../../SPEC.md#adr-0015--proposed-handle-signals-without-signal-hook),
-  which is open and should be settled before this crate is written, since
-  nothing here depends on the answer yet.
+- **Signal handling is no longer a decision, and the invariant behind it is
+  gone.** This entry argued for dropping `signal-hook` in favour of a `rustix`
+  `signalfd`, on the grounds that it was the sole reason `libc` was in artm's
+  dependency graph. It is not: `tokio` pulls `signal-hook-registry` regardless,
+  and the TLS stack pulls `libc` by a second route, so the zero-C invariant was
+  spent rather than defended —
+  [ADR-0034](../../SPEC.md#adr-0034--retire-the-zero-c-invariant-and-the-dependency-ceiling)
+  supersedes the ADR-0015 this entry pointed at. What is actually open here is
+  narrower: this crate now runs tokio's current-thread scheduler with a
+  `LocalSet`
+  ([ADR-0033](../../SPEC.md#adr-0033--tokios-current-thread-scheduler-with-a-localset)),
+  so the question is which of tokio's signal facilities the loop uses, not
+  whether to avoid one.
 - **Where the hook executor lives.** This spec places it here, because hooks
   fire on daemon-side events and must not block the event loop. The alternative
   — a helper process — buys isolation at the cost of a second binary to ship and

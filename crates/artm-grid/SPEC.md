@@ -123,9 +123,19 @@ the long agent output a user most wants to keep.
 
 Two accessors exist for consumers rather than for rendering:
 
-- `tail_lines` returns **content, not geometry** — the rendered screen tail that
-  [artm-agent](../artm-agent/SPEC.md)'s classifier matches against, so spinner
-  redraws and ANSI noise cannot defeat a rule.
+- `tail_lines` returns **content, not geometry** — the rendered screen tail,
+  with spinner redraws and ANSI noise already resolved rather than left for the
+  consumer to defeat. This accessor was written for the deleted state
+  classifier, which matched regexes against it. artm is the harness now and
+  guesses at nothing from the screen
+  ([ADR-0030](../../SPEC.md#adr-0030--artm-is-the-harness-not-a-driver-of-harnesses)),
+  so the accessor's remaining consumer is the one it should always have had:
+  turning a full-screen program's redraw bytes into text worth spending a
+  model's context on. `artm-shell` specifies that substitution as
+  `TextSource::Rendered` and cannot perform it, because it has no seam into this
+  crate — see its
+  [limitations](../artm-shell/README.md#limitations-that-are-documented-rather-than-asserted-away).
+  That seam is the work this accessor is waiting for.
 - `text_region` joins lines with newlines, for copy mode and for transcripts.
 
 Memory accounting is reported per grid, so the daemon can answer "what is this

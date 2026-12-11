@@ -4,8 +4,8 @@ The artm daemon: owns PTYs, sessions and agent state.
 
 **Current state: it runs.** `artmd` binds its socket, serves the client,
 spawns shells on real PTYs, streams grid deltas at frame rate, publishes events,
-persists state, reloads configuration and shuts down to policy. **89 tests**,
-eight of them end to end over a real unix socket against the real `artm`
+persists state, reloads configuration and shuts down to policy. **90 tests**,
+nine of them end to end over a real unix socket against the real `artm`
 client — measured on 2026-12-11.
 
 What that sentence does *not* include is in [What has never run](#what-has-never-run).

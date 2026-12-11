@@ -155,10 +155,10 @@ impl Decoder {
     }
 
     fn finish_osc(&mut self, out: &mut impl FnMut(Event)) {
-        if let Some(f) = &self.framing {
-            if let Some(m) = f.parse_osc(&self.osc) {
-                out(Event::Mark(m));
-            }
+        if let Some(f) = &self.framing
+            && let Some(m) = f.parse_osc(&self.osc)
+        {
+            out(Event::Mark(m));
         }
         self.osc.clear();
     }

@@ -1,0 +1,35 @@
+# An example sandbox layer: `~/.config/artm/sandbox.toml`.
+#
+# artm dispatches commands a model chose. The sandbox is the only boundary
+# between that and the rest of your machine — there is none inside the shell,
+# because the command *is* the shell and can forge anything in it.
+#
+# `[sandbox]` is gated whole by the trust gate: a repository cannot add a bind,
+# open the network or widen the environment allow-list by being cloned. And
+# independently of trust, a bind onto `$HOME` or a credential directory is
+# refused outright, naming the rule — a sandbox you believe in but that does not
+# hold is worse than no sandbox at all.
+
+[sandbox]
+profile = "bubblewrap"
+
+# Off by default. A model with a shell is one risk; a model with a shell and a
+# network is a different one.
+network = false
+
+# The run's own worktree is always writable and does not need listing. These are
+# additions on top of what the profile establishes.
+bind_ro = ["/usr/share/zoneinfo", "/etc/ssl/certs"]
+bind_rw = ["/var/tmp/artm-shared-target"]
+
+# Replaced by an empty file or directory inside the sandbox, so a tool that
+# looks for them finds nothing rather than failing in a confusing way.
+mask = ["/home/you/.cargo/credentials.toml"]
+
+# An allow-list, not a deny-list: the interesting secret is always in the
+# variable nobody thought of.
+env_allow = ["PATH", "HOME", "USER", "LANG", "TERM", "TZ", "SHELL"]
+
+[sandbox.env_set]
+CARGO_TERM_COLOR = "never"
+CARGO_TARGET_DIR = "/var/tmp/artm-shared-target"

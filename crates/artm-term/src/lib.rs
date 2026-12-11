@@ -21,4 +21,4 @@ pub use ansi::AnsiBackend;
 pub use compositor::{Chrome, Compositor, Screen};
 pub use input::{InputDecoder, InputEvent, MouseEvent, bracketed_paste, encode};
 pub use render::{NullBackend, RenderBackend, RenderOp, TermCaps};
-pub use tty::TtyGuard;
+pub use tty::{RealTerminal, TtyGuard};

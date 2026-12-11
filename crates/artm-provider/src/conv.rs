@@ -74,7 +74,7 @@ impl ToolSet {
     /// `tool_choice`: this generation 400s on `tool_choice: any`, so artm
     /// cannot *make* the model call a tool, but it can guarantee that when the
     /// model does, the arguments validate against the schema exactly. That
-    /// guarantee is why [`crate::decision::Confidence::Certain`] is honest
+    /// guarantee is why [`artm_core::Confidence::Certain`] is honest
     /// here.
     ///
     /// `eager_input_streaming` is deliberately absent. It trades the API's

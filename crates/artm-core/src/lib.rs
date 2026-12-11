@@ -13,9 +13,7 @@ pub mod token;
 
 pub use error::{Error, Result};
 pub use geom::{Dir, Pos, Rect, Region, Size};
-pub use ids::{
-    CacheRootId, ClientId, PaneId, RunId, SessionId, WindowId, WorkspaceId, WorktreeId,
-};
+pub use ids::{ClientId, PaneId, RunId, SessionId, WindowId, WorkspaceId, WorktreeId};
 pub use slotmap::{Key, SlotMap};
 pub use task::{Confidence, OutcomeClass, TaskState, Urgency};
 pub use token::{EpollToken, TokenKind};

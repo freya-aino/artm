@@ -13,8 +13,19 @@ workspace = true
 
 [dependencies]
 artm-core.workspace = true
+# The decision this crate returns *is* an `artm_shell::TurnIntent`. Composing
+# with the harness's vocabulary rather than defining a parallel one is the whole
+# point: a second Command/Question/Done enum would need a mapping function in
+# artm-run, and that function is exactly where a fourth variant goes missing.
+# See ADR-0017 in SPEC.md.
+artm-shell.workspace = true
 reqwest.workspace = true
 serde = { workspace = true }
 serde_json.workspace = true
 tokio = { workspace = true }
 tracing.workspace = true
+
+[dev-dependencies]
+# `rt` only, for the one test that drives the trait's future to completion on a
+# current-thread runtime. No network: the future it drives is a replay provider.
+tokio = { workspace = true, features = ["rt", "macros"] }

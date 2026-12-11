@@ -7,6 +7,8 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 authors.workspace = true
+keywords = ["pty", "tty", "terminal", "process"]
+categories = ["os::unix-apis", "os::linux-apis"]
 
 [lints.rust]
 # Relaxed from the workspace-wide `forbid`; see src/spawn.rs (pre_exec) and

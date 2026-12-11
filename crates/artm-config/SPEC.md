@@ -361,8 +361,7 @@ now dispatches the command itself and reads the exit status out of band:
 inference is obsolete by construction, not by circumstance.
 
 **Consequence.** No crate owns caches any more, so `artm_core::ids::CacheRootId`
-has no referent and should be removed from `artm-core` when someone is editing
-that crate.
+had no referent. It has since been removed from `artm-core`.
 
 ## ADR-0021 — a credential is a reference, never a value
 

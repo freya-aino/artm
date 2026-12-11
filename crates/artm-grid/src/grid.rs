@@ -723,13 +723,13 @@ impl Grid {
                 }
             }
         } else {
-            if let Some(s) = self.damage.coalesced_scroll() {
-                if s.n != 0 {
-                    // The accumulated n is bounded by the number of line feeds in
-                    // one batch; saturate rather than wrap if that is absurd.
-                    let n = i16::try_from(s.n).unwrap_or(if s.n > 0 { i16::MAX } else { i16::MIN });
-                    ops.push(GridOp::ScrollRegion { top: s.top, bot: s.bot, n });
-                }
+            if let Some(s) = self.damage.coalesced_scroll()
+                && s.n != 0
+            {
+                // The accumulated n is bounded by the number of line feeds in
+                // one batch; saturate rather than wrap if that is absurd.
+                let n = i16::try_from(s.n).unwrap_or(if s.n > 0 { i16::MAX } else { i16::MIN });
+                ops.push(GridOp::ScrollRegion { top: s.top, bot: s.bot, n });
             }
             for (i, row) in self.rows.iter().enumerate() {
                 if let Some((lo, hi)) = row.damage.span() {
@@ -1000,7 +1000,7 @@ mod tests {
             .collect();
         assert_eq!(rows.len(), 1, "one edit, one row op");
         assert_eq!(rows[0].0, 0);
-        let cells: u32 = rows[0].2 as u32;
+        let cells = rows[0].2;
         assert!(cells <= 2, "expected a tiny patch, got {cells} runs");
     }
 

@@ -20,6 +20,33 @@ pub struct Registry {
     next_window: SlotMap<WindowId, ()>,
 }
 
+/// Everything that describes a session at the moment it is created.
+///
+/// This exists because [`Registry::create`] needs seven facts and a constructor
+/// closure, and eight positional parameters of which three are `Option`-shaped
+/// or stringly typed is a signature where `None, "/tmp".into(), size, 0` can be
+/// mis-ordered and still compile. Naming the fields makes the call site read as
+/// a description of the session rather than as an argument list, and it gives
+/// the daemon one place to add the next fact without re-threading every caller.
+#[derive(Debug, Clone)]
+pub struct NewSession {
+    /// The user's chosen name, or `None` to allocate a typeable number.
+    pub name: Option<String>,
+    /// The project root the session belongs to.
+    pub workspace: WorkspaceId,
+    /// The worktree the session is pinned to, if any. A session without one
+    /// works directly in the workspace checkout.
+    pub worktree: Option<WorktreeId>,
+    /// The working directory the first pane starts in.
+    pub cwd: PathBuf,
+    /// The client's terminal size at creation. The layout is sized from this
+    /// when the first client attaches, not here.
+    pub size: Size,
+    /// Creation time, which also seeds `last_activity_ms` so a brand-new session
+    /// sorts as the most recent one.
+    pub now_ms: u64,
+}
+
 /// What to call a session when the user did not say.
 ///
 /// Numbered rather than random, so `artm attach 3` is typeable.
@@ -49,14 +76,10 @@ impl Registry {
     /// Create a session with one window and one pane.
     pub fn create(
         &mut self,
-        name: Option<String>,
-        workspace: WorkspaceId,
-        worktree: Option<WorktreeId>,
-        cwd: PathBuf,
-        size: Size,
-        now_ms: u64,
+        spec: NewSession,
         build_pane: impl FnOnce(PaneId, WindowId) -> Pane,
     ) -> Result<SessionId> {
+        let NewSession { name, workspace, worktree, cwd, size, now_ms } = spec;
         let name = match name {
             Some(n) => {
                 if self.find_by_name(&n).is_some() {
@@ -194,17 +217,21 @@ mod tests {
         Pane::new(id, window, PaneKind::Shell, Size::new(80, 24), "/tmp".into(), artm_grid::Limits::default())
     }
 
+    /// A `NewSession` with everything but the name at a sensible default, so a
+    /// test only states the fact it is actually about.
+    fn spec(name: Option<&str>) -> NewSession {
+        NewSession {
+            name: name.map(ToOwned::to_owned),
+            workspace: WorkspaceId::from_parts(0, 1),
+            worktree: None,
+            cwd: "/tmp".into(),
+            size: Size::new(80, 24),
+            now_ms: 0,
+        }
+    }
+
     fn make(reg: &mut Registry, name: Option<&str>) -> SessionId {
-        reg.create(
-            name.map(ToOwned::to_owned),
-            WorkspaceId::from_parts(0, 1),
-            None,
-            "/tmp".into(),
-            Size::new(80, 24),
-            0,
-            shell,
-        )
-        .expect("create should succeed")
+        reg.create(spec(name), shell).expect("create should succeed")
     }
 
     #[test]
@@ -222,9 +249,7 @@ mod tests {
     fn duplicate_names_are_refused() {
         let mut reg = Registry::new();
         make(&mut reg, Some("dup"));
-        let err = reg
-            .create(Some("dup".into()), WorkspaceId::from_parts(0, 1), None, "/tmp".into(), Size::new(80, 24), 0, shell)
-            .unwrap_err();
+        let err = reg.create(spec(Some("dup")), shell).unwrap_err();
         assert!(matches!(err, Error::Config(_)));
         assert_eq!(reg.len(), 1);
     }
@@ -269,10 +294,7 @@ mod tests {
         let mut reg = Registry::new();
         let auto = make(&mut reg, None);
         assert_eq!(reg.get(auto).unwrap().name, "0");
-        assert!(
-            reg.create(Some("0".into()), WorkspaceId::from_parts(0, 1), None, "/tmp".into(), Size::new(80, 24), 0, shell)
-                .is_err()
-        );
+        assert!(reg.create(spec(Some("0")), shell).is_err());
     }
 
     #[test]
@@ -312,7 +334,7 @@ mod tests {
         let mut reg = Registry::new();
         let wt = WorktreeId::from_parts(4, 1);
         let id = reg
-            .create(Some("w".into()), WorkspaceId::from_parts(0, 1), Some(wt), "/tmp/wt".into(), Size::new(80, 24), 0, shell)
+            .create(NewSession { worktree: Some(wt), cwd: "/tmp/wt".into(), ..spec(Some("w")) }, shell)
             .unwrap();
         assert_eq!(reg.sessions_using(wt).collect::<Vec<_>>(), vec![id]);
         assert_eq!(reg.sessions_using(WorktreeId::from_parts(5, 1)).count(), 0);

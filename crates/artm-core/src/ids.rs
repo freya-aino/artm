@@ -47,7 +47,24 @@ macro_rules! define_id {
 
         impl Key for $name {
             fn from_parts(slot: u32, generation: u16) -> Self {
-                let packed = ((generation as u64) << 32) | (slot as u64 + 1);
+                // The packing stores `slot + 1` in the low 32 bits so that a zero
+                // slot still yields a non-zero id. That leaves exactly one slot
+                // number the layout cannot represent: `u32::MAX + 1` carries into
+                // bit 32, which is the generation field, and the id silently
+                // becomes a different (slot, generation) pair. `slot()` would then
+                // compute `0u32 - 1` and panic in debug or wrap in release.
+                //
+                // Reaching it needs four billion live slots, so this is a bound on
+                // the encoding rather than a bug anyone will hit. It is asserted
+                // anyway: an invariant that holds only by arithmetic coincidence
+                // should say so, and the alternative is a corrupted id that reads
+                // as a valid one. The existing round-trip test deliberately uses
+                // `u32::MAX - 1` for precisely this reason.
+                debug_assert!(
+                    slot != u32::MAX,
+                    "slot u32::MAX cannot be packed: slot + 1 carries into the generation field",
+                );
+                let packed = (u64::from(generation) << 32) | (u64::from(slot) + 1);
                 // SAFETY-free construction: slot + 1 >= 1, so packed is never zero.
                 Self(NonZeroU64::new(packed).expect("slot + 1 is always non-zero"))
             }
@@ -60,6 +77,9 @@ macro_rules! define_id {
             }
 
             fn generation(self) -> u16 {
+                // Truncation is the intent, as in `slot` above: `from_parts` shifted a
+                // `u16` left by 32, so bits 32..48 are the whole generation and bits
+                // 48..64 are always zero. Discarding them is exact, not lossy.
                 #[allow(clippy::cast_possible_truncation)]
                 let g = (self.0.get() >> 32) as u16;
                 g
@@ -104,10 +124,6 @@ define_id!(
 define_id!(
     /// A connected client.
     ClientId, "client");
-define_id!(
-    /// A cache directory artm manages or observes.
-    CacheRootId, "cache");
-
 #[cfg(test)]
 mod tests {
     use super::*;

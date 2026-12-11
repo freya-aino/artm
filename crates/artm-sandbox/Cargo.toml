@@ -7,6 +7,8 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 authors.workspace = true
+keywords = ["sandbox", "bubblewrap", "bwrap", "isolation", "seccomp"]
+categories = ["os::linux-apis", "development-tools"]
 
 [lints]
 workspace = true

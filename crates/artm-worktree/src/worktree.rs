@@ -216,10 +216,10 @@ fn check_path(path: &Path, configured_root: &Path, explicit: bool) -> Option<Ref
             reason: format!("only {depth} components deep; at least {MIN_PATH_DEPTH} required"),
         });
     }
-    if let Some(home) = std::env::var_os("HOME") {
-        if path == Path::new(&home) {
-            return Some(Refusal::UnsafePath { reason: "this is $HOME".into() });
-        }
+    if let Some(home) = std::env::var_os("HOME")
+        && path == Path::new(&home)
+    {
+        return Some(Refusal::UnsafePath { reason: "this is $HOME".into() });
     }
     if path.components().any(|c| c.as_os_str() == ".git") {
         return Some(Refusal::UnsafePath { reason: "inside a .git directory".into() });
@@ -391,10 +391,10 @@ pub fn parse_worktree_list(porcelain: &str) -> Vec<(PathBuf, Option<String>, Str
                      branch: &mut Option<String>,
                      head: &mut String,
                      bare: &mut bool| {
-        if let Some(p) = path.take() {
-            if !*bare {
-                out.push((p, branch.take(), std::mem::take(head)));
-            }
+        if let Some(p) = path.take()
+            && !*bare
+        {
+            out.push((p, branch.take(), std::mem::take(head)));
         }
         *branch = None;
         head.clear();
@@ -725,19 +725,17 @@ mod tests {
     fn adopted_and_primary_worktrees_are_not_auto_removable() {
         let adopted = worktree(Origin::Adopted);
         assert!(
-            check_removable(&ctx(&adopted, Some(clean())))
-                .iter()
-                .any(|r| *r == Refusal::NotArtmCreated)
+            check_removable(&ctx(&adopted, Some(clean()))).contains(&Refusal::NotArtmCreated)
         );
 
         let primary = worktree(Origin::PrimaryRepo);
         let refusals = check_removable(&ctx(&primary, Some(clean())));
-        assert!(refusals.iter().any(|r| *r == Refusal::PrimaryWorktree));
+        assert!(refusals.contains(&Refusal::PrimaryWorktree));
 
         // Even explicitly, the primary worktree is exempt.
         let mut c = ctx(&primary, Some(clean()));
         c.explicit = true;
-        assert!(check_removable(&c).iter().any(|r| *r == Refusal::PrimaryWorktree));
+        assert!(check_removable(&c).contains(&Refusal::PrimaryWorktree));
     }
 
     #[test]
@@ -752,7 +750,7 @@ mod tests {
     fn a_locked_worktree_is_refused() {
         let mut wt = worktree(Origin::CreatedByArtm { from_ref: "main".into() });
         wt.locked = true;
-        assert!(check_removable(&ctx(&wt, Some(clean()))).iter().any(|r| *r == Refusal::Locked));
+        assert!(check_removable(&ctx(&wt, Some(clean()))).contains(&Refusal::Locked));
     }
 
     /// Rule 6. The catastrophic cases.
@@ -819,7 +817,7 @@ mod tests {
     fn unknown_status_blocks_removal() {
         let wt = worktree(Origin::CreatedByArtm { from_ref: "main".into() });
         assert!(
-            check_removable(&ctx(&wt, None)).iter().any(|r| *r == Refusal::StatusUnknown),
+            check_removable(&ctx(&wt, None)).contains(&Refusal::StatusUnknown),
             "if cleanliness cannot be established, artm must refuse"
         );
     }

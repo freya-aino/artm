@@ -12,5 +12,5 @@ pub mod session;
 
 pub use layout::{Axis, Child, LayoutTree};
 pub use pane::{Pane, PaneKind, ViewKind};
-pub use registry::Registry;
+pub use registry::{NewSession, Registry};
 pub use session::{Session, Window};

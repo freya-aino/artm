@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import re
 import sys
+import subprocess
 from pathlib import Path
 
 # [text](target) -- the target stops at the first whitespace or closing paren, so
@@ -110,11 +111,36 @@ def links_of(path: Path) -> list[tuple[int, str]]:
 
 def main() -> int:
     root = Path(__file__).resolve().parent.parent
-    files = sorted(
-        p
-        for p in root.rglob("*.md")
-        if ".git" not in p.parts and "target" not in p.parts
-    )
+    # Ask git which Markdown files are actually part of the project rather than
+    # walking the tree. The walk looked right and was not: Claude Code places
+    # per-agent git worktrees at .claude/worktrees/, INSIDE the repository, so a
+    # six-agent fan-out gave the checker six more copies of every document and it
+    # dutifully reported each copy's broken links. 18 real failures read as 75,
+    # and the duplicates were indistinguishable from the originals in the output.
+    # `git ls-files` knows the difference because .gitignore does; it also picks
+    # up the `target/` exclusion for free, so the hand-maintained skip list goes.
+    # Falling back to the walk keeps this usable outside a checkout (an unpacked
+    # tarball, a vendored copy) where there is no git to ask.
+    try:
+        listed = subprocess.run(
+            ["git", "-C", str(root), "ls-files", "-z", "--", "*.md"],
+            capture_output=True,
+            check=True,
+        )
+        files = sorted(
+            root / name
+            for name in listed.stdout.decode().split("\0")
+            if name
+        )
+    except (OSError, subprocess.CalledProcessError):
+        print("check-md-links: no usable git checkout; falling back to a tree walk")
+        files = sorted(
+            p
+            for p in root.rglob("*.md")
+            if ".git" not in p.parts
+            and "target" not in p.parts
+            and ".claude" not in p.parts
+        )
     if not files:
         print("check-md-links: found no Markdown files at all -- wrong root?")
         return 2

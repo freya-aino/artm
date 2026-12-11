@@ -30,7 +30,7 @@ yet, because `artm-run`, `artmd` and `artm` are empty. The rules are in
 What a run is built from, which is what `artm-run` will read:
 
 ```
-[provider]            kind, model, max_tokens, temperature, base_url
+[provider]            kind, model, max_tokens, effort, base_url
 [provider.credential] env | file | command — a reference, never a value
 [provider.system_prompt]  builtin | file | inline | append
 [provider.retry]      max_attempts, backoff, request_timeout

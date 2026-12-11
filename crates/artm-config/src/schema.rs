@@ -455,7 +455,9 @@ pub struct ProviderConfig {
     /// Cap on one response. The turn decision is small; a large value here only
     /// buys longer rationales.
     pub max_tokens: u32,
-    pub temperature: f32,
+    /// How hard the model is told to think. The only quality-for-spend knob this
+    /// model generation has; see [`EffortLevel`].
+    pub effort: EffortLevel,
     /// Override the API endpoint. Required for [`ProviderKind::OpenAiCompatible`].
     pub base_url: Option<String>,
     pub credential: CredentialSource,
@@ -467,17 +469,97 @@ impl Default for ProviderConfig {
     fn default() -> Self {
         Self {
             kind: ProviderKind::Anthropic,
-            // Sonnet, not Opus: a turn loop makes a provider call per command,
-            // and the default should not be the expensive one.
-            model: "claude-sonnet-5-5".into(),
+            // Opus, and deliberately. The earlier default here was Sonnet, on the
+            // argument that a turn loop makes a provider call per command and the
+            // default should not be the expensive one. That argument has been
+            // overtaken on both halves: Claude Opus 5.5 is cheaper per token than
+            // the Opus it replaced, and what is being defaulted is a coding
+            // harness's judgement about what command to run next. Capability
+            // there is not a luxury -- it is what stops a run walking into a
+            // wall and spending a hundred turns there. Sonnet stays one line
+            // away for anyone who wants it.
+            model: "claude-opus-5-5".into(),
             max_tokens: 8192,
-            temperature: 1.0,
+            effort: EffortLevel::default(),
             base_url: None,
             credential: CredentialSource::default(),
             system_prompt: PromptSource::Builtin,
             retry: RetryConfig::default(),
         }
     }
+}
+
+/// Keys this build has retired, paired with what to say instead of serde's
+/// "unknown field".
+///
+/// `deny_unknown_fields` already refuses these, which is correct and not
+/// sufficient: it says the key is wrong and nothing about why or what replaced
+/// it. Someone copying a line out of a tutorial written six months ago is the
+/// person most likely to hit one, and is exactly the person who needs the
+/// replacement named. The pivot retired a great many keys and they currently all
+/// speak with serde's voice; this table is where they stop doing that.
+pub const RETIRED_KEYS: &[(&str, &str)] = &[
+    (
+        "provider.temperature",
+        "was removed: on this API version `temperature` returns a 400 on every \
+         model, and the Claude 5 generation has no sampling knobs at all. Use \
+         `provider.effort` instead (low, medium, high, xhigh, max).",
+    ),
+    (
+        "provider.top_p",
+        "was removed: on this API version `top_p` returns a 400 on every model, \
+         and the Claude 5 generation has no sampling knobs at all. Use \
+         `provider.effort` instead (low, medium, high, xhigh, max).",
+    ),
+    (
+        "provider.top_k",
+        "was removed: on this API version `top_k` returns a 400 on every model, \
+         and the Claude 5 generation has no sampling knobs at all. Use \
+         `provider.effort` instead (low, medium, high, xhigh, max).",
+    ),
+];
+
+/// How hard the model is told to think, and the only quality-for-spend knob this
+/// model generation has.
+///
+/// Sampling is gone. On this API version `temperature`, `top_p` and `top_k`
+/// return a 400 on every model, and the Claude 5 generation removed them
+/// outright, so a config that offers them is offering to break every request.
+/// Effort replaces them, and it is a coarser, better-behaved control: it moves
+/// thinking depth and total spend together rather than perturbing a
+/// distribution.
+///
+/// Mirrors `artm_provider::Effort` rather than importing it, for the reason
+/// [`BudgetConfig`] gives: this crate depends on no artm crate but artm-core, so
+/// a field can be renamed on one side without a wire break on the other.
+/// `artm-run` converts. No `FromStr` -- serde already refuses an unknown variant
+/// with a message naming all five, which is what this crate wants everywhere.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EffortLevel {
+    /// For a subagent or a task too simple to repay thinking.
+    Low,
+    /// The API's own default on some models in this generation.
+    Medium,
+    /// artm's default, and deliberately one level above what Claude Opus 5.5
+    /// defaults to on its own.
+    ///
+    /// artm's provider call is a *turn decision*: read one command's output and
+    /// choose the next command. A wrong decision there does not cost one bad
+    /// paragraph, it costs a wasted command, that command's whole output budget,
+    /// and the turn that notices the mistake. That is dearer than one extra
+    /// level of thinking. `high` is also what Claude Sonnet 5.5 defaults to, so
+    /// switching models does not silently change how hard artm thinks.
+    #[default]
+    High,
+    /// Above `high`. Published guidance calls this the best setting for most
+    /// coding work and it is Claude Code's default -- but Claude Code spends it
+    /// once per *task*, where artm would spend it once per *command*, hundreds
+    /// of times in a single run. Available, not default.
+    #[serde(rename = "xhigh")]
+    XHigh,
+    /// Correctness matters more than cost.
+    Max,
 }
 
 impl ProviderConfig {
@@ -488,12 +570,6 @@ impl ProviderConfig {
         }
         if self.max_tokens == 0 {
             return Err("provider.max_tokens = 0 would make every turn empty".into());
-        }
-        if !(0.0..=2.0).contains(&self.temperature) {
-            return Err(format!(
-                "provider.temperature = {} is outside 0.0..=2.0",
-                self.temperature
-            ));
         }
         if self.kind == ProviderKind::OpenAiCompatible && self.base_url.is_none() {
             return Err("provider.base_url is required for the openai-compatible kind".into());
@@ -1306,7 +1382,7 @@ mod tests {
 kind = "anthropic"
 model = "claude-opus-5-5"
 max_tokens = 4096
-temperature = 0.2
+effort = "max"
 
 [credential]
 kind = "env"
@@ -1390,7 +1466,7 @@ run = ["pass", "show", "anthropic"]"#, "pass"),
         let cases = [
             ProviderConfig { model: "  ".into(), ..ProviderConfig::default() },
             ProviderConfig { max_tokens: 0, ..ProviderConfig::default() },
-            ProviderConfig { temperature: 9.0, ..ProviderConfig::default() },
+            ProviderConfig { max_tokens: 0, ..ProviderConfig::default() },
             ProviderConfig {
                 kind: ProviderKind::OpenAiCompatible,
                 base_url: None,

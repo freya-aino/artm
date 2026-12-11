@@ -99,7 +99,7 @@ Four sections, one per thing a run is made of.
 
 ### `[provider]` — the model call
 
-Which provider and model, the token and temperature caps, the endpoint for a
+Which provider and model, the token cap, the effort level, the endpoint for a
 self-hosted or compatible API, where the system prompt comes from, how a failed
 request is retried, and **where the credential is read from**.
 
@@ -185,10 +185,11 @@ must not refuse to start over a typo in one optional block:
 
 **Fatal** — a syntax error; an unsupported `schema_version`; an invalid action
 in a user key binding; an unresolvable keymap; a provider block that cannot
-describe a call (empty model, zero `max_tokens`, a temperature outside
-`0.0..=2.0`, an `openai-compatible` kind with no `base_url`, an empty credential
-reference); a sandbox bind onto a credential path; a budget that keeps no output
-or a line cap too small to split; a run with a zero ceiling; `cwd = "fixed"`
+describe a call (empty model, zero `max_tokens`, an `openai-compatible` kind
+with no `base_url`, an empty credential reference); a retired sampling key
+(`provider.temperature`, `top_p`, `top_k`), refused with a message naming
+`provider.effort` rather than serde's "unknown field"; a sandbox bind onto a
+credential path; a budget that keeps no output or a line cap too small to split; a run with a zero ceiling; `cwd = "fixed"`
 with no `cwd_fixed`; a hook on a point artm never reaches.
 
 **Warned, load continues** — an untrusted project config; a stripped exec key; a
@@ -391,6 +392,24 @@ plaintext key. Only the type system stops that.
 in the daemon's own environment. `CredentialSource::describe` exists so a
 warning or a `config dump` can say *where* the credential comes from without
 ever rendering it, and nothing in this crate reads the secret at all.
+
+## Why removing `temperature` did not bump `schema_version`
+
+The rule in the root [SPEC.md](../../SPEC.md) is that a schema change which
+would *silently reinterpret* an existing key must bump `schema_version`. Removing
+`provider.temperature` does not: it becomes a hard load failure that names its
+replacement, and `provider.effort` is a new key with a default, so a
+`schema_version = 2` file that mentioned neither keeps working byte for byte.
+
+Bumping to 3 would instead refuse *every* existing configuration, including the
+overwhelming majority that never set `temperature`, and refuse them with a
+message about a version number rather than about the key that is actually wrong.
+That trades a precise error for a vague one and breaks people who did nothing.
+The loud refusal in [`RETIRED_KEYS`](src/schema.rs) **is** the migration notice,
+and it is a better one than a version bump would be.
+
+This paragraph exists so the omission reads as a decision rather than an
+oversight.
 
 ## Open decisions
 

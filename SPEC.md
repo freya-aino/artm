@@ -68,12 +68,14 @@ reason for the split.
 | `artm-term` | Client terminal: raw mode, input, compositing, ANSI | [SPEC](crates/artm-term/SPEC.md) |
 | `artmd` | The daemon binary | [SPEC](crates/artmd/SPEC.md) |
 | `artm` | The client binary and CLI | [SPEC](crates/artm/SPEC.md) |
+| `artm-tests` | Cross-crate integration tests; no public API | *owed* |
 
-Four of the fourteen crates carry **no `SPEC.md` and no `README.md`**, which is
-a violation of this project's own documentation convention and is listed as a
-gate below rather than tolerated quietly. `artm-shell` is 130 KB of implemented,
-tested code with no specification beside it; `artm-provider`, `artm-run` and
-`artm-sandbox` are each a single `//! placeholder` line.
+Five of the fifteen crates fall short of this project's own documentation
+convention, which is listed as a gate below rather than tolerated quietly. Four
+carry **neither document**: `artm-shell` is 130 KB of implemented, tested code
+with no specification beside it, and `artm-provider`, `artm-run` and
+`artm-sandbox` are each a single `//! placeholder` line. `artm-tests` carries a
+`README.md` but no `SPEC.md`.
 
 ## Cross-cutting rules
 
@@ -94,9 +96,8 @@ restated because the manifest is where the decision is enforced:
 > hand-rolled syscall layer can replace. What survives is the taste behind them
 > — nothing enters this list to save an afternoon.
 
-Measured on 2026-12-11 at commit `6502acb`, with
-`cargo tree -i libc --color never`: `libc 0.2.191` is a **normal** dependency,
-reached by two independent routes. The first is
+Measured on 2026-12-11, with `cargo tree -i libc --color never`: `libc 0.2.191`
+is a **normal** dependency, reached by two independent routes. The first is
 `tokio → signal-hook-registry → errno → libc`, so every crate that uses tokio
 links C whether or not it wants signals. The second is the whole TLS stack:
 `reqwest → hyper-rustls → rustls → ring → getrandom → libc`, plus `mio`,
@@ -122,30 +123,35 @@ now contains **exactly one `unsafe` block**, at `crates/artm-pty/src/spawn.rs:14
 An audited exception with nothing left to audit is a door left open, and that one
 opened onto the most dangerous code in the project.
 
-**Dependencies are spent, not accumulated.** The numeric ceiling this section
-used to state — 16 direct third-party crates, 59 third-party lock packages — was
-retired with the zero-C rule, by the same decision and for the same reason: the
-pivot bought a TLS and async stack that no ceiling set before it could
-accommodate. Retiring a limit is not the same as having none, so the replacement
-is an argued one: **nothing enters `[workspace.dependencies]` to save an
-afternoon**, every version is pinned and verified against crates.io, and a new
+**Dependencies are spent, not accumulated.** The tight ceiling this section used
+to state — 16 direct third-party crates, 59 third-party lock packages, "measured
+2026-12-10" — was retired with the zero-C rule, by the same decision and for the
+same reason: the pivot bought a TLS and async stack that no ceiling set before it
+could accommodate. Retiring a limit is not the same as having none, so the
+replacement is an argued one: **nothing enters `[workspace.dependencies]` to save
+an afternoon**, every version is pinned and verified against crates.io, and a new
 direct dependency wants a sentence in a spec saying what it does that artm should
 not do itself. It is still why
 [ADR-0006](crates/artm-worktree/SPEC.md#adr-0006--go-through-the-git-binary)
 shells out to `git` rather than adopting a Rust git implementation — that
 argument was never about the count.
 
-The measured baseline, as of **2026-12-11** at commit `6502acb`: **17 direct
-third-party crates** in `[workspace.dependencies]` (every crate in the workspace
-takes its dependencies from there — no member declares a version of its own),
-expanding to **179 third-party packages** in `Cargo.lock` alongside the 14 artm
-packages, 193 in total. The jump from 59 to 179 is almost entirely
-`reqwest`/`hyper`/`rustls`/`tokio` and their transitive graphs.
+The measured baseline, on **2026-12-11**: **16 direct third-party crates** in
+`[workspace.dependencies]` (every crate in the workspace takes its dependencies
+from there — no member declares a version of its own), expanding to **175
+third-party packages** in `Cargo.lock` alongside the 15 artm packages, 190
+`[[package]]` entries in total. The jump from 59 to 175 is almost entirely
+`reqwest`/`hyper`/`rustls`/`tokio` and their transitive graphs. The direct count
+went *down* by one in commit `1d523b5`, which dropped `regex`: the config rework
+left it with no consumer, and a dependency with no consumer is the cheapest kind
+to spend.
 
-> A **numeric** CI ceiling is deliberately not set in this document. Pinning one
-> here and another in the workflow is how the stale 16/59 pair survived three
-> commits past its own retirement. The CI pass owns the number; this section owns
-> the measured baseline and the argument.
+> The **enforced** ceiling lives in `scripts/check-deps.sh`, not here — 20 direct
+> and 190 third-party lock packages, which is headroom rather than a target.
+> Keeping the number in one place is deliberate: a limit written here *and* in
+> the gate is how the stale 16/59 pair survived three commits past its own
+> retirement. This section owns the measured baseline and the argument; the
+> script owns the threshold.
 
 **No locking below artmd, and therefore a current-thread runtime.** This
 document used to say "no async runtime; the daemon is a single-threaded `epoll`
@@ -239,29 +245,45 @@ key must bump it; adding a defaulted key must not.
 
 ## What CI must enforce
 
-There is no CI in this tree, and `Cargo.toml` no longer claims there is. These
-are the gates it owes. The **Today** column was re-measured on 2026-12-11 at
-commit `6502acb`, each by the command in the Check column.
+**CI exists.** `.github/workflows/ci.yml` runs six jobs covering ten gates, and
+every one of them is either a `cargo` invocation or a script in `scripts/`, so a
+contributor can run the identical check locally. The workflow deliberately uses
+no third-party actions beyond checkout, the toolchain and the cache: this
+project's dependency discipline extends to its supply chain, and a gate nobody
+can read is a gate nobody trusts.
+
+The **Today** column was re-measured on 2026-12-11 on the tree this document
+describes, each by the command in the Check column, with a private
+`CARGO_TARGET_DIR` — a shared one can serve a sibling branch's test binary and
+quietly inflate a count.
 
 | Gate | Check | Today |
 |---|---|---|
-| Dependency baseline | The direct and lock counts are stated in a spec and move only with an ADR | 17 direct, 179 third-party lock packages, 193 total. The numeric ceiling is retired — see [ADR-0034](#adr-0034--retire-the-zero-c-invariant-and-the-dependency-ceiling) |
-| ~~libc ban~~ | — | **Retired** with the zero-C invariant. `libc 0.2.191` is a normal dependency via `tokio → signal-hook-registry → errno` and via `reqwest → rustls → ring → getrandom` |
-| Duplicate versions | No crate appears twice in `Cargo.lock` | **Fails, 5 crates** (was 2): `base64` 0.22.1 + 0.23.1, `embedded-io` 0.4.0 + 0.6.1, `getrandom` 0.2.17 + 0.4.4, `syn` 2.0.119 + 3.0.10, `windows-sys` 0.52.0 + 0.61.2 |
-| Unsafe audit | Exactly **one** crate relaxes `unsafe_code`, and only `artm-pty/src/spawn.rs` contains `unsafe` | **Passes.** One relaxation (`crates/artm-pty/Cargo.toml`), one block (`spawn.rs:145`) |
-| Compile | `cargo check --workspace --all-targets` exits 0 with no warnings | **Passes.** It was failing before the artm-term fix landed |
-| Lints | `cargo clippy --workspace --all-targets` clean under the workspace lint set | **Fails, 50 warnings**: artm-core 20, artm-shell 8, artm-worktree 8, artm-grid 4, artm-pty 3, artm-session 3, artm-config 2, artm-proto 2, **artm-term 0**. Mostly `collapsible_if` (16) and infallible-`From` cast suggestions (20) |
-| Docs | `cargo doc --workspace --no-deps` with no unresolved links | **Fails, 2**: `Origin` in `artm-worktree/src/lib.rs`, `Self::feed` in artm-shell |
-| Markdown | Every relative link and anchor across the document set resolves | **Fails, 7** (was 19): all of them links to the deleted `crates/artm-agent/`, remaining in artm-grid, artm-pty, artmd (×2), artm-config, artm-session and artm specs |
-| Component docs | Every crate carries both a `SPEC.md` and a `README.md` | **Fails, 4 crates**: artm-shell, artm-provider, artm-run, artm-sandbox have neither |
-| Tests | Per-crate, each redirected and timeout-bounded | **457 pass** across 8 crates, 7 `#[ignore]`d. artm-term excluded; see below |
-| Licence files | `LICENSE-MIT` and `LICENSE-APACHE` exist at the root | **Fails** at this commit; see [Licensing](#licensing) |
+| Build | `cargo check --workspace --all-targets --locked` | **Passes**, zero warnings. It was failing when the gate was written — four `E0433`s over a `CellText` missing from an import in artm-term's test code — which is the case for `--all-targets`: a test that stopped compiling is a test that stopped running, and nothing else here would notice |
+| Lints | `cargo clippy --workspace --all-targets --locked -- -D warnings` | **Fails, 48 warnings** across 7 crates: artm-core 20 (all `cast_lossless`), artm-shell 8, artm-worktree 8, artm-grid 4, artm-pty 3, artm-session 3, artm-proto 2. **artm-term is clean**, and artm-config became clean in the config rework. Most are mechanical, but `cast_possible_truncation` fires three times and those are what the workspace lint set exists for |
+| Formatting | `cargo fmt --all --check` | **Fails, 652 diffs across 652 sites.** There is no `rustfmt.toml`, and the tree is written throughout in a compact style default rustfmt rejects. Adding `use_small_heuristics = "Max"` — which is what that style actually asks for — cuts it to roughly 152, so about three quarters of this is a missing config file and the rest is genuine drift. Resolving it is two commits, one adding the config and one running `cargo fmt --all`, and both touch every crate |
+| Tests | `scripts/test.sh` — per-crate, redirected, stdin detached, timeout-bounded | **Passes: 493 tests** over 9 crates, plus 7 `#[ignore]`d. artm-config 94, artm-shell 126, artm-grid 67, artm-proto 52, artm-worktree 51, artm-session 45, artm-core 30, artm-pty 23, artm-tests 5. Five crates have no tests at all: artm, artmd, artm-provider, artm-run, artm-sandbox. artm-term refused; see below |
+| Dependency ceiling | `scripts/check-deps.sh` — 20 direct, 190 third-party lock packages | **Passes**: 16 direct, 175 third-party of 190 `[[package]]` entries |
+| Duplicate versions | `scripts/check-dup-lock.sh` — no crate appears twice in `Cargo.lock` | **Fails, 5 crates** (this document said 2): `base64` 0.22.1 + 0.23.1, `embedded-io` 0.4.0 + 0.6.1, `getrandom` 0.2.17 + 0.4.4, `syn` 2.0.119 + 3.0.10, `windows-sys` 0.52.0 + 0.61.2 |
+| Unsafe audit | `scripts/check-unsafe.sh` — exactly **one** crate relaxes `unsafe_code`, and only `artm-pty/src/spawn.rs` contains `unsafe` | **Passes.** One relaxation (`crates/artm-pty/Cargo.toml`), one block (`spawn.rs:145`). This document said "exactly two" of each, and is wrong in the *tighter* direction |
+| Docs | `RUSTDOCFLAGS=-D warnings cargo doc --workspace --no-deps --locked` | **Fails, 2** unresolved intra-doc links: `crates/artm-worktree/src/lib.rs:6` (`[`Origin`]`, wants `worktree::Origin`) and `crates/artm-shell/src/capture.rs:125` (`[`Self::feed`]`, no such method) |
+| Markdown links | `python3 scripts/check-md-links.py` — every relative link and anchor resolves | **Fails**, down from 19 to the handful listed in [Open decisions](#open-decisions-at-workspace-level). All of them point into the deleted `crates/artm-agent/`, or at an anchor this pass removed |
+| Licences | `scripts/check-licences.sh` | **Passes**: both texts present, all 15 manifests agree |
+| Component docs | Every crate carries both a `SPEC.md` and a `README.md` | **Fails, 5 crates** — and this gate is **not implemented** in CI yet. artm-shell, artm-provider, artm-run and artm-sandbox have neither document; artm-tests has a README and no SPEC |
 
-Five of these fail on the current tree. They are specified as gates anyway: a
-gate introduced green and kept green is worth less than one that names a real
-defect on the day it lands — and the stale 16/59 ceiling in the row above is the
-argument's own best illustration, because a number nobody re-measured outlived
-its subject by three commits.
+**There is deliberately no `libc` gate**, and the row that used to assert one has
+been deleted rather than marked failing. `libc 0.2.191` is a normal dependency by
+two routes, by design — see
+[ADR-0034](#adr-0034--retire-the-zero-c-invariant-and-the-dependency-ceiling). A
+gate for a retired invariant is worse than no gate, because somebody eventually
+makes it pass.
+
+Four gates fail on the current tree, and none of them is marked
+`continue-on-error` or otherwise softened. That is the point: a gate introduced
+green and kept green is worth less than one that names a real defect on the day
+it lands — and the stale 16/59 ceiling two sections above is the argument's own
+best illustration, because a number nobody re-measured outlived its subject by
+three commits.
 
 **artm-term is excluded from the test gate** until its test binary stops killing
 its controlling session (see [AGENT.md](AGENT.md)). An excluded crate is a

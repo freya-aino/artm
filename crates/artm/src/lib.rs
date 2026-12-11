@@ -1,0 +1,57 @@
+//! The artm client: the CLI, the client half of the wire protocol, and the
+//! three-pane terminal.
+//!
+//! Four decisions shape this crate, each with a consequence worth knowing
+//! before reading further.
+//!
+//! - **The protocol half is a seam, not a socket.** Everything from the
+//!   handshake to the delta stream is written against [`transport::Duplex`], a
+//!   blocking byte channel, and the real one is a `UnixStream`. There is no
+//!   daemon yet — `artmd` is still `fn main() {}` — so the only peer this crate
+//!   has ever spoken to is [`transport::loopback`]'s in-process one. That is
+//!   not a stopgap: a loopback peer whose reads return `WouldBlock` when it has
+//!   said nothing exercises the partial-read and silent-peer paths that a live
+//!   socket only reaches under load.
+//! - **The wire-to-compositor path is the point.** [`mirror`] applies an
+//!   arriving [`Snapshot`](artm_grid::Snapshot) or
+//!   [`GridDelta`](artm_grid::GridDelta) to a local [`Grid`](artm_grid::Grid)
+//!   and [`paint`] drives [`Compositor`](artm_term::Compositor) from those
+//!   grids. Before this crate, nothing in the workspace did that: artm-term
+//!   declared artm-proto and used nothing from it. ADR-0013's two deliberate
+//!   diff stages — grid delta on the wire, compositor diff locally — now have
+//!   both stages wired to each other.
+//! - **A delta whose `base_seq` does not match is refused, not applied.** The
+//!   grid's own `apply` is deliberately tolerant about geometry, and this crate
+//!   keeps that: a delta for a bigger screen degrades. It is not tolerant about
+//!   sequence, because applying a delta to the wrong base is how a client's
+//!   screen silently stops matching the daemon's. See [`mirror::Applied`].
+//! - **Nothing here writes to `stdout()`.** Plain text goes through
+//!   [`out::Output`], which owns a duplicate of fd 1; composed frames go
+//!   through artm-term's backend. A test uses `Output::buffer()` and asserts on
+//!   what would have been written.
+//!
+//! See `SPEC.md` for the to-be state and `README.md` for what is actually
+//! built.
+
+pub mod cli;
+pub mod client;
+pub mod keys;
+pub mod mirror;
+pub mod out;
+pub mod paint;
+pub mod status;
+pub mod transport;
+pub mod workbench;
+
+pub use client::{Client, Handshake};
+pub use keys::{Dispatch, InputRouter};
+pub use mirror::{Applied, Mirror, PaneMirror};
+pub use out::Output;
+pub use paint::Painter;
+pub use status::{Roster, RosterEntry};
+pub use transport::{Duplex, Loopback, Peer, loopback};
+pub use workbench::{PaneRole, Workbench};
+
+/// What `--version` reports, and what the handshake offers as the client
+/// version. The daemon logs it, so a bug report names a build.
+pub const CLIENT_VERSION: &str = env!("CARGO_PKG_VERSION");

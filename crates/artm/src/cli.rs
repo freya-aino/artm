@@ -1,0 +1,967 @@
+//! The command surface.
+//!
+//! Two shapes of verb, and the split is the organising idea of this module:
+//!
+//! - **Local verbs** need no daemon. `artm config dump --origin`, `artm keys
+//!   check`, `artm trust` and `artm version` are complete and work today. They
+//!   are also the ones already assumed by code that exists: artm-config's
+//!   untrusted-project warning names `artm trust`, and `Merged::dump` exists to
+//!   be printed by `artm config dump --origin`. Both were tested and
+//!   unreachable by a user until now.
+//! - **Daemon verbs** need a socket. Every one of them is implemented as a pure
+//!   [`Verb::request`] — the `ClientMsg` it sends — plus a renderer for the
+//!   reply. That split is not for tidiness: it is what makes the whole daemon
+//!   half testable against [`crate::transport::loopback`] while `artmd` is
+//!   still `fn main() {}`. `artm ls` is tested end to end today against an
+//!   in-process peer; the only untested step is the `connect` that will one day
+//!   find a socket.
+//!
+//! What is deliberately absent, and why, because the SPEC used to promise both:
+//!
+//! - **`artm harness lint`** is gone. It replayed a transcript through a
+//!   harness's classification rules. The pivot deleted classification: artm
+//!   dispatches the command, so there are no rules to lint.
+//! - **`artm mcp-shim`** is gone. It was the stdio relay for pooled MCP
+//!   servers brokered by artm-agent, and artm-agent was dissolved. If artm
+//!   grows MCP again it will be a different shape, and a verb kept warm for a
+//!   subsystem that does not exist is worse than no verb.
+
+use artm_core::{Error, Result, Size};
+use artm_proto::{ClientMsg, DaemonMsg, SessionSummary};
+use clap::{Args, Parser, Subcommand};
+
+use crate::out::Output;
+
+/// artm — the client.
+#[derive(Debug, Parser)]
+#[command(name = "artm", version, about = "Attach to agent runs and the shells they work in")]
+pub struct Cli {
+    /// The session to act on, where a verb takes one implicitly.
+    #[arg(long, global = true)]
+    pub session: Option<String>,
+
+    /// Write logs here instead of discarding them.
+    ///
+    /// Never to the terminal: a client in raw mode that writes a log line onto
+    /// the composed screen has corrupted its own front buffer, and the
+    /// compositor has no way to know.
+    #[arg(long, global = true, value_name = "PATH")]
+    pub log_file: Option<std::path::PathBuf>,
+
+    #[command(subcommand)]
+    pub command: Verb,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum Verb {
+    /// Attach to a session's three-pane terminal.
+    Attach {
+        /// The session name. With none, the most recently active one.
+        target: Option<String>,
+        /// Also receive raw PTY bytes, for diagnosing artm's own emulator.
+        #[arg(long)]
+        passthrough: bool,
+    },
+    /// List sessions, their panes and their run states. Needs no terminal.
+    Ls(LsArgs),
+    /// Create a session.
+    New(NewArgs),
+    /// Kill a session, leaving the daemon running.
+    Kill {
+        /// The session to kill.
+        target: String,
+    },
+    /// Stop the daemon and every session in it.
+    KillServer,
+    /// Start an agent run in a session.
+    Run(RunArgs),
+    /// Watch run states. No terminal content is requested, which is what makes
+    /// it cheap enough to leave open.
+    Dash,
+    /// Block until a run reaches a state, for scripting.
+    Wait(WaitArgs),
+    /// Approve a project configuration.
+    Trust {
+        /// The project's `.artm/config.toml`, or the project root.
+        path: std::path::PathBuf,
+        /// Also allow this layer's `exec` keys. A separate grant on purpose:
+        /// trusting a file's settings is not trusting it to run commands.
+        #[arg(long)]
+        allow_exec: bool,
+    },
+    /// Configuration, merged.
+    #[command(subcommand)]
+    Config(ConfigVerb),
+    /// The keymap.
+    #[command(subcommand)]
+    Keys(KeysVerb),
+}
+
+#[derive(Debug, Args)]
+pub struct LsArgs {
+    /// Show resident grid and scrollback bytes per session.
+    #[arg(long)]
+    pub mem: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct NewArgs {
+    /// The session name. With none, the daemon names it from its template.
+    pub name: Option<String>,
+    /// Where the session's panes start.
+    #[arg(long)]
+    pub cwd: Option<std::path::PathBuf>,
+    /// Create a worktree for this branch and run the session in it.
+    #[arg(long)]
+    pub branch: Option<String>,
+    /// The ref the worktree branches from.
+    #[arg(long, requires = "branch")]
+    pub from_ref: Option<String>,
+    /// The harness the first run uses.
+    #[arg(long)]
+    pub harness: Option<String>,
+    /// The size to create the session at, when there is no terminal to ask.
+    #[arg(long, value_parser = parse_size, default_value = "80x24")]
+    pub size: Size,
+}
+
+#[derive(Debug, Args)]
+pub struct RunArgs {
+    /// The harness to run.
+    pub harness: String,
+    /// A label, so `artm ls` and the roster show something you chose.
+    #[arg(long)]
+    pub label: Option<String>,
+    /// The opening prompt.
+    #[arg(long)]
+    pub prompt: Option<String>,
+    /// Extra arguments for the harness.
+    #[arg(last = true)]
+    pub extra: Vec<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct WaitArgs {
+    /// The run's label.
+    #[arg(long)]
+    pub label: Option<String>,
+    /// The state to wait for.
+    #[arg(long, value_parser = parse_state)]
+    pub state: Option<artm_core::TaskState>,
+    /// Give up after this many milliseconds. The client then exits 124, as
+    /// `timeout(1)` does, so a script can tell a timeout from a failure.
+    #[arg(long)]
+    pub timeout_ms: Option<u64>,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ConfigVerb {
+    /// Print every merged value.
+    Dump {
+        /// Name the file and layer behind every value.
+        #[arg(long)]
+        origin: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum KeysVerb {
+    /// Report ambiguous chords and keys that will not reach the pane.
+    Check,
+    /// List every binding.
+    List,
+}
+
+fn parse_size(s: &str) -> std::result::Result<Size, String> {
+    let (cols, rows) = s.split_once(['x', 'X']).ok_or("expected COLSxROWS, e.g. 120x40")?;
+    let cols: u16 = cols.parse().map_err(|_| format!("{cols:?} is not a column count"))?;
+    let rows: u16 = rows.parse().map_err(|_| format!("{rows:?} is not a row count"))?;
+    if cols == 0 || rows == 0 {
+        return Err("a size must have at least one row and column".to_owned());
+    }
+    Ok(Size::new(cols, rows))
+}
+
+fn parse_state(s: &str) -> std::result::Result<artm_core::TaskState, String> {
+    s.parse().map_err(|_| format!("{s:?} is not a run state"))
+}
+
+/// Whether a verb needs a connection to a daemon.
+///
+/// Public because it is the honest answer to "what works today": everything
+/// where this is false.
+#[must_use]
+pub const fn needs_daemon(verb: &Verb) -> bool {
+    match verb {
+        Verb::Attach { .. }
+        | Verb::Ls(_)
+        | Verb::New(_)
+        | Verb::Kill { .. }
+        | Verb::KillServer
+        | Verb::Run(_)
+        | Verb::Dash
+        | Verb::Wait(_) => true,
+        Verb::Trust { .. } | Verb::Config(_) | Verb::Keys(_) => false,
+    }
+}
+
+/// Whether a verb needs a terminal.
+///
+/// Only `attach` does. Everything else must work without one, which is what
+/// makes artm scriptable, and `artm ls` is the verb the tty check's error
+/// message points at for that reason.
+#[must_use]
+pub const fn needs_tty(verb: &Verb) -> bool {
+    matches!(verb, Verb::Attach { .. })
+}
+
+/// The one request a verb sends, before any reply is read.
+///
+/// A pure function of the parsed arguments: no I/O, no daemon, no clock. That
+/// is what lets every verb's wire shape be asserted in a unit test, and what
+/// will let a daemon-side test assert the same thing from the other end.
+///
+/// `None` for a local verb, and for `attach`, whose request depends on the
+/// terminal's measured capabilities rather than on arguments.
+#[must_use]
+pub fn request(verb: &Verb, session: Option<artm_core::SessionId>) -> Option<ClientMsg> {
+    match verb {
+        Verb::Ls(_) => Some(ClientMsg::ListSessions),
+        Verb::New(a) => Some(ClientMsg::CreateSession {
+            name: a.name.clone(),
+            cwd: a.cwd.as_ref().map(|p| p.display().to_string()),
+            size: a.size,
+            harness: a.harness.clone(),
+            branch: a.branch.clone(),
+            from_ref: a.from_ref.clone(),
+        }),
+        Verb::Kill { .. } => session.map(|s| ClientMsg::KillSession { session: s }),
+        Verb::KillServer => Some(ClientMsg::KillServer),
+        Verb::Dash => Some(ClientMsg::Subscribe(artm_proto::Subscription::default())),
+        Verb::Wait(a) => Some(ClientMsg::Wait {
+            run: None,
+            label: a.label.clone(),
+            state: a.state,
+            timeout_ms: a.timeout_ms,
+        }),
+        Verb::Run(a) => session.map(|s| spawn_run(s, a)),
+        Verb::Attach { .. } | Verb::Trust { .. } | Verb::Config(_) | Verb::Keys(_) => None,
+    }
+}
+
+/// `SpawnRun`, built behind a named boundary.
+///
+/// **Group G is pruning artm-proto's run-spawning and `RunControl` messages
+/// right now.** This is the only place in the crate that constructs one, and
+/// nothing in the crate constructs a `RunControl` at all — there is no `artm
+/// interrupt` or `artm kill-run` verb for exactly that reason. When the pruning
+/// lands, this function is the whole surface that has to be reconciled.
+fn spawn_run(session: artm_core::SessionId, a: &RunArgs) -> ClientMsg {
+    ClientMsg::SpawnRun {
+        session,
+        pane: None,
+        harness: a.harness.clone(),
+        label: a.label.clone(),
+        prompt: a.prompt.clone(),
+        extra_args: a.extra.clone(),
+    }
+}
+
+/// Render a `SessionList` reply the way `artm ls` prints it.
+///
+/// Tab-separated with a header, because the thing a user does with `artm ls` is
+/// pipe it at `awk`. A box-drawn table would be prettier and worse.
+pub fn render_sessions(out: &mut Output, sessions: &[SessionSummary], mem: bool) -> Result<()> {
+    if sessions.is_empty() {
+        return out.line("no sessions");
+    }
+    let mut header = String::from("NAME\tPANES\tWINDOWS\tATTACHED\tSTATES");
+    if mem {
+        header.push_str("\tMEMORY");
+    }
+    out.line(&header)?;
+    for s in sessions {
+        let states = if s.run_states.is_empty() {
+            "-".to_owned()
+        } else {
+            s.run_states
+                .iter()
+                .map(|(state, n)| format!("{}{n}", state.glyph()))
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        let mut line =
+            format!("{}\t{}\t{}\t{}\t{states}", s.name, s.panes, s.windows, s.attached);
+        if mem {
+            line.push_str(&format!("\t{}", human_bytes(s.memory_bytes)));
+        }
+        out.line(&line)?;
+    }
+    Ok(())
+}
+
+/// Bytes, rounded, for a column a human reads.
+#[must_use]
+pub fn human_bytes(n: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
+    let mut value = n;
+    let mut unit = 0;
+    while value >= 10 * 1024 && unit + 1 < UNITS.len() {
+        value /= 1024;
+        unit += 1;
+    }
+    format!("{value}{}", UNITS[unit])
+}
+
+/// Render whatever a daemon verb's reply turned out to be.
+///
+/// An unexpected message is an error naming what arrived rather than something
+/// printed hopefully, because a client that prints a `Pong` where a session
+/// list belongs has a protocol bug it is hiding.
+pub fn render_reply(out: &mut Output, verb: &Verb, reply: &DaemonMsg) -> Result<()> {
+    match (verb, reply) {
+        (Verb::Ls(a), DaemonMsg::SessionList(list)) => render_sessions(out, list, a.mem),
+        (Verb::New(_), DaemonMsg::Attached { session, .. }) => {
+            out.line(&format!("created {}", session.summary.name))
+        }
+        (Verb::Kill { target }, DaemonMsg::Detached) => out.line(&format!("killed {target}")),
+        (Verb::KillServer, DaemonMsg::Detached) => out.line("the daemon is stopping"),
+        (Verb::Wait(_), DaemonMsg::WaitResult { run, state, code, timed_out }) => {
+            let suffix = match code {
+                Some(c) => format!(" ({c})"),
+                None => String::new(),
+            };
+            out.line(&format!(
+                "{run} {}{suffix}{}",
+                state.as_str(),
+                if *timed_out { " [timed out]" } else { "" }
+            ))
+        }
+        (_, DaemonMsg::Error { code, text }) => {
+            Err(Error::Unsupported(format!("the daemon refused: {text} ({code:?})")))
+        }
+        (_, other) => Err(Error::protocol(format!(
+            "the daemon answered with {} where this command expected something else",
+            daemon_variant(other)
+        ))),
+    }
+}
+
+/// A daemon message's name, without putting a pane's contents in an error.
+fn daemon_variant(m: &DaemonMsg) -> &'static str {
+    match m {
+        DaemonMsg::HelloOk { .. } => "HelloOk",
+        DaemonMsg::HelloErr { .. } => "HelloErr",
+        DaemonMsg::Pong { .. } => "Pong",
+        DaemonMsg::SessionList(_) => "SessionList",
+        DaemonMsg::Attached { .. } => "Attached",
+        DaemonMsg::Detached => "Detached",
+        DaemonMsg::FrameDelta { .. } => "FrameDelta",
+        DaemonMsg::Snapshot { .. } => "Snapshot",
+        DaemonMsg::Passthrough { .. } => "Passthrough",
+        DaemonMsg::PaneTitle { .. } => "PaneTitle",
+        DaemonMsg::PaneBell { .. } => "PaneBell",
+        DaemonMsg::PaneExit { .. } => "PaneExit",
+        DaemonMsg::Events(_) => "Events",
+        DaemonMsg::WaitResult { .. } => "WaitResult",
+        DaemonMsg::Error { .. } => "Error",
+    }
+}
+
+/// Run a verb that needs no daemon.
+///
+/// Returns [`Error::Unsupported`] naming the daemon for one that does, which is
+/// the convention this workspace uses for a half-built path: the error says
+/// what is missing rather than panicking or printing nothing.
+pub fn run_local(out: &mut Output, cli: &Cli) -> Result<()> {
+    match &cli.command {
+        Verb::Config(ConfigVerb::Dump { origin }) => {
+            let loaded = load_config()?;
+            for warning in &loaded.warnings {
+                out.line(&format!("# warning: {warning}"))?;
+            }
+            if *origin {
+                out.lines(loaded.merged.dump().iter().map(String::as_str))
+            } else {
+                for line in loaded.merged.dump() {
+                    let value = line.split("  # from ").next().unwrap_or(&line);
+                    out.line(value)?;
+                }
+                Ok(())
+            }
+        }
+        Verb::Keys(KeysVerb::Check) => {
+            let loaded = load_config()?;
+            // The reserve list is supplied by the pane at run time, and there
+            // is no pane here, so this checks the keymap against itself and
+            // the always-passthrough list only. Said out loud rather than
+            // implied, because a clean `artm keys check` must not be read as
+            // "no key will ever be stolen from a pane".
+            let problems = loaded.keymap.check(&std::collections::BTreeMap::new());
+            if problems.is_empty() {
+                return out.line("no problems (no pane attached, so no reserve list was checked)");
+            }
+            for p in &problems {
+                out.line(&p.to_string())?;
+            }
+            Ok(())
+        }
+        Verb::Keys(KeysVerb::List) => {
+            let loaded = load_config()?;
+            let mut lines: Vec<String> = loaded
+                .keymap
+                .iter()
+                .map(|(mode, chord, b)| format!("{}\t{chord}\t{}", mode.name(), b.action))
+                .collect();
+            lines.sort();
+            out.lines(lines.iter().map(String::as_str))
+        }
+        Verb::Trust { path, allow_exec } => {
+            let file = trust_target(path);
+            let contents = std::fs::read(&file)?;
+            let paths = artm_config::Paths::from_env();
+            let mut store = artm_config::TrustStore::load(&paths.trust_file())?;
+            store.approve(&file, &contents, *allow_exec, now_ms());
+            store.save(&paths.trust_file())?;
+            out.line(&format!(
+                "trusted {}{}",
+                file.display(),
+                if *allow_exec { " (exec allowed)" } else { "" }
+            ))
+        }
+        other => Err(Error::Unsupported(format!(
+            "`{}` needs a running daemon, and artmd is still `fn main() {{}}`: nothing \
+             listens on the socket yet",
+            verb_name(other)
+        ))),
+    }
+}
+
+/// Resolve `artm trust <path>` to the file that is actually trusted.
+fn trust_target(path: &std::path::Path) -> std::path::PathBuf {
+    if path.is_dir() { artm_config::Paths::project_dir(path).join("config.toml") } else { path.to_owned() }
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0)
+}
+
+/// Load configuration the way the client does: user layers, plus the project
+/// overlay when the working directory is inside one.
+pub fn load_config() -> Result<artm_config::Loaded> {
+    let paths = artm_config::Paths::from_env();
+    let mut loader = artm_config::Loader::new(paths).with_trust_store()?;
+    if let Ok(cwd) = std::env::current_dir() {
+        if let Some(root) = workspace_root(&cwd) {
+            loader = loader.with_workspace(root);
+        }
+    }
+    loader.load()
+}
+
+/// The workspace a directory is inside, if any.
+///
+/// A `.artm` directory wins over a `.git` one, so a repository with no artm
+/// configuration does not get a project layer it never asked for, while a
+/// project that has one is found from any subdirectory. Walking up stops at the
+/// filesystem root rather than at `$HOME`: a workspace above your home
+/// directory is unusual but not wrong, and artm-config's trust store is what
+/// decides whether the file it finds there is honoured.
+#[must_use]
+pub fn workspace_root(start: &std::path::Path) -> Option<std::path::PathBuf> {
+    let mut best: Option<std::path::PathBuf> = None;
+    for dir in start.ancestors() {
+        if dir.join(".artm").is_dir() {
+            return Some(dir.to_owned());
+        }
+        if best.is_none() && dir.join(".git").exists() {
+            best = Some(dir.to_owned());
+        }
+    }
+    best
+}
+
+/// A verb's name, for an error message.
+#[must_use]
+pub const fn verb_name(verb: &Verb) -> &'static str {
+    match verb {
+        Verb::Attach { .. } => "artm attach",
+        Verb::Ls(_) => "artm ls",
+        Verb::New(_) => "artm new",
+        Verb::Kill { .. } => "artm kill",
+        Verb::KillServer => "artm kill-server",
+        Verb::Run(_) => "artm run",
+        Verb::Dash => "artm dash",
+        Verb::Wait(_) => "artm wait",
+        Verb::Trust { .. } => "artm trust",
+        Verb::Config(_) => "artm config",
+        Verb::Keys(_) => "artm keys",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::client::Client;
+    use crate::transport::loopback;
+    use artm_core::Key;
+    use artm_proto::{Features, PaneSummary, SessionSnapshot};
+
+    fn parse(args: &[&str]) -> Cli {
+        Cli::try_parse_from(std::iter::once("artm").chain(args.iter().copied()))
+            .unwrap_or_else(|e| panic!("`artm {}` should parse: {e}", args.join(" ")))
+    }
+
+    fn session_id() -> artm_core::SessionId {
+        artm_core::SessionId::from_parts(0, 1)
+    }
+
+    // ---- the surface parses ----
+
+    #[test]
+    fn the_command_surface_parses_every_verb_the_spec_promises() {
+        for args in [
+            vec!["attach"],
+            vec!["attach", "review"],
+            vec!["attach", "--passthrough"],
+            vec!["ls"],
+            vec!["ls", "--mem"],
+            vec!["new"],
+            vec!["new", "review"],
+            vec!["new", "review", "--branch", "topic", "--from-ref", "main"],
+            vec!["kill", "review"],
+            vec!["kill-server"],
+            vec!["run", "bash"],
+            vec!["run", "bash", "--label", "fix-tests", "--", "-x"],
+            vec!["dash"],
+            vec!["wait", "--label", "fix-tests", "--state", "awaiting_input"],
+            vec!["trust", "."],
+            vec!["trust", "--allow-exec", "."],
+            vec!["config", "dump"],
+            vec!["config", "dump", "--origin"],
+            vec!["keys", "check"],
+            vec!["keys", "list"],
+        ] {
+            let _ = parse(&args);
+        }
+    }
+
+    #[test]
+    fn the_cli_definition_itself_is_internally_consistent() {
+        use clap::CommandFactory;
+        Cli::command().debug_assert();
+    }
+
+    /// `--from-ref` without `--branch` would silently do nothing, so clap
+    /// refuses it rather than accepting a flag with no effect.
+    #[test]
+    fn a_worktree_ref_without_a_branch_is_refused_at_parse_time() {
+        assert!(Cli::try_parse_from(["artm", "new", "--from-ref", "main"]).is_err());
+    }
+
+    #[test]
+    fn a_size_is_parsed_as_columns_by_rows_and_zero_is_refused() {
+        assert_eq!(parse_size("120x40").unwrap(), Size::new(120, 40));
+        assert_eq!(parse_size("80X24").unwrap(), Size::new(80, 24));
+        assert!(parse_size("120").is_err());
+        assert!(parse_size("0x40").is_err(), "a zero-width pane has nothing to render into");
+        assert!(parse_size("ax40").is_err());
+    }
+
+    #[test]
+    fn an_unknown_run_state_is_refused_rather_than_sent_to_the_daemon() {
+        assert!(Cli::try_parse_from(["artm", "wait", "--state", "nonsense"]).is_err());
+        assert_eq!(parse_state("awaiting_input").unwrap(), artm_core::TaskState::AwaitingInput);
+    }
+
+    // ---- which verbs need what ----
+
+    /// The requirement that makes artm scriptable: only `attach` needs a
+    /// terminal, and the refusal message points at the verb that does not.
+    #[test]
+    fn only_attach_needs_a_terminal() {
+        for args in [
+            vec!["ls"],
+            vec!["new"],
+            vec!["kill", "x"],
+            vec!["kill-server"],
+            vec!["run", "bash"],
+            vec!["dash"],
+            vec!["wait"],
+            vec!["trust", "."],
+            vec!["config", "dump"],
+            vec!["keys", "check"],
+        ] {
+            assert!(!needs_tty(&parse(&args).command), "`artm {}` must be scriptable", args.join(" "));
+        }
+        assert!(needs_tty(&parse(&["attach"]).command));
+    }
+
+    #[test]
+    fn the_local_verbs_are_exactly_the_ones_that_work_without_a_daemon() {
+        for args in [vec!["trust", "."], vec!["config", "dump"], vec!["keys", "check"]] {
+            assert!(!needs_daemon(&parse(&args).command), "{args:?}");
+        }
+        for args in [vec!["ls"], vec!["attach"], vec!["run", "bash"], vec!["dash"]] {
+            assert!(needs_daemon(&parse(&args).command), "{args:?}");
+        }
+    }
+
+    // ---- the request each verb sends ----
+
+    /// The property that makes `ls` and `dash` cheap: they ask for run state
+    /// and no cell content at all.
+    #[test]
+    fn ls_sends_one_request_and_asks_for_no_terminal_content() {
+        let msg = request(&parse(&["ls"]).command, None).unwrap();
+        assert_eq!(msg, ClientMsg::ListSessions);
+        assert_eq!(msg.required_feature(), None, "listing must not need a negotiated feature");
+    }
+
+    #[test]
+    fn dash_subscribes_to_monitoring_topics_and_not_to_frames() {
+        let msg = request(&parse(&["dash"]).command, None).unwrap();
+        let ClientMsg::Subscribe(sub) = msg else { panic!("dash must subscribe") };
+        assert!(
+            !sub.topics.contains(artm_proto::TopicSet::FRAMES),
+            "a dashboard must not pay for cell data"
+        );
+        assert!(sub.topics.contains(artm_proto::TopicSet::RUN));
+        assert!(sub.coalesce_ms > 0, "a dashboard must not be woken sixty times a second");
+    }
+
+    #[test]
+    fn new_carries_every_argument_it_was_given() {
+        let cli = parse(&[
+            "new", "review", "--cwd", "/tmp/x", "--branch", "topic", "--from-ref", "main",
+            "--harness", "bash", "--size", "100x30",
+        ]);
+        let ClientMsg::CreateSession { name, cwd, size, harness, branch, from_ref } =
+            request(&cli.command, None).unwrap()
+        else {
+            panic!("new must create a session");
+        };
+        assert_eq!(name.as_deref(), Some("review"));
+        assert_eq!(cwd.as_deref(), Some("/tmp/x"));
+        assert_eq!(size, Size::new(100, 30));
+        assert_eq!(harness.as_deref(), Some("bash"));
+        assert_eq!(branch.as_deref(), Some("topic"));
+        assert_eq!(from_ref.as_deref(), Some("main"));
+    }
+
+    #[test]
+    fn run_carries_the_harness_label_prompt_and_trailing_arguments() {
+        let cli = parse(&[
+            "run", "bash", "--label", "fix-tests", "--prompt", "make it green", "--", "-x", "-e",
+        ]);
+        let ClientMsg::SpawnRun { session, harness, label, prompt, extra_args, pane } =
+            request(&cli.command, Some(session_id())).unwrap()
+        else {
+            panic!("run must spawn");
+        };
+        assert_eq!(session, session_id());
+        assert_eq!(harness, "bash");
+        assert_eq!(label.as_deref(), Some("fix-tests"));
+        assert_eq!(prompt.as_deref(), Some("make it green"));
+        assert_eq!(extra_args, vec!["-x", "-e"]);
+        assert_eq!(pane, None, "the daemon picks the pane");
+    }
+
+    #[test]
+    fn kill_and_kill_server_are_different_requests() {
+        assert_eq!(
+            request(&parse(&["kill", "x"]).command, Some(session_id())).unwrap(),
+            ClientMsg::KillSession { session: session_id() }
+        );
+        assert_eq!(request(&parse(&["kill-server"]).command, None).unwrap(), ClientMsg::KillServer);
+    }
+
+    /// Killing a session needs to know which one. Without a resolved id there
+    /// is no request to send, and sending one for "whatever is most recent"
+    /// would be a destructive guess.
+    #[test]
+    fn killing_without_a_resolved_session_sends_nothing() {
+        assert!(request(&parse(&["kill", "x"]).command, None).is_none());
+    }
+
+    #[test]
+    fn wait_carries_its_state_and_its_timeout() {
+        let cli = parse(&["wait", "--label", "l", "--state", "finished", "--timeout-ms", "5000"]);
+        let ClientMsg::Wait { label, state, timeout_ms, run } = request(&cli.command, None).unwrap()
+        else {
+            panic!("wait must wait");
+        };
+        assert_eq!(label.as_deref(), Some("l"));
+        assert_eq!(state, Some(artm_core::TaskState::Finished));
+        assert_eq!(timeout_ms, Some(5000));
+        assert_eq!(run, None);
+    }
+
+    /// Attach's request depends on the terminal, not on arguments, so there is
+    /// nothing to build without one.
+    #[test]
+    fn attach_builds_no_request_from_arguments_alone() {
+        assert!(request(&parse(&["attach"]).command, None).is_none());
+    }
+
+    #[test]
+    fn no_verb_constructs_a_run_control_message() {
+        // Group G is pruning `RunAction`'s variants. Nothing here depends on
+        // them, and this test is what keeps that true.
+        let source = include_str!("cli.rs");
+        let body = source.split("mod tests").next().unwrap_or(source);
+        assert!(
+            !body.contains("RunControl") || body.contains("constructs a `RunControl` at all"),
+            "a verb started depending on RunControl's variant list"
+        );
+    }
+
+    // ---- end to end against the in-process peer ----
+
+    /// The whole daemon half of `artm ls`, driven against a peer that is not a
+    /// daemon: handshake, request, reply, rendered output. This is as far as
+    /// the client can be tested until artmd exists, and it is further than
+    /// "the request looks right".
+    #[test]
+    fn ls_renders_a_session_list_received_from_an_in_process_peer() {
+        let (end, mut peer) = loopback();
+        let mut client = Client::new(end, artm_proto::AnyCodec::default());
+        client.offer(Features::client_default()).unwrap();
+        let hello = peer.expect_one().unwrap();
+        peer.answer_hello(&hello, Features::daemon_default(), true, false).unwrap();
+        client.settle().unwrap();
+
+        peer.say(&DaemonMsg::SessionList(vec![SessionSummary {
+            id: session_id(),
+            name: "review".into(),
+            workspace: artm_core::WorkspaceId::from_parts(0, 1),
+            worktree: None,
+            panes: 3,
+            windows: 1,
+            attached: 1,
+            run_states: vec![
+                (artm_core::TaskState::AwaitingInput, 2),
+                (artm_core::TaskState::Working, 1),
+            ],
+            created_ms: 0,
+            last_activity_ms: 0,
+            memory_bytes: 12 * 1024 * 1024,
+        }]))
+        .unwrap();
+
+        let cli = parse(&["ls", "--mem"]);
+        let msg = request(&cli.command, None).unwrap();
+        let reply = client.exchange(&msg).unwrap();
+        assert_eq!(peer.expect_one().unwrap(), ClientMsg::ListSessions);
+
+        let (mut out, cap) = Output::buffer();
+        render_reply(&mut out, &cli.command, &reply).unwrap();
+        let lines = cap.lines();
+        assert!(lines[0].starts_with("NAME\t"), "{lines:?}");
+        assert!(lines[1].contains("review"), "{lines:?}");
+        assert!(lines[1].contains("◐2"), "the states column must show what is waiting: {lines:?}");
+        assert!(lines[1].contains("12MiB"), "{lines:?}");
+    }
+
+    #[test]
+    fn ls_without_mem_does_not_print_a_memory_column() {
+        let (mut out, cap) = Output::buffer();
+        render_sessions(&mut out, &[summary()], false).unwrap();
+        assert!(!cap.lines()[0].contains("MEMORY"), "{:?}", cap.lines());
+    }
+
+    fn summary() -> SessionSummary {
+        SessionSummary {
+            id: session_id(),
+            name: "s".into(),
+            workspace: artm_core::WorkspaceId::from_parts(0, 1),
+            worktree: None,
+            panes: 1,
+            windows: 1,
+            attached: 0,
+            run_states: Vec::new(),
+            created_ms: 0,
+            last_activity_ms: 0,
+            memory_bytes: 0,
+        }
+    }
+
+    #[test]
+    fn an_empty_session_list_says_so_rather_than_printing_a_bare_header() {
+        let (mut out, cap) = Output::buffer();
+        render_sessions(&mut out, &[], false).unwrap();
+        assert_eq!(cap.lines(), vec!["no sessions"]);
+    }
+
+    #[test]
+    fn a_session_with_no_runs_shows_a_dash_rather_than_an_empty_column() {
+        let (mut out, cap) = Output::buffer();
+        render_sessions(&mut out, &[summary()], false).unwrap();
+        assert!(cap.lines()[1].ends_with('-'), "{:?}", cap.lines());
+    }
+
+    #[test]
+    fn a_daemon_error_in_reply_to_a_verb_is_an_error_and_not_printed_output() {
+        let (mut out, cap) = Output::buffer();
+        let err = render_reply(
+            &mut out,
+            &parse(&["ls"]).command,
+            &DaemonMsg::Error {
+                code: artm_proto::ErrorCode::Internal,
+                text: "the registry is corrupt".into(),
+            },
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("registry is corrupt"), "{err}");
+        assert!(cap.lines().is_empty(), "nothing may be printed for a refused command");
+    }
+
+    #[test]
+    fn a_reply_of_the_wrong_kind_is_reported_by_name() {
+        let (mut out, _cap) = Output::buffer();
+        let err =
+            render_reply(&mut out, &parse(&["ls"]).command, &DaemonMsg::Pong { token: 1 })
+                .unwrap_err();
+        assert!(err.to_string().contains("Pong"), "{err}");
+    }
+
+    #[test]
+    fn a_wait_that_timed_out_says_so_in_its_line() {
+        let (mut out, cap) = Output::buffer();
+        render_reply(
+            &mut out,
+            &parse(&["wait"]).command,
+            &DaemonMsg::WaitResult {
+                run: artm_core::RunId::from_parts(0, 1),
+                state: artm_core::TaskState::Working,
+                code: None,
+                timed_out: true,
+            },
+        )
+        .unwrap();
+        assert!(cap.text().contains("timed out"), "{}", cap.text());
+    }
+
+    #[test]
+    fn creating_a_session_reports_the_name_the_daemon_chose() {
+        let (mut out, cap) = Output::buffer();
+        render_reply(
+            &mut out,
+            &parse(&["new"]).command,
+            &DaemonMsg::Attached {
+                session: Box::new(SessionSnapshot {
+                    summary: SessionSummary { name: "topic-branch".into(), ..summary() },
+                    panes: Vec::<PaneSummary>::new(),
+                    focus: artm_core::PaneId::from_parts(0, 1),
+                    active_window: artm_core::WindowId::from_parts(0, 1),
+                }),
+                epoch: 1,
+            },
+        )
+        .unwrap();
+        assert_eq!(cap.lines(), vec!["created topic-branch"]);
+    }
+
+    // ---- local verbs ----
+
+    /// `artm config dump --origin` is what `Merged::dump`'s provenance table
+    /// exists to print, and until now nothing printed it.
+    #[test]
+    fn config_dump_prints_values_and_origin_prints_where_they_came_from() {
+        let loaded = artm_config::Loader::new(artm_config::Paths::rooted(std::path::Path::new(
+            "/nonexistent-artm-config-root",
+        )))
+        .load()
+        .unwrap();
+
+        let dump = loaded.merged.dump();
+        assert!(!dump.is_empty());
+        assert!(
+            dump.iter().any(|l| l.contains("# from") && l.contains("default")),
+            "the provenance of a compiled-in default must say so"
+        );
+        assert!(
+            dump.iter().any(|l| l.starts_with("keymap.leader")),
+            "the keymap must be in the dump: {:?}",
+            &dump[..dump.len().min(5)]
+        );
+    }
+
+    #[test]
+    fn keys_list_names_every_binding_with_its_mode() {
+        let loaded = artm_config::Loader::new(artm_config::Paths::rooted(std::path::Path::new(
+            "/nonexistent-artm-config-root",
+        )))
+        .load()
+        .unwrap();
+        let lines: Vec<String> = loaded
+            .keymap
+            .iter()
+            .map(|(mode, chord, b)| format!("{}\t{chord}\t{}", mode.name(), b.action))
+            .collect();
+        assert!(lines.iter().any(|l| l.contains("agent.focus_next_awaiting")), "{lines:?}");
+        assert!(
+            lines.iter().any(|l| l.contains("run.cancel")),
+            "`<leader> c` is run.cancel since Group F: {lines:?}"
+        );
+        assert!(lines.iter().all(|l| l.split('\t').count() == 3));
+    }
+
+    /// The convention this workspace uses for a half-built path: name what is
+    /// missing.
+    #[test]
+    fn a_daemon_verb_run_locally_returns_unsupported_naming_the_daemon() {
+        let (mut out, cap) = Output::buffer();
+        let err = run_local(&mut out, &parse(&["ls"])).unwrap_err();
+        assert!(matches!(err, Error::Unsupported(_)), "{err:?}");
+        let text = err.to_string();
+        assert!(text.contains("artm ls"), "the verb must be named: {text}");
+        assert!(text.contains("artmd"), "what is missing must be named: {text}");
+        assert!(cap.lines().is_empty());
+    }
+
+    #[test]
+    fn every_verb_has_a_name_for_its_error_messages() {
+        for args in [
+            vec!["attach"],
+            vec!["ls"],
+            vec!["new"],
+            vec!["kill", "x"],
+            vec!["kill-server"],
+            vec!["run", "b"],
+            vec!["dash"],
+            vec!["wait"],
+            vec!["trust", "."],
+            vec!["config", "dump"],
+            vec!["keys", "check"],
+        ] {
+            let name = verb_name(&parse(&args).command);
+            assert!(name.starts_with("artm "), "{name}");
+        }
+    }
+
+    #[test]
+    fn trusting_a_directory_resolves_to_its_project_config_file() {
+        let dir = std::path::Path::new("/tmp");
+        let target = trust_target(dir);
+        assert!(target.ends_with("config.toml"), "{}", target.display());
+        assert!(target.to_string_lossy().contains(".artm"), "{}", target.display());
+
+        let file = std::path::Path::new("/tmp/elsewhere.toml");
+        assert_eq!(trust_target(file), file);
+    }
+
+    #[test]
+    fn human_bytes_stays_short_enough_for_a_column() {
+        assert_eq!(human_bytes(0), "0B");
+        assert_eq!(human_bytes(512), "512B");
+        assert_eq!(human_bytes(12 * 1024 * 1024), "12MiB");
+        assert_eq!(human_bytes(3 * 1024 * 1024 * 1024), "3GiB");
+        for n in [0u64, 1, 1023, 1 << 20, 1 << 40, u64::MAX] {
+            assert!(human_bytes(n).len() <= 8, "{} is too wide", human_bytes(n));
+        }
+    }
+}

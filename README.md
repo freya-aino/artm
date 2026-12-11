@@ -207,20 +207,20 @@ seccomp filter, no uid mapping.
 CI is [`.github/workflows/ci.yml`](.github/workflows/ci.yml): six jobs over ten
 gates, no third-party actions beyond checkout and the toolchain, and every gate
 either a `cargo` invocation or a script in `scripts/` so that a contributor can
-run the identical check locally. Two are red, and are neither softened nor
-marked `continue-on-error` — the project's position is that a gate introduced
-green is worth less than one that names a real defect on the day it lands.
+run the identical check locally. One is red, and is neither softened nor marked
+`continue-on-error` — the project's position is that a gate introduced green is
+worth less than one that names a real defect on the day it lands.
 
 | Gate | State on 2026-12-11 |
 |---|---|
-| Build, Lints (`-D warnings`), Tests, Docs | pass |
+| Build, Lints (`-D warnings`), Tests, Docs, Formatting | pass |
 | Markdown links, Licences, Unsafe audit | pass — `unsafe` in 1 crate, 1 file, `artm-pty` only |
 | Dependency ceiling | pass — 16 direct / 175 lock, ceilings 20 / 190 |
-| **Formatting** | **fail** — 385 `rustfmt` diffs |
 | **Duplicate lock versions** | **fail** — 5 crates at two versions each |
 
-One of those duplicates is not fixable here: `postcard` depends on both
-`embedded-io` versions itself.
+That last one is only partly ours: `postcard` depends on both `embedded-io`
+versions itself, so it cannot go green without either a patched dependency or
+a decision to stop caring.
 
 ## Releases
 

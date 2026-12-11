@@ -11,7 +11,16 @@ into a writer, so the framing state machine cannot be caught halfway through a
 syscall. That is what makes it correct under non-blocking sockets and trivially
 unit-testable.
 
-Current version: `PROTO_MAJOR = 0`, `PROTO_MINOR = 1`.
+Current version: `PROTO_MAJOR = 0`, `PROTO_MINOR = 2`.
+
+The bump to 2 is the first use of this document's own additive procedure:
+`Reason::ModelAsked` was **appended** to `Reason` so that a daemon reporting
+`AwaitingInput` can say why. Every other variant of `Reason` names something the
+*shell* produced, and after ADR-0030 the state artm exists to surface is set by
+a tool call — so without it a daemon would have had to attach a reason it did
+not observe. It rides no message of its own, so it needs no feature bit: an old
+client decoding a `StateChanged` whose reason is a tag it has never seen fails
+on that one event rather than mis-reading it as another reason.
 
 ## ADR-0004 — postcard, not a self-describing format
 
@@ -107,9 +116,11 @@ rather say "I cannot tell" than assert something false about a run you are
 relying on. `artm_shell::ShellEvent::FramingDegraded` is where that detail comes
 from.
 
-**`PROTO_MINOR` is deliberately not bumped.** The change is a break, not an
-addition, so calling it a minor bump would be a lie told in the one field a peer
-is supposed to be able to trust. Under `PROTO_MAJOR = 0` a break needs no
+**`PROTO_MINOR` was deliberately not bumped by that pass.** The change was a
+break, not an addition, so calling it a minor bump would have been a lie told in
+the one field a peer is supposed to be able to trust. (It is at 2 now, for the
+`Reason::ModelAsked` *append* described at the top of this document — which is
+the distinction this paragraph is drawing.) Under `PROTO_MAJOR = 0` a break needs no
 signal, because the socket path's `0` is the only compatibility guard there is
 and there is no deployed peer for it to protect. **After 1.0 a change like this
 one requires a major bump, full stop.**

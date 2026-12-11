@@ -50,7 +50,7 @@ Concretely, this crate is the right home for:
 - **Anything a single crate can test.** A unit test in the module it covers is
   cheaper to run, faster to fail, and findable from the code. "It touches two
   modules" is not two crates.
-- **Tests against `artm` or `artmd`.** Both are `fn main() {}` at the time of
+- **Tests against `artm` or `artmd`.** Both were `fn main() {}` at the time of
   writing. A test that spawns the daemon would be testing an empty main, and an
   integration test that passes vacuously is a liability. When there is a daemon
   that speaks the protocol, this is where the client/daemon tests go — and they

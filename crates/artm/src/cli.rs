@@ -11,10 +11,11 @@
 //! - **Daemon verbs** need a socket. Every one of them is implemented as a pure
 //!   [`request`] — the `ClientMsg` it sends — plus a renderer for the
 //!   reply. That split is not for tidiness: it is what makes the whole daemon
-//!   half testable against [`crate::transport::loopback`] while `artmd` is
-//!   still `fn main() {}`. `artm ls` is tested end to end today against an
-//!   in-process peer; the only untested step is the `connect` that will one day
-//!   find a socket.
+//!   half testable against [`crate::transport::loopback`], and it is what
+//!   [`run_remote`] joins to a real socket. There is a daemon now, so the step
+//!   that used to be missing — the `connect` — is the first line of that
+//!   function, and `crates/artmd/tests/socket.rs` drives these verbs against
+//!   `artmd` for real.
 //!
 //! What is deliberately absent, and why, because the SPEC used to promise both:
 //!
@@ -373,6 +374,116 @@ fn daemon_variant(m: &DaemonMsg) -> &'static str {
     }
 }
 
+/// How long the client waits for a daemon that has accepted its connection.
+///
+/// A timeout and not a block: a daemon that accepts and then says nothing is a
+/// bug, and a client that hangs on it is a bug the user has to diagnose with
+/// `strace`. Ten seconds is far longer than any reply here takes.
+const REPLY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Resolve a session *name* to the id the wire carries.
+///
+/// The CLI speaks names because a user does; every message that targets a
+/// session carries a [`SessionId`](artm_core::SessionId), because a name can be
+/// reused and an id cannot. This is the one place the two meet, and it costs
+/// one `ListSessions` round trip.
+///
+/// `None` with no name given means "whatever the daemon thinks is current",
+/// which `Attach` and `Ls` both accept.
+pub fn resolve_session<D: crate::transport::Duplex>(
+    client: &mut crate::Client<D>,
+    name: Option<&str>,
+) -> Result<Option<artm_core::SessionId>> {
+    let Some(name) = name else { return Ok(None) };
+    let DaemonMsg::SessionList(list) = client.exchange(&ClientMsg::ListSessions)? else {
+        return Err(Error::protocol("the daemon answered ListSessions with something else".to_owned()));
+    };
+    match list.iter().find(|s| s.name == name) {
+        Some(s) => Ok(Some(s.id)),
+        None => {
+            let known: Vec<&str> = list.iter().map(|s| s.name.as_str()).collect();
+            Err(Error::NotFound(if known.is_empty() {
+                format!("no session named {name:?}; this daemon has none")
+            } else {
+                format!("no session named {name:?}; this daemon has {}", known.join(", "))
+            }))
+        }
+    }
+}
+
+/// Run a verb that needs the daemon.
+///
+/// Connect, handshake, one request, one reply, rendered. The verbs that need
+/// more than one round trip are not here: `attach` owns a terminal and lives in
+/// `main.rs`, and `dash` is a stream rather than a reply.
+pub fn run_remote(out: &mut Output, cli: &Cli) -> Result<()> {
+    let paths = artm_config::Paths::from_env();
+    // The socket is named for the *daemon*, which is `--session` on artmd and
+    // defaults to the same constant on both sides.
+    let socket_name =
+        cli.session.clone().unwrap_or_else(|| artm_proto::DEFAULT_SESSION.to_owned());
+    let stream = crate::transport::connect(&paths.runtime, &socket_name)?;
+    stream.set_read_timeout(Some(REPLY_TIMEOUT)).map_err(Error::Io)?;
+    let mut client = crate::Client::new(stream, artm_proto::AnyCodec::default());
+    client.handshake(artm_proto::Features::client_default())?;
+
+    // Which name identifies the session this verb acts on. `kill` names its
+    // own target; everything else uses the global `--session`.
+    //
+    // `--session` does double duty — it names the socket *and* the session —
+    // because the original design was one daemon per session. It no longer is:
+    // one daemon serves many. Until the two are separate flags, a `--session`
+    // that names a session the daemon does not have is an error rather than a
+    // different socket, which is at least the failure a user can act on.
+    let target = match &cli.command {
+        Verb::Kill { target } => Some(target.as_str()),
+        _ => cli.session.as_deref(),
+    };
+    let session = match target {
+        Some(name) => resolve_session(&mut client, Some(name))?,
+        // A verb that must name a session and was given no name gets the
+        // daemon's most recently active one, which is the same rule the
+        // daemon's own `Attach` uses when a client names nothing.
+        None if needs_session(&cli.command) => most_recent_session(&mut client)?,
+        None => None,
+    };
+
+    let Some(msg) = request(&cli.command, session) else {
+        return Err(Error::Unsupported(format!(
+            "`{}` is not a single request-and-reply verb",
+            verb_name(&cli.command)
+        )));
+    };
+    let reply = client.exchange(&msg)?;
+    render_reply(out, &cli.command, &reply)
+}
+
+/// Whether this verb's request cannot be built without a session id.
+///
+/// `ls`, `new` and `wait` all carry what they need: a name, or a label. `run`
+/// and `kill` address a session that already exists.
+#[must_use]
+pub const fn needs_session(verb: &Verb) -> bool {
+    matches!(verb, Verb::Run(_) | Verb::Kill { .. })
+}
+
+/// The daemon's most recently active session.
+pub fn most_recent_session<D: crate::transport::Duplex>(
+    client: &mut crate::Client<D>,
+) -> Result<Option<artm_core::SessionId>> {
+    let DaemonMsg::SessionList(list) = client.exchange(&ClientMsg::ListSessions)? else {
+        return Err(Error::protocol(
+            "the daemon answered ListSessions with something else".to_owned(),
+        ));
+    };
+    if list.is_empty() {
+        return Err(Error::NotFound(
+            "this daemon has no sessions; `artm new` makes one".to_owned(),
+        ));
+    }
+    Ok(list.iter().max_by_key(|s| s.last_activity_ms).map(|s| s.id))
+}
+
 /// Run a verb that needs no daemon.
 ///
 /// Returns [`Error::Unsupported`] naming the daemon for one that does, which is
@@ -434,9 +545,11 @@ pub fn run_local(out: &mut Output, cli: &Cli) -> Result<()> {
                 if *allow_exec { " (exec allowed)" } else { "" }
             ))
         }
+        // Not reached through `main.rs`, which routes a daemon verb to
+        // `run_remote`. Kept as the honest answer for a caller that reaches
+        // here anyway, naming the function that does serve it.
         other => Err(Error::Unsupported(format!(
-            "`{}` needs a running daemon, and artmd is still `fn main() {{}}`: nothing \
-             listens on the socket yet",
+            "`{}` needs the daemon; it is served by run_remote, not locally",
             verb_name(other)
         ))),
     }
@@ -920,17 +1033,58 @@ mod tests {
         assert!(lines.iter().all(|l| l.split('\t').count() == 3));
     }
 
-    /// The convention this workspace uses for a half-built path: name what is
-    /// missing.
+    /// `run_local` is no longer where a daemon verb goes — `main.rs` routes it
+    /// to `run_remote` — so this is now about the error a caller gets if it
+    /// asks the wrong function: it names the verb and the function that does
+    /// serve it, and writes nothing to the output either way.
     #[test]
-    fn a_daemon_verb_run_locally_returns_unsupported_naming_the_daemon() {
+    fn a_daemon_verb_run_locally_says_which_path_serves_it() {
         let (mut out, cap) = Output::buffer();
         let err = run_local(&mut out, &parse(&["ls"])).unwrap_err();
         assert!(matches!(err, Error::Unsupported(_)), "{err:?}");
         let text = err.to_string();
         assert!(text.contains("artm ls"), "the verb must be named: {text}");
-        assert!(text.contains("artmd"), "what is missing must be named: {text}");
+        assert!(text.contains("run_remote"), "where it is served must be named: {text}");
         assert!(cap.lines().is_empty());
+    }
+
+    /// The routing `main.rs` does, as a property of the two predicates rather
+    /// than of the binary: every verb is served by exactly one path.
+    #[test]
+    fn every_verb_belongs_to_exactly_one_of_the_three_paths() {
+        for args in [
+            vec!["ls"],
+            vec!["new"],
+            vec!["kill", "x"],
+            vec!["kill-server"],
+            vec!["run", "do it"],
+            vec!["dash"],
+            vec!["wait"],
+            vec!["attach"],
+            vec!["trust", "."],
+            vec!["config", "dump"],
+            vec!["keys", "check"],
+        ] {
+            let verb = parse(&args).command;
+            let tty = needs_tty(&verb);
+            let daemon = needs_daemon(&verb);
+            assert!(
+                !tty || daemon,
+                "{args:?} wants a terminal but no daemon, which is not a path that exists"
+            );
+            // A verb needing no daemon must be answerable by `run_local`.
+            // `trust` is excluded from being *run* here rather than from the
+            // check: it writes to the user's real trust store, and a test that
+            // approves a config file as a side effect is a test that changes
+            // the machine it runs on.
+            if !daemon && !matches!(verb, Verb::Trust { .. }) {
+                let (mut out, _) = Output::buffer();
+                assert!(
+                    run_local(&mut out, &parse(&args)).is_ok(),
+                    "{args:?} needs no daemon, so run_local must serve it"
+                );
+            }
+        }
     }
 
     #[test]

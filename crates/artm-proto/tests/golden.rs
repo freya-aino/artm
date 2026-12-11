@@ -408,13 +408,15 @@ fn every_reason() -> Vec<Reason> {
         Reason::Exited { code: Some(0), signal: None },
         Reason::Starting,
         Reason::FramingLost { detail: "no end record".to_owned() },
+        Reason::ModelAsked,
     ];
     for r in &all {
         match r {
             Reason::Quiescence { .. }
             | Reason::Exited { .. }
             | Reason::Starting
-            | Reason::FramingLost { .. } => {}
+            | Reason::FramingLost { .. }
+            | Reason::ModelAsked => {}
         }
     }
     all
@@ -604,13 +606,26 @@ fn hello_is_pinned() {
         &ClientMsg::Hello {
             magic: MAGIC,
             proto_major: PROTO_MAJOR,
-            proto_minor: PROTO_MINOR,
+            // A literal, not `PROTO_MINOR`. What this test pins is the *layout*
+            // — which fields, in which order, encoded how — and the minor
+            // version is a value carried in one of those fields. Interpolating
+            // the constant made every additive change fail here with a message
+            // telling the reader to make the change additive, which it already
+            // was.
+            proto_minor: 1,
             codec: Codec::Postcard,
             client_version: "0.0.1".to_owned(),
             features: Features::TRUECOLOR,
         },
         "004152544d00010005302e302e3101",
     );
+}
+
+/// The minor version is a value and must stay encodable as one byte at that
+/// position, which is what keeps [`hello_is_pinned`]'s literal honest.
+#[test]
+fn the_minor_version_still_fits_where_hello_pins_it() {
+    const { assert!(PROTO_MINOR < 0x80, "a multi-byte minor version moves every field after it") }
 }
 
 #[test]
@@ -745,7 +760,7 @@ fn every_codec_variant_keeps_its_tag() {
 #[test]
 fn every_reason_variant_keeps_its_tag() {
     pin_tags("Reason", &every_reason());
-    assert_eq!(every_reason().len(), 4);
+    assert_eq!(every_reason().len(), 5);
 }
 
 #[test]

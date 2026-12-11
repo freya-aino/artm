@@ -5,8 +5,11 @@ receives a structured turn decision, and runs the resulting command in a bash
 shell it framed — inside a bubblewrap sandbox, in a git worktree it made. Linux,
 Rust.
 
-**Current state: every layer is real, including the turn loop and the client.
-The daemon between them is not, so you still cannot run artm.**
+**Current state: it runs.** `artmd` serves, `artm` talks to it, a shell in a
+pane reaches a client's screen. What has never happened is a model call outside
+a test: nothing on this machine has an API key, so the turn loop has been
+assembled and never driven in anger. That is gap 1 below and it is the only one
+that stands between artm and being used.
 
 What artm is meant to be, and why, is in [SPEC.md](SPEC.md). This file is the
 honest status.
@@ -42,7 +45,7 @@ only safe way to run this project's tests — see [AGENT.md](AGENT.md).
 | [artm-config](crates/artm-config/README.md) | Complete | 95 |
 | [artm-grid](crates/artm-grid/README.md) | Complete | 67 |
 | [artm-pty](crates/artm-pty/README.md) | Complete | 23 |
-| [artm-proto](crates/artm-proto/README.md) | Complete; now spoken by the client | 77 |
+| [artm-proto](crates/artm-proto/README.md) | Complete; spoken by both halves | 78 |
 | [artm-session](crates/artm-session/README.md) | Complete | 46 |
 | [artm-worktree](crates/artm-worktree/README.md) | Complete, including the real `git` backend | 51 |
 | [artm-shell](crates/artm-shell/README.md) | Complete, core and async driver both | 141 (+9 ignored) |
@@ -51,13 +54,20 @@ only safe way to run this project's tests — see [AGENT.md](AGENT.md).
 | [artm-tests](crates/artm-tests/README.md) | Cross-crate vocabulary tests | 5 |
 | [artm-provider](crates/artm-provider/README.md) | Complete: Anthropic backend, SSE, interpretation, retry, cost, replay | 141 (+2 ignored) |
 | `artm-run` | **The turn loop exists**, nine modules; no caller | 84 (+3 ignored) |
-| [artm](crates/artm/README.md) | **The client exists**, ten modules, suite green | 172 |
-| [artmd](crates/artmd/README.md) | **`fn main() {}`** | 0 |
+| [artm](crates/artm/README.md) | The client, now talking to a real daemon | 173 |
+| [artmd](crates/artmd/README.md) | **The daemon runs**: socket, panes, frames, events, runs | 89 |
 
-**1060 tests pass and none fail** across the fourteen crates that have any,
-with 23 more `#[ignore]`d because they fork a real `bash`, a real `bwrap` or
-reach the real Anthropic API. Every number in that table was observed in a run
-of `scripts/test.sh` on 2026-12-11; none is a `grep -c '#\[test\]'`.
+**1151 tests pass and none fail** across all fifteen crates — every crate in the
+workspace has tests now — with 23 more `#[ignore]`d because they fork a real
+`bash`, a real `bwrap` or reach the real Anthropic API. Every number in that
+table was observed in a run of `scripts/test.sh` on 2026-12-11; none is a
+`grep -c '#\[test\]'`.
+
+Eight of `artmd`'s tests are **end to end over a real unix socket**, driving the
+real `artm` client against the real daemon: a handshake, a session, a shell
+forked onto a PTY, and what that shell printed arriving in the client's own
+mirror as a delta it applied. Nothing in that path is substituted. It is the
+first time either half of the protocol has spoken to another process.
 
 The client arrived with eleven failures and three more in its safety suite that
 cargo never reached. All fourteen are fixed, and four of them were the code
@@ -79,30 +89,57 @@ it. The account is in
 
 ## The real gaps
 
-Three agent worktrees were found holding about 10,000 lines of uncommitted,
-compiling, largely tested code — including both halves of what this file used to
-call the project's central gap. All of it is now committed and merged, which
-changes the shape of what is missing.
+The central gap this file described for weeks — no daemon, both ends of the
+protocol with no counterpart — is closed. `artmd` serves clients, owns PTYs,
+streams frames, publishes events and starts runs, and `artm` talks to it. What
+is left is narrower and more specific.
 
-1. **There is no daemon.** `artmd` is `fn main() {}` with its full dependency
-   set declared and unused, and it is now the *only* thing between artm and
-   running. The client speaks `artm-proto` over a unix socket to nothing; the
-   turn loop in `artm-run` has no caller. Both ends of the protocol exist and
-   neither has a counterpart. See [artmd/SPEC.md](crates/artmd/SPEC.md) for what
-   to build and [artmd/README.md](crates/artmd/README.md) for where to start.
-2. **No turn has been dispatched outside a test.** `artm-run` joins the
-   provider's decision to the shell, the sandbox and the worktree, and its 84
-   tests cover that joining, but nothing has ever called it from a process that
-   was not a test binary.
-3. **The client has never spoken to another process.** Its suite is green, but
-   every test of the protocol half runs against `transport::loopback`, an
-   in-process peer. What happens on a real `UnixStream` is unknown and no test
-   in that crate can find out.
-4. **artm-term is still not wired to the wire.** It declares `artm-proto` and
-   uses nothing from it: no code in that crate applies an arriving `GridDelta`
-   or `Snapshot` to a compositor. The client does its own mirroring in
-   `crates/artm/src/mirror.rs`, so this is now a question of which crate owns
-   that job rather than a missing capability.
+1. **No model has ever been called outside a test.** This is the one that
+   matters. `artmd`'s `launch.rs` assembles the real run — credential, sandbox
+   backend, a framed bash on a PTY inside it, `AnthropicProvider`,
+   `artm_run::step` — and every failure *before* the fork happens on the
+   caller's thread, so a run that cannot start fails at `artm run` with a
+   sentence. That is confirmed: with no API key the client is told *"the
+   provider credential is environment variable $ANTHROPIC_API_KEY, which is not
+   set in the daemon's environment"*, and the run is recorded as failed rather
+   than vanishing. Everything after that point is untested and untried, and no
+   test on this machine can change that.
+2. **Scrollback has no path to a client.** `ScrollTarget` asks for rows above
+   the viewport; `Snapshot` is the only message that carries rows; and
+   `Grid::snapshot` is clamped to the viewport *by design*, so that attach cost
+   stays bounded. The explicit scrollback request that design assumed was never
+   added, so the daemon refuses a page-up and names what is missing rather than
+   answering with the live viewport. A terminal that cannot scroll back is a
+   real limitation, not a cosmetic one.
+3. **A `PaneId` is only unique within its session.** `Registry::create` gives
+   each session its own slot map, so the first pane of every session is
+   `pane:0@1` — and `Registry::find_pane`, which `artm-session` offers for
+   exactly this lookup, searches an ambiguous key space. `artmd` resolves every
+   pane through the session a client is attached to instead, which is both the
+   correct lookup and the access check. The ambiguity is `artm-session`'s to
+   fix, and until it is, `find_pane` is a trap for the next caller.
+4. **`artm --session` names both the socket and the session.** The original
+   design was one daemon per session; one daemon now serves many. Until they are
+   two flags, `--session work` means both "the socket `work.sock`" and "the
+   session called work".
+5. **A panic still takes the whole daemon.** The release profile sets
+   `panic = "unwind"` so that per-client and per-pane work can be wrapped in
+   `catch_unwind`, and `artmd/SPEC.md` requires it. It is the one requirement in
+   that document that was read and deliberately not done: resuming after a panic
+   inside `Daemon::handle` means resuming on a `Registry` that may be
+   half-updated, and that is worse than a restart that reads `state.json`.
+6. **artm-term is still not wired to the wire.** It declares `artm-proto` and
+   uses nothing from it. The client does its own mirroring in
+   `crates/artm/src/mirror.rs` and the daemon its own diffing, so this is a
+   question of which crate should own that job rather than a missing capability.
+7. **No hook has ever fired.** `artm-config` parses, validates and trust-gates
+   `HookSpec`; `artm-run` has the executor; the daemon calls neither. The
+   open decision in `artmd/SPEC.md` about where the executor lives is still open
+   for the honest reason that no hook point is implemented.
+8. **No worktree is created for a session.** `CreateSession` carries `branch`
+   and `from_ref`, `artm-worktree` is complete including the real `git` backend,
+   and nothing joins them: the daemon refuses those two fields and says to pass
+   the worktree's path as `cwd` instead.
 5. **`artm-run` has no `README.md` or `SPEC.md`**, which is this project's
    documentation convention being broken and is recorded as such in
    [SPEC.md](SPEC.md#open-decisions-at-workspace-level).

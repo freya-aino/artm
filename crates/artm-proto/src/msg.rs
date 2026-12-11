@@ -20,7 +20,12 @@ pub const PROTO_MAJOR: u16 = 0;
 
 /// Additive changes bump this. Always safe in both directions *provided* the new
 /// messages are feature-gated.
-pub const PROTO_MINOR: u16 = 1;
+///
+/// Bumped to 2 by appending [`Reason::ModelAsked`](crate::Reason::ModelAsked),
+/// which rides no message of its own and so needs no feature bit: an old client
+/// decoding a `StateChanged` whose reason is a tag it has never seen fails on
+/// that one event rather than mis-reading it as another reason.
+pub const PROTO_MINOR: u16 = 2;
 
 pub const MAGIC: [u8; 4] = *b"ARTM";
 

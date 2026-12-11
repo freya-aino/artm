@@ -125,9 +125,13 @@ Ordered by how badly they end.
   it is real I/O against real repositories, so `scripts/test.sh` runs the crate
   under `setsid` alongside `artm-pty`.
 - **`artm-pty` forks**, and `linux.rs` spawns `sh` for its WINCH tests.
-- **`artm` / `artmd`** are meant to own a tty and run until signalled. Neither
-  does anything yet (`fn main() {}`), which is the only reason running them is
-  currently harmless.
+- **`artm` / `artmd`** own a tty and run until signalled, and both are real
+  now. `artmd` does **not** claim a terminal — it is a daemon, it logs to a file
+  unless `--log-stderr` says otherwise, and running it is safe. `artm attach`
+  **does** claim the terminal; never run it from an agent session. The other
+  `artm` verbs are ordinary request-and-reply commands and are safe. `artmd`'s
+  own tests start the daemon in-process on a temp runtime directory and never
+  touch a tty.
 - **`TtyGuard::enter_stdin()` used to call `tcsetattr` on fd 0** and leave the
   session in raw mode. It is now unreachable from that crate's tests at compile
   time (see above), so this is a historical hazard rather than a live one — but

@@ -193,6 +193,7 @@ dependencies = [
 name = "artmd"
 version = "0.0.1"
 dependencies = [
+ "artm",
  "artm-config",
  "artm-core",
  "artm-grid",
@@ -206,6 +207,8 @@ dependencies = [
  "artm-worktree",
  "clap",
  "rustix",
+ "serde",
+ "serde_json",
  "tokio",
  "tracing",
  "tracing-subscriber",

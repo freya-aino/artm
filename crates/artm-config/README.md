@@ -126,10 +126,11 @@ assertion — plus `the_default_keymap_resolves_and_is_free_of_unintended_ambigu
   the load *says so*: a configuration with hooks emits a warning naming
   `artm-run` as the owner of the missing executor. See
   [SPEC.md § Hooks](SPEC.md#hooks).
-- **`keymap.rs` is 959 lines with no consumer**, and `UiConfig`, `MouseMode` and
-  `PassthroughConfig` likewise. These are *not* orphaned by the pivot — the
-  client will consume them — but the client is `fn main() {}` today, so chords
-  resolve and nothing dispatches them. Only the vocabulary changed here:
+- **`keymap.rs`'s 959 lines have a consumer that nothing drives**: the client's
+  `keys::InputRouter` dispatches chords and honours `PassthroughConfig`, but the
+  attach loop that would hand it keystrokes is not written. `UiConfig` is partly
+  read — `frame_interval` and the two scrollback limits, by `artmd` — and
+  `MouseMode` is read by nothing. Only the vocabulary changed here:
   `KeyProblem::HarnessConflict` became `PaneReserveConflict` and
   `passthrough.respect_harness_reserve` became `respect_pane_reserve`, because
   the thing reserving keys is now the program in the pane rather than a harness

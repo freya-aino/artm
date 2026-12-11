@@ -8,8 +8,10 @@ both halves of its runtime story.** The synchronous core — framing, decoding,
 capture, budget, control-channel parsing, the lease, the interrupt ladder, job
 tracking — is implemented and tested, including against a real bash on a real
 PTY. The async driver behind `features = ["tokio"]` is implemented and tested
-over a pipe-backed supervisor. What is missing is a consumer: artmd is still
-`fn main() {}`, so nothing dispatches a turn in anger. The design and the
+over a pipe-backed supervisor. It has a consumer now — `artmd`'s `launch.rs`
+puts a bash from this crate on a PTY inside a sandbox and drives it from
+`artm-run`'s turn loop — but no turn has been dispatched in anger, because that
+path needs a model call and nothing has made one outside a test. The design and the
 decisions behind it are in [SPEC.md](SPEC.md).
 
 ## What is here
@@ -265,7 +267,8 @@ preference to a test that defines the gap out of existence.
 
 ## Known gaps
 
-- **Nothing consumes this crate.** `artmd` is `fn main() {}` and `artm-run` is a
+- **Nothing has consumed this crate in anger.** `artmd` and `artm-run` both do
+  now, but only as far as a model call; see the root README's gap 1. `artm-run` is a
   stub, so no turn has ever been dispatched outside a test. The driver's API was
   designed against artmd's spec, not against artmd.
 - **`ShellPlan::prepare` does not create the control FIFO.** `ctl::open_fifo`

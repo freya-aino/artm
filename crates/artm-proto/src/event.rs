@@ -91,6 +91,23 @@ pub enum Reason {
     /// a run you are relying on. `detail` is `artm_shell::ShellEvent`'s
     /// `FramingDegraded` reason, passed through unchanged.
     FramingLost { detail: String },
+    /// The model called `ask_user`, so the run is waiting on a person.
+    ///
+    /// Appended rather than inserted, and [`crate::PROTO_MINOR`] bumped with
+    /// it: that is the operation the golden tests describe as the only safe
+    /// one, because postcard encodes a bare discriminant and an insertion
+    /// renumbers every variant after it.
+    ///
+    /// It exists because the pivot left this enum unable to state the commonest
+    /// reason a run is `AwaitingInput`. Every other variant here is a reason the
+    /// *shell* produced — an exit status, a quiet foreground process group,
+    /// framing that stopped agreeing — and artm is the harness now
+    /// ([ADR-0030](../../SPEC.md#adr-0030--artm-is-the-harness-not-a-driver-of-harnesses)),
+    /// so the state the product exists to surface is set by a tool call
+    /// instead. Without this a daemon reporting that transition would have to
+    /// attach a reason it did not observe, which is the one thing artm promises
+    /// not to do.
+    ModelAsked,
 }
 
 /// Events about a single agent run.
@@ -534,13 +551,15 @@ mod tests {
             Reason::Exited { code: Some(0), signal: None },
             Reason::Starting,
             Reason::FramingLost { detail: "no end record".into() },
+            Reason::ModelAsked,
         ];
         for r in &reasons {
             match r {
                 Reason::Quiescence { .. }
                 | Reason::Exited { .. }
                 | Reason::Starting
-                | Reason::FramingLost { .. } => {}
+                | Reason::FramingLost { .. }
+                | Reason::ModelAsked => {}
             }
         }
         // The one reason that accompanies Unknown, and the only one: artm says

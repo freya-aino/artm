@@ -7,9 +7,17 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 authors.workspace = true
-# Not published, for the same reason as the `artm` client: `src/main.rs` is
-# `fn main() {}`. A daemon that cannot be started is not a release.
+# Not published yet: the daemon starts, serves clients and runs panes, but no
+# release has been cut from it. See README.md for what is and is not wired.
 publish = false
+
+[lib]
+name = "artmd"
+path = "src/lib.rs"
+
+[[bin]]
+name = "artmd"
+path = "src/main.rs"
 
 [lints]
 workspace = true
@@ -27,7 +35,14 @@ artm-shell = { workspace = true, features = ["tokio"] }
 artm-provider.workspace = true
 artm-run.workspace = true
 clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 rustix = { workspace = true, features = ["std", "event", "net", "process", "time", "fs", "pipe"] }
 tokio = { workspace = true, features = ["rt", "macros", "net", "time", "io-util", "sync", "fs", "process", "signal"] }
 tracing.workspace = true
 tracing-subscriber.workspace = true
+
+[dev-dependencies]
+# The client, so the end-to-end test is the real client talking to the real
+# daemon over a real socket rather than a restatement of the protocol.
+artm.workspace = true

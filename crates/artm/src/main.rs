@@ -42,8 +42,13 @@ fn main() -> ExitCode {
         }
     };
 
+    // Three routes, and the split is `cli::needs_daemon` plus the one verb
+    // that owns a terminal. `dash` is a daemon verb that is also a stream
+    // rather than a reply, so it is not a `run_remote` either; it is refused
+    // by name there.
     let result = match &cli.command {
         Verb::Attach { .. } => attach(&cli),
+        v if artm::cli::needs_daemon(v) => artm::cli::run_remote(&mut out, &cli),
         _ => artm::cli::run_local(&mut out, &cli),
     };
 

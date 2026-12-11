@@ -1,8 +1,8 @@
 # artmd — specification
 
-**Status: to-be, and almost entirely unbuilt.** `src/main.rs` is `fn main() {}`.
-This document states what the daemon must be. See [README.md](README.md) for the
-honest current state.
+**Status: to-be, and largely built.** This document states what the daemon must
+be; [README.md](README.md) states what it is, and names the three places they
+disagree — the event loop's shape, PTY readiness, and `catch_unwind`.
 
 Everything below is already constrained by code that exists: the token kinds in
 [artm-core](../artm-core/SPEC.md#epoll-token-packing), the protocol in
@@ -22,6 +22,20 @@ agent work to a daemon restart would be worse than leaving an orphan process.
 
 ## The event loop
 
+> **Superseded in its mechanism, kept in its substance.**
+> [ADR-0033](../../SPEC.md#adr-0033--tokios-current-thread-scheduler-with-a-localset)
+> replaced the hand-written `epoll` loop with tokio's current-thread scheduler
+> and a `LocalSet`, because a run makes an HTTPS call to a model provider and
+> `reqwest` is not something one `epoll` loop drives. **One thread still owns
+> all mutable state and there is still no locking**, which was always the
+> substance of this section.
+>
+> What that costs, concretely: `EpollToken` and `TokenKind` in `artm-core` have
+> no consumer, and the stale-generation rule below is enforced by the slot maps
+> rather than by token decoding. The table is kept because it is still the right
+> description of *what the daemon waits on*, and because the day a pane needs
+> sub-frame latency it is the design to come back to.
+
 **Single-threaded `epoll`.** One thread owns all mutable state; there is no
 locking and no async runtime. Six fd kinds, distinguished by the packed
 `EpollToken` and nothing else — no side table keyed by raw fd:
@@ -36,6 +50,10 @@ locking and no async runtime. Six fd kinds, distinguished by the packed
 | `Wake` | A worker thread or the signal handler wants attention |
 
 Requirements:
+
+As built, the first five rows are tokio's reactor and its `interval`, and the
+sixth is a channel. `Pty` is the one row that is *not* a wake-up: panes are
+drained on the tick. See README.md for why, and for what it costs.
 
 - **One `timerfd`** drives the frame tick *and* every deadline
   (`shell.turn_deadline`, `run.stalled_after`, `run.retain` sweeps). Not a timer
@@ -53,6 +71,12 @@ Requirements:
 - Every call into a pty is non-blocking; `WouldBlock` means re-arm and move on.
 
 ## One bug must not cost hours of agent state
+
+> **Not implemented.** The profile sets `panic = "unwind"` for this and the
+> requirement stands; what exists is a process that dies on a panic and a
+> `state.json` that the next one reads. The reason it was left is in README.md:
+> `catch_unwind` around `Daemon::handle` resumes on a `Registry` that may be
+> half-updated, and deciding what that means is the work, not the wrapping.
 
 The release profile sets `panic = "unwind"` deliberately, because the daemon
 **wraps per-client and per-pane work in `catch_unwind`**. A terminal-emulation
@@ -179,10 +203,10 @@ Writes are atomic (write-then-rename). A corrupt state file must degrade to
 | Worktree lifecycle and removal rails | [artm-worktree](../artm-worktree/README.md) — done, including the real `git` backend |
 | The bash turn harness | [artm-shell](../artm-shell/README.md) — done, core and async driver both |
 | Sandbox profile, rails and argv | [artm-sandbox](../artm-sandbox/README.md) — done; no caller |
-| The model call | `artm-provider` — **`//! placeholder`** |
-| The turn loop | `artm-run` — **`//! placeholder`** |
+| The model call | `artm-provider` — done |
+| The turn loop | `artm-run` — done |
 | Configuration and trust | [artm-config](../artm-config/README.md) — done |
-| **The loop that uses all of it** | **this crate — nothing** |
+| **The loop that uses all of it** | **this crate — built; see README.md** |
 
 ## Open decisions
 
@@ -202,10 +226,23 @@ Writes are atomic (write-then-rename). A corrupt state file must degrade to
 - **Where the hook executor lives.** This spec places it here, because hooks
   fire on daemon-side events and must not block the event loop. The alternative
   — a helper process — buys isolation at the cost of a second binary to ship and
-  a protocol to define. Unresolved; the first hook point to be implemented will
-  decide it.
-- **Reload granularity.** `SIGHUP` is specified to rebuild the whole
-  configuration atomically. Whether a reload may change `daemon.socket` or
-  `daemon.on_exit` for an already-running daemon is undecided; the conservative
-  reading is that those two are read once at startup and a change is reported as
-  requiring a restart.
+  a protocol to define. Still unresolved, and still for the same reason: no hook
+  point is implemented. `artm-run`'s `HookExecutor` exists and the daemon does
+  not call it, so the decision has not had to be made.
+- **Which of tokio's signal facilities.** Decided: `tokio::signal::unix::signal`
+  for `SIGTERM`, `SIGINT` and `SIGHUP`, awaited as three branches of the loop's
+  `select!`. No `signalfd`, no handler, and nothing to be async-signal-safe
+  about, which was the whole point of the entry this replaces.
+- **Scrollback has no wire path.** Not a daemon decision but it surfaces here:
+  `ScrollTarget` asks for rows above the viewport and `Grid::snapshot` is
+  clamped to the viewport by design, so the daemon refuses a scroll and names
+  what is missing. Whoever adds the explicit scrollback request decides its
+  shape — a new message behind a feature bit is the obvious candidate, since
+  growing `Snapshot` would change the bytes of a message that already exists.
+- **Reload granularity.** Decided as the conservative reading: a reload rebuilds
+  the whole configuration atomically, and `daemon.socket` changing is reported
+  in the `ConfigReloaded` event as requiring a restart rather than applied.
+  `daemon.on_exit` is reported as applying from then on, not to children already
+  running. Both are reported rather than silently ignored, because a user who
+  edited a key and saw nothing happen has no way to tell which of the two it
+  was.

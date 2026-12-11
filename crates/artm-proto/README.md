@@ -21,10 +21,22 @@ The protocol's rules and reasoning are in [SPEC.md](SPEC.md).
 | `event` | `Event`, `Payload`, `Reason`, `Subscription`, `EventFilter`, `TopicSet` | 11 |
 | `tests/golden.rs` | Byte-level encoding pins | 32 |
 
-**77 tests, all passing** (was 52 before this pass: 43 unit + 9 golden).
-`PROTO_MAJOR = 0`, `PROTO_MINOR = 1` — deliberately not bumped, because this
-pass was a break and not an addition, and saying otherwise in the one field a
-peer trusts would be a lie. See ADR-0022.
+**78 tests, all passing** (was 52 before the pruning pass: 43 unit + 9 golden).
+`PROTO_MAJOR = 0`, `PROTO_MINOR = 2`.
+
+The minor is at 2 because `Reason::ModelAsked` was appended when the daemon was
+built: `Reason` could not state the commonest cause of `AwaitingInput`, which
+after the pivot is the model calling `ask_user` rather than anything the shell
+did. An append is the one safe edit to an enum here, and the golden tests are
+what made it deliberate — `every_reason_variant_keeps_its_tag` pins the count,
+and the exhaustive `match` beside it is a compile error until somebody has read
+the procedure. `hello_is_pinned` also stopped interpolating `PROTO_MINOR` into
+its expected bytes: what it pins is the layout, and the minor version is a value
+carried inside it, so an additive change was failing a test whose message told
+the reader to make the change additive.
+
+The pruning pass itself did **not** bump the minor, because it was a break and
+not an addition. See ADR-0022.
 
 ## What was pruned
 

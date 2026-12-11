@@ -1,6 +1,7 @@
 # artm — specification
 
-**Status: to-be, and almost entirely unbuilt.** `src/main.rs` is `fn main() {}`.
+**Status: to-be, and largely built.** See [README.md](README.md) for what is;
+the one verb still unbuilt is `attach`, whose loop is not written.
 See [README.md](README.md) for the current state.
 
 ## Scope

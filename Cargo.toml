@@ -30,6 +30,9 @@ artm-sandbox = { path = "crates/artm-sandbox" }
 artm-shell = { path = "crates/artm-shell" }
 artm-provider = { path = "crates/artm-provider" }
 artm-run = { path = "crates/artm-run" }
+# The client. Declared here only so `artmd`'s end-to-end test can drive the real
+# one over a real socket; nothing in the workspace depends on it otherwise.
+artm = { path = "crates/artm" }
 
 bitflags = { version = "2.13.2", default-features = false, features = ["serde"] }
 clap = { version = "4.6.10", features = ["derive", "std", "help", "usage", "error-context"], default-features = false }

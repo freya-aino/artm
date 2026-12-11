@@ -413,12 +413,16 @@ oversight.
 
 ## Open decisions
 
-- **`keymap.rs` has no consumer.** Chords resolve and conflicts are reported;
-  nothing dispatches an action. Same for `UiConfig`, `MouseMode` and
-  `PassthroughConfig`. These are the client's to consume and are not orphaned by
-  the pivot — but the client is `fn main() {}` today.
-- **`DaemonConfig`, `WorktreeConfig` and `NotifyConfig` have no consumer**
-  outside this crate either.
+- **`keymap.rs` has a consumer that nothing drives.** The client's
+  `keys::InputRouter` resolves chords and dispatches actions, and
+  `PassthroughConfig` is honoured there; what has no caller is the attach loop
+  that would feed it real keystrokes. `MouseMode` is still unread by anything.
+- **`DaemonConfig` is consumed now**, by `artmd`: `log_file`, `log_level`,
+  `on_exit`, `idle_shutdown` and `watch_config`'s `SIGHUP` path all do
+  something, and `socket` is read and reported as needing a restart when a
+  reload changes it. `UiConfig::frame_interval`, `scrollback_lines` and
+  `scrollback_bytes_max` are read there too. **`WorktreeConfig` and
+  `NotifyConfig` still have no consumer** anywhere.
 - **The hook executor does not exist.** Owned by `artm-run`; see
   [Hooks](#hooks) for what it owes.
 - **The CLI verbs the specs and tests refer to** (`artm trust`,

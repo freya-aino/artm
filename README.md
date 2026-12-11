@@ -5,8 +5,8 @@ receives a structured turn decision, and runs the resulting command in a bash
 shell it framed — inside a bubblewrap sandbox, in a git worktree it made. Linux,
 Rust.
 
-**Current state: the layers are real, the loop that joins them is not. You
-cannot run artm yet.**
+**Current state: every layer is real, including the turn loop and the client.
+The daemon between them is not, so you still cannot run artm.**
 
 What artm is meant to be, and why, is in [SPEC.md](SPEC.md). This file is the
 honest status.
@@ -39,25 +39,33 @@ only safe way to run this project's tests — see [AGENT.md](AGENT.md).
 | Crate | State | Tests |
 |---|---|---|
 | [artm-core](crates/artm-core/README.md) | Complete | 30 |
-| [artm-config](crates/artm-config/README.md) | Complete; schema reworked for the harness artm now is | 94 |
+| [artm-config](crates/artm-config/README.md) | Complete | 95 |
 | [artm-grid](crates/artm-grid/README.md) | Complete | 67 |
-| [artm-pty](crates/artm-pty/README.md) | Complete; gained the pgrp and pidfd seam the shell needs | 23 |
-| [artm-proto](crates/artm-proto/README.md) | Complete; spoken by nobody | 52 |
-| [artm-session](crates/artm-session/README.md) | Complete | 45 |
+| [artm-pty](crates/artm-pty/README.md) | Complete | 23 |
+| [artm-proto](crates/artm-proto/README.md) | Complete; now spoken by the client | 77 |
+| [artm-session](crates/artm-session/README.md) | Complete | 46 |
 | [artm-worktree](crates/artm-worktree/README.md) | Complete, including the real `git` backend | 51 |
-| [artm-shell](crates/artm-shell/README.md) | Complete, core and async driver both | 133 (+8 with `tokio`, +8 ignored) |
+| [artm-shell](crates/artm-shell/README.md) | Complete, core and async driver both | 141 (+9 ignored) |
 | [artm-sandbox](crates/artm-sandbox/README.md) | Decisions and argv complete; no caller | 59 (+9 ignored) |
-| [artm-term](crates/artm-term/README.md) | Complete, not wired to the protocol; **suite verified at last** | 68 |
+| [artm-term](crates/artm-term/README.md) | Complete, not wired to the protocol | 68 |
 | [artm-tests](crates/artm-tests/README.md) | Cross-crate vocabulary tests | 5 |
-| [artm-provider](crates/artm-provider/README.md) | Complete: Anthropic backend, SSE, interpretation, retry rails, cost ledger, replay | 141 (+2 ignored) |
-| `artm-run` | **`//! placeholder`** | 0 |
+| [artm-provider](crates/artm-provider/README.md) | Complete: Anthropic backend, SSE, interpretation, retry, cost, replay | 141 (+2 ignored) |
+| `artm-run` | **The turn loop exists**, nine modules; no caller | 84 (+3 ignored) |
+| [artm](crates/artm/README.md) | **The client exists**, ten modules; **11 tests fail** | 154 of 165 |
 | [artmd](crates/artmd/README.md) | **`fn main() {}`** | 0 |
-| [artm](crates/artm/README.md) | **`fn main() {}`** | 0 |
 
-**802 tests pass** across the twelve crates that have any, with 20 more
-`#[ignore]`d because they fork a real `bash`, a real `bwrap` or reach the real
-Anthropic API. Every number in that table was observed in a run of
+**1041 tests pass and 11 fail** across the fourteen crates that have any, with
+23 more `#[ignore]`d because they fork a real `bash`, a real `bwrap` or reach
+the real Anthropic API. Every number in that table was observed in a run of
 `scripts/test.sh` on 2026-12-11; none is a `grep -c '#\[test\]'`.
+
+**The eleven failures are all in `artm`**, the client, and they are that crate's
+own unfinished edges rather than drift: six in `paint`, three in `keys`, one
+each in `cli` and `mirror`. `crates/artm/tests/safety.rs` carries three more
+that a default run never reaches, because cargo stops at the first failing
+target; one is `main.rs must claim the terminal exactly once, found 2 mentions`.
+They are committed failing and named here on purpose — this is the first time
+that crate's suite has been runnable at all.
 
 artm-term's 68 had **never been observed in full** until that day. The bug that
 stopped it — an infinite, allocating loop in `Compositor::diff` that got the
@@ -66,40 +74,33 @@ whole cgroup OOM-killed, terminal included — is fixed and confirmed, and
 it. The account is in
 [artm-term/README.md](crates/artm-term/README.md#does-the-fix-explain-the-kills).
 
-`artm-run` has no `README.md` or `SPEC.md`, which is this project's
-documentation convention being broken and is recorded as such in
-[SPEC.md](SPEC.md#open-decisions-at-workspace-level). `artm-provider` now carries
-both.
-
 ## The real gaps
 
-1. **The turn loop does not exist.** `artm-provider` has landed — the request
-   body, the SSE state machine, the response interpretation, the retry rails and
-   the cost ledger are implemented and tested with no network anywhere — but
-   `artm-run`, the loop that joins a decision to the shell, the sandbox and the
-   worktree, is still a single `//! placeholder` line with its dependency set
-   declared. **No turn has ever been dispatched outside a test.** This is the
-   centre of the pivot and the piece that is missing: every other crate is a
-   complete, tested component waiting for a caller.
-2. **There is no daemon and no client.** Both binaries are `fn main() {}` with
-   their full dependency sets declared and unused. This is why so much working
-   code has no consumer: `EpollToken`, `Registry`, `FrameReader`, `FrameWriter`,
-   `LayoutOp`, `Subscription`, most of `Config`, and now the whole shell and
-   sandbox are implemented, tested, and waiting. See
-   [artmd/SPEC.md](crates/artmd/SPEC.md) for what to build and
-   [artmd/README.md](crates/artmd/README.md) for where to start.
-3. **The client has no wire wiring.** artm-term declares `artm-proto` and uses
-   nothing from it: no code applies an arriving `GridDelta` or `Snapshot` to a
-   compositor.
-4. ~~**artm-term's test suite has never been verified.**~~ **Closed on
-   2026-12-11.** It had twice killed the session that ran it. The cause was not a
-   terminal bug: `Compositor::diff` looped forever allocating render ops whenever
-   a changed cell was followed by four equal ones, and with `systemd-oomd` active
-   and no swap the kernel reclaimed the cgroup — which, for a test launched from a
-   terminal, is the terminal's own scope. `setsid` never helped because it
-   changes the session and not the cgroup. Fixed, confirmed by running both
-   versions under a cap, and the suite now passes 68/68. See
-   [artm-term/README.md](crates/artm-term/README.md#does-the-fix-explain-the-kills).
+Three agent worktrees were found holding about 10,000 lines of uncommitted,
+compiling, largely tested code — including both halves of what this file used to
+call the project's central gap. All of it is now committed and merged, which
+changes the shape of what is missing.
+
+1. **There is no daemon.** `artmd` is `fn main() {}` with its full dependency
+   set declared and unused, and it is now the *only* thing between artm and
+   running. The client speaks `artm-proto` over a unix socket to nothing; the
+   turn loop in `artm-run` has no caller. Both ends of the protocol exist and
+   neither has a counterpart. See [artmd/SPEC.md](crates/artmd/SPEC.md) for what
+   to build and [artmd/README.md](crates/artmd/README.md) for where to start.
+2. **No turn has been dispatched outside a test.** `artm-run` joins the
+   provider's decision to the shell, the sandbox and the worktree, and its 84
+   tests cover that joining, but nothing has ever called it from a process that
+   was not a test binary.
+3. **The client has eleven failing tests**, listed above, plus three in its
+   safety suite. These are the nearest thing to shovel-ready work in the tree.
+4. **artm-term is still not wired to the wire.** It declares `artm-proto` and
+   uses nothing from it: no code in that crate applies an arriving `GridDelta`
+   or `Snapshot` to a compositor. The client does its own mirroring in
+   `crates/artm/src/mirror.rs`, so this is now a question of which crate owns
+   that job rather than a missing capability.
+5. **`artm-run` has no `README.md` or `SPEC.md`**, which is this project's
+   documentation convention being broken and is recorded as such in
+   [SPEC.md](SPEC.md#open-decisions-at-workspace-level).
 
 Smaller holes are in each crate's README, and two of those sections are worth
 reading in their own right rather than summarised here:
@@ -108,28 +109,35 @@ which records where artm cannot see what happened — a transient screen state i
 lost, `TextSource::Rendered` is specified and never produced, a detached job's
 exit status is unknown — and
 [artm-sandbox's *Known gaps*](crates/artm-sandbox/README.md#known-gaps), which
-records that there is no seccomp filter and no uid mapping. Elsewhere: hooks are
-parsed, validated and trust-gated by artm-config and **executed by nothing**;
+records that there is no seccomp filter and no uid mapping. Elsewhere: the hooks
+artm-config parses, validates and trust-gates now have an executor in
+`artm-run`'s `hooks` module, which resolves argv without a shell, polls its own
+timeouts and runs `run.*` hooks inside the run's sandbox — but nothing calls it
+yet, for the same reason nothing calls the turn loop;
 `JobOutcome::DiedWithRun` is unreachable because nothing tears a run down;
 finished jobs are never evicted from `AgentShell::jobs`, a slow leak; and a job
 with no `pidfd` is polled through `/proc`, which carries a pid-reuse hazard.
 
 ## What is measurably not green
 
-CI exists — `.github/workflows/ci.yml`, six jobs over ten gates — and four of
-those gates are red on purpose rather than softened. The full table with the
+CI exists — `.github/workflows/ci.yml`, six jobs over ten gates — and three of
+those gates are red rather than softened. The full table with the
 reasoning is in [SPEC.md](SPEC.md#what-ci-must-enforce); the figures, measured
 2026-12-11:
 
-- **`cargo clippy --workspace --all-targets -- -D warnings`: clean.** It was 40
-  warnings, 20 of them `cast_lossless` in artm-core alone.
-- **`cargo fmt --all --check`: 230 diff sites**, down from 766 now that
-  `rustfmt.toml` exists.
+- **`cargo clippy --workspace --all-targets -- -D warnings`: clean**, including
+  the 12 warnings the recovered client arrived with.
+- **`scripts/test.sh`: red**, on the eleven client failures above. Everything
+  else passes.
+- **`cargo fmt --all --check`: 296 diff sites.** It was 230 before the recovered
+  crates landed; they were never formatted.
 - **`Cargo.lock` has five crates at two versions each**: `base64`,
   `embedded-io`, `getrandom`, `syn`, `windows-sys`. One of them is not fixable
   here — `postcard` depends on both `embedded-io` versions itself.
-- **`cargo doc`: clean.** The two unresolved intra-doc links are fixed.
-- **Markdown links: all 228 resolve**, anchors included.
+- **`cargo doc`: clean.** The merged crates arrived with six warnings, now
+  fixed; one was `artm_config::EffortLevel` not being re-exported from its own
+  crate root.
+- **Markdown links: all resolve**, anchors included.
 
 Two claims this file used to make are gone rather than updated, because their
 subjects were retired, not fixed:

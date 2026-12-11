@@ -6,12 +6,13 @@
 //!
 //! - **The protocol half is a seam, not a socket.** Everything from the
 //!   handshake to the delta stream is written against [`transport::Duplex`], a
-//!   blocking byte channel, and the real one is a `UnixStream`. There is no
-//!   daemon yet — `artmd` is still `fn main() {}` — so the only peer this crate
-//!   has ever spoken to is [`transport::loopback`]'s in-process one. That is
-//!   not a stopgap: a loopback peer whose reads return `WouldBlock` when it has
-//!   said nothing exercises the partial-read and silent-peer paths that a live
-//!   socket only reaches under load.
+//!   blocking byte channel, and the real one is a `UnixStream`. It was written
+//!   that way before `artmd` existed, against [`transport::loopback`]'s
+//!   in-process peer, and the seam stayed after the daemon arrived: a loopback
+//!   peer whose reads return `WouldBlock` when it has said nothing exercises
+//!   the partial-read and silent-peer paths a live socket only reaches under
+//!   load. `crates/artmd/tests/socket.rs` drives the same code over a real
+//!   socket.
 //! - **The wire-to-compositor path is the point.** [`mirror`] applies an
 //!   arriving [`Snapshot`](artm_grid::Snapshot) or
 //!   [`GridDelta`](artm_grid::GridDelta) to a local [`Grid`](artm_grid::Grid)
@@ -35,6 +36,7 @@
 
 pub mod cli;
 pub mod client;
+pub mod dash;
 pub mod keys;
 pub mod mirror;
 pub mod out;
@@ -44,6 +46,7 @@ pub mod transport;
 pub mod workbench;
 
 pub use client::{Client, Handshake};
+pub use dash::Watcher;
 pub use keys::{Dispatch, InputRouter};
 pub use mirror::{Applied, Mirror, PaneMirror};
 pub use out::Output;

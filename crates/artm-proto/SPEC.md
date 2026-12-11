@@ -121,11 +121,20 @@ reserved for the turn protocol. No message rides them yet, and none is
 specified.
 
 **Why not just specify the messages.** The turn-level vocabulary depends on two
-things that do not exist: the turn-decision type `artm-provider` returns, and a
-run state machine in `artm-run`. A protocol invented against neither would be
-rewritten, and a rewritten wire message is a cost this crate's whole design
-exists to avoid. What *is* knowable today is the shape of the hole and the rule
-for filling it.
+things. One of them now exists: `artm_provider::Decision` — `Intent(TurnIntent)`
+or `Refusal(Refusal)`, with a `const fn task_state()` projecting the run's state
+from a structured field. The other does not: there is no run state machine in
+`artm-run` to say when a turn is dispatched, what supersedes what, or how a
+refusal becomes a retry.
+
+That second gap is the one that matters here, because the missing piece is
+exactly the part a *protocol* is about. A message set describes a conversation
+between two processes over time — which message answers which, what a client may
+assume after receiving one, what the daemon does with a refusal — and none of
+that can be read off the decision type. A protocol invented against half the
+picture would be rewritten, and a rewritten wire message is the cost this
+crate's whole design exists to avoid. What *is* knowable today is the shape of
+the hole and the rule for filling it.
 
 **Why a reservation is worth anything.** The negotiation mechanism's guarantee
 is that a peer which did not advertise a bit never receives a message riding it.
@@ -156,13 +165,31 @@ that range is taken, so whoever takes one has to read the rule first.
 ### What the reserved bits are expected to carry
 
 Not a specification — a sketch, so a future reader knows what the space was held
-for. `artm-shell`'s vocabulary is the best available guide: `TurnIntent`
-(`Command`/`Question`/`Done`), `TurnRequest`, `TurnOutcome`
-(`Finished`/`Detached`/`Interrupted`/`ShellUnavailable`/`FramingLost`),
-`TurnText` with its `TextSource` and `Elision`, `InterruptLevel`'s ladder,
-`DetachedJob`/`JobState`/`JobOutcome`, and the `Holder`/`HumanInterlude` lease.
-A client that draws the middle pane needs the lease and the turn stream; a
-status bar needs neither.
+for. Two crates already own the vocabulary, and between them they are the best
+available guide:
+
+- From `artm-shell`: `TurnIntent` (`Command`/`Question`/`Done`), `TurnRequest`,
+  `TurnOutcome` (`Finished`/`Detached`/`Interrupted`/`ShellUnavailable`/
+  `FramingLost`), `TurnText` with its `TextSource` and `Elision`,
+  `InterruptLevel`'s ladder, `DetachedJob`/`JobState`/`JobOutcome`, and the
+  `Holder`/`HumanInterlude` lease.
+- From `artm-provider`: `Decision`, and `Refusal` with its `RefusalKind`
+  (`SafetyRefusal`, `MaxTokens`, `NoToolCall`, `MultipleToolCalls`,
+  `MalformedToolUse`, unsupported input). These are the **model-decision
+  reasons** that `Reason` deliberately cannot express yet; when a gated turn
+  message carries them, that is where they go.
+
+A client that draws the middle pane needs the lease and the turn stream; a status
+bar needs neither, which is why the topics are separate bits.
+
+**One architectural question is deferred with them, and should be decided
+rather than drifted into.** `artm-proto` today depends only on `artm-core` and
+`artm-grid`. Putting these types on the wire means either this crate taking a
+dependency on `artm-shell` and `artm-provider`, or the shared ones moving down
+into `artm-core` the way `TaskState` already has. The second is almost certainly
+right — `artm-core`'s own doc comment says those types live there because
+"several crates must agree on them" — but it is a change to a crate this one
+does not own, so it is named here and not made.
 
 ## The major version lives in the socket path
 
@@ -294,8 +321,10 @@ says how directly. There is no classifier whose decision needs explaining.
 
 `Reason` is a *field* of `RunEvent::StateChanged`, not a message, so appending to
 it is a breaking change (see the ADR-0004 corollary). The reasons a model's
-decision produces — a returned question, an exhausted turn budget — therefore
-wait for a gated turn message rather than being added here.
+decision produces — a returned question, a safety refusal, a turn truncated at
+`max_tokens` — now have a concrete home in `artm_provider::RefusalKind`, and
+they still wait for a gated turn message rather than being added here. Carrying
+them is a protocol decision, not a type-availability one.
 
 ## The task vocabulary is `artm-core`'s
 

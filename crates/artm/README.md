@@ -3,8 +3,8 @@
 The artm client: the CLI, the client half of the wire protocol, and the
 three-pane terminal.
 
-**Current state: talking to a real daemon.** Ten modules, **173 tests, all
-passing** — 166 unit tests and seven source-scanning safety tests — observed on
+**Current state: talking to a real daemon.** Eleven modules, **187 tests, all
+passing** — 180 unit tests and seven source-scanning safety tests — observed on
 2026-12-11 in a run of `scripts/test.sh`. The daemon verbs are additionally
 driven against the real `artmd` over a real socket by
 `crates/artmd/tests/socket.rs`.
@@ -19,6 +19,7 @@ driven against the real `artmd` over a real socket by
 | `workbench` | The layout: three panes, a status row, focus and leases | Complete |
 | `keys` | artm-config's keymap joined to artm-term's decoder | Complete |
 | `status` | The roster and the status line, from `RunEvent`s | Complete |
+| `dash` | `artm dash`: the event stream folded into a roster and printed as lines | Complete |
 | `out` | A duplicate of fd 1, so nothing here calls `println!` | Complete |
 | `main.rs` | The binary. The only place the real terminal is claimed | `attach` stops after `connect` |
 
@@ -34,9 +35,12 @@ terminal, connects, claims the terminal — and then returns
 needs is here and tested; what is missing is the ~200 lines that drive them off
 one poll.
 
-**`artm dash`** is the other gap, and a smaller one: it is a daemon verb that is
-a *stream* rather than a request and a reply, so it does not fit `run_remote`
-and is refused by name there.
+That is now the only gap. `artm dash` used to be the other one, and the way it
+failed is worth keeping: it is a daemon verb that is a *stream* rather than a
+request and a reply, it was routed through `run_remote` anyway, and so it
+blocked for the ten-second reply timeout waiting for an answer to a `Subscribe`
+the daemon is right never to send. It lives in `dash` now, is refused by name in
+`run_remote`, and `crates/artmd/tests/socket.rs` drives it over a real socket.
 
 Two notes on what the green suite does and does not prove. The protocol half is
 tested against [`transport::loopback`], an in-process peer whose reads return

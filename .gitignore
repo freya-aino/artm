@@ -1,6 +1,17 @@
+# Agent worktrees. Claude Code puts per-agent git worktrees here, INSIDE the
+# repository, so without this line a `git add -A` during a fan-out can commit
+# four checkouts of the tree into the tree. Nothing under .claude/ is ever
+# project content.
+/.claude/
+
 # Build output.
 /target/
 **/*.rs.bk
+
+# Test and run logs. AGENT.md requires every command that touches a terminal to
+# be redirected to a file, and its examples redirect into the working directory,
+# so logs land here by following the rules rather than by carelessness.
+*.log
 
 # Profiling and coverage artefacts.
 *.profraw

@@ -34,6 +34,7 @@
 //! See `SPEC.md` for the to-be state and `README.md` for what is actually
 //! built.
 
+pub mod attach;
 pub mod cli;
 pub mod client;
 pub mod dash;
@@ -45,6 +46,12 @@ pub mod status;
 pub mod transport;
 pub mod workbench;
 
+pub use attach::{Attachment, Driver, Exit, Terminal, Wake};
+// artm-term's, re-exported because `Attachment::new` takes a `TermCaps` and
+// `Attachment::run` takes a `RenderBackend`: a caller cannot drive the attach
+// loop without naming both, and `NullBackend` is how one drives it in a test
+// without a terminal anywhere near it.
+pub use artm_term::{NullBackend, RenderBackend, TermCaps};
 pub use client::{Client, Handshake};
 pub use dash::Watcher;
 pub use keys::{Dispatch, InputRouter};

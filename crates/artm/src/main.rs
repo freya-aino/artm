@@ -48,7 +48,7 @@ fn main() -> ExitCode {
     // a socket. `attach` owns the terminal; `dash` subscribes and then reads
     // a stream that has no reply to wait for.
     let result = match &cli.command {
-        Verb::Attach { .. } => attach(&cli),
+        Verb::Attach { .. } => attach(&mut out, &cli),
         Verb::Dash => artm::dash::watch(&mut out, &cli),
         v if artm::cli::needs_daemon(v) => artm::cli::run_remote(&mut out, &cli),
         _ => artm::cli::run_local(&mut out, &cli),
@@ -71,12 +71,31 @@ fn main() -> ExitCode {
 
 /// Attach: the one path that owns the terminal.
 ///
-/// It stops at the connection, because the loop that would use it is not
-/// written. The connection is still made rather than skipped: a user who runs
-/// `artm attach` with no daemon should hear *that* first, and
-/// [`artm::transport::connect`]'s error already says both things it could
-/// mean.
-fn attach(cli: &Cli) -> artm_core::Result<()> {
+/// Everything here is sequencing, in the order the crate's `SPEC.md` lays out,
+/// and the order is load-bearing twice over:
+///
+/// - **The cheap, reversible work comes first.** The tty check, the
+///   capabilities, the configuration and the connection all happen before the
+///   terminal is claimed, so a missing daemon or an unreadable config is a
+///   sentence on an untouched terminal rather than a restore path.
+/// - **The terminal is restored before anything is printed.** The exit line
+///   goes out through [`artm::Output`] after the `TtyGuard` has put the
+///   terminal back, because a line written while the alternate screen is still
+///   up is a line nobody ever sees.
+///
+/// The descriptor handed to `TtyGuard` is a duplicate of stdin rather than
+/// artm-term's own `enter_stdin`. That is not a preference: `tests/safety.rs`
+/// forbids naming `enter_stdin` anywhere in this crate, because a dependency is
+/// never compiled with `cfg(test)` and the witness artm-term uses to make it
+/// unreachable from *its* tests is always available here. So the claim is
+/// recorded by constructing the witness — [`artm_term::RealTerminal::claim_from_main`],
+/// at the one site a reviewer has to read — and the raw-mode entry goes through
+/// `enter_raw` on a descriptor this process was handed.
+fn attach(out: &mut Output, cli: &Cli) -> artm_core::Result<()> {
+    let Verb::Attach { target, passthrough } = &cli.command else {
+        return Err(artm_core::Error::Unsupported("attach() was called for another verb".into()));
+    };
+
     // The tty check comes first, before anything is claimed, so running `artm
     // attach` from a pipe gets a sentence instead of a half-initialised client.
     if !rustix::termios::isatty(rustix::stdio::stdin()) {
@@ -86,6 +105,7 @@ fn attach(cli: &Cli) -> artm_core::Result<()> {
     }
 
     let caps = artm_term::TermCaps::from_env();
+    let loaded = artm::cli::load_config()?;
     let runtime = artm_config::Paths::from_env().runtime;
     let name = cli.session.clone().unwrap_or_else(|| artm_proto::DEFAULT_SESSION.to_owned());
 
@@ -93,16 +113,61 @@ fn attach(cli: &Cli) -> artm_core::Result<()> {
     // once there is something to attach to, so a failed connect never leaves a
     // terminal to restore.
     let stream = artm::transport::connect(&runtime, &name)?;
+    stream.set_read_timeout(Some(artm::cli::REPLY_TIMEOUT)).map_err(artm_core::Error::Io)?;
+    // A duplicate for the poll: the loop holds the client by `&mut` and so
+    // cannot also borrow the socket out of it, and a poll keyed on a borrowed
+    // descriptor number is the bug class artm-term's panic hook was rewritten
+    // to remove.
+    let wire = dup(std::os::fd::AsFd::as_fd(&stream))?;
+    let mut client = artm::Client::new(stream, artm_proto::AnyCodec::default());
+    client.handshake(artm::client::features_for(caps))?;
+    let session = artm::cli::resolve_session(&mut client, target.as_deref())?;
 
+    // From here the terminal is ours and must be given back on every path,
+    // including a panic: that is the `TtyGuard`'s job and the reason it holds
+    // the descriptor rather than naming it.
     let _permission = artm_term::RealTerminal::claim_from_main();
-    let _ = (stream, caps);
-    Err(artm_core::Error::Unsupported(
-        "the attach loop is not written: this connected to the daemon and stopped there. \
-         The client half — handshake, delta application, compositing, input routing — is \
-         implemented and tested, but nothing drives it off one poll yet. `artm ls` and \
-         `artm dash` report run state meanwhile; see crates/artm/README.md."
-            .into(),
-    ))
+    let guard = artm_term::TtyGuard::enter_raw(dup(rustix::stdio::stdin())?)?;
+    let screen = guard.size()?;
+    let frames = std::fs::File::from(dup(guard.fd())?);
+    let keys = dup(guard.fd())?;
+
+    let mut backend = artm_term::AnsiBackend::new(frames, screen, caps);
+    let mut driver = artm::Terminal::new(keys, wire);
+    let mut attached = artm::Attachment::new(client, &loaded, screen, caps);
+
+    let result = (|| {
+        backend.enter()?;
+        attached.attach(session, *passthrough)?;
+        // The reply timeout has nothing left to protect: past the `Attach`
+        // every message is unsolicited, and the loop's own poll is what waits.
+        attached
+            .client()
+            .connection()
+            .channel()
+            .set_read_timeout(Some(artm::attach::LOOP_READ_TIMEOUT))
+            .map_err(artm_core::Error::Io)?;
+        attached.run(&mut driver, &mut backend)
+    })();
+
+    // The guard restores the terminal here rather than at drop, so the exit
+    // line below is written to a terminal that is already back in its own mode.
+    //
+    // The loop's own error wins over a failed restore, deliberately: by this
+    // point the restore has been *attempted* on every path, and "the daemon
+    // died" is what the user needs to read, not "and also tcsetattr failed".
+    let restored = guard.restore();
+    let exit = result?;
+    restored?;
+    out.line(exit.describe())
+}
+
+/// Duplicate a descriptor, as an `artm_core::Error` rather than an `Errno`.
+///
+/// Four call sites need the same conversion, and `rustix`'s error type is not
+/// one `?` can turn into this workspace's.
+fn dup(fd: std::os::fd::BorrowedFd<'_>) -> artm_core::Result<std::os::fd::OwnedFd> {
+    rustix::io::dup(fd).map_err(|e| artm_core::Error::Io(std::io::Error::from(e)))
 }
 
 /// Write to a raw descriptor, for the two failure paths with nowhere else to go.

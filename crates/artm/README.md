@@ -3,11 +3,13 @@
 The artm client: the CLI, the client half of the wire protocol, and the
 three-pane terminal.
 
-**Current state: talking to a real daemon.** Eleven modules, **187 tests, all
-passing** — 180 unit tests and seven source-scanning safety tests — observed on
-2026-12-11 in a run of `scripts/test.sh`. The daemon verbs are additionally
-driven against the real `artmd` over a real socket by
-`crates/artmd/tests/socket.rs`.
+**Current state: every verb served, including `attach`.** Twelve modules,
+**212 tests, all passing** — 205 unit tests and seven source-scanning safety
+tests — observed on 2026-12-11 in a run of `scripts/test.sh`. The daemon verbs
+are additionally driven against the real `artmd` over a real socket by
+`crates/artmd/tests/socket.rs`, and so, now, is the attach loop: one test there
+types `echo` into a real bash through the real keymap and asserts the shell's
+own echo arrives as a delta and is composed onto the screen.
 
 | Module | What it is | State |
 |---|---|---|
@@ -20,35 +22,46 @@ driven against the real `artmd` over a real socket by
 | `keys` | artm-config's keymap joined to artm-term's decoder | Complete |
 | `status` | The roster and the status line, from `RunEvent`s | Complete |
 | `dash` | `artm dash`: the event stream folded into a roster and printed as lines | Complete |
+| `attach` | The loop: one poll over the terminal and the socket, and what each wake means | Complete; a dozen of the keymap's actions served |
+| `cli::render_provider` | `artm provider check`, which the daemon answers | Complete |
 | `out` | A duplicate of fd 1, so nothing here calls `println!` | Complete |
-| `main.rs` | The binary. The only place the real terminal is claimed | `attach` stops after `connect` |
+| `main.rs` | The binary. The only place the real terminal is claimed | Complete |
 
 ## What is missing
 
-**The attach loop.** Every other daemon verb is served: `cli::run_remote`
-connects, handshakes, sends one request and renders the reply, and `artm ls`,
-`new`, `run`, `wait`, `kill` and `kill-server` all work against a running
-`artmd`. `artm attach` is the one that does not. It checks that stdin is a
-terminal, connects, claims the terminal — and then returns
-`Error::Unsupported`, because the loop that would join `keys`, `mirror`,
-`paint` and `client` into a running terminal is not written. Every piece it
-needs is here and tested; what is missing is the ~200 lines that drive them off
-one poll.
+**Most of the keymap.** `DEFAULT_BINDINGS` is 120-odd chords and
+[`attach`](src/attach.rs) serves twelve of them: the mode switches (which the
+router handles on its own), `h`/`j`/`k`/`l` focus, `=` and `<C-w>`-flavoured
+resize, `d` detach, `Q` session kill, `<leader> n`/`<leader> N` to jump to
+whatever is waiting, and `<leader> i`/`<leader> K` to interrupt or kill the
+selected run. Everything else — copy mode and its motions, tabs, the pickers,
+splits, which-key, the transcript and event-log views — names itself on the
+status row rather than doing nothing, because a key that silently does nothing
+is indistinguishable from a key artm never received. Copy mode in particular
+needs scrollback, and [scrollback has no path to a client](../../README.md#what-is-missing).
 
-That is now the only gap. `artm dash` used to be the other one, and the way it
-failed is worth keeping: it is a daemon verb that is a *stream* rather than a
-request and a reply, it was routed through `run_remote` anyway, and so it
-blocked for the ten-second reply timeout waiting for an answer to a `Subscribe`
-the daemon is right never to send. It lives in `dash` now, is refused by name in
-`run_remote`, and `crates/artmd/tests/socket.rs` drives it over a real socket.
+**A resize is noticed on a tick, not on a signal.** `SIGWINCH` is the obvious
+mechanism and `rustix`'s `sigaction` is `unsafe`, which this workspace forbids
+outside artm-pty. So `Terminal::screen_size` is re-measured on every wake and
+the poll has a 100 ms ceiling, which bounds the delay rather than removing it.
+A client whose terminal was resized follows within a tick; it does not follow
+instantly.
 
-Two notes on what the green suite does and does not prove. The protocol half is
-tested against [`transport::loopback`], an in-process peer whose reads return
-`WouldBlock` when it has said nothing — which is how the partial-read and
-silent-peer paths get tested at all — and, since the daemon exists, against a
-real socket from `artmd`'s side. And `--session` still names both the socket and
-the session to act on; see `crates/artmd/README.md`.
+**The lease is still a local stand-in.** Nothing on the wire carries
+artm-shell's `Holder`, so the loop types into a pane only when it can prove
+nobody is driving it — a pane with no run in it — and otherwise says *lease
+unknown — artm will not type blind* and refuses. That is the honest reading of
+what the protocol says today, and it is the one place where attaching to a
+*run's* pane is read-only. It becomes a decoding problem the day
+`DaemonMsg` carries the holder; see [`workbench`](src/workbench.rs).
 
+**No worktree, no hooks, no scrollback, no `Passthrough` rendering.** `--passthrough`
+is forwarded to the daemon and negotiated, and the `Passthrough` messages that
+come back are dropped: the differential harness they exist for is not built.
+
+The gap that used to be here was the loop itself, and the way the one before it
+failed is worth keeping. `artm dash` is a daemon verb that is a *stream* rather
+than a request and a reply, it was routed through `run_remote` anyway, and so it
 ## The safety suite
 
 `tests/safety.rs` reads this crate's own source rather than exercising it,
@@ -68,8 +81,9 @@ deliberately.
 
 ## Where to start
 
-The attach loop, in `main.rs`. It is the only part of this crate with no
-counterpart now, and for the first time it has something to attach to.
+The keymap, in `attach::Attachment::action`. Every unserved action already has a
+name and a place to go, and the ones worth having next are the pickers and copy
+mode — the second of which is blocked on scrollback rather than on this crate.
 
 The seam that would simplify this crate is in `paint`: each locally composed
 pane owns a whole `Grid` — a terminal emulator per text pane — because

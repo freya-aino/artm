@@ -45,7 +45,7 @@ use crate::conn::{Connection, Queued, peer_is_us};
 use crate::daemon::{Daemon, Out};
 use crate::lock::SingleInstance;
 use crate::persist;
-use crate::runs::Update;
+use crate::runs::{Deferred, Update};
 
 /// How many messages may be queued for one client before the rules above
 /// apply.
@@ -127,13 +127,16 @@ enum Incoming {
 /// Run the daemon until it is told to stop.
 ///
 /// `updates` is the end of the channel a launcher writes a run's observations
-/// to. It is passed in rather than created here because the launcher needs the
-/// sending end before the daemon that will own it exists.
+/// to, and `deferred` the end of the one it writes an answer to a request it
+/// could not answer synchronously. Both are passed in rather than created here
+/// because the launcher needs the sending ends before the daemon that will own
+/// it exists.
 pub async fn serve(
     mut daemon: Daemon,
     lock: SingleInstance,
     cfg: ServeConfig,
     mut updates: mpsc::UnboundedReceiver<Update>,
+    mut deferred: mpsc::UnboundedReceiver<Deferred>,
 ) -> Result<()> {
     let listener = UnixListener::bind(lock.socket_path())?;
     set_socket_private(lock.socket_path())?;
@@ -182,6 +185,18 @@ pub async fn serve(
             Some(update) = updates.recv() => {
                 let out = daemon.apply_update(&update, now_ms());
                 dispatch(&mut daemon, &mut handles, out);
+            }
+
+            // An answer a task finished after the request that asked for it had
+            // already returned. It is addressed to one client and goes nowhere
+            // else, and a client that hung up in the meantime is not an error:
+            // `dispatch` drops a message for a handle it no longer has.
+            Some(reply) = deferred.recv() => {
+                dispatch(
+                    &mut daemon,
+                    &mut handles,
+                    vec![Out { to: reply.to, msg: reply.msg }],
+                );
             }
 
             Some(incoming) = from_tasks.recv() => {
@@ -548,11 +563,12 @@ pub fn block_on_serve(
     lock: SingleInstance,
     cfg: ServeConfig,
     updates: mpsc::UnboundedReceiver<Update>,
+    deferred: mpsc::UnboundedReceiver<Deferred>,
 ) -> Result<()> {
     let runtime =
         tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(Error::Io)?;
     let local = tokio::task::LocalSet::new();
-    local.block_on(&runtime, serve(daemon, lock, cfg, updates))
+    local.block_on(&runtime, serve(daemon, lock, cfg, updates, deferred))
 }
 
 #[cfg(test)]

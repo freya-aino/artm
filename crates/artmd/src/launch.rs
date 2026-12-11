@@ -49,7 +49,7 @@ use artm_run::{DriverShell, Run, RunSettings, Shape, ShellSide as _, Step};
 use artm_shell::{AgentShell, ShellDriver};
 use tokio::sync::mpsc;
 
-use crate::runs::{Control, LaunchRequest, Launcher, Spawned, Update};
+use crate::runs::{Control, Deferred, LaunchRequest, Launcher, Spawned, Update};
 
 /// How long a run's shell gets to reach its first prompt.
 ///
@@ -69,6 +69,8 @@ const MAX_STEPS: u32 = 10_000;
 pub struct RealLauncher {
     cfg: Rc<artm_config::Loaded>,
     updates: mpsc::UnboundedSender<Update>,
+    /// Answers to requests the daemon could not answer on its own thread.
+    deferred: mpsc::UnboundedSender<Deferred>,
     /// Where each run's directory goes, under the state directory.
     runs_dir: std::path::PathBuf,
 }
@@ -84,13 +86,53 @@ impl RealLauncher {
     pub fn new(
         cfg: Rc<artm_config::Loaded>,
         updates: mpsc::UnboundedSender<Update>,
+        deferred: mpsc::UnboundedSender<Deferred>,
         state_dir: &std::path::Path,
     ) -> Self {
-        Self { cfg, updates, runs_dir: state_dir.join("runs") }
+        Self { cfg, updates, deferred, runs_dir: state_dir.join("runs") }
     }
 }
 
 impl Launcher for RealLauncher {
+    /// One request to the provider, answered when it comes back.
+    ///
+    /// The provider is built the same way a run builds it — the same config,
+    /// the same credential, the same HTTP client settings — because a check
+    /// that constructed its own would be checking something else. The seed is a
+    /// constant here: it only perturbs retry jitter, and a probe does not
+    /// retry.
+    fn probe(
+        &mut self,
+        to: artm_core::ClientId,
+        mut status: artm_proto::ProviderStatus,
+        credential: artm_provider::Credential,
+    ) -> Result<()> {
+        let anthropic = artm_run::settings::anthropic_config(&self.cfg.config.provider)?;
+        let provider = AnthropicProvider::new(anthropic, credential, 0)?;
+        let deferred = self.deferred.clone();
+        tokio::task::spawn_local(async move {
+            let (outcome, latency) = provider.probe().await;
+            status.probe = Some(artm_proto::ProbeReport {
+                verdict: verdict_of(&outcome),
+                detail: outcome.describe(),
+                latency_ms: u64::try_from(latency.as_millis()).unwrap_or(u64::MAX),
+            });
+            tracing::info!(
+                verdict = ?verdict_of(&outcome),
+                latency_ms = latency.as_millis(),
+                "a provider probe finished"
+            );
+            // A client that hung up while waiting is not an error: the send
+            // fails or `dispatch` drops it, and either way nobody is owed
+            // anything.
+            let _ = deferred.send(Deferred {
+                to,
+                msg: artm_proto::DaemonMsg::ProviderStatus(Box::new(status)),
+            });
+        });
+        Ok(())
+    }
+
     fn launch(&mut self, req: &LaunchRequest) -> Result<Spawned> {
         // Everything that can fail *before* anything is forked happens here, on
         // the caller's thread, so a run that cannot start fails at `artm run`
@@ -136,6 +178,23 @@ impl Launcher for RealLauncher {
         });
 
         Ok(Spawned { control: Some(control_tx) })
+    }
+}
+
+/// artm-provider's verdict as the wire's.
+///
+/// A translation rather than one shared type, because `artm-proto` does not
+/// depend on `artm-provider` and should not: the wire's vocabulary outlives any
+/// one backend's.
+const fn verdict_of(outcome: &artm_provider::ProbeOutcome) -> artm_proto::ProbeVerdict {
+    use artm_proto::ProbeVerdict as V;
+    use artm_provider::ProbeOutcome as O;
+    match outcome {
+        O::Accepted { .. } => V::Accepted,
+        O::NotImplemented { .. } => V::NotImplemented,
+        O::Unauthorized { .. } => V::Unauthorized,
+        O::ModelRejected { .. } => V::ModelRejected,
+        O::Unreachable { .. } => V::Unreachable,
     }
 }
 

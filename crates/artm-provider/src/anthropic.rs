@@ -99,6 +99,21 @@ impl Credential {
                 .into(),
         ))
     }
+
+    /// What this credential is, for a line somebody reads.
+    ///
+    /// The form and the length, and nothing else. The length is here on
+    /// purpose: a truncated paste is a common and otherwise invisible failure —
+    /// the 401 it produces is indistinguishable from a revoked key — and a
+    /// character count cannot be used to recover a secret. A prefix could be,
+    /// so there is no prefix.
+    #[must_use]
+    pub fn describe(&self) -> String {
+        match self {
+            Self::ApiKey(k) => format!("an API key of {} characters", k.chars().count()),
+            Self::OAuthToken(t) => format!("an OAuth token of {} characters", t.chars().count()),
+        }
+    }
 }
 
 /// How the backend is configured.
@@ -263,6 +278,25 @@ impl AnthropicProvider {
     #[must_use]
     pub const fn config(&self) -> &AnthropicConfig {
         &self.config
+    }
+
+    /// The credential this provider will authenticate with.
+    ///
+    /// A borrow, for the one caller that has to build a request this module
+    /// does not: [`crate::probe`]. Reaching for this to log or display a
+    /// credential is what [`Credential::describe`] is for — the secret itself
+    /// has exactly two legitimate destinations, both of them request headers.
+    #[must_use]
+    pub const fn credential(&self) -> &Credential {
+        &self.credential
+    }
+
+    /// The HTTP client, so a sibling module can send a request on the
+    /// connection pool this provider already built rather than making a second
+    /// one with different timeouts.
+    #[must_use]
+    pub const fn http(&self) -> &reqwest::Client {
+        &self.client
     }
 
     /// One attempt: send, stream, assemble. Every failure is a

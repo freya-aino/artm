@@ -19,12 +19,22 @@ The protocol's rules and reasoning are in [SPEC.md](SPEC.md).
 | `codec` | `PostcardCodec`, `JsonCodec`, `AnyCodec` | 6 |
 | `handshake` | Negotiation, `socket_path`, `lock_path` | 12 |
 | `event` | `Event`, `Payload`, `Reason`, `Subscription`, `EventFilter`, `TopicSet` | 11 |
-| `tests/golden.rs` | Byte-level encoding pins | 32 |
+| `tests/golden.rs` | Byte-level encoding pins | 34 |
 
-**78 tests, all passing** (was 52 before the pruning pass: 43 unit + 9 golden).
-`PROTO_MAJOR = 0`, `PROTO_MINOR = 2`.
+**79 tests, all passing** (was 52 before the pruning pass: 43 unit + 9 golden).
+`PROTO_MAJOR = 0`, `PROTO_MINOR = 3`.
 
-The minor is at 2 because `Reason::ModelAsked` was appended when the daemon was
+The minor is at 3 because `CheckProvider` and `ProviderStatus` were appended
+behind `Features::PROVIDER_CHECK`, which is the **first bit taken from above the
+turn protocol's reserved range** — bit 16, not bit 8, because 8..=15 are
+promised to messages that do not exist yet and a promise kept only while
+nothing wants the bits is not a promise. The five-step rule in
+`msg::TURN_PROTOCOL_RESERVED` was followed as written: appended, next free bit
+outside the range, `required_feature` arm, a golden for the bit and the tags,
+minor bumped. `feature_bits_keep_their_values` now pins nine bits and
+`Features::all()` as `0x1_00ff`, so the next allocation has to come back here.
+
+The minor was at 2 because `Reason::ModelAsked` was appended when the daemon was
 built: `Reason` could not state the commonest cause of `AwaitingInput`, which
 after the pivot is the model calling `ask_user` rather than anything the shell
 did. An append is the one safe edit to an enum here, and the golden tests are

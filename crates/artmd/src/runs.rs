@@ -88,6 +88,22 @@ impl Update {
     }
 }
 
+/// A reply a background task produces after the request that asked for it has
+/// already returned.
+///
+/// The daemon is synchronous by design: [`Daemon::handle`](crate::Daemon::handle)
+/// takes one message and returns the messages it produced. Anything that has to
+/// wait on a socket therefore cannot answer from inside it, and this is the way
+/// back. [`Update`] is the same idea for runs and stays separate on purpose: an
+/// update is a *fact about a run* that several subscribed clients may each need
+/// a different message about, while this is one answer to one request from one
+/// client.
+#[derive(Debug)]
+pub struct Deferred {
+    pub to: artm_core::ClientId,
+    pub msg: artm_proto::DaemonMsg,
+}
+
 /// A launched run's handles.
 #[derive(Debug)]
 pub struct Spawned {
@@ -104,6 +120,37 @@ pub trait Launcher: std::fmt::Debug {
     /// as a `Failed` run rather than as an error on the client's `SpawnRun` —
     /// the run exists and its failure is part of its record.
     fn launch(&mut self, req: &LaunchRequest) -> Result<Spawned>;
+
+    /// Whether this launcher would actually start a run.
+    ///
+    /// Reported by `artm provider check`, because a perfectly configured
+    /// provider on a daemon started with `--no-runs` is a thing a user should
+    /// be told once rather than discover at `artm run`.
+    fn runs_enabled(&self) -> bool {
+        true
+    }
+
+    /// Reach the provider, fill in `status.probe`, and answer `to`.
+    ///
+    /// It does not return the answer because it cannot: one HTTPS round trip
+    /// has to happen somewhere other than the daemon's only thread. The
+    /// implementation spawns the request and sends the finished status down the
+    /// [`Deferred`] channel; the daemon sends nothing in the meantime, so the
+    /// client still sees exactly one reply to its request.
+    ///
+    /// The default refuses, which is the honest answer for a launcher with no
+    /// provider behind it — a test's, or `--no-runs`'.
+    fn probe(
+        &mut self,
+        to: artm_core::ClientId,
+        status: artm_proto::ProviderStatus,
+        credential: artm_provider::Credential,
+    ) -> Result<()> {
+        let _ = (to, status, credential);
+        Err(artm_core::Error::Unsupported(
+            "this daemon cannot reach a provider, so there is nothing to probe".into(),
+        ))
+    }
 }
 
 /// A launcher that starts nothing and says so.
@@ -115,6 +162,10 @@ pub trait Launcher: std::fmt::Debug {
 pub struct RefusingLauncher;
 
 impl Launcher for RefusingLauncher {
+    fn runs_enabled(&self) -> bool {
+        false
+    }
+
     fn launch(&mut self, _req: &LaunchRequest) -> Result<Spawned> {
         Err(artm_core::Error::Unsupported(
             "this daemon was started with runs disabled, so there is no turn loop to start".into(),

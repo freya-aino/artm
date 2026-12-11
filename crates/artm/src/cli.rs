@@ -90,6 +90,9 @@ pub enum Verb {
         #[arg(long)]
         allow_exec: bool,
     },
+    /// The model provider: what a run would use, and whether it works.
+    #[command(subcommand)]
+    Provider(ProviderVerb),
     /// Configuration, merged.
     #[command(subcommand)]
     Config(ConfigVerb),
@@ -154,6 +157,29 @@ pub struct WaitArgs {
 }
 
 #[derive(Debug, Subcommand)]
+pub enum ProviderVerb {
+    /// Report the provider a run would use, and whether this daemon can reach
+    /// it.
+    ///
+    /// Answered by the **daemon**, because every part of the answer is a fact
+    /// about the daemon's process: a credential is resolved in its
+    /// environment, and whether runs are enabled at all is its own startup
+    /// flag. A client that checked its own environment would be answering a
+    /// question nobody asked.
+    Check {
+        /// Also make one request to the provider.
+        ///
+        /// A token count rather than a turn: free, unmetered, not streamed, and
+        /// it validates the three things a run needs — the endpoint resolves,
+        /// the credential authenticates, the model id exists for this
+        /// organisation. It does reach the network, which is why it is asked
+        /// for rather than assumed.
+        #[arg(long)]
+        probe: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
 pub enum ConfigVerb {
     /// Print every merged value.
     Dump {
@@ -199,7 +225,8 @@ pub const fn needs_daemon(verb: &Verb) -> bool {
         | Verb::KillServer
         | Verb::Run(_)
         | Verb::Dash
-        | Verb::Wait(_) => true,
+        | Verb::Wait(_)
+        | Verb::Provider(_) => true,
         Verb::Trust { .. } | Verb::Config(_) | Verb::Keys(_) => false,
     }
 }
@@ -243,6 +270,9 @@ pub fn request(verb: &Verb, session: Option<artm_core::SessionId>) -> Option<Cli
             timeout_ms: a.timeout_ms,
         }),
         Verb::Run(a) => session.map(|s| spawn_run(s, a)),
+        Verb::Provider(ProviderVerb::Check { probe }) => {
+            Some(ClientMsg::CheckProvider { probe: *probe })
+        }
         Verb::Attach { .. } | Verb::Trust { .. } | Verb::Config(_) | Verb::Keys(_) => None,
     }
 }
@@ -337,6 +367,9 @@ pub fn render_reply(out: &mut Output, verb: &Verb, reply: &DaemonMsg) -> Result<
                 if *timed_out { " [timed out]" } else { "" }
             ))
         }
+        (Verb::Provider(ProviderVerb::Check { probe }), DaemonMsg::ProviderStatus(status)) => {
+            render_provider(out, status, *probe)
+        }
         (_, DaemonMsg::Error { code, text }) => {
             Err(Error::Unsupported(format!("the daemon refused: {text} ({code:?})")))
         }
@@ -347,8 +380,64 @@ pub fn render_reply(out: &mut Output, verb: &Verb, reply: &DaemonMsg) -> Result<
     }
 }
 
+/// Print a provider status the way `artm provider check` reports it.
+///
+/// Two columns, label and value, because the thing somebody does with this
+/// output is read it once and then `grep` it in a bug report. The credential is
+/// described and never printed: its source, and the form and length of what
+/// that source returned.
+///
+/// The order is deliberate. Everything above the credential is what artm would
+/// *do*; the credential line is the one that is usually wrong; and the probe,
+/// when there is one, is the only line that is evidence rather than
+/// configuration.
+pub fn render_provider(
+    out: &mut Output,
+    status: &artm_proto::ProviderStatus,
+    asked_to_probe: bool,
+) -> Result<()> {
+    out.line(&format!("kind\t{}", status.kind))?;
+    out.line(&format!("model\t{}", status.model))?;
+    out.line(&format!("effort\t{}", status.effort))?;
+    out.line(&format!("endpoint\t{}", status.endpoint))?;
+    out.line(&format!("credential\t{}", status.credential_source))?;
+    match (&status.credential, &status.credential_error) {
+        (Some(d), _) => out.line(&format!("\tresolved to {d}"))?,
+        (None, Some(e)) => out.line(&format!("\tDID NOT RESOLVE: {e}"))?,
+        (None, None) => out.line("\tDID NOT RESOLVE, and the daemon said why not")?,
+    }
+    if !status.runs_enabled {
+        out.line("runs\tdisabled on this daemon; `artm run` will be refused")?;
+    }
+    match &status.probe {
+        // "Not requested" and "requested and not attempted" are different
+        // things, and only the caller knows which happened: the daemon declines
+        // a probe it has no credential for, and sends the same `None` either
+        // way. Printing "not requested" for a `--probe` that was requested
+        // would be the one lie in this output.
+        None if asked_to_probe => out.line(
+            "probe\tnot attempted: there is no credential to authenticate with, so the \
+             request would be one guaranteed 401",
+        )?,
+        None => out.line("probe\tnot requested (`--probe` makes one free request)")?,
+        Some(p) => {
+            out.line(&format!(
+                "probe\t{} ({} ms)",
+                if p.verdict.is_proven() { "ok" } else { "NOT proven" },
+                p.latency_ms
+            ))?;
+            out.line(&format!("\t{}", p.detail))?;
+        }
+    }
+    Ok(())
+}
+
 /// A daemon message's name, without putting a pane's contents in an error.
-fn daemon_variant(m: &DaemonMsg) -> &'static str {
+///
+/// Public because the attach loop needs it for the same reason this module
+/// does: a client that cannot name what arrived reports "something else".
+#[must_use]
+pub fn daemon_variant(m: &DaemonMsg) -> &'static str {
     match m {
         DaemonMsg::HelloOk { .. } => "HelloOk",
         DaemonMsg::HelloErr { .. } => "HelloErr",
@@ -364,6 +453,7 @@ fn daemon_variant(m: &DaemonMsg) -> &'static str {
         DaemonMsg::PaneExit { .. } => "PaneExit",
         DaemonMsg::Events(_) => "Events",
         DaemonMsg::WaitResult { .. } => "WaitResult",
+        DaemonMsg::ProviderStatus(_) => "ProviderStatus",
         DaemonMsg::Error { .. } => "Error",
     }
 }
@@ -378,6 +468,24 @@ fn daemon_variant(m: &DaemonMsg) -> &'static str {
 /// [`crate::dash`] clears it before the stream starts. Public for that reason
 /// and no other.
 pub const REPLY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// How long a verb that makes the daemon reach the network may take.
+///
+/// `artm provider check --probe` has the daemon make one request, which
+/// `artm_provider::probe::PROBE_TIMEOUT` already bounds at fifteen seconds. Ten
+/// seconds here would therefore time out *before* the daemon gave up, and
+/// report "the daemon said nothing" about a daemon that was about to answer.
+/// The slack is for the round trip and the credential command.
+pub const PROBE_REPLY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(25);
+
+/// How long this verb waits for its reply.
+#[must_use]
+pub const fn reply_timeout(verb: &Verb) -> std::time::Duration {
+    match verb {
+        Verb::Provider(ProviderVerb::Check { probe: true }) => PROBE_REPLY_TIMEOUT,
+        _ => REPLY_TIMEOUT,
+    }
+}
 
 /// Resolve a session *name* to the id the wire carries.
 ///
@@ -437,7 +545,7 @@ pub fn run_remote(out: &mut Output, cli: &Cli) -> Result<()> {
     // defaults to the same constant on both sides.
     let socket_name = cli.session.clone().unwrap_or_else(|| artm_proto::DEFAULT_SESSION.to_owned());
     let stream = crate::transport::connect(&paths.runtime, &socket_name)?;
-    stream.set_read_timeout(Some(REPLY_TIMEOUT)).map_err(Error::Io)?;
+    stream.set_read_timeout(Some(reply_timeout(&cli.command))).map_err(Error::Io)?;
     let mut client = crate::Client::new(stream, artm_proto::AnyCodec::default());
     client.handshake(artm_proto::Features::client_default())?;
 
@@ -451,7 +559,17 @@ pub fn run_remote(out: &mut Output, cli: &Cli) -> Result<()> {
     // different socket, which is at least the failure a user can act on.
     let target = match &cli.command {
         Verb::Kill { target } => Some(target.as_str()),
-        _ => cli.session.as_deref(),
+        // `--session` is resolved as a session *name* only for the verbs whose
+        // request carries a session id. It names the socket as well, and
+        // resolving it for everything was a trap: against `artmd --session
+        // work`, `artm --session work new review` had to pass `--session work`
+        // to find the socket and then failed with "no session named work" —
+        // about the session it was being asked to create. The same went for
+        // `ls`, `dash`, `kill-server` and `provider check`, none of which name
+        // a session at all, which made a daemon on a non-default socket
+        // unusable from the moment it started.
+        v if needs_session(v) => cli.session.as_deref(),
+        _ => None,
     };
     let session = match target {
         Some(name) => resolve_session(&mut client, Some(name))?,
@@ -629,6 +747,7 @@ pub const fn verb_name(verb: &Verb) -> &'static str {
         Verb::New(_) => "artm new",
         Verb::Kill { .. } => "artm kill",
         Verb::KillServer => "artm kill-server",
+        Verb::Provider(_) => "artm provider",
         Verb::Run(_) => "artm run",
         Verb::Dash => "artm dash",
         Verb::Wait(_) => "artm wait",
@@ -852,6 +971,135 @@ mod tests {
         assert_eq!(state, Some(artm_core::TaskState::Finished));
         assert_eq!(timeout_ms, Some(5000));
         assert_eq!(run, None);
+    }
+
+    /// `--session` names the socket, and only the verbs that carry a session id
+    /// may read it as a session name.
+    ///
+    /// The regression test for a daemon on a non-default socket being unusable:
+    /// every verb needed `--session` to find the socket, and every verb then
+    /// resolved it as a session that did not exist.
+    #[test]
+    fn only_a_verb_that_carries_a_session_id_reads_session_as_a_session_name() {
+        for args in [
+            vec!["new", "review"],
+            vec!["ls"],
+            vec!["dash"],
+            vec!["kill-server"],
+            vec!["provider", "check"],
+            vec!["wait", "--label", "fix"],
+        ] {
+            let v = parse(&args).command;
+            assert!(
+                !needs_session(&v),
+                "{args:?} names no session, so `--session` must only name its socket"
+            );
+        }
+        assert!(needs_session(&parse(&["run", "fix the build"]).command));
+        assert!(needs_session(&parse(&["kill", "work"]).command));
+    }
+
+    /// `--session` names the socket as well as the session, so a verb that acts
+    /// on the daemon must not be made to resolve one.
+    #[test]
+    fn a_verb_that_acts_on_the_daemon_needs_no_session_resolved() {
+        let v = parse(&["--session", "check-demo", "provider", "check"]).command;
+        assert!(!needs_session(&v), "a provider check names no session");
+        assert_eq!(request(&v, None), Some(ClientMsg::CheckProvider { probe: false }));
+    }
+
+    #[test]
+    fn provider_check_sends_one_message_and_the_probe_flag_is_what_it_carries() {
+        assert_eq!(
+            request(&parse(&["provider", "check"]).command, None),
+            Some(ClientMsg::CheckProvider { probe: false })
+        );
+        assert_eq!(
+            request(&parse(&["provider", "check", "--probe"]).command, None),
+            Some(ClientMsg::CheckProvider { probe: true })
+        );
+    }
+
+    /// A ten-second reply timeout would expire before the daemon's own
+    /// fifteen-second probe deadline, and report "the daemon said nothing"
+    /// about a daemon that was about to answer.
+    #[test]
+    fn a_probe_waits_longer_than_the_daemon_takes_to_give_up() {
+        assert_eq!(reply_timeout(&parse(&["provider", "check"]).command), REPLY_TIMEOUT);
+        let probing = reply_timeout(&parse(&["provider", "check", "--probe"]).command);
+        assert!(probing > REPLY_TIMEOUT, "{probing:?}");
+        assert!(
+            probing > std::time::Duration::from_secs(15),
+            "the daemon's probe deadline is 15s; this must outlast it: {probing:?}"
+        );
+    }
+
+    #[test]
+    fn a_provider_status_is_rendered_with_the_credential_described_and_never_printed() {
+        let status = artm_proto::ProviderStatus {
+            kind: "anthropic".to_owned(),
+            model: "claude-opus-5-5".to_owned(),
+            effort: "high".to_owned(),
+            endpoint: "https://api.anthropic.com".to_owned(),
+            credential_source: "environment variable $ANTHROPIC_API_KEY".to_owned(),
+            credential: Some("an API key of 108 characters".to_owned()),
+            credential_error: None,
+            runs_enabled: true,
+            probe: Some(artm_proto::ProbeReport {
+                verdict: artm_proto::ProbeVerdict::Accepted,
+                detail: "the endpoint accepted the credential and the model".to_owned(),
+                latency_ms: 241,
+            }),
+        };
+        let (mut out, captured) = Output::buffer();
+        render_provider(&mut out, &status, true).expect("render");
+        let lines = captured.lines();
+        assert!(lines.iter().any(|l| l == "model\tclaude-opus-5-5"), "{lines:?}");
+        assert!(lines.iter().any(|l| l.contains("$ANTHROPIC_API_KEY")), "{lines:?}");
+        assert!(lines.iter().any(|l| l.contains("108 characters")), "{lines:?}");
+        assert!(lines.iter().any(|l| l.contains("probe\tok (241 ms)")), "{lines:?}");
+        assert!(
+            !lines.iter().any(|l| l.contains("runs\t")),
+            "a daemon that starts runs says nothing about it: {lines:?}"
+        );
+    }
+
+    /// The two failures this verb exists for must read as failures.
+    #[test]
+    fn a_status_whose_credential_or_probe_failed_says_so_in_capitals() {
+        let base = artm_proto::ProviderStatus {
+            kind: "anthropic".to_owned(),
+            model: "claude-opus-5-5".to_owned(),
+            effort: "high".to_owned(),
+            endpoint: "https://api.anthropic.com".to_owned(),
+            credential_source: "file /home/you/.secrets/anthropic".to_owned(),
+            credential: None,
+            credential_error: Some("no such file".to_owned()),
+            runs_enabled: false,
+            probe: None,
+        };
+        let (mut out, captured) = Output::buffer();
+        render_provider(&mut out, &base, false).expect("render");
+        let text = captured.text();
+        assert!(text.contains("DID NOT RESOLVE: no such file"), "{text}");
+        assert!(text.contains("runs\tdisabled"), "{text}");
+        assert!(text.contains("probe\tnot requested"), "{text}");
+
+        let unproven = artm_proto::ProviderStatus {
+            probe: Some(artm_proto::ProbeReport {
+                verdict: artm_proto::ProbeVerdict::NotImplemented,
+                detail: "the credential was NOT checked".to_owned(),
+                latency_ms: 12,
+            }),
+            ..base
+        };
+        let (mut out, captured) = Output::buffer();
+        render_provider(&mut out, &unproven, true).expect("render");
+        assert!(
+            captured.text().contains("NOT proven"),
+            "an endpoint that answered is not a configuration that works: {}",
+            captured.text()
+        );
     }
 
     /// Attach's request depends on the terminal, not on arguments, so there is

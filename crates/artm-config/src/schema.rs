@@ -322,6 +322,46 @@ pub enum ProviderKind {
 }
 
 impl ProviderKind {
+    /// Whether this build has a backend behind this kind.
+    ///
+    /// Only `Anthropic` does. `artm-provider` ships one backend and
+    /// `artmd`'s `launch.rs` builds it unconditionally, so a configuration
+    /// naming another kind used to be *accepted and then ignored* — which is
+    /// the worst of the three possible behaviours. Pointing artm's Anthropic
+    /// wire format at an OpenAI endpoint produces a 400 that says nothing
+    /// about the real cause, and `kind = "mock"` would have made live calls
+    /// while reading as a dry run.
+    ///
+    /// So the check lives here, in the schema, and fires at load. The day a
+    /// second backend exists this function is where it is admitted, and
+    /// `launch.rs` will have to choose rather than assume.
+    #[must_use]
+    pub const fn is_implemented(self) -> bool {
+        matches!(self, Self::Anthropic)
+    }
+
+    /// Why a kind this build cannot serve was refused, and what to do instead.
+    #[must_use]
+    pub const fn why_unimplemented(self) -> &'static str {
+        match self {
+            Self::Anthropic => "",
+            Self::OpenAiCompatible => {
+                "provider.kind = \"openai-compatible\" is not implemented in this build: \
+                 artm speaks the Anthropic Messages API and nothing else, so this setting \
+                 would have sent Anthropic-shaped requests to your endpoint and reported \
+                 whatever 400 came back. To use another model today, put a gateway that \
+                 speaks the Anthropic Messages API in front of it and keep \
+                 kind = \"anthropic\" with provider.base_url pointed at the gateway."
+            }
+            Self::Mock => {
+                "provider.kind = \"mock\" is not reachable from a configuration: the \
+                 scripted provider exists for this workspace's own tests, and a daemon \
+                 reading this file would have made real calls anyway. Use \
+                 `artmd --no-runs` for a daemon that starts no runs."
+            }
+        }
+    }
+
     #[must_use]
     pub const fn name(self) -> &'static str {
         match self {
@@ -573,8 +613,8 @@ impl ProviderConfig {
         if self.max_tokens == 0 {
             return Err("provider.max_tokens = 0 would make every turn empty".into());
         }
-        if self.kind == ProviderKind::OpenAiCompatible && self.base_url.is_none() {
-            return Err("provider.base_url is required for the openai-compatible kind".into());
+        if !self.kind.is_implemented() {
+            return Err(self.kind.why_unimplemented().to_owned());
         }
         if self.retry.max_attempts == 0 {
             return Err("provider.retry.max_attempts = 0 would never call the provider".into());
@@ -1483,16 +1523,41 @@ run = ["pass", "show", "anthropic"]"#,
             ProviderConfig { model: "  ".into(), ..ProviderConfig::default() },
             ProviderConfig { max_tokens: 0, ..ProviderConfig::default() },
             ProviderConfig { max_tokens: 0, ..ProviderConfig::default() },
-            ProviderConfig {
-                kind: ProviderKind::OpenAiCompatible,
-                base_url: None,
-                ..ProviderConfig::default()
-            },
         ];
         for c in cases {
             let e = c.validate().expect_err("should be refused");
             assert!(e.starts_with("provider."), "the message must name the key: {e}");
         }
+    }
+
+    /// A kind with no backend behind it must be refused at load, not ignored.
+    ///
+    /// This is the regression test for a configuration that was accepted and
+    /// then quietly overridden: `launch.rs` built an `AnthropicProvider`
+    /// whatever `kind` said, so `openai-compatible` sent Anthropic-shaped
+    /// requests to the user's endpoint and `mock` made real calls. Both now
+    /// fail before a daemon starts, and both messages say what to do instead.
+    #[test]
+    fn a_provider_kind_this_build_cannot_serve_is_refused_with_what_to_do_instead() {
+        for (kind, must_mention) in
+            [(ProviderKind::OpenAiCompatible, "base_url"), (ProviderKind::Mock, "--no-runs")]
+        {
+            let c = ProviderConfig {
+                kind,
+                // Set, so this cannot pass or fail for the old reason.
+                base_url: Some("https://example.invalid/v1".into()),
+                ..ProviderConfig::default()
+            };
+            let e = c.validate().expect_err("a kind with no backend must be refused");
+            assert!(e.starts_with("provider.kind"), "the message must name the key: {e}");
+            assert!(e.contains(must_mention), "the message must say what to do instead: {e}");
+            assert!(!kind.is_implemented());
+        }
+        assert!(ProviderKind::Anthropic.is_implemented());
+        assert!(
+            ProviderConfig::default().validate().is_ok(),
+            "and the one kind that works must still load"
+        );
     }
 
     // ------------------------------------------------------------ sandbox

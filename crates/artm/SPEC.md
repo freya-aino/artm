@@ -1,8 +1,9 @@
 # artm — specification
 
-**Status: to-be, and largely built.** See [README.md](README.md) for what is;
-the one verb still unbuilt is `attach`, whose loop is not written.
-See [README.md](README.md) for the current state.
+**Status: to-be, and built.** Every verb in the table below is served,
+`attach` included. See [README.md](README.md) for what exists and for the
+gaps that remain inside it — most of the keymap, and a lease the wire cannot
+yet describe.
 
 ## Scope
 
@@ -32,13 +33,27 @@ The interactive path, in order:
    serves the modal layer only.
 6. On exit, by any path including a panic, restore the terminal.
 
-> **This is the glue that does not exist.** artm-term declares `artm-proto` and
-> uses nothing from it: no code anywhere applies a delta arriving from a daemon
-> to a compositor. That seam is this crate's main job.
+> **This was the glue that did not exist**, and `src/attach.rs` is now it.
+> Steps 1-6 are implemented and the loop is driven against the real daemon by
+> `crates/artmd/tests/socket.rs`. Two deviations from the list above, both
+> deliberate and both recorded in the module's own doc: the descriptor handed
+> to `TtyGuard` is a duplicate of stdin rather than artm-term's `enter_stdin`,
+> because `tests/safety.rs` forbids naming that function in this crate; and
+> `daemon.autostart` is not honoured, so a missing socket is still only a
+> sentence saying which of the two things it means.
 
 Resize: `SIGWINCH` must reach the daemon as a resize message, and the daemon's
 authoritative new geometry must come back as a snapshot rather than being
 assumed locally.
+
+> **The signal is not used.** `rustix::process::sigaction` is `unsafe` and this
+> workspace forbids `unsafe` outside artm-pty, so the size is re-measured on
+> every wake and the poll carries a 100 ms ceiling. The requirement that
+> matters — the daemon hears about the resize, and its answer rather than local
+> arithmetic is what gets drawn — holds; the latency does not. The size sent is
+> the *shell pane's*, not the terminal's, because the three-pane layout is the
+> client's and the daemon reflows the agent's shell to whatever size it is
+> given.
 
 Detach must leave every agent running. A client crash must be indistinguishable,
 from the daemon's side, from a clean detach.

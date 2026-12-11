@@ -234,6 +234,7 @@ fn variant_name(msg: &ClientMsg) -> &'static str {
         ClientMsg::Unsubscribe => "Unsubscribe",
         ClientMsg::SpawnRun { .. } => "SpawnRun",
         ClientMsg::RunControl { .. } => "RunControl",
+        ClientMsg::CheckProvider { .. } => "CheckProvider",
         ClientMsg::Wait { .. } => "Wait",
     }
 }

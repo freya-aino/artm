@@ -280,6 +280,7 @@ impl Daemon {
                 self.spawn_run(client, *session, *pane, prompt, label.as_deref(), now_ms)
             }
             ClientMsg::RunControl { run, action } => self.run_control(client, *run, action, now_ms),
+            ClientMsg::CheckProvider { probe } => self.check_provider(client, *probe),
             ClientMsg::Wait { run, label, state, timeout_ms } => {
                 self.wait(client, *run, label.as_deref(), *state, *timeout_ms, now_ms)
             }
@@ -1195,6 +1196,88 @@ impl Daemon {
     }
 
     /// Apply one update from a live turn loop.
+    /// Report what a run would use, and optionally prove it works.
+    ///
+    /// The daemon answers this rather than the client because every part of the
+    /// answer is a fact about *this process*: the credential is resolved in the
+    /// daemon's environment — one of its environment variables, a file it can
+    /// read, a command it can run — and whether runs are enabled at all is the
+    /// daemon's own startup flag. A client that resolved a credential locally
+    /// would be answering a question nobody asked.
+    ///
+    /// The credential is resolved on this thread, which is the same thing
+    /// `launch.rs` does before forking a run: a `command` source runs a
+    /// password manager, and a daemon with one configured already pays that
+    /// cost per run. It is worth knowing that a hanging credential command
+    /// hangs the daemon, and it is not this function that should fix it.
+    fn check_provider(&mut self, client: ClientId, probe: bool) -> Vec<Out> {
+        // Said out loud rather than left to `deliver`, which would drop the
+        // answer and leave the client waiting for a reply that is never
+        // coming. An `Error` rides no feature bit, so this one always arrives.
+        let negotiated = self
+            .clients
+            .get(client)
+            .is_some_and(|c| c.negotiated.allows(artm_proto::Features::PROVIDER_CHECK));
+        if !negotiated {
+            return self.fail(
+                client,
+                ErrorCode::FeatureNotNegotiated,
+                "this connection did not negotiate PROVIDER_CHECK, so the daemon cannot answer                  with a ProviderStatus: the client would mis-decode it rather than ignore it",
+            );
+        }
+        let provider = &self.cfg.config.provider;
+        // Through the same function `launch.rs` calls, so the endpoint and the
+        // effort reported here cannot drift from the ones a turn would use. It
+        // also parses the model id, and a model this build does not know is a
+        // configuration error the user wants to hear from this verb above all
+        // others — `artm-config` only warns about it at load.
+        let anthropic = match artm_run::settings::anthropic_config(provider) {
+            Ok(c) => c,
+            Err(e) => return self.fail(client, ErrorCode::InvalidRequest, e.to_string()),
+        };
+        let mut status = artm_proto::ProviderStatus {
+            kind: provider.kind.name().to_owned(),
+            model: anthropic.model.id().to_owned(),
+            effort: anthropic.effort().as_str().to_owned(),
+            endpoint: anthropic.base_url.clone(),
+            credential_source: provider.credential.describe(),
+            credential: None,
+            credential_error: None,
+            runs_enabled: self.launcher.runs_enabled(),
+            probe: None,
+        };
+
+        let credential = match artm_run::resolve_credential(&provider.credential) {
+            Ok(c) => {
+                status.credential = Some(c.describe());
+                Some(c)
+            }
+            Err(e) => {
+                status.credential_error = Some(e.to_string());
+                None
+            }
+        };
+
+        // A probe with no credential is not attempted. It would be one
+        // guaranteed 401 whose message says nothing the line above does not
+        // already say.
+        if let (true, Some(credential)) = (probe, credential) {
+            match self.launcher.probe(client, status.clone(), credential) {
+                // The answer arrives on the deferred channel, so nothing goes
+                // out now: the client sees exactly one reply either way.
+                Ok(()) => return Vec::new(),
+                Err(e) => {
+                    status.probe = Some(artm_proto::ProbeReport {
+                        verdict: artm_proto::ProbeVerdict::Unreachable,
+                        detail: e.to_string(),
+                        latency_ms: 0,
+                    });
+                }
+            }
+        }
+        self.reply(client, DaemonMsg::ProviderStatus(Box::new(status)))
+    }
+
     pub fn apply_update(&mut self, update: &Update, now_ms: u64) -> Vec<Out> {
         let run = update.run();
         if self.runs.get(run).is_none() {
@@ -1851,6 +1934,34 @@ pub(crate) mod tests {
             let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
             self.control.borrow_mut().push(rx);
             Ok(Spawned { control: Some(tx) })
+        }
+    }
+
+    /// A daemon whose provider credential is a file that does not exist.
+    ///
+    /// The default credential source is `$ANTHROPIC_API_KEY`, and whether that
+    /// is set is a property of whoever is running the suite. A path under the
+    /// temp directory that nothing created resolves the same way on every
+    /// machine, which is the only way these assertions mean anything.
+    fn daemon_with_credential(source: artm_config::CredentialSource) -> Daemon {
+        let mut cfg = config();
+        cfg.config.provider.credential = source;
+        Daemon::new(cfg, Box::new(MockSupervisor::new()), Box::new(ScriptedLauncher::default()), 0)
+    }
+
+    fn missing_credential() -> artm_config::CredentialSource {
+        artm_config::CredentialSource::File {
+            path: std::env::temp_dir().join("artm-no-such-credential-file"),
+        }
+    }
+
+    fn status_of(out: &[Out]) -> artm_proto::ProviderStatus {
+        match out {
+            [one] => match &one.msg {
+                DaemonMsg::ProviderStatus(s) => (**s).clone(),
+                other => panic!("expected a ProviderStatus, got {other:?}"),
+            },
+            other => panic!("expected exactly one reply, got {} of them: {other:?}", other.len()),
         }
     }
 
@@ -3215,5 +3326,126 @@ pub(crate) mod tests {
             _ => false,
         });
         assert!(orphaned, "{out:?}");
+    }
+
+    // ------------------------------------------------------- provider check
+
+    /// `artm provider check` reports what a run would use, and the daemon is
+    /// the one that answers because the credential is resolved in *its*
+    /// environment.
+    #[test]
+    fn checking_the_provider_reports_what_a_run_would_use() {
+        let mut d = daemon_with_credential(missing_credential());
+        let c = join(&mut d);
+        let status = status_of(&d.handle(c, &ClientMsg::CheckProvider { probe: false }, 0));
+        assert_eq!(status.kind, "anthropic");
+        assert_eq!(status.model, "claude-opus-5-5", "the configured model, resolved to its id");
+        assert_eq!(status.effort, "high");
+        assert!(status.endpoint.starts_with("http"), "{}", status.endpoint);
+        assert!(status.runs_enabled, "this launcher launches");
+        assert!(
+            status.credential_source.contains("artm-no-such-credential-file"),
+            "the source must be named without being read: {}",
+            status.credential_source
+        );
+    }
+
+    /// The failure this verb exists to make visible.
+    #[test]
+    fn a_credential_that_does_not_resolve_is_reported_as_such_and_never_guessed_at() {
+        let mut d = daemon_with_credential(missing_credential());
+        let c = join(&mut d);
+        let status = status_of(&d.handle(c, &ClientMsg::CheckProvider { probe: false }, 0));
+        assert_eq!(status.credential, None);
+        let why = status.credential_error.expect("a failure must say why");
+        assert!(
+            why.contains("artm-no-such-credential-file"),
+            "the message must name the path it could not read: {why}"
+        );
+    }
+
+    /// A probe with nothing to authenticate with is not attempted: it would be
+    /// one guaranteed 401 whose message says less than the line above it.
+    #[test]
+    fn a_probe_is_not_attempted_when_the_credential_did_not_resolve() {
+        let mut d = daemon_with_credential(missing_credential());
+        let c = join(&mut d);
+        let status = status_of(&d.handle(c, &ClientMsg::CheckProvider { probe: true }, 0));
+        assert!(status.probe.is_none(), "{:?}", status.probe);
+        assert!(status.credential_error.is_some());
+    }
+
+    /// A launcher with no provider behind it is reported as a probe that proved
+    /// nothing, rather than as a silence or an error on the whole request.
+    #[test]
+    fn a_probe_a_launcher_cannot_make_is_reported_in_the_status_it_belongs_to() {
+        let dir = std::env::temp_dir().join(format!("artm-cred-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join("key");
+        std::fs::write(&path, "sk-ant-not-a-real-key\n").expect("write");
+
+        let mut d =
+            daemon_with_credential(artm_config::CredentialSource::File { path: path.clone() });
+        let c = join(&mut d);
+        let status = status_of(&d.handle(c, &ClientMsg::CheckProvider { probe: true }, 0));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(status.credential.is_some(), "the file resolves");
+        let probe = status.probe.expect("a probe that could not be made is still a report");
+        assert_eq!(probe.verdict, artm_proto::ProbeVerdict::Unreachable);
+        assert!(!probe.verdict.is_proven());
+        assert!(probe.detail.contains("cannot reach a provider"), "{}", probe.detail);
+    }
+
+    /// A perfectly configured provider on a daemon that will not start runs is
+    /// a thing to be told once, not to discover at `artm run`.
+    #[test]
+    fn a_daemon_started_with_runs_disabled_says_so_in_its_provider_status() {
+        let mut cfg = config();
+        cfg.config.provider.credential = missing_credential();
+        let mut d =
+            Daemon::new(cfg, Box::new(MockSupervisor::new()), Box::new(RefusingLauncher), 0);
+        let c = join(&mut d);
+        let status = status_of(&d.handle(c, &ClientMsg::CheckProvider { probe: false }, 0));
+        assert!(!status.runs_enabled);
+    }
+
+    /// The reply rides a feature bit, so a client that did not negotiate it
+    /// must be told rather than left waiting for a message `deliver` dropped.
+    #[test]
+    fn a_client_without_the_provider_check_bit_is_refused_rather_than_ignored() {
+        let mut d = daemon_with_credential(missing_credential());
+        let c = d.admit(
+            negotiated(Features::daemon_default() & !Features::PROVIDER_CHECK),
+            "old".into(),
+            0,
+        );
+        let out = d.handle(c, &ClientMsg::CheckProvider { probe: false }, 0);
+        match only(&out, c).as_slice() {
+            [DaemonMsg::Error { code, text }] => {
+                assert_eq!(*code, ErrorCode::FeatureNotNegotiated);
+                assert!(text.contains("PROVIDER_CHECK"), "{text}");
+            }
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+    }
+
+    /// A model id this build cannot parse is a configuration error, and this
+    /// verb is where a user should hear about it: `artm-config` only warns.
+    #[test]
+    fn a_model_this_build_does_not_know_is_refused_by_the_check_with_the_alternatives() {
+        let mut cfg = config();
+        cfg.config.provider.model = "claude-opus-5.5".into();
+        let mut d =
+            Daemon::new(cfg, Box::new(MockSupervisor::new()), Box::new(RefusingLauncher), 0);
+        let c = join(&mut d);
+        let out = d.handle(c, &ClientMsg::CheckProvider { probe: false }, 0);
+        match only(&out, c).as_slice() {
+            [DaemonMsg::Error { code, text }] => {
+                assert_eq!(*code, ErrorCode::InvalidRequest);
+                assert!(text.contains("claude-opus-5-5"), "name the alternatives: {text}");
+            }
+            other => panic!("expected a refusal, got {other:?}"),
+        }
     }
 }

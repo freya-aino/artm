@@ -37,6 +37,6 @@ pub use frame::{
 pub use handshake::{DEFAULT_SESSION, Negotiated, lock_path, socket_dir, socket_path};
 pub use msg::{
     ClientCaps, ClientMsg, DaemonMsg, ErrorCode, Features, HelloError, LayoutOp, PROTO_MAJOR,
-    PROTO_MINOR, PaneSummary, RunAction, ScrollTarget, SessionSnapshot, SessionSummary,
-    TURN_PROTOCOL_RESERVED,
+    PROTO_MINOR, PaneSummary, ProbeReport, ProbeVerdict, ProviderStatus, RunAction, ScrollTarget,
+    SessionSnapshot, SessionSummary, TURN_PROTOCOL_RESERVED,
 };

@@ -8,10 +8,14 @@ is tested; what is missing is the connection to the protocol — this crate
 declares `artm-proto` and uses nothing from it. The design is in
 [SPEC.md](SPEC.md).
 
-> **Do not run this crate's tests from an agent session.** `cargo test -p
-> artm-term` has twice killed the controlling session, including under `setsid`
-> with stdout, stderr and stdin all redirected away from the terminal. The cause
-> is not output and is not yet understood. See [AGENT.md](../../AGENT.md).
+> **The cause of the killed sessions was found, fixed and confirmed on
+> 2026-12-11: an infinite loop in `Compositor::diff` that allocated two render
+> ops per turn until `systemd-oomd` killed the cgroup — which, for a test
+> launched from a terminal, is the terminal's own scope.** `setsid` never helped
+> because it changes the session and not the cgroup. The suite now passes 68/68.
+> `./scripts/test.sh` now runs this crate under a hard memory cap; see
+> [Running this crate's tests](#running-this-crates-tests) and
+> [AGENT.md](../../AGENT.md).
 
 ## What is here
 
@@ -23,10 +27,9 @@ declares `artm-proto` and uses nothing from it. The design is in
 | `render` | `RenderOp`, `RenderBackend`, `TermCaps`, `NullBackend` | 3 |
 | `ansi` | `AnsiBackend` — ops to bytes | 14 |
 
-68 tests. Of the 62 that existed before, 53 were observed passing, including all
-8 `tty` tests; the run was killed before the remaining 9 (all in `compositor`)
-reported. **The suite is therefore unverified as a whole** — see the warning
-above and [the audit below](#the-killed-test-runs-what-the-source-says).
+**68 tests, all 68 observed passing** on 2026-12-11, single-threaded, in 0.01s.
+That is the first full run this crate has ever had; the audit of what used to
+stop it is [below](#the-killed-test-runs-what-the-source-says).
 
 ## What the tests pin down
 
@@ -129,7 +132,10 @@ and does not fork, so it cannot acquire or disturb a controlling terminal.
 `the_cursor_op_comes_last_so_it_is_not_moved_again`,
 `the_first_frame_is_a_full_repaint`.
 
-Read in full, **none of them can reach a file descriptor at all.** Every one is
+**These were the tests that killed the session, and the reason took so long to
+find is that the search was for the wrong kind of damage.** Read in full, none of
+them can reach a file descriptor — which was true, verified, and a dead end.
+Every one is
 pure in-memory arithmetic: they construct a `Compositor`, feed bytes to an
 `artm_grid::Grid`, call `compose`, `diff`, `resize`, `invalidate` or `set_cursor`,
 and assert on the returned `Vec<RenderOp>`. They never construct a `TtyGuard`,
@@ -137,57 +143,86 @@ never open a pty, never spawn a process, never touch `stdout`, and the whole
 `compositor` module imports nothing that performs I/O. They cannot have written
 to the terminal themselves.
 
-They can still *trigger* the old bug rather than contain it: a failing assertion
-in any of them is a panic, and a panic is what armed the old hook. So the nine
-are better read as the tests that had not yet reported when the process died
-than as the tests that killed it — libtest prints each result as it completes,
-and these are simply the ones still outstanding.
+They did not need a descriptor. `Compositor::diff` extended a changed span by
+walking a cursor `end` forward, counting the trailing run of matching cells in
+`same`, and then subtracting: `let end = end - same`. When a changed cell is
+followed by four or more equal cells, `same` reaches 4 exactly as the loop
+breaks, so `end - same == start`, `col = end` does not advance, and the outer
+`while col < back.len()` runs forever — pushing a `MoveTo` and a `Cells` onto
+`ops` on every turn. Not a hang: **unbounded allocation**, at roughly 370 MB/s.
+
+A single edit on an otherwise blank row is enough to trigger it, which is why
+these particular tests are the ones that never reported.
+`a_one_character_change_produces_a_tiny_patch` changes `"hello world"` to
+`"hello worlds"` on an 80-column row: one differing cell at column 11, then 68
+identical blanks.
 
 ### Does the fix explain the kills?
 
-**Partly, and not conclusively.** Say so plainly rather than closing the file.
+**The `TtyGuard` fix did not. The `Compositor::diff` fix does, and it was
+confirmed by experiment on 2026-12-11.** What follows is kept because the
+reasoning that pointed at the descriptor was sound and still wrong, which is the
+part worth remembering.
 
-The recycled-descriptor hook is a mechanism that fits several of the observed
-facts: it is indifferent to where stdout and stderr point, which is why `setsid`
-with all three descriptors redirected did not help; it acts on the *real*
-terminal's descriptor table because the test binary inherits it; and
-`tcsetattr(TCSAFLUSH)` plus a burst of escape sequences on an unrelated
-descriptor is the kind of thing that can wedge or tear down a session rather than
-merely print noise. It is also the only code in this crate that was capable of
-touching a descriptor it had not been given.
+The recycled-descriptor hook fitted several of the observed facts — indifferent
+to where stdout points, acting on the real terminal's descriptor table, capable
+of wedging a session rather than merely printing noise — and it was the only code
+here that could touch a descriptor it had not been given. It was a real bug and
+worth fixing on its own merits. It was never the cause of the kills: **neither
+killed run reported a panic, and the hook only ran on a panic.** That
+contradiction was in this file all along and is what should have redirected the
+search.
 
-What does not fit: the hook only runs on a **panic**, and neither killed run
-reported a failing test before it stopped. Either a panic occurred and the
-process died before libtest could report it, or the kills have a second cause
-this change does not address — for instance something in `tcsetattr` against a
-descriptor shared with the session, or the agent harness reacting to the
-terminal's state rather than the process dying on its own.
+What the search missed is that a process can be killed for what it *allocates*,
+not only for what it *writes*. The decisive facts are environmental and none of
+them are in this crate:
 
-Evidence that would settle it, in order of cheapness:
+- `systemd-oomd` is active, and `SwapTotal` is 0.
+- A `cargo test` launched from a terminal joins **the terminal emulator's own
+  cgroup scope** (here `app-niri-alacritty-*.scope`).
+- `setsid` creates a new session. It does not leave the cgroup. This is why the
+  most careful run in the record — `setsid`, all three descriptors redirected —
+  died exactly like the careless one.
 
-- Run the suite once in a throwaway terminal with `RUST_BACKTRACE=1` and
-  `--test-threads=1`, and keep the full log. A panic that the old hook could
-  have acted on will be visible; a clean 68/68 with no panic says the hook was
-  never the trigger.
-- Run it under `strace -f -e trace=ioctl,openat,close,write -o trace.log`. The
-  old bug is a `TCSETSF`/`write` on a descriptor that was never opened by the
-  test fixtures; the new code should show no `ioctl` on any descriptor outside a
-  pty pair the run itself opened.
-- Compare against `git show HEAD~1 -- crates/artm-term/src/tty.rs` reverted in a
-  scratch worktree. If the old file kills the session and the new one does not,
-  under the same terminal, that is the confirmation.
+So the OOM killer took the scope, and the scope contained the terminal. Every
+documented symptom follows: no panic, a log ending cleanly mid-run with no
+summary, `timeout 300` never firing, and redirection making no difference.
 
-### Status: still unverified
+**The confirmation**, run on 2026-12-11 with both versions built from the same
+tree and each run inside its own `systemd-run --user --scope` with
+`MemorySwapMax=0`:
 
-**This crate's test suite has not been run.** Every change here was validated by
-`cargo check -p artm-term --all-targets`, `cargo check --workspace
---all-targets` and `cargo clippy -p artm-term --all-targets`, all of which are
-clean; none of them execute a test. The six new tty tests in particular have
-never been executed.
+| Version | Cap | Result |
+|---|---|---|
+| Pre-fix, the one affected test | 512M | **`oom-kill`**, exit 137, 512M peak in 1.4s, no summary printed |
+| Fixed, whole suite, `--test-threads=1` | 2G | **68 passed, 0 failed, 0.01s** |
 
-A human should run `cargo test -p artm-term` **once, in a throwaway terminal they
-are willing to lose**, capture the log, and record the result here. Until then
-the hard rule in [AGENT.md](../../AGENT.md) stands unchanged.
+1.4 seconds to 512 MB is ~370 MB/s, which fills 32 GB in about ninety seconds —
+consistent with two runs that got most of the way through a suite before dying.
+
+### The fix
+
+`end` now means *one past the last cell known to differ*, so it cannot retreat to
+`start` and `col` always advances. A `debug_assert!(end > start)` states the
+invariant in the code. The cheap-seek behaviour is unchanged: an interior run of
+up to three matching cells is still bridged because a later differing cell pushes
+`end` past it, and a longer run still ends the span and costs a cursor move.
+
+### Running this crate's tests
+
+**68 passed, 0 failed, 0 ignored** — 2026-12-11, single-threaded, 0.01s. First
+full run in the crate's history.
+
+Use `./scripts/test.sh`, which no longer refuses this crate and instead runs it
+under a hard memory cap: it builds the test binaries outside the cap, then runs
+each inside a `systemd-run --user --scope` with `MemoryMax` and
+`MemorySwapMax=0`, falling back to `ulimit -v` where no user systemd manager
+exists, and failing the run outright if neither is available. `MEM_CAP_MB` sets
+the cap (default 2048).
+
+That cap is not there for the bug above, which is fixed. It is there because
+this suite is the one that proved a `timeout` and a redirect do not bound the
+damage a test can do.
 
 ## Known gaps
 

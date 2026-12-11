@@ -33,7 +33,7 @@ spec of the component they govern; [SPEC.md](SPEC.md) indexes them.
 
 ## Status by crate
 
-Measured on 2026-12-11. Test counts are from `scripts/test.sh`, which is the
+Measured on 2026-12-11, all counts from a run of `scripts/test.sh`, which is the
 only safe way to run this project's tests — see [AGENT.md](AGENT.md).
 
 | Crate | State | Tests |
@@ -47,37 +47,40 @@ only safe way to run this project's tests — see [AGENT.md](AGENT.md).
 | [artm-worktree](crates/artm-worktree/README.md) | Complete, including the real `git` backend | 51 |
 | [artm-shell](crates/artm-shell/README.md) | Complete, core and async driver both | 133 (+8 with `tokio`, +8 ignored) |
 | [artm-sandbox](crates/artm-sandbox/README.md) | Decisions and argv complete; no caller | 59 (+9 ignored) |
-| [artm-term](crates/artm-term/README.md) | Complete, not wired to the protocol | 68 declared ⚠ **unverified** |
+| [artm-term](crates/artm-term/README.md) | Complete, not wired to the protocol; **suite verified at last** | 68 |
 | [artm-tests](crates/artm-tests/README.md) | Cross-crate vocabulary tests | 5 |
-| `artm-provider` | **`//! placeholder`** | 0 |
+| [artm-provider](crates/artm-provider/README.md) | Complete: Anthropic backend, SSE, interpretation, retry rails, cost ledger, replay | 141 (+2 ignored) |
 | `artm-run` | **`//! placeholder`** | 0 |
 | [artmd](crates/artmd/README.md) | **`fn main() {}`** | 0 |
 | [artm](crates/artm/README.md) | **`fn main() {}`** | 0 |
 
-**559 tests pass** across the ten crates that have any, with 17 more
-`#[ignore]`d because they fork a real `bash` or a real `bwrap`. artm-term's 68
-are **excluded and unverified** — see the warning under [Testing](#testing).
+**802 tests pass** across the twelve crates that have any, with 20 more
+`#[ignore]`d because they fork a real `bash`, a real `bwrap` or reach the real
+Anthropic API. Every number in that table was observed in a run of
+`scripts/test.sh` on 2026-12-11; none is a `grep -c '#\[test\]'`.
 
-Two numbers in that table deserve a note. artm-shell's is **133 by default and
-141 with `--features tokio`**: the eight tests covering its async driver are not
-built by the default runner, so the honest default figure undercounts it.
-artm-term's 68 is a **declared** count — `grep -c '#\[test\]'`, not a test
-run. It was 62 before the panic-hook fix added 6, and 53 of those 62 were seen
-passing before a run was killed. Nothing has run the suite since, so no number in
-that row has ever been observed in full.
+artm-term's 68 had **never been observed in full** until that day. The bug that
+stopped it — an infinite, allocating loop in `Compositor::diff` that got the
+whole cgroup OOM-killed, terminal included — is fixed and confirmed, and
+`scripts/test.sh` now runs the crate under a hard memory cap instead of refusing
+it. The account is in
+[artm-term/README.md](crates/artm-term/README.md#does-the-fix-explain-the-kills).
 
-`artm-provider` and `artm-run` have no `README.md` or `SPEC.md` either, which is
-this project's documentation convention being broken and is recorded as such in
-[SPEC.md](SPEC.md#open-decisions-at-workspace-level).
+`artm-run` has no `README.md` or `SPEC.md`, which is this project's
+documentation convention being broken and is recorded as such in
+[SPEC.md](SPEC.md#open-decisions-at-workspace-level). `artm-provider` now carries
+both.
 
 ## The real gaps
 
-1. **The turn loop does not exist.** `artm-provider` (the call that returns a
-   turn decision) and `artm-run` (the loop that joins it to the shell, the
-   sandbox and the worktree) are each a single `//! placeholder` line with their
-   dependency sets declared. **No turn has ever been dispatched outside a test.**
-   This is the centre of the pivot, and it is the piece that is missing: every
-   other crate below is a complete, tested component waiting for a caller.
+1. **The turn loop does not exist.** `artm-provider` has landed — the request
+   body, the SSE state machine, the response interpretation, the retry rails and
+   the cost ledger are implemented and tested with no network anywhere — but
+   `artm-run`, the loop that joins a decision to the shell, the sandbox and the
+   worktree, is still a single `//! placeholder` line with its dependency set
+   declared. **No turn has ever been dispatched outside a test.** This is the
+   centre of the pivot and the piece that is missing: every other crate is a
+   complete, tested component waiting for a caller.
 2. **There is no daemon and no client.** Both binaries are `fn main() {}` with
    their full dependency sets declared and unused. This is why so much working
    code has no consumer: `EpollToken`, `Registry`, `FrameReader`, `FrameWriter`,
@@ -88,11 +91,14 @@ this project's documentation convention being broken and is recorded as such in
 3. **The client has no wire wiring.** artm-term declares `artm-proto` and uses
    nothing from it: no code applies an arriving `GridDelta` or `Snapshot` to a
    compositor.
-4. **artm-term's test suite has never been verified**, and it has twice killed
-   the session that ran it. A real bug behind that was found and fixed — the
-   panic hook no longer remembers a raw descriptor number — but the fix is a
-   **partial and unconfirmed** explanation, because neither killed run reported a
-   panic and the hook only fired on one. See
+4. ~~**artm-term's test suite has never been verified.**~~ **Closed on
+   2026-12-11.** It had twice killed the session that ran it. The cause was not a
+   terminal bug: `Compositor::diff` looped forever allocating render ops whenever
+   a changed cell was followed by four equal ones, and with `systemd-oomd` active
+   and no swap the kernel reclaimed the cgroup — which, for a test launched from a
+   terminal, is the terminal's own scope. `setsid` never helped because it
+   changes the session and not the cgroup. Fixed, confirmed by running both
+   versions under a cap, and the suite now passes 68/68. See
    [artm-term/README.md](crates/artm-term/README.md#does-the-fix-explain-the-kills).
 
 Smaller holes are in each crate's README, and two of those sections are worth
@@ -115,20 +121,15 @@ those gates are red on purpose rather than softened. The full table with the
 reasoning is in [SPEC.md](SPEC.md#what-ci-must-enforce); the figures, measured
 2026-12-11:
 
-- **`cargo clippy --workspace --all-targets -- -D warnings`: 40 warnings**, 20 of
-  them `cast_lossless` in artm-core alone. artm-term, artm-config, artm-shell and
-  artm-sandbox are clean.
-- **`cargo fmt --all --check`: 766 diff sites across 67 files.** There is no
-  `rustfmt.toml`, and most of this is that absence rather than drift.
+- **`cargo clippy --workspace --all-targets -- -D warnings`: clean.** It was 40
+  warnings, 20 of them `cast_lossless` in artm-core alone.
+- **`cargo fmt --all --check`: 230 diff sites**, down from 766 now that
+  `rustfmt.toml` exists.
 - **`Cargo.lock` has five crates at two versions each**: `base64`,
   `embedded-io`, `getrandom`, `syn`, `windows-sys`. One of them is not fixable
   here — `postcard` depends on both `embedded-io` versions itself.
-- **`cargo doc` has two unresolved intra-doc links**, in artm-worktree and
-  artm-shell.
-- **One markdown link of 221 is broken**, down from 19 before this pass:
-  `crates/artm-shell/SPEC.md` links to a specification for `artm-provider`, which
-  does not exist because the crate does not. The other eighteen pointed into the
-  deleted `crates/artm-agent/` and are fixed.
+- **`cargo doc`: clean.** The two unresolved intra-doc links are fixed.
+- **Markdown links: all 228 resolve**, anchors included.
 
 Two claims this file used to make are gone rather than updated, because their
 subjects were retired, not fixed:
@@ -179,13 +180,14 @@ deliberately: `crates/artm-shell/tests/real_bash.rs` (8 tests, via
 `crates/artm-sandbox/tests/real_bwrap.rs` (9 tests). `artm-shell`'s eight
 `tokio`-feature tests also need `--features tokio` to be built at all.
 
-> ⚠ **Do not run `cargo test -p artm-term` or `cargo test --workspace` from a
-> terminal session you care about.** The artm-term test binary has twice killed
-> its controlling session, including under `setsid` with every file descriptor
-> redirected away from the terminal. A real bug behind it has been fixed, but the
-> fix is unconfirmed as the cause and the prohibition stands.
-> `scripts/test.sh` refuses the crate outright, loudly, rather than skipping it
-> quietly. [AGENT.md](AGENT.md) has the details and the recovery steps.
+`scripts/test.sh` runs **artm-term under a hard memory cap** rather than
+refusing it: the test binaries are built outside the cap, then each is run inside
+a `systemd-run --user --scope` with `MemoryMax` and `MemorySwapMax=0`, falling
+back to `ulimit -v` where there is no user systemd manager, and failing the run
+outright if neither is available. `MEM_CAP_MB` sets the cap; the default is 2048.
+The cap is not there for the bug that is fixed — it is there because this suite
+is the one that proved a `timeout` and a redirect do not bound the damage a test
+can do. [AGENT.md](AGENT.md) has the history.
 
 ## Layout
 

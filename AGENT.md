@@ -11,36 +11,68 @@ and launches sandboxed processes. Several of those paths reach the **real**
 terminal rather than a test fixture, so running the test suite or a binary
 naively will corrupt or kill the agent session that started it.
 
-## Do not run `artm-term`'s tests from an agent session
+## `artm-term`'s tests: fixed and confirmed, but still run them capped
 
-**Hard rule, no exceptions.** `cargo test -p artm-term` (and therefore
-`cargo test --workspace`) has killed the controlling agent session twice, on
-2026-12-10. The second time it was run as
+**The hard rule that used to be here is lifted.** `cargo test -p artm-term`
+killed the controlling agent session twice on 2026-12-10. The cause was found,
+fixed and confirmed by experiment on 2026-12-11, and the suite now passes
+**68/68**.
+
+**It was never a terminal bug.** `Compositor::diff` had an infinite loop: it
+extended a changed span by walking a cursor forward and then subtracting the
+trailing run of matching cells, which lands exactly on the span's start whenever
+a changed cell is followed by four or more equal ones — a single edit on an
+otherwise blank row. `col` stopped advancing and the loop pushed two
+`RenderOp`s per turn, forever, at roughly 370 MB/s.
+
+**Why that killed the terminal, and why `setsid` did not help.** `systemd-oomd`
+is active on this machine and there is no swap. A `cargo test` launched from a
+terminal joins the terminal emulator's own cgroup scope. `setsid` creates a new
+*session*; it does not leave the *cgroup*. So the OOM killer took the scope, and
+the scope contained the terminal. That accounts for every symptom on the record:
+no panic reported, a log ending cleanly mid-run with no summary, `timeout 300`
+never firing, and redirecting all three descriptors making no difference.
+
+Confirmed both ways, each run inside its own `systemd-run --user --scope` with
+`MemorySwapMax=0`: the pre-fix binary running the one affected test was
+`oom-kill`ed at exit 137 with a 512M peak in 1.4s and printed no summary, while
+the fixed binary ran the whole suite single-threaded to 68 passed in 0.01s.
+
+**The `TtyGuard` raw-descriptor bug** described below was real and is fixed, but
+it was not the cause. The contradiction that should have redirected the search
+was recorded at the time and left unresolved: the hook only ran on a panic, and
+neither killed run reported one. The lesson worth keeping is that **a process
+can be killed for what it allocates, not only for what it writes** — an audit
+that only asks "can this reach a file descriptor?" cannot find this class of bug,
+and that audit was done, was correct, and was useless.
+
+### How to run it
+
+Compile outside the cap, then run the binary in a scope that can absorb an OOM:
 
 ```sh
-setsid timeout 300 cargo test -p artm-term >log 2>&1 </dev/null
+cargo test -p artm-term --no-run
+systemd-run --user --scope -p MemoryMax=2G -p MemorySwapMax=0 \
+  setsid timeout 300 <test-binary> --test-threads=1 >log 2>&1 </dev/null
 ```
 
-— its own session, no controlling terminal, all three fds redirected away from
-the tty — and the session died anyway. **The cause is therefore not output, and
-is not currently understood.** Both runs died part-way: 53 of 62 tests reported
-`ok`, the log ended cleanly mid-run, and the process never printed a summary,
-which is the signature of the process being killed rather than failing.
+An agent may do this. An agent should **not** run `cargo test -p artm-term` or
+`cargo test --workspace` uncapped from a session it cares about, because the
+containment, not the fix, is what makes a *future* bug of this class survivable.
 
-Until someone diagnoses this, an agent must not run that test binary by any
-means. Ask the human to run it in a throwaway terminal they are willing to lose,
-and to paste the result. Static reading of the module is fine and is the only
-tool an agent has here. `scripts/test.sh` refuses the crate outright, and
-refuses it *loudly* — naming `artm-term` makes the script exit 1 with the full
-explanation, so a caller cannot get a green result by asking for the forbidden
-thing, while a default all-crates run reports it as a standing exclusion without
-failing.
+**`scripts/test.sh` now does all of this for you** — it builds the crate's test
+binaries outside the cap, then runs each one inside a `systemd-run --user
+--scope` with `MemoryMax` and `MemorySwapMax=0`, falling back to `ulimit -v`
+where there is no user systemd manager. If neither is available it reports the
+crate as NOT RUN and fails the run, because a missing cap must not quietly
+become no cap. `MEM_CAP_MB` sets the cap; the default is 2048. So the right way
+to run this crate is the same as every other crate: `./scripts/test.sh`.
 
-### What has been fixed since, and why the rule has not changed
+### The `TtyGuard` fix, which stands on its own merits
 
-The prime suspect this file used to name has been found and fixed. It is worth
-knowing exactly what that does and does not buy, because the temptation to treat
-a plausible explanation as a confirmed one is the whole risk here.
+Not the cause of the kills — but a hook that calls `tcsetattr` on a recycled
+descriptor number is a real bug whether or not it ever fired, and a standing rule
+comes out of it.
 
 **Fixed** (commits `bee85cf` and `6502acb`). `TtyGuard`'s panic hook used to
 store a **raw** `i32` fd in a process-global `SAVED` static and borrow it back
@@ -61,53 +93,18 @@ compile time**; it also verifies the claim, refusing unless stdin is a terminal
 block, and the crate-level `unsafe_code = "allow"` was taken back in the next
 commit.
 
-**Not confirmed as the cause.** The hook only ran on a **panic**, and *neither
-killed run reported a failing test before it stopped*. Either a panic occurred
-and the process died before libtest could report it, or the kills have a second
-cause this change does not address. `crates/artm-term/README.md` says so
-explicitly and is the authority; read
-[its audit](crates/artm-term/README.md#does-the-fix-explain-the-kills) before
-reasoning about this.
-
-**Also established, and it narrows the search.** The nine tests that never
-reported, all in `compositor.rs` — `an_unchanged_frame_produces_no_ops_at_all`,
-`a_one_character_change_produces_a_tiny_patch`,
-`explicit_invalidation_forces_a_repaint`,
-`long_gaps_are_skipped_with_a_cursor_move`, `resizing_forces_a_repaint`,
-`short_gaps_between_changes_are_bridged_rather_than_skipped`,
-`synchronized_output_wraps_the_op_list`,
-`the_cursor_op_comes_last_so_it_is_not_moved_again`,
-`the_first_frame_is_a_full_repaint` — were read in full and **none of them can
-reach a file descriptor at all.** Every one is pure in-memory arithmetic over a
-`Compositor` and a `Grid`; they never construct a `TtyGuard`, open a pty, spawn
-a process or touch `stdout`, and the module imports nothing that performs I/O.
-They are therefore better understood as **the tests still outstanding when the
-process died** than as the tests that killed it — libtest prints each result as
-it completes. They can still *trigger* the old hook, because a failing assertion
-is a panic and a panic is what armed it.
-
-**Three pieces of evidence would settle it**, in order of cheapness:
-
-1. Run the suite once in a throwaway terminal with `RUST_BACKTRACE=1` and
-   `--test-threads=1`, keeping the full log. A panic the old hook could have
-   acted on will be visible; a clean run with no panic says the hook was never
-   the trigger.
-2. Run it under `strace -f -e trace=ioctl,openat,close,write -o trace.log`. The
-   old bug is a `TCSETSF`/`write` on a descriptor the fixtures never opened; the
-   new code should show no `ioctl` on any descriptor outside a pty pair the run
-   itself opened.
-3. Revert `crates/artm-term/src/tty.rs` to its pre-`bee85cf` state in a scratch
-   worktree and compare, in the same terminal. If the old file kills the session
-   and the new one does not, that is the confirmation.
-
-Until one of those exists, the hard rule above stands unchanged.
+**The rule that survives:** do not reintroduce a path that configures a terminal
+nobody handed the code, and do not key anything that outlives a scope on a raw
+descriptor number.
 
 ## Known hazards in this tree
 
 Ordered by how badly they end.
 
-- **`artm-term`'s test binary.** See the hard rule above. It is the only thing in
-  this repository an agent may not run at all.
+- **`artm-term`'s test binary.** Its session-killing bug is fixed and the suite
+  passes 68/68. `scripts/test.sh` runs it under a hard memory cap; that cap, not
+  the fix, is what bounds the next bug of this class. Do not run it uncapped
+  from a session you care about.
 - **`crates/artm-shell/tests/real_bash.rs` forks an interactive bash onto a real
   PTY.** Its 8 tests are `#[ignore]`d, which is the right default and not a
   suggestion. There is exactly one supported way to run them:
@@ -187,8 +184,8 @@ its evidence behind.
    ```
 
    `artm-pty` and `artm-worktree` are safe this way under `setsid` + redirect.
-   `artm`, `artmd`, `artm-provider` and `artm-run` have no tests at all.
-   `artm-term` is not to be run at all — see the hard rule above.
+   `artm`, `artmd` and `artm-run` have no tests at all; `artm-provider` has 141.
+   `artm-term` goes through the capped invocation above, not this loop.
 
    `artm-shell` declares 8 further tests behind `--features tokio` which a
    default run does not build; they use a pipe-backed supervisor and fork

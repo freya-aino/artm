@@ -47,8 +47,36 @@ bitflags::bitflags! {
         const SCROLLBACK    = 1 << 6;
         /// The peer accepts the JSON debug codec.
         const JSON_CODEC    = 1 << 7;
+        // Bits 8..=15 are RESERVED for the turn protocol and must not be
+        // allocated to anything else. See [`TURN_PROTOCOL_RESERVED`] and this
+        // crate's `SPEC.md`, ADR-0023.
     }
 }
+
+/// Bits held back for the turn protocol, which is deliberately unspecified.
+///
+/// The turn-level messages depend on a turn-decision type and a run state
+/// machine that do not exist yet, so specifying them now would mean guessing.
+/// The bits they will need are reserved instead, which is the part that *is*
+/// knowable today: the negotiation mechanism only works if a peer which does not
+/// advertise a bit never sees the messages riding it, and that guarantee is
+/// worthless if somebody quietly takes bit 8 for a terminal capability in the
+/// meantime.
+///
+/// Adding one later is mechanical, and the order matters:
+///
+/// 1. **Append** the variant at the end of its enum. Never insert: postcard
+///    encodes a bare discriminant, so an insertion renumbers every variant
+///    after it and an old peer decodes the wrong one without erroring.
+/// 2. Allocate the **next** free bit from this range, lowest first.
+/// 3. Return that bit from `required_feature` for the new variant. Those
+///    matches are exhaustive and wildcard-free, so the compiler insists.
+/// 4. Add a golden pinning the new tag and the new bit value.
+/// 5. Bump [`PROTO_MINOR`]. Never renumber anything that already exists.
+///
+/// `the_turn_protocols_reserved_bits_are_still_unallocated` fails the day one of
+/// these is taken, so whoever takes it has to read this list first.
+pub const TURN_PROTOCOL_RESERVED: u32 = 0xff00;
 
 impl Features {
     /// What this build of the client supports.
@@ -124,21 +152,25 @@ pub enum LayoutOp {
     Equalize,
 }
 
-/// What to do to a running agent.
+/// What to do to a run.
+///
+/// The two signalling rungs name a position on `artm_shell::InterruptLevel`'s
+/// ladder rather than a signal number, because which signal is right depends on
+/// what the run's shell is doing. The gentle rungs are control bytes the
+/// terminal driver delivers to the foreground process group only, which is what
+/// lets an interrupt kill a command without killing the shell it ran in.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RunAction {
-    /// Send the harness's configured `kill_signal`, usually `SIGINT`.
+    /// The first rung: `^C` to whatever the run's shell is running right now.
+    /// The shell survives, so the run can take another turn.
     Interrupt,
-    /// Escalate HUP to TERM to KILL.
+    /// Escalate to the end of the ladder. Nothing survives, including any
+    /// chance of a clean prompt, so the run is over.
     Kill,
-    /// Send text as if typed, using the harness's submit convention.
-    SendText { text: String },
-    /// Re-run with the same argv.
-    Restart,
+    /// Rename a run in the roster. The only one of the three that is not an
+    /// interrupt.
     SetLabel { label: String },
-    /// Opt a live run into reloaded harness rules.
-    ReloadRules,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -166,7 +198,6 @@ pub struct PaneSummary {
     pub size: Size,
     pub rect: artm_core::Rect,
     pub run: Option<artm_core::RunId>,
-    pub harness: Option<String>,
     pub state: Option<artm_core::TaskState>,
     pub exited: Option<i32>,
 }
@@ -229,7 +260,6 @@ pub enum ClientMsg {
         name: Option<String>,
         cwd: Option<String>,
         size: Size,
-        harness: Option<String>,
         /// Create a worktree for this branch and run the session in it.
         branch: Option<String>,
         from_ref: Option<String>,
@@ -271,13 +301,22 @@ pub enum ClientMsg {
     Subscribe(Subscription),
     Unsubscribe,
 
+    /// Start a run: a pane, a shell, and an objective for the model.
+    ///
+    /// There is no harness to name and no argv to pass through any more — artm
+    /// *is* the harness, and the provider, model and per-run ceilings come from
+    /// the resolved config's `[provider]` and `[run]` sections rather than from
+    /// the client. Per-run overrides will want new fields, and under postcard a
+    /// new field is exactly as breaking as an inserted variant, so they will
+    /// arrive as a second variant gated on a reserved bit rather than by
+    /// growing this one. See [`TURN_PROTOCOL_RESERVED`].
     SpawnRun {
         session: SessionId,
         pane: Option<PaneId>,
-        harness: String,
+        /// What the run is for. Required, because artm has to send the model
+        /// something: a run with no objective is not a run.
+        prompt: String,
         label: Option<String>,
-        prompt: Option<String>,
-        extra_args: Vec<String>,
     },
     RunControl {
         run: artm_core::RunId,
@@ -374,25 +413,69 @@ impl ClientMsg {
     ///
     /// Checked before sending, so an unnegotiated message is a clear local error
     /// rather than a decode failure at the peer.
+    ///
+    /// **This match is exhaustive and has no wildcard arm, deliberately.** A
+    /// `_ => None` arm would silently class every future message as ungated,
+    /// which is the one mistake the whole negotiation mechanism exists to
+    /// prevent — and the failure would be a mis-decode at an old peer, not an
+    /// error anybody could read. Adding a variant must break the build here.
     #[must_use]
     pub const fn required_feature(&self) -> Option<Features> {
         match self {
             Self::Subscribe(_) | Self::Unsubscribe => Some(Features::EVENTS),
             Self::Scroll { .. } | Self::RequestSnapshot { .. } => Some(Features::SCROLLBACK),
-            Self::Attach { passthrough: true, .. } => Some(Features::PASSTHROUGH),
-            _ => None,
+            // Passthrough is a field rather than its own message, so the bit is
+            // required only when the field is set. Attaching without it must
+            // work against a peer that offers nothing.
+            Self::Attach { passthrough, .. } => {
+                if *passthrough {
+                    Some(Features::PASSTHROUGH)
+                } else {
+                    None
+                }
+            }
+            Self::Hello { .. }
+            | Self::Ping { .. }
+            | Self::ListSessions
+            | Self::CreateSession { .. }
+            | Self::Detach
+            | Self::KillSession { .. }
+            | Self::KillServer
+            | Self::Input { .. }
+            | Self::Resize { .. }
+            | Self::SetLayout { .. }
+            | Self::SpawnRun { .. }
+            | Self::RunControl { .. }
+            | Self::Wait { .. } => None,
         }
     }
 }
 
 impl DaemonMsg {
+    /// The feature bit this message requires, if any.
+    ///
+    /// Exhaustive and wildcard-free for the same reason as
+    /// [`ClientMsg::required_feature`], and it matters more on this side: the
+    /// daemon is the one that would be pushing an unnegotiated message at a
+    /// client which cannot skip it.
     #[must_use]
     pub const fn required_feature(&self) -> Option<Features> {
         match self {
             Self::Events(_) => Some(Features::EVENTS),
             Self::Passthrough { .. } => Some(Features::PASSTHROUGH),
             Self::Snapshot { .. } => Some(Features::SCROLLBACK),
-            _ => None,
+            Self::HelloOk { .. }
+            | Self::HelloErr { .. }
+            | Self::Pong { .. }
+            | Self::SessionList(_)
+            | Self::Attached { .. }
+            | Self::Detached
+            | Self::FrameDelta { .. }
+            | Self::PaneTitle { .. }
+            | Self::PaneBell { .. }
+            | Self::PaneExit { .. }
+            | Self::WaitResult { .. }
+            | Self::Error { .. } => None,
         }
     }
 }

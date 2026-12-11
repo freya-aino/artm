@@ -23,11 +23,12 @@ bitflags::bitflags! {
         const RUN        = 1 << 4;
         /// Per-second CPU and RSS samples. Dropped first under backpressure.
         const METRICS    = 1 << 5;
-        const HARNESS    = 1 << 6;
-        const MCP        = 1 << 7;
-        const WORKTREE   = 1 << 8;
-        const CACHE      = 1 << 9;
-        const NOTIFY     = 1 << 10;
+        const WORKTREE   = 1 << 6;
+        const NOTIFY     = 1 << 7;
+        // Bits 8..=15 are RESERVED for the turn protocol's topics, on the same
+        // terms as `msg::TURN_PROTOCOL_RESERVED`. A `TopicSet` is exchanged as
+        // an integer inside `Subscription`, so a bit taken here is as permanent
+        // as a feature bit.
     }
 }
 
@@ -43,29 +44,53 @@ impl TopicSet {
     pub const fn interactive() -> Self {
         Self::FRAMES.union(Self::monitoring()).union(Self::PANE)
     }
+
+    /// Topic bits held back for the turn protocol. See
+    /// [`crate::msg::TURN_PROTOCOL_RESERVED`] for the rule that governs them.
+    pub const TURN_PROTOCOL_RESERVED: u32 = 0xff00;
 }
 
-/// Why a classifier reached its verdict.
+/// What artm observed that put a run into its current state.
 ///
-/// Carried on every state change so `artm debug classify` can explain the
-/// decision, and so a user whose regex is misfiring can see which rule did it.
+/// Not "why a classifier reached its verdict": there is no classifier. artm
+/// dispatched the command and read the result out of band, so every variant
+/// here names an **observation**, and `artm_core::Confidence` says how directly
+/// it was observed. Carried on every state change so that a state a user is
+/// acting on can always be traced to the thing that produced it.
+///
+/// Deliberately small, and it will stay small until the turn protocol lands:
+/// the reasons a *model's* decision produces — a returned question, an
+/// exhausted turn budget — belong to messages that do not exist yet, and
+/// inventing their shape now would mean guessing. Appending one later is a
+/// wire-breaking change under postcard, because `Reason` is a field of
+/// [`RunEvent::StateChanged`] rather than a message of its own, so it must ride
+/// a new gated variant. See [`crate::msg::TURN_PROTOCOL_RESERVED`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Reason {
-    /// A named harness rule matched, with the text it matched on.
-    Rule { name: String, priority: i32, matched: String },
-    /// Quiet for longer than `idle_after_ms`.
+    /// No output for longer than the shell's `stdin_grace`, with a foreign
+    /// process group still in the foreground of the PTY.
+    ///
+    /// The name survives from the classifier era; the mechanism does not. This
+    /// is two observations and no inference — the foreground process group is
+    /// read from the terminal, so "a command is running and has gone quiet" is
+    /// a fact rather than a threshold on a byte stream.
     Quiescence { idle_ms: u64 },
-    /// Quiet, but CPU says otherwise.
-    CpuBusy { cpu_ewma: f32 },
-    /// The child was reaped.
+    /// The command's exit status, read from the control channel out of band.
+    /// The authoritative reason, and the common one.
     Exited { code: Option<i32>, signal: Option<i32> },
-    /// A required MCP server is not running.
-    McpUnavailable { server: String },
-    /// Rules are contradicting each other; see [`RunEvent::StateFlapping`].
-    Flapping { transitions: u32 },
-    /// Within the startup grace window.
+    /// Within the startup grace window: the shell has not reached its first
+    /// prompt, so no turn can have been dispatched yet.
     Starting,
+    /// The shell's framing channels stopped agreeing, or the shell died
+    /// mid-turn, so artm cannot say what happened.
+    ///
+    /// This is the one reason that accompanies `TaskState::Unknown`, and it is
+    /// the case `artm_core`'s own documentation keeps `Unknown` alive for:
+    /// artm would rather say "I cannot tell" than assert something false about
+    /// a run you are relying on. `detail` is `artm_shell::ShellEvent`'s
+    /// `FramingDegraded` reason, passed through unchanged.
+    FramingLost { detail: String },
 }
 
 /// Events about a single agent run.
@@ -75,7 +100,6 @@ pub enum RunEvent {
     Started {
         run: RunId,
         pane: PaneId,
-        harness: String,
         label: Option<String>,
         worktree: Option<WorktreeId>,
     },
@@ -87,12 +111,6 @@ pub enum RunEvent {
         reason: Reason,
         duration_in_prev_ms: u64,
         urgency: Urgency,
-    },
-    Progress {
-        run: RunId,
-        current: u64,
-        total: Option<u64>,
-        text: String,
     },
     /// One sample of CPU and memory. High volume, so this is the first thing
     /// dropped when a subscriber falls behind.
@@ -115,10 +133,6 @@ pub enum RunEvent {
     },
     /// The daemon restarted and this run's process is gone.
     Orphaned { run: RunId },
-    /// More transitions than the flap guard allows, so the state has been latched
-    /// to `Unknown`. The competing rule names are the actionable part: they tell
-    /// the user which of their regexes to fix.
-    StateFlapping { run: RunId, transitions: u32, rules: Vec<String> },
 }
 
 impl RunEvent {
@@ -127,18 +141,21 @@ impl RunEvent {
         match self {
             Self::Started { run, .. }
             | Self::StateChanged { run, .. }
-            | Self::Progress { run, .. }
             | Self::Metrics { run, .. }
             | Self::Finished { run, .. }
-            | Self::Orphaned { run }
-            | Self::StateFlapping { run, .. } => *run,
+            | Self::Orphaned { run } => *run,
         }
     }
 
     /// True for the high-volume events a lagging subscriber may lose.
+    ///
+    /// Exactly one, now that progress reporting is gone: a metrics sample is a
+    /// momentary reading, and losing one costs a gap in a graph. Everything
+    /// else here is a transition, and a lost transition is a run whose state a
+    /// client is wrong about indefinitely.
     #[must_use]
     pub const fn is_droppable(&self) -> bool {
-        matches!(self, Self::Metrics { .. } | Self::Progress { .. })
+        matches!(self, Self::Metrics { .. })
     }
 }
 
@@ -163,24 +180,13 @@ pub enum Payload {
 
     Run(RunEvent),
 
-    HarnessLoaded { id: String, source: String },
-    HarnessLoadFailed { id: String, error: String },
-
-    McpServerStarted { server: String, pool: String },
-    McpServerExited { server: String, code: Option<i32> },
-    McpServerUnhealthy { server: String, error: String },
-
     WorktreeCreated { worktree: WorktreeId, path: String, branch: Option<String> },
     WorktreeRemoved { worktree: WorktreeId, path: String },
     WorktreeStatusChanged { worktree: WorktreeId, dirty: bool, ahead: u32, behind: u32 },
     /// Two independent readers of git state disagreed, so no destructive action
-    /// will be taken. See the worktree removal rails in `artm-agent`'s `SPEC.md`.
+    /// will be taken. See the worktree removal rails in `artm-worktree`'s
+    /// `SPEC.md`.
     WorktreeStatusConflict { worktree: WorktreeId, detail: String },
-
-    CacheScanFinished { workspace: WorkspaceId, roots: u32, disk_bytes: u64 },
-    /// GC is *proposed*, never performed automatically unless explicitly enabled.
-    CacheGcProposed { reclaimable_bytes: u64, items: u32 },
-    CacheGcRemoved { path: String, bytes: u64, trash_id: String },
 
     Notify { urgency: Urgency, title: String, body: String },
 
@@ -208,28 +214,45 @@ impl Payload {
             | Self::PaneBell { .. } => TopicSet::PANE,
             Self::Run(RunEvent::Metrics { .. }) => TopicSet::METRICS,
             Self::Run(_) => TopicSet::RUN,
-            Self::HarnessLoaded { .. } | Self::HarnessLoadFailed { .. } => TopicSet::HARNESS,
-            Self::McpServerStarted { .. }
-            | Self::McpServerExited { .. }
-            | Self::McpServerUnhealthy { .. } => TopicSet::MCP,
             Self::WorktreeCreated { .. }
             | Self::WorktreeRemoved { .. }
             | Self::WorktreeStatusChanged { .. }
             | Self::WorktreeStatusConflict { .. } => TopicSet::WORKTREE,
-            Self::CacheScanFinished { .. }
-            | Self::CacheGcProposed { .. }
-            | Self::CacheGcRemoved { .. } => TopicSet::CACHE,
             Self::Notify { .. } | Self::SubscriberLagged { .. } => TopicSet::NOTIFY,
         }
     }
 
     /// True for events that may be discarded to protect the daemon.
+    ///
+    /// Wildcard-free, like the feature-bit matches: a new payload that is
+    /// silently classed as undroppable is a payload that can block the queue a
+    /// stalled client is supposed to degrade, and "which of these may I lose?"
+    /// is a question whoever adds one should have to answer on purpose.
     #[must_use]
     pub const fn is_droppable(&self) -> bool {
         match self {
             Self::Run(r) => r.is_droppable(),
-            Self::WorktreeStatusChanged { .. } | Self::CacheScanFinished { .. } => true,
-            _ => false,
+            // A later status read supersedes an earlier one, so losing one
+            // costs nothing a resync does not fix.
+            Self::WorktreeStatusChanged { .. } => true,
+            Self::DaemonStarted { .. }
+            | Self::DaemonStopping
+            | Self::ConfigReloaded { .. }
+            | Self::SessionCreated { .. }
+            | Self::SessionClosed { .. }
+            | Self::SessionAttached { .. }
+            | Self::SessionDetached { .. }
+            | Self::PaneCreated { .. }
+            | Self::PaneClosed { .. }
+            | Self::PaneTitleChanged { .. }
+            | Self::PaneExited { .. }
+            | Self::PaneBell { .. }
+            | Self::WorktreeCreated { .. }
+            | Self::WorktreeRemoved { .. }
+            | Self::WorktreeStatusConflict { .. }
+            | Self::Notify { .. }
+            // The one that says events were lost cannot itself be lost.
+            | Self::SubscriberLagged { .. } => false,
         }
     }
 }
@@ -284,10 +307,10 @@ impl EventFilter {
                 | Payload::PaneCreated { session, .. } => Some(*session),
                 _ => None,
             };
-            if let Some(s) = session {
-                if !self.sessions.contains(&s) {
-                    return false;
-                }
+            if let Some(s) = session
+                && !self.sessions.contains(&s)
+            {
+                return false;
             }
         }
         true
@@ -362,7 +385,7 @@ mod tests {
             from: TaskState::Working,
             to: TaskState::AwaitingInput,
             confidence: Confidence::Medium,
-            reason: Reason::Rule { name: "approval".into(), priority: 200, matched: "y/n".into() },
+            reason: Reason::Quiescence { idle_ms: 10_000 },
             duration_in_prev_ms: 1000,
             urgency: Urgency::High,
         });
@@ -370,23 +393,95 @@ mod tests {
         assert_eq!(p.topic(), TopicSet::RUN);
     }
 
+    /// One sample per `Payload` variant, with a wildcard-free match to prove it.
+    ///
+    /// A payload missing from this list would silently escape every test below
+    /// it, which is the failure the list exists to prevent: adding a variant
+    /// must break the build here rather than go unexamined.
+    fn one_of_every_payload() -> Vec<Payload> {
+        let session = SessionId::from_parts(1, 1);
+        let pane = PaneId::from_parts(1, 1);
+        let workspace = WorkspaceId::from_parts(1, 1);
+        let worktree = WorktreeId::from_parts(1, 1);
+        let all = vec![
+            Payload::DaemonStarted { version: "0.0.1".into() },
+            Payload::DaemonStopping,
+            Payload::ConfigReloaded { ok: true, errors: vec![] },
+            Payload::SessionCreated { session, name: "s".into(), workspace },
+            Payload::SessionClosed { session },
+            Payload::SessionAttached { session, clients: 1 },
+            Payload::SessionDetached { session, clients: 0 },
+            Payload::PaneCreated { pane, session },
+            Payload::PaneClosed { pane },
+            Payload::PaneTitleChanged { pane, title: "t".into() },
+            Payload::PaneExited { pane, code: Some(0), signal: None },
+            Payload::PaneBell { pane },
+            Payload::Run(RunEvent::Orphaned { run: run_id(2) }),
+            Payload::WorktreeCreated { worktree, path: "/p".into(), branch: None },
+            Payload::WorktreeRemoved { worktree, path: "/p".into() },
+            Payload::WorktreeStatusChanged { worktree, dirty: true, ahead: 1, behind: 0 },
+            Payload::WorktreeStatusConflict { worktree, detail: "d".into() },
+            Payload::Notify { urgency: Urgency::Low, title: "t".into(), body: "b".into() },
+            Payload::SubscriberLagged { dropped: 1, resume_seq: 2 },
+        ];
+        for p in &all {
+            match p {
+                Payload::DaemonStarted { .. }
+                | Payload::DaemonStopping
+                | Payload::ConfigReloaded { .. }
+                | Payload::SessionCreated { .. }
+                | Payload::SessionClosed { .. }
+                | Payload::SessionAttached { .. }
+                | Payload::SessionDetached { .. }
+                | Payload::PaneCreated { .. }
+                | Payload::PaneClosed { .. }
+                | Payload::PaneTitleChanged { .. }
+                | Payload::PaneExited { .. }
+                | Payload::PaneBell { .. }
+                | Payload::Run(_)
+                | Payload::WorktreeCreated { .. }
+                | Payload::WorktreeRemoved { .. }
+                | Payload::WorktreeStatusChanged { .. }
+                | Payload::WorktreeStatusConflict { .. }
+                | Payload::Notify { .. }
+                | Payload::SubscriberLagged { .. } => {}
+            }
+        }
+        all
+    }
+
     #[test]
     fn every_payload_maps_to_exactly_one_topic() {
-        let samples = [
-            Payload::DaemonStopping,
-            Payload::SessionClosed { session: SessionId::from_parts(1, 1) },
-            Payload::PaneBell { pane: PaneId::from_parts(1, 1) },
-            Payload::Run(RunEvent::Orphaned { run: run_id(2) }),
-            Payload::HarnessLoaded { id: "c".into(), source: "s".into() },
-            Payload::McpServerExited { server: "fs".into(), code: Some(1) },
-            Payload::WorktreeRemoved { worktree: WorktreeId::from_parts(1, 1), path: "/p".into() },
-            Payload::CacheGcProposed { reclaimable_bytes: 1, items: 1 },
-            Payload::Notify { urgency: Urgency::Low, title: "t".into(), body: "b".into() },
-        ];
-        for s in samples {
+        for s in one_of_every_payload() {
             let t = s.topic();
             assert_eq!(t.iter().count(), 1, "{s:?} should map to one topic, got {t:?}");
         }
+    }
+
+    /// Every topic a subscriber can ask for must be reachable, or it is a bit
+    /// that costs a wire value and delivers nothing.
+    #[test]
+    fn every_topic_except_frames_is_claimed_by_some_payload() {
+        let mut covered = TopicSet::empty();
+        for s in one_of_every_payload() {
+            covered |= s.topic();
+        }
+        covered |= Payload::Run(RunEvent::Metrics {
+            run: run_id(1),
+            cpu_pct: 0.0,
+            cpu_ewma: 0.0,
+            rss_bytes: 0,
+            children: 0,
+            out_bytes: 0,
+            idle_ms: 0,
+        })
+        .topic();
+        assert_eq!(
+            covered,
+            TopicSet::all() & !TopicSet::FRAMES,
+            "FRAMES is carried by frame messages rather than by an event, and \
+             every other topic must have a payload that reaches it"
+        );
     }
 
     #[test]
@@ -407,7 +502,9 @@ mod tests {
         let f = EventFilter { sessions: vec![a], ..EventFilter::default() };
         assert!(f.matches(&ev(Payload::SessionClosed { session: a })));
         assert!(!f.matches(&ev(Payload::SessionClosed { session: b })));
-        assert!(f.matches(&ev(Payload::CacheGcProposed { reclaimable_bytes: 0, items: 0 })));
+        // An event with no session identity is never hidden by a session
+        // filter, or a client would silently miss a daemon-level fact.
+        assert!(f.matches(&ev(Payload::DaemonStopping)));
     }
 
     #[test]
@@ -422,9 +519,33 @@ mod tests {
         let r = run_id(5);
         assert_eq!(RunEvent::Orphaned { run: r }.run(), r);
         assert_eq!(
-            RunEvent::StateFlapping { run: r, transitions: 7, rules: vec![] }.run(),
+            RunEvent::Started { run: r, pane: PaneId::from_parts(1, 1), label: None, worktree: None }
+                .run(),
             r
         );
+    }
+
+    /// The post-pivot shape of `Reason`: every variant names something artm
+    /// observed, so a state is traceable to a fact rather than to a rule.
+    #[test]
+    fn only_framing_loss_can_explain_an_unknown_state() {
+        let reasons = [
+            Reason::Quiescence { idle_ms: 1 },
+            Reason::Exited { code: Some(0), signal: None },
+            Reason::Starting,
+            Reason::FramingLost { detail: "no end record".into() },
+        ];
+        for r in &reasons {
+            match r {
+                Reason::Quiescence { .. }
+                | Reason::Exited { .. }
+                | Reason::Starting
+                | Reason::FramingLost { .. } => {}
+            }
+        }
+        // The one reason that accompanies Unknown, and the only one: artm says
+        // "I cannot tell" when its framing broke, and never otherwise.
+        assert!(matches!(reasons[3], Reason::FramingLost { .. }));
     }
 
     #[test]

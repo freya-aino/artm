@@ -80,15 +80,14 @@ for the second.
 | `artm-term` | Client terminal: raw mode, input, compositing, ANSI | [SPEC](crates/artm-term/SPEC.md) |
 | `artmd` | The daemon binary | [SPEC](crates/artmd/SPEC.md) |
 | `artm` | The client binary and CLI | [SPEC](crates/artm/SPEC.md) |
-| `artm-tests` | Cross-crate integration tests; no public API | *owed* |
+| `artm-tests` | Cross-crate integration tests; no public API | [SPEC](crates/artm-tests/SPEC.md) |
 
-One of the sixteen crates still falls short of this project's own documentation
-convention, which is listed as a gate below rather than tolerated quietly:
-`artm-tests` carries a `README.md` and no `SPEC.md`.
-`artm-run` was the worse case — neither document, and three ADRs cited from its
-source (0027, 0028, 0029) that existed nowhere — and it now carries both, with
-those three ADRs written from what the code does rather than from what it was
-once meant to do. The sentence above about placeholder modules is stale in the
+**Every crate now carries both documents**, which this section has recorded as a
+failing gate since it was written. The last two were `artm-run` — neither
+document, and three ADRs cited from its source (0027, 0028, 0029) that existed
+nowhere, now written from what the code does rather than from what it was once
+meant to do — and `artm-tests`, whose SPEC is about what may be *put* in it,
+since it has no behaviour of its own. The sentence above about placeholder modules is stale in the
 same direction: `artm-provider` and `artm-run` are both implemented, and
 `artm-run`'s turn loop grew its first tests when `artm-agent` needed a turn to
 report what it had done.
@@ -287,7 +286,7 @@ quietly inflate a count.
 | Docs | `RUSTDOCFLAGS=-D warnings cargo doc --workspace --no-deps --locked` | **Fails, 2** unresolved intra-doc links: `crates/artm-worktree/src/lib.rs:6` (`[`Origin`]`, wants `worktree::Origin`) and `crates/artm-shell/src/capture.rs:125` (`[`Self::feed`]`, no such method) |
 | Markdown links | `python3 scripts/check-md-links.py` — every relative link and anchor resolves | **Passes**: 301 relative links across 37 files, 162 of them anchored. It has been green since `artm-provider` and `artm-run` grew the SPECs the last broken links pointed at |
 | Licences | `scripts/check-licences.sh` | **Passes**: both texts present, all 15 manifests agree |
-| Component docs | Every crate carries both a `SPEC.md` and a `README.md` | **Fails, 1 crate** — and this gate is still **not implemented** in CI. artm-tests has a README and no SPEC; artm-run had neither and now has both |
+| Component docs | Every crate carries both a `SPEC.md` and a `README.md` | **Passes, all sixteen** — for the first time since this table was written. Still **not implemented** in CI, which is now worth doing precisely because it is green: a gate that is green when it lands is a gate that stays green |
 
 **There is deliberately no `libc` gate**, and the row that used to assert one has
 been deleted rather than marked failing. `libc 0.2.191` is a normal dependency by

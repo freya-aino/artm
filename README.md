@@ -296,16 +296,16 @@ locking anywhere in `artmd`, and every crate below it owns its state behind
    `Daemon::handle` means resuming on a possibly half-updated `Registry`.
 6. **No hook has ever fired.** `artm-config` parses, validates and trust-gates
    `HookSpec`, `artm-run` has the executor, and the daemon calls neither.
-7. **No worktree is created for a session.** `CreateSession` carries `branch`
-   and `from_ref`, `artm-worktree` is complete including the real `git` backend,
-   and nothing joins them: the daemon refuses those two fields and says to pass
-   the worktree's path as `cwd`.
-8. **`artm-tests` has no `SPEC.md`**, which breaks this
-   project's own documentation convention and is recorded as such in
-   [SPEC.md](SPEC.md#open-decisions-at-workspace-level). `artm-run` was the
-   worse case — neither document, and three ADRs cited from its source that
-   existed nowhere — and it now carries
-   [both](crates/artm-run/SPEC.md).
+7. **No worktree is created for a *session*.** One is created for an agent —
+   `SpawnHarness` makes it, or `artm-agent` makes its own — but
+   `CreateSession`'s `branch` and `from_ref` are still refused, with a sentence
+   saying to pass the worktree's path as `cwd`. The two paths want joining, and
+   the question that blocks it is whose worktree a session's is when the agents
+   in it have their own.
+8. **No worktree has ever been removed.** Creating one is wired — `artmd` makes
+   one when it spawns a harness, `artm-agent` makes its own — and the removal
+   rails that would refuse a dirty or unpushed tree have never refused a real
+   one. The rails are `artm-worktree`'s and tested; the caller is missing.
 9. **artm-term is not wired to the wire.** It declares `artm-proto` and uses
    nothing from it; the client mirrors and the daemon diffs. That is a question
    of which crate should own the job rather than a missing capability.

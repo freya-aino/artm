@@ -87,11 +87,17 @@ fn run(args: &Args) -> Result<()> {
     let supervisor = Box::new(artm_pty::LinuxPtySupervisor::new());
     let state_dir = paths.state.clone();
     let (update_tx, update_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (deferred_tx, deferred_rx) = tokio::sync::mpsc::unbounded_channel();
     let shared = std::rc::Rc::new(loaded);
     let launcher: Box<dyn runs::Launcher> = if args.no_runs {
         Box::new(runs::RefusingLauncher)
     } else {
-        Box::new(artmd::RealLauncher::new(std::rc::Rc::clone(&shared), update_tx, &state_dir))
+        Box::new(artmd::RealLauncher::new(
+            std::rc::Rc::clone(&shared),
+            update_tx,
+            deferred_tx,
+            &state_dir,
+        ))
     };
     let mut daemon = Daemon::new((*shared).clone(), supervisor, launcher, now);
 
@@ -114,6 +120,7 @@ fn run(args: &Args) -> Result<()> {
             loader,
         },
         update_rx,
+        deferred_rx,
     )
 }
 

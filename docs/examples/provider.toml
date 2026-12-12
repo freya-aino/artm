@@ -9,6 +9,13 @@
 # `crates/artm-config/SPEC.md`.
 
 [provider]
+# `anthropic` and nothing else: it is the only kind with a backend behind it,
+# and the other two are refused at load rather than accepted and ignored. To
+# reach another model today, put a gateway that speaks the Anthropic Messages
+# API in front of it and point `base_url` at the gateway.
+#
+# `artm provider check` reports everything in this section as the daemon
+# resolves it, and `--probe` makes one free request to prove it.
 kind = "anthropic"
 # claude-opus-5-5, claude-sonnet-5-5, claude-haiku-5-5, claude-fable-5-2.
 # Sonnet is the default: the turn loop makes a provider call per command.
@@ -21,6 +28,10 @@ effort = "high"
 # Where the credential is *read from*. There is deliberately no way to write the
 # secret itself in a config file — no variant of this table holds a value — so
 # "the key is in this file" is unrepresentable rather than discouraged.
+#
+# Changing `kind` replaces this whole table rather than merging into the layer
+# below, so the two alternatives below work as written: the `var` of the default
+# does not come along and collide with a `path`. See `crates/artm-config/SPEC.md`.
 [provider.credential]
 kind = "env"
 var = "ANTHROPIC_API_KEY"

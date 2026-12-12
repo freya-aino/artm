@@ -101,6 +101,38 @@ broken (or disconnect that one client), and leave everything else running.
 - Publish the event stream with resumable sequence numbers, so a monitoring
   client can reconnect without replaying the world.
 
+## Session geometry
+
+A session has **one** size, and the daemon owns it. An `Attach` or a `Resize`
+from any attached client replaces it: the session's layout is rebuilt at that
+size, every pane's grid and pty is resized to match, the epoch is bumped so
+deltas computed for the old geometry are discarded rather than applied, and
+every attached client is sent the new layout and fresh snapshots. The size a
+client sends is its *shell pane's* and not its terminal's, because the
+three-pane layout is the client's own and the daemon knows nothing about it.
+
+This is the "last client to resize wins" rule, stated because its consequences
+are easy to meet and hard to guess at:
+
+- Two clients of different sizes do not converge on a compromise and do not
+  fight either. Each sends a size only when its own terminal changes, so the
+  most recent one governs and the other sees a session that does not fit its
+  column. tmux's alternative — the smallest attached client wins, with the
+  others letterboxed — is a different policy, not a bug fix, and choosing it
+  belongs to this crate's own pass rather than to a client-side change.
+- A client whose terminal *is* a pane of the session it resizes has closed a
+  feedback loop: the size it measures next is the one it just sent, divided by
+  three. The session collapses in two rounds and sticks there. The daemon cannot
+  detect this — it has no idea which pane a client is running inside — so the
+  refusal lives in the client, keyed on the `ARTM_SESSION` the daemon exports.
+  See [artm's SPEC](../artm/SPEC.md#nesting).
+
+Every pane is told the session it belongs to through `ARTM_SESSION`
+(`artm_proto::SESSION_ENV`), carrying the session's **name**. That is a contract
+with the client and not a convenience: a daemon that exported the id, another
+variable, or nothing at all would silently turn the nesting refusal off, and the
+symptom would not be an error but a terminal nobody can type into.
+
 ## The frame tick
 
 At most one frame per client per tick, 60 Hz-ish. Per tick:

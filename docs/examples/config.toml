@@ -19,7 +19,16 @@ log_level = "info"
 [ui]
 scrollback_lines = 100_000
 status_right = "{runs} {worktree}{dirty} {time:%H:%M}"
-# A TUI inside a pane needs the mouse more than artm does.
+# What the mouse is for. `passthrough` is the default and now means what it
+# says: tracking is enabled on the real terminal only while the program in the
+# pane has asked for it, and the reports reach that program byte for byte. At a
+# shell prompt nothing asks, so the mouse stays your terminal's -- which is
+# where click-drag selection and copy-on-select live.
+#
+#   off          artm never claims the mouse, whatever a pane's child wants.
+#   passthrough  the child's own modes, re-emitted to the real terminal.
+#   artm         artm takes click and drag for itself (focus, and selection
+#                once the client can draw one).
 mouse = "passthrough"
 
 [defaults]

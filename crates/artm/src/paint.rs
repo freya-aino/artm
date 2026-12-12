@@ -15,14 +15,24 @@
 //!   [`PaneMirror::is_primed`](crate::mirror::PaneMirror::is_primed) exists.
 //! - **The locally composed panes go through a local `Grid`.** The roster and
 //!   the turn pane are text, and the natural thing would be to write them
-//!   straight into the compositor's back buffer. artm-term does not expose one:
-//!   its buffers are read-only from outside and `Chrome::overlays` writes at
-//!   column zero, which is no use to a pane that starts at column 24. So each
-//!   text pane owns a `Grid` of its own rect's size and is rendered by feeding
-//!   that grid cursor-addressing sequences — the same path the daemon's panes
-//!   take. It costs a terminal emulator per text pane, which is more than this
-//!   needs; the alternative was a change to a crate this group does not own.
-//!   The seam that would remove it is noted in `README.md`.
+//!   straight into the compositor's back buffer. So each text pane owns a
+//!   `Grid` of its own rect's size and is rendered by feeding that grid
+//!   cursor-addressing sequences — the same path the daemon's panes take. It
+//!   costs a terminal emulator per text pane, which is more than this needs.
+//!   The seam that would remove it now exists: `Compositor::patch` writes a
+//!   caller's own cells into a rect, which is what this module asked for and
+//!   did not have. Moving the two text panes over to it is a separate change
+//!   with its own risk — the titles carry SGR, the lines are sanitized and
+//!   clipped on the way through the emulator — and it is not what the mouse
+//!   needed, so it is still here and still named.
+//! - **A highlight is a restyle, not a redraw.** A selection has to be visible
+//!   over whatever the program in the pane chose to look like, so
+//!   `Compositor::restyle` flips `REVERSE` on the cells already composed rather
+//!   than writing new ones. The glyphs and the colours survive, which is what
+//!   makes a highlight over coloured `ls` output readable instead of a block of
+//!   one colour. The regions arrive in the pane's own coordinates and are
+//!   clipped to it here, by `clip_into`, so a drag past the pane's edge
+//!   cannot restyle its neighbour.
 //! - **Text from a label is sanitized before it is fed.** A run's label comes
 //!   from a model or a user, and a label containing `\x1b[2J` must not be able
 //!   to drive the local emulator. Control bytes are stripped rather than
@@ -141,6 +151,10 @@ impl Painter {
     /// Returns the ops presented, which is empty when nothing changed. A caller
     /// that wants to know whether it drew anything checks `is_empty()` rather
     /// than counting backend writes.
+    /// `highlight` is regions to draw in reverse video, each a rect in its
+    /// pane's *own* coordinate space — so a caller with a selection does not
+    /// have to know where the pane ended up, and a rect that hangs off the pane
+    /// is clipped here rather than smeared across the pane beside it.
     pub fn paint<B: RenderBackend>(
         &mut self,
         backend: &mut B,
@@ -148,6 +162,7 @@ impl Painter {
         content: &[(PaneRole, PaneContent<'_>)],
         status: &str,
         cursor: Option<(PaneRole, Pos, CursorShape, bool)>,
+        highlight: &[(PaneRole, Rect)],
     ) -> Result<Vec<RenderOp>> {
         let (_, status_row) = Workbench::split_status(self.size)?;
         let rects = bench.rects(self.size)?;
@@ -181,6 +196,17 @@ impl Painter {
             chrome.overlays.push((status_row, sanitize(status), plain()));
         }
         self.compositor.compose(&grids, &chrome);
+
+        // After the panes and before the diff, which is the contract
+        // `Compositor::restyle` states: `compose` cleared the buffer these are
+        // applied to and `diff` is about to adopt it.
+        for (role, local) in highlight {
+            if let Some((_, rect)) = rects.iter().find(|(r, _)| r == role)
+                && let Some(area) = clip_into(*rect, *local)
+            {
+                self.compositor.restyle(area, artm_term::Restyle::reverse());
+            }
+        }
 
         if let Some((role, pos, shape, visible)) = cursor
             && let Some((_, rect)) = rects.iter().find(|(r, _)| *r == role)
@@ -238,6 +264,22 @@ impl Painter {
         }
         grid.feed(out.as_bytes());
     }
+}
+
+/// A rect given in a pane's coordinates, placed on the screen and clipped to
+/// that pane.
+///
+/// `None` when nothing of it is inside, which is the honest answer for a
+/// highlight whose pane has since shrunk out from under it. Clipping rather
+/// than refusing the whole rect is what lets a selection dragged past the
+/// pane's last row highlight everything up to that row.
+fn clip_into(pane: Rect, local: Rect) -> Option<Rect> {
+    if pane.is_empty() || local.is_empty() || local.x >= pane.w || local.y >= pane.h {
+        return None;
+    }
+    let w = local.w.min(pane.w - local.x);
+    let h = local.h.min(pane.h - local.y);
+    Some(Rect::new(pane.x.saturating_add(local.x), pane.y.saturating_add(local.y), w, h))
 }
 
 /// Assemble the three panes' content from the client's state.
@@ -336,7 +378,7 @@ mod tests {
 
         // First frame: everything is new, so it repaints.
         let panes = compose_panes(&bench, &mirror, &roster, &[], shell_size);
-        let ops = painter.paint(&mut backend, &bench, &panes, "status", None).unwrap();
+        let ops = painter.paint(&mut backend, &bench, &panes, "status", None, &[]).unwrap();
         assert!(!ops.is_empty(), "the first frame must draw");
         assert!(matches!(ops[0], RenderOp::ClearScreen), "a first frame is a full repaint");
         assert_eq!(backend.frames, 1);
@@ -348,7 +390,7 @@ mod tests {
         assert_eq!(verdicts[0].1, crate::Applied::Ok);
 
         let panes = compose_panes(&bench, &mirror, &roster, &[], shell_size);
-        let ops = painter.paint(&mut backend, &bench, &panes, "status", None).unwrap();
+        let ops = painter.paint(&mut backend, &bench, &panes, "status", None, &[]).unwrap();
         assert!(!ops.is_empty(), "a delta that changed the grid must change the screen");
         assert_eq!(backend.frames, 2);
 
@@ -376,11 +418,11 @@ mod tests {
         let mut backend = NullBackend::with_caps(SCREEN, caps());
         let roster = Roster::new();
         let panes = compose_panes(&bench, &mirror, &roster, &[], shell_size);
-        painter.paint(&mut backend, &bench, &panes, "s", None).unwrap();
+        painter.paint(&mut backend, &bench, &panes, "s", None, &[]).unwrap();
         let after_first = backend.frames;
 
         let panes = compose_panes(&bench, &mirror, &roster, &[], shell_size);
-        let ops = painter.paint(&mut backend, &bench, &panes, "s", None).unwrap();
+        let ops = painter.paint(&mut backend, &bench, &panes, "s", None, &[]).unwrap();
         assert!(ops.is_empty(), "an idle tick must produce no ops: {ops:?}");
         assert_eq!(backend.frames, after_first, "an idle tick must not even start a frame");
     }
@@ -412,7 +454,7 @@ mod tests {
 
         let mut painter = Painter::new(SCREEN, caps());
         let mut backend = NullBackend::with_caps(SCREEN, caps());
-        painter.paint(&mut backend, &bench, &panes, "", None).unwrap();
+        painter.paint(&mut backend, &bench, &panes, "", None, &[]).unwrap();
         let shell_rect = bench.rect_of(SCREEN, PaneRole::Shell).unwrap();
         assert!(
             (0..shell_rect.h).all(|r| !painter.row_text(r).contains("old contents")),
@@ -462,7 +504,7 @@ mod tests {
         let mut painter = Painter::new(SCREEN, caps());
         let mut backend = NullBackend::with_caps(SCREEN, caps());
         let panes = compose_panes(&bench, &mirror, &Roster::new(), &[], shell_size);
-        painter.paint(&mut backend, &bench, &panes, "INSERT  waiting on you", None).unwrap();
+        painter.paint(&mut backend, &bench, &panes, "INSERT  waiting on you", None, &[]).unwrap();
 
         let (_, status_row) = Workbench::split_status(SCREEN).unwrap();
         assert_eq!(painter.row_text(status_row), "INSERT  waiting on you");
@@ -509,7 +551,7 @@ mod tests {
         let empty = Mirror::new();
         let panes =
             compose_panes(&bench, &empty, &roster, &[], Size::new(roster_rect.w, roster_rect.h));
-        painter.paint(&mut backend, &bench, &panes, "", None).unwrap();
+        painter.paint(&mut backend, &bench, &panes, "", None, &[]).unwrap();
 
         assert_eq!(pane_row(&painter, roster_rect, 0), "runs", "the roster header");
         let found =
@@ -536,6 +578,7 @@ mod tests {
                 &panes,
                 "",
                 Some((PaneRole::Shell, Pos::new(2, 0), CursorShape::Bar, true)),
+                &[],
             )
             .unwrap();
 
@@ -563,14 +606,14 @@ mod tests {
         let mut backend = NullBackend::with_caps(SCREEN, caps());
         let empty = Mirror::new();
         let panes = compose_panes(&bench, &empty, &Roster::new(), &[], Size::new(60, 20));
-        painter.paint(&mut backend, &bench, &panes, "", None).unwrap();
+        painter.paint(&mut backend, &bench, &panes, "", None, &[]).unwrap();
 
         painter.resize(Size::new(100, 30));
         backend.resize(Size::new(100, 30));
         assert_eq!(painter.size(), Size::new(100, 30));
         let empty = Mirror::new();
         let panes = compose_panes(&bench, &empty, &Roster::new(), &[], Size::new(50, 20));
-        let ops = painter.paint(&mut backend, &bench, &panes, "", None).unwrap();
+        let ops = painter.paint(&mut backend, &bench, &panes, "", None, &[]).unwrap();
         assert!(
             ops.iter().any(|o| matches!(o, RenderOp::ClearScreen)),
             "a resize must repaint rather than diff against a differently shaped screen"
@@ -582,7 +625,7 @@ mod tests {
         let bench = Workbench::new();
         let mut painter = Painter::new(Size::new(30, 10), caps());
         let mut backend = NullBackend::with_caps(Size::new(30, 10), caps());
-        let err = painter.paint(&mut backend, &bench, &[], "", None).unwrap_err();
+        let err = painter.paint(&mut backend, &bench, &[], "", None, &[]).unwrap_err();
         assert!(matches!(err, artm_core::Error::Unsupported(_)), "{err:?}");
         assert_eq!(backend.frames, 0, "nothing may be drawn on a screen that cannot hold it");
     }
@@ -598,12 +641,12 @@ mod tests {
         let mut backend = NullBackend::with_caps(SCREEN, sync);
         let empty = Mirror::new();
         let panes = compose_panes(&bench, &empty, &Roster::new(), &[], Size::new(60, 20));
-        let ops = painter.paint(&mut backend, &bench, &panes, "x", None).unwrap();
+        let ops = painter.paint(&mut backend, &bench, &panes, "x", None, &[]).unwrap();
         assert!(matches!(ops.first(), Some(RenderOp::SyncBegin)), "{:?}", ops.first());
         assert!(matches!(ops.last(), Some(RenderOp::SyncEnd)), "{:?}", ops.last());
 
         let mut painter = Painter::new(SCREEN, caps());
-        let ops = painter.paint(&mut backend, &bench, &panes, "x", None).unwrap();
+        let ops = painter.paint(&mut backend, &bench, &panes, "x", None, &[]).unwrap();
         assert!(!ops.iter().any(|o| matches!(o, RenderOp::SyncBegin)));
     }
 
@@ -624,7 +667,7 @@ mod tests {
         let mut painter = Painter::new(SCREEN, caps());
         let mut backend = NullBackend::with_caps(SCREEN, caps());
         let panes = compose_panes(&bench, &mirror, &Roster::new(), &[], oversized);
-        painter.paint(&mut backend, &bench, &panes, "", None).unwrap();
+        painter.paint(&mut backend, &bench, &panes, "", None, &[]).unwrap();
 
         let turn_rect = bench.rect_of(SCREEN, PaneRole::Turn).unwrap();
         let turn = pane_row(&painter, turn_rect, 0);
@@ -648,12 +691,153 @@ mod tests {
         let turn = vec!["cargo test -p artm".to_owned(), "running 12s".to_owned()];
         let empty = Mirror::new();
         let panes = compose_panes(&bench, &empty, &Roster::new(), &turn, Size::new(60, 20));
-        painter.paint(&mut backend, &bench, &panes, "", None).unwrap();
+        painter.paint(&mut backend, &bench, &panes, "", None, &[]).unwrap();
 
         let rect = bench.rect_of(SCREEN, PaneRole::Turn).unwrap();
         let first = pane_row(&painter, rect, 1);
         let second = pane_row(&painter, rect, 2);
         assert!(first.starts_with("cargo test"), "{first:?}");
         assert!(second.starts_with("running 12s"), "{second:?}");
+    }
+
+    // --------------------------------------------------------- the highlight
+
+    /// A selection with no visible highlight is worse than no selection at
+    /// all, so this is the property the whole feature stands on: the cells the
+    /// caller named come out in reverse video, keeping their glyphs.
+    #[test]
+    fn a_highlighted_region_is_drawn_in_reverse_video_over_the_panes_own_text() {
+        let mut bench = Workbench::new();
+        bench.bind_shell(pane(1));
+        let shell_size = bench.shell_size(SCREEN).unwrap();
+        let daemon = producer(shell_size, b"cargo test -p artm");
+        let mut mirror = Mirror::new();
+        mirror.apply_snapshot(pane(1), &daemon.snapshot(Region::viewport(shell_size))).unwrap();
+
+        let mut painter = Painter::new(SCREEN, caps());
+        let mut backend = NullBackend::with_caps(SCREEN, caps());
+        let panes = compose_panes(&bench, &mirror, &Roster::new(), &[], shell_size);
+        painter
+            .paint(
+                &mut backend,
+                &bench,
+                &panes,
+                "",
+                None,
+                &[(PaneRole::Shell, Rect::new(0, 0, 5, 1))],
+            )
+            .unwrap();
+
+        let rect = bench.rect_of(SCREEN, PaneRole::Shell).unwrap();
+        let cell = painter.screen().get(rect.x, rect.y).expect("a cell inside the shell pane");
+        assert_eq!(cell.text.as_char(), Some('c'), "the glyph must survive the highlight");
+        assert!(
+            cell.attrs.contains(artm_grid::Attrs::REVERSE),
+            "an invisible selection is worse than none: {cell:?}"
+        );
+        assert!(
+            !painter
+                .screen()
+                .get(rect.x + 5, rect.y)
+                .unwrap()
+                .attrs
+                .contains(artm_grid::Attrs::REVERSE),
+            "and it must stop where the caller said"
+        );
+    }
+
+    /// The rect is in the pane's coordinates, which is the whole reason a
+    /// caller with a selection does not need to know the layout. A highlight
+    /// at the pane's origin must not land at the screen's.
+    #[test]
+    fn a_highlight_is_placed_in_the_panes_coordinates_and_not_the_screens() {
+        let mut bench = Workbench::new();
+        bench.bind_shell(pane(1));
+        let shell_size = bench.shell_size(SCREEN).unwrap();
+        let daemon = producer(shell_size, b"x");
+        let mut mirror = Mirror::new();
+        mirror.apply_snapshot(pane(1), &daemon.snapshot(Region::viewport(shell_size))).unwrap();
+
+        let mut painter = Painter::new(SCREEN, caps());
+        let mut backend = NullBackend::with_caps(SCREEN, caps());
+        let panes = compose_panes(&bench, &mirror, &Roster::new(), &[], shell_size);
+        painter
+            .paint(
+                &mut backend,
+                &bench,
+                &panes,
+                "",
+                None,
+                &[(PaneRole::Shell, Rect::new(0, 0, 1, 1))],
+            )
+            .unwrap();
+
+        let rect = bench.rect_of(SCREEN, PaneRole::Shell).unwrap();
+        assert!(rect.x > 0, "the shell pane does not start at column zero");
+        assert!(painter.screen().get(rect.x, 0).unwrap().attrs.contains(artm_grid::Attrs::REVERSE));
+        assert!(
+            !painter.screen().get(0, 0).unwrap().attrs.contains(artm_grid::Attrs::REVERSE),
+            "the roster pane is not where the shell's selection goes"
+        );
+    }
+
+    /// A drag runs past the pane's edge every time the user's hand does. The
+    /// highlight must stop at the pane rather than reaching into its
+    /// neighbour, which is the one way this could corrupt an unrelated pane.
+    #[test]
+    fn a_highlight_larger_than_its_pane_is_clipped_rather_than_bleeding_sideways() {
+        let mut bench = Workbench::new();
+        bench.bind_shell(pane(1));
+        let shell_size = bench.shell_size(SCREEN).unwrap();
+        let daemon = producer(shell_size, b"content");
+        let mut mirror = Mirror::new();
+        mirror.apply_snapshot(pane(1), &daemon.snapshot(Region::viewport(shell_size))).unwrap();
+
+        let mut painter = Painter::new(SCREEN, caps());
+        let mut backend = NullBackend::with_caps(SCREEN, caps());
+        let panes = compose_panes(&bench, &mirror, &Roster::new(), &[], shell_size);
+        painter
+            .paint(
+                &mut backend,
+                &bench,
+                &panes,
+                "",
+                None,
+                &[(PaneRole::Shell, Rect::new(0, 0, 999, 999))],
+            )
+            .unwrap();
+
+        let shell = bench.rect_of(SCREEN, PaneRole::Shell).unwrap();
+        let turn = bench.rect_of(SCREEN, PaneRole::Turn).unwrap();
+        assert!(
+            !painter
+                .screen()
+                .get(turn.x, turn.y)
+                .unwrap()
+                .attrs
+                .contains(artm_grid::Attrs::REVERSE),
+            "the turn pane must be untouched"
+        );
+        let (_, status_row) = Workbench::split_status(SCREEN).unwrap();
+        assert!(
+            !painter
+                .screen()
+                .get(shell.x, status_row)
+                .unwrap()
+                .attrs
+                .contains(artm_grid::Attrs::REVERSE),
+            "and so must the status row, which is outside every pane's rect"
+        );
+    }
+
+    /// The unit underneath, in the two cases the arithmetic can get wrong.
+    #[test]
+    fn a_rect_wholly_outside_its_pane_is_dropped_rather_than_clamped_to_its_edge() {
+        let pane = Rect::new(10, 2, 8, 4);
+        assert_eq!(clip_into(pane, Rect::new(0, 0, 2, 2)), Some(Rect::new(10, 2, 2, 2)));
+        assert_eq!(clip_into(pane, Rect::new(6, 3, 10, 10)), Some(Rect::new(16, 5, 2, 1)));
+        assert_eq!(clip_into(pane, Rect::new(8, 0, 1, 1)), None, "past the right edge");
+        assert_eq!(clip_into(pane, Rect::new(0, 4, 1, 1)), None, "past the bottom edge");
+        assert_eq!(clip_into(pane, Rect::new(0, 0, 0, 0)), None);
     }
 }

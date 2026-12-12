@@ -85,8 +85,17 @@ impl Output {
     ///
     /// A duplicate rather than fd 1 itself, so dropping this does not close the
     /// descriptor the rest of the process — or a parent shell — is still using.
+    ///
+    /// **Close-on-exec, and that is load-bearing.** `dup` does not set it, and
+    /// this duplicate is whatever fd 1 is — a terminal, or the write end of a
+    /// shell's pipe. The client spawns `artmd` when `daemon.autostart` says to,
+    /// and a daemon that inherited this descriptor would hold that pipe open
+    /// for as long as it lives: `artm new | cat` printed its line and then hung
+    /// forever, because `cat` was waiting for an end-of-file that a daemon on
+    /// the other side of the pipe was never going to give it. It is also how a
+    /// daemon ends up holding a handle to the terminal a client is drawing on.
     pub fn standard() -> Result<Self> {
-        let fd = rustix::io::dup(rustix::stdio::stdout())
+        let fd = rustix::io::fcntl_dupfd_cloexec(rustix::stdio::stdout(), 0)
             .map_err(|e| Error::Io(std::io::Error::from(e)))?;
         Ok(Self { sink: Box::new(std::fs::File::from(fd)), buffered: false })
     }

@@ -195,7 +195,7 @@ impl LeaseView {
     pub const fn describe(self) -> &'static str {
         match self {
             Self::Unknown => "lease unknown — artm will not type blind",
-            Self::Nobody => "idle — press i to take the shell",
+            Self::Nobody => "idle — type to take the shell",
             Self::Agent => "the agent is driving — read only",
             Self::Mine => "yours",
             Self::OtherClient => "another client is typing — read only",

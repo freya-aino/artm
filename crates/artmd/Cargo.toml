@@ -37,7 +37,12 @@ artm-run.workspace = true
 clap.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-rustix = { workspace = true, features = ["std", "event", "net", "process", "time", "fs", "pipe"] }
+# `stdio` is for the one write in `main.rs` that goes straight to fd 2,
+# where there is no logger to report through yet. It is declared here rather
+# than inherited: artm-term enables it, so a `cargo build --workspace`
+# compiled this crate either way and `cargo build -p artmd` -- and therefore
+# `cargo install artmd` -- did not.
+rustix = { workspace = true, features = ["std", "event", "net", "process", "time", "fs", "pipe", "stdio"] }
 tokio = { workspace = true, features = ["rt", "macros", "net", "time", "io-util", "sync", "fs", "process", "signal"] }
 tracing.workspace = true
 tracing-subscriber.workspace = true

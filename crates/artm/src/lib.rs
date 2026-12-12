@@ -26,6 +26,14 @@
 //!   keeps that: a delta for a bigger screen degrades. It is not tolerant about
 //!   sequence, because applying a delta to the wrong base is how a client's
 //!   screen silently stops matching the daemon's. See [`mirror::Applied`].
+//! - **A selection is the client's, and so is the clipboard.** [`select`] is
+//!   the model — anchor, head, phase, and the arithmetic over them — and the
+//!   attach loop is its driver; the highlight is
+//!   [`Compositor::restyle`](artm_term::Compositor::restyle) over the frame
+//!   already composed, and the text reaches the user's machine as an OSC 52,
+//!   which is the only clipboard mechanism that works over ssh with no display
+//!   at either end. Nothing replies to an OSC 52, so artm reports what it
+//!   sent rather than that the clipboard was set.
 //! - **Nothing here writes to `stdout()`.** Plain text goes through
 //!   [`out::Output`], which owns a duplicate of fd 1; composed frames go
 //!   through artm-term's backend. A test uses `Output::buffer()` and asserts on
@@ -34,6 +42,7 @@
 //! See `SPEC.md` for the to-be state and `README.md` for what is actually
 //! built.
 
+pub mod attach;
 pub mod cli;
 pub mod client;
 pub mod dash;
@@ -41,16 +50,24 @@ pub mod keys;
 pub mod mirror;
 pub mod out;
 pub mod paint;
+pub mod select;
 pub mod status;
 pub mod transport;
 pub mod workbench;
 
+pub use attach::{Attachment, Driver, Exit, Terminal, Wake};
+// artm-term's, re-exported because `Attachment::new` takes a `TermCaps` and
+// `Attachment::run` takes a `RenderBackend`: a caller cannot drive the attach
+// loop without naming both, and `NullBackend` is how one drives it in a test
+// without a terminal anywhere near it.
+pub use artm_term::{NullBackend, RenderBackend, TermCaps};
 pub use client::{Client, Handshake};
 pub use dash::Watcher;
 pub use keys::{Dispatch, InputRouter};
 pub use mirror::{Applied, Mirror, PaneMirror};
 pub use out::Output;
 pub use paint::Painter;
+pub use select::{Phase, Selection};
 pub use status::{Roster, RosterEntry};
 pub use transport::{Duplex, Loopback, Peer, loopback};
 pub use workbench::{PaneRole, Workbench};

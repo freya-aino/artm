@@ -212,6 +212,16 @@ This is defence in depth, not redundancy: the handshake *also* refuses a major
 mismatch, and that refusal is tested, but by then bytes have already been sent.
 Failing at `connect` is the diagnosis a user can act on.
 
+## `SESSION_ENV` lives here for the same reason
+
+`ARTM_SESSION` is not a wire message, but it is a contract between the same two
+binaries: the daemon is its only writer, the client its only reader, and what
+the client does with it — refuse to attach a terminal to the session that
+terminal is a pane of, see [artm's SPEC](../artm/SPEC.md#nesting) — stops
+working *silently* if the two ever disagree about the name. A constant in the
+crate they both already depend on is the cheapest way for that disagreement to
+be impossible. Nothing in this crate reads it.
+
 ## Handshake
 
 Order of checks matters and is normative:

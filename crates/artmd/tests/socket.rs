@@ -64,6 +64,9 @@ impl Harness {
                 artmd::serve::now_ms(),
             );
             let (_tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            // Nothing in this harness defers a reply — the launcher refuses
+            // runs — but the channel is what the daemon reads, so it exists.
+            let (_deferred_tx, deferred_rx) = tokio::sync::mpsc::unbounded_channel();
             let cfg = artmd::serve::ServeConfig {
                 runtime_dir: runtime_for_thread.clone(),
                 state_dir: state_for_thread,
@@ -74,7 +77,7 @@ impl Harness {
             };
             // The socket exists from here on: `serve` binds before it awaits.
             drop(ready_tx);
-            if let Err(e) = artmd::serve::block_on_serve(daemon, lock, cfg, rx) {
+            if let Err(e) = artmd::serve::block_on_serve(daemon, lock, cfg, rx, deferred_rx) {
                 // Not `eprintln!`: the lints forbid it, and a test that fails
                 // because its daemon stopped fails on its own assertion
                 // anyway. This is for the person reading the log.
@@ -136,6 +139,71 @@ impl Drop for Harness {
         }
         let _ = std::fs::remove_dir_all(self.runtime.parent().unwrap_or(&self.runtime));
     }
+}
+
+/// Type into a pane and wait until some line of its mirror contains `needle`.
+///
+/// Extracted because the waiting is the part that is easy to get subtly wrong,
+/// and two tests now need it: a mirror that has had no snapshot yet holds
+/// nothing at all, and a delta computed for another layout epoch must be
+/// detected rather than applied. Both of those are asserted here, so a test
+/// using this helper is asserting them too.
+///
+/// Returns whether the needle turned up before the deadline; the caller owns
+/// the failure message, because only the caller knows what it was looking for.
+fn type_and_wait(
+    client: &mut Client<std::os::unix::net::UnixStream>,
+    mirror: &mut artm::Mirror,
+    pane: artm_core::PaneId,
+    epoch: u64,
+    input: &str,
+    needle: &str,
+) -> bool {
+    client.request(&ClientMsg::Input { pane, bytes: input.as_bytes().to_vec() }).expect("input");
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut primed = false;
+    while Instant::now() < deadline {
+        for msg in client.pump().expect("pump") {
+            match msg {
+                DaemonMsg::Snapshot { pane, grid } => {
+                    mirror.apply_snapshot(pane, &grid).expect("a snapshot applies");
+                    primed = true;
+                }
+                DaemonMsg::FrameDelta { epoch: got, panes, focus } => {
+                    assert_eq!(got, epoch, "a delta from another epoch would be discarded");
+                    let verdicts = mirror.apply_frame(got, &panes, focus).expect("apply");
+                    for (pane, verdict) in verdicts {
+                        assert_eq!(
+                            verdict,
+                            artm::Applied::Ok,
+                            "pane {pane} refused a delta the daemon computed for it"
+                        );
+                    }
+                }
+                _ => {}
+            }
+        }
+        if primed && mirror_lines(mirror, pane).iter().any(|line| line.contains(needle)) {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(primed, "the daemon never sent an authoritative snapshot");
+    false
+}
+
+/// Every line a pane's mirror holds, for a failure message that shows the
+/// screen instead of asserting about one.
+fn mirror_lines(mirror: &artm::Mirror, pane: artm_core::PaneId) -> Vec<String> {
+    mirror
+        .get(pane)
+        .map(|m| {
+            (0..i64::from(m.grid().size().rows))
+                .filter_map(|r| m.grid().line_text(r))
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default()
 }
 
 fn caps() -> ClientCaps {
@@ -256,60 +324,75 @@ fn what_the_shell_prints_reaches_the_client_as_a_delta_it_can_apply() {
         }
         other => panic!("{other:?}"),
     };
-    let deadline = Instant::now() + Duration::from_secs(10);
-    let mut primed = false;
-    let mut saw_marker = false;
     let marker = "artm-e2e-marker";
-
     // `echo` rather than a prompt: a prompt depends on the test machine's
     // shell configuration, and a string this test chose does not.
-    client
-        .request(&ClientMsg::Input {
-            pane: snapshot_pane,
-            bytes: format!("echo {marker}\n").into_bytes(),
-        })
-        .expect("input");
-
-    while Instant::now() < deadline && !saw_marker {
-        for msg in client.pump().expect("pump") {
-            match msg {
-                DaemonMsg::Snapshot { pane, grid } => {
-                    mirror.apply_snapshot(pane, &grid).expect("a snapshot applies");
-                    primed = true;
-                }
-                DaemonMsg::FrameDelta { epoch: got, panes, focus } => {
-                    assert_eq!(got, epoch, "a delta from another epoch would be discarded");
-                    let verdicts = mirror.apply_frame(got, &panes, focus).expect("apply");
-                    for (pane, verdict) in verdicts {
-                        assert_eq!(
-                            verdict,
-                            artm::Applied::Ok,
-                            "pane {pane} refused a delta the daemon computed for it"
-                        );
-                    }
-                }
-                _ => {}
-            }
-        }
-        if primed && let Some(m) = mirror.get(snapshot_pane) {
-            saw_marker = (0..i64::from(m.grid().size().rows))
-                .filter_map(|r| m.grid().line_text(r))
-                .any(|line| line.contains(marker));
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
-
-    assert!(primed, "the daemon never sent an authoritative snapshot");
+    let saw_marker = type_and_wait(
+        &mut client,
+        &mut mirror,
+        snapshot_pane,
+        epoch,
+        &format!("echo {marker}\n"),
+        marker,
+    );
     assert!(
         saw_marker,
         "what the shell printed never reached the client's mirror; it holds:\n{}",
-        mirror
-            .get(snapshot_pane)
-            .map(|m| (0..i64::from(m.grid().size().rows))
-                .filter_map(|r| m.grid().line_text(r))
-                .collect::<Vec<_>>()
-                .join("\n"))
-            .unwrap_or_default()
+        mirror_lines(&mirror, snapshot_pane).join("\n")
+    );
+}
+
+/// The daemon tells every pane which session it is in, and that is the fact the
+/// client's nesting refusal is built on.
+///
+/// Asked of the shell rather than of the daemon's own `PtyConfig`, because the
+/// claim is about what a process started in a pane can *see*: the client that
+/// refuses to attach a terminal to the session that terminal is a pane of reads
+/// this variable out of its own environment and compares it to the name the
+/// user typed. A daemon that exported the id, or a different variable, or
+/// nothing, would turn that refusal silently off — and the symptom would not be
+/// an error, it would be the freeze the check exists to prevent.
+#[test]
+fn a_pane_is_told_the_name_of_the_session_it_belongs_to() {
+    let h = Harness::start();
+    let mut client = h.client();
+    let session = match client
+        .exchange(&ClientMsg::CreateSession {
+            name: Some("nested".into()),
+            cwd: Some("/tmp".into()),
+            size: Size::new(100, 30),
+            branch: None,
+            from_ref: None,
+        })
+        .expect("create")
+    {
+        DaemonMsg::Attached { session, .. } => session.summary.id,
+        other => panic!("{other:?}"),
+    };
+
+    let mut mirror = artm::Mirror::new();
+    let (pane, epoch) = match client.attach(Some(session), caps(), false).expect("attach") {
+        DaemonMsg::Attached { session, epoch } => {
+            mirror.attached(&session, epoch);
+            (session.focus, epoch)
+        }
+        other => panic!("{other:?}"),
+    };
+
+    // The marker makes the answer distinguishable from the echoed command
+    // itself, which also contains the variable's name but not its value.
+    let found = type_and_wait(
+        &mut client,
+        &mut mirror,
+        pane,
+        epoch,
+        &format!("echo in-${}\n", artm_proto::SESSION_ENV),
+        "in-nested",
+    );
+    assert!(
+        found,
+        "a pane must be able to see which session it is in; its screen holds:\n{}",
+        mirror_lines(&mirror, pane).join("\n")
     );
 }
 
@@ -522,4 +605,168 @@ fn dash_streams_events_it_was_never_sent_a_reply_for() {
         Some("the daemon stopped"),
         "a closed socket must be the last word rather than a protocol error: {lines:?}"
     );
+}
+
+/// The attach loop itself, driven against the real daemon over the real socket.
+///
+/// This file's module doc used to say a terminal "cannot be here", and that is
+/// still true — but it conflated two things. The *tty* cannot be here: putting
+/// the suite's own terminal into raw mode is the one thing these tests must
+/// never do. The *loop* can, because `artm::Driver` is the seam between the two:
+/// everything above it is the real client, and what sits below it here is a
+/// socket pair standing in for the terminal's descriptor and a `NullBackend`
+/// standing in for its screen. Nothing else is substituted. The daemon forks a
+/// real bash onto a real pty, as `what_the_shell_prints_reaches_the_client`
+/// already does.
+///
+/// What it proves, in order: a three-pane client attaches over a socket; the
+/// daemon's authoritative state reaches its mirror and is composed; a keystroke
+/// routed through the real keymap reaches the pty and the shell's own echo comes
+/// back as a delta and is drawn; and `d` in normal mode detaches without taking
+/// the session with it.
+#[test]
+fn the_attach_loop_draws_what_the_shell_echoes_and_detaches_without_killing_it() {
+    let h = Harness::start();
+    let mut client = h.client();
+    let session = match client
+        .exchange(&ClientMsg::CreateSession {
+            name: Some("attached".into()),
+            cwd: Some("/tmp".into()),
+            size: Size::new(100, 30),
+            branch: None,
+            from_ref: None,
+        })
+        .expect("create")
+    {
+        DaemonMsg::Attached { session, .. } => session.summary.id,
+        other => panic!("{other:?}"),
+    };
+
+    // A socket pair where the terminal would be. `Terminal` polls it and reads
+    // it exactly as it polls and reads a tty, and `tcgetwinsize` on it fails,
+    // which is the path that leaves the size the client was given alone.
+    let (keyboard, screen_side) =
+        std::os::unix::net::UnixStream::pair().expect("a stand-in for the terminal");
+    let wire = rustix::io::dup(std::os::fd::AsFd::as_fd(client.connection().channel()))
+        .expect("a duplicate of the socket to poll");
+    let mut driver = artm::Terminal::new(screen_side.into(), wire);
+    let mut backend = artm::NullBackend::new(Size::new(100, 30));
+
+    let cfg = artm_config::Loader::new(artm_config::Paths::rooted(std::path::Path::new(
+        "/nonexistent-artmd-e2e-config",
+    )))
+    .load()
+    .expect("the defaults must load");
+    let mut attached =
+        artm::Attachment::new(client, &cfg, Size::new(100, 30), artm::TermCaps::minimal());
+    attached.attach(Some(session), false).expect("the attach must be accepted");
+    assert!(
+        attached.workbench().shell_pane().is_some(),
+        "attaching must bind the middle pane to a pane the daemon named"
+    );
+
+    // `echo` and a marker this test chose, rather than a prompt: a prompt
+    // depends on the machine's shell configuration.
+    let marker = "artm-attach-marker";
+    std::io::Write::write_all(&mut { &keyboard }, format!("echo {marker}\n").as_bytes())
+        .expect("the keystrokes must reach the stand-in terminal");
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut drawn = false;
+    while Instant::now() < deadline && !drawn {
+        assert!(
+            attached.step(&mut driver, &mut backend).expect("a step must not fail").is_none(),
+            "nothing has asked the loop to stop yet"
+        );
+        drawn = (0..30).any(|row| attached.painter().row_text(row).contains(marker));
+    }
+    assert!(
+        drawn,
+        "what the shell echoed never reached the composed screen; it reads:\n{}",
+        (0..30).map(|row| attached.painter().row_text(row)).collect::<Vec<_>>().join("\n")
+    );
+    assert!(backend.frames > 0, "a frame must have been presented to the backend");
+
+    // `<C-Space> <C-Space>` is the sticky mode switch -- one tap would open a
+    // one-shot chord and `<leader> d` is `view.dashboard`, not detach -- and
+    // then `d` is `client.detach`. The user's own gesture rather than a method
+    // call, which is why this test is the one that notices when the gesture
+    // changes.
+    std::io::Write::write_all(&mut { &keyboard }, b"\x00\x00d")
+        .expect("the detach keystrokes must reach the stand-in terminal");
+    let mut exit = None;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline && exit.is_none() {
+        exit = attached.step(&mut driver, &mut backend).expect("a step must not fail");
+    }
+    assert_eq!(exit, Some(artm::Exit::Detached), "`d` in normal mode must detach");
+
+    // The session outlived the client, which is the whole reason the daemon
+    // exists.
+    let mut after = h.client();
+    match after.exchange(&ClientMsg::ListSessions).expect("list") {
+        DaemonMsg::SessionList(list) => {
+            assert_eq!(list.len(), 1, "detaching must not take the session with it");
+            assert_eq!(list[0].name, "attached");
+            assert_eq!(list[0].attached, 0, "and the daemon must know nobody is watching");
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+/// `artm provider check` end to end: the client's request, the daemon's answer.
+///
+/// The daemon in this harness is the `--no-runs` one, which is the interesting
+/// case rather than a limitation: a provider can be configured perfectly on a
+/// daemon that will not start a run, and the whole point of the verb is that
+/// the user is told that *once*, here, rather than at `artm run`.
+///
+/// What it asserts is deliberately independent of the machine running it. The
+/// default credential source is `$ANTHROPIC_API_KEY`, and whether that is set
+/// in a CI shell is not something this test should have an opinion about — so
+/// it pins the shape of the answer and the one invariant that cannot depend on
+/// the environment: a daemon that refuses runs never reports a proven probe.
+#[test]
+fn the_provider_check_verb_is_answered_by_the_daemon_over_the_socket() {
+    let h = Harness::start();
+    let mut client = h.client();
+
+    for probe in [false, true] {
+        let reply = client
+            .exchange(&ClientMsg::CheckProvider { probe })
+            .expect("the daemon must answer a provider check");
+        let status = match reply {
+            DaemonMsg::ProviderStatus(s) => s,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(status.kind, "anthropic", "the only kind this build serves");
+        assert_eq!(status.model, "claude-opus-5-5");
+        assert_eq!(status.effort, "high");
+        assert!(status.endpoint.starts_with("https://"), "{}", status.endpoint);
+        assert!(
+            status.credential_source.contains("ANTHROPIC_API_KEY"),
+            "the source is named and the secret never is: {}",
+            status.credential_source
+        );
+        assert_eq!(
+            status.credential.is_some(),
+            status.credential_error.is_none(),
+            "exactly one of resolved-to and did-not-resolve, never both and never neither"
+        );
+        assert!(!status.runs_enabled, "this harness starts a daemon with runs refused");
+        assert!(
+            !status.probe.as_ref().is_some_and(|p| p.verdict.is_proven()),
+            "a daemon that cannot start a run cannot have proven a provider: {:?}",
+            status.probe
+        );
+
+        // And it renders: the client's own renderer, against the daemon's own
+        // reply, so the one thing a user actually sees is covered end to end.
+        let (mut out, captured) = artm::Output::buffer();
+        artm::cli::render_provider(&mut out, &status, probe).expect("render");
+        let text = captured.text();
+        assert!(text.contains("model\tclaude-opus-5-5"), "{text}");
+        assert!(text.contains("runs\tdisabled"), "{text}");
+        assert!(!text.contains("ANTHROPIC_API_KEY="), "no value, ever: {text}");
+    }
 }

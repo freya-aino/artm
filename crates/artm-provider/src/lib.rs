@@ -67,6 +67,7 @@ pub mod cost;
 pub mod decision;
 pub mod interpret;
 pub mod model;
+pub mod probe;
 pub mod provider;
 pub mod replay;
 pub mod retry;
@@ -80,6 +81,7 @@ pub use decision::{
 };
 pub use interpret::{CallFacts, CommandPolicy, interpret};
 pub use model::{Effort, Model, Price, Pricing};
+pub use probe::{ProbeOutcome, classify as classify_probe, probe_body};
 pub use provider::{Provider, TurnFuture, TurnPrompt};
 pub use replay::{Recording, ReplayProvider};
 pub use retry::{Attempt, RetryPolicy, WireFailure};

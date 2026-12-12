@@ -20,13 +20,63 @@ pub enum InputEvent {
     Raw(Vec<u8>),
 }
 
+/// Which way the wheel turned.
+///
+/// Horizontal wheels are reported by the same mechanism and are kept rather
+/// than folded onto the vertical pair, because a client that wants to ignore
+/// them has to be able to tell them apart from a scroll.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Wheel {
+    Up,
+    Down,
+    Left,
+    Right,
+}
+
+/// One mouse report.
+///
+/// `button`, `pressed` and the position were all this used to carry, and the
+/// two fields added beside them are both things a *selection* cannot work
+/// without. An SGR report encodes "the pointer moved with a button held" as bit
+/// 32 and the wheel as bit 64, and masking the button to its low two bits threw
+/// both away — so a drag was indistinguishable from a press, and a wheel notch
+/// decoded as a left-button press at the pointer. A client that anchored a
+/// selection on every press and extended it on every other one would therefore
+/// have had a scroll silently redraw the user's selection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MouseEvent {
+    /// 0 left, 1 middle, 2 right. Meaningless on a wheel report, where the
+    /// same bits carry the direction and [`Self::wheel`] has it decoded.
     pub button: u8,
     pub col: u16,
     pub row: u16,
+    /// A press or a drag; false for a release.
     pub pressed: bool,
+    /// The pointer moved with a button held down.
+    pub motion: bool,
+    /// The wheel, where this report is a wheel report at all.
+    pub wheel: Option<Wheel>,
     pub mods: Mods,
+}
+
+impl MouseEvent {
+    /// A press of a button, as distinct from a drag of one already down.
+    #[must_use]
+    pub const fn is_press(self) -> bool {
+        self.pressed && !self.motion && self.wheel.is_none()
+    }
+
+    /// A drag: the pointer moved with a button held.
+    #[must_use]
+    pub const fn is_drag(self) -> bool {
+        self.pressed && self.motion && self.wheel.is_none()
+    }
+
+    /// A button came up.
+    #[must_use]
+    pub const fn is_release(self) -> bool {
+        !self.pressed && self.wheel.is_none()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -50,6 +100,15 @@ pub struct InputDecoder {
     /// How many bytes of a UTF-8 character are still expected.
     utf8_need: usize,
     utf8_buf: Vec<u8>,
+    /// Whether a mouse report is an [`InputEvent::Mouse`] or is left alone.
+    ///
+    /// Off means the sequence falls through to [`InputEvent::Raw`] and reaches
+    /// the pane byte for byte, which is what a program in the pane needs: a
+    /// `MouseEvent` has already dropped the motion bit, the wheel buttons and
+    /// the modifiers, so re-encoding one would hand a TUI a different event
+    /// from the one the user made. Decoding is for the client that means to act
+    /// on the mouse itself.
+    decode_mouse: bool,
 }
 
 impl Default for InputDecoder {
@@ -70,7 +129,16 @@ impl InputDecoder {
             paste: Vec::new(),
             utf8_need: 0,
             utf8_buf: Vec::new(),
+            decode_mouse: true,
         }
+    }
+
+    /// Whether to turn mouse reports into events, or leave them as bytes.
+    ///
+    /// Defaults to on, which is what a caller that asked for mouse tracking
+    /// wants. See [`Self::decode_mouse`](#structfield.decode_mouse).
+    pub fn set_decode_mouse(&mut self, on: bool) {
+        self.decode_mouse = on;
     }
 
     /// True while a sequence is incomplete, so the caller knows not to treat a
@@ -148,7 +216,7 @@ impl InputDecoder {
                         self.state = State::Paste;
                         return;
                     }
-                    match decode_csi(&seq) {
+                    match decode_csi(&seq, self.decode_mouse) {
                         Some(ev) => out.push(ev),
                         // Unrecognised: pass it through rather than eating it, so
                         // a sequence from a terminal artm does not know about
@@ -246,23 +314,48 @@ fn decode_mods(param: u16) -> Mods {
     m
 }
 
-fn decode_csi(seq: &[u8]) -> Option<InputEvent> {
+fn decode_csi(seq: &[u8], decode_mouse: bool) -> Option<InputEvent> {
     let body = seq.get(2..)?;
     let final_byte = *body.last()?;
     let params_text = std::str::from_utf8(&body[..body.len() - 1]).ok()?;
 
     // SGR mouse: ESC [ < b ; col ; row (M|m)
     if let Some(rest) = params_text.strip_prefix('<') {
+        if !decode_mouse {
+            // Not ours: fall through to `Raw`, which the router forwards to the
+            // pane exactly as the terminal wrote it.
+            return None;
+        }
         let mut it = rest.split(';');
         let button: u8 = it.next()?.parse().ok()?;
         let col: u16 = it.next()?.parse().ok()?;
         let row: u16 = it.next()?.parse().ok()?;
+        // The button byte is a bit field, not a number: bits 0-1 are the
+        // button, 2 shift, 3 alt, 4 ctrl, 5 motion, 6 wheel.
+        let mut mods = Mods::empty();
+        if button & 0x04 != 0 {
+            mods |= Mods::SHIFT;
+        }
+        if button & 0x08 != 0 {
+            mods |= Mods::ALT;
+        }
+        if button & 0x10 != 0 {
+            mods |= Mods::CTRL;
+        }
+        let wheel = (button & 0x40 != 0).then_some(match button & 0x3 {
+            0 => Wheel::Up,
+            1 => Wheel::Down,
+            2 => Wheel::Left,
+            _ => Wheel::Right,
+        });
         return Some(InputEvent::Mouse(MouseEvent {
             button: button & 0x3,
             col: col.saturating_sub(1),
             row: row.saturating_sub(1),
             pressed: final_byte == b'M',
-            mods: Mods::empty(),
+            motion: button & 0x20 != 0,
+            wheel,
+            mods,
         }));
     }
 
@@ -360,6 +453,14 @@ mod tests {
         let mut out = Vec::new();
         d.feed(bytes, &mut out);
         out
+    }
+
+    /// The one mouse report a decode produced, or a failure naming what it got.
+    fn mouse(evs: Vec<InputEvent>) -> MouseEvent {
+        match evs.as_slice() {
+            [InputEvent::Mouse(m)] => *m,
+            other => panic!("expected exactly one mouse report, got {other:?}"),
+        }
     }
 
     fn keys(bytes: &[u8]) -> Vec<Key> {
@@ -481,11 +582,51 @@ mod tests {
                 col: 9,
                 row: 4,
                 pressed: true,
+                motion: false,
+                wheel: None,
                 mods: Mods::empty(),
             })]
         );
         let release = decode(b"\x1b[<0;10;5m");
         assert!(matches!(release[0], InputEvent::Mouse(MouseEvent { pressed: false, .. })));
+    }
+
+    /// The three things a selection has to be able to tell apart. They used to
+    /// decode identically: `button & 0x3` dropped the motion bit, so a drag
+    /// looked like a fresh press, and a wheel notch looked like a left click.
+    #[test]
+    fn a_press_a_drag_and_a_release_are_three_distinguishable_reports() {
+        let press = mouse(decode(b"\x1b[<0;10;5M"));
+        let drag = mouse(decode(b"\x1b[<32;11;5M"));
+        let release = mouse(decode(b"\x1b[<0;11;5m"));
+        assert!(press.is_press() && !press.is_drag() && !press.is_release());
+        assert!(drag.is_drag() && !drag.is_press(), "bit 32 is the pointer moving with a button");
+        assert!(release.is_release() && !release.is_press());
+        assert_eq!((drag.col, drag.row), (10, 4), "and a drag still says where");
+    }
+
+    /// A wheel notch is not a click, however much it looks like one on the
+    /// wire. A client that anchored a selection on it would have the user's
+    /// scroll silently throw their selection away.
+    #[test]
+    fn a_wheel_notch_is_not_reported_as_a_button_press() {
+        let up = mouse(decode(b"\x1b[<64;10;5M"));
+        let down = mouse(decode(b"\x1b[<65;10;5M"));
+        assert_eq!(up.wheel, Some(Wheel::Up));
+        assert_eq!(down.wheel, Some(Wheel::Down));
+        assert!(!up.is_press() && !up.is_drag() && !up.is_release());
+        assert_eq!(mouse(decode(b"\x1b[<66;10;5M")).wheel, Some(Wheel::Left));
+        assert_eq!(mouse(decode(b"\x1b[<67;10;5M")).wheel, Some(Wheel::Right));
+    }
+
+    /// The modifier bits were decoded as `Mods::empty()` whatever they said,
+    /// which is a field that lies rather than a field that is absent.
+    #[test]
+    fn a_reports_modifier_bits_are_decoded_rather_than_discarded() {
+        assert_eq!(mouse(decode(b"\x1b[<4;1;1M")).mods, Mods::SHIFT);
+        assert_eq!(mouse(decode(b"\x1b[<8;1;1M")).mods, Mods::ALT);
+        assert_eq!(mouse(decode(b"\x1b[<16;1;1M")).mods, Mods::CTRL);
+        assert_eq!(mouse(decode(b"\x1b[<20;1;1M")).mods, Mods::SHIFT | Mods::CTRL);
     }
 
     #[test]

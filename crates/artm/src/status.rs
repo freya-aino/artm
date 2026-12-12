@@ -366,6 +366,31 @@ impl Roster {
         s
     }
 
+    /// The run `agent.focus_prev_awaiting` should jump to.
+    ///
+    /// The same ordering as [`Self::next_awaiting`], walked the other way, so
+    /// `<leader> n` and `<leader> N` are inverses of each other rather than two
+    /// traversals that disagree at the ends of the list.
+    #[must_use]
+    pub fn prev_awaiting(&self, before: Option<RunId>) -> Option<RunId> {
+        let ordered: Vec<RunId> = self
+            .sorted()
+            .into_iter()
+            .filter(|e| e.state.needs_attention())
+            .map(|e| e.run)
+            .collect();
+        if ordered.is_empty() {
+            return None;
+        }
+        match before.and_then(|r| ordered.iter().position(|x| *x == r)) {
+            Some(i) => Some(ordered[(i + ordered.len() - 1) % ordered.len()]),
+            // Nothing selected yet: the last one, so that a first `<leader> N`
+            // lands on the far end of the list rather than on the same entry a
+            // first `<leader> n` would.
+            None => ordered.last().copied(),
+        }
+    }
+
     /// The run the "go to what is waiting for me" binding should jump to.
     ///
     /// Certain first. Jumping the user to a maybe when a definite one exists is

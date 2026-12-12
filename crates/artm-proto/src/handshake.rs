@@ -15,6 +15,18 @@ use crate::msg::{ClientMsg, DaemonMsg, Features, HelloError, MAGIC, PROTO_MAJOR,
 /// The default session name when the user names none.
 pub const DEFAULT_SESSION: &str = "default";
 
+/// The environment variable the daemon exports into every pane, naming the
+/// session that pane belongs to.
+///
+/// It lives here, beside the socket path, rather than in either binary, because
+/// it is a contract between them in the same way the path is: `artmd` is the
+/// only writer and the client is the only reader, and a client that read a
+/// different name than the daemon wrote would silently stop being able to tell
+/// that it is running inside artm. That check is what makes `artm` inside a
+/// pane a sentence rather than two clients fighting over one session's
+/// geometry — see `crates/artm/SPEC.md`, "Nesting".
+pub const SESSION_ENV: &str = "ARTM_SESSION";
+
 /// Where the daemon listens.
 ///
 /// The directory is expected to be mode 0700 and owned by the user; the daemon

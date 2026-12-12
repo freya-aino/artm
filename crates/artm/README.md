@@ -3,8 +3,8 @@
 The artm client: the CLI, the client half of the wire protocol, and the
 terminal workbench.
 
-**Current state: every verb served, including `attach`.** Fourteen modules,
-**297 tests, all passing** — 289 unit tests and eight source-scanning safety
+**Current state: every verb served, including `attach`.** Fifteen modules,
+**305 tests, all passing** — 297 unit tests and eight source-scanning safety
 tests — observed on 2026-12-12 in a run of `scripts/test.sh`. The daemon verbs
 are additionally driven against the real `artmd` over a real socket by
 `crates/artmd/tests/socket.rs`, and so, now, is the attach loop: one test there
@@ -17,14 +17,15 @@ own echo arrives as a delta and is composed onto the screen.
 | `client` | The handshake, the request/reply pairs, the event stream | Complete against `transport::loopback` |
 | `transport` | `Duplex`: a blocking byte channel. The real one is a `UnixStream`; the tested one is in-process | Complete |
 | `mirror` | An arriving `Snapshot` or `GridDelta` applied to a local `Grid` | Complete |
-| `paint` | Those grids composed into the four panes and diffed by `artm_term::Compositor` | Complete |
-| `workbench` | The layout: a stacked sidebar, two equal terminals, a status row, focus and leases | Complete |
+| `paint` | Those grids composed into the two panes and diffed by `artm_term::Compositor` | Complete |
+| `workbench` | The layout: a sidebar, a view, a status row, focus and the lease | Complete |
 | `keys` | artm-config's keymap joined to artm-term's decoder | Complete |
 | `status` | The roster and the status line, from `RunEvent`s | Complete |
 | `spaces` | The sessions this daemon holds, from one listing and the session events after it | Complete |
+| `tree` | The sidebar: projects, their agents and the attached project's terminals, projected from the two folds above | Complete |
 | `dash` | `artm dash`: the event stream folded into a roster and printed as lines | Complete |
 | `attach` | The loop: one poll over the terminal and the socket, and what each wake means | Complete; a dozen of the keymap's actions served |
-| `select` | A selection in the shell pane: anchor, head, phase, the rects to highlight and the text under them | Complete |
+| `select` | A selection in the view: anchor, head, phase, the rects to highlight and the text under them | Complete |
 | `cli::render_provider` | `artm provider check`, which the daemon answers | Complete |
 | `out` | A duplicate of fd 1, so nothing here calls `println!` | Complete |
 | `main.rs` | The binary. The only place the real terminal is claimed, and the only place a process is spawned | Complete |

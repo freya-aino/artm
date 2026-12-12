@@ -385,6 +385,7 @@ the code, and **0001–0003 and 0008 are permanently unassigned** (see
 | 0034 | Retire the zero-C invariant and the dependency ceiling | [below](#adr-0034--retire-the-zero-c-invariant-and-the-dependency-ceiling) |
 | 0035 | Split `artm-agent` into five crates | [below](#adr-0035--split-artm-agent-into-five-crates) |
 | 0036 | A harness reports its own state; artm never infers one | [artm-proto](crates/artm-proto/SPEC.md#adr-0036--a-harness-reports-its-own-state-artm-never-infers-one) |
+| 0037 | One sidebar tree, and the centre is not a shell | [artm](crates/artm/SPEC.md#adr-0037--one-sidebar-tree-and-the-centre-is-not-a-shell) |
 
 The six decisions below were made in commits `3a0867a` and `e4b8176` and lived
 only in those commit messages and a `Cargo.toml` comment until this pass.

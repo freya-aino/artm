@@ -320,6 +320,21 @@ impl Roster {
         }
     }
 
+    /// Attribute agents whose panes belong to a session the client can see.
+    ///
+    /// A run whose pane is in that session's own pane set **is** a run in that
+    /// session; this is arithmetic on two facts, not a guess, and it is what
+    /// keeps an agent in front of you from spending a round trip under
+    /// "elsewhere". An agent whose pane is not in the list is left alone: it is
+    /// somewhere else, and only the inventory can say where.
+    pub fn attribute(&mut self, session: artm_core::SessionId, panes: &[PaneId]) {
+        for e in self.entries.iter_mut().filter(|e| e.session.is_none()) {
+            if panes.contains(&e.pane) {
+                e.session = Some(session);
+            }
+        }
+    }
+
     /// Whether any agent is still missing the facts only the inventory has.
     ///
     /// What the client asks before asking the daemon again: an agent heard of

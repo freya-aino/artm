@@ -164,7 +164,7 @@ fn attach(
         &mut client,
         target.as_deref(),
         cwd.as_deref(),
-        artm::Workbench::new().shell_size(screen)?,
+        artm::Workbench::new().view_size(screen)?,
     )?;
 
     // The spaces pane's baseline, while a reply is still the next thing on the

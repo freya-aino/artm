@@ -65,65 +65,115 @@ from the daemon's side, from a clean detach.
 
 ## The panes
 
-Four, and the division is between **lines artm composes** and **terminals the
+Two, and the division is between **lines artm composes** and **a terminal the
 daemon owns**:
 
 | Pane | What it is | Width |
 |---|---|---|
-| spaces | Every session this daemon holds, the attached one first | sidebar, top |
-| agents | Every run in this session, whatever is waiting on you first | sidebar, below |
-| shell | The agent's real shell, under artm-shell's lease | half of the rest |
-| agent | The pane of the run that is waiting on you, mirrored | half of the rest |
+| agents | Every project, the agents in each with what they are doing, and the attached project's terminals | sidebar |
+| view | Whatever the sidebar's cursor is on, mirrored from the daemon's grid | the rest |
 
 The requirements, in order of what breaks if they are dropped:
 
-1. **The pane holding the run that is waiting on you is the shell's equal in
-   size.** It is a terminal showing an agent's own screen — its question, its
-   menu — and the root SPEC calls `AwaitingInput` the state the whole product
-   exists to surface. A summary of it in a narrow column is the product's
-   central signal rendered as an afterthought.
-2. **The two mirrored panes are the same size as each other.** Not an
-   aesthetic: the client sends the daemon one size per attachment and the
-   daemon applies it to the session, so two mirrored panes of different widths
-   means one of them is drawing text that wrapped at a width it is not being
-   shown at. A horizontal resize therefore moves the sidebar's boundary and
-   re-halves what is left, whatever pane has focus.
-3. **`<leader> n` moves the agent pane, never the shell.** The gesture that
-   takes you to a question must not cost you the shell you were reading.
-4. **The sidebar's panes take no typing**, and say so rather than swallowing a
+1. **The pane holding the agent that is waiting on you is the big one.** The
+   root SPEC calls `AwaitingInput` the state the whole product exists to
+   surface, and a summary of it in a narrow column is that signal rendered as
+   an afterthought. Whatever the cursor is on is shown at terminal width.
+2. **One cursor, one answer.** The sidebar's cursor decides what the view
+   shows, so the two cannot disagree about which agent you are looking at.
+   `<leader> n` moves the cursor to the next agent that wants you and focuses
+   the view.
+3. **A cursor artm chose yields; a cursor the user moved does not.** An attach
+   opens on whatever is waiting, or failing that on the session's own focused
+   pane. Once the user has moved it, a second agent reporting must not drag the
+   screen out from under them mid-answer.
+4. **Moving the cursor across projects is free; going there is a keystroke.**
+   Only panes of the attached session can be mirrored — the daemon resolves a
+   `PaneId` through the attachment and sends frames for nothing else — so the
+   view says which key attaches rather than reattaching as the cursor passes.
+   Attaching re-sends a size the daemon applies to the whole session, so a
+   cursor that did it implicitly would reflow every other client's geometry on
+   the way past.
+5. **An agent is drawn under its own project or under `elsewhere`.** A
+   `RunEvent` names a run and a pane and never the session they are in. A run
+   whose pane is in the attached session's own pane set is attributed from
+   that, which is arithmetic rather than a guess; anything else waits for
+   `ListAgents`, and a wrong parent is never drawn.
+6. **The sidebar takes no typing**, and says so rather than swallowing a
    keystroke.
-5. **Each pane gives up its last column to a vertical rule**, so a line that
+7. **Each pane gives up its last column to a vertical rule**, so a line that
    fills a pane cannot run into the first character of the pane beside it. The
    rules are geometry (`Workbench::rules`, `Workbench::content_rect`) rather
    than decoration drawn over the panes: a rule painted over composed content
    would bleed through on the next frame that did not redraw it.
-6. **The sidebar has a ceiling** (`MAX_SIDEBAR_COLS`). A proportion that reads
-   well at 80 columns is forty columns of short names at 300. A horizontal
+8. **The sidebar has a ceiling** (`MAX_SIDEBAR_COLS`). A proportion that reads
+   well at 80 columns is seventy columns of short labels at 300. A horizontal
    resize pins the sidebar where the user put it and `=` gives the ceiling
    back.
-7. **The spaces pane is folded from events, not polled.** One `ListSessions`
-   before the attach — while a reply is still the next thing on the socket —
-   and `SessionCreated`/`SessionClosed`/`SessionAttached`/`SessionDetached`
-   after it.
-8. **A space is labelled by the folder its session's shell is in**, not by the
-   session's name: a session may be called anything, and artm's own default
-   names one after a branch. The path comes from `ListSessionPaths`, asked
-   fire-and-forget and absorbed whenever the answer arrives, and asked again
-   when a session appears that has no folder yet. A session whose path has not
-   arrived, or whose daemon is too old to send one, is drawn under its name.
+9. **The sidebar is folded from events, not polled.** One `ListSessions` and
+   one `ListAgents` before the attach — while a reply is still the next thing
+   on the socket — then the session and run streams, with either listing asked
+   for again when something turns up that it alone can describe.
+10. **A project is labelled by the folder its session's shell is in**, not by
+    the session's name: a session may be called anything, and artm's own
+    default names one after a branch. The path comes from `ListSessionPaths`,
+    and a project whose path has not arrived — or whose daemon is too old to
+    send one — is drawn under its name.
+11. **Whether a keystroke can reach an agent is a fact, never a guess.** A
+    harness in a pane is a child in a pty and takes typing; an agent the daemon
+    drives has no pty at all and the refusal says so, naming the gap rather
+    than repeating "no child to type into" once per keystroke; and not knowing
+    yet is a refusal too. An uncertainly-waiting agent unlocks nothing.
+
+## ADR-0037 — one sidebar tree, and the centre is not a shell
+
+**Status: accepted.** Supersedes the four-pane layout this section used to
+describe.
+
+**Decision.** The client draws a sidebar and a view. The sidebar is one tree of
+projects, the agents in them and the attached project's terminals; the view
+mirrors whatever the cursor is on.
+
+**Why the two sidebar panes became one.** They were two folds of one question —
+*what is going on, and where?* — and answering it meant reading two lists and
+joining them in your head: this agent is waiting, that project is the one it is
+in, two lines in two panes with nothing connecting them on screen. The tree says
+it once. It also subsumes three keys that were bound to pickers nobody had
+built: the picker *is* the tree.
+
+**Why the shell pane went, and what replaced the capability.** The argument for
+it was good and is worth keeping in view: it attached you to the shell a run had
+been working in, so you could look around before answering it — "not a
+transcript of it and not a copy". What made it the *centre of the screen* was
+that a run's bash was the thing you looked at. That stopped being true in two
+directions at once: an agent whose interface is a chat has no `$SHELL` to show
+beside it, and a harness somebody else wrote has one artm cannot see into at
+all. So the pane that matters is the agent's own view, and a shell is one more
+thing in a project you can select. The capability survives as a node in the
+tree; the dedicated column does not.
+
+**What this bought, concretely.** The hardest constraint in the client is gone.
+Because the client sends the daemon one size per attachment and the daemon
+applies it to the whole session, two mirrored panes had to be *exactly* equal in
+width, a horizontal resize had to move the sidebar's boundary and then re-halve
+what was left, and `halve_main` existed to keep that true. With one mirrored
+pane there is one size to send and one boundary to move. Three tests went with
+it, restated rather than deleted.
+
+**What it costs.** You cannot see an agent and its shell at the same time, and
+you cannot see two agents at once. Both are splits this layout does not have
+yet; the layout algebra underneath it does, which is why the view is a leaf in a
+`LayoutTree` rather than a hard-coded rect.
 
 > **One gap left, and it is not in this crate.** `artmd` creates every session
-> in one hard-coded workspace, so the grouping by workspace has nothing to
-> group. The grouping is implemented and draws a header only when the sessions
-> genuinely span more than one workspace, so the pane starts telling the truth
-> the day the daemon does. The *label* no longer waits on anything: the folder
-> arrives on `ListSessionPaths`, a feature-gated message rather than the field
-> on `SessionSummary` that postcard would have made a `PROTO_MAJOR` question.
+> in one hard-coded workspace, so grouping projects by workspace has nothing to
+> group. The grouping is implemented in `crate::spaces` and shows itself only
+> when sessions genuinely span workspaces, so it starts telling the truth the
+> day the daemon does.
 
-> **The turn pane is gone.** What it drew — the selected run's name, its state
-> with its confidence, its urgency and its exit code — is on the status row,
-> which is where four facts belong once the column they had is being used by
-> the agent's own screen.
+> **The turn pane is gone too**, and earlier. What it drew — the selected run's
+> name, its state with its confidence, its urgency and its exit code — is on the
+> status row, which is where four facts belong.
 
 ## Nesting
 
@@ -145,16 +195,18 @@ socket path rather than in either of them.
 > artm" is that it should merely look odd. Three separate mechanisms were
 > observed, and the third has no fix:
 >
-> 1. **The geometry collapses.** The size a client sends is its shell pane's,
->    a little under half of its terminal, and
->    [artmd](../artmd/SPEC.md#session-geometry)
->    applies it to the whole session. A nested client's terminal *is* a pane of
->    that session, so the size it measures is a function of the size it just
->    sent: each round roughly halves it, and a few rounds from a 240-column
->    terminal leave the session under `MIN_COLS`, at which point the nested
->    client stops drawing *and* stops resizing. The outer client never puts the
->    size back, because it re-sends only when its own terminal changes.
-> 2. **The pane renders itself.** The nested client draws its shell column from
+> 1. **The geometry collapses.** The size a client sends is its **view's**,
+>    about three quarters of its terminal, and
+>    [artmd](../artmd/SPEC.md#session-geometry) applies it to the whole session.
+>    A nested client's terminal *is* a pane of that session, so the size it
+>    measures is a function of the size it just sent: each round takes another
+>    quarter off, and enough rounds from a 240-column terminal leave the session
+>    under `MIN_COLS`, at which point the nested client stops drawing *and*
+>    stops resizing. The outer client never puts the size back, because it
+>    re-sends only when its own terminal changes. It takes more rounds than it
+>    did when the client sent a third of its terminal, and arrives in the same
+>    place.
+> 2. **The pane renders itself.** The nested client draws its view from
 >    the grid of the pane it writes into. That converges rather than amplifies —
 >    the recursion is clipped by the column — but what it converges on is a
 >    picture of a picture of nothing.

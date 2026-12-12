@@ -803,8 +803,8 @@ fn the_attach_loop_draws_what_the_shell_echoes_and_detaches_without_killing_it()
         artm::Attachment::new(client, &cfg, Size::new(100, 30), artm::TermCaps::minimal());
     attached.attach(Some(session), false).expect("the attach must be accepted");
     assert!(
-        attached.workbench().shell_pane().is_some(),
-        "attaching must bind the middle pane to a pane the daemon named"
+        attached.workbench().view_pane().is_some(),
+        "attaching must bind the view to a pane the daemon named"
     );
 
     // `echo` and a marker this test chose, rather than a prompt: a prompt

@@ -664,6 +664,11 @@ pub const DEFAULT_BINDINGS: &[(&str, &str, &str)] = &[
     ("normal", "g T", "tab.prev"),
     ("normal", "d", "client.detach"),
     ("normal", "Q", "session.kill"),
+    // The tree is the picker, so the three keys that used to promise one
+    // focus it; `<CR>` is what commits to the project the cursor is in, which
+    // is the one gesture that costs something — attaching re-sends a size, and
+    // the daemon applies it to the whole session.
+    ("normal", "<CR>", "session.attach_selected"),
     ("normal", "<leader> s", "session.picker"),
     ("normal", "<leader> S", "session.new"),
     ("normal", "<leader> w", "workspace.picker"),

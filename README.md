@@ -15,7 +15,7 @@ called `ask_user`; when it says a command failed, it is because artm read the
 exit status out of band. There is no screen-scraping and no heuristic anywhere
 in the tree.
 
-Linux, Rust, 15 crates, 1,321 tests.
+Linux, Rust, 15 crates, 1,355 tests.
 
 > **Status: it runs, you can attach to it, and it has never called a model.**
 > `artmd` serves clients, owns PTYs and streams frames; `artm` talks to it; and
@@ -107,7 +107,7 @@ recommended way to reach another model today is a gateway speaking the
 Anthropic Messages API.
 
 ```sh
-./target/release/artm                   # the three panes: runs, shell, turn
+./target/release/artm                   # the agents on the left, the one you are looking at on the right
 ```
 
 **That is the whole of it.** `artm` with no verb attaches, as `tmux` and
@@ -118,10 +118,13 @@ and with no session it creates one in your working directory. `artm attach
 <name>` still names a session, and a name that does not exist is still an
 error, because the name was the request.
 
-`artm attach` **works**. One poll over the terminal and the socket drives the
-mirror, the compositor, the key router and the pane layout; the daemon's
-deltas arrive and are drawn, typing reaches the agent's shell, `<C-Space>`
-leaves insert mode and `d` detaches without touching a run. It is driven
+`artm attach` **works**, and what it draws is a sidebar and a view: every
+project this daemon holds with the agents in each one and what they are doing,
+and beside it whatever the cursor is on, at terminal width. One poll over the
+terminal and the socket drives the mirror, the compositor, the key router and
+the pane layout; the daemon's deltas arrive and are drawn, typing reaches the
+pane the cursor is on, `<C-Space>` leaves insert mode and `d` detaches without
+touching a run. It is driven
 against the real daemon by a test that types `echo` into a real bash and asserts
 the shell's own echo reaches the composed screen.
 
@@ -129,16 +132,18 @@ Typing goes to your shell — `$SHELL`, not bash — because insert mode forward
 every byte untouched. Commands are reached with **`<C-Space>`**, which does two
 things and lets no timeout decide between them: **one tap** opens a chord
 against the leader bindings and returns you to the shell when it resolves, so
-`<C-Space> n` jumps to whichever run is waiting on you; **two taps** enter the
-sticky normal mode, where `h j k l` move focus, `=` equalises, `d` detaches and
-`Q` kills the session. `<C-Space>` is the leader too, so that same `<C-Space>
+`<C-Space> n` jumps to whichever agent is waiting on you; **two taps** enter
+the sticky normal mode, where `h j k l` move focus — and `j`/`k` move the
+sidebar's cursor when the sidebar has it — `<CR>` attaches to the project the
+cursor is in, `=` puts the layout back, `d` detaches and `Q` kills the
+session. `<C-Space>` is the leader too, so that same `<C-Space>
 n` is what a leader binding costs in normal mode — one sequence to learn, not
 one per mode. That one-tap prefix is ADR-0007's amendment: the ADR's
 case against a prefix was about a *burst* of ten navigations, and it still
 holds, but it said nothing about the single operation that is the common case
 from a prompt.
 
-**The mouse belongs to whoever asked for it.** `vim` in the shell pane gets
+**The mouse belongs to whoever asked for it.** `vim` in the view gets
 tracking because it turned it on; a shell prompt asks for nothing, so the mouse
 stays your terminal's and click-drag selection — and your terminal's
 copy-on-select — keeps working. `ui.mouse` is the policy: `off` never claims
@@ -146,7 +151,7 @@ it, `passthrough` is the child's own modes, `artm` takes click and drag for the
 client. artm used to claim drag tracking on every attach and then discard every
 drag, which took selection away from the user and gave a mouse to nobody.
 
-Under `artm` it now has a selection of its own: drag in the shell pane and what
+Under `artm` it now has a selection of its own: drag in the view and what
 you cover is highlighted as you go, and letting go copies it with an OSC 52, so
 the text lands on the clipboard of the machine in front of you even across ssh.
 Nothing replies to an OSC 52, so the status row says what artm sent rather than
@@ -169,10 +174,10 @@ is a `grep -c '#[test]'`.
 | Crate | What it owns | Tests |
 |---|---|---|
 | [artm-core](crates/artm-core/README.md) | Ids, geometry, the task vocabulary, slot maps | 30 |
-| [artm-config](crates/artm-config/README.md) | Layered configuration, the trust gate, the keymap | 101 |
+| [artm-config](crates/artm-config/README.md) | Layered configuration, the trust gate, the keymap | 106 |
 | [artm-grid](crates/artm-grid/README.md) | Terminal emulation, scrollback, grid deltas | 67 |
 | [artm-pty](crates/artm-pty/README.md) | Forking onto a PTY; child exit as a `pidfd` | 23 |
-| [artm-proto](crates/artm-proto/README.md) | The wire protocol, framing, negotiation | 79 |
+| [artm-proto](crates/artm-proto/README.md) | The wire protocol, framing, negotiation | 82 |
 | [artm-session](crates/artm-session/README.md) | Sessions, windows, panes, the layout tree | 46 |
 | [artm-worktree](crates/artm-worktree/README.md) | Worktree lifecycle and the removal rails | 51 |
 | [artm-shell](crates/artm-shell/README.md) | The framed bash: dispatch, capture, the lease | 141 |
@@ -180,11 +185,11 @@ is a `grep -c '#[test]'`.
 | [artm-term](crates/artm-term/README.md) | The local terminal: TTY, compositor, input, the clipboard | 90 |
 | [artm-provider](crates/artm-provider/README.md) | The model call, SSE, interpretation, cost, the probe | 151 |
 | `artm-run` | The turn loop, the floor queue, the ceilings | 84 |
-| [artm](crates/artm/README.md) | The client: CLI, protocol, the four panes, the attach loop, the selection | 293 |
-| [artmd](crates/artmd/README.md) | The daemon: the loop that uses all of it | 101 |
+| [artm](crates/artm/README.md) | The client: CLI, protocol, the sidebar and the view, the attach loop, the selection | 305 |
+| [artmd](crates/artmd/README.md) | The daemon: the loop that uses all of it | 115 |
 | [artm-tests](crates/artm-tests/README.md) | Cross-crate vocabulary tests | 5 |
 
-**1,321 tests pass and none fail**, with 23 more `#[ignore]`d because they fork
+**1,355 tests pass and none fail**, with 23 more `#[ignore]`d because they fork
 a real `bash`, a real `bwrap`, or reach the real Anthropic API.
 
 Thirteen of `artmd`'s are **end to end over a real unix socket**, driving the

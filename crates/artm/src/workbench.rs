@@ -1,74 +1,59 @@
 //! The workbench: what the panes are and where they go.
 //!
-//! The manifest has promised "the three-pane terminal" since the pivot and no
-//! SPEC in the tree described it. This module is the design, and `SPEC.md` is
-//! the argument for it. There are four panes now rather than three, and the
-//! reason is in the second section below: the pane holding the agent that is
-//! waiting on you is not a summary in a side column, it is a terminal, and a
-//! terminal needs the shell's own width. The short version is that artm exists to surface that
-//! an agent is **waiting for you** — the root SPEC calls
-//! [`TaskState::AwaitingInput`](artm_core::TaskState::AwaitingInput) "the state
-//! the whole product exists to surface" — and a screen that makes you *look*
-//! for that has failed at the one thing it is for.
+//! artm exists to surface that an agent is **waiting for you** — the root SPEC
+//! calls [`TaskState::AwaitingInput`](artm_core::TaskState::AwaitingInput) "the
+//! state the whole product exists to surface" — and a screen that makes you
+//! *look* for that has failed at the one thing it is for. This module is the
+//! design; `SPEC.md` is the argument for it.
 //!
-//! So the panes are a narrow sidebar and two equal halves:
+//! Two panes:
 //!
-//! - [`PaneRole::Spaces`] — top left, the shortest pane on the screen: every
-//!   session this daemon holds, one line each, the one you are attached to
-//!   first. It is what makes a reattach orienting instead of disorienting —
-//!   "what else is open" was a question only `artm ls` could answer, which
-//!   meant detaching to ask it. See [`crate::spaces`], including why a line is
-//!   named for a session rather than for a project directory.
-//! - [`PaneRole::Roster`] — under the spaces, titled **agents**: every run in
-//!   the session, one line each, sorted so that whatever is waiting on you is
-//!   at the top. This is the pane that does the product's job. It is drawn from
-//!   events, not from cell content, which is what makes it cheap enough to be
-//!   always visible: a monitoring subscription asks for
-//!   `RUN | SESSION | NOTIFY | WORKTREE` and gets no frames at all.
-//! - [`PaneRole::Shell`] — the agent's *actual* bash shell, scrollback and
-//!   all, under artm-shell's lease. Not a transcript of it and not a copy: this
-//!   pane attaches you to the shell a run has been working in, so you can look
-//!   around before answering it. That is why ownership is a lease and why this
-//!   pane can be read-only while a turn is running.
-//! - [`PaneRole::Agent`] — the pane the run that is **waiting on you** is in,
-//!   mirrored from the daemon's grid: the agent's own screen, its question and
-//!   its menu, rather than a summary of them. `<leader> n` points it at the
-//!   next run that wants you.
+//! - [`PaneRole::Tree`] — the sidebar: every project this daemon holds, the
+//!   agents in each one with what they are doing, and the attached project's
+//!   plain terminals. It is drawn from events rather than from cell content,
+//!   which is what makes it cheap enough to be always visible: a monitoring
+//!   subscription asks for `RUN | SESSION | NOTIFY | WORKTREE` and gets no
+//!   frames at all. See [`crate::tree`].
+//! - [`PaneRole::View`] — whatever the sidebar's cursor is on, mirrored from
+//!   the daemon's grid: an agent's own screen, its question and its menu, or a
+//!   terminal in the project. `<leader> n` puts the cursor on the next agent
+//!   that wants you, and the view follows.
 //!
-//! ## Why the agent pane is the shell's equal and the sidebar is not
+//! ## Why the shell pane went
 //!
-//! Two of these four are terminals showing a program's own output, and the
-//! other two are lines artm composes. A line is a glyph, a name and a state: it
-//! needs to be *present*, not wide. A terminal needs its columns, because the
-//! program inside it wrapped its output to the width it was given — so the
-//! sidebar is narrow and the shell and the agent pane split what is left, down
-//! the middle.
+//! There were four panes, and the middle two were the agent's `$SHELL` and the
+//! waiting agent's own screen, each half the width. The argument for the shell
+//! pane was real and is worth keeping in view: it attached you to the shell a
+//! run had been working in, so you could look around before answering it. What
+//! made it the *centre* of the screen was that a run's bash was the thing you
+//! looked at. An agent whose interface is a chat has no `$SHELL` to show beside
+//! it, and a harness somebody else wrote has one artm cannot see into at all —
+//! so the pane that mattered became the agent's own view, and the shell became
+//! one thing in a project you can select. The capability survives as a node in
+//! the tree; the dedicated column does not.
 //!
-//! Equal halves are also the only honest geometry available. The client sends
-//! the daemon **one** size per attachment ([`Workbench::shell_size`]) and the
-//! daemon applies it to the session, so every pane in that session is reflowed
-//! to the same width. Two mirrored panes of *different* widths would therefore
-//! be one pane drawn at its real width and one drawn at a width its program
-//! never agreed to, with the wrapping to match. Splitting the remaining area
-//! evenly is what keeps both panes showing text that wrapped where it looks
-//! like it wrapped.
+//! ## What one mirrored pane buys
 //!
-//! Geometry comes from artm-session's layout algebra rather than from
+//! The hardest constraint in this module is gone with it. The client sends the
+//! daemon **one** size per attachment ([`Workbench::view_size`]) and the daemon
+//! applies it to the whole session, so two mirrored panes of different widths
+//! meant one of them drawing text that wrapped at a width it was not being
+//! shown at — which is why they had to be exactly equal, why a horizontal
+//! resize had to move the sidebar's boundary and re-halve the rest, and why
+//! there was a `halve_main` at all. With one mirrored pane there is one size to
+//! send and one boundary to move.
+//!
+//! Geometry still comes from artm-session's layout algebra rather than from
 //! arithmetic here. That is not ceremony: `LayoutTree`'s computed rects are
-//! property-tested to tile their area exactly, and a hand-rolled four-way
-//! split with a nested column is precisely the kind of code that leaves a
-//! one-column gap at some width nobody tried. The algebra also means the
-//! user's own splits and the client's default layout are the same kind of
-//! object, so `pane.split_cols` on the roster behaves like any other split
-//! instead of being a special case — and it is what makes focus movement
-//! between the stacked sidebar panes (`k` and `j`) fall out for free rather
-//! than being a second case to maintain.
+//! property-tested to tile their area exactly, and the day a user splits the
+//! view pane, focus movement still lands where the screen says it should
+//! instead of following a hard-coded order.
 //!
 //! ## What is real here and what is not
 //!
 //! The layout, the roles, the pane identities and the reserved status row are
-//! real and tested. The *content* of the sidebar's two panes is real and
-//! tested — see [`crate::status`] and [`crate::spaces`]. The shell pane's content comes from the
+//! real and tested. The sidebar's content is real and tested — see
+//! [`crate::tree`], [`crate::status`] and [`crate::spaces`]. The shell pane's content comes from the
 //! daemon, so it is as real as [`crate::mirror`] is, which is to say: tested
 //! against grids and an in-process peer, never against a daemon, because there
 //! is none.
@@ -86,46 +71,38 @@
 use artm_core::{Key, PaneId, Rect, Size};
 use artm_session::layout::{Axis, Child, LayoutTree};
 
-/// Which of the four panes.
+/// Which of the two panes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum PaneRole {
-    /// Top left, above the roster: the sessions this daemon holds.
-    Spaces,
-    /// Left, under the spaces: every run, sorted by whether it is waiting on
-    /// you.
-    Roster,
-    /// Middle: the agent's real shell.
-    Shell,
-    /// Right: the pane of the run that is waiting on you.
-    Agent,
+    /// The sidebar: projects, their agents, and the attached project's
+    /// terminals.
+    Tree,
+    /// Whatever the sidebar's cursor is on.
+    View,
 }
 
 impl PaneRole {
-    pub const ALL: [Self; 4] = [Self::Spaces, Self::Roster, Self::Shell, Self::Agent];
+    pub const ALL: [Self; 2] = [Self::Tree, Self::View];
 
     /// What the pane's first row says.
     ///
-    /// The roster's title is "agents" rather than "runs" because that is what
-    /// the lines under it are to the person reading them. A run is artm's word
-    /// for the record; an agent is the thing that is waiting.
+    /// The sidebar is titled "agents" rather than "projects" because the agents
+    /// are what it is for; the projects are how they are grouped.
     #[must_use]
     pub const fn title(self) -> &'static str {
         match self {
-            Self::Spaces => "spaces",
-            Self::Roster => "agents",
-            Self::Shell => "shell",
-            Self::Agent => "agent",
+            Self::Tree => "agents",
+            Self::View => "view",
         }
     }
 
     /// Whether this pane's content comes from the daemon's grids.
     ///
-    /// The shell and the agent pane do. The sidebar's two are composed locally
-    /// from events, which is what lets them stay correct while a mirrored pane
-    /// is waiting for a snapshot.
+    /// Only the view does. The sidebar is composed locally from events, which
+    /// is what lets it stay correct while the view is waiting for a snapshot.
     #[must_use]
     pub const fn is_mirrored(self) -> bool {
-        matches!(self, Self::Shell | Self::Agent)
+        matches!(self, Self::View)
     }
 
     /// The slot this role's client-local pane id uses.
@@ -138,14 +115,8 @@ impl PaneRole {
     #[must_use]
     pub const fn slot(self) -> u32 {
         match self {
-            Self::Roster => 0,
-            Self::Shell => 1,
-            // The slot the turn pane used to hold. Reused rather than appended
-            // to, because these ids are local to one client's process and
-            // nothing persists them: there is no old id to stay compatible
-            // with.
-            Self::Agent => 2,
-            Self::Spaces => 3,
+            Self::Tree => 0,
+            Self::View => 1,
         }
     }
 
@@ -165,53 +136,42 @@ impl PaneRole {
 /// pane's deltas.
 pub const LOCAL_GENERATION: u16 = 0;
 
-/// Default column weights, out of [`TOTAL_WEIGHT`]: the sidebar, the shell,
-/// the agent pane.
+/// Default column weights, out of [`TOTAL_WEIGHT`]: the sidebar, then the view.
 ///
-/// The two mirrored panes are **equal** and the sidebar takes what a list of
-/// names needs and no more. See the module doc for why equal is the only
-/// honest split between two panes the daemon reflows to one width.
-pub const DEFAULT_WEIGHTS: [u16; 3] = [200, 400, 400];
+/// The sidebar takes what a list of names needs and no more. Everything else
+/// goes to the pane showing a program's own output, because that is the one
+/// whose content was wrapped to the width it was given.
+pub const DEFAULT_WEIGHTS: [u16; 2] = [250, 750];
 
-/// How the sidebar divides, out of [`TOTAL_WEIGHT`]: the spaces, then the
-/// agents.
-///
-/// The spaces pane is the shorter of the two on purpose. A session list is
-/// bounded by how many projects a person has open, and it does not grow while
-/// you watch it; the roster under it does, and it is the pane the product
-/// exists for, so it gets the rows that are left.
-pub const SIDEBAR_WEIGHTS: [u16; 2] = [300, 700];
-
-/// What [`DEFAULT_WEIGHTS`] and [`SIDEBAR_WEIGHTS`] each sum to.
+/// What [`DEFAULT_WEIGHTS`] sums to.
 pub const TOTAL_WEIGHT: u16 = 1000;
 
 /// The widest the sidebar is allowed to get on its own.
 ///
 /// [`DEFAULT_WEIGHTS`] is a proportion, and a proportion that reads well at 80
-/// columns reads badly at 300: a fifth of a very wide terminal is forty columns
-/// of session names with nothing in them. The sidebar is a list of short
-/// labels, so past this it stops growing and the two terminals take the rest.
+/// columns reads badly at 300: a quarter of a very wide terminal is seventy
+/// columns of short labels. The sidebar is a tree of names, so past this it
+/// stops growing and the view takes the rest.
 ///
 /// A ceiling rather than a fixed width, because the proportion is right where
-/// it bites — on a narrow terminal, where a fixed 32 columns would be half the
+/// it bites — on a narrow terminal, where a fixed 36 columns would be half the
 /// screen. And it yields to the user: a horizontal resize pins the sidebar
 /// where they put it ([`Workbench::resize_focus`]), and `=` gives the ceiling
 /// back.
-pub const MAX_SIDEBAR_COLS: u16 = 32;
+pub const MAX_SIDEBAR_COLS: u16 = 36;
 
 /// The narrowest terminal the layout is honest at.
 ///
 /// Below this the panes are too narrow to read and artm says so instead of
-/// drawing unusable columns. `Error::Unsupported` naming the width is a
-/// better answer than a screen the user has to guess at.
+/// drawing unusable columns. `Error::Unsupported` naming the width is a better
+/// answer than a screen the user has to guess at.
 pub const MIN_COLS: u16 = 60;
 
 /// The shortest terminal the layout is honest at.
 ///
-/// Eight rather than the six it was: the sidebar is two panes now, and each of
-/// them needs its title row plus a line of content to be worth the columns it
-/// takes. Seven rows of panes and a status row is the floor at which every
-/// pane on the screen still says something.
+/// Eight rather than the six it was before the sidebar became a tree. One row
+/// is the title, and a tree of projects *and* the agents under them wants more
+/// than the one remaining line a six-row terminal would leave it.
 pub const MIN_ROWS: u16 = 8;
 
 /// The panes, their layout, and which one has focus.
@@ -219,15 +179,12 @@ pub const MIN_ROWS: u16 = 8;
 pub struct Workbench {
     tree: LayoutTree,
     focus: PaneRole,
-    /// The daemon-side pane the shell pane is mirroring, once attached.
-    shell_pane: Option<PaneId>,
-    /// The daemon-side pane the agent pane is mirroring: the pane of the run
-    /// that is waiting on you. `None` until there is such a run, which is why
-    /// the pane can say "nothing is waiting" rather than showing the shell
-    /// twice.
-    agent_pane: Option<PaneId>,
+    /// The daemon-side pane the view is mirroring: whatever the sidebar's
+    /// cursor is on. `None` when the cursor is on a project, or on nothing,
+    /// which is why the view can say what to press rather than leaving the
+    /// last pane up.
+    view_pane: Option<PaneId>,
     lease: LeaseView,
-    agent_lease: LeaseView,
     /// Set once the user has moved the sidebar's boundary themselves, which
     /// takes [`MAX_SIDEBAR_COLS`] out of the way: a ceiling that silently
     /// undid a drag would be a layout that argues with its user.
@@ -278,11 +235,11 @@ impl LeaseView {
     pub const fn describe(self) -> &'static str {
         match self {
             Self::Unknown => "lease unknown — artm will not type blind",
-            Self::Nobody => "idle — type to take the shell",
+            Self::Nobody => "idle — type to take it",
             Self::Agent => "the agent is driving — read only",
             Self::Mine => "yours",
             Self::OtherClient => "another client is typing — read only",
-            Self::Blocked => "waiting on you — the shell is free",
+            Self::Blocked => "waiting on you",
         }
     }
 }
@@ -294,45 +251,22 @@ impl Default for Workbench {
 }
 
 impl Workbench {
-    /// The default layout: a stacked sidebar, the shell, the agent pane, with
-    /// the shell focused.
+    /// The default layout: the sidebar, the view, and the view focused.
     ///
-    /// The shell has focus because that is where you type when you have come to
-    /// answer a question, and making the roster focused would mean every attach
-    /// starts with a keystroke that does nothing.
+    /// The view has focus because that is where you type when you have come to
+    /// answer an agent, and starting on the sidebar would mean every attach
+    /// begins with a keystroke that does nothing.
     #[must_use]
     pub fn new() -> Self {
-        let sidebar = LayoutTree::Split {
-            axis: Axis::Rows,
-            children: vec![
-                Child {
-                    tree: LayoutTree::leaf(PaneRole::Spaces.local_id()),
-                    weight: SIDEBAR_WEIGHTS[0],
-                },
-                Child {
-                    tree: LayoutTree::leaf(PaneRole::Roster.local_id()),
-                    weight: SIDEBAR_WEIGHTS[1],
-                },
-            ],
-        };
         let children = vec![
-            Child { tree: sidebar, weight: DEFAULT_WEIGHTS[0] },
-            Child {
-                tree: LayoutTree::leaf(PaneRole::Shell.local_id()),
-                weight: DEFAULT_WEIGHTS[1],
-            },
-            Child {
-                tree: LayoutTree::leaf(PaneRole::Agent.local_id()),
-                weight: DEFAULT_WEIGHTS[2],
-            },
+            Child { tree: LayoutTree::leaf(PaneRole::Tree.local_id()), weight: DEFAULT_WEIGHTS[0] },
+            Child { tree: LayoutTree::leaf(PaneRole::View.local_id()), weight: DEFAULT_WEIGHTS[1] },
         ];
         Self {
             tree: LayoutTree::Split { axis: Axis::Cols, children },
-            focus: PaneRole::Shell,
-            shell_pane: None,
-            agent_pane: None,
+            focus: PaneRole::View,
+            view_pane: None,
             lease: LeaseView::default(),
-            agent_lease: LeaseView::default(),
             sidebar_pinned: false,
         }
     }
@@ -347,7 +281,7 @@ impl Workbench {
         self.focus
     }
 
-    /// The shell pane's lease.
+    /// The view's lease.
     #[must_use]
     pub const fn lease(&self) -> LeaseView {
         self.lease
@@ -357,72 +291,45 @@ impl Workbench {
         self.lease = lease;
     }
 
-    /// The agent pane's lease.
-    ///
-    /// A second lease rather than one shared with the shell, because the two
-    /// panes are usually two different panes of the session and "who may type
-    /// here" is a fact about a pane. One lease would have an agent pane
-    /// read-only because the *shell* has a turn running in it, which is the
-    /// opposite of what this pane is for.
-    #[must_use]
-    pub const fn agent_lease(&self) -> LeaseView {
-        self.agent_lease
-    }
-
-    pub fn set_agent_lease(&mut self, lease: LeaseView) {
-        self.agent_lease = lease;
-    }
-
-    /// One role's lease. Roles that are not mirrored have nothing to hold, and
+    /// One role's lease. The sidebar has nothing to hold, and
     /// [`LeaseView::Unknown`] is the answer that refuses input.
     #[must_use]
     pub const fn lease_of(&self, role: PaneRole) -> LeaseView {
         match role {
-            PaneRole::Shell => self.lease,
-            PaneRole::Agent => self.agent_lease,
-            _ => LeaseView::Unknown,
+            PaneRole::View => self.lease,
+            PaneRole::Tree => LeaseView::Unknown,
         }
     }
 
-    /// The daemon-side pane whose grid the shell pane shows.
+    /// The daemon-side pane whose grid the view shows.
     #[must_use]
-    pub const fn shell_pane(&self) -> Option<PaneId> {
-        self.shell_pane
+    pub const fn view_pane(&self) -> Option<PaneId> {
+        self.view_pane
     }
 
-    /// Bind the shell pane to a daemon pane from an `Attached` reply.
-    pub fn bind_shell(&mut self, pane: PaneId) {
-        self.shell_pane = Some(pane);
+    /// Point the view at a pane of the attached session.
+    pub fn bind_view(&mut self, pane: PaneId) {
+        self.view_pane = Some(pane);
     }
 
-    /// The daemon-side pane whose grid the agent pane shows.
-    #[must_use]
-    pub const fn agent_pane(&self) -> Option<PaneId> {
-        self.agent_pane
-    }
-
-    /// Point the agent pane at a run's pane.
-    pub fn bind_agent(&mut self, pane: PaneId) {
-        self.agent_pane = Some(pane);
-    }
-
-    /// Forget which pane the agent pane was showing.
+    /// Forget which pane the view was showing.
     ///
-    /// For a run whose pane has gone: a mirrored pane bound to an id the
-    /// session no longer has would draw the last grid that id ever had, which
-    /// is a picture of a dead agent with nothing saying so.
-    pub fn unbind_agent(&mut self) {
-        self.agent_pane = None;
-        self.agent_lease = LeaseView::Unknown;
+    /// For a cursor that has moved to a project, or to an agent whose pane has
+    /// gone: a mirrored pane bound to an id the session no longer has would
+    /// draw the last grid that id ever had, which is a picture of a dead agent
+    /// with nothing saying so. The lease goes with it, because a lease is a
+    /// claim about a particular pane.
+    pub fn unbind_view(&mut self) {
+        self.view_pane = None;
+        self.lease = LeaseView::Unknown;
     }
 
     /// The daemon-side pane a mirrored role is showing, if any.
     #[must_use]
     pub const fn bound_pane(&self, role: PaneRole) -> Option<PaneId> {
         match role {
-            PaneRole::Shell => self.shell_pane,
-            PaneRole::Agent => self.agent_pane,
-            _ => None,
+            PaneRole::View => self.view_pane,
+            PaneRole::Tree => None,
         }
     }
 
@@ -433,8 +340,8 @@ impl Workbench {
     /// Move focus along the row.
     ///
     /// Through the layout tree's own `neighbor`, so focus follows geometry
-    /// rather than a hard-coded order. The day a user splits the agent pane,
-    /// `l` still lands where the screen says it should.
+    /// rather than a hard-coded order. The day a user splits the view, `l`
+    /// still lands where the screen says it should.
     pub fn focus_dir(&mut self, area: Rect, dir: artm_core::Dir) -> bool {
         let Some(next) = self.tree.neighbor(area, self.focus.local_id(), dir) else {
             return false;
@@ -499,24 +406,21 @@ impl Workbench {
             return Cow::Borrowed(&self.tree);
         };
         let total: u32 = children.iter().map(|c| u32::from(c.weight)).sum();
-        if total == 0 || children.len() != 3 {
+        if total == 0 || children.len() != 2 {
             return Cow::Borrowed(&self.tree);
         }
         let sidebar_cols = u32::from(width) * u32::from(children[0].weight) / total;
         if sidebar_cols <= u32::from(MAX_SIDEBAR_COLS) {
             return Cow::Borrowed(&self.tree);
         }
-        // The weight that renders as exactly the ceiling at this width, with
-        // the rest shared evenly by the two terminals.
+        // The weight that renders as exactly the ceiling at this width; the
+        // view takes the rest, which is all of it.
         let sidebar = u16::try_from(u32::from(MAX_SIDEBAR_COLS) * total / u32::from(width))
             .unwrap_or(children[0].weight)
             .max(1);
-        let rest = u16::try_from(total).unwrap_or(u16::MAX).saturating_sub(sidebar);
-        let half = rest / 2;
         let mut capped = children.clone();
         capped[0].weight = sidebar;
-        capped[1].weight = rest - half;
-        capped[2].weight = half;
+        capped[1].weight = u16::try_from(total).unwrap_or(u16::MAX).saturating_sub(sidebar);
         Cow::Owned(LayoutTree::Split { axis: *axis, children: capped })
     }
 
@@ -584,95 +488,59 @@ impl Workbench {
         )
     }
 
-    /// The size the daemon should give the shell pane.
+    /// The size the daemon should give the session.
     ///
-    /// Sent with `Resize` so the daemon reflows the agent's shell to the width
-    /// of the pane it is actually shown in. Getting this wrong is not cosmetic:
-    /// the shell's own line wrapping is decided by the size the daemon set, and
-    /// a mismatch means the agent's commands wrap somewhere the user cannot
-    /// see.
+    /// Sent with `Resize` so the daemon reflows what is in the pane to the
+    /// width it is actually shown at. Getting this wrong is not cosmetic: a
+    /// program's line wrapping is decided by the size the daemon set, and a
+    /// mismatch means its output wraps somewhere the user cannot see.
     ///
-    /// It is the *shell* pane's size and it governs the agent pane too, because
-    /// the daemon applies one size to the whole session. That is sound only
-    /// while the two panes are the same width, which is why
-    /// [`DEFAULT_WEIGHTS`] makes them equal and why
-    /// [`Self::resize_focus`] on one of them moves the other.
-    pub fn shell_size(&self, screen: Size) -> artm_core::Result<Size> {
-        let rect = self.content_rect(screen, PaneRole::Shell)?;
+    /// It is the **view's** size, and the daemon applies it to every pane of
+    /// the session. That was an awkward fact when there were two mirrored panes
+    /// of different content and it is a plain one now: one pane is shown at a
+    /// time, and it is shown at the size the daemon was told.
+    pub fn view_size(&self, screen: Size) -> artm_core::Result<Size> {
+        let rect = self.content_rect(screen, PaneRole::View)?;
         Ok(Size::new(rect.w, rect.h))
     }
 
     /// Put the layout back, as `=` does.
     ///
-    /// Back to [`DEFAULT_WEIGHTS`] rather than to equal shares of the screen,
-    /// which is what `LayoutTree::equalize` would give. Equal shares were a
-    /// sensible reading of `=` when the three panes were three columns of
-    /// comparable worth; they are not now. A third of the screen is far more
-    /// than a list of names needs and far less than two terminals want, so
-    /// "equalize" here means the proportions this layout was designed with —
-    /// and those keep the two mirrored panes equal, which the daemon's
-    /// one-size-per-session resize depends on.
+    /// Back to [`DEFAULT_WEIGHTS`] rather than to equal halves, which is what
+    /// `LayoutTree::equalize` would give: half the screen is far more than a
+    /// tree of names needs and far less than a terminal wants. "Equalize" here
+    /// means the proportions this layout was designed with, and it hands back
+    /// the sidebar's ceiling that a drag had pinned.
     pub fn equalize(&mut self) {
         *self = Self {
             tree: Self::new().tree,
             focus: self.focus,
-            shell_pane: self.shell_pane,
-            agent_pane: self.agent_pane,
+            view_pane: self.view_pane,
             lease: self.lease,
-            agent_lease: self.agent_lease,
             sidebar_pinned: false,
         };
     }
 
-    /// Widen or narrow the focused pane.
+    /// Widen or narrow the sidebar.
     ///
-    /// Horizontally this moves **the sidebar's boundary** and then re-halves
-    /// what is left, whichever pane has focus. That is narrower than what a
-    /// tiling multiplexer's resize usually does, and it is the one direction
-    /// this layout has: the shell and the agent pane are reflowed by the daemon
-    /// to a single width (see [`Self::shell_size`]), so a resize that moved the
-    /// boundary *between* them would leave one of them drawing text that
-    /// wrapped at a width it is no longer being shown at. The adjustment the
-    /// user actually wants here is how much room the lists get, and that is the
-    /// boundary they can move.
-    ///
-    /// Vertically it is an ordinary resize, which means something only inside
-    /// the sidebar — the spaces pane against the agents list. The two mirrored
-    /// panes are full height and `false` says so.
+    /// Horizontally this moves the one boundary there is, whichever pane has
+    /// focus, and pins the sidebar where the user put it. Vertically there is
+    /// nothing to move: both panes are full height, and `false` says so rather
+    /// than silently doing nothing.
     pub fn resize_focus(&mut self, dir: artm_core::Dir, delta: i16) -> bool {
         use artm_core::Dir;
         match dir {
-            Dir::Up | Dir::Down => self.tree.resize(self.focus.local_id(), dir, delta),
+            Dir::Up | Dir::Down => false,
             Dir::Left | Dir::Right => {
-                if !self.tree.resize(PaneRole::Roster.local_id(), dir, delta) {
+                if !self.tree.resize(PaneRole::Tree.local_id(), dir, delta) {
                     return false;
                 }
-                self.halve_main();
                 // The user has an opinion about the sidebar's width now, and it
                 // outranks the ceiling.
                 self.sidebar_pinned = true;
                 true
             }
         }
-    }
-
-    /// Give the shell and the agent pane equal halves of what the sidebar left.
-    ///
-    /// The odd column goes to the shell, arbitrarily and consistently: one of
-    /// them has to have it, and a rule that picks the same pane every time is
-    /// the one that does not make the layout depend on which pane had focus.
-    fn halve_main(&mut self) {
-        let LayoutTree::Split { children, .. } = &mut self.tree else { return };
-        let (Some(shell), Some(agent)) = (
-            children.iter().position(|c| c.tree == LayoutTree::leaf(PaneRole::Shell.local_id())),
-            children.iter().position(|c| c.tree == LayoutTree::leaf(PaneRole::Agent.local_id())),
-        ) else {
-            return;
-        };
-        let total = children[shell].weight.saturating_add(children[agent].weight);
-        let half = total / 2;
-        children[shell].weight = total - half;
-        children[agent].weight = half;
     }
 }
 
@@ -683,47 +551,25 @@ mod tests {
 
     const SCREEN: Size = Size::new(120, 40);
 
-    #[test]
-    fn the_default_layout_is_a_sidebar_and_two_equal_halves() {
-        let w = Workbench::new();
-        let rects = w.rects(SCREEN).unwrap();
-        assert_eq!(rects.len(), 4);
-        let at = |role| rects.iter().find(|(r, _)| *r == role).unwrap().1;
-
-        let (spaces, roster, shell, agent) =
-            (at(PaneRole::Spaces), at(PaneRole::Roster), at(PaneRole::Shell), at(PaneRole::Agent));
-        // The sidebar is one column, stacked.
-        assert_eq!(spaces.x, roster.x, "the spaces sit over the agents");
-        assert_eq!(spaces.w, roster.w);
-        assert_eq!(spaces.y + spaces.h, roster.y, "stacked, in that order");
-        // Then the two terminals, left to right, full height.
-        assert!(spaces.x < shell.x && shell.x < agent.x, "sidebar, shell, agent");
-        assert_eq!(shell.h, agent.h);
-        assert_eq!(shell.y, 0);
-        assert_eq!(w.focus(), PaneRole::Shell);
+    fn at(w: &Workbench, screen: Size, role: PaneRole) -> Rect {
+        w.rects(screen).unwrap().into_iter().find(|(r, _)| *r == role).unwrap().1
     }
 
-    /// The request this layout exists to serve: the pane that holds the agent
-    /// waiting on you is not a sliver next to the shell, it is the shell's
-    /// equal.
     #[test]
-    fn the_agent_pane_is_the_same_size_as_the_shell_at_every_width() {
-        for cols in MIN_COLS..400u16 {
-            let screen = Size::new(cols, 40);
-            let rects = Workbench::new().rects(screen).unwrap();
-            let at = |role| rects.iter().find(|(r, _)| *r == role).unwrap().1;
-            let (shell, agent) = (at(PaneRole::Shell), at(PaneRole::Agent));
-            assert!(
-                shell.w.abs_diff(agent.w) <= 1,
-                "the shell is {shell:?} and the agent pane {agent:?} at {cols} columns"
-            );
-            assert_eq!(shell.h, agent.h);
-        }
+    fn the_default_layout_is_a_sidebar_and_a_view_with_the_view_focused() {
+        let w = Workbench::new();
+        let rects = w.rects(SCREEN).unwrap();
+        assert_eq!(rects.len(), 2);
+        let (tree, view) = (at(&w, SCREEN, PaneRole::Tree), at(&w, SCREEN, PaneRole::View));
+        assert!(tree.x < view.x, "the sidebar is on the left");
+        assert_eq!(tree.y, 0);
+        assert_eq!(tree.h, view.h, "both are full height");
+        assert!(tree.w < view.w, "a tree of names does not need a terminal's width");
+        assert_eq!(w.focus(), PaneRole::View);
     }
 
     /// The invariant the layout algebra is used *for*: no gaps, no overlaps, no
-    /// pane off the edge, at every size — including the awkward ones where a
-    /// hand-rolled split with a nested column drifts.
+    /// pane off the edge, at every size.
     #[test]
     fn the_panes_tile_the_area_exactly_at_every_size() {
         for cols in MIN_COLS..400u16 {
@@ -743,24 +589,20 @@ mod tests {
                         u32::from(r.x) + u32::from(r.w) <= u32::from(area.w),
                         "a pane runs off a {cols}-column screen: {r:?}"
                     );
-                    assert!(
-                        u32::from(r.y) + u32::from(r.h) <= u32::from(area.h),
-                        "a pane runs off the bottom of a {rows}-row screen: {r:?}"
-                    );
+                    assert_eq!(r.h, area.h, "both panes are full height");
                 }
             }
         }
     }
 
     /// Every pane gets a title row and at least one row of content at the
-    /// smallest size artm agrees to draw. A pane that can only show its own
-    /// title is a pane that is lying about being there.
+    /// smallest size artm agrees to draw.
     #[test]
     fn no_pane_is_left_with_only_its_title_at_the_minimum_size() {
-        let rects = Workbench::new().rects(Size::new(MIN_COLS, MIN_ROWS)).unwrap();
-        for (role, rect) in rects {
-            assert!(rect.h >= 2, "{role:?} has {} rows at the minimum size", rect.h);
-            assert!(rect.w >= 10, "{role:?} is {} columns wide at the minimum size", rect.w);
+        let screen = Size::new(MIN_COLS, MIN_ROWS);
+        for (role, rect) in Workbench::new().content_rects(screen).unwrap() {
+            assert!(rect.h >= 2, "{role:?} has {} content rows at the minimum size", rect.h);
+            assert!(rect.w >= 10, "{role:?} is {} content columns wide", rect.w);
         }
     }
 
@@ -788,82 +630,91 @@ mod tests {
         assert!(Workbench::new().rects(Size::new(80, 7)).is_err(), "too few rows is also refused");
     }
 
-    #[test]
-    fn the_sidebar_is_the_narrow_one_and_the_two_terminals_share_the_rest() {
-        let rects = Workbench::new().rects(SCREEN).unwrap();
-        let at = |role| rects.iter().find(|(r, _)| *r == role).unwrap().1;
-        let (roster, shell) = (at(PaneRole::Roster), at(PaneRole::Shell));
-        assert!(roster.w < shell.w, "a list of names does not need a terminal's width");
-        assert!(
-            u32::from(shell.w) + u32::from(at(PaneRole::Agent).w) > u32::from(SCREEN.cols) / 2,
-            "the two terminals get most of the screen between them"
-        );
-    }
-
-    #[test]
-    fn the_shell_size_sent_to_the_daemon_is_the_shell_panes_own_content_rect() {
-        let w = Workbench::new();
-        let rect = w.content_rect(SCREEN, PaneRole::Shell).unwrap();
-        assert_eq!(w.shell_size(SCREEN).unwrap(), Size::new(rect.w, rect.h));
-        assert_eq!(
-            rect.w + 1,
-            w.rect_of(SCREEN, PaneRole::Shell).unwrap().w,
-            "the rule column is not the shell's to wrap text in"
-        );
-        assert!(
-            w.shell_size(SCREEN).unwrap().cols < SCREEN.cols,
-            "the agent's shell is narrower than the terminal, and the daemon must be told"
-        );
-    }
-
-    /// A fifth of a very wide terminal is forty columns of short names, so the
-    /// sidebar stops growing and the terminals take the rest.
+    /// A quarter of a very wide terminal is seventy columns of short labels, so
+    /// the sidebar stops growing and the view takes the rest.
     #[test]
     fn the_sidebar_stops_growing_once_it_is_wide_enough_for_its_names() {
-        let narrow = Workbench::new().rect_of(Size::new(80, 24), PaneRole::Roster).unwrap();
-        assert!(narrow.w < MAX_SIDEBAR_COLS, "the proportion still rules a narrow screen");
-
+        assert!(
+            at(&Workbench::new(), Size::new(80, 24), PaneRole::Tree).w < MAX_SIDEBAR_COLS,
+            "the proportion still rules a narrow screen"
+        );
         for cols in [200u16, 300, 400] {
+            let screen = Size::new(cols, 24);
             let w = Workbench::new();
-            let rects = w.rects(Size::new(cols, 24)).unwrap();
-            let at = |role| rects.iter().find(|(r, _)| *r == role).unwrap().1;
             assert!(
-                at(PaneRole::Roster).w <= MAX_SIDEBAR_COLS,
-                "the sidebar is {} columns wide at {cols}",
-                at(PaneRole::Roster).w
+                at(&w, screen, PaneRole::Tree).w <= MAX_SIDEBAR_COLS,
+                "the sidebar is {} columns at {cols}",
+                at(&w, screen, PaneRole::Tree).w
             );
-            assert!(
-                at(PaneRole::Shell).w.abs_diff(at(PaneRole::Agent).w) <= 1,
-                "and the terminals still share the rest evenly: {rects:?}"
-            );
-            let covered: usize = rects
-                .iter()
-                .filter(|(r, _)| *r != PaneRole::Spaces)
-                .map(|(_, r)| r.w as usize)
-                .sum();
+            let rects = w.rects(screen).unwrap();
+            let covered: usize = rects.iter().map(|(_, r)| r.w as usize).sum();
             assert_eq!(covered, cols as usize, "the capped layout still tiles");
         }
     }
 
-    /// The ceiling is artm's opinion and the user's drag is the user's, so the
-    /// drag wins — and `=` hands the opinion back.
+    /// The ceiling is artm's opinion and a drag is the user's, so the drag wins
+    /// — and `=` hands the opinion back.
     #[test]
     fn resizing_the_sidebar_past_the_ceiling_pins_it_there_until_equalized() {
         let wide = Size::new(300, 24);
         let mut w = Workbench::new();
-        assert!(w.rect_of(wide, PaneRole::Roster).unwrap().w <= MAX_SIDEBAR_COLS);
+        assert!(at(&w, wide, PaneRole::Tree).w <= MAX_SIDEBAR_COLS);
 
-        w.focus_role(PaneRole::Roster);
-        assert!(w.resize_focus(artm_core::Dir::Right, 100));
+        w.focus_role(PaneRole::Tree);
+        assert!(w.resize_focus(Dir::Right, 100));
         assert!(
-            w.rect_of(wide, PaneRole::Roster).unwrap().w > MAX_SIDEBAR_COLS,
+            at(&w, wide, PaneRole::Tree).w > MAX_SIDEBAR_COLS,
             "a deliberate drag is not undone by the ceiling"
         );
 
         w.equalize();
+        assert!(at(&w, wide, PaneRole::Tree).w <= MAX_SIDEBAR_COLS, "`=` puts the ceiling back");
+    }
+
+    /// One mirrored pane means one boundary, which is the simplification the
+    /// shell pane's removal paid for: there is nothing left to keep equal.
+    #[test]
+    fn a_resize_moves_the_one_boundary_and_a_vertical_one_says_it_cannot() {
+        let mut w = Workbench::new();
+        let before = at(&w, SCREEN, PaneRole::Tree).w;
+        for focus in PaneRole::ALL {
+            let mut w = Workbench::new();
+            w.focus_role(focus);
+            assert!(w.resize_focus(Dir::Right, 40), "{focus:?} can widen the sidebar");
+            assert!(at(&w, SCREEN, PaneRole::Tree).w > before, "{focus:?}");
+            let rects = w.rects(SCREEN).unwrap();
+            let covered: usize = rects.iter().map(|(_, r)| r.w as usize).sum();
+            assert_eq!(covered, SCREEN.cols as usize, "a resize must not break the tiling");
+        }
+        w.focus_role(PaneRole::View);
+        assert!(!w.resize_focus(Dir::Down, 10), "both panes are full height");
+        assert!(!w.resize_focus(Dir::Up, 10));
+    }
+
+    #[test]
+    fn focus_moves_between_the_two_panes_through_the_layout_tree() {
+        let mut w = Workbench::new();
+        let (area, _) = Workbench::split_status(SCREEN).unwrap();
+        assert!(w.focus_dir(area, Dir::Left));
+        assert_eq!(w.focus(), PaneRole::Tree);
+        assert!(!w.focus_dir(area, Dir::Left), "there is nothing left of the sidebar");
+        assert!(w.focus_dir(area, Dir::Right));
+        assert_eq!(w.focus(), PaneRole::View);
+        assert!(!w.focus_dir(area, Dir::Right));
+        assert!(!w.focus_dir(area, Dir::Up), "both panes are full height");
+    }
+
+    /// The view's size is what the daemon is told, and it is the content size:
+    /// the rule column is not the view's to wrap text in.
+    #[test]
+    fn the_size_sent_to_the_daemon_is_the_views_content_rect() {
+        let w = Workbench::new();
+        let rect = w.content_rect(SCREEN, PaneRole::View).unwrap();
+        assert_eq!(w.view_size(SCREEN).unwrap(), Size::new(rect.w, rect.h));
+        assert_eq!(rect.w + 1, at(&w, SCREEN, PaneRole::View).w);
         assert!(
-            w.rect_of(wide, PaneRole::Roster).unwrap().w <= MAX_SIDEBAR_COLS,
-            "`=` puts the ceiling back"
+            w.view_size(SCREEN).unwrap().cols < SCREEN.cols,
+            "the sidebar's columns are not the view's, and the daemon must be told"
         );
     }
 
@@ -875,10 +726,9 @@ mod tests {
             let screen = Size::new(cols, 24);
             let w = Workbench::new();
             let rules = w.rules(screen).unwrap();
-            let content = w.content_rects(screen).unwrap();
             assert_eq!(rules.len(), PaneRole::ALL.len(), "one rule per pane at {cols} columns");
             for rule in &rules {
-                for (role, c) in &content {
+                for (role, c) in &w.content_rects(screen).unwrap() {
                     assert!(
                         rule.x < c.x || rule.x >= c.x + c.w,
                         "a rule at {} is inside {role:?}'s content {c:?} at {cols} columns",
@@ -886,21 +736,6 @@ mod tests {
                     );
                 }
             }
-        }
-    }
-
-    /// The two mirrored panes stay equal *after* the rule column is taken off
-    /// each of them, which is the form of the equality the daemon's one-size
-    /// resize actually depends on.
-    #[test]
-    fn the_two_terminals_are_equal_in_content_and_not_merely_in_rect() {
-        for cols in MIN_COLS..400u16 {
-            let screen = Size::new(cols, 24);
-            let w = Workbench::new();
-            let shell = w.content_rect(screen, PaneRole::Shell).unwrap();
-            let agent = w.content_rect(screen, PaneRole::Agent).unwrap();
-            assert!(shell.w.abs_diff(agent.w) <= 1, "{shell:?} and {agent:?} at {cols} columns");
-            assert_eq!(shell.h, agent.h);
         }
     }
 
@@ -913,119 +748,35 @@ mod tests {
         for id in &locals {
             assert!(Workbench::role_of(*id).is_some());
         }
-        // Every id a SlotMap hands out has generation >= 1.
         for slot in 0..4u32 {
             for generation in 1..4u16 {
                 let daemon_id = PaneId::from_parts(slot, generation);
                 assert!(
                     !locals.contains(&daemon_id),
-                    "{daemon_id:?} could be handed out by a daemon slot map"
+                    "{daemon_id:?} is both a daemon id and a local one"
                 );
             }
         }
-        assert_eq!(LOCAL_GENERATION, 0);
-    }
-
-    /// Focus follows geometry rather than a list of roles, which has one
-    /// consequence worth pinning: `h` out of a full-height terminal lands on
-    /// the *top* sidebar pane, because the layout algebra breaks a tie on
-    /// perpendicular alignment and the shell's top edge lines up with the
-    /// spaces pane's. `j` is then the agents list. This is the tree's own rule
-    /// applied consistently, and a role-ordered exception for one key would be
-    /// a second focus model to keep in step with the first.
-    #[test]
-    fn focus_moves_along_the_row_through_the_layout_tree() {
-        let mut w = Workbench::new();
-        let (area, _) = Workbench::split_status(SCREEN).unwrap();
-        assert!(w.focus_dir(area, Dir::Left));
-        assert_eq!(w.focus(), PaneRole::Spaces, "left of the shell is the top of the sidebar");
-        assert!(!w.focus_dir(area, Dir::Left), "there is nothing left of the sidebar");
-        assert!(w.focus_dir(area, Dir::Down));
-        assert_eq!(w.focus(), PaneRole::Roster, "and the agents list is one below it");
-        assert!(w.focus_dir(area, Dir::Right));
-        assert_eq!(w.focus(), PaneRole::Shell);
-        assert!(w.focus_dir(area, Dir::Right));
-        assert_eq!(w.focus(), PaneRole::Agent);
-        assert!(!w.focus_dir(area, Dir::Right));
-    }
-
-    /// The stacked sidebar is why the layout is a tree rather than a row: `k`
-    /// and `j` have somewhere to go, and nothing here had to teach them.
-    #[test]
-    fn focus_moves_up_and_down_inside_the_sidebar() {
-        let mut w = Workbench::new();
-        let (area, _) = Workbench::split_status(SCREEN).unwrap();
-        w.focus_role(PaneRole::Roster);
-        assert!(w.focus_dir(area, Dir::Up));
-        assert_eq!(w.focus(), PaneRole::Spaces);
-        assert!(!w.focus_dir(area, Dir::Up), "there is nothing above the spaces");
-        assert!(w.focus_dir(area, Dir::Down));
-        assert_eq!(w.focus(), PaneRole::Roster);
-
-        w.focus_role(PaneRole::Shell);
-        assert!(!w.focus_dir(area, Dir::Up), "the two terminals are full height");
     }
 
     #[test]
-    fn equalizing_restores_the_default_proportions_rather_than_equal_thirds() {
+    fn binding_the_view_records_the_daemons_id_for_the_mirror() {
         let mut w = Workbench::new();
-        let before = w.rects(SCREEN).unwrap();
-        assert!(w.resize_focus(Dir::Right, 60));
-        assert_ne!(w.rects(SCREEN).unwrap(), before, "the resize did something");
-        w.equalize();
-        assert_eq!(w.rects(SCREEN).unwrap(), before, "`=` puts the layout back");
-    }
+        assert_eq!(w.view_pane(), None);
+        let real = PaneId::from_parts(7, 3);
+        w.bind_view(real);
+        assert_eq!(w.bound_pane(PaneRole::View), Some(real));
+        assert_eq!(w.bound_pane(PaneRole::Tree), None, "a tree has no pane to mirror");
+        assert!(Workbench::role_of(real).is_none(), "a daemon id is not a role");
 
-    #[test]
-    fn resizing_moves_the_sidebar_boundary_and_leaves_the_two_terminals_equal() {
-        let mut w = Workbench::new();
-        let wide = Size::new(200, 50);
-        let before = Workbench::new().rect_of(wide, PaneRole::Roster).unwrap().w;
-
-        w.focus_role(PaneRole::Roster);
-        assert!(w.resize_focus(Dir::Right, 40), "the sidebar can grow");
-        let rects = w.rects(wide).unwrap();
-        let at = |role| rects.iter().find(|(r, _)| *r == role).unwrap().1;
-        assert!(at(PaneRole::Roster).w > before, "the sidebar took the room");
-        assert!(
-            at(PaneRole::Shell).w.abs_diff(at(PaneRole::Agent).w) <= 1,
-            "and the two terminals stayed equal: {rects:?}"
+        w.set_lease(LeaseView::Mine);
+        w.unbind_view();
+        assert_eq!(w.view_pane(), None);
+        assert_eq!(
+            w.lease(),
+            LeaseView::Unknown,
+            "and the lease goes with it: a lease is a claim about one pane"
         );
-
-        let covered: usize =
-            rects.iter().filter(|(r, _)| *r != PaneRole::Spaces).map(|(_, r)| r.w as usize).sum();
-        assert_eq!(covered, wide.cols as usize, "a resize must not break the tiling");
-    }
-
-    /// Focus does not choose which boundary moves, so a resize from the agent
-    /// pane cannot steal the shell's columns.
-    #[test]
-    fn a_horizontal_resize_never_moves_the_boundary_between_the_two_terminals() {
-        for focus in PaneRole::ALL {
-            for (dir, delta) in [(Dir::Left, 30), (Dir::Right, 30)] {
-                let mut w = Workbench::new();
-                w.focus_role(focus);
-                w.resize_focus(dir, delta);
-                let rects = w.rects(SCREEN).unwrap();
-                let at = |role| rects.iter().find(|(r, _)| *r == role).unwrap().1;
-                assert!(
-                    at(PaneRole::Shell).w.abs_diff(at(PaneRole::Agent).w) <= 1,
-                    "{focus:?} resized {dir:?} and the halves came apart: {rects:?}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn a_vertical_resize_divides_the_sidebar_and_does_nothing_to_a_terminal() {
-        let mut w = Workbench::new();
-        let before = w.rect_of(SCREEN, PaneRole::Spaces).unwrap().h;
-        w.focus_role(PaneRole::Spaces);
-        assert!(w.resize_focus(Dir::Down, 100));
-        assert!(w.rect_of(SCREEN, PaneRole::Spaces).unwrap().h > before);
-
-        w.focus_role(PaneRole::Shell);
-        assert!(!w.resize_focus(Dir::Down, 100), "a full-height pane has no vertical neighbour");
     }
 
     // ---- the lease ----
@@ -1036,8 +787,9 @@ mod tests {
     fn an_unknown_lease_refuses_input_rather_than_guessing() {
         let w = Workbench::new();
         assert_eq!(w.lease(), LeaseView::Unknown);
-        assert!(!w.lease().may_type(), "artm must not type into a shell it cannot account for");
+        assert!(!w.lease().may_type(), "artm must not type into a pane it cannot account for");
         assert!(w.lease().describe().contains("unknown"));
+        assert_eq!(w.lease_of(PaneRole::Tree), LeaseView::Unknown, "and a list takes no typing");
     }
 
     #[test]
@@ -1055,9 +807,9 @@ mod tests {
     }
 
     /// Blocked is free even though the run is not idle, because a question
-    /// never touches the PTY — which is the behaviour the middle pane wants.
+    /// never touches the PTY — which is exactly the state the view exists for.
     #[test]
-    fn a_blocked_run_leaves_the_shell_claimable() {
+    fn a_blocked_run_leaves_its_pane_claimable() {
         assert!(LeaseView::Blocked.could_claim());
         assert!(LeaseView::Nobody.could_claim());
         assert!(!LeaseView::Agent.could_claim(), "a running turn must not be interleaved with");
@@ -1065,7 +817,7 @@ mod tests {
     }
 
     #[test]
-    fn every_lease_state_has_something_to_say_in_the_pane_header() {
+    fn every_lease_state_has_something_to_say_on_the_status_row() {
         for lease in [
             LeaseView::Unknown,
             LeaseView::Nobody,
@@ -1079,42 +831,8 @@ mod tests {
     }
 
     #[test]
-    fn only_the_two_terminals_are_fed_from_the_daemons_grids() {
-        assert!(PaneRole::Shell.is_mirrored());
-        assert!(PaneRole::Agent.is_mirrored());
-        assert!(!PaneRole::Roster.is_mirrored(), "the roster is composed from events, not cells");
-        assert!(!PaneRole::Spaces.is_mirrored());
-    }
-
-    #[test]
-    fn binding_a_mirrored_pane_records_the_daemons_id_for_the_mirror() {
-        let mut w = Workbench::new();
-        assert_eq!(w.shell_pane(), None);
-        assert_eq!(w.agent_pane(), None);
-        let (shell, agent) = (PaneId::from_parts(7, 3), PaneId::from_parts(9, 1));
-        w.bind_shell(shell);
-        w.bind_agent(agent);
-        assert_eq!(w.bound_pane(PaneRole::Shell), Some(shell));
-        assert_eq!(w.bound_pane(PaneRole::Agent), Some(agent));
-        assert_eq!(w.bound_pane(PaneRole::Roster), None, "a list has no pane to mirror");
-        assert!(Workbench::role_of(shell).is_none(), "a daemon id is not a role");
-
-        w.unbind_agent();
-        assert_eq!(w.agent_pane(), None);
-        assert_eq!(w.agent_lease(), LeaseView::Unknown, "and nothing may be typed into it");
-    }
-
-    /// The two mirrored panes hold their leases separately: an agent waiting on
-    /// you is answerable even while a turn is running in the shell.
-    #[test]
-    fn the_agent_pane_holds_its_own_lease() {
-        let mut w = Workbench::new();
-        w.set_lease(LeaseView::Agent);
-        w.set_agent_lease(LeaseView::Blocked);
-        assert_eq!(w.lease_of(PaneRole::Shell), LeaseView::Agent);
-        assert_eq!(w.lease_of(PaneRole::Agent), LeaseView::Blocked);
-        assert!(w.lease_of(PaneRole::Agent).could_claim(), "the question can be answered");
-        assert!(!w.lease_of(PaneRole::Shell).could_claim(), "the shell is still the agent's");
-        assert_eq!(w.lease_of(PaneRole::Spaces), LeaseView::Unknown);
+    fn only_the_view_is_fed_from_the_daemons_grids() {
+        assert!(PaneRole::View.is_mirrored());
+        assert!(!PaneRole::Tree.is_mirrored(), "the tree is composed from events, not cells");
     }
 }

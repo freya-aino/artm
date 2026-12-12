@@ -179,6 +179,7 @@ pub struct Config {
     pub notify: NotifyConfig,
     pub keymap: KeymapConfig,
     pub hook: Vec<HookSpec>,
+    pub harness: Vec<HarnessSpec>,
 }
 
 impl Default for Config {
@@ -196,6 +197,7 @@ impl Default for Config {
             notify: NotifyConfig::default(),
             keymap: KeymapConfig::default(),
             hook: Vec::new(),
+            harness: Vec::new(),
         }
     }
 }
@@ -1229,6 +1231,108 @@ impl HookSpec {
         }
         Ok(())
     }
+}
+
+// ---------------------------------------------------------------- harnesses
+
+/// A harness artm can start: an agent program, and how it says what it is doing.
+///
+/// This is the table [ADR-0036](../artm-proto/SPEC.md#adr-0036--a-harness-reports-its-own-state-artm-never-infers-one)
+/// argues for, and it reuses a name [ADR-0020](SPEC.md#adr-0020--the-schema-describes-the-harness-artm-is)
+/// deleted on purpose. What the deleted one had and this one does not: state
+/// rules, a priority order, a debounce window, an exit classifier, render and
+/// deliver templates, an MCP block. Those were a machine for *guessing* what an
+/// agent was doing. What is left is a name, an argv, where to run it, and
+/// whether it can be trusted to say what it is doing — and a harness that
+/// cannot say is drawn as unknown rather than guessed at.
+///
+/// `[[harness]]` is in [`crate::trust::EXEC_KEYS`]: a harness entry is an argv,
+/// so a repository that could add one could run code by being cloned.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct HarnessSpec {
+    /// What `artm agent spawn <name>` and `[[harness]]` merging key on.
+    pub name: String,
+    /// Argv, never a shell string: there is no quoting to get wrong and nothing
+    /// to inject into. `command[0]` is resolved on the daemon's `PATH`.
+    pub command: Vec<String>,
+    /// Added to the pane's environment on top of what artm exports.
+    pub env: BTreeMap<String, String>,
+    pub cwd: HarnessCwd,
+    /// Whether a spawn makes a worktree of its own by default.
+    ///
+    /// The default is `true`, because an agent that edits the directory you are
+    /// working in is the failure mode this product exists to avoid, and
+    /// `artm agent spawn` is meant to be a thing you do without thinking.
+    pub worktree: bool,
+    pub report: HarnessReport,
+}
+
+impl Default for HarnessSpec {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            command: Vec::new(),
+            env: BTreeMap::new(),
+            cwd: HarnessCwd::Worktree,
+            worktree: true,
+            report: HarnessReport::None,
+        }
+    }
+}
+
+impl HarnessSpec {
+    /// Check the harness could ever start.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.name.is_empty() {
+            return Err("a harness needs a name; it is what `artm agent spawn` takes".to_owned());
+        }
+        if self.command.is_empty() {
+            return Err(format!("harness {:?} has no command to run", self.name));
+        }
+        if self.command.iter().any(String::is_empty) {
+            return Err(format!("harness {:?} has an empty argument", self.name));
+        }
+        Ok(())
+    }
+
+    /// Whether this harness is expected to report its own state at all.
+    #[must_use]
+    pub const fn reports(&self) -> bool {
+        !matches!(self.report, HarnessReport::None)
+    }
+}
+
+/// Where a harness runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HarnessCwd {
+    /// A worktree of its own, made at spawn time.
+    #[default]
+    Worktree,
+    /// The session's own directory, shared with everything else in it.
+    Session,
+}
+
+/// How a harness tells artm what it is doing.
+///
+/// Three values and no fourth: artm either hears it from the harness, hears it
+/// from a shim the user wrote, or does not hear it. There is deliberately no
+/// `screen` or `pattern` value here, and adding one would be re-deciding
+/// ADR-0036 rather than configuring it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HarnessReport {
+    /// The harness speaks artm's agent vocabulary itself.
+    Native,
+    /// Something the user wired up calls `artm agent report`, which may have
+    /// inferred the state — so it says so, and the state arrives at
+    /// `Confidence::Medium`.
+    Shim,
+    /// Nothing reports. The agent is listed, its pane is watchable, and its
+    /// state stays `Unknown`: artm does not guess.
+    #[default]
+    None,
 }
 
 // ---------------------------------------------------------------- keymap

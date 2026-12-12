@@ -299,6 +299,42 @@ applying `on_failure`, running the hook **inside the run's sandbox** for the
 run outside a run's sandbox, which is why they are gated behind `allow_exec`
 rather than merely sandboxed.
 
+## Harnesses
+
+**`[[harness]]` names an agent program artm can start, and how that program says
+what it is doing.** The decision it implements is
+[ADR-0036](../artm-proto/SPEC.md#adr-0036--a-harness-reports-its-own-state-artm-never-infers-one),
+in `artm-proto` because the wire is where it binds; what this crate owes is the
+table, its validation and its gate.
+
+Requirements:
+
+- `name` identifies it. It is the word `artm agent spawn` takes, and it is an
+  identity key for layering — so a user layer **refines** a harness rather than
+  replacing the list it is in, and two entries sharing a name are one harness
+  described twice.
+- `command` is an **argv**, never a shell string, for the reason hooks are: there
+  is no quoting to get wrong and nothing to inject into. A harness with no
+  command is fatal at load, named.
+- `report` is `native`, `shim` or `none`, and there is deliberately **no fourth
+  value**. A `screen` or `pattern` value would be ADR-0036 re-decided, not
+  configured. `none` is legal and **warned about**: its agents are listed and
+  watchable with state `Unknown`, and the warning exists so a user never waits
+  for a state that is never coming.
+- `worktree` defaults to **true**, because an agent editing the tree you are
+  working in is the failure this product exists to avoid, and spawning one is
+  meant to be a thing you do without thinking.
+- `[[harness]]` is in `EXEC_KEYS`. A harness entry is a command, so a repository
+  that could add one could run code by being cloned. A trusted-without-exec
+  project config has its harnesses stripped and is told so, exactly as its hooks
+  are.
+
+What this table deliberately does **not** have is the list in ADR-0020 below:
+no state rules, no priority order, no debounce window, no exit classifier, no
+render or deliver templates, no MCP block. Those tuned a guess. The name is
+reused anyway, so that the lineage is visible rather than hidden — see ADR-0036,
+which argues the reuse.
+
 ## ADR-0007 — modal, not prefix-bound
 
 **Decision.** artm is modally bound. Insert mode forwards every byte to the
@@ -401,6 +437,16 @@ inference is obsolete by construction, not by circumstance.
 
 **Consequence.** No crate owns caches any more, so `artm_core::ids::CacheRootId`
 had no referent. It has since been removed from `artm-core`.
+
+**What came back, and why it is not what was removed.** `HarnessSpec` exists
+again — see [Harnesses](#harnesses) above — and it is four fields and a name.
+Every type listed in the context paragraph stayed deleted, because every one of
+them tuned an inference, and
+[ADR-0036](../artm-proto/SPEC.md#adr-0036--a-harness-reports-its-own-state-artm-never-infers-one)
+is explicit that artm still infers nothing: a harness either reports its state
+or is drawn as unknown. "Any type that existed to tune an inference is obsolete
+by construction" holds as written; a type that says *which program to start* was
+never one of those.
 
 ## ADR-0021 — a credential is a reference, never a value
 

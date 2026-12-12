@@ -36,12 +36,14 @@ use serde::{Deserialize, Serialize};
 /// | `run.cwd_fixed` | the directory every command runs in |
 /// | `notify.command` | an argv run on a state change |
 /// | `daemon` | the socket, and so which daemon a client talks to |
+/// | `harness` | an argv for an agent program, and the directory it runs in |
 /// | `trust` | the gate itself |
 ///
 /// Whole tables rather than individual leaves for `provider` and `sandbox` on
 /// purpose: a key added to either later is dangerous by default, and a gate that
 /// must be extended for every new key is a gate that will be forgotten.
 pub const EXEC_KEYS: &[&str] = &[
+    "harness",
     "hook",
     "hooks",
     "provider",

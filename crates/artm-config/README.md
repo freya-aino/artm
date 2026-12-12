@@ -5,9 +5,12 @@ gate.
 
 **Current state: implemented, and now describing the right world.** Loading,
 layering, provenance, the trust gate and keymap resolution all work and are well
-covered. The schema was reworked after the pivot: the harness, classifier, MCP
-and cache sections are gone and `[provider]`, `[sandbox]`, `[shell]` and `[run]`
-took their place, so `schema_version` is **2**. What is still missing is
+covered. The schema was reworked after the pivot: the classifier, MCP and cache
+sections are gone and `[provider]`, `[sandbox]`, `[shell]` and `[run]` took
+their place, so `schema_version` is **2**. `[[harness]]` came back at that
+version — additively, and as four fields rather than a classifier — so the
+multiplexer can start an agent program and list what it reports; see
+[SPEC.md](SPEC.md#harnesses). What is still missing is
 *consumers* — most of what this crate parses has nothing downstream reading it
 yet, because `artm-run`, `artmd` and `artm` are empty. The rules are in
 [SPEC.md](SPEC.md).
@@ -23,7 +26,7 @@ yet, because `artm-run`, `artmd` and `artm` are empty. The rules are in
 | `keymap` | `Keymap`, `Chord`, `Key`, `Mode`, `Mods`, `KeyProblem` | 19 |
 | `lib` | `Loader`, `Loaded`, `LAYER_FILES` — assembling the layers | 22 |
 
-**101 tests, all passing** (was 63 before the rework).
+**106 tests, all passing** (was 63 before the rework).
 
 ## The configuration surface
 
@@ -45,6 +48,9 @@ What a run is built from, which is what `artm-run` will read:
 
 [daemon] [ui] [defaults] [worktree] [notify] [keymap]  — unchanged by the pivot
 [[hook]]              validated and gated; see "Known gaps"
+[[harness]]           name, command, env, cwd, worktree, report — an agent
+                      program the multiplexer can start; gated, because an
+                      entry is an argv
 ```
 
 `BudgetConfig`, `JobsConfig` and `InterruptMax` deliberately *mirror*

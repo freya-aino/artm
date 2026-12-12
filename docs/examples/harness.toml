@@ -1,0 +1,50 @@
+# An example harness layer: `~/.config/artm/harness.toml`.
+#
+# A harness is an agent program artm can start in a pane, keep in the
+# background, and list beside every other agent. `artm agent spawn <name>` takes
+# the name below; the multiplexer shows the agent under its project with
+# whatever state the harness has reported.
+#
+# `command` is an argv, never a shell string: there is no quoting to get wrong
+# and nothing to inject into. `[[harness]]` is gated by the trust gate, so a
+# repository cannot ship one without `artm trust --allow-exec` -- an entry here
+# is a command, and cloning a repo must not be enough to run one.
+#
+# `report` is the field that matters most, and it has three values:
+#
+#   native  the harness speaks artm's agent vocabulary itself and says what it
+#           is doing. artm's own `artm-agent` is this.
+#   shim    something you wired up calls `artm agent report` on its behalf --
+#           a hook in the harness's own configuration, three lines of shell.
+#           A shim that *inferred* the state passes `--derived`, and artm draws
+#           it as a maybe rather than a certainty.
+#   none    nothing reports. The agent is listed and its pane is watchable, and
+#           its state stays unknown, because artm does not read a screen to
+#           guess what an agent is doing (ADR-0036).
+
+# artm's own harness: one model, one context, one thread, a chat of its own.
+[[harness]]
+name = "artm-agent"
+command = ["artm-agent"]
+report = "native"
+# A worktree per agent is the default, and this is the reason it is: an agent
+# editing the tree you are working in is the failure this product exists to
+# avoid.
+worktree = true
+cwd = "worktree"
+
+# Somebody else's CLI, with a hook of its own calling `artm agent report`.
+[[harness]]
+name = "claude"
+command = ["claude"]
+report = "shim"
+worktree = true
+
+# The same CLI, pointed at the session's own directory and reporting nothing:
+# listed, watchable, and honestly unknown.
+[[harness]]
+name = "claude-here"
+command = ["claude"]
+cwd = "session"
+worktree = false
+report = "none"

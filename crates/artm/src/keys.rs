@@ -142,8 +142,9 @@ impl InputRouter {
     /// Build from a loaded configuration.
     ///
     /// `ui.mouse` decides whether a mouse report becomes an event here or stays
-    /// bytes bound for the pane: only [`MouseMode::Artm`] means artm itself is
-    /// going to act on the mouse. See
+    /// bytes bound for the pane: only
+    /// [`MouseMode::Artm`](artm_config::schema::MouseMode::Artm) means artm
+    /// itself is going to act on the mouse. See
     /// [`InputDecoder::set_decode_mouse`](artm_term::InputDecoder::set_decode_mouse).
     #[must_use]
     pub fn from_config(loaded: &artm_config::Loaded) -> Self {

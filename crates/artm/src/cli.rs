@@ -67,7 +67,7 @@ pub struct Cli {
 static DEFAULT_VERB: Verb = Verb::Attach { target: None, passthrough: false };
 
 impl Cli {
-    /// The verb to run: what was typed, or [`DEFAULT_VERB`].
+    /// The verb to run: what was typed, or the default verb, `attach`.
     #[must_use]
     pub fn verb(&self) -> &Verb {
         self.command.as_ref().unwrap_or(&DEFAULT_VERB)

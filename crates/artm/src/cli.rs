@@ -477,6 +477,7 @@ pub fn daemon_variant(m: &DaemonMsg) -> &'static str {
         DaemonMsg::WaitResult { .. } => "WaitResult",
         DaemonMsg::ProviderStatus(_) => "ProviderStatus",
         DaemonMsg::Error { .. } => "Error",
+        DaemonMsg::SessionPaths(_) => "SessionPaths",
     }
 }
 

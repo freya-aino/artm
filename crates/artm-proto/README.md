@@ -22,17 +22,27 @@ The protocol's rules and reasoning are in [SPEC.md](SPEC.md).
 | `tests/golden.rs` | Byte-level encoding pins | 34 |
 
 **79 tests, all passing** (was 52 before the pruning pass: 43 unit + 9 golden).
-`PROTO_MAJOR = 0`, `PROTO_MINOR = 3`.
+`PROTO_MAJOR = 0`, `PROTO_MINOR = 4`.
 
-The minor is at 3 because `CheckProvider` and `ProviderStatus` were appended
+The minor is at 4 because `ListSessionPaths` and `SessionPaths` were appended
+behind `Features::SESSION_PATHS` — bit 17, the next one up from
+`PROVIDER_CHECK` and still clear of the reserved range. They carry one fact the
+client could not otherwise have: the directory each session's shell is in,
+which is what its spaces pane labels a session by. It is a message rather than
+a field on `SessionSummary` because under postcard a new field is exactly as
+breaking as an inserted variant, and a field cannot be feature-gated.
+`feature_bits_keep_their_values` now pins ten bits and `Features::all()` as
+`0x3_00ff`.
+
+The minor was at 3 because `CheckProvider` and `ProviderStatus` were appended
 behind `Features::PROVIDER_CHECK`, which is the **first bit taken from above the
 turn protocol's reserved range** — bit 16, not bit 8, because 8..=15 are
 promised to messages that do not exist yet and a promise kept only while
 nothing wants the bits is not a promise. The five-step rule in
 `msg::TURN_PROTOCOL_RESERVED` was followed as written: appended, next free bit
 outside the range, `required_feature` arm, a golden for the bit and the tags,
-minor bumped. `feature_bits_keep_their_values` now pins nine bits and
-`Features::all()` as `0x1_00ff`, so the next allocation has to come back here.
+minor bumped — the same five steps the `SESSION_PATHS` pass above followed,
+which is the point of writing them down.
 
 The minor was at 2 because `Reason::ModelAsked` was appended when the daemon was
 built: `Reason` could not state the commonest cause of `AwaitingInput`, which

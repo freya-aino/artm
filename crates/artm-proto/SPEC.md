@@ -11,7 +11,15 @@ into a writer, so the framing state machine cannot be caught halfway through a
 syscall. That is what makes it correct under non-blocking sockets and trivially
 unit-testable.
 
-Current version: `PROTO_MAJOR = 0`, `PROTO_MINOR = 2`.
+Current version: `PROTO_MAJOR = 0`, `PROTO_MINOR = 4`.
+
+The bump to 4 appends `ClientMsg::ListSessionPaths` and
+`DaemonMsg::SessionPaths` behind `Features::SESSION_PATHS` (bit 17), so a
+client can label a session by the folder its shell is in. A new **field** on
+`SessionSummary` would have been the smaller-looking change and the wrong one:
+postcard is not self-describing, so a field is as breaking as an inserted
+variant and cannot be gated behind a bit. The bump to 3 appended
+`CheckProvider` and `ProviderStatus` behind `Features::PROVIDER_CHECK`.
 
 The bump to 2 is the first use of this document's own additive procedure:
 `Reason::ModelAsked` was **appended** to `Reason` so that a daemon reporting

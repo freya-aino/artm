@@ -236,6 +236,7 @@ fn variant_name(msg: &ClientMsg) -> &'static str {
         ClientMsg::RunControl { .. } => "RunControl",
         ClientMsg::CheckProvider { .. } => "CheckProvider",
         ClientMsg::Wait { .. } => "Wait",
+        ClientMsg::ListSessionPaths => "ListSessionPaths",
     }
 }
 

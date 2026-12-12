@@ -291,6 +291,42 @@ fn a_session_created_over_the_socket_appears_in_the_listing_with_a_live_pane() {
     }
 }
 
+/// The folder a session's shell is in, which is what the client labels a space
+/// by: a session may be named anything, and the directory is the name a person
+/// recognises the project by.
+#[test]
+fn the_daemon_reports_the_folder_each_sessions_shell_is_in() {
+    let h = Harness::start();
+    let mut client = h.client();
+    match client.exchange(&ClientMsg::ListSessionPaths).expect("list the paths") {
+        DaemonMsg::SessionPaths(paths) => assert!(paths.is_empty(), "{paths:?}"),
+        other => panic!("{other:?}"),
+    }
+
+    let created = client
+        .exchange(&ClientMsg::CreateSession {
+            name: Some("topic-branch".into()),
+            cwd: Some("/tmp".into()),
+            size: Size::new(100, 30),
+            branch: None,
+            from_ref: None,
+        })
+        .expect("create");
+    let session = match created {
+        DaemonMsg::Attached { session, .. } => session.summary.id,
+        other => panic!("{other:?}"),
+    };
+
+    match client.exchange(&ClientMsg::ListSessionPaths).expect("list the paths") {
+        DaemonMsg::SessionPaths(paths) => {
+            assert_eq!(paths.len(), 1, "{paths:?}");
+            assert_eq!(paths[0].session, session);
+            assert_eq!(paths[0].cwd, "/tmp");
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
 /// The path the whole protocol exists for: a shell writes to a pty inside the
 /// daemon, and the bytes arrive at a client as a delta it can apply.
 #[test]

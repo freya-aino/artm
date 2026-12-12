@@ -4,26 +4,34 @@
 //! the moment you reattach — *what else is open?* — without making you detach
 //! to run `artm ls`, which is the only way the client could answer it before.
 //!
-//! ## What a "space" is here, and what it is not yet
+//! ## What a "space" is, and what it is called
 //!
-//! A space is a **session**, grouped under its workspace. That is one step
-//! short of what the pane is for: a space wants to be a *project*, named for
-//! the directory the work is in, and two things stand between this pane and
-//! that name.
+//! A space is a **session**, labelled by the folder its shell is in and
+//! grouped under its workspace.
 //!
-//! 1. **The daemon has one workspace.** `artmd` creates every session with
-//!    `WorkspaceId::from_parts(0, 1)` — see its `create_session` — so grouping
-//!    by workspace today puts everything in one group. The grouping is written
-//!    anyway, and the group header is drawn only when the sessions genuinely
-//!    span more than one workspace, so the pane starts telling the truth the
-//!    day the daemon does.
-//! 2. **No path reaches the client.** `Session::cwd` exists daemon-side and
-//!    [`artm_proto::SessionSummary`] does not carry it. Adding a field to that
-//!    struct is not an additive wire change — postcard is not self-describing,
-//!    which is the whole argument of `artm-proto/tests/golden.rs` — so a real
-//!    project label is a `PROTO_MAJOR` bump or a feature-gated message, and
-//!    neither belongs in a layout change. Until then the label is the
-//!    session's name, which for a session artm named is its branch.
+//! The folder is the name a person recognises a project by, and it is not the
+//! session's name: a session may be called anything, and artm's own default
+//! names one after a branch. So the label is the last component of the
+//! session's working directory — `artm` for `/home/fey/Programming/artm` —
+//! which is what `herdr` calls a workspace's identity cwd.
+//!
+//! The path arrives on [`artm_proto::ClientMsg::ListSessionPaths`], its own
+//! message gated on [`artm_proto::Features::SESSION_PATHS`] rather than a
+//! field on [`artm_proto::SessionSummary`]: under postcard a new field is
+//! exactly as breaking as an inserted variant, which is the argument of
+//! `artm-proto/tests/golden.rs`, and a feature-gated message is how this
+//! protocol grows without a major bump. A session whose path has not arrived
+//! — or whose daemon is too old to send one — is drawn under its name
+//! instead, which is why [`Space::label`] has a fallback rather than an
+//! `expect`.
+//!
+//! One thing still stands between this pane and the grouping it draws:
+//! **the daemon has one workspace.** `artmd` creates every session with
+//! `WorkspaceId::from_parts(0, 1)` — see its `create_session` — so grouping by
+//! workspace today puts everything in one group. The grouping is written
+//! anyway, and the group header is drawn only when the sessions genuinely span
+//! more than one workspace, so the pane starts telling the truth the day the
+//! daemon does.
 //!
 //! ## Why it is folded from events rather than polled
 //!
@@ -37,7 +45,7 @@
 use std::fmt::Write as _;
 
 use artm_core::{SessionId, TaskState, WorkspaceId, WorktreeId};
-use artm_proto::{Event, Payload, SessionSummary};
+use artm_proto::{Event, Payload, SessionPath, SessionSummary};
 
 use crate::status::clip;
 
@@ -54,6 +62,8 @@ pub struct Space {
     /// Per-state run counts. See [`Spaces::set_states`] for which of these are
     /// live and which are as of the listing.
     pub run_states: Vec<(TaskState, u32)>,
+    /// The session's working directory, once the daemon has sent it.
+    pub cwd: Option<String>,
 }
 
 impl Space {
@@ -66,7 +76,31 @@ impl Space {
             worktree: s.worktree,
             attached: s.attached,
             run_states: s.run_states.clone(),
+            cwd: None,
         }
+    }
+
+    /// What the pane calls this space: the folder, or the session's name.
+    ///
+    /// The last component of the path, because that is the project — the rest
+    /// of it is where the project happens to live, which is usually the same
+    /// for all of them and would push the only distinguishing part off the end
+    /// of a narrow pane.
+    ///
+    /// A path with no last component to take (`/`, or one that is all
+    /// separators) falls back to the session's name rather than drawing a line
+    /// with nothing on it.
+    #[must_use]
+    pub fn label(&self) -> &str {
+        self.cwd
+            .as_deref()
+            .and_then(|cwd| {
+                std::path::Path::new(cwd)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .filter(|n| !n.is_empty())
+            })
+            .unwrap_or(&self.name)
     }
 
     /// The counts, as `◐1 ●2`, with the zeros left out.
@@ -121,6 +155,31 @@ impl Spaces {
         self.listed = true;
     }
 
+    /// Adopt a `SessionPaths` reply: the folder each session's shell is in.
+    ///
+    /// Merged into the spaces already listed rather than replacing them,
+    /// because the two answers are about different things — names and counts
+    /// come from `ListSessions`, paths from here — and they arrive
+    /// independently. A session the client has not heard of yet is ignored:
+    /// its `SessionCreated` will arrive, and the paths are asked for again
+    /// when it does.
+    pub fn adopt_paths(&mut self, paths: &[SessionPath]) {
+        for path in paths {
+            if let Some(space) = self.spaces.iter_mut().find(|s| s.session == path.session) {
+                space.cwd = Some(path.cwd.clone());
+            }
+        }
+    }
+
+    /// Whether any listed space is still waiting for its folder.
+    ///
+    /// What the client asks before asking the daemon again: a session created
+    /// while attached has a name and no path until the next answer arrives.
+    #[must_use]
+    pub fn wants_paths(&self) -> bool {
+        self.spaces.iter().any(|s| s.cwd.is_none())
+    }
+
     /// Mark the session this client is attached to.
     pub fn set_current(&mut self, session: SessionId) {
         self.current = Some(session);
@@ -173,6 +232,8 @@ impl Spaces {
                     worktree: None,
                     attached: 0,
                     run_states: Vec::new(),
+                    // The event carries no path; the client asks for one.
+                    cwd: None,
                 });
                 self.listed = true;
             }
@@ -283,7 +344,7 @@ impl Spaces {
         };
         let counts = s.counts();
         let w = usize::from(width);
-        let name = format!("{marker} {}", s.name);
+        let name = format!("{marker} {}", s.label());
         // One space between the name and the counts, at the least.
         if counts.is_empty() || w < counts.chars().count() + 1 + MIN_NAME_COLS {
             return clip(&name, width);
@@ -335,6 +396,70 @@ mod tests {
         let mut spaces = Spaces::new();
         spaces.adopt(&[]);
         assert_eq!(spaces.render(20, 4), vec!["no sessions".to_owned()]);
+    }
+
+    /// The request this pane was asked for: a space is named for its folder,
+    /// not for whatever the session happens to be called.
+    #[test]
+    fn a_space_is_labelled_by_the_folder_its_shell_is_in() {
+        let mut spaces = Spaces::new();
+        spaces.adopt(&[summary(1, "topic-branch", 1)]);
+        assert!(spaces.wants_paths(), "a listing carries no paths");
+        assert_eq!(spaces.entries().next().expect("one space").label(), "topic-branch");
+
+        spaces.adopt_paths(&[SessionPath {
+            session: session(1),
+            cwd: "/home/fey/Programming/artm".to_owned(),
+        }]);
+        assert!(!spaces.wants_paths());
+        assert_eq!(
+            spaces.entries().next().expect("one space").label(),
+            "artm",
+            "the last component, not the whole path"
+        );
+        let lines = spaces.render(24, 4);
+        assert!(lines[0].contains("artm"), "{lines:?}");
+        assert!(!lines[0].contains("topic-branch"), "{lines:?}");
+    }
+
+    /// A path with no last component is not a label, and the name is better
+    /// than a line with nothing on it.
+    #[test]
+    fn a_rootless_path_falls_back_to_the_sessions_name() {
+        let mut spaces = Spaces::new();
+        spaces.adopt(&[summary(1, "work", 1), summary(2, "other", 1)]);
+        spaces.adopt_paths(&[
+            SessionPath { session: session(1), cwd: "/".to_owned() },
+            SessionPath { session: session(2), cwd: String::new() },
+        ]);
+        let labels: Vec<&str> = spaces.sorted().iter().map(|s| s.label()).collect();
+        assert_eq!(labels, vec!["work", "other"]);
+    }
+
+    /// The two answers arrive independently, so neither may clobber the other.
+    #[test]
+    fn a_later_listing_keeps_the_folders_it_already_knows() {
+        let mut spaces = Spaces::new();
+        spaces.adopt(&[summary(1, "work", 1)]);
+        spaces
+            .adopt_paths(&[SessionPath { session: session(1), cwd: "/home/fey/koki".to_owned() }]);
+        // A path for a session nobody has listed is dropped rather than
+        // inventing a space.
+        spaces.adopt_paths(&[SessionPath { session: session(9), cwd: "/elsewhere".to_owned() }]);
+        assert_eq!(spaces.len(), 1);
+        assert_eq!(spaces.entries().next().expect("one space").label(), "koki");
+
+        // And a session created while attached wants its folder asked for.
+        spaces.apply(&ev(
+            1,
+            Payload::SessionCreated {
+                session: session(2),
+                name: "fresh".to_owned(),
+                workspace: workspace(1),
+            },
+        ));
+        assert!(spaces.wants_paths(), "the new session has no folder yet");
+        assert_eq!(spaces.sorted()[1].label(), "fresh", "and reads as its name until it does");
     }
 
     #[test]

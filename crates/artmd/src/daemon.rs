@@ -244,6 +244,10 @@ impl Daemon {
                 let list = self.summaries();
                 self.reply(client, DaemonMsg::SessionList(list))
             }
+            ClientMsg::ListSessionPaths => {
+                let paths = self.session_paths();
+                self.reply(client, DaemonMsg::SessionPaths(paths))
+            }
             ClientMsg::CreateSession { name, cwd, size, branch, from_ref } => self.create_session(
                 client,
                 name.as_deref(),
@@ -324,6 +328,22 @@ impl Daemon {
             .map(|(id, _)| self.summary(id))
             .collect::<Option<Vec<_>>>()
             .unwrap_or_default()
+    }
+
+    /// Where each session's work is, for a client that labels a session by its
+    /// folder.
+    ///
+    /// A path whose bytes are not UTF-8 is left out rather than lossily
+    /// converted: the client renders this and never opens it, and a label with
+    /// a replacement character in it names nothing a user would recognise. The
+    /// session is then drawn under its name, which is the honest fallback.
+    fn session_paths(&self) -> Vec<artm_proto::SessionPath> {
+        self.reg
+            .iter()
+            .filter_map(|(id, s)| {
+                Some(artm_proto::SessionPath { session: id, cwd: s.cwd.to_str()?.to_owned() })
+            })
+            .collect()
     }
 
     fn summary(&self, id: SessionId) -> Option<SessionSummary> {

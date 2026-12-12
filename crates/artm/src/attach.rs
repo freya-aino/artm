@@ -555,7 +555,31 @@ impl<D: Duplex> Attachment<D> {
             topics: artm_proto::TopicSet::interactive(),
             ..artm_proto::Subscription::default()
         })?;
+        self.request_session_paths()?;
         Ok(())
+    }
+
+    /// Ask the daemon which folder each session's shell is in.
+    ///
+    /// Sent rather than exchanged: past the `Attach` the next message on the
+    /// socket is whatever the daemon chose to send, so a client that waited
+    /// for this reply would be waiting behind a snapshot. The answer is
+    /// absorbed as [`DaemonMsg::SessionPaths`] whenever it arrives, and it is
+    /// a whole list, so arriving late or twice changes nothing.
+    ///
+    /// A daemon that did not negotiate [`artm_proto::Features::SESSION_PATHS`]
+    /// is not asked at all — sending an ungated message is a protocol error on
+    /// this side, not something to discover from the peer — and the spaces
+    /// pane falls back to session names.
+    fn request_session_paths(&mut self) -> Result<()> {
+        let agreed = self
+            .client
+            .negotiated()
+            .is_some_and(|n| n.features.contains(artm_proto::Features::SESSION_PATHS));
+        if !agreed {
+            return Ok(());
+        }
+        self.client.request(&ClientMsg::ListSessionPaths)
     }
 
     /// Drive the loop until something ends it.
@@ -686,9 +710,20 @@ impl<D: Duplex> Attachment<D> {
         }
         match msg {
             DaemonMsg::Attached { session, .. } => self.adopt(session),
+            DaemonMsg::SessionPaths(paths) => {
+                self.spaces.adopt_paths(paths);
+                self.needs_paint = true;
+            }
             DaemonMsg::Events(events) => {
                 self.roster.apply_all(events);
                 self.spaces.apply_all(events);
+                // A session that arrived while attached has a name and no
+                // folder, and the event carries none. Asking again is a bare
+                // tag on the wire and an answer the loop absorbs whenever it
+                // turns up, so there is nothing to block on.
+                if self.spaces.wants_paths() {
+                    self.request_session_paths()?;
+                }
                 // The session this client is in is the one session whose run
                 // counts it can keep live: a run event names a run and not a
                 // session, so every other line's counts stay as the listing
@@ -2122,6 +2157,51 @@ mod tests {
         assert!(rows[1].contains("work"), "the attached session leads: {rows:?}");
         assert!(rows[1].starts_with('▸'), "and is marked as the one you are in: {rows:?}");
         assert!(rows.iter().any(|r| r.contains("review")), "the other session too: {rows:?}");
+    }
+
+    /// The spaces pane labels a space by its folder, and the folder comes from
+    /// a message the client asks for and absorbs whenever the answer turns up.
+    #[test]
+    fn the_client_asks_for_the_session_folders_and_relabels_the_spaces_with_them() {
+        let g = grid_with("the shell is here", Size::new(48, 39));
+        let (mut a, mut peer) = attached(vec![pane(0, None)], &[(pane_id(0), &g)]);
+        a.set_spaces(&[SessionSummary {
+            name: "topic-branch".to_owned(),
+            ..snapshot(Vec::new()).summary
+        }]);
+
+        let sent = peer.received().expect("decode");
+        assert!(
+            sent.iter().any(|m| matches!(m, ClientMsg::ListSessionPaths)),
+            "attaching must ask which folder each session is in: {sent:?}"
+        );
+
+        peer.say(&DaemonMsg::SessionPaths(vec![artm_proto::SessionPath {
+            session: SessionId::from_parts(1, 1),
+            cwd: "/home/fey/Programming/artm".to_owned(),
+        }]))
+        .expect("say");
+        // Two steps, not `drive`: a step paints *before* it reads the socket,
+        // so the frame carrying what this one absorbs is the next one's.
+        let mut backend = NullBackend::new(SCREEN);
+        let mut driver = Scripted::empty();
+        let _ = a.step(&mut driver, &mut backend).expect("a step must not fail");
+        assert_eq!(
+            a.spaces().entries().next().map(|s| s.label().to_owned()),
+            Some("artm".to_owned()),
+            "the reply must have been absorbed"
+        );
+        let _ = a.step(&mut driver, &mut backend).expect("a step must not fail");
+        let rect = a.bench.content_rect(SCREEN, PaneRole::Spaces).expect("fits");
+        let row = a
+            .painter()
+            .row_text(rect.y + 1)
+            .chars()
+            .skip(usize::from(rect.x))
+            .take(usize::from(rect.w))
+            .collect::<String>();
+        assert!(row.contains("artm"), "the folder is the label: {row:?}");
+        assert!(!row.contains("topic-branch"), "and the session's name is not: {row:?}");
     }
 
     /// The pane that made this layout worth changing: an agent waiting on you

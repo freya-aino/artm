@@ -38,5 +38,5 @@ pub use handshake::{DEFAULT_SESSION, Negotiated, SESSION_ENV, lock_path, socket_
 pub use msg::{
     ClientCaps, ClientMsg, DaemonMsg, ErrorCode, Features, HelloError, LayoutOp, PROTO_MAJOR,
     PROTO_MINOR, PaneSummary, ProbeReport, ProbeVerdict, ProviderStatus, RunAction, ScrollTarget,
-    SessionSnapshot, SessionSummary, TURN_PROTOCOL_RESERVED,
+    SessionPath, SessionSnapshot, SessionSummary, TURN_PROTOCOL_RESERVED,
 };

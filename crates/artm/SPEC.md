@@ -105,17 +105,20 @@ The requirements, in order of what breaks if they are dropped:
    before the attach — while a reply is still the next thing on the socket —
    and `SessionCreated`/`SessionClosed`/`SessionAttached`/`SessionDetached`
    after it.
+8. **A space is labelled by the folder its session's shell is in**, not by the
+   session's name: a session may be called anything, and artm's own default
+   names one after a branch. The path comes from `ListSessionPaths`, asked
+   fire-and-forget and absorbed whenever the answer arrives, and asked again
+   when a session appears that has no folder yet. A session whose path has not
+   arrived, or whose daemon is too old to send one, is drawn under its name.
 
-> **Two gaps, both outside this crate.** A space wants to be a *project*,
-> named for the directory the work is in, and neither half of that name reaches
-> the client. `artmd` creates every session in one hard-coded workspace, so the
-> grouping by workspace has nothing to group; and `SessionSummary` carries no
-> path, so the label is the session's name. Adding a field to that struct is
-> **not** an additive wire change — postcard is not self-describing, which is
-> the argument of `artm-proto/tests/golden.rs` — so a real project label is a
-> `PROTO_MAJOR` bump or a feature-gated message. The grouping is implemented
-> and draws a header only when the sessions genuinely span more than one
-> workspace, so the pane starts telling the truth the day the daemon does.
+> **One gap left, and it is not in this crate.** `artmd` creates every session
+> in one hard-coded workspace, so the grouping by workspace has nothing to
+> group. The grouping is implemented and draws a header only when the sessions
+> genuinely span more than one workspace, so the pane starts telling the truth
+> the day the daemon does. The *label* no longer waits on anything: the folder
+> arrives on `ListSessionPaths`, a feature-gated message rather than the field
+> on `SessionSummary` that postcard would have made a `PROTO_MAJOR` question.
 
 > **The turn pane is gone.** What it drew — the selected run's name, its state
 > with its confidence, its urgency and its exit code — is on the status row,

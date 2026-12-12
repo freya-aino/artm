@@ -25,7 +25,10 @@ pub const PROTO_MAJOR: u16 = 0;
 /// which rides no message of its own and so needs no feature bit: an old client
 /// decoding a `StateChanged` whose reason is a tag it has never seen fails on
 /// that one event rather than mis-reading it as another reason.
-pub const PROTO_MINOR: u16 = 3;
+///
+/// Bumped to 4 by appending [`ClientMsg::ListSessionPaths`] and
+/// [`DaemonMsg::SessionPaths`], both gated on [`Features::SESSION_PATHS`].
+pub const PROTO_MINOR: u16 = 4;
 
 pub const MAGIC: [u8; 4] = *b"ARTM";
 
@@ -62,6 +65,16 @@ bitflags::bitflags! {
         /// Bit 16: the first allocation from above the reserved range, taken
         /// rather than bit 8 precisely because 8..=15 are promised elsewhere.
         const PROVIDER_CHECK = 1 << 16;
+        /// The peer understands [`ClientMsg::ListSessionPaths`] and
+        /// [`DaemonMsg::SessionPaths`].
+        ///
+        /// Bit 17: the next free bit above the reserved range, taken by the
+        /// rule [`TURN_PROTOCOL_RESERVED`] states. The paths ride a message of
+        /// their own rather than a new field on
+        /// [`SessionSummary`] precisely because a new field is as breaking as
+        /// an inserted variant under postcard — see this crate's
+        /// `tests/golden.rs`.
+        const SESSION_PATHS  = 1 << 17;
     }
 }
 
@@ -100,6 +113,7 @@ impl Features {
             .union(Self::EVENTS)
             .union(Self::SCROLLBACK)
             .union(Self::PROVIDER_CHECK)
+            .union(Self::SESSION_PATHS)
     }
 
     /// What this build of the daemon supports.
@@ -114,6 +128,7 @@ impl Features {
             .union(Self::SCROLLBACK)
             .union(Self::JSON_CODEC)
             .union(Self::PROVIDER_CHECK)
+            .union(Self::SESSION_PATHS)
     }
 }
 
@@ -433,6 +448,20 @@ pub enum ClientMsg {
         state: Option<artm_core::TaskState>,
         timeout_ms: Option<u64>,
     },
+    /// Where each session's work is: the directory it was created in.
+    ///
+    /// Its own message rather than a field on [`SessionSummary`], and
+    /// appended rather than inserted, per [`TURN_PROTOCOL_RESERVED`]'s rule.
+    /// The client asks for this to label a session by its folder — the one
+    /// name a person recognises a project by — which `SessionSummary::name`
+    /// cannot carry, because a session may be named anything.
+    ///
+    /// Answered with [`DaemonMsg::SessionPaths`]. Sent fire-and-forget by an
+    /// attached client, which is why the answer is a whole list rather than
+    /// one session's path: a reply the client did not block for has to make
+    /// sense whenever it arrives, and a list is idempotent where a single
+    /// answer keyed on a request would not be.
+    ListSessionPaths,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -512,6 +541,28 @@ pub enum DaemonMsg {
         code: ErrorCode,
         text: String,
     },
+
+    /// The answer to [`ClientMsg::ListSessionPaths`].
+    ///
+    /// Every session the daemon holds, not only the ones the asker is attached
+    /// to: the client draws them all in its spaces pane. A session whose
+    /// directory the daemon cannot name is simply absent from the list rather
+    /// than present with an empty path.
+    SessionPaths(Vec<SessionPath>),
+}
+
+/// One session's working directory.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionPath {
+    pub session: SessionId,
+    /// Absolute, as the daemon resolved it when the session was created.
+    ///
+    /// A `String` rather than a `PathBuf` because this is a wire type: a path
+    /// is bytes on Unix and a lossless `PathBuf` on the wire would be a
+    /// portability decision this protocol has no reason to take. The daemon
+    /// resolved it from its own filesystem, so the client renders it and never
+    /// opens it.
+    pub cwd: String,
 }
 
 impl ClientMsg {
@@ -530,6 +581,7 @@ impl ClientMsg {
         match self {
             Self::Subscribe(_) | Self::Unsubscribe => Some(Features::EVENTS),
             Self::CheckProvider { .. } => Some(Features::PROVIDER_CHECK),
+            Self::ListSessionPaths => Some(Features::SESSION_PATHS),
             Self::Scroll { .. } | Self::RequestSnapshot { .. } => Some(Features::SCROLLBACK),
             // Passthrough is a field rather than its own message, so the bit is
             // required only when the field is set. Attaching without it must
@@ -572,6 +624,7 @@ impl DaemonMsg {
             Self::ProviderStatus(_) => Some(Features::PROVIDER_CHECK),
             Self::Passthrough { .. } => Some(Features::PASSTHROUGH),
             Self::Snapshot { .. } => Some(Features::SCROLLBACK),
+            Self::SessionPaths(_) => Some(Features::SESSION_PATHS),
             Self::HelloOk { .. }
             | Self::HelloErr { .. }
             | Self::Pong { .. }

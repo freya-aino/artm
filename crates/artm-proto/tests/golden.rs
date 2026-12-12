@@ -213,6 +213,14 @@ fn every_client_msg() -> Vec<ClientMsg> {
         ClientMsg::CheckProvider { probe: false },
         ClientMsg::Wait { run: Some(run()), label: None, state: None, timeout_ms: None },
         ClientMsg::ListSessionPaths,
+        ClientMsg::ReportAgentState { token: "1.1".to_owned(), report: agent_report() },
+        ClientMsg::ListAgents,
+        ClientMsg::SpawnHarness {
+            session: session(),
+            harness: "claude".to_owned(),
+            label: None,
+            branch: None,
+        },
     ];
     for m in &all {
         match m {
@@ -235,7 +243,10 @@ fn every_client_msg() -> Vec<ClientMsg> {
             | ClientMsg::RunControl { .. }
             | ClientMsg::CheckProvider { .. }
             | ClientMsg::Wait { .. }
-            | ClientMsg::ListSessionPaths => {}
+            | ClientMsg::ListSessionPaths
+            | ClientMsg::ReportAgentState { .. }
+            | ClientMsg::ListAgents
+            | ClientMsg::SpawnHarness { .. } => {}
         }
     }
     all
@@ -274,6 +285,7 @@ fn every_daemon_msg() -> Vec<DaemonMsg> {
             session: session(),
             cwd: "/home/fey/Programming/artm".to_owned(),
         }]),
+        DaemonMsg::AgentList(vec![agent_summary()]),
     ];
     for m in &all {
         match m {
@@ -293,10 +305,34 @@ fn every_daemon_msg() -> Vec<DaemonMsg> {
             | DaemonMsg::WaitResult { .. }
             | DaemonMsg::ProviderStatus(_)
             | DaemonMsg::Error { .. }
-            | DaemonMsg::SessionPaths(_) => {}
+            | DaemonMsg::SessionPaths(_)
+            | DaemonMsg::AgentList(_) => {}
         }
     }
     all
+}
+
+fn agent_report() -> artm_proto::AgentReport {
+    artm_proto::AgentReport {
+        state: TaskState::AwaitingInput,
+        confidence: Confidence::Certain,
+        note: Some("may I apply the patch?".to_owned()),
+        label: None,
+    }
+}
+
+fn agent_summary() -> artm_proto::AgentSummary {
+    artm_proto::AgentSummary {
+        session: session(),
+        pane: pane(),
+        run: run(),
+        label: Some("review".to_owned()),
+        harness: Some("claude".to_owned()),
+        state: TaskState::Working,
+        confidence: Confidence::Certain,
+        exit_code: None,
+        worktree: None,
+    }
 }
 
 fn provider_status() -> artm_proto::ProviderStatus {
@@ -447,6 +483,7 @@ fn every_reason() -> Vec<Reason> {
         Reason::Starting,
         Reason::FramingLost { detail: "no end record".to_owned() },
         Reason::ModelAsked,
+        Reason::HarnessReported { detail: Some("waiting on a review".to_owned()) },
     ];
     for r in &all {
         match r {
@@ -454,7 +491,8 @@ fn every_reason() -> Vec<Reason> {
             | Reason::Exited { .. }
             | Reason::Starting
             | Reason::FramingLost { .. }
-            | Reason::ModelAsked => {}
+            | Reason::ModelAsked
+            | Reason::HarnessReported { .. } => {}
         }
     }
     all
@@ -739,13 +777,13 @@ fn a_state_change_event_is_pinned() {
 #[test]
 fn every_client_msg_variant_keeps_its_tag() {
     pin_tags("ClientMsg", &every_client_msg());
-    assert_eq!(every_client_msg().len(), 20, "ClientMsg's variant count is itself pinned");
+    assert_eq!(every_client_msg().len(), 23, "ClientMsg's variant count is itself pinned");
 }
 
 #[test]
 fn every_daemon_msg_variant_keeps_its_tag() {
     pin_tags("DaemonMsg", &every_daemon_msg());
-    assert_eq!(every_daemon_msg().len(), 17, "DaemonMsg's variant count is itself pinned");
+    assert_eq!(every_daemon_msg().len(), 18, "DaemonMsg's variant count is itself pinned");
 }
 
 /// The probe's verdict is the one field of a `ProviderStatus` a script would
@@ -805,7 +843,7 @@ fn every_codec_variant_keeps_its_tag() {
 #[test]
 fn every_reason_variant_keeps_its_tag() {
     pin_tags("Reason", &every_reason());
-    assert_eq!(every_reason().len(), 5);
+    assert_eq!(every_reason().len(), 6);
 }
 
 #[test]
@@ -873,15 +911,19 @@ fn feature_bits_keep_their_values() {
     assert_eq!(Features::PROVIDER_CHECK.bits(), 1 << 16);
     // Bit 17: the next one up, taken by the same rule.
     assert_eq!(Features::SESSION_PATHS.bits(), 1 << 17);
+    // 18 and 19: the agent vocabulary, split so that a daemon which observes
+    // but does not start things can withhold the half that runs a command.
+    assert_eq!(Features::AGENT_STATE.bits(), 1 << 18);
+    assert_eq!(Features::HARNESS_SPAWN.bits(), 1 << 19);
     assert_eq!(
         Features::all().bits(),
-        0x3_00ff,
-        "ten bits are allocated; an eleventh means a bit was taken without a \
-         golden, or taken out of the range reserved for the turn protocol"
+        0xf_00ff,
+        "twelve bits are allocated; a thirteenth means a bit was taken without \
+         a golden, or taken out of the range reserved for the turn protocol"
     );
     // The set is exchanged as a transparent u32, so the width is wire too.
     pin(&Features::SCROLLBACK, "40");
-    pin(&Features::all(), "ff810c");
+    pin(&Features::all(), "ff813c");
 }
 
 #[test]
@@ -1018,9 +1060,9 @@ fn a_peer_that_did_not_negotiate_a_bit_is_never_sent_a_message_that_rides_it() {
     let bare = Negotiated { features: Features::empty(), codec: Codec::Postcard, proto_minor: 0 };
     let gated = every_daemon_msg().iter().filter(|m| !bare.allows(m.required_feature())).count();
     assert_eq!(
-        gated, 5,
-        "Events, Passthrough, Snapshot, ProviderStatus and SessionPaths are the gated \
-         daemon messages"
+        gated, 6,
+        "Events, Passthrough, Snapshot, ProviderStatus, SessionPaths and AgentList are the \
+         gated daemon messages"
     );
     assert!(bare.allows(DaemonMsg::Detached.required_feature()));
 }

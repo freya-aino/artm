@@ -478,6 +478,7 @@ pub fn daemon_variant(m: &DaemonMsg) -> &'static str {
         DaemonMsg::ProviderStatus(_) => "ProviderStatus",
         DaemonMsg::Error { .. } => "Error",
         DaemonMsg::SessionPaths(_) => "SessionPaths",
+        DaemonMsg::AgentList(_) => "AgentList",
     }
 }
 

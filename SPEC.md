@@ -384,6 +384,7 @@ the code, and **0001–0003 and 0008 are permanently unassigned** (see
 | 0033 | tokio's current-thread scheduler with a `LocalSet` | [below](#adr-0033--tokios-current-thread-scheduler-with-a-localset) |
 | 0034 | Retire the zero-C invariant and the dependency ceiling | [below](#adr-0034--retire-the-zero-c-invariant-and-the-dependency-ceiling) |
 | 0035 | Split `artm-agent` into five crates | [below](#adr-0035--split-artm-agent-into-five-crates) |
+| 0036 | A harness reports its own state; artm never infers one | [artm-proto](crates/artm-proto/SPEC.md#adr-0036--a-harness-reports-its-own-state-artm-never-infers-one) |
 
 The six decisions below were made in commits `3a0867a` and `e4b8176` and lived
 only in those commit messages and a `Cargo.toml` comment until this pass.
@@ -430,7 +431,11 @@ command did: it holds the turn decision, and it reads the exit status out of ban
 3,200 lines of inference machinery were deleted rather than improved.
 
 **What it costs.** artm can no longer front an agent CLI somebody else ships, and
-that was a real selling point: it worked with whatever you already used. artm now
+that was a real selling point: it worked with whatever you already used.
+[ADR-0036](crates/artm-proto/SPEC.md#adr-0036--a-harness-reports-its-own-state-artm-never-infers-one)
+later bought part of that back, and this sentence stands as written for the part
+it did not: a foreign CLI is shown when it *reports* what it is doing, and what
+ADR-0030 killed — reading its screen to guess — stays dead. artm now
 has opinions about the model call, the shell and the sandbox, and must be good at
 all three. It also buys a TLS and async dependency stack and spends two stated
 invariants to do it — see [ADR-0033](#adr-0033--tokios-current-thread-scheduler-with-a-localset)

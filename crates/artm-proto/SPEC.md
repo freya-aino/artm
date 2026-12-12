@@ -210,6 +210,82 @@ right — `artm-core`'s own doc comment says those types live there because
 "several crates must agree on them" — but it is a change to a crate this one
 does not own, so it is named here and not made.
 
+## ADR-0036 — a harness reports its own state; artm never infers one
+
+**Decision.** A process running an agent tells the daemon what that agent is doing,
+through `ClientMsg::ReportAgentState` on `Features::AGENT_STATE`, and the daemon turns
+the report into the same `RunEvent::StateChanged` one of its own runs would produce,
+with `Reason::HarnessReported`. A harness the daemon did not start is adopted as an
+agent on its first report. `ClientMsg::SpawnHarness`, on `Features::HARNESS_SPAWN`,
+starts a harness named in the daemon's own `[[harness]]` configuration.
+
+**What this is not.** [ADR-0030](../../SPEC.md#adr-0030--artm-is-the-harness-not-a-driver-of-harnesses)
+killed driving somebody else's agent CLI, and the thing it actually killed was
+**inference**: 874 lines of regular expressions over the tail of a rendered screen,
+twenty-four rules with a priority order, a debounce window and a flap guard, to guess
+whether an agent was waiting for you. None of that comes back. There is no classifier,
+no pattern, no timer that promotes a state, and no code anywhere in this protocol that
+reads a cell in order to decide what an agent is doing.
+
+What comes back is the *question* ADR-0030 answered by narrowing: can artm show you an
+agent it did not itself drive? It can, as soon as that agent is willing to say a
+sentence about itself. A report is a fact in exactly the way a tool call is a fact —
+somebody who knew stated it — and the difference between the two is recorded on the
+wire rather than smoothed away: `Reason::ModelAsked` means artm's own model called
+`ask_user`, and `Reason::HarnessReported` means a harness said so. A reader can always
+tell which happened.
+
+**A harness that says nothing gets nothing.** This is the line that keeps the decision
+consistent, and it is normative: an agent whose harness has no report path stays at
+`TaskState::Unknown` with `Confidence::Low`, and artm fills the gap with no guess, no
+heuristic and no sampled screen. A visibly unknown state is the honest answer, and the
+one thing worse than not knowing is a number that looks like knowing. `HarnessReport::None`
+in the configuration is how a user says so out loud.
+
+`Confidence` carries the other half of the same honesty. A harness told by its model
+reports `Certain`; a shim that *inferred* the state from its CLI's output reports
+`Medium`, which is what `--derived` on `artm agent report` sends. The rule the client
+depends on — an uncertain state never renders the way a certain one does — therefore
+survives the trip across the wire, and the inference that does happen happens in the
+shim, where the user wrote it, and arrives labelled.
+
+**Why bits 18 and 19, and not the reserve.** Bits 8..=15 are the turn protocol's
+([ADR-0023](#adr-0023--reserve-the-turn-protocols-bits-without-designing-its-messages)),
+and none of these messages carries a turn: no decision, no tool call, no `TurnOutcome`,
+no lease. A state report is coarse lifecycle; an inventory is bookkeeping; a spawn is a
+name and a session. Run management is ungated company — `SpawnRun` and `RunControl`
+require no bit at all — so these take the next free bits above the reserve, lowest
+first, exactly as `SESSION_PATHS` took 17. Two bits rather than one because the halves
+differ in kind: reporting and listing are inert, and spawning runs a command. A daemon
+built to observe and not to start things withholds `HARNESS_SPAWN` alone, and a bit a
+deployment would plausibly withhold is a bit that earns itself.
+
+**Answering an `ask_user` is explicitly not in this.** It is turn protocol, which
+ADR-0022's removed-vocabulary table already said of `RunAction::SendText`, and it stays
+unspent from the reserve. Nothing here brings it closer or further away: a harness that
+owns its own conversation answers its own questions, which is the direction the product
+is going, and a turn protocol between client and daemon may turn out never to be needed.
+
+**Why the report comes from inside the pane.** The alternative is a daemon-side watcher,
+and there is nothing for it to watch that would not be a screen. The process in the pane
+is the only thing that knows, so it is the only thing asked. `ClientMsg` is the right
+envelope because a reporting process *is* a client: it connects to the same socket,
+completes the same handshake, and is subject to the same feature negotiation.
+
+**The trust boundary.** The daemon checks `SO_PEERCRED` on every accept, so a reporter
+is the same user. A same-user process lying about its own agent's state is not a threat
+artm defends against — it could as easily start a pane and type into it — and the token
+in `AGENT_ENV` is addressing, not authority: it names a pane unambiguously where a
+`PaneId` from a per-session slot map cannot.
+
+**The configuration table reuses a name ADR-0020 deleted, deliberately.** `HarnessSpec`
+is `name`, an argv, an environment, a working directory and a report mode. It has no
+state rules, no priority order, no exit classifier, no render or deliver templates and
+no MCP block — the declarative harness of ADR-0014 was all of those, and they are what
+made it a machine for guessing. Naming the new table something else would hide the
+lineage and invite somebody to re-add the knobs beside it; naming it the same, with this
+list, makes the difference the first thing a reader meets.
+
 ## The major version lives in the socket path
 
 `socket_path()` embeds `PROTO_MAJOR`. A client built against an incompatible

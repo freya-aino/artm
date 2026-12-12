@@ -248,6 +248,19 @@ impl Daemon {
                 let paths = self.session_paths();
                 self.reply(client, DaemonMsg::SessionPaths(paths))
             }
+            // Served in the next commit; refused with a sentence until then,
+            // because a daemon that accepted a report and did nothing with it
+            // would have a harness believing it had been heard.
+            ClientMsg::ReportAgentState { .. } | ClientMsg::ListAgents => self.fail(
+                client,
+                ErrorCode::InvalidRequest,
+                "this daemon understands the agent vocabulary but does not serve it yet",
+            ),
+            ClientMsg::SpawnHarness { .. } => self.fail(
+                client,
+                ErrorCode::InvalidRequest,
+                "this daemon cannot start a harness yet",
+            ),
             ClientMsg::CreateSession { name, cwd, size, branch, from_ref } => self.create_session(
                 client,
                 name.as_deref(),

@@ -108,6 +108,28 @@ pub enum Reason {
     /// attach a reason it did not observe, which is the one thing artm promises
     /// not to do.
     ModelAsked,
+    /// A harness said so about its own agent.
+    ///
+    /// The reason for every state a harness reports through
+    /// [`ClientMsg::ReportAgentState`](crate::ClientMsg::ReportAgentState),
+    /// whether that harness is artm's own or somebody else's. It exists so
+    /// that a reported state cannot be mistaken for an observed one: every
+    /// other variant here names something artm itself saw — an exit status, a
+    /// quiet foreground process group, framing that stopped agreeing, a tool
+    /// call it dispatched — and this one names a fact artm was *told*.
+    ///
+    /// That distinction is the whole of ADR-0036. artm does not infer a
+    /// harness's state; a harness with nothing to report stays
+    /// [`artm_core::TaskState::Unknown`], and the day artm starts reading a
+    /// pane to fill that gap this variant is the lie it would be told through.
+    /// `detail` is the harness's own note, for display and never for parsing.
+    ///
+    /// Appended rather than inserted, and [`crate::PROTO_MINOR`] bumped with
+    /// it, exactly as [`Self::ModelAsked`] was: because `Reason` rides a field
+    /// of [`RunEvent::StateChanged`] rather than a message of its own, an old
+    /// peer meeting this tag fails on that one event instead of mis-reading it
+    /// as another reason, and no feature bit can gate a field.
+    HarnessReported { detail: Option<String> },
 }
 
 /// Events about a single agent run.
@@ -603,7 +625,8 @@ mod tests {
     }
 
     /// The post-pivot shape of `Reason`: every variant names something artm
-    /// observed, so a state is traceable to a fact rather than to a rule.
+    /// observed or was told, so a state is traceable to a fact rather than to
+    /// a rule — and which of the two it was is readable from the variant.
     #[test]
     fn only_framing_loss_can_explain_an_unknown_state() {
         let reasons = [
@@ -612,6 +635,7 @@ mod tests {
             Reason::Starting,
             Reason::FramingLost { detail: "no end record".into() },
             Reason::ModelAsked,
+            Reason::HarnessReported { detail: None },
         ];
         for r in &reasons {
             match r {
@@ -619,7 +643,8 @@ mod tests {
                 | Reason::Exited { .. }
                 | Reason::Starting
                 | Reason::FramingLost { .. }
-                | Reason::ModelAsked => {}
+                | Reason::ModelAsked
+                | Reason::HarnessReported { .. } => {}
             }
         }
         // The one reason that accompanies Unknown, and the only one: artm says

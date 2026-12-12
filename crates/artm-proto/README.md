@@ -21,10 +21,20 @@ The protocol's rules and reasoning are in [SPEC.md](SPEC.md).
 | `event` | `Event`, `Payload`, `Reason`, `Subscription`, `EventFilter`, `TopicSet` | 11 |
 | `tests/golden.rs` | Byte-level encoding pins | 34 |
 
-**79 tests, all passing** (was 52 before the pruning pass: 43 unit + 9 golden).
-`PROTO_MAJOR = 0`, `PROTO_MINOR = 4`.
+**82 tests, all passing** (was 52 before the pruning pass: 43 unit + 9 golden).
+`PROTO_MAJOR = 0`, `PROTO_MINOR = 5`.
 
-The minor is at 4 because `ListSessionPaths` and `SessionPaths` were appended
+The minor is at 5 because of the **agent vocabulary**: `ReportAgentState`,
+`ListAgents`, `AgentList` and `SpawnHarness`, on `Features::AGENT_STATE` (bit
+18) and `Features::HARNESS_SPAWN` (bit 19), plus `Reason::HarnessReported`
+appended beside `ModelAsked`. It is what lets a harness artm did not write say
+what it is doing — and what makes sure a reported state can never be mistaken
+for an observed one. [ADR-0036](SPEC.md#adr-0036--a-harness-reports-its-own-state-artm-never-infers-one)
+argues the whole of it, including why these bits are 18 and 19 rather than any
+of the eight the turn protocol still holds, and why `AGENT_ENV`'s token names a
+pane where a `PaneId` cannot.
+
+The minor was at 4 because `ListSessionPaths` and `SessionPaths` were appended
 behind `Features::SESSION_PATHS` — bit 17, the next one up from
 `PROVIDER_CHECK` and still clear of the reserved range. They carry one fact the
 client could not otherwise have: the directory each session's shell is in,

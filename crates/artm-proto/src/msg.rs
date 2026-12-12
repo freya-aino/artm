@@ -28,7 +28,15 @@ pub const PROTO_MAJOR: u16 = 0;
 ///
 /// Bumped to 4 by appending [`ClientMsg::ListSessionPaths`] and
 /// [`DaemonMsg::SessionPaths`], both gated on [`Features::SESSION_PATHS`].
-pub const PROTO_MINOR: u16 = 4;
+///
+/// Bumped to 5 by the agent vocabulary: [`ClientMsg::ReportAgentState`],
+/// [`ClientMsg::ListAgents`], [`DaemonMsg::AgentList`] and
+/// [`ClientMsg::SpawnHarness`], gated on [`Features::AGENT_STATE`] and
+/// [`Features::HARNESS_SPAWN`], together with
+/// [`Reason::HarnessReported`](crate::Reason::HarnessReported) — which, like
+/// `Reason::ModelAsked` before it, rides a field rather than a message and so
+/// makes an old peer fail on one event instead of mis-reading it.
+pub const PROTO_MINOR: u16 = 5;
 
 pub const MAGIC: [u8; 4] = *b"ARTM";
 
@@ -75,6 +83,27 @@ bitflags::bitflags! {
         /// an inserted variant under postcard — see this crate's
         /// `tests/golden.rs`.
         const SESSION_PATHS  = 1 << 17;
+        /// The peer understands [`ClientMsg::ReportAgentState`],
+        /// [`ClientMsg::ListAgents`] and [`DaemonMsg::AgentList`]: a harness
+        /// telling the daemon what it is doing, and a client asking what
+        /// agents exist.
+        ///
+        /// Bit 18, and **not** one of the reserved 8..=15: those are the turn
+        /// protocol's, and none of these three carries a turn. A state report
+        /// is coarse lifecycle with no decision, no tool call and no lease in
+        /// it; an inventory is bookkeeping. Run management is ungated today —
+        /// [`ClientMsg::SpawnRun`] and [`ClientMsg::RunControl`] require no
+        /// bit at all — which is the company this belongs in. See ADR-0036.
+        const AGENT_STATE    = 1 << 18;
+        /// The peer understands [`ClientMsg::SpawnHarness`].
+        ///
+        /// A separate bit from [`Self::AGENT_STATE`], bit 19, because the two
+        /// halves are not the same kind of thing: reporting and listing are
+        /// inert, and spawning runs a command out of this daemon's
+        /// configuration. A daemon built to observe and not to start things
+        /// withholds exactly this bit, and a bit that a deployment would
+        /// plausibly withhold on its own is a bit that earns itself.
+        const HARNESS_SPAWN  = 1 << 19;
     }
 }
 
@@ -114,6 +143,8 @@ impl Features {
             .union(Self::SCROLLBACK)
             .union(Self::PROVIDER_CHECK)
             .union(Self::SESSION_PATHS)
+            .union(Self::AGENT_STATE)
+            .union(Self::HARNESS_SPAWN)
     }
 
     /// What this build of the daemon supports.
@@ -129,6 +160,8 @@ impl Features {
             .union(Self::JSON_CODEC)
             .union(Self::PROVIDER_CHECK)
             .union(Self::SESSION_PATHS)
+            .union(Self::AGENT_STATE)
+            .union(Self::HARNESS_SPAWN)
     }
 }
 
@@ -462,6 +495,91 @@ pub enum ClientMsg {
     /// sense whenever it arrives, and a list is idempotent where a single
     /// answer keyed on a request would not be.
     ListSessionPaths,
+
+    /// What a harness says about the agent it is running.
+    ///
+    /// Sent by a short-lived client **inside the pane the agent occupies** —
+    /// `artm agent waiting`, or the harness itself — not by the attached
+    /// multiplexer. The daemon turns it into the same
+    /// [`RunEvent::StateChanged`](crate::RunEvent::StateChanged) a run of its
+    /// own would produce, so one event stream describes every agent whatever
+    /// harness it belongs to.
+    ///
+    /// `token` is [`crate::handshake::AGENT_ENV`]'s value, which the daemon
+    /// minted and exported into the pane. A [`PaneId`] would not do: pane ids
+    /// come from a per-session slot map, so the first pane of every session
+    /// has the same one, and this message arrives from a client that is
+    /// attached to nothing. The token names the session too, and the client
+    /// never does arithmetic on it.
+    ReportAgentState {
+        token: String,
+        report: AgentReport,
+    },
+    /// Every agent this daemon knows of, in every session.
+    ///
+    /// Answered with [`DaemonMsg::AgentList`], and asked for the same reason
+    /// [`Self::ListSessionPaths`] is: a `RunEvent` names a run and a pane but
+    /// not the session they are in, so a client drawing a tree of projects and
+    /// their agents cannot attribute a run from the event stream alone.
+    ListAgents,
+    /// Start a configured harness in a new pane of this session.
+    ///
+    /// The harness is named, not described: the command comes from this
+    /// daemon's own configuration (`[[harness]]`), because a client that could
+    /// hand over an argv would be a remote execution service rather than a
+    /// multiplexer. See ADR-0036.
+    ///
+    /// The new pane is **not** focused. "Into the background" is what this
+    /// message means, and the agent becomes visible through the event stream
+    /// the asking client is already subscribed to.
+    SpawnHarness {
+        session: SessionId,
+        /// A `[[harness]]` entry's `name`.
+        harness: String,
+        label: Option<String>,
+        /// Create a worktree on this branch for the agent to work in,
+        /// overriding the harness's own default.
+        branch: Option<String>,
+    },
+}
+
+/// What a harness reports about its agent.
+///
+/// Four fields, and the two that are not the state are the ones that keep this
+/// honest. `confidence` is the harness saying how it knows: a harness that was
+/// *told* by its model reports [`artm_core::Confidence::Certain`], and a shim
+/// that inferred the state from its CLI's output reports
+/// [`artm_core::Confidence::Medium`], so the rule that an uncertain state never
+/// renders like a certain one survives the trip. There is no `urgency` field:
+/// the daemon derives urgency from the state, and a field nothing reads is the
+/// defect that gets read later as if it meant something.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentReport {
+    pub state: artm_core::TaskState,
+    pub confidence: artm_core::Confidence,
+    /// What it is waiting on, for the line the user reads. Never parsed.
+    pub note: Option<String>,
+    /// A name for the agent, if the harness has one and the user set none.
+    pub label: Option<String>,
+}
+
+/// One agent, as the inventory describes it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentSummary {
+    pub session: SessionId,
+    pub pane: PaneId,
+    pub run: artm_core::RunId,
+    pub label: Option<String>,
+    /// The `[[harness]]` entry this agent runs, or `None` when this daemon's
+    /// own turn loop drives it.
+    ///
+    /// The client's one use for it: an agent the daemon drives has no pty to
+    /// type into, and one in a pane does.
+    pub harness: Option<String>,
+    pub state: artm_core::TaskState,
+    pub confidence: artm_core::Confidence,
+    pub exit_code: Option<i32>,
+    pub worktree: Option<WorktreeId>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -549,6 +667,9 @@ pub enum DaemonMsg {
     /// directory the daemon cannot name is simply absent from the list rather
     /// than present with an empty path.
     SessionPaths(Vec<SessionPath>),
+
+    /// The answer to [`ClientMsg::ListAgents`]: every agent, in every session.
+    AgentList(Vec<AgentSummary>),
 }
 
 /// One session's working directory.
@@ -582,6 +703,8 @@ impl ClientMsg {
             Self::Subscribe(_) | Self::Unsubscribe => Some(Features::EVENTS),
             Self::CheckProvider { .. } => Some(Features::PROVIDER_CHECK),
             Self::ListSessionPaths => Some(Features::SESSION_PATHS),
+            Self::ReportAgentState { .. } | Self::ListAgents => Some(Features::AGENT_STATE),
+            Self::SpawnHarness { .. } => Some(Features::HARNESS_SPAWN),
             Self::Scroll { .. } | Self::RequestSnapshot { .. } => Some(Features::SCROLLBACK),
             // Passthrough is a field rather than its own message, so the bit is
             // required only when the field is set. Attaching without it must
@@ -625,6 +748,7 @@ impl DaemonMsg {
             Self::Passthrough { .. } => Some(Features::PASSTHROUGH),
             Self::Snapshot { .. } => Some(Features::SCROLLBACK),
             Self::SessionPaths(_) => Some(Features::SESSION_PATHS),
+            Self::AgentList(_) => Some(Features::AGENT_STATE),
             Self::HelloOk { .. }
             | Self::HelloErr { .. }
             | Self::Pong { .. }

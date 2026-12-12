@@ -67,7 +67,8 @@ cargo build --release          # if you are working on it rather than using it
 # The rest of the verbs, none of which need a terminal.
 ./target/release/artm new work          # a session with a real shell in it
 ./target/release/artm ls --mem          # what exists, and what it costs
-./target/release/artm run "fix the failing test" --label fix
+./target/release/artm agent spawn artm-agent --label fix   # an agent of its own
+./target/release/artm agent ls                            # and what they are doing
 ./target/release/artm wait --label fix --timeout-ms 60000
 ./target/release/artm kill work
 ./target/release/artm kill-server
@@ -80,9 +81,10 @@ cargo build --release          # if you are working on it rather than using it
 ./target/release/artmd --log-file /tmp/artmd.log &
 ```
 
-`artm run` needs `ANTHROPIC_API_KEY` in the **daemon's** environment and fails
-with a sentence naming it when it is missing. `artmd --no-runs` serves
-everything else and refuses runs up front instead of per run.
+`artm agent spawn <harness>` starts an agent in a pane of a session, from a
+`[[harness]]` entry in the configuration; the agent brings its own credential,
+because an agent is a process of its own. `artmd --no-provider` serves
+everything else and says up front that it can answer no provider check.
 
 ```sh
 ./target/release/artm provider check            # what a run would use
@@ -184,14 +186,18 @@ is a `grep -c '#[test]'`.
 | [artm-sandbox](crates/artm-sandbox/README.md) | The bubblewrap profile, its rails and its argv | 59 |
 | [artm-term](crates/artm-term/README.md) | The local terminal: TTY, compositor, input, the clipboard | 90 |
 | [artm-provider](crates/artm-provider/README.md) | The model call, SSE, interpretation, cost, the probe | 151 |
-| `artm-run` | The turn loop, the floor queue, the ceilings | 90 |
+| [artm-run](crates/artm-run/README.md) | The turn loop, the floor queue, the ceilings | 90 |
 | [artm-agent](crates/artm-agent/README.md) | The harness: one agent, one context, one chat | 41 |
 | [artm](crates/artm/README.md) | The client: CLI, protocol, the sidebar and the view, the attach loop, the selection | 305 |
-| [artmd](crates/artmd/README.md) | The daemon: the loop that uses all of it | 115 |
+| [artmd](crates/artmd/README.md) | The daemon: sessions, panes, agents — and no turn loop of its own | 111 |
 | [artm-tests](crates/artm-tests/README.md) | Cross-crate vocabulary tests | 5 |
 
-**1,402 tests pass and none fail**, with 23 more `#[ignore]`d because they fork
-a real `bash`, a real `bwrap`, or reach the real Anthropic API.
+**1,398 tests pass and none fail**, with 23 more `#[ignore]`d because they fork
+a real `bash`, a real `bwrap`, or reach the real Anthropic API. The count went
+*down* by four when the daemon's turn loop was deleted: the tests that drove it
+were restated against the path reality uses — a harness reporting its own
+state — and three of them collapsed into one because the thing they
+distinguished no longer exists.
 
 Fourteen of `artmd`'s are **end to end over a real unix socket**, driving the
 real client against the real daemon: a handshake, a session, a shell forked
@@ -252,11 +258,16 @@ locking anywhere in `artmd`, and every crate below it owns its state behind
 
 ## What is missing
 
-1. **No model has ever been called outside a test.** `artmd`'s `launch.rs`
-   assembles the real run — credential, sandbox backend, a framed bash on a PTY
-   inside it, the provider, the turn loop — and orders every pre-fork failure
-   onto the caller's thread, so a run that cannot start fails at `artm run` with
-   a sentence. That much is confirmed. Everything after it is untried.
+1. **No model has ever been called outside a test.** Every decision in the path
+   is implemented and tested with no network: the request body, the SSE
+   assembly, the interpretation, the retry rails and the ledger in
+   `artm-provider`, and the loop around them in `artm-run`. The one request this
+   workspace makes on purpose is the free `count_tokens` probe behind `artm
+   provider check`. `artm-agent` assembles the real thing — credential, sandbox,
+   a framed bash on a pty inside it, the provider, the turn loop — and orders
+   every pre-fork failure before the terminal is claimed, so an agent that
+   cannot start says why in the shell that launched it. Everything after that is
+   untried.
 2. **`artm attach` serves twelve chords and no signal.** The loop is built and
    tested; what is thin is what it does with the keymap, which binds over a
    hundred chords. Copy mode is blocked on gap 3 below. And a resize is noticed
@@ -289,9 +300,12 @@ locking anywhere in `artmd`, and every crate below it owns its state behind
    and `from_ref`, `artm-worktree` is complete including the real `git` backend,
    and nothing joins them: the daemon refuses those two fields and says to pass
    the worktree's path as `cwd`.
-8. **`artm-run` has no `README.md` or `SPEC.md`**, which breaks this project's
-   own documentation convention and is recorded as such in
-   [SPEC.md](SPEC.md#open-decisions-at-workspace-level).
+8. **`artm-provider` and `artm-tests` have no `SPEC.md`**, which breaks this
+   project's own documentation convention and is recorded as such in
+   [SPEC.md](SPEC.md#open-decisions-at-workspace-level). `artm-run` was the
+   worse case — neither document, and three ADRs cited from its source that
+   existed nowhere — and it now carries
+   [both](crates/artm-run/SPEC.md).
 9. **artm-term is not wired to the wire.** It declares `artm-proto` and uses
    nothing from it; the client mirrors and the daemon diffs. That is a question
    of which crate should own the job rather than a missing capability.
@@ -380,8 +394,8 @@ version is part of the socket path, so the client finds no socket rather than
 mis-decoding a frame.
 
 **Another provider.** `provider.kind` accepts `anthropic` and nothing else.
-The key used to also accept `openai-compatible` and `mock`, which
-`artmd/src/launch.rs` then ignored — it builds an Anthropic backend
+The key used to also accept `openai-compatible` and `mock`, which the code that
+built the provider then ignored — it builds an Anthropic backend
 unconditionally — so the first sent Anthropic-shaped requests to an OpenAI
 endpoint and reported whatever 400 came back, and the second made real calls
 while reading as a dry run. Both are now refused at load with what to do

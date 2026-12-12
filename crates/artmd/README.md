@@ -4,14 +4,15 @@ The artm daemon: owns PTYs, sessions and agent state.
 
 **Current state: it runs.** `artmd` binds its socket, serves the client,
 spawns shells on real PTYs, streams grid deltas at frame rate, publishes events,
-persists state, reloads configuration and shuts down to policy. **114 tests**,
-thirteen of them end to end over a real unix socket against the real `artm`
-client — measured on 2026-12-12 with `scripts/test.sh artmd`. Four of those
-thirteen are recent: the real attach loop driven against this daemon, `artm
+persists state, reloads configuration and shuts down to policy. **115 tests**,
+fourteen of them end to end over a real unix socket against the real `artm`
+client — measured on 2026-12-12 with `scripts/test.sh artmd`. Five of those
+fourteen are recent: the real attach loop driven against this daemon, `artm
 provider check`, a pane asked through its own shell which session it is in —
 the fact the client's nesting refusal is built on — and `ListSessionPaths`,
 which hands the client the folder each session's shell is in so its spaces pane
-can name a session after its project.
+can name a session after its project, and a harness reporting its state from a
+second connection while an attached client hears the transition.
 
 What that sentence does *not* include is in [What has never run](#what-has-never-run).
 

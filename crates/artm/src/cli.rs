@@ -112,6 +112,9 @@ pub enum Verb {
         #[arg(long)]
         allow_exec: bool,
     },
+    /// Agents: what they are doing, and starting one.
+    #[command(subcommand)]
+    Agent(AgentVerb),
     /// The model provider: what a run would use, and whether it works.
     #[command(subcommand)]
     Provider(ProviderVerb),
@@ -176,6 +179,70 @@ pub struct WaitArgs {
     /// `timeout(1)` does, so a script can tell a timeout from a failure.
     #[arg(long)]
     pub timeout_ms: Option<u64>,
+}
+
+/// What a harness does with `artm agent`.
+///
+/// Two audiences, deliberately in one place. `report` and its three shorthands
+/// are run **by a harness, inside its own pane**: they are how a program says
+/// what it is doing, and they need no terminal, no attachment and no session
+/// name — only `$ARTM_AGENT`, which the daemon exported into that pane. `spawn`
+/// and `ls` are for a person or a script.
+#[derive(Debug, Subcommand)]
+pub enum AgentVerb {
+    /// Report what this agent is doing. Run from inside the agent's pane.
+    Report(ReportArgs),
+    /// `report awaiting_input`: this agent needs a person.
+    Waiting(NoteArgs),
+    /// `report working`: this agent is busy.
+    Working(NoteArgs),
+    /// `report finished`: this agent is done, and answerable.
+    Done(NoteArgs),
+    /// Start a configured harness in a pane of its own, in the background.
+    Spawn(SpawnArgs),
+    /// Every agent this daemon knows of, in every session.
+    Ls,
+}
+
+#[derive(Debug, Args)]
+pub struct ReportArgs {
+    /// The state: `working`, `awaiting_input`, `finished`, `failed`, `idle`,
+    /// `stalled`, `killed`, `starting`.
+    #[arg(value_parser = parse_state)]
+    pub state: artm_core::TaskState,
+    #[command(flatten)]
+    pub note: NoteArgs,
+}
+
+#[derive(Debug, Args, Default)]
+pub struct NoteArgs {
+    /// What the agent is waiting on or just did. Shown, never parsed.
+    #[arg(long)]
+    pub note: Option<String>,
+    /// A name for this agent, if nobody gave it one.
+    #[arg(long)]
+    pub label: Option<String>,
+    /// This state was **inferred** rather than told — a shim reading its CLI's
+    /// output, not a harness reading its own mind.
+    ///
+    /// It arrives as `Confidence::Medium` and is drawn as a maybe, which is the
+    /// whole point: artm would rather show you an honest maybe than a
+    /// confident guess.
+    #[arg(long)]
+    pub derived: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct SpawnArgs {
+    /// A `[[harness]]` entry's name.
+    pub harness: String,
+    /// A label, so the tree and `artm ls` show something you chose.
+    #[arg(long)]
+    pub label: Option<String>,
+    /// Work on this branch, in a worktree of its own, whatever the harness's
+    /// own default is.
+    #[arg(long)]
+    pub branch: Option<String>,
 }
 
 #[derive(Debug, Subcommand)]
@@ -248,6 +315,7 @@ pub const fn needs_daemon(verb: &Verb) -> bool {
         | Verb::Run(_)
         | Verb::Dash
         | Verb::Wait(_)
+        | Verb::Agent(_)
         | Verb::Provider(_) => true,
         Verb::Trust { .. } | Verb::Config(_) | Verb::Keys(_) => false,
     }
@@ -295,6 +363,17 @@ pub fn request(verb: &Verb, session: Option<artm_core::SessionId>) -> Option<Cli
         Verb::Provider(ProviderVerb::Check { probe }) => {
             Some(ClientMsg::CheckProvider { probe: *probe })
         }
+        Verb::Agent(AgentVerb::Ls) => Some(ClientMsg::ListAgents),
+        Verb::Agent(AgentVerb::Spawn(a)) => session.map(|s| ClientMsg::SpawnHarness {
+            session: s,
+            harness: a.harness.clone(),
+            label: a.label.clone(),
+            branch: a.branch.clone(),
+        }),
+        // The report's own request is built where the token is read, because
+        // the token comes from the environment rather than from the arguments
+        // and this function is a pure function of the arguments.
+        Verb::Agent(_) => None,
         Verb::Attach { .. } | Verb::Trust { .. } | Verb::Config(_) | Verb::Keys(_) => None,
     }
 }
@@ -392,6 +471,7 @@ pub fn render_reply(out: &mut Output, verb: &Verb, reply: &DaemonMsg) -> Result<
         (Verb::Provider(ProviderVerb::Check { probe }), DaemonMsg::ProviderStatus(status)) => {
             render_provider(out, status, *probe)
         }
+        (Verb::Agent(_), DaemonMsg::AgentList(agents)) => render_agents(out, agents),
         (_, DaemonMsg::Error { code, text }) => {
             Err(Error::Unsupported(format!("the daemon refused: {text} ({code:?})")))
         }
@@ -450,6 +530,37 @@ pub fn render_provider(
             ))?;
             out.line(&format!("\t{}", p.detail))?;
         }
+    }
+    Ok(())
+}
+
+/// Every agent, one line each: where it is, what is running it, what it is
+/// doing.
+///
+/// The state carries its qualifier — `~` for second-hand, `?` for inconsistent
+/// — because this is the same fact the tree draws and the rule is the same
+/// here: an uncertain state must never read like a certain one, whatever the
+/// medium.
+fn render_agents(out: &mut Output, agents: &[artm_proto::AgentSummary]) -> Result<()> {
+    if agents.is_empty() {
+        return out.line("no agents");
+    }
+    for a in agents {
+        let glyph = crate::status::StateGlyph::of(a.state, a.confidence);
+        let host = match &a.host {
+            artm_proto::AgentHost::Daemon => "artm".to_owned(),
+            artm_proto::AgentHost::Pane { harness: Some(h) } => h.clone(),
+            artm_proto::AgentHost::Pane { harness: None } => "-".to_owned(),
+        };
+        out.line(&format!(
+            "{} {} {} {} {} {}",
+            a.run,
+            glyph.render(),
+            a.state.as_str(),
+            host,
+            a.label.as_deref().unwrap_or("-"),
+            a.session
+        ))?;
     }
     Ok(())
 }
@@ -604,14 +715,77 @@ pub fn run_remote(out: &mut Output, cli: &Cli, start: Option<DaemonStarter<'_>>)
         None => None,
     };
 
-    let Some(msg) = request(cli.verb(), session) else {
-        return Err(Error::Unsupported(format!(
-            "`{}` is not a single request-and-reply verb",
-            verb_name(cli.verb())
-        )));
+    let msg = match request(cli.verb(), session) {
+        Some(msg) => msg,
+        // The one request this function builds itself, because its content
+        // comes from the environment rather than from the arguments: the token
+        // the daemon exported into the pane the reporter is running in.
+        None if matches!(cli.verb(), Verb::Agent(_)) => {
+            agent_report_request(cli.verb(), std::env::var(artm_proto::AGENT_ENV).ok())?
+        }
+        None => {
+            return Err(Error::Unsupported(format!(
+                "`{}` is not a single request-and-reply verb",
+                verb_name(cli.verb())
+            )));
+        }
     };
     let reply = client.exchange(&msg)?;
     render_reply(out, cli.verb(), &reply)
+}
+
+/// The `ReportAgentState` a report verb sends.
+///
+/// The token is read from the environment, which is why this is not part of
+/// [`request`]: that function is a pure function of the parsed arguments, and
+/// keeping it so is what lets every other verb's wire shape be asserted without
+/// a process around it.
+///
+/// The token is a parameter rather than something this function reads, for the
+/// reason every seam in this crate exists: `std::env::set_var` is `unsafe` in
+/// this edition and this workspace forbids `unsafe` outside artm-pty, so a
+/// function that read the environment itself could not be tested at all —
+/// only exercised through a process.
+///
+/// A missing variable is the interesting failure, and it gets a sentence rather
+/// than a shrug: the overwhelmingly likely cause is a harness being tested
+/// outside artm, and the next thing the person needs to know is that artm only
+/// exports it into panes of its own.
+fn agent_report_request(verb: &Verb, token: Option<String>) -> Result<ClientMsg> {
+    let (state, note) = match verb {
+        Verb::Agent(AgentVerb::Report(a)) => (a.state, &a.note),
+        Verb::Agent(AgentVerb::Waiting(n)) => (artm_core::TaskState::AwaitingInput, n),
+        Verb::Agent(AgentVerb::Working(n)) => (artm_core::TaskState::Working, n),
+        Verb::Agent(AgentVerb::Done(n)) => (artm_core::TaskState::Finished, n),
+        other => {
+            return Err(Error::Unsupported(format!(
+                "`{}` does not report an agent state",
+                verb_name(other)
+            )));
+        }
+    };
+    let Some(token) = token.filter(|t| !t.trim().is_empty()) else {
+        return Err(Error::Unsupported(format!(
+            "${} is unset, so there is no agent to report about: artm exports it into the panes \
+             it spawns, and this process is not in one",
+            artm_proto::AGENT_ENV
+        )));
+    };
+    Ok(ClientMsg::ReportAgentState {
+        token,
+        report: artm_proto::AgentReport {
+            state,
+            // The reporter's claim about its own knowledge, and the one thing
+            // here artm must not improve on. See ADR-0036.
+            confidence: if note.derived {
+                artm_core::Confidence::Medium
+            } else {
+                artm_core::Confidence::Certain
+            },
+            note: note.note.clone(),
+            label: note.label.clone(),
+        },
+    })
 }
 
 /// Whether this verb may start a daemon that is not running.
@@ -682,7 +856,7 @@ pub fn connect_for(
 /// and `kill` address a session that already exists.
 #[must_use]
 pub const fn needs_session(verb: &Verb) -> bool {
-    matches!(verb, Verb::Run(_) | Verb::Kill { .. })
+    matches!(verb, Verb::Run(_) | Verb::Kill { .. } | Verb::Agent(AgentVerb::Spawn(_)))
 }
 
 /// The daemon's most recently active session.
@@ -833,6 +1007,7 @@ pub const fn verb_name(verb: &Verb) -> &'static str {
         Verb::New(_) => "artm new",
         Verb::Kill { .. } => "artm kill",
         Verb::KillServer => "artm kill-server",
+        Verb::Agent(_) => "artm agent",
         Verb::Provider(_) => "artm provider",
         Verb::Run(_) => "artm run",
         Verb::Dash => "artm dash",
@@ -865,6 +1040,115 @@ mod tests {
         artm_core::SessionId::from_parts(0, 1)
     }
 
+    /// The report verbs are the ones a *harness* runs, so what they need from
+    /// their surroundings is the whole question: an environment variable, and
+    /// nothing else — no terminal, no attachment, no session name.
+    #[test]
+    fn a_report_names_the_variable_it_needs_when_it_is_missing() {
+        for missing in [None, Some(String::new()), Some("  ".to_owned())] {
+            let err = agent_report_request(&verb(&["agent", "waiting"]), missing.clone())
+                .expect_err("without a token there is no agent to report about: {missing:?}");
+            let text = err.to_string();
+            assert!(text.contains(artm_proto::AGENT_ENV), "{text}");
+            assert!(text.contains("not in one"), "it must say why it is unset: {text}");
+        }
+    }
+
+    /// The three shorthands are the three states a harness has to be able to
+    /// say, and `--derived` is how a shim admits it inferred one.
+    #[test]
+    fn the_report_shorthands_send_the_states_they_name() {
+        use artm_core::Confidence;
+        let cases = [
+            (vec!["agent", "waiting"], artm_core::TaskState::AwaitingInput, Confidence::Certain),
+            (vec!["agent", "working"], artm_core::TaskState::Working, Confidence::Certain),
+            (vec!["agent", "done"], artm_core::TaskState::Finished, Confidence::Certain),
+            (
+                vec!["agent", "waiting", "--derived"],
+                artm_core::TaskState::AwaitingInput,
+                Confidence::Medium,
+            ),
+        ];
+        for (args, state, confidence) in cases {
+            match agent_report_request(&verb(&args), Some("1.1".to_owned()))
+                .expect("a token was given")
+            {
+                ClientMsg::ReportAgentState { token, report } => {
+                    assert_eq!(token, "1.1");
+                    assert_eq!(report.state, state, "`artm {}`", args.join(" "));
+                    assert_eq!(
+                        report.confidence,
+                        confidence,
+                        "an inferred state must arrive as a maybe: `artm {}`",
+                        args.join(" ")
+                    );
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn spawning_a_harness_carries_the_session_the_name_and_the_branch() {
+        let msg = request(
+            &verb(&["agent", "spawn", "claude", "--branch", "fix/build", "--label", "review"]),
+            Some(session_id()),
+        )
+        .expect("a spawn is a request");
+        match msg {
+            ClientMsg::SpawnHarness { session, harness, label, branch } => {
+                assert_eq!(session, session_id());
+                assert_eq!(harness, "claude");
+                assert_eq!(label.as_deref(), Some("review"));
+                assert_eq!(branch.as_deref(), Some("fix/build"));
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(
+            needs_session(&verb(&["agent", "spawn", "claude"])),
+            "a spawn names a session, so `--session` must be resolved for it"
+        );
+        assert!(
+            !needs_session(&verb(&["agent", "waiting"])),
+            "a report must work with no session named at all"
+        );
+    }
+
+    /// An uncertain state must not read like a certain one in a terminal
+    /// either, which is the same rule the tree draws by.
+    #[test]
+    fn the_agent_listing_marks_a_second_hand_state() {
+        let agent = artm_proto::AgentSummary {
+            session: session_id(),
+            pane: artm_core::PaneId::from_parts(0, 1),
+            run: artm_core::RunId::from_parts(2, 1),
+            label: Some("review".to_owned()),
+            host: artm_proto::AgentHost::Pane { harness: Some("claude".to_owned()) },
+            state: artm_core::TaskState::AwaitingInput,
+            confidence: artm_core::Confidence::Medium,
+            exit_code: None,
+            worktree: None,
+        };
+        let (mut out, captured) = Output::buffer();
+        render_agents(&mut out, std::slice::from_ref(&agent)).expect("render");
+        let text = captured.text();
+        assert!(text.contains("review"), "{text}");
+        assert!(text.contains("claude"), "the harness must be named: {text}");
+        assert!(text.contains('~'), "a second-hand state must be marked: {text}");
+
+        let (mut out, captured) = Output::buffer();
+        render_agents(
+            &mut out,
+            &[artm_proto::AgentSummary { confidence: artm_core::Confidence::Certain, ..agent }],
+        )
+        .expect("render");
+        assert!(!captured.text().contains('~'), "and a certain one must not be");
+
+        let (mut out, captured) = Output::buffer();
+        render_agents(&mut out, &[]).expect("render");
+        assert_eq!(captured.text().trim(), "no agents");
+    }
+
     // ---- the surface parses ----
 
     #[test]
@@ -890,6 +1174,15 @@ mod tests {
             vec!["config", "dump", "--origin"],
             vec!["keys", "check"],
             vec!["keys", "list"],
+            vec!["agent", "ls"],
+            vec!["agent", "report", "awaiting_input"],
+            vec!["agent", "report", "working", "--note", "building"],
+            vec!["agent", "waiting"],
+            vec!["agent", "waiting", "--derived", "--note", "a prompt appeared"],
+            vec!["agent", "working"],
+            vec!["agent", "done", "--label", "review"],
+            vec!["agent", "spawn", "claude"],
+            vec!["agent", "spawn", "claude", "--label", "review", "--branch", "fix/build"],
         ] {
             let _ = parse(&args);
         }

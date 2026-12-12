@@ -291,6 +291,112 @@ fn a_session_created_over_the_socket_appears_in_the_listing_with_a_live_pane() {
     }
 }
 
+/// The whole of this change, over a real socket: a process in a pane says what
+/// it is doing, a second client learns of it from the event stream, and the
+/// agent is in the inventory under the session it belongs to.
+///
+/// Two connections on purpose. A harness reports from inside its own pane and
+/// is attached to nothing; the multiplexer is attached and subscribed. They are
+/// different clients with different jobs, and the only thing joining them is
+/// the daemon.
+#[test]
+fn a_harness_reports_its_state_and_an_attached_client_hears_about_it() {
+    let h = Harness::start();
+    let mut watcher = h.client();
+
+    let created = watcher
+        .exchange(&ClientMsg::CreateSession {
+            name: Some("work".into()),
+            cwd: Some("/tmp".into()),
+            size: Size::new(80, 24),
+            branch: None,
+            from_ref: None,
+        })
+        .expect("create");
+    let (session, pane) = match created {
+        DaemonMsg::Attached { session, .. } => (session.summary.id, session.panes[0].id),
+        other => panic!("{other:?}"),
+    };
+    watcher
+        .request(&ClientMsg::Subscribe(artm_proto::Subscription {
+            topics: artm_proto::TopicSet::monitoring(),
+            since_seq: None,
+            filter: artm_proto::EventFilter::default(),
+            coalesce_ms: 0,
+        }))
+        .expect("subscribe");
+
+    // The reporter: a second connection, as `artm agent waiting` is.
+    let mut harness = h.client();
+    let token = artm_proto::agent_token(session, pane);
+    let answer = harness
+        .exchange(&ClientMsg::ReportAgentState {
+            token,
+            report: artm_proto::AgentReport {
+                state: artm_core::TaskState::AwaitingInput,
+                confidence: artm_core::Confidence::Certain,
+                note: Some("may I apply the patch?".into()),
+                label: Some("review".into()),
+            },
+        })
+        .expect("the report must be answered");
+    let run = match answer {
+        DaemonMsg::AgentList(agents) => {
+            assert_eq!(agents.len(), 1, "{agents:?}");
+            assert_eq!(agents[0].session, session, "the agent knows its project");
+            assert_eq!(agents[0].state, artm_core::TaskState::AwaitingInput);
+            assert_eq!(
+                agents[0].host,
+                artm_proto::AgentHost::Pane { harness: None },
+                "a pane artm did not spawn as a harness is hosted and unnamed"
+            );
+            agents[0].run
+        }
+        other => panic!("a report must come back as the agent it recorded: {other:?}"),
+    };
+
+    // And the watcher hears it, which is the point: a backgrounded agent that
+    // needs a person has to reach whoever is looking at the multiplexer.
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let mut heard = None;
+    while std::time::Instant::now() < deadline && heard.is_none() {
+        for msg in watcher.pump().expect("pump") {
+            if let DaemonMsg::Events(evs) = msg {
+                for ev in evs {
+                    if let artm_proto::Payload::Run(artm_proto::RunEvent::StateChanged {
+                        run: r,
+                        to,
+                        reason,
+                        urgency,
+                        ..
+                    }) = ev.payload
+                    {
+                        heard = Some((r, to, reason, urgency));
+                    }
+                }
+            }
+        }
+    }
+    let (r, to, reason, urgency) = heard.expect("the transition must reach a subscriber");
+    assert_eq!(r, run);
+    assert_eq!(to, artm_core::TaskState::AwaitingInput);
+    assert!(
+        matches!(&reason, artm_proto::Reason::HarnessReported { detail: Some(d) } if d.contains("patch")),
+        "the reason must say it was reported, and carry the note: {reason:?}"
+    );
+    assert_eq!(urgency, artm_core::Urgency::High, "an agent waiting on a person is urgent");
+
+    // The inventory spans sessions and is what a tree of projects is drawn
+    // from, so the attached client can ask for it too.
+    match watcher.exchange(&ClientMsg::ListAgents).expect("list the agents") {
+        DaemonMsg::AgentList(agents) => {
+            assert_eq!(agents.len(), 1, "{agents:?}");
+            assert_eq!(agents[0].label.as_deref(), Some("review"));
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
 /// The folder a session's shell is in, which is what the client labels a space
 /// by: a session may be named anything, and the directory is the name a person
 /// recognises the project by.

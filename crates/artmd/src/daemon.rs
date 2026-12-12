@@ -1409,6 +1409,9 @@ impl Daemon {
         // The layout changed, so every attached client needs the new geometry —
         // but the session's focus is deliberately where it was.
         out.extend(self.rebuilt(session, now_ms));
+        // And the asker, who is usually not attached to anything, gets the
+        // agent it just made: `rebuilt` speaks only to attached clients.
+        out.extend(self.reply_with_agent(client, run));
         out
     }
 
@@ -1621,7 +1624,18 @@ impl Daemon {
             Reason::HarnessReported { detail: report.note.clone() },
             now_ms,
         ));
+        // The agent as recorded, back to the reporter. A report that got no
+        // answer would leave a harness unable to tell "heard" from "the socket
+        // ate it", and it is also how a harness learns the run id artm gave it.
+        out.extend(self.reply_with_agent(client, run));
         out
+    }
+
+    /// Answer a client with one agent, as this daemon now has it.
+    fn reply_with_agent(&self, client: ClientId, run: RunId) -> Vec<Out> {
+        let agents: Vec<artm_proto::AgentSummary> =
+            self.agents().into_iter().filter(|a| a.run == run).collect();
+        self.reply(client, DaemonMsg::AgentList(agents))
     }
 
     /// Whether this client negotiated a feature.

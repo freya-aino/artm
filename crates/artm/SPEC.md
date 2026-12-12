@@ -226,48 +226,42 @@ workspace, so they are specified rather than optional:
 | `artm ls` | List sessions, windows, panes and run states. Works without a tty |
 | `artm trust [--allow-exec] <path>` | Approve a project config; `--allow-exec` is a separate grant |
 | `artm config dump [--origin]` | Print the merged configuration; `--origin` names the file and line behind every value |
-| `artm harness lint <transcript>` | Replay a transcript through a harness's rules and print the state timeline |
 | `artm dash` | Monitoring view: run states only, no cell content |
-| `artm mcp-shim` | The pooled-MCP stdio relay (below) |
+| `artm agent ls` | Every agent this daemon knows of, in every session |
+| `artm agent spawn <harness> [--branch]` | Start a configured harness in a pane of its own, in the background |
+| `artm agent report <state> [--note] [--derived]` | What a harness says about itself, run **from inside its own pane** |
+| `artm agent waiting\|working\|done` | The three of those a harness actually needs |
+
+> `artm harness lint` and `artm mcp-shim` were in this table and are gone. The
+> first replayed a transcript through a classifier's rules, and the classifier
+> was deleted by
+> [ADR-0030](../../SPEC.md#adr-0030--artm-is-the-harness-not-a-driver-of-harnesses);
+> the second relayed MCP for a broker
+> [ADR-0031](../../SPEC.md#adr-0031--drop-mcp-brokering) removed. Both were
+> flagged here as this crate's pass to clean up, and this is it.
 
 Requirements:
 
 - Every command that can run without a terminal **must**, so artm is scriptable.
+- **`artm agent report` needs nothing but `$ARTM_AGENT`.** No terminal, no
+  attachment, no session name: it is run by a harness inside its own pane, and
+  the token the daemon exported there names the pane it is about. Outside an
+  artm pane it exits with a sentence saying so, which is what makes a shim safe
+  to leave configured on a machine that is not running artm.
+- A report that was **inferred** passes `--derived` and arrives as
+  `Confidence::Medium`. artm draws a maybe differently from a certainty, so a
+  shim that guesses stays distinguishable from a harness that knows.
+- A report is answered with **the agent as the daemon recorded it**, so a
+  harness can tell "heard" from "the socket ate it", and learns the run id artm
+  gave it.
 - `artm ls` and `artm dash` subscribe to the monitoring topics and request **no
   terminal content**, which is what makes them cheap.
 - A refused handshake must print the actionable message the protocol produced,
   not a raw code.
 - Errors name the file, the rule or the session that caused them.
 
-## The MCP shim
-
-For pooled servers, artm inserts `artm mcp-shim` as the agent's MCP server
-command. The shim is a **plain JSON-RPC stdio relay**: it reads framed JSON-RPC
-on stdin, forwards to the pooled server, and relays replies back.
-
-It deliberately uses **no MCP SDK**, which is what kept the daemon free of an
-async runtime.
-
-> **This whole section describes something that no longer exists.** MCP
-> brokering was deleted with `artm-agent`
-> ([ADR-0031](../../SPEC.md#adr-0031--drop-mcp-brokering)): artm makes the model
-> call itself now, so tools are its own concern rather than something to inject
-> into a child process it does not control. The justification above is dead
-> twice over, because the no-async-runtime rule it appeals to was also retired
-> ([ADR-0033](../../SPEC.md#adr-0033--tokios-current-thread-scheduler-with-a-localset)).
-> Deleting the `mcp-shim` subcommand from this spec, and from the CLI surface it
-> lists, belongs to this crate's own pass; it is flagged here rather than done
-> quietly by a documentation sweep.
-
-The shim must be transparent: an agent must not be able to tell it is talking
-through a relay, and a relay failure must surface as a server error the agent
-can report, not as a hang.
-
 ## Open decisions
 
-- Nothing here is implemented, so every dependency this crate declares
-  (`artm-core`, `artm-config`, `artm-grid`, `artm-proto`, `artm-term`, `clap`,
-  `serde_json`, `tracing`, `tracing-subscriber`) is currently unused.
 - Logging goes through `tracing-subscriber`, but a client in raw mode must not
   write log lines onto the composed screen: logs go to a file or to stderr
   *before* raw mode is entered, never to the alternate screen.

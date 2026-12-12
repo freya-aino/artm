@@ -285,6 +285,60 @@ and lets the daemon drop both dependencies. That is the follow-up; removing a
 working verb from `artm` is a decision rather than a cleanup, so it is not done
 quietly here.
 
+## Worktrees, and the one destructive thing this daemon does
+
+`SpawnHarness` makes a worktree and **records it** (`worktrees.rs`), which is
+what makes it nameable: `artm worktree rm` takes an id, and before the table
+existed the only trace of a created worktree was a pane's `cwd`. `WorktreeId` on
+`SessionSummary` and `AgentSummary` had therefore never once carried a value.
+
+**Removal is explicit, and that is a product decision rather than an
+implementation gap.** artm removes a worktree because somebody asked:
+`artm worktree rm <id>`. Not when a session is killed, not when an agent exits,
+not on an age-based prune. A kill is a routine keystroke and an agent that
+exited is often exactly the one whose work has not been looked at yet, so a
+side-effect removal would eventually delete something somebody wanted on a day
+they were not thinking about worktrees. The automatic cases can be added later;
+a deletion that happened on its own cannot be taken back.
+
+What the daemon owes a removal:
+
+- **The decision needs git, so it does not happen here.** `check_removable` with
+  no status refuses with `StatusUnknown` — *no status means no decision* — and a
+  path `git worktree list` does not report is a directory artm must not delete.
+  Both are subprocesses, the `worktree.pre_remove` hook between them is a third,
+  and `git worktree remove` is a fourth. So `Daemon::handle` does the pure part
+  — resolve the record, count the sessions working inside it, decide `explicit`
+  — and hands a self-contained `remove::Job` to the `Remover` seam, which runs
+  it on a blocking thread. One reply, on the deferred channel, exactly like the
+  provider probe.
+- **The hook runs between the decision and the deletion**, which is what forces
+  that shape. A `pre_remove` hook queued the way the other points are queued
+  would run *after* the removal it was meant to precede: not a late hook but a
+  wrong one. And a failing `pre_remove` hook stops the removal, because such a
+  hook exists to save something — push a branch, copy a cache — and deleting
+  afterwards would destroy exactly what it was protecting.
+- **A refusal carries every reason.** The rails compute all of them, and
+  reporting the first would send a user round the loop once per reason.
+- **`git worktree remove` runs in the repository**, never in the worktree:
+  deleting the directory a process is standing in is how a shell ends up with a
+  cwd that does not exist. That is also why a record keeps the repo path — a
+  worktree does not name its own origin anywhere artm can read cheaply.
+- **The record is dropped only when the removal is confirmed**, through a second
+  channel from the blocking thread. A record dropped optimistically would be a
+  worktree artm had made and could no longer name.
+- **The listing is completed by the daemon, not by the thread.** The thread
+  knows what happened to one worktree; only the daemon knows what is left, and a
+  listing assembled on that thread would answer with a copy of state it does not
+  own.
+- **Removing is its own feature bit** (`WORKTREE_ADMIN`, bit 20). Listing rides
+  the same bit, because a client that may not remove is still entitled to be
+  told what exists — but a deployment that should hand out no removals withholds
+  one bit and loses only this.
+- **Worktrees survive a restart** where sessions do not, for the same reason
+  sessions do not: a pty is a descriptor and a worktree is a directory. The id
+  counter is restored with them, because the id is what a removal request names.
+
 ## Hooks run off the daemon's thread
 
 Three of `artm-config`'s six hook points are this daemon's: `daemon.post_start`,

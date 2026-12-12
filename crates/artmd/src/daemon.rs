@@ -91,6 +91,12 @@ pub struct Daemon {
     /// How the provider probe is made, which is all this daemon has left to do
     /// with a model at all. See [`crate::provider`].
     prober: Box<dyn Prober>,
+    /// Every worktree this daemon made. See [`crate::worktrees`].
+    worktrees: crate::worktrees::WorktreeTable,
+    /// How a worktree is removed, which is the one destructive thing this
+    /// daemon does and therefore the one with a seam of its own. See
+    /// [`crate::remove`].
+    remover: Box<dyn crate::remove::Remover>,
     /// Hook points reached and not yet run. See [`crate::hooks`].
     ///
     /// A queue rather than a call, because a hook is a subprocess with a
@@ -152,6 +158,12 @@ impl Daemon {
             runs: RunTable::new(),
             sup,
             prober,
+            worktrees: crate::worktrees::WorktreeTable::new(),
+            // Replaced by `with_remover` where a real one is wanted. The
+            // default refuses, which is the right default for the only
+            // operation here that deletes something: a daemon that was never
+            // given a remover removes nothing.
+            remover: Box::new(crate::remove::RefusingRemover),
             pending_hooks: Vec::new(),
             git,
             epoch: 1,
@@ -294,6 +306,25 @@ impl Daemon {
                          ignore it",
                     )
                 }
+            }
+            ClientMsg::ListWorktrees => {
+                // The same out-loud refusal as `ListAgents`, for the same
+                // reason: a `WorktreeList` the delivery filter dropped is a
+                // client waiting for an answer that was never going to come.
+                if self.allows(client, artm_proto::Features::WORKTREE_ADMIN) {
+                    let worktrees = self.worktree_summaries();
+                    self.reply(client, DaemonMsg::WorktreeList { worktrees, removal: None })
+                } else {
+                    self.fail(
+                        client,
+                        ErrorCode::FeatureNotNegotiated,
+                        "this connection did not negotiate WORKTREE_ADMIN, so the daemon cannot \
+                         answer with a WorktreeList",
+                    )
+                }
+            }
+            ClientMsg::RemoveWorktree { worktree, include_adopted } => {
+                self.remove_worktree(client, *worktree, *include_adopted)
             }
             ClientMsg::SpawnHarness { session, harness, label, branch } => self.spawn_harness(
                 client,
@@ -564,6 +595,117 @@ impl Daemon {
         // one — see [`crate::hooks`].
         self.queue_hook("session.post_create", session, &cwd, None);
         out
+    }
+
+    /// Install the thing that performs removals.
+    ///
+    /// A builder rather than a constructor parameter because the real remover
+    /// needs two channels that `main` owns, and because every test that does
+    /// not remove anything should not have to mention one.
+    #[must_use]
+    pub fn with_remover(mut self, remover: Box<dyn crate::remove::Remover>) -> Self {
+        self.remover = remover;
+        self
+    }
+
+    // ---- worktrees ----
+
+    /// Every worktree this daemon knows of, for `artm worktree ls`.
+    fn worktree_summaries(&self) -> Vec<artm_proto::WorktreeSummary> {
+        self.worktrees
+            .iter()
+            .map(|r| artm_proto::WorktreeSummary {
+                id: r.worktree.id,
+                path: r.path().display().to_string(),
+                repo: r.repo.display().to_string(),
+                branch: r.worktree.branch.clone(),
+                created_by_artm: r.worktree.origin.eligible_for_auto_prune(),
+                in_use_by: u32::try_from(self.sessions_inside(r.path())).unwrap_or(u32::MAX),
+            })
+            .collect()
+    }
+
+    /// How many sessions have a pane working inside a path.
+    ///
+    /// By session rather than by pane, because that is what the refusal says:
+    /// "two sessions are working in it" is actionable, and "five panes" invites
+    /// the question of which sessions they are in. A pane whose cwd is the
+    /// worktree *or anything below it* counts — a shell that has `cd`-ed into a
+    /// subdirectory is still working in the worktree.
+    fn sessions_inside(&self, path: &std::path::Path) -> usize {
+        self.reg
+            .iter()
+            .filter(|(_, s)| s.panes.values().any(|p| crate::worktrees::is_inside(&p.cwd, path)))
+            .count()
+    }
+
+    /// Remove one worktree, if every rail agrees.
+    ///
+    /// What happens here is only the part that needs this daemon's state: the
+    /// record, how many sessions are working in it, and the configured root.
+    /// Sampling git, running `worktree.pre_remove` and deleting anything
+    /// happens in [`crate::remove`], off this thread, because all three block.
+    fn remove_worktree(
+        &mut self,
+        client: ClientId,
+        worktree: artm_core::WorktreeId,
+        include_adopted: bool,
+    ) -> Vec<Out> {
+        if !self.allows(client, artm_proto::Features::WORKTREE_ADMIN) {
+            return self.fail(
+                client,
+                ErrorCode::FeatureNotNegotiated,
+                "this connection did not negotiate WORKTREE_ADMIN, so it may not ask for a \
+                 worktree to be removed",
+            );
+        }
+        let Some(record) = self.worktrees.get(worktree) else {
+            return self.fail(
+                client,
+                ErrorCode::NotFound,
+                format!(
+                    "no worktree {worktree}. `artm worktree ls` lists the ones this daemon made; \
+                     one it did not make is git's to remove."
+                ),
+            );
+        };
+        let cfg = &self.cfg.config.worktree;
+        let job = crate::remove::Job {
+            worktree: record.worktree.clone(),
+            repo: record.repo.clone(),
+            root: cfg.root.clone().unwrap_or_else(|| self.cfg.paths.worktree_root()),
+            active_sessions: self.sessions_inside(record.path()),
+            include_adopted,
+            hooks: self.cfg.config.hook.clone(),
+            now_ms: record.worktree.last_seen_ms,
+        };
+        match self.remover.remove(client, job) {
+            // The answer arrives on the deferred channel, so nothing goes out
+            // now: exactly one reply either way, the same contract the provider
+            // probe keeps.
+            Ok(()) => Vec::new(),
+            Err(e) => self.fail(client, ErrorCode::Refused, e.to_string()),
+        }
+    }
+
+    /// Learn that a removal finished, and forget the record if it succeeded.
+    ///
+    /// Called by `serve` when the blocking half reports back. A refused removal
+    /// changes nothing here, because nothing changed on disk.
+    pub fn worktree_removed(&mut self, outcome: crate::remove::Outcome) {
+        if outcome.removed {
+            self.worktrees.forget(outcome.worktree);
+        }
+    }
+
+    /// The worktree listing, for a reply `serve` is completing.
+    ///
+    /// The removing thread cannot build this: the table is this struct's, and a
+    /// listing assembled from a copy would answer with state the thread does
+    /// not own.
+    #[must_use]
+    pub fn worktree_listing(&self) -> Vec<artm_proto::WorktreeSummary> {
+        self.worktree_summaries()
     }
 
     /// Note that a hook point was reached, for `serve` to run off-thread.
@@ -1254,7 +1396,7 @@ impl Daemon {
                 || format!("artm/{}-{}", spec.name, self.runs.next_slot()),
                 ToOwned::to_owned,
             );
-            match self.make_worktree(&session_cwd, &session_name, &branch) {
+            match self.make_worktree(&session_cwd, &session_name, &branch, now_ms) {
                 Ok(path) => {
                     // The worktree exists; the hook that wants to touch it runs
                     // off this thread, so the pane is spawned without waiting
@@ -1363,10 +1505,11 @@ impl Daemon {
     /// the one operation in the daemon that reaches for another program, and a
     /// test must be able to drive the refusal path without a repository.
     fn make_worktree(
-        &self,
+        &mut self,
         repo: &std::path::Path,
         workspace_name: &str,
         branch: &str,
+        now_ms: u64,
     ) -> Result<std::path::PathBuf> {
         let cfg = &self.cfg.config.worktree;
         let root = cfg.root.clone().unwrap_or_else(|| self.cfg.paths.worktree_root());
@@ -1382,6 +1525,33 @@ impl Daemon {
         // being whatever `worktree add` said.
         self.git.list_worktrees(repo)?;
         self.git.add_worktree(repo, &path, branch, Some(&cfg.default_from))?;
+        // Recorded, because a worktree artm made and cannot name is a worktree
+        // artm cannot remove: `artm worktree rm` takes an id, and this is where
+        // the id comes from. `WorktreeId` on the wire carried `None` for every
+        // session and every agent until this line existed.
+        let id = self.worktrees.next_id();
+        self.worktrees.insert(crate::worktrees::WorktreeRecord {
+            worktree: artm_worktree::Worktree {
+                id,
+                workspace: WorkspaceId::from_parts(0, 1),
+                path: path.clone(),
+                branch: Some(branch.to_owned()),
+                // Not asked for. The head sha would be one more `git` call at
+                // the moment a user is waiting for an agent to appear, and
+                // nothing in the removal rails reads it. Empty says "not
+                // sampled" rather than implying a detached HEAD, which is what
+                // `branch: None` would mean.
+                head: String::new(),
+                origin: artm_worktree::worktree::Origin::CreatedByArtm {
+                    from_ref: cfg.default_from.clone(),
+                },
+                locked: false,
+                created_ms: now_ms,
+                last_seen_ms: now_ms,
+                status: None,
+            },
+            repo: repo.to_path_buf(),
+        });
         Ok(path)
     }
 
@@ -2205,12 +2375,34 @@ impl Daemon {
                 outcome: r.outcome,
             })
             .collect();
+        let worktrees = self
+            .worktrees
+            .iter()
+            .map(|r| crate::persist::WorktreeState {
+                id: r.worktree.id,
+                path: r.worktree.path.clone(),
+                repo: r.repo.clone(),
+                branch: r.worktree.branch.clone(),
+                from_ref: match &r.worktree.origin {
+                    artm_worktree::worktree::Origin::CreatedByArtm { from_ref } => {
+                        Some(from_ref.clone())
+                    }
+                    // Adopted, or the primary repository. `None` is what
+                    // distinguishes them on the way back in, and it is why this
+                    // is an `Option` rather than an empty string.
+                    _ => None,
+                },
+                created_ms: r.worktree.created_ms,
+            })
+            .collect();
         crate::persist::State {
             version: crate::persist::STATE_VERSION,
             saved_ms: now_ms,
             sessions,
             runs,
             next_run_slot: self.runs.next_slot(),
+            worktrees,
+            next_worktree_slot: self.worktrees.next_slot(),
         }
     }
 
@@ -2239,6 +2431,36 @@ impl Daemon {
             ));
         }
         self.runs.restore_slot(state.next_run_slot);
+        // Worktrees come back where sessions do not, and the asymmetry is the
+        // same one: a worktree is a directory, and a directory survives the
+        // process that made it. A restart that forgot them would leave
+        // worktrees artm created and can no longer remove.
+        self.worktrees.restore_slot(state.next_worktree_slot);
+        for w in &state.worktrees {
+            self.worktrees.insert(crate::worktrees::WorktreeRecord {
+                worktree: artm_worktree::Worktree {
+                    id: w.id,
+                    workspace: WorkspaceId::from_parts(0, 1),
+                    path: w.path.clone(),
+                    branch: w.branch.clone(),
+                    head: String::new(),
+                    origin: match &w.from_ref {
+                        Some(from_ref) => artm_worktree::worktree::Origin::CreatedByArtm {
+                            from_ref: from_ref.clone(),
+                        },
+                        None => artm_worktree::worktree::Origin::Adopted,
+                    },
+                    locked: false,
+                    created_ms: w.created_ms,
+                    // Seen now: this daemon has just read it. The field feeds
+                    // the age rail, which applies to automatic pruning only,
+                    // and `artm worktree rm` is explicit.
+                    last_seen_ms: now_ms,
+                    status: None,
+                },
+                repo: w.repo.clone(),
+            });
+        }
         let mut out = Vec::new();
         for r in &state.runs {
             let was_live = r.was_live();
@@ -2541,6 +2763,141 @@ pub(crate) mod tests {
             matches!(evs.first(), Some(RunEvent::Started { .. })),
             "the agent is announced the moment it exists: {evs:?}"
         );
+    }
+
+    /// Spawning a harness records the worktree, which is what makes it
+    /// nameable — and `WorktreeId` on the wire carried `None` for every session
+    /// and every agent until it did.
+    #[test]
+    fn a_worktree_a_harness_got_is_listed_with_the_session_working_in_it() {
+        let mut d = daemon_with_harness(harness_spec("claude", true), ScriptedGit::default());
+        let c = join(&mut d);
+        let session = create(&mut d, c, "work");
+        d.handle(
+            c,
+            &ClientMsg::SpawnHarness {
+                session,
+                harness: "claude".to_owned(),
+                label: None,
+                branch: Some("fix-the-build".to_owned()),
+            },
+            20,
+        );
+
+        let listed = match only(&d.handle(c, &ClientMsg::ListWorktrees, 21), c).as_slice() {
+            [DaemonMsg::WorktreeList { worktrees, removal }] => {
+                assert!(removal.is_none(), "a listing is not a removal");
+                worktrees.clone()
+            }
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(listed.len(), 1, "{listed:?}");
+        assert!(listed[0].created_by_artm, "artm made it, so artm may remove it");
+        assert!(listed[0].path.contains("fix-the-build"), "{}", listed[0].path);
+        assert_eq!(
+            listed[0].in_use_by, 1,
+            "the agent's pane is working in it, which is what refuses a removal"
+        );
+    }
+
+    /// A client that did not negotiate the bit is refused out loud, like every
+    /// other gated answer.
+    #[test]
+    fn listing_worktrees_without_the_bit_is_refused_rather_than_dropped() {
+        let mut d = daemon();
+        let c = d.admit(
+            negotiated(Features::daemon_default() & !Features::WORKTREE_ADMIN),
+            "old".into(),
+            0,
+        );
+        match only(&d.handle(c, &ClientMsg::ListWorktrees, 0), c).as_slice() {
+            [DaemonMsg::Error { code, text }] => {
+                assert_eq!(*code, ErrorCode::FeatureNotNegotiated);
+                assert!(text.contains("WORKTREE_ADMIN"), "{text}");
+            }
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+    }
+
+    /// A removal is handed off, and a daemon with no remover says so rather
+    /// than pretending.
+    #[test]
+    fn removing_a_worktree_is_handed_off_and_a_daemon_with_no_remover_refuses() {
+        let mut d = daemon_with_harness(harness_spec("claude", true), ScriptedGit::default());
+        let c = join(&mut d);
+        let session = create(&mut d, c, "work");
+        d.handle(
+            c,
+            &ClientMsg::SpawnHarness {
+                session,
+                harness: "claude".to_owned(),
+                label: None,
+                branch: None,
+            },
+            20,
+        );
+        let id = d.worktrees.iter().next().expect("the worktree was recorded").worktree.id;
+
+        // The default remover refuses, which is the right default for the one
+        // operation that deletes something.
+        match only(
+            &d.handle(c, &ClientMsg::RemoveWorktree { worktree: id, include_adopted: false }, 21),
+            c,
+        )
+        .as_slice()
+        {
+            [DaemonMsg::Error { code, text }] => {
+                assert_eq!(*code, ErrorCode::Refused);
+                assert!(text.contains("cannot remove"), "{text}");
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(d.worktrees.get(id).is_some(), "a refusal removes nothing, including the record");
+
+        // And an id this daemon never handed out is a `NotFound` that says
+        // where to look.
+        let bogus = <artm_core::WorktreeId as artm_core::Key>::from_parts(99, 1);
+        match only(
+            &d.handle(
+                c,
+                &ClientMsg::RemoveWorktree { worktree: bogus, include_adopted: false },
+                22,
+            ),
+            c,
+        )
+        .as_slice()
+        {
+            [DaemonMsg::Error { code, text }] => {
+                assert_eq!(*code, ErrorCode::NotFound);
+                assert!(text.contains("worktree ls"), "{text}");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// The record is dropped when the removal says it happened, and kept when
+    /// it says it did not.
+    #[test]
+    fn a_record_outlives_a_refused_removal_and_not_a_successful_one() {
+        let mut d = daemon_with_harness(harness_spec("claude", true), ScriptedGit::default());
+        let c = join(&mut d);
+        let session = create(&mut d, c, "work");
+        d.handle(
+            c,
+            &ClientMsg::SpawnHarness {
+                session,
+                harness: "claude".to_owned(),
+                label: None,
+                branch: None,
+            },
+            20,
+        );
+        let id = d.worktrees.iter().next().expect("recorded").worktree.id;
+
+        d.worktree_removed(crate::remove::Outcome { worktree: id, removed: false });
+        assert!(d.worktrees.get(id).is_some(), "a refused removal changes nothing here");
+        d.worktree_removed(crate::remove::Outcome { worktree: id, removed: true });
+        assert!(d.worktrees.get(id).is_none(), "and a successful one is the end of the record");
     }
 
     /// The isolation is the reason an agent can be left alone, so a harness

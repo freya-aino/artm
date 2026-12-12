@@ -89,13 +89,20 @@ fn run(args: &Args) -> Result<()> {
     let supervisor = Box::new(artm_pty::LinuxPtySupervisor::new());
     let state_dir = paths.state.clone();
     let (deferred_tx, deferred_rx) = tokio::sync::mpsc::unbounded_channel();
+    // A second channel, for the one fact a finished removal tells the daemon
+    // rather than the client: that the worktree is gone and the record should
+    // be forgotten. Separate from `deferred` because they are different kinds
+    // of thing — an answer to one client, and a change to this daemon's state —
+    // and merging them would mean a message that is sometimes neither.
+    let (removed_tx, removed_rx) = tokio::sync::mpsc::unbounded_channel();
     let shared = std::rc::Rc::new(loaded);
     let prober: Box<dyn artmd::Prober> = if args.no_provider {
         Box::new(artmd::RefusingProber)
     } else {
-        Box::new(artmd::RealProber::new(std::rc::Rc::clone(&shared), deferred_tx))
+        Box::new(artmd::RealProber::new(std::rc::Rc::clone(&shared), deferred_tx.clone()))
     };
-    let mut daemon = Daemon::new((*shared).clone(), supervisor, prober, now);
+    let mut daemon = Daemon::new((*shared).clone(), supervisor, prober, now)
+        .with_remover(Box::new(artmd::RealRemover::new(deferred_tx, removed_tx)));
 
     let (state, warnings) = persist::load(&state_dir);
     for w in warnings {
@@ -116,6 +123,7 @@ fn run(args: &Args) -> Result<()> {
             loader,
         },
         deferred_rx,
+        removed_rx,
     )
 }
 

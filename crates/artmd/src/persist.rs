@@ -26,7 +26,7 @@
 
 use std::path::{Path, PathBuf};
 
-use artm_core::{OutcomeClass, PaneId, Result, RunId, SessionId, Size, TaskState};
+use artm_core::{OutcomeClass, PaneId, Result, RunId, SessionId, Size, TaskState, WorktreeId};
 use serde::{Deserialize, Serialize};
 
 /// The format version of `state.json`.
@@ -116,6 +116,35 @@ pub struct State {
     /// The next run slot to hand out, so a restart cannot mint a `RunId` that
     /// a previous one already used.
     pub next_run_slot: u32,
+    /// The worktrees this daemon made.
+    ///
+    /// Persisted because a worktree outlives the daemon: it is a directory on
+    /// disk, and a restart that forgot it would leave a worktree artm created
+    /// and can no longer name — which is to say, one `artm worktree rm` cannot
+    /// remove. `#[serde(default)]` so a `state.json` written before this
+    /// existed still reads, and the worktrees in it are simply unknown.
+    #[serde(default)]
+    pub worktrees: Vec<WorktreeState>,
+    /// The next worktree slot, for the same reason as `next_run_slot` and with
+    /// a sharper consequence: this id is what a removal request names.
+    #[serde(default)]
+    pub next_worktree_slot: u32,
+}
+
+/// One worktree's record, as the state file keeps it.
+///
+/// Flat strings rather than `artm_worktree::Worktree`, which is this crate's
+/// choice and not an accident: the state file is a format this daemon has to be
+/// able to read from an older version of itself, and a struct owned by another
+/// crate would make every field that crate adds a silent change to the format.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorktreeState {
+    pub id: WorktreeId,
+    pub path: PathBuf,
+    pub repo: PathBuf,
+    pub branch: Option<String>,
+    pub from_ref: Option<String>,
+    pub created_ms: u64,
 }
 
 impl Default for State {
@@ -126,6 +155,8 @@ impl Default for State {
             sessions: Vec::new(),
             runs: Vec::new(),
             next_run_slot: 0,
+            worktrees: Vec::new(),
+            next_worktree_slot: 0,
         }
     }
 }
@@ -243,6 +274,15 @@ mod tests {
                 outcome: None,
             }],
             next_run_slot: 1,
+            worktrees: vec![WorktreeState {
+                id: WorktreeId::from_parts(0, 1),
+                path: PathBuf::from("/home/fey/.local/share/artm/wt/artm/review"),
+                repo: PathBuf::from("/home/fey/Programming/artm"),
+                branch: Some("artm/review".into()),
+                from_ref: Some("main".into()),
+                created_ms: 1,
+            }],
+            next_worktree_slot: 1,
         }
     }
 

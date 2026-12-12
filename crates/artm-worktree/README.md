@@ -2,15 +2,18 @@
 
 Git worktree lifecycle: origin tracking, status sampling, and the removal rails.
 
-**Current state: complete, and called from two places.** The rails, the origin
+**Current state: complete, and called from both ends.** The rails, the origin
 model, the porcelain parsers, the templating and the real `git` backend are all
 implemented and tested. Two callers now exist: `artmd` creates a worktree when
 it spawns a harness into a pane, through a `Box<dyn GitBackend>` injected at
 construction so the path is testable with no repository in sight, and
 `artm-agent` creates its own at startup with `GitCli` when nothing handed it
-one. Exactly one of the two makes it for any given agent. What still has no
-caller is the *removal* half: nothing samples or removes a worktree, so the
-rails that refuse a removal have never refused a real one. The design, the
+one. Exactly one of the two makes it for any given agent. The removal half has a caller
+too, as of `artm worktree rm`: `artmd` samples a worktree's status, runs these
+rails, runs the `worktree.pre_remove` hook and then calls `remove_worktree`,
+all on a blocking thread. What has never happened is any of that against a
+real repository — the rails are driven by a scripted backend in `artmd`'s own
+tests, so no rail has yet refused a removal somebody actually asked for. The design, the
 rails and ADR-0006 and ADR-0009 are in [SPEC.md](SPEC.md).
 
 > **This crate was `artm-agent`, and these documents said so until this pass.**
@@ -121,10 +124,12 @@ this crate under `setsid`.
 > methods still *default* to `Unsupported`, which is what a reader skimming the
 > trait definition sees — but `GitCli` overrides all of them.
 
-- **The removal rails have no caller.** Creation is wired (`artmd`'s
-  `SpawnHarness`, `artm-agent`'s startup); nothing yet samples a worktree's
-  status or asks to remove one, so the rails that would refuse — dirty tree,
-  unpushed commits, not ours — are tested and have never refused anything real.
+- **No rail has refused a real removal.** Both halves are wired —
+  creation by `artmd`'s `SpawnHarness` and `artm-agent`'s startup, removal by
+  `artm worktree rm` — and every test of the removal path drives a scripted
+  `GitBackend`, because a test that made a repository and deleted a worktree
+  would be a test that forks `git` four times. The join below is the same gap
+  seen from the other side.
 - **The rails and the backend are not tested together.** `tests/git_cli.rs`
   exercises the backend; the unit tests exercise the rails against hand-built
   `Status` values. No test builds a `RemovalContext` from a `Status` that `GitCli`

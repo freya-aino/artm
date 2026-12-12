@@ -70,6 +70,8 @@ cargo build --release          # if you are working on it rather than using it
 ./target/release/artm agent spawn artm-agent --label fix   # an agent of its own
 ./target/release/artm agent ls                            # and what they are doing
 ./target/release/artm wait --label fix --timeout-ms 60000
+./target/release/artm worktree ls         # what artm made, and who is in it
+./target/release/artm worktree rm wt:3    # removed only because you asked
 ./target/release/artm kill work
 ./target/release/artm kill-server
 
@@ -176,7 +178,7 @@ is a `grep -c '#[test]'`.
 | Crate | What it owns | Tests |
 |---|---|---|
 | [artm-core](crates/artm-core/README.md) | Ids, geometry, the task vocabulary, slot maps | 30 |
-| [artm-config](crates/artm-config/README.md) | Layered configuration, the trust gate, the keymap | 106 |
+| [artm-config](crates/artm-config/README.md) | Layered configuration, the trust gate, the keymap | 107 |
 | [artm-grid](crates/artm-grid/README.md) | Terminal emulation, scrollback, grid deltas | 67 |
 | [artm-pty](crates/artm-pty/README.md) | Forking onto a PTY; child exit as a `pidfd` | 23 |
 | [artm-proto](crates/artm-proto/README.md) | The wire protocol, framing, negotiation | 82 |
@@ -299,19 +301,22 @@ locking anywhere in `artmd`, and every crate below it owns its state behind
    `run.post_finish` inside the run's sandbox and `worktree.post_create` when it
    made the worktree, and `artmd` runs `session.post_create`,
    `daemon.post_start` and its own `worktree.post_create` on blocking threads.
-   `worktree.pre_remove` waits on gap 8. What has never happened is a user's
-   own hook running on a real machine: the paths are tested without forking, and
-   the two tests that fork are `#[ignore]`d.
+   `worktree.pre_remove` runs inside `artm worktree rm`, between the decision
+   and the deletion. What has never happened is a user's own hook running on a
+   real machine: the paths are tested without forking, and the two tests that
+   fork are `#[ignore]`d.
 7. **No worktree is created for a *session*.** One is created for an agent —
    `SpawnHarness` makes it, or `artm-agent` makes its own — but
    `CreateSession`'s `branch` and `from_ref` are still refused, with a sentence
    saying to pass the worktree's path as `cwd`. The two paths want joining, and
    the question that blocks it is whose worktree a session's is when the agents
    in it have their own.
-8. **No worktree has ever been removed.** Creating one is wired — `artmd` makes
-   one when it spawns a harness, `artm-agent` makes its own — and the removal
-   rails that would refuse a dirty or unpushed tree have never refused a real
-   one. The rails are `artm-worktree`'s and tested; the caller is missing.
+8. **No worktree has been removed against a real repository.** Both halves are
+   wired: `artmd` and `artm-agent` create them, and `artm worktree rm <id>`
+   removes one if every rail agrees — explicitly, never on a kill or when an
+   agent exits. Every test of the removal drives a scripted `git`, because a
+   test that made a repository and deleted a worktree would fork `git` four
+   times, so no rail has yet refused a removal somebody actually asked for.
 9. **artm-term is not wired to the wire.** It declares `artm-proto` and uses
    nothing from it; the client mirrors and the daemon diffs. That is a question
    of which crate should own the job rather than a missing capability.

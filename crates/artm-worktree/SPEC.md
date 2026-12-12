@@ -178,11 +178,16 @@ artm's own bookkeeping says.
 
 ## Open decisions
 
-- **Half of this crate has a consumer.** Creation is called: `artmd` makes a
-  worktree when it spawns a harness, and `artm-agent` makes its own when
-  nothing handed it one. Nothing samples or removes one, so every decision on
-  the removal side is implemented, tested, and has never refused a real
-  removal.
+- **Both halves have a consumer, and only one has ever run.** Creation is
+  called by `artmd`'s `SpawnHarness` and by `artm-agent`'s startup; removal is
+  called by `artm worktree rm`, which samples a status, runs `check_removable`,
+  runs the `worktree.pre_remove` hook and then calls `remove_worktree`. Every
+  test of that sequence drives a scripted backend, so no rail has yet refused a
+  removal a person asked for. **Automatic pruning has no caller at all and is
+  not planned**: artm removes a worktree because somebody asked, which is
+  [artmd's decision](../artmd/SPEC.md#worktrees-and-the-one-destructive-thing-this-daemon-does)
+  and the reason `min_age_ms` and the `explicit` flag are the rails nobody
+  exercises.
 - **The removal path is not integration-tested.** `tests/git_cli.rs` covers
   `version`, `list_worktrees`, `status`, `add_worktree`, `remove_worktree` and
   `prune` against real scratch repositories, but the rails and the backend have

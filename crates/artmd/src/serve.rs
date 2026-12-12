@@ -136,6 +136,7 @@ pub async fn serve(
     lock: SingleInstance,
     cfg: ServeConfig,
     mut deferred: mpsc::UnboundedReceiver<Deferred>,
+    mut removals: mpsc::UnboundedReceiver<crate::remove::Outcome>,
 ) -> Result<()> {
     let listener = UnixListener::bind(lock.socket_path())?;
     set_socket_private(lock.socket_path())?;
@@ -202,12 +203,29 @@ pub async fn serve(
             // already returned. It is addressed to one client and goes nowhere
             // else, and a client that hung up in the meantime is not an error:
             // `dispatch` drops a message for a handle it no longer has.
+            // A removal's outcome, which is the daemon's to absorb before the
+            // client's answer goes out. Ordered ahead of `deferred` in this
+            // `select!` by nothing but luck, so the completion below does not
+            // depend on which arrives first: it fills the listing from whatever
+            // the table says at the moment it sends.
+            Some(outcome) = removals.recv() => {
+                daemon.worktree_removed(outcome);
+            }
+
             Some(reply) = deferred.recv() => {
-                dispatch(
-                    &mut daemon,
-                    &mut handles,
-                    vec![Out { to: reply.to, msg: reply.msg }],
-                );
+                // A removal's reply is finished here rather than by the thread
+                // that did the work. The thread knows what happened to the one
+                // worktree; only the daemon knows what is left, and a listing
+                // assembled on that thread would be a copy of state it does not
+                // own.
+                let msg = match reply.msg {
+                    DaemonMsg::WorktreeList { removal, .. } => DaemonMsg::WorktreeList {
+                        worktrees: daemon.worktree_listing(),
+                        removal,
+                    },
+                    other => other,
+                };
+                dispatch(&mut daemon, &mut handles, vec![Out { to: reply.to, msg }]);
             }
 
             Some(incoming) = from_tasks.recv() => {
@@ -606,11 +624,12 @@ pub fn block_on_serve(
     lock: SingleInstance,
     cfg: ServeConfig,
     deferred: mpsc::UnboundedReceiver<Deferred>,
+    removals: mpsc::UnboundedReceiver<crate::remove::Outcome>,
 ) -> Result<()> {
     let runtime =
         tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(Error::Io)?;
     let local = tokio::task::LocalSet::new();
-    local.block_on(&runtime, serve(daemon, lock, cfg, deferred))
+    local.block_on(&runtime, serve(daemon, lock, cfg, deferred, removals))
 }
 
 #[cfg(test)]

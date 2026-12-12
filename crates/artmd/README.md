@@ -26,6 +26,15 @@ waiters and the journal are the same ones; the reason is
 `Reason::HarnessReported` and the confidence is the reporter's, never improved
 on here. See [SPEC.md](SPEC.md#a-state-the-daemon-was-told).
 
+Worktrees are **recorded** now, which is what makes `artm worktree ls` and
+`artm worktree rm <id>` possible: before the table existed, a created worktree
+left no trace but a pane's `cwd`, and `WorktreeId` on the wire had never carried
+a value. Removal is explicit — never on a kill, never when an agent exits, never
+on a prune — and a refusal names every reason at once. The decision needs `git`
+and the `worktree.pre_remove` hook runs between the decision and the deletion,
+so all of it happens on a blocking thread behind the `Remover` seam. See
+[SPEC.md](SPEC.md#worktrees-and-the-one-destructive-thing-this-daemon-does).
+
 `SpawnHarness` starts one of those harnesses — a program `[[harness]]` names, in
 a new pane with a pty, in a worktree of its own, without moving focus. It is the
 daemon's only worktree-creating path, so `git` is injected the way the prober
@@ -42,6 +51,8 @@ than started in the directory you are working in. See
 | `runs` | The run table, and `Deferred` for an answer a task finishes later | Complete |
 | `provider` | The `Prober` seam: one `count_tokens` request, for `artm provider check` | Complete |
 | `hooks` | The three hook points this daemon reaches, queued pure and run off-thread | Complete |
+| `worktrees` | What this daemon remembers about the worktrees it made | Complete |
+| `remove` | The `Remover` seam: sample, rails, `pre_remove` hook, `git worktree remove` | Complete; never run against a real repository |
 | `lock` | Single-instance `flock`, stale-socket cleanup | Complete |
 | `persist` | `state.json`, written atomically | Complete |
 

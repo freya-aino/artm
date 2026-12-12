@@ -67,6 +67,10 @@ impl Harness {
             // before it reaches a network — but the channel is what the daemon
             // reads, so it exists.
             let (_deferred_tx, deferred_rx) = tokio::sync::mpsc::unbounded_channel();
+            // Nor does it remove a worktree: the daemon keeps its default
+            // `RefusingRemover`, so this channel exists only because `serve`
+            // reads it.
+            let (_removed_tx, removed_rx) = tokio::sync::mpsc::unbounded_channel();
             let cfg = artmd::serve::ServeConfig {
                 runtime_dir: runtime_for_thread.clone(),
                 state_dir: state_for_thread,
@@ -77,7 +81,8 @@ impl Harness {
             };
             // The socket exists from here on: `serve` binds before it awaits.
             drop(ready_tx);
-            if let Err(e) = artmd::serve::block_on_serve(daemon, lock, cfg, deferred_rx) {
+            if let Err(e) = artmd::serve::block_on_serve(daemon, lock, cfg, deferred_rx, removed_rx)
+            {
                 // Not `eprintln!`: the lints forbid it, and a test that fails
                 // because its daemon stopped fails on its own assertion
                 // anyway. This is for the person reading the log.

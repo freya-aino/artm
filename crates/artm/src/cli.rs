@@ -121,6 +121,9 @@ pub enum Verb {
     /// Agents: what they are doing, and starting one.
     #[command(subcommand)]
     Agent(AgentVerb),
+    /// Worktrees: what artm made, and removing one.
+    #[command(subcommand)]
+    Worktree(WorktreeVerb),
     /// The model provider: what a run would use, and whether it works.
     #[command(subcommand)]
     Provider(ProviderVerb),
@@ -208,6 +211,58 @@ pub enum AgentVerb {
     Spawn(SpawnArgs),
     /// Every agent this daemon knows of, in every session.
     Ls,
+}
+
+/// Worktrees, as something to look at and something to remove.
+///
+/// There is no `add`: a worktree is made for an agent, by `artm agent spawn` or
+/// by the agent itself, and a verb that made one with nothing to work in it
+/// would be `git worktree add` with extra steps. There is no `prune` either —
+/// automatic removal is a thing artm deliberately does not do, and `rm` is
+/// explicit for the reason the daemon's SPEC gives.
+#[derive(Debug, Subcommand)]
+pub enum WorktreeVerb {
+    /// Every worktree this daemon made.
+    Ls,
+    /// Remove one, if every rail agrees. Refusals name every reason.
+    Rm(WorktreeRmArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct WorktreeRmArgs {
+    /// The id `artm worktree ls` printed.
+    #[arg(value_parser = parse_worktree_id)]
+    pub worktree: artm_core::WorktreeId,
+    /// Remove one artm did not create. The safety rails still apply.
+    #[arg(long)]
+    pub include_adopted: bool,
+}
+
+/// Parse a worktree id as `artm worktree ls` prints it: `wt:3`, or just `3`.
+///
+/// **Why this lives here and not in `artm-core`.** An id is a slot *and a
+/// generation*, and `Display` deliberately hides the generation — only one
+/// generation of a slot is ever live, so printing it would be noise. That makes
+/// the printed form lossy, and a general `FromStr` on the id types would be a
+/// function that silently invents a generation for ids whose generations are
+/// real: a `PaneId` comes from a slot map that reuses slots, and `pane:3` is
+/// three different panes over a session's life.
+///
+/// A `WorktreeId` is the case where it is sound, because the daemon's
+/// `WorktreeTable` mints every one at generation 1 and never reuses a slot —
+/// the same property `RunTable` has, and for the same reason: these ids are
+/// persisted and a user may be holding one. So the arithmetic is correct *here*
+/// and would be wrong in general, which is exactly the kind of thing that
+/// belongs at one call site with the argument written down.
+fn parse_worktree_id(s: &str) -> std::result::Result<artm_core::WorktreeId, String> {
+    let digits = s.strip_prefix("wt:").unwrap_or(s);
+    let slot: u32 = digits.parse().map_err(|_| {
+        format!(
+            "{s:?} is not a worktree id. `artm worktree ls` prints them as `wt:3`, and `3` is \
+             accepted too."
+        )
+    })?;
+    Ok(<artm_core::WorktreeId as artm_core::Key>::from_parts(slot, 1))
 }
 
 #[derive(Debug, Args)]
@@ -322,6 +377,7 @@ pub const fn needs_daemon(verb: &Verb) -> bool {
         | Verb::Dash
         | Verb::Wait(_)
         | Verb::Agent(_)
+        | Verb::Worktree(_)
         | Verb::Provider(_) => true,
         Verb::Trust { .. } | Verb::Config(_) | Verb::Keys(_) => false,
     }
@@ -380,6 +436,11 @@ pub fn request(verb: &Verb, session: Option<artm_core::SessionId>) -> Option<Cli
         // the token comes from the environment rather than from the arguments
         // and this function is a pure function of the arguments.
         Verb::Agent(_) => None,
+        Verb::Worktree(WorktreeVerb::Ls) => Some(ClientMsg::ListWorktrees),
+        Verb::Worktree(WorktreeVerb::Rm(a)) => Some(ClientMsg::RemoveWorktree {
+            worktree: a.worktree,
+            include_adopted: a.include_adopted,
+        }),
         Verb::Attach { .. } | Verb::Trust { .. } | Verb::Config(_) | Verb::Keys(_) => None,
     }
 }
@@ -478,6 +539,9 @@ pub fn render_reply(out: &mut Output, verb: &Verb, reply: &DaemonMsg) -> Result<
             render_provider(out, status, *probe)
         }
         (Verb::Agent(_), DaemonMsg::AgentList(agents)) => render_agents(out, agents),
+        (Verb::Worktree(_), DaemonMsg::WorktreeList { worktrees, removal }) => {
+            render_worktrees(out, worktrees, removal.as_ref())
+        }
         (_, DaemonMsg::Error { code, text }) => {
             Err(Error::Unsupported(format!("the daemon refused: {text} ({code:?})")))
         }
@@ -486,6 +550,54 @@ pub fn render_reply(out: &mut Output, verb: &Verb, reply: &DaemonMsg) -> Result<
             daemon_variant(other)
         ))),
     }
+}
+
+/// Print a worktree listing, and what a removal did.
+///
+/// Columns in the order somebody reads them: the id, because that is what `rm`
+/// takes; whether artm made it, because that decides whether artm may remove
+/// it; who is working in it, because that is the usual reason a removal is
+/// refused; the branch; and the path last, since it is the longest and the
+/// least surprising.
+///
+/// A refusal prints **every** reason, one per line. That is the whole point of
+/// the rails returning a list: a user who fixes the first of three reasons and
+/// tries again has been sent round the loop twice for nothing.
+fn render_worktrees(
+    out: &mut Output,
+    worktrees: &[artm_proto::WorktreeSummary],
+    removal: Option<&artm_proto::RemovalResult>,
+) -> Result<()> {
+    if let Some(r) = removal {
+        if r.refusals.is_empty() {
+            out.line(&format!("{} removed", r.worktree))?;
+        } else {
+            out.line(&format!("{} NOT removed, because:", r.worktree))?;
+            for reason in &r.refusals {
+                out.line(&format!("\t{reason}"))?;
+            }
+        }
+    }
+    if worktrees.is_empty() {
+        return out.line("no worktrees");
+    }
+    for w in worktrees {
+        let origin = if w.created_by_artm { "artm" } else { "adopted" };
+        let used = match w.in_use_by {
+            0 => "idle".to_owned(),
+            1 => "1 session".to_owned(),
+            n => format!("{n} sessions"),
+        };
+        out.line(&format!(
+            "{} {} {} {} {}",
+            w.id,
+            origin,
+            used,
+            w.branch.as_deref().unwrap_or("(detached)"),
+            w.path
+        ))?;
+    }
+    Ok(())
 }
 
 /// Print a provider status the way `artm provider check` reports it.
@@ -594,6 +706,7 @@ pub fn daemon_variant(m: &DaemonMsg) -> &'static str {
         DaemonMsg::Error { .. } => "Error",
         DaemonMsg::SessionPaths(_) => "SessionPaths",
         DaemonMsg::AgentList(_) => "AgentList",
+        DaemonMsg::WorktreeList { .. } => "WorktreeList",
     }
 }
 
@@ -1012,6 +1125,7 @@ pub const fn verb_name(verb: &Verb) -> &'static str {
         Verb::Kill { .. } => "artm kill",
         Verb::KillServer => "artm kill-server",
         Verb::Agent(_) => "artm agent",
+        Verb::Worktree(_) => "artm worktree",
         Verb::Provider(_) => "artm provider",
         Verb::Run(_) => "artm run",
         Verb::Dash => "artm dash",
@@ -1116,6 +1230,62 @@ mod tests {
             !needs_session(&verb(&["agent", "waiting"])),
             "a report must work with no session named at all"
         );
+    }
+
+    /// The id round-trips through what `ls` printed, which is the only way a
+    /// user gets one.
+    #[test]
+    fn a_worktree_is_removed_by_the_id_the_listing_printed() {
+        let id = <artm_core::WorktreeId as artm_core::Key>::from_parts(3, 1);
+        assert_eq!(format!("{id}"), "wt:3", "the printed form is what `rm` takes");
+
+        for arg in ["wt:3", "3"] {
+            match request(&verb(&["worktree", "rm", arg]), None).expect("a request") {
+                ClientMsg::RemoveWorktree { worktree, include_adopted } => {
+                    assert_eq!(worktree, id, "{arg} must name the worktree the listing showed");
+                    assert!(!include_adopted, "removing somebody else's worktree is opt-in");
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+        match request(&verb(&["worktree", "rm", "wt:3", "--include-adopted"]), None) {
+            Some(ClientMsg::RemoveWorktree { include_adopted, .. }) => assert!(include_adopted),
+            other => panic!("{other:?}"),
+        }
+        assert!(
+            !needs_session(&verb(&["worktree", "ls"])),
+            "a worktree is not addressed through a session"
+        );
+    }
+
+    /// A refusal prints every reason, because fixing one of three and trying
+    /// again is the loop the rails' list exists to avoid.
+    #[test]
+    fn a_refused_removal_prints_every_reason_and_still_lists_what_is_left() {
+        let id = <artm_core::WorktreeId as artm_core::Key>::from_parts(3, 1);
+        let worktrees = vec![artm_proto::WorktreeSummary {
+            id,
+            path: "/wt/artm/fix".to_owned(),
+            repo: "/src/artm".to_owned(),
+            branch: Some("artm/fix".to_owned()),
+            created_by_artm: true,
+            in_use_by: 1,
+        }];
+        let removal = artm_proto::RemovalResult {
+            worktree: id,
+            refusals: vec![
+                "the worktree has uncommitted changes".to_owned(),
+                "1 session is working in it".to_owned(),
+            ],
+        };
+        let (mut out, captured) = Output::buffer();
+        render_worktrees(&mut out, &worktrees, Some(&removal)).expect("render");
+        let text = captured.text();
+        assert!(text.contains("NOT removed"), "{text}");
+        assert!(text.contains("uncommitted"), "{text}");
+        assert!(text.contains("1 session is working in it"), "every reason, not the first: {text}");
+        assert!(text.contains("wt:3"), "and the listing still shows it: {text}");
+        assert!(text.contains("1 session"), "{text}");
     }
 
     /// An uncertain state must not read like a certain one in a terminal

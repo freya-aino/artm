@@ -47,7 +47,13 @@ pub const PROTO_MAJOR: u16 = 0;
 /// `ProviderStatus.runs_enabled` became `provider_reachable` in the same pass,
 /// which costs no bytes at all (a `bool` is a `bool`) but would have been a lie
 /// to leave standing.
-pub const PROTO_MINOR: u16 = 6;
+///
+/// Bumped to 7 by the worktree vocabulary: [`ClientMsg::ListWorktrees`],
+/// [`ClientMsg::RemoveWorktree`] and [`DaemonMsg::WorktreeList`], gated on
+/// [`Features::WORKTREE_ADMIN`] (bit 20). Removal is explicit by design, which
+/// is why there is a message for it at all: artm removes a worktree because
+/// somebody asked, never as a side effect of killing a session.
+pub const PROTO_MINOR: u16 = 7;
 
 pub const MAGIC: [u8; 4] = *b"ARTM";
 
@@ -115,6 +121,15 @@ bitflags::bitflags! {
         /// withholds exactly this bit, and a bit that a deployment would
         /// plausibly withhold on its own is a bit that earns itself.
         const HARNESS_SPAWN  = 1 << 19;
+        /// The peer understands [`ClientMsg::ListWorktrees`],
+        /// [`ClientMsg::RemoveWorktree`] and [`DaemonMsg::WorktreeList`].
+        ///
+        /// Bit 20, and its own bit for the reason `HARNESS_SPAWN` has one:
+        /// listing is inert and **removing deletes a directory**. A daemon that
+        /// should hand out no removals withholds exactly this, and the asymmetry
+        /// is deliberate — there is no separate bit for listing, because a
+        /// client that may not remove is still entitled to be told what exists.
+        const WORKTREE_ADMIN = 1 << 20;
     }
 }
 
@@ -156,6 +171,7 @@ impl Features {
             .union(Self::SESSION_PATHS)
             .union(Self::AGENT_STATE)
             .union(Self::HARNESS_SPAWN)
+            .union(Self::WORKTREE_ADMIN)
     }
 
     /// What this build of the daemon supports.
@@ -173,6 +189,7 @@ impl Features {
             .union(Self::SESSION_PATHS)
             .union(Self::AGENT_STATE)
             .union(Self::HARNESS_SPAWN)
+            .union(Self::WORKTREE_ADMIN)
     }
 }
 
@@ -555,6 +572,28 @@ pub enum ClientMsg {
         /// overriding the harness's own default.
         branch: Option<String>,
     },
+    /// Every worktree this daemon made or adopted.
+    ///
+    /// Answered with [`DaemonMsg::WorktreeList`]. A listing exists because
+    /// removal takes an id: a user cannot ask for what they cannot see, and a
+    /// path is not an identity — two branches of the same repository have
+    /// different paths that differ by one component.
+    ListWorktrees,
+    /// Remove one worktree, if every rail agrees.
+    ///
+    /// Explicit by design. artm removes a worktree **because somebody asked**,
+    /// never as a side effect of killing a session or of an agent exiting: a
+    /// kill is a routine keystroke, and an agent that exited is often exactly
+    /// the one whose work has not been looked at yet. The rails in
+    /// [artm-worktree](../../artm-worktree/SPEC.md) answer, and a refusal
+    /// carries **every** reason rather than the first.
+    RemoveWorktree {
+        worktree: WorktreeId,
+        /// Remove one artm did not create. The safety rails still apply; this
+        /// relaxes only the origin rule, and it exists because a user who
+        /// adopted a worktree into artm may also want it gone.
+        include_adopted: bool,
+    },
 }
 
 /// What a harness reports about its agent.
@@ -689,6 +728,48 @@ pub enum DaemonMsg {
 
     /// The answer to [`ClientMsg::ListAgents`]: every agent, in every session.
     AgentList(Vec<AgentSummary>),
+
+    /// The answer to [`ClientMsg::ListWorktrees`], and to
+    /// [`ClientMsg::RemoveWorktree`].
+    ///
+    /// One message for both because a removal's useful answer *is* a listing:
+    /// what is left, plus what happened to the one that was asked about. A
+    /// client that removed and then listed would be asking two questions to
+    /// learn one thing, and the second answer could already be stale.
+    WorktreeList {
+        worktrees: Vec<WorktreeSummary>,
+        /// Present only in answer to a removal. `refusals` empty means it was
+        /// removed; otherwise it carries **every** reason it was not, because
+        /// the rails compute all of them and reporting one would send the user
+        /// round the loop again.
+        removal: Option<RemovalResult>,
+    },
+}
+
+/// One worktree, as a listing describes it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorktreeSummary {
+    pub id: WorktreeId,
+    /// Where it is on disk.
+    pub path: String,
+    /// The repository it was made from, which is the session's own directory.
+    pub repo: String,
+    /// `None` for a detached HEAD.
+    pub branch: Option<String>,
+    /// Whether artm created it. An adopted one is never removed without
+    /// `include_adopted`, and the primary worktree is never removed at all.
+    pub created_by_artm: bool,
+    /// Sessions whose panes are working in it. A worktree in use is not a
+    /// removal candidate, and this is the number that says so.
+    pub in_use_by: u32,
+}
+
+/// What one removal did, or why it did nothing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemovalResult {
+    pub worktree: WorktreeId,
+    /// Empty when the worktree was removed.
+    pub refusals: Vec<String>,
 }
 
 /// One session's working directory.
@@ -724,6 +805,7 @@ impl ClientMsg {
             Self::ListSessionPaths => Some(Features::SESSION_PATHS),
             Self::ReportAgentState { .. } | Self::ListAgents => Some(Features::AGENT_STATE),
             Self::SpawnHarness { .. } => Some(Features::HARNESS_SPAWN),
+            Self::ListWorktrees | Self::RemoveWorktree { .. } => Some(Features::WORKTREE_ADMIN),
             Self::Scroll { .. } | Self::RequestSnapshot { .. } => Some(Features::SCROLLBACK),
             // Passthrough is a field rather than its own message, so the bit is
             // required only when the field is set. Attaching without it must
@@ -768,6 +850,7 @@ impl DaemonMsg {
             Self::Snapshot { .. } => Some(Features::SCROLLBACK),
             Self::SessionPaths(_) => Some(Features::SESSION_PATHS),
             Self::AgentList(_) => Some(Features::AGENT_STATE),
+            Self::WorktreeList { .. } => Some(Features::WORKTREE_ADMIN),
             Self::HelloOk { .. }
             | Self::HelloErr { .. }
             | Self::Pong { .. }

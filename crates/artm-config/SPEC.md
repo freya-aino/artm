@@ -294,8 +294,9 @@ What was wrong was not that hooks existed but that they were **silent**. So:
   The warning used to be per configuration — "nothing executes hooks yet" —
   which was right while nothing did and became useless the moment something
   did: "some of your hooks will not run" is only worth saying if it says which.
-  The list is `UNREACHED_HOOK_POINTS`, and it has one member:
-  `worktree.pre_remove`, because nothing removes a worktree.
+  The list is `UNREACHED_HOOK_POINTS`, and it is **empty**: every point has a
+  caller. It is kept because the next point added will not have one on the day
+  it is added.
 
 `artm-run` owed: resolving the argv (no shell, no quoting), applying `timeout`,
 applying `on_failure`, running the hook **inside the run's sandbox** for the
@@ -311,7 +312,7 @@ sandboxed.
 | `run.pre_start`, `run.post_finish` | [artm-agent](../artm-agent/SPEC.md), which owns the run | inside the run's sandbox, through the profile its own bash gets |
 | `worktree.post_create` | whichever of the two made the worktree: `artmd` on `SpawnHarness`, or `artm-agent` at startup | host |
 | `session.post_create`, `daemon.post_start` | `artmd` | host |
-| `worktree.pre_remove` | nobody — nothing removes a worktree | host, when it exists |
+| `worktree.pre_remove` | `artmd`, inside `artm worktree rm`, between the decision and the deletion | host |
 
 **Two consequences worth knowing before writing a hook.**
 
@@ -323,11 +324,17 @@ question is already answered, and answering it a second time with a default
 would silently drop a hook the user had just permitted.
 
 `on_failure = "fail"` means different things at different points, and the
-difference is forced rather than chosen. At a `run.*` point it aborts the
-lifecycle step, because the step is still happening. At the daemon's three
-points it cannot: the session exists and its client has already been told so by
-the time a hook with a thirty-second timeout could finish. There it is an error
-in the log and a record in the journal, and nothing is undone — see
+difference is forced rather than chosen.
+
+At a `run.*` point it aborts the lifecycle step, because the step is still
+happening. At `worktree.pre_remove` it is stronger still: **a failing hook stops
+the removal**, whatever `on_failure` says, because such a hook exists to save
+something and deleting afterwards would destroy exactly what it was protecting.
+
+At the daemon's other three points it cannot mean anything: the session exists
+and its client has already been told so by the time a hook with a thirty-second
+timeout could finish. There it is an error in the log and a record in the
+journal, and nothing is undone — see
 [artmd](../artmd/SPEC.md#hooks-run-off-the-daemons-thread).
 
 ## Harnesses

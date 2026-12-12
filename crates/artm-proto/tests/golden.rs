@@ -221,6 +221,8 @@ fn every_client_msg() -> Vec<ClientMsg> {
             label: None,
             branch: None,
         },
+        ClientMsg::ListWorktrees,
+        ClientMsg::RemoveWorktree { worktree: worktree(), include_adopted: false },
     ];
     for m in &all {
         match m {
@@ -246,7 +248,9 @@ fn every_client_msg() -> Vec<ClientMsg> {
             | ClientMsg::ListSessionPaths
             | ClientMsg::ReportAgentState { .. }
             | ClientMsg::ListAgents
-            | ClientMsg::SpawnHarness { .. } => {}
+            | ClientMsg::SpawnHarness { .. }
+            | ClientMsg::ListWorktrees
+            | ClientMsg::RemoveWorktree { .. } => {}
         }
     }
     all
@@ -286,6 +290,13 @@ fn every_daemon_msg() -> Vec<DaemonMsg> {
             cwd: "/home/fey/Programming/artm".to_owned(),
         }]),
         DaemonMsg::AgentList(vec![agent_summary()]),
+        DaemonMsg::WorktreeList {
+            worktrees: vec![worktree_summary()],
+            removal: Some(artm_proto::RemovalResult {
+                worktree: worktree(),
+                refusals: vec!["the worktree has uncommitted changes".to_owned()],
+            }),
+        },
     ];
     for m in &all {
         match m {
@@ -306,7 +317,8 @@ fn every_daemon_msg() -> Vec<DaemonMsg> {
             | DaemonMsg::ProviderStatus(_)
             | DaemonMsg::Error { .. }
             | DaemonMsg::SessionPaths(_)
-            | DaemonMsg::AgentList(_) => {}
+            | DaemonMsg::AgentList(_)
+            | DaemonMsg::WorktreeList { .. } => {}
         }
     }
     all
@@ -318,6 +330,17 @@ fn agent_report() -> artm_proto::AgentReport {
         confidence: Confidence::Certain,
         note: Some("may I apply the patch?".to_owned()),
         label: None,
+    }
+}
+
+fn worktree_summary() -> artm_proto::WorktreeSummary {
+    artm_proto::WorktreeSummary {
+        id: worktree(),
+        path: "/home/fey/.local/share/artm/wt/artm/fix-1".to_owned(),
+        repo: "/home/fey/Programming/artm".to_owned(),
+        branch: Some("artm/fix-1".to_owned()),
+        created_by_artm: true,
+        in_use_by: 1,
     }
 }
 
@@ -777,13 +800,13 @@ fn a_state_change_event_is_pinned() {
 #[test]
 fn every_client_msg_variant_keeps_its_tag() {
     pin_tags("ClientMsg", &every_client_msg());
-    assert_eq!(every_client_msg().len(), 23, "ClientMsg's variant count is itself pinned");
+    assert_eq!(every_client_msg().len(), 25, "ClientMsg's variant count is itself pinned");
 }
 
 #[test]
 fn every_daemon_msg_variant_keeps_its_tag() {
     pin_tags("DaemonMsg", &every_daemon_msg());
-    assert_eq!(every_daemon_msg().len(), 18, "DaemonMsg's variant count is itself pinned");
+    assert_eq!(every_daemon_msg().len(), 19, "DaemonMsg's variant count is itself pinned");
 }
 
 /// The probe's verdict is the one field of a `ProviderStatus` a script would
@@ -915,15 +938,19 @@ fn feature_bits_keep_their_values() {
     // but does not start things can withhold the half that runs a command.
     assert_eq!(Features::AGENT_STATE.bits(), 1 << 18);
     assert_eq!(Features::HARNESS_SPAWN.bits(), 1 << 19);
+    // Bit 20: listing and removing worktrees. Its own bit because removing
+    // deletes a directory, and a deployment that hands out no removals
+    // withholds exactly this.
+    assert_eq!(Features::WORKTREE_ADMIN.bits(), 1 << 20);
     assert_eq!(
         Features::all().bits(),
-        0xf_00ff,
-        "twelve bits are allocated; a thirteenth means a bit was taken without \
+        0x1f_00ff,
+        "thirteen bits are allocated; a fourteenth means a bit was taken without \
          a golden, or taken out of the range reserved for the turn protocol"
     );
     // The set is exchanged as a transparent u32, so the width is wire too.
     pin(&Features::SCROLLBACK, "40");
-    pin(&Features::all(), "ff813c");
+    pin(&Features::all(), "ff817c");
 }
 
 #[test]
@@ -1060,9 +1087,9 @@ fn a_peer_that_did_not_negotiate_a_bit_is_never_sent_a_message_that_rides_it() {
     let bare = Negotiated { features: Features::empty(), codec: Codec::Postcard, proto_minor: 0 };
     let gated = every_daemon_msg().iter().filter(|m| !bare.allows(m.required_feature())).count();
     assert_eq!(
-        gated, 6,
-        "Events, Passthrough, Snapshot, ProviderStatus, SessionPaths and AgentList are the \
-         gated daemon messages"
+        gated, 7,
+        "Events, Passthrough, Snapshot, ProviderStatus, SessionPaths, AgentList and \
+         WorktreeList are the gated daemon messages"
     );
     assert!(bare.allows(DaemonMsg::Detached.required_feature()));
 }

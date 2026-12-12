@@ -54,6 +54,7 @@ pub mod select;
 pub mod spaces;
 pub mod status;
 pub mod transport;
+pub mod tree;
 pub mod workbench;
 
 pub use attach::{Attachment, Driver, Exit, Terminal, Wake};
@@ -72,6 +73,7 @@ pub use select::{Phase, Selection};
 pub use spaces::{Space, Spaces};
 pub use status::{Roster, RosterEntry};
 pub use transport::{Duplex, Loopback, Peer, loopback};
+pub use tree::{AgentTree, Node, Row};
 pub use workbench::{PaneRole, Workbench};
 
 /// What `--version` reports, and what the handshake offers as the client

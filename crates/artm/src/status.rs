@@ -87,6 +87,18 @@ impl StateGlyph {
 pub struct RosterEntry {
     pub run: RunId,
     pub pane: PaneId,
+    /// Which project this agent belongs to, once the inventory has said.
+    ///
+    /// `None` until then, and a tree draws such an agent apart rather than
+    /// under a guessed project: a `RunEvent` names a run and a pane and never
+    /// the session they are in, so this cannot be folded from the event stream.
+    /// See [`Roster::adopt_agents`].
+    pub session: Option<artm_core::SessionId>,
+    /// What is running this agent, once the inventory has said.
+    ///
+    /// `None` means the client does not know yet, which is a reason to refuse
+    /// to type rather than a reason to guess.
+    pub host: Option<artm_proto::AgentHost>,
     pub label: String,
     /// Shown when the user set no label. The harness name used to serve this
     /// purpose; artm is the harness now, so there is no name to borrow and the
@@ -106,6 +118,8 @@ impl RosterEntry {
         Self {
             run,
             pane,
+            session: None,
+            host: None,
             label: String::new(),
             fallback_name: format!("run {}", run.raw()),
             // Unknown, not Starting: artm has heard a run exists and nothing
@@ -123,6 +137,27 @@ impl RosterEntry {
     /// The distinction the sort and the counts rest on: a `needs_attention`
     /// state at `Confidence::Low` is a *maybe*, and a product that shouts about
     /// maybes trains you to ignore it.
+    /// Whether keystrokes from this client could reach the agent at all.
+    ///
+    /// A fact about the pane rather than a judgement: an agent the daemon
+    /// drives renders into a pane that has no pty, so there is nothing there to
+    /// type into. Unknown counts as no — the client refuses rather than
+    /// discovering it one keystroke at a time.
+    #[must_use]
+    pub fn takes_input(&self) -> bool {
+        self.host.as_ref().is_some_and(artm_proto::AgentHost::takes_input)
+    }
+
+    /// The harness's name, for a line that has room for it.
+    #[must_use]
+    pub fn harness(&self) -> Option<&str> {
+        match &self.host {
+            Some(artm_proto::AgentHost::Pane { harness }) => harness.as_deref(),
+            Some(artm_proto::AgentHost::Daemon) => Some("artm"),
+            None => None,
+        }
+    }
+
     #[must_use]
     pub fn is_certainly_waiting(&self) -> bool {
         self.state.needs_attention() && self.confidence == Confidence::Certain
@@ -158,6 +193,22 @@ impl RosterEntry {
             let _ = write!(s, " ({code})");
         }
         clip(&s, width)
+    }
+}
+
+/// How loudly a state is announced, for an agent learned of from a listing
+/// rather than from an event.
+///
+/// The daemon's own `urgency_of`, restated here because an `AgentSummary`
+/// carries a state and no urgency — and it carries none on purpose: urgency is
+/// a function of the state, and a wire field for it would be a second copy to
+/// disagree with this one.
+#[must_use]
+pub const fn urgency_for(state: TaskState) -> Urgency {
+    match state {
+        TaskState::AwaitingInput => Urgency::High,
+        TaskState::Failed | TaskState::Killed => Urgency::Normal,
+        _ => Urgency::Low,
     }
 }
 
@@ -231,6 +282,51 @@ impl Roster {
 
     pub fn entries(&self) -> impl Iterator<Item = &RosterEntry> + '_ {
         self.entries.iter()
+    }
+
+    /// Adopt an `AgentList`: which project each agent is in, and what is
+    /// running it.
+    ///
+    /// The two facts a `RunEvent` cannot carry. Everything else in the summary
+    /// is applied **only to an agent this roster has never heard of**, because
+    /// the event stream is fresher than any listing: an inventory that
+    /// overwrote a state already folded would walk a run backwards every time
+    /// the client asked.
+    pub fn adopt_agents(&mut self, agents: &[artm_proto::AgentSummary]) {
+        for a in agents {
+            match self.entries.iter_mut().find(|e| e.run == a.run) {
+                Some(e) => {
+                    e.session = Some(a.session);
+                    e.host = Some(a.host.clone());
+                    e.pane = a.pane;
+                    if e.label.is_empty()
+                        && let Some(label) = &a.label
+                    {
+                        e.label = label.clone();
+                    }
+                }
+                None => {
+                    let mut e = RosterEntry::new(a.run, a.pane);
+                    e.session = Some(a.session);
+                    e.host = Some(a.host.clone());
+                    e.label = a.label.clone().unwrap_or_default();
+                    e.state = a.state;
+                    e.confidence = a.confidence;
+                    e.urgency = crate::status::urgency_for(a.state);
+                    e.exit_code = a.exit_code;
+                    self.entries.push(e);
+                }
+            }
+        }
+    }
+
+    /// Whether any agent is still missing the facts only the inventory has.
+    ///
+    /// What the client asks before asking the daemon again: an agent heard of
+    /// through `RunEvent::Started` has no session until a listing says so.
+    #[must_use]
+    pub fn wants_inventory(&self) -> bool {
+        self.entries.iter().any(|e| e.session.is_none() || e.host.is_none())
     }
 
     /// Fold one event in.

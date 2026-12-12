@@ -96,7 +96,13 @@ pub enum Verb {
     },
     /// Stop the daemon and every session in it.
     KillServer,
-    /// Start an agent run in a session.
+    /// Deprecated: `artm agent spawn <harness>` starts an agent.
+    ///
+    /// Kept so the muscle memory gets an answer rather than "unrecognized
+    /// subcommand": the daemon refuses the request with a sentence naming the
+    /// verb that works and where the harness comes from. No daemon runs a turn
+    /// loop of its own any more — an agent is a process with its own worktree,
+    /// its own sandbox and its own chat.
     Run(RunArgs),
     /// Watch run states. No terminal content is requested, which is what makes
     /// it cheap enough to leave open.

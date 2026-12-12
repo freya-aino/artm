@@ -76,7 +76,8 @@ impl Cli {
 
 #[derive(Debug, Subcommand)]
 pub enum Verb {
-    /// Attach to a session's three-pane terminal.
+    /// Attach to a session's panes: the spaces, the agents, the shell and the
+    /// agent that is waiting on you.
     Attach {
         /// The session name. With none, the most recently active one.
         target: Option<String>,

@@ -168,7 +168,7 @@ impl RosterEntry {
 /// arbitrary terminal output. A label pasted from a CJK branch name will be
 /// over-clipped rather than mis-measured, and over-clipping is the safe
 /// direction — it cannot push the status bar off the row.
-fn clip(s: &str, width: u16) -> String {
+pub(crate) fn clip(s: &str, width: u16) -> String {
     let w = usize::from(width);
     if s.chars().count() <= w {
         return s.to_owned();
@@ -345,6 +345,29 @@ impl Roster {
             lines.push(e.line(width));
         }
         lines
+    }
+
+    /// Per-state run counts, in the order [`TaskState`] declares them.
+    ///
+    /// The shape `artm_proto::SessionSummary::run_states` uses, so the spaces
+    /// pane can draw the session this client is attached to from the roster it
+    /// already has rather than re-listing sessions to find out what it is
+    /// already being told. Zero-count states are left out: a count of zero is
+    /// not a fact the pane has room for.
+    #[must_use]
+    pub fn state_counts(&self) -> Vec<(TaskState, u32)> {
+        let mut out: Vec<(TaskState, u32)> = Vec::new();
+        for e in &self.entries {
+            match out.iter_mut().find(|(s, _)| *s == e.state) {
+                Some((_, n)) => *n += 1,
+                None => out.push((e.state, 1)),
+            }
+        }
+        // By glyph, which is stable and has no bearing on meaning: the point
+        // is only that two frames with the same runs draw the same line, so
+        // the counts do not reorder themselves under the user's eye.
+        out.sort_by_key(|(s, _)| s.glyph());
+        out
     }
 
     /// The counts the status bar shows.

@@ -13,8 +13,8 @@
 //!   it would put a plausible screen in front of the user. [`Painter`] draws a
 //!   placeholder instead. This is the whole reason
 //!   [`PaneMirror::is_primed`](crate::mirror::PaneMirror::is_primed) exists.
-//! - **The locally composed panes go through a local `Grid`.** The roster and
-//!   the turn pane are text, and the natural thing would be to write them
+//! - **The locally composed panes go through a local `Grid`.** The spaces and
+//!   the agents list are text, and the natural thing would be to write them
 //!   straight into the compositor's back buffer. So each text pane owns a
 //!   `Grid` of its own rect's size and is rendered by feeding that grid
 //!   cursor-addressing sequences — the same path the daemon's panes take. It
@@ -48,12 +48,13 @@
 //!   reason, and a client that set a cursor per pane would leave it wherever
 //!   the last pane's grid happened to point.
 
-use artm_core::{Pos, Rect, Result, Size};
+use artm_core::{PaneId, Pos, Rect, Result, Size};
 use artm_grid::{Cell, CursorShape, Grid};
 use artm_term::compositor::Chrome;
 use artm_term::{Compositor, RenderBackend, RenderOp, TermCaps};
 
 use crate::mirror::Mirror;
+use crate::spaces::Spaces;
 use crate::status::Roster;
 use crate::workbench::{PaneRole, Workbench};
 
@@ -72,20 +73,35 @@ pub enum PaneContent<'a> {
     Waiting(String),
 }
 
-/// Composes the three panes and diffs them against the screen.
+/// Composes the panes and diffs them against the screen.
 #[derive(Debug)]
 pub struct Painter {
     compositor: Compositor,
     /// Cached so a resize can be detected rather than announced.
     size: Size,
     /// One grid per locally composed pane. Kept across frames so a 60 Hz
-    /// repaint does not allocate three terminal emulators per tick.
+    /// repaint does not allocate a terminal emulator per pane per tick.
     text: std::collections::BTreeMap<PaneRole, Grid>,
 }
 
 /// The style the status overlay uses.
 fn plain() -> Cell {
     Cell::BLANK
+}
+
+impl Painter {
+    /// One cell of a pane rule.
+    ///
+    /// Dim rather than coloured, and the same whichever pane has focus. A rule
+    /// that brightened with focus would be a second focus indicator competing
+    /// with the pane titles, and it would redraw two full columns on every
+    /// focus change for no information the titles do not already carry.
+    fn rule_cell() -> Cell {
+        let mut cell = Cell::BLANK;
+        cell.text = artm_grid::CellText::from_char('\u{2502}');
+        cell.fg = artm_grid::Color::indexed(8);
+        cell
+    }
 }
 
 /// Strip anything that could steer the local emulator.
@@ -165,10 +181,14 @@ impl Painter {
         highlight: &[(PaneRole, Rect)],
     ) -> Result<Vec<RenderOp>> {
         let (_, status_row) = Workbench::split_status(self.size)?;
-        let rects = bench.rects(self.size)?;
+        // Content rects, not pane rects: the last column of every pane is the
+        // rule drawn below, and a pane composed into it would be overwritten
+        // one frame and bleed through the next.
+        let rects = bench.content_rects(self.size)?;
+        let rules = bench.rules(self.size)?;
 
         // Every locally composed pane is rendered into its own grid first, so
-        // that `compose` can treat all three panes alike.
+        // that `compose` can treat every pane alike.
         for (role, rect) in &rects {
             let lines = match content.iter().find(|(r, _)| r == role) {
                 Some((_, PaneContent::Lines(lines))) => lines.clone(),
@@ -196,6 +216,15 @@ impl Painter {
             chrome.overlays.push((status_row, sanitize(status), plain()));
         }
         self.compositor.compose(&grids, &chrome);
+
+        // The rules, after the panes and before the restyle, because they are
+        // part of the frame rather than decoration over it: a selection
+        // dragged to a pane's edge must not highlight the rule beside it, and
+        // `clip_into` keeps it out by working in content coordinates.
+        for rule in &rules {
+            let cells = vec![Self::rule_cell(); usize::from(rule.w) * usize::from(rule.h)];
+            self.compositor.patch(*rule, &cells);
+        }
 
         // After the panes and before the diff, which is the contract
         // `Compositor::restyle` states: `compose` cleared the buffer these are
@@ -282,21 +311,69 @@ fn clip_into(pane: Rect, local: Rect) -> Option<Rect> {
     Some(Rect::new(pane.x.saturating_add(local.x), pane.y.saturating_add(local.y), w, h))
 }
 
-/// Assemble the three panes' content from the client's state.
+/// Assemble the panes' content from the client's state.
 ///
 /// A free function rather than a method so the decision of *what* each pane
 /// shows is testable without a backend: the interesting cases are a stale
-/// shell and an empty roster, and neither needs a terminal.
+/// shell, an agent pane bound to nothing and an empty roster, and none of them
+/// needs a terminal.
+///
+/// The screen size rather than a pane size, because two of the four panes are
+/// text and each one needs its *own* rect to decide how many lines to compose.
+/// Passing one size for both was fine while the sidebar was a single pane and
+/// is a bug waiting to happen now that it is two of different heights.
 #[must_use]
 pub fn compose_panes<'a>(
     bench: &Workbench,
     mirror: &'a Mirror,
     roster: &Roster,
-    turn: &[String],
-    pane_size: Size,
+    spaces: &Spaces,
+    screen: Size,
 ) -> Vec<(PaneRole, PaneContent<'a>)> {
-    let shell = match bench.shell_pane().and_then(|p| mirror.get(p)) {
-        None => PaneContent::Waiting("not attached".to_owned()),
+    // Content rects: the lines are composed to the width they will be drawn
+    // at, which is the pane minus its rule column. Composing them to the pane
+    // width instead cost the last character of every line that filled one.
+    let rects = bench.content_rects(screen).unwrap_or_default();
+    let size_of = |role: PaneRole| {
+        rects
+            .iter()
+            .find(|(r, _)| *r == role)
+            .map_or(Size::new(0, 0), |(_, rect)| Size::new(rect.w, rect.h))
+    };
+    let spaces_size = size_of(PaneRole::Spaces);
+    let roster_size = size_of(PaneRole::Roster);
+    vec![
+        (
+            PaneRole::Spaces,
+            PaneContent::Lines(spaces.render(spaces_size.cols, spaces_size.rows.saturating_sub(1))),
+        ),
+        (
+            PaneRole::Roster,
+            PaneContent::Lines(roster.render(roster_size.cols, roster_size.rows.saturating_sub(1))),
+        ),
+        (PaneRole::Shell, mirrored(mirror, bench.shell_pane(), UNATTACHED)),
+        (PaneRole::Agent, mirrored(mirror, bench.agent_pane(), NO_AGENT)),
+    ]
+}
+
+/// What the shell pane says before the daemon has told it which pane it is.
+const UNATTACHED: &str = "not attached";
+
+/// What the agent pane says when no run is waiting on you.
+///
+/// It names the key rather than sitting blank, because an empty pane half the
+/// screen wide is a question the user has to answer by guessing. This is the
+/// state the pane is in most of the time a session is going well.
+const NO_AGENT: &str = "nothing is waiting on you — <leader> n jumps to a run when something is";
+
+/// One mirrored pane's content, or the reason it has none.
+///
+/// The three refusals are distinct on purpose: "not bound", "no snapshot yet"
+/// and "a delta was lost" are different facts to a user working out whether
+/// artm, the daemon or the network is the problem.
+fn mirrored<'a>(mirror: &'a Mirror, pane: Option<PaneId>, unbound: &str) -> PaneContent<'a> {
+    match pane.and_then(|p| mirror.get(p)) {
+        None => PaneContent::Waiting(unbound.to_owned()),
         Some(m) if !m.is_primed() => {
             PaneContent::Waiting("waiting for the first snapshot".to_owned())
         }
@@ -304,20 +381,13 @@ pub fn compose_panes<'a>(
             PaneContent::Waiting("a delta was lost; waiting for a resync".to_owned())
         }
         Some(m) => PaneContent::Grid(m.grid()),
-    };
-    vec![
-        (
-            PaneRole::Roster,
-            PaneContent::Lines(roster.render(pane_size.cols, pane_size.rows.saturating_sub(1))),
-        ),
-        (PaneRole::Shell, shell),
-        (PaneRole::Turn, PaneContent::Lines(turn.to_vec())),
-    ]
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::spaces::Spaces;
     use crate::workbench::LeaseView;
     use artm_core::{Key, PaneId, Region};
     use artm_grid::Limits;
@@ -377,7 +447,7 @@ mod tests {
         let roster = Roster::new();
 
         // First frame: everything is new, so it repaints.
-        let panes = compose_panes(&bench, &mirror, &roster, &[], shell_size);
+        let panes = compose_panes(&bench, &mirror, &roster, &Spaces::new(), SCREEN);
         let ops = painter.paint(&mut backend, &bench, &panes, "status", None, &[]).unwrap();
         assert!(!ops.is_empty(), "the first frame must draw");
         assert!(matches!(ops[0], RenderOp::ClearScreen), "a first frame is a full repaint");
@@ -389,7 +459,7 @@ mod tests {
         let verdicts = mirror.apply_frame(0, &[(pane(1), delta)], pane(1)).unwrap();
         assert_eq!(verdicts[0].1, crate::Applied::Ok);
 
-        let panes = compose_panes(&bench, &mirror, &roster, &[], shell_size);
+        let panes = compose_panes(&bench, &mirror, &roster, &Spaces::new(), SCREEN);
         let ops = painter.paint(&mut backend, &bench, &panes, "status", None, &[]).unwrap();
         assert!(!ops.is_empty(), "a delta that changed the grid must change the screen");
         assert_eq!(backend.frames, 2);
@@ -417,11 +487,11 @@ mod tests {
         let mut painter = Painter::new(SCREEN, caps());
         let mut backend = NullBackend::with_caps(SCREEN, caps());
         let roster = Roster::new();
-        let panes = compose_panes(&bench, &mirror, &roster, &[], shell_size);
+        let panes = compose_panes(&bench, &mirror, &roster, &Spaces::new(), SCREEN);
         painter.paint(&mut backend, &bench, &panes, "s", None, &[]).unwrap();
         let after_first = backend.frames;
 
-        let panes = compose_panes(&bench, &mirror, &roster, &[], shell_size);
+        let panes = compose_panes(&bench, &mirror, &roster, &Spaces::new(), SCREEN);
         let ops = painter.paint(&mut backend, &bench, &panes, "s", None, &[]).unwrap();
         assert!(ops.is_empty(), "an idle tick must produce no ops: {ops:?}");
         assert_eq!(backend.frames, after_first, "an idle tick must not even start a frame");
@@ -445,7 +515,7 @@ mod tests {
         mirror.apply_frame(0, &[(pane(1), daemon.take_delta())], pane(1)).unwrap();
         assert!(mirror.get(pane(1)).unwrap().is_stale());
 
-        let panes = compose_panes(&bench, &mirror, &Roster::new(), &[], shell_size);
+        let panes = compose_panes(&bench, &mirror, &Roster::new(), &Spaces::new(), SCREEN);
         let shell = panes.iter().find(|(r, _)| *r == PaneRole::Shell).unwrap();
         match &shell.1 {
             PaneContent::Waiting(why) => assert!(why.contains("resync"), "{why}"),
@@ -468,7 +538,7 @@ mod tests {
     fn an_unattached_shell_pane_says_so_rather_than_drawing_a_blank_terminal() {
         let bench = Workbench::new();
         let empty = Mirror::new();
-        let panes = compose_panes(&bench, &empty, &Roster::new(), &[], Size::new(60, 20));
+        let panes = compose_panes(&bench, &empty, &Roster::new(), &Spaces::new(), SCREEN);
         match &panes.iter().find(|(r, _)| *r == PaneRole::Shell).unwrap().1 {
             PaneContent::Waiting(why) => assert!(why.contains("not attached"), "{why}"),
             other => panic!("expected a placeholder, got {other:?}"),
@@ -481,7 +551,7 @@ mod tests {
         bench.bind_shell(pane(1));
         let mut mirror = Mirror::new();
         mirror.ensure(pane(1), Size::new(60, 20));
-        let panes = compose_panes(&bench, &mirror, &Roster::new(), &[], Size::new(60, 20));
+        let panes = compose_panes(&bench, &mirror, &Roster::new(), &Spaces::new(), SCREEN);
         match &panes.iter().find(|(r, _)| *r == PaneRole::Shell).unwrap().1 {
             PaneContent::Waiting(why) => assert!(why.contains("first snapshot"), "{why}"),
             other => panic!("expected a placeholder, got {other:?}"),
@@ -503,7 +573,7 @@ mod tests {
 
         let mut painter = Painter::new(SCREEN, caps());
         let mut backend = NullBackend::with_caps(SCREEN, caps());
-        let panes = compose_panes(&bench, &mirror, &Roster::new(), &[], shell_size);
+        let panes = compose_panes(&bench, &mirror, &Roster::new(), &Spaces::new(), SCREEN);
         painter.paint(&mut backend, &bench, &panes, "INSERT  waiting on you", None, &[]).unwrap();
 
         let (_, status_row) = Workbench::split_status(SCREEN).unwrap();
@@ -547,13 +617,12 @@ mod tests {
         let bench = Workbench::new();
         let mut painter = Painter::new(SCREEN, caps());
         let mut backend = NullBackend::with_caps(SCREEN, caps());
-        let roster_rect = bench.rect_of(SCREEN, PaneRole::Roster).unwrap();
+        let roster_rect = bench.content_rect(SCREEN, PaneRole::Roster).unwrap();
         let empty = Mirror::new();
-        let panes =
-            compose_panes(&bench, &empty, &roster, &[], Size::new(roster_rect.w, roster_rect.h));
+        let panes = compose_panes(&bench, &empty, &roster, &Spaces::new(), SCREEN);
         painter.paint(&mut backend, &bench, &panes, "", None, &[]).unwrap();
 
-        assert_eq!(pane_row(&painter, roster_rect, 0), "runs", "the roster header");
+        assert_eq!(pane_row(&painter, roster_rect, 0), "agents", "the roster header");
         let found =
             (1..roster_rect.h).any(|r| pane_row(&painter, roster_rect, r).contains("review"));
         assert!(found, "the waiting run must be visible in the roster pane's own columns");
@@ -570,7 +639,7 @@ mod tests {
 
         let mut painter = Painter::new(SCREEN, caps());
         let mut backend = NullBackend::with_caps(SCREEN, caps());
-        let panes = compose_panes(&bench, &mirror, &Roster::new(), &[], shell_size);
+        let panes = compose_panes(&bench, &mirror, &Roster::new(), &Spaces::new(), SCREEN);
         let ops = painter
             .paint(
                 &mut backend,
@@ -605,14 +674,15 @@ mod tests {
         let mut painter = Painter::new(SCREEN, caps());
         let mut backend = NullBackend::with_caps(SCREEN, caps());
         let empty = Mirror::new();
-        let panes = compose_panes(&bench, &empty, &Roster::new(), &[], Size::new(60, 20));
+        let panes = compose_panes(&bench, &empty, &Roster::new(), &Spaces::new(), SCREEN);
         painter.paint(&mut backend, &bench, &panes, "", None, &[]).unwrap();
 
         painter.resize(Size::new(100, 30));
         backend.resize(Size::new(100, 30));
         assert_eq!(painter.size(), Size::new(100, 30));
         let empty = Mirror::new();
-        let panes = compose_panes(&bench, &empty, &Roster::new(), &[], Size::new(50, 20));
+        let panes =
+            compose_panes(&bench, &empty, &Roster::new(), &Spaces::new(), Size::new(100, 30));
         let ops = painter.paint(&mut backend, &bench, &panes, "", None, &[]).unwrap();
         assert!(
             ops.iter().any(|o| matches!(o, RenderOp::ClearScreen)),
@@ -640,7 +710,7 @@ mod tests {
         let mut painter = Painter::new(SCREEN, sync);
         let mut backend = NullBackend::with_caps(SCREEN, sync);
         let empty = Mirror::new();
-        let panes = compose_panes(&bench, &empty, &Roster::new(), &[], Size::new(60, 20));
+        let panes = compose_panes(&bench, &empty, &Roster::new(), &Spaces::new(), SCREEN);
         let ops = painter.paint(&mut backend, &bench, &panes, "x", None, &[]).unwrap();
         assert!(matches!(ops.first(), Some(RenderOp::SyncBegin)), "{:?}", ops.first());
         assert!(matches!(ops.last(), Some(RenderOp::SyncEnd)), "{:?}", ops.last());
@@ -666,14 +736,14 @@ mod tests {
 
         let mut painter = Painter::new(SCREEN, caps());
         let mut backend = NullBackend::with_caps(SCREEN, caps());
-        let panes = compose_panes(&bench, &mirror, &Roster::new(), &[], oversized);
+        let panes = compose_panes(&bench, &mirror, &Roster::new(), &Spaces::new(), SCREEN);
         painter.paint(&mut backend, &bench, &panes, "", None, &[]).unwrap();
 
-        let turn_rect = bench.rect_of(SCREEN, PaneRole::Turn).unwrap();
-        let turn = pane_row(&painter, turn_rect, 0);
+        let agent_rect = bench.rect_of(SCREEN, PaneRole::Agent).unwrap();
+        let agent = pane_row(&painter, agent_rect, 0);
         assert!(
-            turn.starts_with("turn"),
-            "the oversized grid overwrote the turn pane's header: {turn:?}"
+            agent.starts_with("agent"),
+            "the oversized grid overwrote the agent pane's header: {agent:?}"
         );
         let shell = pane_row(&painter, shell_rect, 0);
         assert_eq!(
@@ -683,21 +753,88 @@ mod tests {
         );
     }
 
+    /// The pane the layout change was for: a second mirrored pane, bound to a
+    /// different daemon pane than the shell, drawing that pane's own grid.
     #[test]
-    fn the_turn_pane_shows_the_lines_it_is_given() {
-        let bench = Workbench::new();
+    fn the_agent_pane_draws_the_grid_of_the_run_that_is_waiting() {
+        let mut bench = Workbench::new();
+        bench.bind_shell(pane(1));
+        bench.bind_agent(pane(2));
+        let shell_size = bench.shell_size(SCREEN).unwrap();
+
+        let mut mirror = Mirror::new();
+        let shell = producer(shell_size, b"$ cargo test");
+        let agent = producer(shell_size, b"> Apply the patch? [y/n]");
+        mirror.apply_snapshot(pane(1), &shell.snapshot(Region::viewport(shell_size))).unwrap();
+        mirror.apply_snapshot(pane(2), &agent.snapshot(Region::viewport(shell_size))).unwrap();
+
         let mut painter = Painter::new(SCREEN, caps());
         let mut backend = NullBackend::with_caps(SCREEN, caps());
-        let turn = vec!["cargo test -p artm".to_owned(), "running 12s".to_owned()];
-        let empty = Mirror::new();
-        let panes = compose_panes(&bench, &empty, &Roster::new(), &turn, Size::new(60, 20));
+        let panes = compose_panes(&bench, &mirror, &Roster::new(), &Spaces::new(), SCREEN);
         painter.paint(&mut backend, &bench, &panes, "", None, &[]).unwrap();
 
-        let rect = bench.rect_of(SCREEN, PaneRole::Turn).unwrap();
-        let first = pane_row(&painter, rect, 1);
-        let second = pane_row(&painter, rect, 2);
-        assert!(first.starts_with("cargo test"), "{first:?}");
-        assert!(second.starts_with("running 12s"), "{second:?}");
+        let shell_rect = bench.rect_of(SCREEN, PaneRole::Shell).unwrap();
+        let agent_rect = bench.rect_of(SCREEN, PaneRole::Agent).unwrap();
+        assert!(pane_row(&painter, shell_rect, 0).starts_with("$ cargo test"));
+        assert!(
+            pane_row(&painter, agent_rect, 0).starts_with("> Apply the patch?"),
+            "the agent's own screen belongs in the agent pane: {:?}",
+            pane_row(&painter, agent_rect, 0)
+        );
+    }
+
+    /// With nothing waiting, the pane names the key that fills it rather than
+    /// going blank: half a screen of nothing is a question the user should not
+    /// have to guess the answer to.
+    #[test]
+    fn an_unbound_agent_pane_says_what_to_press() {
+        let bench = Workbench::new();
+        let empty = Mirror::new();
+        let panes = compose_panes(&bench, &empty, &Roster::new(), &Spaces::new(), SCREEN);
+        match &panes.iter().find(|(r, _)| *r == PaneRole::Agent).unwrap().1 {
+            PaneContent::Waiting(why) => {
+                assert!(why.contains("nothing is waiting"), "{why}");
+                assert!(why.contains("<leader> n"), "it must name the key: {why}");
+            }
+            other => panic!("expected a placeholder, got {other:?}"),
+        }
+    }
+
+    /// The sidebar's two panes get their own rects, which is the reason
+    /// `compose_panes` takes the screen rather than one pane's size.
+    #[test]
+    fn the_spaces_pane_draws_its_sessions_above_the_agents() {
+        use artm_core::{Key as _, SessionId, WorkspaceId};
+
+        let bench = Workbench::new();
+        let mut spaces = Spaces::new();
+        spaces.adopt(&[artm_proto::SessionSummary {
+            id: SessionId::from_parts(1, 1),
+            name: "topic-branch".to_owned(),
+            workspace: WorkspaceId::from_parts(1, 1),
+            worktree: None,
+            panes: 1,
+            windows: 1,
+            attached: 1,
+            run_states: Vec::new(),
+            created_ms: 0,
+            last_activity_ms: 0,
+            memory_bytes: 0,
+        }]);
+        spaces.set_current(SessionId::from_parts(1, 1));
+
+        let mut painter = Painter::new(SCREEN, caps());
+        let mut backend = NullBackend::with_caps(SCREEN, caps());
+        let empty = Mirror::new();
+        let panes = compose_panes(&bench, &empty, &Roster::new(), &spaces, SCREEN);
+        painter.paint(&mut backend, &bench, &panes, "", None, &[]).unwrap();
+
+        let rect = bench.content_rect(SCREEN, PaneRole::Spaces).unwrap();
+        assert_eq!(pane_row(&painter, rect, 0), "spaces");
+        assert!(pane_row(&painter, rect, 1).contains("topic"), "{:?}", pane_row(&painter, rect, 1));
+        let roster = bench.content_rect(SCREEN, PaneRole::Roster).unwrap();
+        assert!(roster.y > rect.y, "the agents list is under the spaces");
+        assert_eq!(pane_row(&painter, roster, 0), "agents");
     }
 
     // --------------------------------------------------------- the highlight
@@ -716,7 +853,7 @@ mod tests {
 
         let mut painter = Painter::new(SCREEN, caps());
         let mut backend = NullBackend::with_caps(SCREEN, caps());
-        let panes = compose_panes(&bench, &mirror, &Roster::new(), &[], shell_size);
+        let panes = compose_panes(&bench, &mirror, &Roster::new(), &Spaces::new(), SCREEN);
         painter
             .paint(
                 &mut backend,
@@ -760,7 +897,7 @@ mod tests {
 
         let mut painter = Painter::new(SCREEN, caps());
         let mut backend = NullBackend::with_caps(SCREEN, caps());
-        let panes = compose_panes(&bench, &mirror, &Roster::new(), &[], shell_size);
+        let panes = compose_panes(&bench, &mirror, &Roster::new(), &Spaces::new(), SCREEN);
         painter
             .paint(
                 &mut backend,
@@ -777,7 +914,7 @@ mod tests {
         assert!(painter.screen().get(rect.x, 0).unwrap().attrs.contains(artm_grid::Attrs::REVERSE));
         assert!(
             !painter.screen().get(0, 0).unwrap().attrs.contains(artm_grid::Attrs::REVERSE),
-            "the roster pane is not where the shell's selection goes"
+            "the agents list is not where the shell's selection goes"
         );
     }
 
@@ -795,7 +932,7 @@ mod tests {
 
         let mut painter = Painter::new(SCREEN, caps());
         let mut backend = NullBackend::with_caps(SCREEN, caps());
-        let panes = compose_panes(&bench, &mirror, &Roster::new(), &[], shell_size);
+        let panes = compose_panes(&bench, &mirror, &Roster::new(), &Spaces::new(), SCREEN);
         painter
             .paint(
                 &mut backend,
@@ -808,15 +945,15 @@ mod tests {
             .unwrap();
 
         let shell = bench.rect_of(SCREEN, PaneRole::Shell).unwrap();
-        let turn = bench.rect_of(SCREEN, PaneRole::Turn).unwrap();
+        let agent = bench.rect_of(SCREEN, PaneRole::Agent).unwrap();
         assert!(
             !painter
                 .screen()
-                .get(turn.x, turn.y)
+                .get(agent.x, agent.y)
                 .unwrap()
                 .attrs
                 .contains(artm_grid::Attrs::REVERSE),
-            "the turn pane must be untouched"
+            "the agent pane must be untouched"
         );
         let (_, status_row) = Workbench::split_status(SCREEN).unwrap();
         assert!(

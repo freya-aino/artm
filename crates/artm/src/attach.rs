@@ -23,7 +23,7 @@
 //!   one tick. That is a real cost — a resize is not instant — and it is
 //!   written down here rather than discovered.
 //! - **The daemon's session is sized to the *shell pane*, not to the
-//!   terminal.** The three-pane layout is the client's; the daemon knows
+//!   terminal.** The pane layout is the client's; the daemon knows
 //!   nothing about it and lays its own panes out across whatever size it was
 //!   given. Sending the terminal's full width would mean the agent's shell
 //!   wrapped its lines at a column the user cannot see, which is
@@ -53,7 +53,7 @@
 
 use std::time::{Duration, Instant};
 
-use artm_core::{Dir, Error, Pos, Result, RunId, SessionId, Size};
+use artm_core::{Dir, Error, PaneId, Pos, Result, RunId, SessionId, Size};
 use artm_proto::{ClientMsg, DaemonMsg, PaneSummary, RunAction, SessionSnapshot};
 use artm_term::{RenderBackend, TermCaps};
 
@@ -62,6 +62,7 @@ use crate::keys::{Dispatch, InputRouter};
 use crate::mirror::Mirror;
 use crate::paint::Painter;
 use crate::select::{Phase, Selection};
+use crate::spaces::Spaces;
 use crate::status::{Roster, StateGlyph};
 use crate::transport::Duplex;
 use crate::workbench::{LeaseView, PaneRole, Workbench};
@@ -232,12 +233,12 @@ impl Driver for Terminal {
 /// so. All three were observed before this check existed:
 ///
 /// 1. **The geometry collapses.** The size a client sends the daemon is its
-///    *shell pane's* ([`Workbench::shell_size`]), roughly a third of its
+///    *shell pane's* ([`Workbench::shell_size`]), a little under half of its
 ///    terminal, and the daemon applies that size to the whole session. For a
 ///    nested client the terminal *is* a pane of that session, so the size it
-///    measures is a function of the size it just sent: each round divides the
-///    session by three. Two rounds from a 240-column terminal and the session
-///    is 40 columns, which is under [`crate::workbench::MIN_COLS`], at which
+///    measures is a function of the size it just sent: each round roughly
+///    halves the session. A few rounds from a 240-column terminal and the
+///    session is under [`crate::workbench::MIN_COLS`], at which
 ///    point the nested client stops drawing and stops resizing — and the
 ///    *outer* client never puts the size back, because `resize_shell` fires
 ///    only when its own terminal changes. The session is stuck small.
@@ -300,6 +301,23 @@ pub fn nesting_refusal(target: Option<&str>, inside: Option<&str>) -> Option<Str
     }
 }
 
+/// Every session the daemon holds, for the spaces pane's baseline.
+///
+/// Before the attach, deliberately: a `ListSessions` sent after it would have
+/// to pick its reply out of a stream of unsolicited snapshots. See
+/// [`Attachment::set_spaces`].
+///
+/// An empty list rather than an error when the daemon answers with something
+/// else. The spaces pane is orientation, not state the client needs to be
+/// correct, and refusing to attach because one sidebar pane would start empty
+/// would be the wrong trade by a wide margin.
+pub fn list_sessions<D: Duplex>(client: &mut Client<D>) -> Vec<artm_proto::SessionSummary> {
+    match client.exchange(&ClientMsg::ListSessions) {
+        Ok(DaemonMsg::SessionList(list)) => list,
+        _ => Vec::new(),
+    }
+}
+
 /// The session to attach to, creating one if the daemon has none.
 ///
 /// What a multiplexer does when you type its name: `tmux` and `zellij` both
@@ -352,12 +370,14 @@ pub fn session_to_attach<D: Duplex>(
     }
 }
 
-/// An attached client: the three panes, the mirror, the roster and the loop.
+/// An attached client: the panes, the mirror, the roster and the loop.
 #[derive(Debug)]
 pub struct Attachment<D: Duplex> {
     client: Client<D>,
     mirror: Mirror,
     roster: Roster,
+    /// Every session this daemon holds, for the spaces pane.
+    spaces: Spaces,
     bench: Workbench,
     router: InputRouter,
     painter: Painter,
@@ -369,7 +389,7 @@ pub struct Attachment<D: Duplex> {
     session_name: String,
     /// The pane set from the last `Attached`, which is where a lease comes from.
     panes: Vec<PaneSummary>,
-    /// The run the turn pane describes and the run controls act on.
+    /// The run the agent pane shows and the run controls act on.
     selected: Option<RunId>,
     /// The chord in progress, shown so a half-typed binding is visible.
     pending: String,
@@ -422,6 +442,7 @@ impl<D: Duplex> Attachment<D> {
             client,
             mirror: Mirror::new(),
             roster: Roster::new(),
+            spaces: Spaces::new(),
             bench: Workbench::new(),
             router: InputRouter::from_config(loaded),
             painter: Painter::new(screen, caps),
@@ -466,6 +487,28 @@ impl<D: Duplex> Attachment<D> {
     }
 
     #[must_use]
+    pub const fn spaces(&self) -> &Spaces {
+        &self.spaces
+    }
+
+    /// Adopt a `ListSessions` reply as the spaces pane's baseline.
+    ///
+    /// Taken from the caller rather than asked for here, and that is a decision
+    /// about the message sequence rather than about tidiness: past the `Attach`
+    /// every message from the daemon is unsolicited, so a `ListSessions`
+    /// exchange *inside* the attach would block on whatever snapshot happened
+    /// to arrive first. `main` lists before it attaches, when a reply is still
+    /// the next thing on the socket, and hands the answer over here. Session
+    /// events keep it current from then on.
+    pub fn set_spaces(&mut self, list: &[artm_proto::SessionSummary]) {
+        self.spaces.adopt(list);
+        if let Some(session) = self.session {
+            self.spaces.set_current(session);
+        }
+        self.needs_paint = true;
+    }
+
+    #[must_use]
     pub const fn mirror(&self) -> &Mirror {
         &self.mirror
     }
@@ -479,8 +522,8 @@ impl<D: Duplex> Attachment<D> {
     /// Ask the daemon to attach, and adopt what comes back.
     ///
     /// The size offered is the *shell pane's*, not the terminal's: see the
-    /// module doc. A terminal too narrow for three readable columns is refused
-    /// here, before anything is drawn, because three unusable columns are worse
+    /// module doc. A terminal too narrow for readable panes is refused here,
+    /// before anything is drawn, because a screen of unusable columns is worse
     /// than a sentence.
     pub fn attach(&mut self, session: Option<SessionId>, passthrough: bool) -> Result<()> {
         let shell = self.bench.shell_size(self.screen)?;
@@ -645,6 +688,15 @@ impl<D: Duplex> Attachment<D> {
             DaemonMsg::Attached { session, .. } => self.adopt(session),
             DaemonMsg::Events(events) => {
                 self.roster.apply_all(events);
+                self.spaces.apply_all(events);
+                // The session this client is in is the one session whose run
+                // counts it can keep live: a run event names a run and not a
+                // session, so every other line's counts stay as the listing
+                // left them. See `Spaces::set_states`.
+                if let Some(session) = self.session {
+                    self.spaces.set_states(session, self.roster.state_counts());
+                }
+                self.follow_awaiting();
                 self.needs_paint = true;
             }
             DaemonMsg::PaneExit { pane, code, signal } => {
@@ -694,20 +746,61 @@ impl<D: Duplex> Attachment<D> {
     fn adopt(&mut self, snap: &SessionSnapshot) {
         self.session = Some(snap.summary.id);
         self.session_name = snap.summary.name.clone();
+        self.spaces.set_current(snap.summary.id);
         self.panes = snap.panes.clone();
         let kept = self.bench.shell_pane().filter(|p| self.panes.iter().any(|s| s.id == *p));
         self.bench.bind_shell(kept.unwrap_or(snap.focus));
+        // The agent pane keeps its binding only while that pane still exists.
+        // A rebuild that dropped the pane leaves it unbound rather than
+        // pointing at an id the session no longer has, which would draw the
+        // last grid that id ever had with nothing saying the agent is gone.
+        if self.bench.agent_pane().is_some_and(|p| !self.panes.iter().any(|s| s.id == p)) {
+            self.bench.unbind_agent();
+        }
+        self.follow_awaiting();
         self.derive_lease();
         self.needs_paint = true;
     }
 
-    /// What this client believes about who holds the shell.
+    /// Point the agent pane at a run that is waiting, if it is pointing nowhere.
     ///
-    /// Derived from one field or left `Unknown`; never inferred from screen
+    /// Only when it is unbound: once the user has chosen a run — with
+    /// `<leader> n` or by letting this bind the first one — a second run
+    /// arriving must not move the pane out from under them. The pane the
+    /// product exists for is not a pane that reshuffles while you read it.
+    fn follow_awaiting(&mut self) {
+        if self.bench.agent_pane().is_some() {
+            return;
+        }
+        let Some(run) = self.roster.next_awaiting(None) else { return };
+        let Some(entry) = self.roster.get(run) else { return };
+        let pane = entry.pane;
+        self.selected = Some(run);
+        self.bench.bind_agent(pane);
+        self.derive_lease();
+    }
+
+    /// What this client believes about who holds each mirrored pane.
+    ///
+    /// Derived from facts or left `Unknown`; never inferred from screen
     /// contents. A lease this client already took is kept, so typing does not
-    /// hand the shell back on the next rebuild.
+    /// hand a pane back on the next rebuild.
     fn derive_lease(&mut self) {
-        let derived = match self.bench.shell_pane() {
+        let shell = self.derive_pane_lease(self.bench.shell_pane());
+        let keep_mine = self.bench.lease() == LeaseView::Mine && shell == LeaseView::Nobody;
+        if !keep_mine {
+            self.bench.set_lease(shell);
+        }
+        let agent = self.derive_agent_lease();
+        let keep_mine = self.bench.agent_lease() == LeaseView::Mine && agent == LeaseView::Nobody;
+        if !keep_mine {
+            self.bench.set_agent_lease(agent);
+        }
+    }
+
+    /// One pane's lease, from the pane's own summary.
+    fn derive_pane_lease(&self, pane: Option<PaneId>) -> LeaseView {
+        match pane {
             None => LeaseView::Unknown,
             Some(pane) => match self.panes.iter().find(|s| s.id == pane) {
                 // No run in the pane means no agent in it: nobody is driving.
@@ -716,10 +809,35 @@ impl<D: Duplex> Attachment<D> {
                 // cannot know, because nothing on the wire carries it.
                 _ => LeaseView::Unknown,
             },
-        };
-        let keep_mine = self.bench.lease() == LeaseView::Mine && derived == LeaseView::Nobody;
-        if !keep_mine {
-            self.bench.set_lease(derived);
+        }
+    }
+
+    /// The agent pane's lease, which the roster can answer where a pane summary
+    /// cannot.
+    ///
+    /// The one place this client may say something stronger than `Unknown`
+    /// about a pane that has a run in it, and it is not a guess:
+    /// [`LeaseView::Blocked`] means *the run told us it is waiting for input*,
+    /// which is a `RunEvent::StateChanged` artm received, and artm-shell's own
+    /// rule is that a question never touches the pty. So the pane is free and
+    /// the answer can be typed into it.
+    ///
+    /// Everything softer than that stays refused. A run whose awaiting state is
+    /// uncertain ([`artm_core::Confidence::Low`]) does **not** unlock the pane:
+    /// the whole argument of [`crate::status`] is that an uncertain state must
+    /// not be acted on as though it were certain, and typing into a pty on the
+    /// strength of a maybe is exactly the interleaved keystroke artm-shell's
+    /// lease exists to prevent.
+    fn derive_agent_lease(&self) -> LeaseView {
+        let Some(pane) = self.bench.agent_pane() else { return LeaseView::Unknown };
+        // A pane with no run in it is an ordinary shell, whoever bound it.
+        if self.panes.iter().any(|s| s.id == pane && s.run.is_none()) {
+            return LeaseView::Nobody;
+        }
+        match self.roster.entries().find(|e| e.pane == pane) {
+            Some(e) if e.is_certainly_waiting() => LeaseView::Blocked,
+            Some(e) if e.state.is_busy() => LeaseView::Agent,
+            _ => LeaseView::Unknown,
         }
     }
 
@@ -848,7 +966,10 @@ impl<D: Duplex> Attachment<D> {
     /// selecting" — which is what every terminal does and what a user who
     /// overshoots expects. `None` only when there is no shell pane to be in.
     fn shell_pos(&self, m: artm_term::MouseEvent) -> Option<Pos> {
-        let rect = self.bench.rect_of(self.screen, PaneRole::Shell).ok()?;
+        // The content rect: the pane's last column is its rule, and a click on
+        // it is a click on the pane's edge rather than on the cell the grid
+        // holds one column further right, which does not exist.
+        let rect = self.bench.content_rect(self.screen, PaneRole::Shell).ok()?;
         if rect.is_empty() {
             return None;
         }
@@ -902,22 +1023,30 @@ impl<D: Duplex> Attachment<D> {
     #[must_use]
     fn highlight(&self) -> Vec<(PaneRole, artm_core::Rect)> {
         let Some(sel) = self.selection else { return Vec::new() };
-        let Ok(rect) = self.bench.rect_of(self.screen, PaneRole::Shell) else { return Vec::new() };
+        let Ok(rect) = self.bench.content_rect(self.screen, PaneRole::Shell) else {
+            return Vec::new();
+        };
         sel.rects(rect.size()).into_iter().map(|r| (PaneRole::Shell, r)).collect()
     }
 
-    /// Forward bytes to the agent's shell, or say why not.
+    /// Forward bytes to the focused pane's child, or say why not.
+    ///
+    /// Either of the two mirrored panes, which is the point of the agent pane
+    /// having a lease of its own: the keystrokes that answer a question go to
+    /// the pane the question is in, and the shell keeps whatever state it was
+    /// in. The sidebar's panes are artm's own text and take no typing.
     fn forward_to_pane(&mut self, bytes: Vec<u8>) -> Result<()> {
-        if self.bench.focus() != PaneRole::Shell {
+        let role = self.bench.focus();
+        if !role.is_mirrored() {
             self.note = format!(
-                "the {} pane takes no typing; press l until the shell has focus",
-                self.bench.focus().title()
+                "the {} pane takes no typing; press l until a terminal has focus",
+                role.title()
             );
             self.needs_paint = true;
             return Ok(());
         }
-        let Some(pane) = self.bench.shell_pane() else {
-            self.note = "no pane is bound to the shell view yet".to_owned();
+        let Some(pane) = self.bench.bound_pane(role) else {
+            self.note = format!("no pane is bound to the {} view yet", role.title());
             self.needs_paint = true;
             return Ok(());
         };
@@ -935,16 +1064,24 @@ impl<D: Duplex> Attachment<D> {
             self.needs_paint = true;
             return Ok(());
         }
-        if self.bench.lease().could_claim() {
-            self.bench.set_lease(LeaseView::Mine);
+        if self.bench.lease_of(role).could_claim() {
+            self.claim(role);
             self.needs_paint = true;
         }
-        if !self.bench.lease().may_type() {
-            self.note = self.bench.lease().describe().to_owned();
+        if !self.bench.lease_of(role).may_type() {
+            self.note = self.bench.lease_of(role).describe().to_owned();
             self.needs_paint = true;
             return Ok(());
         }
         self.client.request(&ClientMsg::Input { pane, bytes })
+    }
+
+    /// Take a claimable pane's lease for this client.
+    fn claim(&mut self, role: PaneRole) {
+        match role {
+            PaneRole::Agent => self.bench.set_agent_lease(LeaseView::Mine),
+            _ => self.bench.set_lease(LeaseView::Mine),
+        }
     }
 
     /// One keymap action.
@@ -1009,7 +1146,14 @@ impl<D: Duplex> Attachment<D> {
         Ok(())
     }
 
-    /// Point the middle pane at the next run that wants you.
+    /// Point the agent pane at the next run that wants you, and focus it.
+    ///
+    /// The agent pane rather than the shell, which is what this used to move.
+    /// Moving the shell meant the gesture that answers a question also threw
+    /// away the shell you were looking at, and left you with the agent's screen
+    /// in a column a third of the terminal wide. Now the two coexist: the
+    /// question is in the right-hand pane at the shell's own width, the shell
+    /// stays where it was, and `h` goes back to it.
     fn jump_awaiting(&mut self, backwards: bool) {
         let next = if backwards {
             self.roster.prev_awaiting(self.selected)
@@ -1020,10 +1164,10 @@ impl<D: Duplex> Attachment<D> {
             Some(run) => {
                 self.selected = Some(run);
                 if let Some(pane) = self.roster.get(run).map(|e| e.pane) {
-                    self.bench.bind_shell(pane);
+                    self.bench.bind_agent(pane);
                     self.derive_lease();
                 }
-                self.bench.focus_role(PaneRole::Shell);
+                self.bench.focus_role(PaneRole::Agent);
             }
             None => self.note = "nothing is waiting on you".to_owned(),
         }
@@ -1143,27 +1287,26 @@ impl<D: Duplex> Attachment<D> {
         if !self.needs_paint {
             return Ok(());
         }
-        let Ok(roster_rect) = self.bench.rect_of(self.screen, PaneRole::Roster) else {
+        if self.bench.rects(self.screen).is_err() {
             self.needs_paint = false;
             self.note = format!(
-                "the three-pane layout needs at least {}x{}; this terminal is {}x{}",
+                "the layout needs at least {}x{}; this terminal is {}x{}",
                 crate::workbench::MIN_COLS,
                 crate::workbench::MIN_ROWS,
                 self.screen.cols,
                 self.screen.rows
             );
             return Ok(());
-        };
+        }
         self.needs_paint = false;
         let status = self.status_line();
-        let turn = self.turn_lines();
         let cursor = self.cursor();
         let content = crate::paint::compose_panes(
             &self.bench,
             &self.mirror,
             &self.roster,
-            &turn,
-            Size::new(roster_rect.w, roster_rect.h),
+            &self.spaces,
+            self.screen,
         );
         let highlight = self.highlight();
         self.painter.paint(backend, &self.bench, &content, &status, cursor, &highlight)?;
@@ -1176,15 +1319,16 @@ impl<D: Duplex> Attachment<D> {
     /// authoritative: parking a cursor inside a pane that is waiting for a
     /// snapshot would point at a cell nobody has sent yet.
     fn cursor(&self) -> Option<(PaneRole, Pos, artm_grid::CursorShape, bool)> {
-        if self.bench.focus() != PaneRole::Shell {
+        let role = self.bench.focus();
+        if !role.is_mirrored() {
             return None;
         }
-        let m = self.bench.shell_pane().and_then(|p| self.mirror.get(p))?;
+        let m = self.bench.bound_pane(role).and_then(|p| self.mirror.get(p))?;
         if !m.is_primed() || m.is_stale() {
             return None;
         }
         let c = m.grid().cursor();
-        Some((PaneRole::Shell, c.pos, c.shape, c.visible))
+        Some((role, c.pos, c.shape, c.visible))
     }
 
     /// The status row: the mode, the counts, and what just happened.
@@ -1202,8 +1346,14 @@ impl<D: Duplex> Attachment<D> {
             s.push_str(" · ");
             s.push_str(&self.session_name);
         }
+        if let Some(turn) = self.turn_summary() {
+            s.push_str(" · ");
+            s.push_str(&turn);
+        }
         s.push_str(" · ");
-        s.push_str(self.bench.lease().describe());
+        s.push_str(self.bench.focus().title());
+        s.push_str(": ");
+        s.push_str(self.bench.lease_of(self.bench.focus()).describe());
         if self.roster.is_lagged() {
             s.push_str(" · events were dropped");
         }
@@ -1218,31 +1368,30 @@ impl<D: Duplex> Attachment<D> {
         s
     }
 
-    /// The turn pane: what the selected run is doing.
+    /// What the selected run is doing, for the status row.
+    ///
+    /// This is what the turn pane used to be, and it is a line rather than a
+    /// pane now because the agent pane took its column. That is the right
+    /// trade: the pane was three facts and a state in a third of the screen,
+    /// and the three facts fit on the status row, while the agent's own screen
+    /// — the thing the facts were a summary *of* — does not fit anywhere else.
     ///
     /// Time in state is deliberately absent. `RunEvent::StateChanged` carries
     /// how long the *previous* state lasted and the roster zeroes the current
     /// one, so this client has no clock on it, and a hard zero printed as a
     /// duration would be a lie rather than a gap.
     #[must_use]
-    pub fn turn_lines(&self) -> Vec<String> {
-        let Some(entry) = self.selected.and_then(|r| self.roster.get(r)) else {
-            return vec![
-                "no run selected".to_owned(),
-                String::new(),
-                "<leader> n jumps to whatever is waiting".to_owned(),
-            ];
-        };
-        let mut lines =
-            vec![entry.name().to_owned(), StateGlyph::describe(entry.state, entry.confidence)];
+    pub fn turn_summary(&self) -> Option<String> {
+        let entry = self.selected.and_then(|r| self.roster.get(r))?;
+        let mut s =
+            format!("{} {}", entry.name(), StateGlyph::describe(entry.state, entry.confidence));
         if entry.urgency == artm_core::Urgency::High {
-            lines.push("urgent".to_owned());
+            s.push_str(" · urgent");
         }
         if let Some(code) = entry.exit_code {
-            lines.push(format!("exit {code}"));
+            let _ = std::fmt::Write::write_fmt(&mut s, format_args!(" · exit {code}"));
         }
-        lines.push(format!("pane {}", entry.pane));
-        lines
+        Some(s)
     }
 }
 
@@ -1879,7 +2028,7 @@ mod tests {
 
     /// The product's central gesture: jump to whatever is waiting.
     #[test]
-    fn focus_next_awaiting_points_the_middle_pane_at_the_run_that_wants_you() {
+    fn focus_next_awaiting_points_the_agent_pane_at_the_run_that_wants_you() {
         let run = artm_core::RunId::from_parts(7, 1);
         let g = grid_with("shell", Size::new(60, 39));
         let (mut a, mut peer) =
@@ -1914,16 +2063,231 @@ mod tests {
         // this gesture costs now. In normal mode it is `<Space> n`.
         let (_exit, _b) = drive(&mut a, &[b"\x00", b"n"]);
         assert_eq!(
-            a.workbench().shell_pane(),
+            a.workbench().agent_pane(),
             Some(pane_id(1)),
-            "the middle pane must follow the run that is waiting"
+            "the agent pane must follow the run that is waiting"
         );
-        assert!(a.turn_lines().iter().any(|l| l == "fix"), "{:?}", a.turn_lines());
         assert_eq!(
-            a.workbench().lease(),
-            LeaseView::Unknown,
-            "a run's pane has a holder this client cannot know"
+            a.workbench().shell_pane(),
+            Some(pane_id(0)),
+            "and the shell must stay where the user left it"
         );
+        assert_eq!(a.workbench().focus(), PaneRole::Agent, "with focus in the pane that asked");
+        let turn = a.turn_summary().expect("a selected run has a summary");
+        assert!(turn.contains("fix"), "{turn:?}");
+        assert!(
+            a.status_line().contains("fix"),
+            "and it reaches the status row: {}",
+            a.status_line()
+        );
+        assert_eq!(
+            a.workbench().agent_lease(),
+            LeaseView::Blocked,
+            "a run that said it is waiting has left the pane free to answer in"
+        );
+        assert!(a.workbench().agent_lease().could_claim(), "so typing may take it");
+    }
+
+    // ------------------------------------------------------- the new panes
+
+    /// What a reattach is supposed to answer without detaching to ask it.
+    #[test]
+    fn the_spaces_pane_lists_the_daemons_sessions_and_marks_the_one_you_are_in() {
+        let g = grid_with("the shell is here", Size::new(48, 39));
+        let (mut a, _p) = attached(vec![pane(0, None)], &[(pane_id(0), &g)]);
+        a.set_spaces(&[
+            SessionSummary { name: "work".to_owned(), ..snapshot(Vec::new()).summary },
+            SessionSummary {
+                id: SessionId::from_parts(2, 1),
+                name: "review".to_owned(),
+                ..snapshot(Vec::new()).summary
+            },
+        ]);
+        let (_exit, _b) = drive(&mut a, &[]);
+
+        let rect = a.bench.content_rect(SCREEN, PaneRole::Spaces).expect("fits");
+        let rows: Vec<String> = (0..rect.h)
+            .map(|r| {
+                a.painter()
+                    .row_text(rect.y + r)
+                    .chars()
+                    .skip(usize::from(rect.x))
+                    .take(usize::from(rect.w))
+                    .collect::<String>()
+                    .trim_end()
+                    .to_owned()
+            })
+            .collect();
+        assert_eq!(rows[0], "spaces", "the pane names itself: {rows:?}");
+        assert!(rows[1].contains("work"), "the attached session leads: {rows:?}");
+        assert!(rows[1].starts_with('▸'), "and is marked as the one you are in: {rows:?}");
+        assert!(rows.iter().any(|r| r.contains("review")), "the other session too: {rows:?}");
+    }
+
+    /// The pane that made this layout worth changing: an agent waiting on you
+    /// gets answered in its own pane, at the shell's width, and the shell is
+    /// still there when you are done.
+    #[test]
+    fn typing_into_the_agent_pane_reaches_the_runs_pane_and_leaves_the_shell_alone() {
+        let run = artm_core::RunId::from_parts(7, 1);
+        let shell = grid_with("$ ", Size::new(48, 39));
+        let agent = grid_with("> Apply the patch? [y/n]", Size::new(48, 39));
+        let (mut a, mut peer) = attached(
+            vec![pane(0, None), pane(1, Some(run))],
+            &[(pane_id(0), &shell), (pane_id(1), &agent)],
+        );
+        peer.say(&DaemonMsg::Events(vec![
+            Event {
+                seq: 1,
+                ts_ms: 0,
+                payload: Payload::Run(RunEvent::Started {
+                    run,
+                    pane: pane_id(1),
+                    label: Some("fix".to_owned()),
+                    worktree: None,
+                }),
+            },
+            Event {
+                seq: 2,
+                ts_ms: 0,
+                payload: Payload::Run(RunEvent::StateChanged {
+                    run,
+                    from: TaskState::Working,
+                    to: TaskState::AwaitingInput,
+                    confidence: Confidence::Certain,
+                    urgency: Urgency::Normal,
+                    reason: Reason::ModelAsked,
+                    duration_in_prev_ms: 10,
+                }),
+            },
+        ]))
+        .expect("say");
+        // `<C-Space> n` to jump, then the answer.
+        let (_exit, _b) = drive(&mut a, &[b"\x00", b"n", b"y"]);
+
+        let sent = peer.received().expect("decode");
+        let typed: Vec<&PaneId> = sent
+            .iter()
+            .filter_map(|m| match m {
+                ClientMsg::Input { pane, bytes } if bytes == b"y" => Some(pane),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(typed, vec![&pane_id(1)], "the answer goes to the run's pane: {sent:?}");
+        assert_eq!(a.workbench().shell_pane(), Some(pane_id(0)), "the shell is where it was");
+    }
+
+    /// A run that is only *maybe* waiting must not unlock its pane: the whole
+    /// point of `Confidence` is that an uncertain state is not acted on as a
+    /// certain one, and typing into a live pty is acting on it.
+    #[test]
+    fn an_uncertainly_waiting_run_leaves_its_pane_refused_rather_than_claimable() {
+        let run = artm_core::RunId::from_parts(7, 1);
+        let g = grid_with("> ?", Size::new(48, 39));
+        let (mut a, mut peer) =
+            attached(vec![pane(0, None), pane(1, Some(run))], &[(pane_id(1), &g)]);
+        peer.say(&DaemonMsg::Events(vec![
+            Event {
+                seq: 1,
+                ts_ms: 0,
+                payload: Payload::Run(RunEvent::Started {
+                    run,
+                    pane: pane_id(1),
+                    label: Some("fix".to_owned()),
+                    worktree: None,
+                }),
+            },
+            Event {
+                seq: 2,
+                ts_ms: 0,
+                payload: Payload::Run(RunEvent::StateChanged {
+                    run,
+                    from: TaskState::Working,
+                    to: TaskState::AwaitingInput,
+                    confidence: Confidence::Low,
+                    urgency: Urgency::Normal,
+                    reason: Reason::ModelAsked,
+                    duration_in_prev_ms: 10,
+                }),
+            },
+        ]))
+        .expect("say");
+        let (_exit, _b) = drive(&mut a, &[b"\x00", b"n", b"y"]);
+
+        assert_eq!(a.workbench().agent_pane(), Some(pane_id(1)), "the pane is still shown");
+        assert_eq!(
+            a.workbench().agent_lease(),
+            LeaseView::Unknown,
+            "but artm will not type into it on the strength of a maybe"
+        );
+        let sent = peer.received().expect("decode");
+        assert!(
+            !sent.iter().any(|m| matches!(m, ClientMsg::Input { bytes, .. } if bytes == b"y")),
+            "and nothing was sent: {sent:?}"
+        );
+    }
+
+    /// Bound without being asked, once, so the pane is not empty while a run
+    /// sits waiting — and then left alone, so it does not move under the user.
+    #[test]
+    fn the_agent_pane_adopts_the_first_waiting_run_and_then_stays_put() {
+        let first = artm_core::RunId::from_parts(1, 1);
+        let second = artm_core::RunId::from_parts(2, 1);
+        let (mut a, mut peer) =
+            attached(vec![pane(0, None), pane(1, Some(first)), pane(2, Some(second))], &[]);
+        let waiting = |seq: u64, run: artm_core::RunId, pane: PaneId| {
+            vec![
+                Event {
+                    seq,
+                    ts_ms: 0,
+                    payload: Payload::Run(RunEvent::Started {
+                        run,
+                        pane,
+                        label: None,
+                        worktree: None,
+                    }),
+                },
+                Event {
+                    seq: seq + 1,
+                    ts_ms: 0,
+                    payload: Payload::Run(RunEvent::StateChanged {
+                        run,
+                        from: TaskState::Working,
+                        to: TaskState::AwaitingInput,
+                        confidence: Confidence::Certain,
+                        urgency: Urgency::Normal,
+                        reason: Reason::ModelAsked,
+                        duration_in_prev_ms: 1,
+                    }),
+                },
+            ]
+        };
+        peer.say(&DaemonMsg::Events(waiting(1, first, pane_id(1)))).expect("say");
+        let (_exit, _b) = drive(&mut a, &[]);
+        assert_eq!(
+            a.workbench().agent_pane(),
+            Some(pane_id(1)),
+            "an unbound agent pane adopts whatever is waiting"
+        );
+
+        peer.say(&DaemonMsg::Events(waiting(3, second, pane_id(2)))).expect("say");
+        let (_exit, _b) = drive(&mut a, &[]);
+        assert_eq!(
+            a.workbench().agent_pane(),
+            Some(pane_id(1)),
+            "a second waiting run must not move the pane the user is reading"
+        );
+    }
+
+    /// The sidebar's lines are artm's own text, so they take no typing — and
+    /// the refusal names the pane rather than leaving a dead keystroke.
+    #[test]
+    fn the_sidebar_panes_take_no_typing_and_say_so() {
+        let (mut a, _p, _g) = plain_shell();
+        a.bench.focus_role(PaneRole::Spaces);
+        a.forward_to_pane(b"x".to_vec()).expect("a refusal is not an error");
+        assert!(a.note.contains("spaces"), "{}", a.note);
+        assert!(a.note.contains("no typing"), "{}", a.note);
     }
 
     #[test]
@@ -2305,24 +2669,24 @@ mod tests {
     fn a_drag_out_of_the_pane_clamps_to_it_rather_than_selecting_the_pane_beside_it() {
         let g = grid_with("abcdefghij", Size::new(60, 39));
         let (mut a, _peer) = attached_for_the_mouse(&g);
-        let shell = a.bench.rect_of(SCREEN, PaneRole::Shell).expect("fits");
-        let turn = a.bench.rect_of(SCREEN, PaneRole::Turn).expect("fits");
+        let shell = a.bench.content_rect(SCREEN, PaneRole::Shell).expect("fits");
+        let turn = a.bench.rect_of(SCREEN, PaneRole::Agent).expect("fits");
         let press = sgr(0, shell.x, shell.y, true);
         let drag = sgr(32, turn.x + 5, shell.y, true);
         let (_exit, _b) = drive(&mut a, &[&press, &drag]);
         assert_eq!(
             a.selection.map(Selection::head),
             Some(Pos::new(shell.w - 1, 0)),
-            "the head stops at the pane's last column"
+            "the head stops at the last column the shell's own content has"
         );
         assert!(
             !a.painter()
                 .screen()
                 .get(turn.x, turn.y)
-                .expect("a cell in the turn pane")
+                .expect("a cell in the agent pane")
                 .attrs
                 .contains(artm_grid::Attrs::REVERSE),
-            "and the turn pane is not part of anybody's selection"
+            "and the agent pane is not part of anybody's selection"
         );
     }
 

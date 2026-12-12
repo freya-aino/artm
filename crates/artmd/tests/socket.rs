@@ -619,7 +619,7 @@ fn dash_streams_events_it_was_never_sent_a_reply_for() {
 /// real bash onto a real pty, as `what_the_shell_prints_reaches_the_client`
 /// already does.
 ///
-/// What it proves, in order: a three-pane client attaches over a socket; the
+/// What it proves, in order: an attached client attaches over a socket; the
 /// daemon's authoritative state reaches its mirror and is composed; a keystroke
 /// routed through the real keymap reaches the pty and the shell's own echo comes
 /// back as a delta and is drawn; and `d` in normal mode detaches without taking

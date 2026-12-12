@@ -60,6 +60,16 @@
 #   Markdown links           PASS  all 229 resolve; was 19 dangling into the deleted
 #                                  crates/artm-agent/
 #   Licences                 PASS  both texts present, all 15 manifests agree
+#   Component docs           PASS  added later than the rest, on the day it
+#                                  first went green: all 16 crates carry both
+#                                  documents. It was three crates short when
+#                                  this file landed, which is why it is not in
+#                                  the baseline above
+#
+# Every FAIL above has since gone green, and the figures are a record of what
+# the tree looked like when the gates arrived rather than a claim about today.
+# The one to read with suspicion is the test count: it was 802 then and is
+# around 1,400 now, and `scripts/test.sh` prints the real number.
 #
 # ---------------------------------------------------------------------------
 # A note on why the test job looks so unusual
@@ -341,7 +351,7 @@ jobs:
   # are missing AND that a duplicate appeared is strictly better than learning
   # the first and having to push again to discover the second.
   hygiene:
-    name: Hygiene (deps, duplicates, unsafe, licences, links)
+    name: Hygiene (deps, duplicates, unsafe, licences, links, docs)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -367,8 +377,7 @@ jobs:
       # contain it: artm-pty's `pre_exec` closure. The zero-C invariant is dead;
       # this one is not, and it has just got stricter rather than looser --
       # artm-term handed its relaxation back when its panic hook stopped holding
-      # a raw descriptor. SPEC.md still says "exactly two" of each and is out of
-      # date. See the header of scripts/check-unsafe.sh.
+      # a raw descriptor. See the header of scripts/check-unsafe.sh.
       - name: Unsafe audit
         if: always()
         run: ./scripts/check-unsafe.sh
@@ -380,9 +389,21 @@ jobs:
         run: ./scripts/check-licences.sh
 
       # Every relative Markdown link and anchor across the spec set resolves.
-      # Red today: 19 links still point into crates/artm-agent/, which the pivot
-      # deleted. python3 is preinstalled on ubuntu-latest and the script uses
-      # nothing but the standard library, so this needs no setup step.
+      # Green since artm-provider and artm-run grew the SPECs the last broken
+      # links pointed at. python3 is preinstalled on ubuntu-latest and the
+      # script uses nothing but the standard library, so this needs no setup
+      # step.
       - name: Markdown link integrity
         if: always()
         run: python3 scripts/check-md-links.py
+
+      # Every crate carries a SPEC.md (what must hold) and a README.md (what
+      # exists). The convention was stated in the root SPEC for a long time
+      # while three crates did not follow it, and nothing noticed -- because
+      # nothing could: a missing SPEC is invisible to the compiler, to clippy,
+      # to rustdoc and to every test. It is green as of the commit that added
+      # it, which is the point: a gate that arrives red teaches people to ignore
+      # a red gate.
+      - name: Component documentation
+        if: always()
+        run: ./scripts/check-docs.sh

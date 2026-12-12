@@ -1258,12 +1258,16 @@ pub struct HarnessSpec {
     pub command: Vec<String>,
     /// Added to the pane's environment on top of what artm exports.
     pub env: BTreeMap<String, String>,
-    pub cwd: HarnessCwd,
-    /// Whether a spawn makes a worktree of its own by default.
+    /// Whether a spawn makes a worktree of its own, or works in the session's
+    /// own directory.
     ///
     /// The default is `true`, because an agent that edits the directory you are
     /// working in is the failure mode this product exists to avoid, and
     /// `artm agent spawn` is meant to be a thing you do without thinking.
+    ///
+    /// One field rather than two: a `cwd` naming the worktree *and* a flag
+    /// asking for one would be two ways to say one thing, and the second one
+    /// a reader would have to guess the precedence of.
     pub worktree: bool,
     pub report: HarnessReport,
 }
@@ -1274,7 +1278,6 @@ impl Default for HarnessSpec {
             name: String::new(),
             command: Vec::new(),
             env: BTreeMap::new(),
-            cwd: HarnessCwd::Worktree,
             worktree: true,
             report: HarnessReport::None,
         }
@@ -1301,17 +1304,6 @@ impl HarnessSpec {
     pub const fn reports(&self) -> bool {
         !matches!(self.report, HarnessReport::None)
     }
-}
-
-/// Where a harness runs.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum HarnessCwd {
-    /// A worktree of its own, made at spawn time.
-    #[default]
-    Worktree,
-    /// The session's own directory, shared with everything else in it.
-    Session,
 }
 
 /// How a harness tells artm what it is doing.

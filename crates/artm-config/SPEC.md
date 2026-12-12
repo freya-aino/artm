@@ -323,7 +323,9 @@ Requirements:
   for a state that is never coming.
 - `worktree` defaults to **true**, because an agent editing the tree you are
   working in is the failure this product exists to avoid, and spawning one is
-  meant to be a thing you do without thinking.
+  meant to be a thing you do without thinking. It is **one** field: a `cwd`
+  naming a worktree and a flag asking for one would be two ways to say one
+  thing, with a precedence a reader has to guess.
 - `[[harness]]` is in `EXEC_KEYS`. A harness entry is a command, so a repository
   that could add one could run code by being cloned. A trusted-without-exec
   project config has its harnesses stripped and is told so, exactly as its hooks

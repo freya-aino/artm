@@ -31,7 +31,6 @@ report = "native"
 # editing the tree you are working in is the failure this product exists to
 # avoid.
 worktree = true
-cwd = "worktree"
 
 # Somebody else's CLI, with a hook of its own calling `artm agent report`.
 [[harness]]
@@ -45,6 +44,5 @@ worktree = true
 [[harness]]
 name = "claude-here"
 command = ["claude"]
-cwd = "session"
 worktree = false
 report = "none"

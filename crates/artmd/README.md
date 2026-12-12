@@ -4,7 +4,7 @@ The artm daemon: owns PTYs, sessions and agent state.
 
 **Current state: it runs.** `artmd` binds its socket, serves the client,
 spawns shells on real PTYs, streams grid deltas at frame rate, publishes events,
-persists state, reloads configuration and shuts down to policy. **109 tests**,
+persists state, reloads configuration and shuts down to policy. **114 tests**,
 thirteen of them end to end over a real unix socket against the real `artm`
 client — measured on 2026-12-12 with `scripts/test.sh artmd`. Four of those
 thirteen are recent: the real attach loop driven against this daemon, `artm
@@ -23,6 +23,13 @@ through `RunTable::change_state` like any other, so the clock, the urgency, the
 waiters and the journal are the same ones; the reason is
 `Reason::HarnessReported` and the confidence is the reporter's, never improved
 on here. See [SPEC.md](SPEC.md#a-state-the-daemon-was-told).
+
+`SpawnHarness` starts one of those harnesses — a program `[[harness]]` names, in
+a new pane with a pty, in a worktree of its own, without moving focus. It is the
+daemon's first worktree-creating path, so `git` is injected the way the launcher
+is; a harness that asked for a worktree and cannot have one is refused rather
+than started in the directory you are working in. See
+[SPEC.md](SPEC.md#starting-a-harness).
 
 | Module | What it owns | State |
 |---|---|---|

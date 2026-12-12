@@ -88,6 +88,10 @@ pub struct Daemon {
     pub runs: RunTable,
     sup: Box<dyn PtySupervisor>,
     launcher: Box<dyn Launcher>,
+    /// How a worktree gets made, injected for the same reason the launcher is:
+    /// it is the one thing in here that reaches for another program, and a test
+    /// must be able to drive both answers without a repository.
+    git: Box<dyn artm_worktree::GitBackend>,
     /// Incremented whenever the daemon's view of a session is rebuilt, so a
     /// delta computed against the old layout is discarded rather than applied
     /// to the new one.
@@ -121,6 +125,17 @@ impl Daemon {
         launcher: Box<dyn Launcher>,
         now_ms: u64,
     ) -> Self {
+        Self::with_git(cfg, sup, launcher, Box::new(artm_worktree::worktree::GitCli::new()), now_ms)
+    }
+
+    /// For a test that must choose what `git` says.
+    pub fn with_git(
+        cfg: artm_config::Loaded,
+        sup: Box<dyn PtySupervisor>,
+        launcher: Box<dyn Launcher>,
+        git: Box<dyn artm_worktree::GitBackend>,
+        now_ms: u64,
+    ) -> Self {
         Self {
             cfg,
             reg: Registry::new(),
@@ -128,6 +143,7 @@ impl Daemon {
             runs: RunTable::new(),
             sup,
             launcher,
+            git,
             epoch: 1,
             seq: 0,
             journal: VecDeque::new(),
@@ -269,10 +285,13 @@ impl Daemon {
                     )
                 }
             }
-            ClientMsg::SpawnHarness { .. } => self.fail(
+            ClientMsg::SpawnHarness { session, harness, label, branch } => self.spawn_harness(
                 client,
-                ErrorCode::InvalidRequest,
-                "this daemon cannot start a harness yet",
+                *session,
+                harness,
+                label.as_deref(),
+                branch.as_deref(),
+                now_ms,
             ),
             ClientMsg::CreateSession { name, cwd, size, branch, from_ref } => self.create_session(
                 client,
@@ -533,7 +552,30 @@ impl Daemon {
         cwd: &std::path::Path,
     ) -> Result<()> {
         let program = std::env::var_os("SHELL").unwrap_or_else(|| "/bin/sh".into());
-        let cfg = PtyConfig::new(program, cwd, size)
+        self.spawn_program(session, pane, size, cwd, &[program], &[])
+    }
+
+    /// Fork a program onto a pty for one pane.
+    ///
+    /// `argv[0]` is the program. The environment artm exports is the same
+    /// whatever the program is — a harness is told which session and which pane
+    /// it is in exactly as a shell is, because the thing that reports an
+    /// agent's state may be either.
+    fn spawn_program(
+        &mut self,
+        session: SessionId,
+        pane: PaneId,
+        size: Size,
+        cwd: &std::path::Path,
+        argv: &[std::ffi::OsString],
+        env: &[(String, String)],
+    ) -> Result<()> {
+        let Some((program, rest)) = argv.split_first() else {
+            return Err(artm_core::Error::Unsupported(
+                "a pane needs a program to run; this argv is empty".to_owned(),
+            ));
+        };
+        let mut cfg = PtyConfig::new(program.clone(), cwd, size)
             // The name, not the id: it is what a user types, and it is what the
             // client compares an `attach` target against to notice that it is
             // being asked to attach to the session it is a pane of. The
@@ -549,6 +591,12 @@ impl Daemon {
             // every session's slot map hands out the same first id.
             .env_var(artm_proto::AGENT_ENV, artm_proto::agent_token(session, pane))
             .env_var("TERM", "xterm-256color");
+        for arg in rest {
+            cfg = cfg.arg(arg.clone());
+        }
+        for (k, v) in env {
+            cfg = cfg.env_var(k.clone(), v.clone());
+        }
         let handle = self.sup.spawn(&cfg)?;
         if let Some(s) = self.reg.get_mut(session)
             && let Some(p) = s.pane_mut(pane)
@@ -1204,6 +1252,192 @@ impl Daemon {
             }
         }
         out
+    }
+
+    /// Start a configured harness in a new pane of a session.
+    ///
+    /// Three things make this different from `spawn_run`, and all three are the
+    /// point. The program comes from **this daemon's** configuration rather
+    /// than from the client, because a client that could hand over an argv
+    /// would make the daemon a remote execution service. The pane gets a real
+    /// pty, because a harness is a child process and its bytes are its own.
+    /// And **focus does not move**: "into the background" is what this message
+    /// means, and the agent becomes visible through the event stream the client
+    /// is already subscribed to.
+    ///
+    /// A worktree is made unless the harness says otherwise, and a harness that
+    /// asked for one and cannot have one is **refused** rather than started in
+    /// the session's own directory. The isolation is the reason an agent can be
+    /// left alone; starting it without, and mentioning it in a note, would be
+    /// the kind of helpfulness that loses somebody's working tree.
+    fn spawn_harness(
+        &mut self,
+        client: ClientId,
+        session: SessionId,
+        harness: &str,
+        label: Option<&str>,
+        branch: Option<&str>,
+        now_ms: u64,
+    ) -> Vec<Out> {
+        if !self.allows(client, artm_proto::Features::HARNESS_SPAWN) {
+            return self.fail(
+                client,
+                ErrorCode::FeatureNotNegotiated,
+                "this connection did not negotiate HARNESS_SPAWN, so the daemon will not start \
+                 a harness for it",
+            );
+        }
+        let Some(spec) = self.cfg.config.harness.iter().find(|h| h.name == harness).cloned() else {
+            let known: Vec<&str> =
+                self.cfg.config.harness.iter().map(|h| h.name.as_str()).collect();
+            return self.fail(
+                client,
+                ErrorCode::NotFound,
+                if known.is_empty() {
+                    format!(
+                        "no harness named {harness:?}; this daemon has none configured — see \
+                         `[[harness]]` in artm-config's SPEC"
+                    )
+                } else {
+                    format!("no harness named {harness:?}; this daemon has {}", known.join(", "))
+                },
+            );
+        };
+        let Some(s) = self.reg.get(session) else {
+            return self.fail(client, ErrorCode::NotFound, format!("no session {session}"));
+        };
+        let (session_cwd, session_name, size) = (
+            s.cwd.clone(),
+            s.name.clone(),
+            s.panes.values().next().map_or(Size::new(80, 24), |p| p.grid.size()),
+        );
+
+        // The worktree first: it is the part that can fail for reasons outside
+        // artm, and a pane created before it would have to be unwound.
+        let wants_worktree = spec.worktree || branch.is_some();
+        let cwd = if wants_worktree {
+            let branch = branch.map_or_else(
+                || format!("artm/{}-{}", spec.name, self.runs.next_slot()),
+                ToOwned::to_owned,
+            );
+            match self.make_worktree(&session_cwd, &session_name, &branch) {
+                Ok(path) => path,
+                Err(e) => {
+                    return self.fail(
+                        client,
+                        ErrorCode::Refused,
+                        format!(
+                            "harness {harness:?} wants a worktree of its own and this session \
+                             cannot have one: {e}. Set `worktree = false` on the harness to run \
+                             it in {} instead.",
+                            session_cwd.display()
+                        ),
+                    );
+                }
+            }
+        } else {
+            session_cwd.clone()
+        };
+
+        let limits = self.limits();
+        let pane_cwd = cwd.clone();
+        let Some(s) = self.reg.get_mut(session) else {
+            return self.fail(client, ErrorCode::NotFound, format!("no session {session}"));
+        };
+        // A shell pane, not an agent pane: `PaneKind::Agent` means the daemon's
+        // turn loop renders into it and there is no pty. A harness has real
+        // bytes, so it is an ordinary pane with an extraordinary child.
+        let pane = s.panes.insert_with(|id| {
+            let window = s.windows.first().map_or_else(|| WindowId::from_parts(0, 1), |w| w.id);
+            Pane::new(id, window, PaneKind::Shell, size, pane_cwd, limits)
+        });
+        let mut out = self.publish(Payload::PaneCreated { pane, session }, now_ms);
+
+        let argv: Vec<std::ffi::OsString> =
+            spec.command.iter().map(std::convert::Into::into).collect();
+        let env: Vec<(String, String)> =
+            spec.env.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+        if let Err(e) = self.spawn_program(session, pane, size, &cwd, &argv, &env) {
+            if let Some(s) = self.reg.get_mut(session) {
+                s.panes.remove(pane);
+            }
+            out.extend(self.fail(
+                client,
+                ErrorCode::Internal,
+                format!("harness {harness:?} did not start: {e}"),
+            ));
+            return out;
+        }
+
+        // The run record now rather than on the harness's first report, so the
+        // agent is in the inventory the moment it exists and carries the name
+        // of the harness it came from — which an adopted pane cannot.
+        let run = self.runs.next_id();
+        let worktree =
+            if wants_worktree { None } else { self.reg.get(session).and_then(|s| s.worktree) };
+        self.runs.insert(RunRecord {
+            id: run,
+            session,
+            pane,
+            label: label.map(ToOwned::to_owned),
+            host: artm_proto::AgentHost::Pane { harness: Some(spec.name.clone()) },
+            worktree,
+            state: TaskState::Starting,
+            started_ms: now_ms,
+            state_since_ms: now_ms,
+            question: None,
+            summary: None,
+            stop_reason: None,
+            exit_code: None,
+            outcome: None,
+            control: None,
+        });
+        if let Some(s) = self.reg.get_mut(session)
+            && let Some(p) = s.pane_mut(pane)
+        {
+            p.run = Some(run);
+        }
+        out.extend(self.publish(
+            Payload::Run(RunEvent::Started {
+                run,
+                pane,
+                label: label.map(ToOwned::to_owned),
+                worktree,
+            }),
+            now_ms,
+        ));
+        // The layout changed, so every attached client needs the new geometry —
+        // but the session's focus is deliberately where it was.
+        out.extend(self.rebuilt(session, now_ms));
+        out
+    }
+
+    /// Make a worktree for an agent to work in, or say why not.
+    ///
+    /// The git backend is injected for the same reason the launcher is: this is
+    /// the one operation in the daemon that reaches for another program, and a
+    /// test must be able to drive the refusal path without a repository.
+    fn make_worktree(
+        &self,
+        repo: &std::path::Path,
+        workspace_name: &str,
+        branch: &str,
+    ) -> Result<std::path::PathBuf> {
+        let cfg = &self.cfg.config.worktree;
+        let root = cfg.root.clone().unwrap_or_else(|| self.cfg.paths.worktree_root());
+        let path = artm_worktree::worktree::worktree_path(
+            &cfg.path_template,
+            &root,
+            workspace_name,
+            branch,
+        )?;
+        // `list_worktrees` is the cheapest question that fails for every reason
+        // a worktree cannot be made here: not a repository, no git, a git too
+        // old. Asking it first means the refusal names the cause instead of
+        // being whatever `worktree add` said.
+        self.git.list_worktrees(repo)?;
+        self.git.add_worktree(repo, &path, branch, Some(&cfg.default_from))?;
+        Ok(path)
     }
 
     /// Interrupt or kill an agent that is a child in a pane.
@@ -2316,6 +2550,266 @@ pub(crate) mod tests {
 
     fn only(out: &[Out], to: ClientId) -> Vec<&DaemonMsg> {
         out.iter().filter(|o| o.to == to).map(|o| &o.msg).collect()
+    }
+
+    // ---- starting a harness ----
+
+    /// A `git` that answers however a test needs it to, so both the spawn and
+    /// the refusal are reachable without a repository anywhere near them.
+    #[derive(Debug, Default)]
+    struct ScriptedGit {
+        /// What every call answers with when it is not `Ok`.
+        refusal: Option<String>,
+        added: std::cell::RefCell<Vec<(std::path::PathBuf, String)>>,
+    }
+
+    impl ScriptedGit {
+        fn refusing(why: &str) -> Self {
+            Self { refusal: Some(why.to_owned()), added: std::cell::RefCell::default() }
+        }
+
+        fn check(&self) -> Result<()> {
+            match &self.refusal {
+                Some(why) => Err(artm_core::Error::Unsupported(why.clone())),
+                None => Ok(()),
+            }
+        }
+    }
+
+    impl artm_worktree::GitBackend for ScriptedGit {
+        fn version(&self) -> Result<String> {
+            self.check().map(|()| "git version 2.44.0".to_owned())
+        }
+
+        fn list_worktrees(
+            &self,
+            _repo: &std::path::Path,
+        ) -> Result<Vec<(std::path::PathBuf, Option<String>, String)>> {
+            self.check().map(|()| Vec::new())
+        }
+
+        fn status(&self, _worktree: &std::path::Path) -> Result<artm_worktree::worktree::Status> {
+            self.check().map(|()| artm_worktree::worktree::Status::default())
+        }
+
+        fn add_worktree(
+            &self,
+            _repo: &std::path::Path,
+            path: &std::path::Path,
+            branch: &str,
+            _from: Option<&str>,
+        ) -> Result<()> {
+            self.check()?;
+            self.added.borrow_mut().push((path.to_owned(), branch.to_owned()));
+            Ok(())
+        }
+
+        fn remove_worktree(&self, _repo: &std::path::Path, _path: &std::path::Path) -> Result<()> {
+            self.check()
+        }
+
+        fn prune(&self, _repo: &std::path::Path) -> Result<()> {
+            self.check()
+        }
+    }
+
+    fn harness_spec(name: &str, worktree: bool) -> artm_config::HarnessSpec {
+        artm_config::HarnessSpec {
+            name: name.to_owned(),
+            command: vec!["claude".to_owned(), "--resume".to_owned()],
+            worktree,
+            report: artm_config::HarnessReport::Shim,
+            ..artm_config::HarnessSpec::default()
+        }
+    }
+
+    /// A daemon with one configured harness and a `git` that says yes.
+    fn daemon_with_harness(spec: artm_config::HarnessSpec, git: ScriptedGit) -> Daemon {
+        let mut cfg = config();
+        cfg.config.harness = vec![spec];
+        let mut sup = MockSupervisor::new();
+        for _ in 0..8 {
+            sup.push_script(Script::say("$ "));
+        }
+        Daemon::with_git(cfg, Box::new(sup), Box::new(RefusingLauncher), Box::new(git), 0)
+    }
+
+    /// What "spawns them into the background" means, stated as four facts.
+    #[test]
+    fn spawning_a_harness_makes_a_pane_a_run_and_a_worktree_without_moving_focus() {
+        let mut d = daemon_with_harness(harness_spec("claude", true), ScriptedGit::default());
+        let c = join(&mut d);
+        let session = create(&mut d, c, "work");
+        let before = first_pane(&d, session);
+        watch_runs(&mut d, c);
+
+        let out = d.handle(
+            c,
+            &ClientMsg::SpawnHarness {
+                session,
+                harness: "claude".to_owned(),
+                label: Some("review".to_owned()),
+                branch: None,
+            },
+            20,
+        );
+        assert!(
+            !only(&out, c).iter().any(|m| matches!(m, DaemonMsg::Error { .. })),
+            "{:?}",
+            only(&out, c)
+        );
+
+        let agents: Vec<&RunRecord> = d.runs.iter().collect();
+        assert_eq!(agents.len(), 1, "{agents:?}");
+        let agent = agents[0];
+        assert_eq!(agent.label.as_deref(), Some("review"));
+        assert_eq!(
+            agent.host,
+            artm_proto::AgentHost::Pane { harness: Some("claude".to_owned()) },
+            "a spawned harness names itself, which an adopted pane cannot"
+        );
+        assert_ne!(agent.pane, before, "it got a pane of its own");
+
+        let s = d.reg.get(session).expect("the session");
+        assert_eq!(
+            s.focus(),
+            Some(before),
+            "and focus did not move: that is what background means"
+        );
+        assert!(
+            s.pane(agent.pane).and_then(|p| p.pty).is_some(),
+            "a harness is a child in a pty, not a rendering"
+        );
+
+        let evs = run_events(&out);
+        assert!(
+            matches!(evs.first(), Some(RunEvent::Started { .. })),
+            "the agent is announced the moment it exists: {evs:?}"
+        );
+    }
+
+    /// The isolation is the reason an agent can be left alone, so a harness
+    /// that asked for a worktree and cannot have one is refused rather than
+    /// quietly started in the directory you are working in.
+    #[test]
+    fn a_harness_that_cannot_have_its_worktree_is_refused_rather_than_started_anyway() {
+        let mut d = daemon_with_harness(
+            harness_spec("claude", true),
+            ScriptedGit::refusing("not a git repository"),
+        );
+        let c = join(&mut d);
+        let session = create(&mut d, c, "work");
+        let panes_before = d.reg.get(session).map_or(0, |s| s.panes.len());
+
+        let out = d.handle(
+            c,
+            &ClientMsg::SpawnHarness {
+                session,
+                harness: "claude".to_owned(),
+                label: None,
+                branch: None,
+            },
+            20,
+        );
+        let msgs = only(&out, c);
+        assert!(
+            matches!(
+                msgs.first(),
+                Some(DaemonMsg::Error { code: ErrorCode::Refused, text })
+                    if text.contains("not a git repository") && text.contains("worktree = false")
+            ),
+            "the refusal must name the cause and the way out: {msgs:?}"
+        );
+        assert!(d.runs.is_empty(), "and nothing was started");
+        assert_eq!(
+            d.reg.get(session).map_or(0, |s| s.panes.len()),
+            panes_before,
+            "and no pane was left behind"
+        );
+    }
+
+    /// The same harness without the worktree works where the session works.
+    #[test]
+    fn a_harness_that_wants_no_worktree_runs_in_the_sessions_own_directory() {
+        let mut d = daemon_with_harness(
+            harness_spec("here", false),
+            ScriptedGit::refusing("git must not even be asked"),
+        );
+        let c = join(&mut d);
+        let session = create(&mut d, c, "work");
+        let out = d.handle(
+            c,
+            &ClientMsg::SpawnHarness {
+                session,
+                harness: "here".to_owned(),
+                label: None,
+                branch: None,
+            },
+            20,
+        );
+        assert!(
+            !only(&out, c).iter().any(|m| matches!(m, DaemonMsg::Error { .. })),
+            "{:?}",
+            only(&out, c)
+        );
+        let agent = d.runs.iter().next().expect("one agent");
+        let cwd = d.reg.get(session).and_then(|s| s.pane(agent.pane)).map(|p| p.cwd.clone());
+        assert_eq!(cwd.as_deref(), Some(std::path::Path::new("/tmp")));
+    }
+
+    /// A branch asked for by name means a worktree even when the harness would
+    /// not have made one.
+    #[test]
+    fn naming_a_branch_asks_for_a_worktree_on_it() {
+        let git = ScriptedGit::default();
+        let mut d = daemon_with_harness(harness_spec("here", false), git);
+        let c = join(&mut d);
+        let session = create(&mut d, c, "work");
+        d.handle(
+            c,
+            &ClientMsg::SpawnHarness {
+                session,
+                harness: "here".to_owned(),
+                label: None,
+                branch: Some("fix/the-build".to_owned()),
+            },
+            20,
+        );
+        assert_eq!(d.runs.len(), 1, "it started");
+        let agent = d.runs.iter().next().expect("one agent");
+        let cwd = d
+            .reg
+            .get(session)
+            .and_then(|s| s.pane(agent.pane))
+            .map(|p| p.cwd.display().to_string())
+            .unwrap_or_default();
+        assert!(cwd.contains("fix-the-build"), "the worktree path carries the branch: {cwd}");
+    }
+
+    #[test]
+    fn an_unknown_harness_is_refused_with_the_names_this_daemon_knows() {
+        let mut d = daemon_with_harness(harness_spec("claude", false), ScriptedGit::default());
+        let c = join(&mut d);
+        let session = create(&mut d, c, "work");
+        let out = d.handle(
+            c,
+            &ClientMsg::SpawnHarness {
+                session,
+                harness: "codex".to_owned(),
+                label: None,
+                branch: None,
+            },
+            20,
+        );
+        let msgs = only(&out, c);
+        assert!(
+            matches!(
+                msgs.first(),
+                Some(DaemonMsg::Error { code: ErrorCode::NotFound, text })
+                    if text.contains("codex") && text.contains("claude")
+            ),
+            "{msgs:?}"
+        );
     }
 
     // ---- what a harness reports ----

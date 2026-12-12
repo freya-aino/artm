@@ -218,6 +218,37 @@ governs. What this daemon owes that decision:
   no turn loop: the pane has a child, and signalling it is what interrupting it
   means. Refusing would be refusing something the daemon plainly can do.
 
+### Starting a harness
+
+`ClientMsg::SpawnHarness` starts a program this daemon's configuration names, in
+a new pane of a session. What it owes:
+
+- **The program comes from `[[harness]]`, never from the client.** A client that
+  could hand over an argv would make this a remote execution service rather
+  than a multiplexer, and the trust gate on the configuration side would be
+  pointless.
+- **The pane is an ordinary pane with a pty.** `PaneKind::Agent` means the
+  daemon's turn loop renders into it and there is nothing to type into; a
+  harness is a child process whose bytes are its own.
+- **Focus does not move.** "Into the background" is what the message means, and
+  the agent becomes visible through the event stream the asking client is
+  already subscribed to — `PaneCreated`, then `RunEvent::Started`.
+- **A run record is made at spawn, not at the harness's first report**, so the
+  agent is in the inventory the moment it exists and carries the name of the
+  harness it came from. That name is what an adopted pane cannot have.
+- **A harness that asked for a worktree and cannot have one is refused.** The
+  refusal names the cause git gave and the way out (`worktree = false`). The
+  isolation is the reason an agent can be left alone, and starting one in the
+  directory you are working in while mentioning it in a note is how a working
+  tree gets lost.
+- **The worktree is attempted before the pane exists**, because it is the part
+  that fails for reasons outside artm, and a pane created first would have to be
+  unwound. A `git` that fails after the pane is spawned leaves nothing behind
+  either: the pane is removed and the failure is the client's answer.
+- The git backend is **injected**, like the launcher, because it is the one
+  thing in the daemon that reaches for another program — and both answers have
+  to be reachable in a test with no repository in sight.
+
 ## Signals and reload
 
 - `SIGHUP` reloads configuration **atomically**: a new configuration is built

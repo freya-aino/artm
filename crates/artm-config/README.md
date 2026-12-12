@@ -48,7 +48,7 @@ What a run is built from, which is what `artm-run` will read:
 
 [daemon] [ui] [defaults] [worktree] [notify] [keymap]  — unchanged by the pivot
 [[hook]]              validated and gated; see "Known gaps"
-[[harness]]           name, command, env, cwd, worktree, report — an agent
+[[harness]]           name, command, env, worktree, report — an agent
                       program the multiplexer can start; gated, because an
                       entry is an argv
 ```

@@ -23,9 +23,17 @@
 #           guess what an agent is doing (ADR-0036).
 
 # artm's own harness: one model, one context, one thread, a chat of its own.
+#
+# Note `--no-worktree` beside `worktree = true`, which is not a contradiction:
+# *somebody* has to make the worktree and they must not both do it. The
+# multiplexer makes it, because it is the thing that knows which repository the
+# project is and can refuse before anything is spawned; the harness is then
+# started in it and told not to make a second. Run `artm-agent` by hand with no
+# multiplexer and the default is the other way round -- it makes its own, since
+# nobody else will.
 [[harness]]
 name = "artm-agent"
-command = ["artm-agent"]
+command = ["artm-agent", "--no-worktree"]
 report = "native"
 # A worktree per agent is the default, and this is the reason it is: an agent
 # editing the tree you are working in is the failure this product exists to

@@ -62,10 +62,16 @@ multiplexer spawns into a pane of its own:
 ```toml
 [[harness]]
 name = "artm-agent"
-command = ["artm-agent"]
+command = ["artm-agent", "--no-worktree"]
 report = "native"
 worktree = true
 ```
+
+`--no-worktree` beside `worktree = true` is not a contradiction: somebody has
+to make the worktree and they must not both do it. Inside artm the multiplexer
+makes it, because it is the thing that knows which repository the project is
+and can refuse before anything is spawned, and the harness is started in it.
+Run by hand, the harness makes its own, since nobody else will.
 
 `report = "native"` means it speaks artm's agent vocabulary itself: it tells the
 daemon when it starts working, when it needs a person and when it is done, and

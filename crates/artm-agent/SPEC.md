@@ -109,6 +109,13 @@ byte at a time. The multiplexer's view of a pane is where live bytes are, and a
   working in is the failure this product exists to avoid. `--no-worktree` is
   how a user says they meant it; a repository that cannot provide one is a
   refusal naming the cause and that flag.
+- **Exactly one thing makes that worktree.** Started by hand, this process
+  does, because nobody else will. Started by the multiplexer, the multiplexer
+  does — it is the thing that knows which repository a project is and can
+  refuse before anything is spawned — and the configured command then carries
+  `--no-worktree`, which is why the shipped `[[harness]]` entry has it beside
+  `worktree = true`. Both making one is two worktrees for one agent, and the
+  second would be branched off the first.
 - **Everything fallible happens before the terminal is claimed**: the
   configuration, the credential, the worktree, the sandbox plan. A harness that
   cannot start says so on an ordinary terminal, rather than flashing an

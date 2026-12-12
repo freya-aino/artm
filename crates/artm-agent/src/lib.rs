@@ -30,6 +30,8 @@
 //! ## What is here
 //!
 //! - [`chat`] — the transcript: entries, elision, wrapping. Pure.
+//! - [`composer`] — the line you type into. Pure, and the one place that does
+//!   arithmetic on byte offsets.
 //! - [`report`] — telling a multiplexer what this agent is doing, when there is
 //!   one to tell.
 //! - [`driver`] — the loop: a task that owns the run, the provider and the
@@ -47,9 +49,13 @@
 //! say that is to say it.
 
 pub mod chat;
+pub mod composer;
 pub mod driver;
 pub mod report;
+pub mod screen;
 
 pub use chat::{Chat, Entry};
+pub use composer::Composer;
 pub use driver::{Control, Harness, Update};
 pub use report::Reporter;
+pub use screen::{Action, Ui};

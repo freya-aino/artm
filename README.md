@@ -15,7 +15,7 @@ called `ask_user`; when it says a command failed, it is because artm read the
 exit status out of band. There is no screen-scraping and no heuristic anywhere
 in the tree.
 
-Linux, Rust, 15 crates, 1,355 tests.
+Linux, Rust, 16 crates, 1,402 tests.
 
 > **Status: it runs, you can attach to it, and it has never called a model.**
 > `artmd` serves clients, owns PTYs and streams frames; `artm` talks to it; and
@@ -184,12 +184,13 @@ is a `grep -c '#[test]'`.
 | [artm-sandbox](crates/artm-sandbox/README.md) | The bubblewrap profile, its rails and its argv | 59 |
 | [artm-term](crates/artm-term/README.md) | The local terminal: TTY, compositor, input, the clipboard | 90 |
 | [artm-provider](crates/artm-provider/README.md) | The model call, SSE, interpretation, cost, the probe | 151 |
-| `artm-run` | The turn loop, the floor queue, the ceilings | 84 |
+| `artm-run` | The turn loop, the floor queue, the ceilings | 90 |
+| [artm-agent](crates/artm-agent/README.md) | The harness: one agent, one context, one chat | 41 |
 | [artm](crates/artm/README.md) | The client: CLI, protocol, the sidebar and the view, the attach loop, the selection | 305 |
 | [artmd](crates/artmd/README.md) | The daemon: the loop that uses all of it | 115 |
 | [artm-tests](crates/artm-tests/README.md) | Cross-crate vocabulary tests | 5 |
 
-**1,355 tests pass and none fail**, with 23 more `#[ignore]`d because they fork
+**1,402 tests pass and none fail**, with 23 more `#[ignore]`d because they fork
 a real `bash`, a real `bwrap`, or reach the real Anthropic API.
 
 Fourteen of `artmd`'s are **end to end over a real unix socket**, driving the

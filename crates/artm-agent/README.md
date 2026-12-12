@@ -1,0 +1,84 @@
+# artm-agent
+
+One agent, one context, one chat: the harness artm starts and a multiplexer
+herds.
+
+**Current state: built, and no turn has ever reached a model.** The chat, the
+composer, the loop and the state reporting are implemented and covered; the
+live path is assembled from pieces that are each tested elsewhere and has never
+been watched working. The rules are in [SPEC.md](SPEC.md), including ADR-0038
+and what it cost.
+
+```
+$ artm-agent "the doc build is failing on main, have a look"
+```
+
+```
+~ worktree ~/.local/share/artm/wt/artm/artm-fix-1 on artm/fix-1
+~ sandbox: bwrap
+
+» the doc build is failing on main, have a look
+
+· Reproducing the failure first.
+
+$ cargo doc --workspace --no-deps
+  (failed)
+    [exit 101 after 3s]
+    error: unresolved link to `Workbench::shell_size`
+    … 4 lines elided
+    error: could not document `artm`
+
+· Two stale intra-doc links, left over from the pane rework. Fixing both.
+
+$ cargo doc --workspace --no-deps
+    [exit 0 after 12s]
+
+? Green. Shall I commit this as "Point the doc links at items a reader can
+  reach"?
+» yes, and push it
+◐ awaiting_input · $0.0412
+```
+
+## What is here
+
+| Module | What it is | Tests |
+|---|---|---|
+| `chat` | The transcript: entries, elision, wrapping, sanitising | 10 |
+| `composer` | The line you type into, and the only byte arithmetic in the crate | 8 |
+| `driver` | The loop: a task owning the run, the provider and the shell, and two channels | 9 |
+| `screen` | The chat, the composer and a status row, composed with `artm-term` | 10 |
+| `report` | Telling a multiplexer what this agent is doing, when there is one | 4 |
+| `main.rs` | The terminal and the assembly, and nothing else | — |
+
+**41 tests, all passing.** Nine of them drive whole conversations — prose, a
+command, a question, an answer, an end — with `artm_provider::ReplayProvider` on
+one side and a stub shell on the other: no pty, no network, no money.
+
+## Inside artm, and outside it
+
+Outside, it is a program in your terminal. Inside, it is a `[[harness]]` the
+multiplexer spawns into a pane of its own:
+
+```toml
+[[harness]]
+name = "artm-agent"
+command = ["artm-agent"]
+report = "native"
+worktree = true
+```
+
+`report = "native"` means it speaks artm's agent vocabulary itself: it tells the
+daemon when it starts working, when it needs a person and when it is done, and
+the multiplexer floats a waiting agent to the top of its tree. A harness
+somebody else wrote does the same thing with three lines of shell calling `artm
+agent waiting` — see [docs/integrations](../../docs/integrations/README.md) —
+which is the point: artm's own agent goes through the same door.
+
+## What has never run
+
+The live path, end to end: this workspace's rules forbid running a program that
+claims a terminal from the session an agent is working in (`AGENT.md`, rule 5),
+and the machine it was built on has no API key. What *is* exercised by hand is
+every refusal before the terminal is claimed — a missing credential, a directory
+that is not a repository, a pipe where a terminal should be — because each of
+those is a sentence somebody has to be able to act on.

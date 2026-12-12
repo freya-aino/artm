@@ -35,22 +35,30 @@ your runs outlive.
 ## Architecture
 
 ```
-artm (client)  ──unix socket──  artmd (daemon)  ──pty──  bash (the run's shell)
-    │                                │                        │
- artm-term                     artm-session, artm-grid    artm-shell
-    │                          artm-run ─┬─ artm-provider ──→ model API
-    │                                    ├─ artm-sandbox
-    │                                    ├─ artm-worktree
-    │                                    └─ artm-shell ── artm-pty
-    └────────── artm-proto ──────────┘
-                     │
-            artm-core, artm-config
+artm (client) ──socket── artmd (daemon) ──pty── artm-agent (one harness)
+    │                        │                        │  ──pty── bash, sandboxed
+ artm-term            artm-session, artm-grid         artm-run ─┬─ artm-provider ─→ model
+    │                                                           ├─ artm-sandbox
+    │                                                           ├─ artm-worktree
+    └──────── artm-proto ────────┬──────────────────────────────┴─ artm-shell ── artm-pty
+                                 │
+                        artm-core, artm-config
 ```
 
-Two processes. The daemon owns every pty, runs terminal emulation, holds session
-and run state, calls the model provider, and serves clients. The client owns the
-user's terminal and nothing else. **Sessions survive client exit** — that is the
-reason for the split.
+Three processes, and the third is new. The daemon owns every pty, runs terminal
+emulation, holds session and run state and serves clients; the client owns the
+user's terminal and nothing else; and **a harness is a process per agent** —
+`artm-agent` holds one model, one conversation, one worktree and one sandbox,
+and shows a chat rather than a shell
+([ADR-0038](crates/artm-agent/SPEC.md#adr-0038--the-harness-is-a-process-and-its-interface-is-a-chat)).
+**Sessions survive client exit** — that is the reason for the first split; an
+agent that can be reasoned about, killed and reported on its own is the reason
+for the second.
+
+> The daemon still contains a turn loop of its own, from before the harness was
+> a process: `SpawnRun`, `launch.rs` and the `Control`/`Update` channels. It is
+> on its way out, and nothing new is being built on it — the client refuses to
+> type into a run it drives, because such a run's pane has no pty at all.
 
 | Crate | Role | Spec |
 |---|---|---|
@@ -64,18 +72,22 @@ reason for the split.
 | `artm-shell` | The bash turn harness: framing, capture, leases, budget | [SPEC](crates/artm-shell/SPEC.md) |
 | `artm-provider` | Model providers: the call that returns a turn decision | *owed* |
 | `artm-run` | The turn loop that joins provider, shell, sandbox, worktree | *owed* |
+| `artm-agent` | The harness binary: one agent, one context, one chat | [SPEC](crates/artm-agent/SPEC.md) |
 | `artm-sandbox` | Bubblewrap isolation around a run and its commands | [SPEC](crates/artm-sandbox/SPEC.md) |
 | `artm-term` | Client terminal: raw mode, input, compositing, ANSI | [SPEC](crates/artm-term/SPEC.md) |
 | `artmd` | The daemon binary | [SPEC](crates/artmd/SPEC.md) |
 | `artm` | The client binary and CLI | [SPEC](crates/artm/SPEC.md) |
 | `artm-tests` | Cross-crate integration tests; no public API | *owed* |
 
-Three of the fifteen crates fall short of this project's own documentation
+Two of the sixteen crates fall short of this project's own documentation
 convention, which is listed as a gate below rather than tolerated quietly.
-`artm-provider` and `artm-run` carry **neither document** and are each a single
-`//! placeholder` line; `artm-tests` carries a `README.md` but no `SPEC.md`.
-`artm-shell` and `artm-sandbox` were in that list until their own passes landed
-and are now the two best-specified crates in the tree.
+`artm-run` carries **neither document**, and three ADRs are cited from its
+source (0027, 0028, 0029) that exist nowhere; `artm-tests` carries a `README.md`
+but no `SPEC.md`. `artm-provider`, `artm-shell` and `artm-sandbox` were in that
+list until their own passes landed. The sentence above about placeholder modules
+is also stale twice over: `artm-provider` and `artm-run` are both implemented,
+and `artm-run`'s turn loop grew its first tests when `artm-agent` needed a turn
+to report what it had done.
 
 ## Cross-cutting rules
 
@@ -386,6 +398,7 @@ the code, and **0001–0003 and 0008 are permanently unassigned** (see
 | 0035 | Split `artm-agent` into five crates | [below](#adr-0035--split-artm-agent-into-five-crates) |
 | 0036 | A harness reports its own state; artm never infers one | [artm-proto](crates/artm-proto/SPEC.md#adr-0036--a-harness-reports-its-own-state-artm-never-infers-one) |
 | 0037 | One sidebar tree, and the centre is not a shell | [artm](crates/artm/SPEC.md#adr-0037--one-sidebar-tree-and-the-centre-is-not-a-shell) |
+| 0038 | The harness is a process, and its interface is a chat | [artm-agent](crates/artm-agent/SPEC.md#adr-0038--the-harness-is-a-process-and-its-interface-is-a-chat) |
 
 The six decisions below were made in commits `3a0867a` and `e4b8176` and lived
 only in those commit messages and a `Cargo.toml` comment until this pass.

@@ -26,7 +26,7 @@
 
 use std::time::Instant;
 
-use artm_core::{Result, TaskState};
+use artm_core::TaskState;
 use artm_provider::Provider;
 use artm_run::{Run, Shape, ShellSide, Step, TurnReport};
 use tokio::sync::mpsc;
@@ -297,16 +297,20 @@ pub fn conversation(
     )
 }
 
-/// Build a run from a loaded configuration.
+/// Build a run from settings somebody has already resolved.
+///
+/// The settings are passed in rather than built here because the assembly
+/// needs them first — `plan_shell` is written from the same `RunSettings` —
+/// and two derivations of one configuration are two things that can drift.
+#[must_use]
 pub fn run_for(
     id: artm_core::RunId,
-    cfg: &artm_config::Config,
+    settings: artm_run::RunSettings,
     task: &str,
     shape: Shape,
-) -> Result<Run> {
-    let settings = artm_run::RunSettings::from_config(cfg);
+) -> Run {
     let budget = settings.budget;
-    Ok(Run::new(id, settings, conversation(task, shape, budget), Instant::now()))
+    Run::new(id, settings, conversation(task, shape, budget), Instant::now())
 }
 
 #[cfg(test)]
@@ -348,7 +352,7 @@ mod tests {
             })
         }
 
-        fn interrupt(&mut self, ceiling: InterruptLevel) -> Result<()> {
+        fn interrupt(&mut self, ceiling: InterruptLevel) -> artm_core::Result<()> {
             self.interrupts.borrow_mut().push(ceiling);
             Ok(())
         }
@@ -405,8 +409,8 @@ mod tests {
         local.block_on(&rt, async move {
             let cfg = artm_config::Config::default();
             let shape = Shape::default();
-            let run = run_for(artm_core::RunId::from_parts(1, 1), &cfg, "fix the build", shape)
-                .expect("a run");
+            let settings = artm_run::RunSettings::from_config(&cfg);
+            let run = run_for(artm_core::RunId::from_parts(1, 1), settings, "fix the build", shape);
             let provider = ReplayProvider::new(Model::Opus55, script);
             let shell = StubShell { output: "ok".to_owned(), ..StubShell::default() };
 

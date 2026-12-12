@@ -57,7 +57,12 @@ pub fn resolve(source: &CredentialSource) -> Result<Credential> {
         CredentialSource::Env { var } => {
             let value = std::env::var(var).map_err(|_| {
                 Error::Config(format!(
-                    "the provider credential is {described}, which is not set in the daemon's \
+                    // "this process" rather than "the daemon": the daemon is no
+                    // longer the only thing that resolves a credential —
+                    // `artm-agent` does it in its own process, and a message
+                    // naming the wrong process sends somebody to look in the
+                    // wrong environment.
+                    "the provider credential is {described}, which is not set in this process's \
                      environment"
                 ))
             })?;

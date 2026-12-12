@@ -11,7 +11,7 @@
 use std::io::Write;
 
 use artm_core::{Pos, Result, Size};
-use artm_grid::{Attrs, Cell, Color, CursorShape, Underline};
+use artm_grid::{Attrs, Cell, Color, CursorShape, ModeFlags, Underline};
 
 use crate::render::{RenderBackend, RenderOp, TermCaps};
 
@@ -39,6 +39,9 @@ pub struct AnsiBackend<W: Write> {
     pen: Pen,
     cursor: Pos,
     in_frame: bool,
+    /// The input-reporting modes this terminal has been *told*, so
+    /// [`Self::set_input_modes`] can write only the difference.
+    input_modes: ModeFlags,
 }
 
 impl<W: Write> AnsiBackend<W> {
@@ -52,20 +55,65 @@ impl<W: Write> AnsiBackend<W> {
             pen: Pen::default(),
             cursor: Pos::new(0, 0),
             in_frame: false,
+            input_modes: ModeFlags::empty(),
         }
     }
 
     /// Sequences to put the terminal into the state a client needs.
+    ///
+    /// **Mouse tracking is deliberately not among them.** It used to be: a
+    /// client enabled drag tracking here on every attach and then threw every
+    /// drag away, which took the mouse off the user — a terminal whose drags go
+    /// to an application stops making its own selection, so select-and-copy
+    /// quietly stopped working in exchange for nothing. Tracking is turned on
+    /// by [`Self::set_input_modes`] while something actually wants it, and is
+    /// off the rest of the time, which is most of the time at a shell prompt.
     #[must_use]
     pub fn enter_sequences(&self) -> Vec<u8> {
         let mut v = Vec::new();
         v.extend_from_slice(b"\x1b[?1049h"); // alternate screen
         v.extend_from_slice(b"\x1b[?2004h"); // bracketed paste
         v.extend_from_slice(b"\x1b[?1004h"); // focus reporting
-        if self.caps.mouse {
-            v.extend_from_slice(b"\x1b[?1002h\x1b[?1006h");
-        }
         v.extend_from_slice(b"\x1b[2J\x1b[H");
+        v
+    }
+
+    /// The bytes that move this terminal from `have` to `want`.
+    ///
+    /// Only the four modes a client has any business re-emitting: the three
+    /// mouse trackings and the SGR encoding they are reported in. Bracketed
+    /// paste and focus events are artm's own — the decoder consumes both and
+    /// re-wraps a paste for the pane — so a child turning them off must not
+    /// turn them off on the real terminal.
+    ///
+    /// SGR goes on before tracking and off after it, because a report arriving
+    /// in the old encoding while the new one is expected is a report that
+    /// decodes to the wrong cell.
+    #[must_use]
+    pub fn mode_sequences(want: ModeFlags, have: ModeFlags) -> Vec<u8> {
+        const TRACKING: [(ModeFlags, &str); 3] = [
+            (ModeFlags::MOUSE_CLICK, "1000"),
+            (ModeFlags::MOUSE_DRAG, "1002"),
+            (ModeFlags::MOUSE_MOTION, "1003"),
+        ];
+        let mut v = Vec::new();
+        if want.contains(ModeFlags::MOUSE_SGR) && !have.contains(ModeFlags::MOUSE_SGR) {
+            v.extend_from_slice(b"\x1b[?1006h");
+        }
+        for (flag, code) in TRACKING {
+            match (want.contains(flag), have.contains(flag)) {
+                (true, false) => {
+                    let _ = write!(v, "\x1b[?{code}h");
+                }
+                (false, true) => {
+                    let _ = write!(v, "\x1b[?{code}l");
+                }
+                _ => {}
+            }
+        }
+        if !want.contains(ModeFlags::MOUSE_SGR) && have.contains(ModeFlags::MOUSE_SGR) {
+            v.extend_from_slice(b"\x1b[?1006l");
+        }
         v
     }
 
@@ -214,6 +262,33 @@ impl<W: Write + std::fmt::Debug> RenderBackend for AnsiBackend<W> {
         self.invalidate();
     }
 
+    fn set_input_modes(&mut self, modes: ModeFlags) -> Result<()> {
+        let seq = Self::mode_sequences(modes, self.input_modes);
+        self.input_modes = modes;
+        if seq.is_empty() {
+            return Ok(());
+        }
+        // Straight out, not into the frame buffer: this is input plumbing
+        // rather than part of the picture, and a frame may not be presented
+        // for a while on an idle pane.
+        self.out.write_all(&seq).map_err(artm_core::Error::Io)?;
+        self.out.flush().map_err(artm_core::Error::Io)
+    }
+
+    fn set_clipboard(&mut self, text: &str) -> Result<crate::clipboard::Copied> {
+        let verdict = crate::clipboard::verdict(text);
+        // `osc52` refuses the same payloads `verdict` calls `TooLarge`, so the
+        // two cannot disagree about what was written.
+        if let Some(seq) = crate::clipboard::osc52(text) {
+            // Straight out rather than into the frame buffer: this is not part
+            // of the picture, and a pane with nothing happening in it may not
+            // present a frame for seconds.
+            self.out.write_all(&seq).map_err(artm_core::Error::Io)?;
+            self.out.flush().map_err(artm_core::Error::Io)?;
+        }
+        Ok(verdict)
+    }
+
     fn begin_frame(&mut self) -> Result<()> {
         self.buf.clear();
         self.in_frame = true;
@@ -310,6 +385,87 @@ mod tests {
     // here rather than at module scope, where it would be an unused import in
     // every non-test build.
     use artm_grid::{CellText, Run};
+
+    // ------------------------------------------------ input reporting modes
+
+    /// The property that lets the client call this every frame: an unchanged
+    /// mode set is no bytes at all.
+    #[test]
+    fn asking_for_the_modes_the_terminal_already_has_writes_nothing() {
+        let m = ModeFlags::MOUSE_DRAG | ModeFlags::MOUSE_SGR;
+        assert!(AnsiBackend::<Vec<u8>>::mode_sequences(m, m).is_empty());
+        assert!(
+            AnsiBackend::<Vec<u8>>::mode_sequences(ModeFlags::empty(), ModeFlags::empty())
+                .is_empty()
+        );
+    }
+
+    /// SGR goes on before tracking and off after it: a report arriving in the
+    /// old encoding while the new one is expected decodes to the wrong cell.
+    #[test]
+    fn the_sgr_encoding_is_turned_on_first_and_off_last() {
+        let on = AnsiBackend::<Vec<u8>>::mode_sequences(
+            ModeFlags::MOUSE_DRAG | ModeFlags::MOUSE_SGR,
+            ModeFlags::empty(),
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&on),
+            "\x1b[?1006h\x1b[?1002h",
+            "encoding, then tracking"
+        );
+
+        let off = AnsiBackend::<Vec<u8>>::mode_sequences(
+            ModeFlags::empty(),
+            ModeFlags::MOUSE_DRAG | ModeFlags::MOUSE_SGR,
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&off),
+            "\x1b[?1002l\x1b[?1006l",
+            "tracking, then encoding"
+        );
+    }
+
+    /// Each tracking mode is its own DECSET, and only the difference is sent.
+    #[test]
+    fn only_the_tracking_modes_that_changed_are_written() {
+        let seq = AnsiBackend::<Vec<u8>>::mode_sequences(
+            ModeFlags::MOUSE_CLICK | ModeFlags::MOUSE_MOTION,
+            ModeFlags::MOUSE_CLICK | ModeFlags::MOUSE_DRAG,
+        );
+        let text = String::from_utf8_lossy(&seq).into_owned();
+        assert!(text.contains("\x1b[?1003h"), "motion goes on: {text:?}");
+        assert!(text.contains("\x1b[?1002l"), "drag goes off: {text:?}");
+        assert!(!text.contains("1000"), "click was already on: {text:?}");
+    }
+
+    /// artm owns bracketed paste and focus reporting: its own decoder consumes
+    /// both and re-wraps a paste for the pane, so a child turning them off must
+    /// not turn them off on the real terminal.
+    #[test]
+    fn a_child_cannot_turn_off_the_modes_the_client_owns() {
+        let seq = AnsiBackend::<Vec<u8>>::mode_sequences(
+            ModeFlags::empty(),
+            ModeFlags::BRACKETED_PASTE | ModeFlags::FOCUS_EVENT | ModeFlags::ALT_SCREEN,
+        );
+        assert!(seq.is_empty(), "{:?}", String::from_utf8_lossy(&seq));
+    }
+
+    /// Mouse tracking is not in the enter sequences, and that is the point of
+    /// this whole mechanism: a client that grabs the mouse at attach takes
+    /// select-and-copy away from the user for as long as it is attached.
+    #[test]
+    fn entering_does_not_claim_the_mouse() {
+        let b = AnsiBackend::new(
+            Vec::new(),
+            Size::new(80, 24),
+            TermCaps { mouse: true, ..TermCaps::minimal() },
+        );
+        let enter = String::from_utf8_lossy(&b.enter_sequences()).into_owned();
+        for code in ["1000", "1002", "1003", "1006"] {
+            assert!(!enter.contains(code), "the mouse is not claimed at attach: {enter:?}");
+        }
+        assert!(enter.contains("\x1b[?1049h"), "the alternate screen still is");
+    }
 
     fn cell(c: char) -> Cell {
         Cell { text: CellText::from_char(c), ..Cell::BLANK }

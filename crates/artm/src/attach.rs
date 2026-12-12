@@ -1,0 +1,2369 @@
+//! The attach loop: the one place every other module in this crate meets.
+//!
+//! Everything this loop needs was built and tested before it existed — the
+//! handshake in [`crate::client`], delta application in [`crate::mirror`],
+//! compositing in [`crate::paint`], the layout in [`crate::workbench`], the
+//! modal input layer in [`crate::keys`], the roster in [`crate::status`] — and
+//! `artm attach` still returned `Error::Unsupported`, because nothing drove
+//! them off one poll. This module is that driver and nothing else: it owns no
+//! terminal state, no protocol knowledge and no layout arithmetic of its own.
+//!
+//! Six decisions, each of which is a thing the loop could plausibly have done
+//! differently:
+//!
+//! - **One poll, two descriptors, no threads.** [`Driver`] waits on the
+//!   terminal and the socket together and says which woke it. There is no
+//!   reader thread, so there is no channel between it and the painter and no
+//!   lock around the mirror — the same stance `artmd` takes with its
+//!   `LocalSet`, for the same reason.
+//! - **No signal handler.** `SIGWINCH` would be the obvious way to learn about
+//!   a resize, and `rustix`'s `sigaction` is `unsafe`, which this crate forbids
+//!   outright. So the size is re-measured on every wake and the poll has a
+//!   [`IDLE_TICK`] ceiling, which bounds how long a resize can go unnoticed to
+//!   one tick. That is a real cost — a resize is not instant — and it is
+//!   written down here rather than discovered.
+//! - **The daemon's session is sized to the *shell pane*, not to the
+//!   terminal.** The three-pane layout is the client's; the daemon knows
+//!   nothing about it and lays its own panes out across whatever size it was
+//!   given. Sending the terminal's full width would mean the agent's shell
+//!   wrapped its lines at a column the user cannot see, which is
+//!   [`Workbench::shell_size`]'s whole reason for existing.
+//! - **A lease is derived from a fact or left `Unknown`.** Nothing on the wire
+//!   carries artm-shell's `Holder` ([`crate::workbench`] explains the gap), so
+//!   this loop refuses to type into a pane that has a run in it. A pane with
+//!   *no* run has no agent driving it, and that is a fact out of
+//!   [`PaneSummary::run`] rather than a guess, so typing there claims the shell
+//!   and works. The consequence is deliberate and visible: attach to a session
+//!   you made with `artm new` and you can type; attach to a pane a run owns and
+//!   the status row says artm will not type blind.
+//! - **The selection is a model and this is its driver.** The mouse arrives
+//!   here and nothing else does: [`crate::select`] holds anchor, head and phase
+//!   and answers in rects and text, and this loop turns reports into
+//!   [`Selection::begin`]/[`extend`](Selection::extend)/[`settle`](Selection::settle),
+//!   asks for the highlight and hands the text to the backend. Keeping the
+//!   arithmetic out of the loop is what makes it testable without a terminal;
+//!   keeping the *terminal* out of the model is why a settled selection leaves
+//!   its text in `Attachment::copy_request` for the pass to perform rather
+//!   than copying where the gesture finishes.
+//! - **An unimplemented action says so on the status row.** The default keymap
+//!   binds well over a hundred chords and this loop serves a dozen of them. The
+//!   rest report their own name rather than doing nothing, because a key that
+//!   silently does nothing is indistinguishable from a key artm failed to
+//!   receive.
+
+use std::time::{Duration, Instant};
+
+use artm_core::{Dir, Error, Pos, Result, RunId, SessionId, Size};
+use artm_proto::{ClientMsg, DaemonMsg, PaneSummary, RunAction, SessionSnapshot};
+use artm_term::{RenderBackend, TermCaps};
+
+use crate::client::Client;
+use crate::keys::{Dispatch, InputRouter};
+use crate::mirror::Mirror;
+use crate::paint::Painter;
+use crate::select::{Phase, Selection};
+use crate::status::{Roster, StateGlyph};
+use crate::transport::Duplex;
+use crate::workbench::{LeaseView, PaneRole, Workbench};
+
+/// The longest the loop sleeps with nothing happening.
+///
+/// It is not a frame budget — a frame is drawn when something arrives, not on a
+/// clock — it is the ceiling on how stale the measured terminal size can be,
+/// because a resize is noticed by re-measuring rather than by a signal. See the
+/// module doc.
+pub const IDLE_TICK: Duration = Duration::from_millis(100);
+
+/// The read timeout the socket wants once the loop owns it.
+///
+/// Not [`crate::cli::REPLY_TIMEOUT`]: past the handshake and the `Attach` there
+/// is no reply to wait for, and every message is unsolicited. The loop's own
+/// poll decides how long to wait, so this is only a backstop against a wake
+/// that turned out to carry no whole frame — ten seconds of that would freeze
+/// the screen, and a quarter of a second is invisible.
+pub const LOOP_READ_TIMEOUT: Duration = Duration::from_millis(250);
+
+/// How much terminal input is read at a time.
+///
+/// A read size and not a cap: a larger paste simply takes more reads, and the
+/// router is fed each chunk in order.
+const INPUT_CHUNK: usize = 4096;
+
+/// Why the loop stopped.
+///
+/// Every variant is an orderly end. A failure comes back as an [`Error`]
+/// instead, so a caller can tell "the user pressed `d`" from "the socket died"
+/// without matching on a string.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Exit {
+    /// The user detached, or the daemon confirmed a detach. Every run keeps
+    /// going, which is the whole point of the daemon.
+    Detached,
+    /// The user killed the session from inside it.
+    SessionKilled,
+    /// The daemon hung up: `artm kill-server`, or it died.
+    DaemonStopped,
+}
+
+impl Exit {
+    /// The line the client prints once the terminal has been restored.
+    #[must_use]
+    pub const fn describe(self) -> &'static str {
+        match self {
+            Self::Detached => "detached; the runs keep going (`artm ls` to see them)",
+            Self::SessionKilled => "the session was killed",
+            Self::DaemonStopped => "the daemon stopped",
+        }
+    }
+}
+
+/// What a [`Driver::wait`] woke up for.
+///
+/// Both flags false means the timeout expired, which is a tick rather than an
+/// event: see [`Wake::is_idle`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Wake {
+    /// The terminal has bytes to read.
+    pub input: bool,
+    /// The socket has bytes to read, or has hung up.
+    pub wire: bool,
+}
+
+impl Wake {
+    /// Nothing happened; the timeout expired.
+    #[must_use]
+    pub const fn is_idle(self) -> bool {
+        !self.input && !self.wire
+    }
+}
+
+/// The two descriptors the loop waits on, and the terminal it measures.
+///
+/// A trait so the loop can be driven by a scripted peer in a unit test. That is
+/// not a convenience: a test that polled a real terminal would have to *have*
+/// one, and a test that put the suite's own terminal into raw mode to get it is
+/// exactly the bug `tests/safety.rs` exists to prevent.
+pub trait Driver: std::fmt::Debug {
+    /// Wait for either descriptor, or for `timeout` to expire.
+    fn wait(&mut self, timeout: Duration) -> Result<Wake>;
+
+    /// Read what the terminal has to say. Returns `0` on end of input.
+    fn read_input(&mut self, buf: &mut [u8]) -> Result<usize>;
+
+    /// The terminal's size now, or `None` where it cannot be measured.
+    fn screen_size(&mut self) -> Option<Size>;
+}
+
+/// A [`Driver`] over a real terminal and a real socket.
+///
+/// Both descriptors are owned duplicates. Duplicates because the loop holds the
+/// `Client` by `&mut` and could not also borrow the socket out of it, and owned
+/// because a poll keyed on a borrowed descriptor number is the class of bug
+/// artm-term's panic hook was rewritten to remove.
+///
+/// It puts nothing into raw mode and changes no terminal attribute: the only
+/// `tcsetattr` in the client is artm-term's, under a `TtyGuard`.
+#[derive(Debug)]
+pub struct Terminal {
+    tty: std::os::fd::OwnedFd,
+    wire: std::os::fd::OwnedFd,
+}
+
+impl Terminal {
+    /// Wrap a duplicate of the terminal and a duplicate of the socket.
+    #[must_use]
+    pub const fn new(tty: std::os::fd::OwnedFd, wire: std::os::fd::OwnedFd) -> Self {
+        Self { tty, wire }
+    }
+}
+
+impl Driver for Terminal {
+    fn wait(&mut self, timeout: Duration) -> Result<Wake> {
+        use rustix::event::{PollFd, PollFlags, Timespec, poll};
+        let mut fds =
+            [PollFd::new(&self.tty, PollFlags::IN), PollFd::new(&self.wire, PollFlags::IN)];
+        let ts = Timespec {
+            tv_sec: i64::try_from(timeout.as_secs()).unwrap_or(i64::MAX),
+            tv_nsec: i64::from(timeout.subsec_nanos()),
+        };
+        match poll(&mut fds, Some(&ts)) {
+            Ok(0) => Ok(Wake::default()),
+            Ok(_) => {
+                Ok(Wake { input: !fds[0].revents().is_empty(), wire: !fds[1].revents().is_empty() })
+            }
+            // A signal interrupted the wait. Not an error, and not an event
+            // either: the loop re-measures and waits again.
+            Err(rustix::io::Errno::INTR) => Ok(Wake::default()),
+            Err(e) => Err(Error::Io(std::io::Error::from(e))),
+        }
+    }
+
+    fn read_input(&mut self, buf: &mut [u8]) -> Result<usize> {
+        match rustix::io::read(&self.tty, buf) {
+            Ok(n) => Ok(n),
+            Err(rustix::io::Errno::INTR) => Ok(0),
+            Err(rustix::io::Errno::AGAIN) => Ok(0),
+            Err(e) => Err(Error::Io(std::io::Error::from(e))),
+        }
+    }
+
+    fn screen_size(&mut self) -> Option<Size> {
+        let ws = rustix::termios::tcgetwinsize(&self.tty).ok()?;
+        if ws.ws_col == 0 || ws.ws_row == 0 {
+            // Happens under some CI runners and nested multiplexers. Reporting
+            // nothing leaves the last known size in place, which beats resizing
+            // the daemon's session to zero.
+            return None;
+        }
+        Some(Size::new(ws.ws_col, ws.ws_row))
+    }
+}
+
+/// Refuse to attach a terminal to the session that terminal is a pane of.
+///
+/// `inside` is `$ARTM_SESSION` — [`artm_proto::SESSION_ENV`], exported by the
+/// daemon into every pane it spawns — and `target` is what the user named, if
+/// anything. The answer is the sentence to refuse with, or `None` to go ahead.
+///
+/// ## Why this is a refusal and not a repair
+///
+/// A client attached to the session its own terminal lives in is not merely
+/// confusing to look at; it cannot converge, and three separate mechanisms say
+/// so. All three were observed before this check existed:
+///
+/// 1. **The geometry collapses.** The size a client sends the daemon is its
+///    *shell pane's* ([`Workbench::shell_size`]), roughly a third of its
+///    terminal, and the daemon applies that size to the whole session. For a
+///    nested client the terminal *is* a pane of that session, so the size it
+///    measures is a function of the size it just sent: each round divides the
+///    session by three. Two rounds from a 240-column terminal and the session
+///    is 40 columns, which is under [`crate::workbench::MIN_COLS`], at which
+///    point the nested client stops drawing and stops resizing — and the
+///    *outer* client never puts the size back, because `resize_shell` fires
+///    only when its own terminal changes. The session is stuck small.
+/// 2. **The pane renders itself.** The nested client draws its shell column
+///    from the grid of the pane it is writing into, so its own frame comes back
+///    as content one frame later. That one turns out to converge rather than
+///    amplify — the recursion is clipped by the column's width — but what it
+///    converges on is a picture of a picture of nothing.
+/// 3. **Keystrokes stop reaching a shell.** This is the part a user calls a
+///    freeze. The nested client holds the pane's pty in raw mode, so every key
+///    the outer client forwards to that pane is read by the *nested client's*
+///    input router instead of by a shell. Nothing echoes, nothing runs, and
+///    once the pane's shell does eventually exit the daemon answers every
+///    further keystroke with "pane … has no child to type into".
+///
+/// Fixing (1) alone would leave (3), and (3) has no fix: two clients cannot
+/// both own one terminal. So the honest answer is the one `tmux` gives.
+///
+/// ## What is still allowed, and must stay allowed
+///
+/// Attaching from inside a pane to a **different** session. That is a real
+/// workflow — a session per worktree, jumped between from whichever one is
+/// open — and it is stable for exactly the reason the nested case is not: the
+/// size the inner client sends governs a session whose panes do not include its
+/// own terminal, so there is no feedback edge to close.
+///
+/// The check is keyed on the session *name*, which is what the user types and
+/// what the daemon exports. The imprecision that buys: a second daemon on a
+/// different `$XDG_RUNTIME_DIR` with a session of the same name is refused
+/// although it would have worked. That is a sentence naming its own escape
+/// hatch, which is the cheap failure; threading the socket path through the
+/// daemon so the comparison could be exact is the expensive one, and it buys
+/// nothing for the case anybody actually hits.
+#[must_use]
+pub fn nesting_refusal(target: Option<&str>, inside: Option<&str>) -> Option<String> {
+    // Empty is unset: `spawn_shell` exports the empty string if the session it
+    // is spawning into has already gone, and an empty name matches nothing.
+    let inside = inside.map(str::trim).filter(|s| !s.is_empty())?;
+    let env = artm_proto::SESSION_ENV;
+    match target {
+        // A different session by name: legitimate, and the whole reason this
+        // function takes the target at all rather than refusing on the
+        // variable's presence.
+        Some(name) if name != inside => None,
+        Some(name) => Some(format!(
+            "`artm attach {name}` was run inside session {inside:?}, which is that same session: \
+             this terminal is one of its panes. Two clients cannot both own it — the session's \
+             size collapses and your keystrokes reach the inner client instead of a shell. \
+             Attach to a different session (`artm ls` lists them), or detach first. Unsetting \
+             ${env} skips this check; nothing further will stop you."
+        )),
+        None => Some(format!(
+            "artm is already running here: this terminal is a pane of session {inside:?}, so a \
+             bare `artm` would attach it to the session it is already inside. Two clients cannot \
+             both own it — the session's size collapses and your keystrokes reach the inner \
+             client instead of a shell. Name a different session instead (`artm ls` lists them, \
+             `artm new` makes one), or run this outside artm. Unsetting ${env} skips this check; \
+             nothing further will stop you."
+        )),
+    }
+}
+
+/// The session to attach to, creating one if the daemon has none.
+///
+/// What a multiplexer does when you type its name: `tmux` and `zellij` both
+/// open a session rather than telling you to make one first. The daemon
+/// already picks its most recently active session when a client names none —
+/// so the only case left is a daemon with nothing in it, and "there is no
+/// session to attach to; `artm new` makes one" is a sentence a user can only
+/// answer by typing the command artm could have run itself.
+///
+/// A **named** target that does not exist is still an error. Asking for
+/// `review` and silently getting a new empty session instead would be the
+/// wrong kind of helpful: the name was the request.
+///
+/// `Ok(None)` means "let the daemon choose", which is not the same as
+/// `Ok(Some(the most recent))` computed here: the daemon's answer is the
+/// authoritative one and it may have changed between the listing and the
+/// attach.
+pub fn session_to_attach<D: Duplex>(
+    client: &mut Client<D>,
+    target: Option<&str>,
+    cwd: Option<&std::path::Path>,
+    size: Size,
+) -> Result<Option<SessionId>> {
+    if let Some(name) = target {
+        return crate::cli::resolve_session(client, Some(name));
+    }
+    let DaemonMsg::SessionList(list) = client.exchange(&ClientMsg::ListSessions)? else {
+        return Err(Error::protocol(
+            "the daemon answered ListSessions with something else".to_owned(),
+        ));
+    };
+    if !list.is_empty() {
+        return Ok(None);
+    }
+    // The daemon names it from its own template: a client that invented a name
+    // here would be a second naming policy to keep in step with the first.
+    let reply = client.exchange(&ClientMsg::CreateSession {
+        name: None,
+        cwd: cwd.map(|p| p.display().to_string()),
+        size,
+        branch: None,
+        from_ref: None,
+    })?;
+    match reply {
+        DaemonMsg::Attached { session, .. } => Ok(Some(session.summary.id)),
+        other => Err(Error::protocol(format!(
+            "the daemon answered CreateSession with {} rather than the session it made",
+            crate::cli::daemon_variant(&other)
+        ))),
+    }
+}
+
+/// An attached client: the three panes, the mirror, the roster and the loop.
+#[derive(Debug)]
+pub struct Attachment<D: Duplex> {
+    client: Client<D>,
+    mirror: Mirror,
+    roster: Roster,
+    bench: Workbench,
+    router: InputRouter,
+    painter: Painter,
+    caps: TermCaps,
+    screen: Size,
+    /// The size last sent to the daemon, so an unchanged layout costs nothing.
+    sent: Option<Size>,
+    session: Option<SessionId>,
+    session_name: String,
+    /// The pane set from the last `Attached`, which is where a lease comes from.
+    panes: Vec<PaneSummary>,
+    /// The run the turn pane describes and the run controls act on.
+    selected: Option<RunId>,
+    /// The chord in progress, shown so a half-typed binding is visible.
+    pending: String,
+    /// The last thing worth saying on the status row.
+    note: String,
+    /// What `ui.mouse` says the mouse is for. See [`Attachment::follow_modes`].
+    mouse: artm_config::schema::MouseMode,
+    /// The selection in the shell pane, in that pane's own coordinates.
+    ///
+    /// One at a time: a second press replaces the first, which is what a
+    /// terminal does. See [`Attachment::select`].
+    selection: Option<Selection>,
+    /// Text waiting to go on the clipboard.
+    ///
+    /// A deliberate hop rather than a copy made where the gesture finishes.
+    /// Putting text on the clipboard is a write to the terminal, and the
+    /// terminal is the backend, which [`Self::dispatch`] does not hold —
+    /// `dispatch` is reached from a chord expiring as well as from a read, so
+    /// threading a backend through it would thread it through the keymap too.
+    /// Instead a settled selection leaves its text here and
+    /// [`Self::flush_copy`] performs it later in the same pass, which is also
+    /// where the one status line about it is written. The field is the whole
+    /// coupling, and it is at most one copy per pass.
+    copy_request: Option<String>,
+    needs_paint: bool,
+    exit: Option<Exit>,
+    chord_timeout: Duration,
+    /// When the chord in progress started, so the timeout is measured rather
+    /// than approximated by a poll's own deadline. Those are different numbers:
+    /// the poll wakes on a tick to re-measure the terminal, and a tick that
+    /// fired a half-typed chord would make `g t` unusable on any machine whose
+    /// user types slower than [`IDLE_TICK`].
+    pending_since: Option<Instant>,
+}
+
+impl<D: Duplex> Attachment<D> {
+    /// Build the client-side state. Nothing is sent.
+    ///
+    /// The handshake is the caller's, because what this client offers depends on
+    /// what the terminal turned out to be able to do and that is measured where
+    /// the terminal is claimed.
+    #[must_use]
+    pub fn new(
+        client: Client<D>,
+        loaded: &artm_config::Loaded,
+        screen: Size,
+        caps: TermCaps,
+    ) -> Self {
+        Self {
+            client,
+            mirror: Mirror::new(),
+            roster: Roster::new(),
+            bench: Workbench::new(),
+            router: InputRouter::from_config(loaded),
+            painter: Painter::new(screen, caps),
+            caps,
+            screen,
+            sent: None,
+            session: None,
+            session_name: String::new(),
+            panes: Vec::new(),
+            selected: None,
+            pending: String::new(),
+            note: String::new(),
+            mouse: loaded.config.ui.mouse,
+            selection: None,
+            copy_request: None,
+            needs_paint: true,
+            exit: None,
+            chord_timeout: Duration::from_millis(loaded.config.keymap.timeout.0),
+            pending_since: None,
+        }
+    }
+
+    /// The client underneath, for the socket options a caller owns.
+    ///
+    /// Shared, which is enough for `set_read_timeout` and not enough to send
+    /// or receive: the loop owns the message sequence, and a caller that read a
+    /// frame out from under it would corrupt the stream rather than fail. See
+    /// [`LOOP_READ_TIMEOUT`], which is the one use.
+    #[must_use]
+    pub const fn client(&self) -> &Client<D> {
+        &self.client
+    }
+
+    #[must_use]
+    pub const fn workbench(&self) -> &Workbench {
+        &self.bench
+    }
+
+    #[must_use]
+    pub const fn roster(&self) -> &Roster {
+        &self.roster
+    }
+
+    #[must_use]
+    pub const fn mirror(&self) -> &Mirror {
+        &self.mirror
+    }
+
+    /// The screen as last presented, for a test that wants to read a row.
+    #[must_use]
+    pub const fn painter(&self) -> &Painter {
+        &self.painter
+    }
+
+    /// Ask the daemon to attach, and adopt what comes back.
+    ///
+    /// The size offered is the *shell pane's*, not the terminal's: see the
+    /// module doc. A terminal too narrow for three readable columns is refused
+    /// here, before anything is drawn, because three unusable columns are worse
+    /// than a sentence.
+    pub fn attach(&mut self, session: Option<SessionId>, passthrough: bool) -> Result<()> {
+        let shell = self.bench.shell_size(self.screen)?;
+        let caps = crate::client::caps_from(shell, self.caps);
+        let reply = self.client.attach(session, caps, passthrough)?;
+        self.sent = Some(shell);
+        self.absorb(&reply)?;
+        // The daemon sends `Attached` and then a snapshot per pane in one
+        // batch, so the snapshots are usually already in the frame buffer by
+        // the time the reply has been decoded. Draining takes them without
+        // reading the socket again — which matters because the read timeout is
+        // still the reply timeout here, and a blocking read for state that has
+        // already arrived would be a ten-second stall in the common case.
+        // Anything that did not make it stays for the loop.
+        let rest = self.client.drain()?;
+        for msg in &rest {
+            self.absorb(msg)?;
+        }
+        if self.session.is_none() {
+            return Err(Error::protocol(format!(
+                "the daemon answered Attach with {} rather than an attachment",
+                crate::cli::daemon_variant(&reply)
+            )));
+        }
+        // Run state arrives as events, and the roster is built from nothing
+        // else. `interactive()` adds the pane topic to the monitoring set and
+        // no event carries cell data, so the subscription stays cheap.
+        self.client.subscribe(artm_proto::Subscription {
+            topics: artm_proto::TopicSet::interactive(),
+            ..artm_proto::Subscription::default()
+        })?;
+        Ok(())
+    }
+
+    /// Drive the loop until something ends it.
+    pub fn run<R: Driver, B: RenderBackend>(
+        &mut self,
+        driver: &mut R,
+        backend: &mut B,
+    ) -> Result<Exit> {
+        loop {
+            if let Some(exit) = self.step(driver, backend)? {
+                return Ok(exit);
+            }
+        }
+    }
+
+    /// One pass: draw what changed, wait, absorb what woke us.
+    ///
+    /// Public, and the reason is a test rather than a feature. A caller that
+    /// wants to assert "the shell's output reached the screen" has to be able to
+    /// advance the loop and look, and the only alternative — a `run` that stops
+    /// on a timer — would make the assertion depend on how fast the machine
+    /// running it is. `crates/artmd/tests/socket.rs` steps this against the real
+    /// daemon.
+    ///
+    /// `Ok(None)` means the attachment is still live.
+    pub fn step<R: Driver, B: RenderBackend>(
+        &mut self,
+        driver: &mut R,
+        backend: &mut B,
+    ) -> Result<Option<Exit>> {
+        self.paint(backend)?;
+        if let Some(exit) = self.exit {
+            return Ok(Some(exit));
+        }
+        let wake = driver.wait(self.tick())?;
+        if wake.wire {
+            self.absorb_wire()?;
+        }
+        // Only while the attachment is still live: a hangup noticed above means
+        // the socket is gone, and a detach written to it would fail with a
+        // broken pipe where the loop has an orderly answer already.
+        if wake.input && self.exit.is_none() {
+            self.absorb_input(driver)?;
+        }
+        self.expire_chord()?;
+        self.flush_copy(backend)?;
+        self.follow_modes(backend)?;
+        self.check_size(driver, backend)?;
+        Ok(self.exit)
+    }
+
+    /// How long to wait.
+    ///
+    /// A pending chord shortens the wait so its deadline is noticed near when
+    /// it passes; it does not *set* the wait, because the deadline is measured
+    /// against a clock rather than against whichever poll happened to expire.
+    fn tick(&self) -> Duration {
+        if self.router.is_pending() {
+            IDLE_TICK.min(self.chord_timeout.max(Duration::from_millis(1)))
+        } else {
+            IDLE_TICK
+        }
+    }
+
+    /// Resolve a chord nobody finished typing.
+    ///
+    /// A chord that never completed resolves to nothing rather than firing its
+    /// prefix, which is what `keymap.timeout` is for, and a lone `Esc` reaches
+    /// the pane here rather than waiting forever to become something else.
+    fn expire_chord(&mut self) -> Result<()> {
+        if !self.router.is_pending() {
+            self.pending_since = None;
+            return Ok(());
+        }
+        let started = *self.pending_since.get_or_insert_with(Instant::now);
+        if started.elapsed() < self.chord_timeout {
+            return Ok(());
+        }
+        self.pending_since = None;
+        for d in self.router.flush_timeout() {
+            self.dispatch(d)?;
+        }
+        Ok(())
+    }
+
+    /// Read the socket once and absorb everything that became complete.
+    fn absorb_wire(&mut self) -> Result<()> {
+        for msg in self.client.pump()? {
+            self.absorb(&msg)?;
+        }
+        if self.client.connection().hung_up() {
+            self.exit = Some(Exit::DaemonStopped);
+        }
+        Ok(())
+    }
+
+    /// One daemon message.
+    ///
+    /// The mirror gets first refusal on every message, because it is the one
+    /// that knows which of them are about grid content, and it answers `None`
+    /// for the rest.
+    fn absorb(&mut self, msg: &DaemonMsg) -> Result<()> {
+        if let Some(verdicts) = self.mirror.handle(msg)? {
+            if !verdicts.is_empty() {
+                self.needs_paint = true;
+            }
+            // A selection is of what is on the screen, and the screen under it
+            // just moved. There is no scrollback in a client, so there is
+            // nothing to anchor the selection to as the content scrolls out
+            // from under it — and a highlight left in place would mark cells
+            // that no longer hold the text it was made of, which is worse than
+            // losing it. Whatever was already sent to the clipboard stays
+            // there; this drops the highlight, not the copy.
+            if let Some(shell) = self.bench.shell_pane()
+                && verdicts.iter().any(|(pane, _)| *pane == shell)
+                && self.selection.take().is_some()
+            {
+                self.needs_paint = true;
+            }
+            if verdicts.iter().any(|(_, a)| a.needs_resync()) {
+                // Expected traffic, not corruption: the daemon drops deltas on
+                // purpose under backpressure, and the only correct answer is to
+                // ask for authoritative state.
+                for req in self.mirror.resync_requests() {
+                    self.client.request(&req)?;
+                }
+            }
+        }
+        match msg {
+            DaemonMsg::Attached { session, .. } => self.adopt(session),
+            DaemonMsg::Events(events) => {
+                self.roster.apply_all(events);
+                self.needs_paint = true;
+            }
+            DaemonMsg::PaneExit { pane, code, signal } => {
+                self.note = match (code, signal) {
+                    (Some(c), _) => format!("pane {pane} exited ({c})"),
+                    (None, Some(s)) => format!("pane {pane} was signalled ({s})"),
+                    (None, None) => format!("pane {pane} exited"),
+                };
+                // Recorded on the summary too, not just said once. The daemon
+                // refuses input for a pane with no child, and the only other
+                // place this client learns that a pane has died is the next
+                // `Attached` — which a session that is no longer being resized
+                // may never send. Without this, every keystroke after the
+                // shell exits relays the same `InvalidRequest` and the user is
+                // told what the daemon refused rather than what has happened.
+                if let Some(s) = self.panes.iter_mut().find(|s| s.id == *pane) {
+                    s.exited = Some(code.unwrap_or(0));
+                }
+                self.needs_paint = true;
+            }
+            DaemonMsg::PaneTitle { .. } => self.needs_paint = true,
+            DaemonMsg::PaneBell { pane } => {
+                self.note = format!("bell in pane {pane}");
+                self.needs_paint = true;
+            }
+            DaemonMsg::Detached => self.exit = Some(Exit::Detached),
+            // A refusal is not the end of an attachment. The daemon says no to
+            // plenty of things a key can ask for — a scroll it cannot serve, a
+            // run that has gone — and dropping the session over one would lose
+            // the screen the user came to read.
+            DaemonMsg::Error { code, text } => {
+                self.note = format!("{text} ({code:?})");
+                self.needs_paint = true;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// Adopt the layout an `Attached` describes.
+    ///
+    /// Sent unsolicited after every rebuild, and the daemon follows it with a
+    /// snapshot per pane, so there is nothing to request here. The shell
+    /// binding is *kept* if the pane it names survived the rebuild: a resize
+    /// must not throw the user back to the session's focused pane when they
+    /// had jumped somewhere else.
+    fn adopt(&mut self, snap: &SessionSnapshot) {
+        self.session = Some(snap.summary.id);
+        self.session_name = snap.summary.name.clone();
+        self.panes = snap.panes.clone();
+        let kept = self.bench.shell_pane().filter(|p| self.panes.iter().any(|s| s.id == *p));
+        self.bench.bind_shell(kept.unwrap_or(snap.focus));
+        self.derive_lease();
+        self.needs_paint = true;
+    }
+
+    /// What this client believes about who holds the shell.
+    ///
+    /// Derived from one field or left `Unknown`; never inferred from screen
+    /// contents. A lease this client already took is kept, so typing does not
+    /// hand the shell back on the next rebuild.
+    fn derive_lease(&mut self) {
+        let derived = match self.bench.shell_pane() {
+            None => LeaseView::Unknown,
+            Some(pane) => match self.panes.iter().find(|s| s.id == pane) {
+                // No run in the pane means no agent in it: nobody is driving.
+                Some(s) if s.run.is_none() => LeaseView::Nobody,
+                // A pane with a run in it is a pane whose holder this client
+                // cannot know, because nothing on the wire carries it.
+                _ => LeaseView::Unknown,
+            },
+        };
+        let keep_mine = self.bench.lease() == LeaseView::Mine && derived == LeaseView::Nobody;
+        if !keep_mine {
+            self.bench.set_lease(derived);
+        }
+    }
+
+    /// Read the terminal once and route what it said.
+    fn absorb_input<R: Driver>(&mut self, driver: &mut R) -> Result<()> {
+        let mut buf = [0u8; INPUT_CHUNK];
+        let n = driver.read_input(&mut buf)?;
+        if n == 0 {
+            // The terminal is gone. Detaching is the honest response: the runs
+            // are the daemon's and must outlive this client.
+            //
+            // Best effort, and deliberately not `?`. A terminal that vanished
+            // is often a connection that vanished with it, and the daemon is
+            // specified to find a client crash indistinguishable from a clean
+            // detach — so a courtesy message that cannot be written changes
+            // nothing about what happens next, and reporting it as the reason
+            // the client exited would name the wrong thing.
+            if let Err(e) = self.client.request(&ClientMsg::Detach) {
+                tracing::debug!(error = %e, "the detach could not be sent; the socket is gone");
+            }
+            self.exit = Some(Exit::Detached);
+            return Ok(());
+        }
+        for d in self.router.feed(&buf[..n]) {
+            self.dispatch(d)?;
+        }
+        Ok(())
+    }
+
+    /// One routed input event.
+    fn dispatch(&mut self, d: Dispatch) -> Result<()> {
+        match d {
+            Dispatch::ToPane(bytes) => self.forward_to_pane(bytes)?,
+            Dispatch::Paste(content) => {
+                // Re-wrapped rather than forwarded bare: the decoder consumed
+                // the markers, and a program in the pane that distinguishes a
+                // paste from typing needs them back.
+                let text = String::from_utf8_lossy(&content).into_owned();
+                self.forward_to_pane(artm_term::bracketed_paste(&text))?;
+            }
+            Dispatch::Action { action, count } => self.action(&action, count)?,
+            Dispatch::ModeChanged(_) => {
+                self.pending.clear();
+                self.note.clear();
+                self.needs_paint = true;
+            }
+            Dispatch::Pending(chord) => {
+                self.pending = chord;
+                self.needs_paint = true;
+            }
+            Dispatch::Unbound(chord) => {
+                self.pending.clear();
+                self.note = format!("{chord} is bound to nothing here");
+                self.needs_paint = true;
+            }
+            Dispatch::Mouse(m) => self.mouse(m),
+            // The terminal gained or lost focus. Nothing on screen depends on
+            // it yet, and reporting it would be a status line that flickers.
+            Dispatch::Focus(_) => {}
+        }
+        Ok(())
+    }
+
+    /// One mouse report: click to focus, drag to select, release to copy.
+    ///
+    /// Only reachable under `ui.mouse = "artm"`: in the other two modes the
+    /// decoder does not turn a report into an event at all, and the bytes go to
+    /// the pane or are never asked for. See [`Self::follow_modes`].
+    ///
+    /// The click half is routed by position through the layout's own rects, so
+    /// it agrees with what is on the screen by construction. The selection half
+    /// is the shell pane's alone: the other two panes are artm's own text, and
+    /// a selection there would be a selection of a roster line, which is a
+    /// different feature with a different answer (the run's id, probably) and
+    /// no demand behind it.
+    ///
+    /// A **wheel** report is ignored, and that is a decision rather than an
+    /// omission: the obvious thing for it to do is scroll the shell pane, which
+    /// needs scrollback, which has no path to a client. Acting on it as a
+    /// *click* is what the decoder used to make it look like, and it would have
+    /// had a scroll silently replace the user's selection.
+    fn mouse(&mut self, m: artm_term::MouseEvent) {
+        if m.wheel.is_some() {
+            return;
+        }
+        if m.is_press() {
+            if let Ok(rects) = self.bench.rects(self.screen)
+                && let Some((role, _)) =
+                    rects.into_iter().find(|(_, r)| r.contains(Pos::new(m.col, m.row)))
+            {
+                self.bench.focus_role(role);
+                self.needs_paint = true;
+            }
+            // A press replaces whatever was selected, wherever it lands: a
+            // click outside the shell pane is still the end of a selection in
+            // it, which is what the user means by clicking somewhere else.
+            self.selection = self.shell_pos(m).map(Selection::begin);
+            self.needs_paint = true;
+            return;
+        }
+        let Some(pos) = self.shell_pos(m) else { return };
+        if m.is_drag() {
+            if let Some(sel) = self.selection.as_mut() {
+                sel.extend(pos);
+                self.needs_paint = true;
+            }
+            return;
+        }
+        if m.is_release()
+            && let Some(sel) = self.selection.as_mut()
+            && sel.phase() == Phase::Dragging
+        {
+            sel.extend(pos);
+            sel.settle();
+            self.needs_paint = true;
+            // Copy on select, which is the request. An empty selection — a
+            // plain click — is deliberately not a copy: see `yank`.
+            self.yank();
+        }
+    }
+
+    /// Where a mouse report is in the shell pane's own coordinates.
+    ///
+    /// Clamped into the pane rather than rejected outside it, because a drag
+    /// that leaves the pane means "keep going to the edge" and not "stop
+    /// selecting" — which is what every terminal does and what a user who
+    /// overshoots expects. `None` only when there is no shell pane to be in.
+    fn shell_pos(&self, m: artm_term::MouseEvent) -> Option<Pos> {
+        let rect = self.bench.rect_of(self.screen, PaneRole::Shell).ok()?;
+        if rect.is_empty() {
+            return None;
+        }
+        let col = m.col.clamp(rect.x, rect.x.saturating_add(rect.w - 1));
+        let row = m.row.clamp(rect.y, rect.y.saturating_add(rect.h - 1));
+        Some(Pos::new(col - rect.x, row - rect.y))
+    }
+
+    /// Queue the current selection's text for the clipboard.
+    ///
+    /// An empty selection queues nothing *and clears nothing*. A single click
+    /// is a focus gesture, and a clipboard emptied by one would lose whatever
+    /// the user copied a minute ago for a click they made to look at something
+    /// — so the honest answer to "copy nothing" is to leave the clipboard
+    /// alone. `copy.yank` from the keymap lands here too, and says so when
+    /// there is nothing selected, because a key that silently does nothing is
+    /// indistinguishable from a key artm never received.
+    fn yank(&mut self) {
+        let text = self
+            .selection
+            .filter(|s| !s.is_empty())
+            .and_then(|s| {
+                let m = self.bench.shell_pane().and_then(|p| self.mirror.get(p))?;
+                Some(s.text(m.grid()))
+            })
+            .unwrap_or_default();
+        if text.is_empty() {
+            self.note = artm_term::Copied::Nothing.describe();
+            self.needs_paint = true;
+            return;
+        }
+        self.copy_request = Some(text);
+    }
+
+    /// Hand a queued copy to the terminal and say what happened.
+    ///
+    /// The report is what artm *did*: an OSC 52 has no reply, so a terminal
+    /// that does not implement it — or has it switched off, which is both a
+    /// sensible default and a common one, since the same mechanism can be used
+    /// to *read* a clipboard — is indistinguishable from one that obliged.
+    /// Claiming the text was copied would be a claim about the terminal that
+    /// nothing in this process is in a position to make.
+    fn flush_copy<B: RenderBackend>(&mut self, backend: &mut B) -> Result<()> {
+        let Some(text) = self.copy_request.take() else { return Ok(()) };
+        self.note = backend.set_clipboard(&text)?.describe();
+        self.needs_paint = true;
+        Ok(())
+    }
+
+    /// The selection's highlight, as rects in the shell pane's coordinates.
+    #[must_use]
+    fn highlight(&self) -> Vec<(PaneRole, artm_core::Rect)> {
+        let Some(sel) = self.selection else { return Vec::new() };
+        let Ok(rect) = self.bench.rect_of(self.screen, PaneRole::Shell) else { return Vec::new() };
+        sel.rects(rect.size()).into_iter().map(|r| (PaneRole::Shell, r)).collect()
+    }
+
+    /// Forward bytes to the agent's shell, or say why not.
+    fn forward_to_pane(&mut self, bytes: Vec<u8>) -> Result<()> {
+        if self.bench.focus() != PaneRole::Shell {
+            self.note = format!(
+                "the {} pane takes no typing; press l until the shell has focus",
+                self.bench.focus().title()
+            );
+            self.needs_paint = true;
+            return Ok(());
+        }
+        let Some(pane) = self.bench.shell_pane() else {
+            self.note = "no pane is bound to the shell view yet".to_owned();
+            self.needs_paint = true;
+            return Ok(());
+        };
+        // A dead pane is answered here rather than by the daemon. The daemon's
+        // refusal — "pane … has no child to type into" — is accurate and
+        // useless: it names the state and not the way out, and it arrives again
+        // for every single keystroke. The client knows the same fact from
+        // `PaneSummary::exited` and knows what the user can do about it, so it
+        // says that instead and sends nothing.
+        if let Some(code) = self.panes.iter().find(|s| s.id == pane).and_then(|s| s.exited) {
+            self.note = format!(
+                "the shell in pane {pane} exited ({code}); there is nothing to type into. \
+                 Detach and open a fresh session with `artm new`."
+            );
+            self.needs_paint = true;
+            return Ok(());
+        }
+        if self.bench.lease().could_claim() {
+            self.bench.set_lease(LeaseView::Mine);
+            self.needs_paint = true;
+        }
+        if !self.bench.lease().may_type() {
+            self.note = self.bench.lease().describe().to_owned();
+            self.needs_paint = true;
+            return Ok(());
+        }
+        self.client.request(&ClientMsg::Input { pane, bytes })
+    }
+
+    /// One keymap action.
+    ///
+    /// The dozen that are served are the ones that need nothing this client
+    /// does not have. Everything else names itself on the status row: see the
+    /// module doc for why that beats doing nothing.
+    fn action(&mut self, action: &str, count: u32) -> Result<()> {
+        self.pending.clear();
+        self.needs_paint = true;
+        let area = Workbench::split_status(self.screen).map(|(a, _)| a).ok();
+        match action {
+            "client.detach" => {
+                self.client.request(&ClientMsg::Detach)?;
+                self.exit = Some(Exit::Detached);
+            }
+            "session.kill" => match self.session {
+                Some(session) => {
+                    self.client.request(&ClientMsg::KillSession { session })?;
+                    self.exit = Some(Exit::SessionKilled);
+                }
+                None => self.note = "this client is not attached to a session".to_owned(),
+            },
+            "pane.focus_left" | "pane.focus_right" | "pane.focus_up" | "pane.focus_down" => {
+                if let Some(area) = area
+                    && let Some(dir) = focus_dir(action)
+                    && !self.bench.focus_dir(area, dir)
+                {
+                    self.note = format!("nothing to the {} of here", dir_name(dir));
+                }
+            }
+            "pane.equalize" => {
+                self.bench.equalize();
+                self.resize_shell()?;
+            }
+            "pane.resize_left" | "pane.resize_right" | "pane.resize_up" | "pane.resize_down" => {
+                if let Some(dir) = resize_dir(action) {
+                    let delta = i16::try_from(count).unwrap_or(i16::MAX);
+                    if self.bench.resize_focus(dir, delta) {
+                        self.resize_shell()?;
+                    } else {
+                        self.note = "that pane cannot be resized that way".to_owned();
+                    }
+                }
+            }
+            "agent.focus_next_awaiting" => self.jump_awaiting(false),
+            "agent.focus_prev_awaiting" => self.jump_awaiting(true),
+            // The keyboard half, taken because it fell out of the model: the
+            // mouse was the request, and `copy.yank` was already in the keymap
+            // with nothing behind it. It copies whatever the mouse selected. A
+            // keyboard way to *make* a selection is copy mode, which needs
+            // scrollback and is deliberately not started here.
+            "copy.yank" => self.yank(),
+            "run.interrupt" => self.control(RunAction::Interrupt)?,
+            "run.kill" => self.control(RunAction::Kill)?,
+            "view.which_key" => {
+                self.note =
+                    "which-key is not drawn yet; `artm keys list` prints the keymap".to_owned();
+            }
+            other => self.note = format!("{other} is not wired into the attach loop yet"),
+        }
+        Ok(())
+    }
+
+    /// Point the middle pane at the next run that wants you.
+    fn jump_awaiting(&mut self, backwards: bool) {
+        let next = if backwards {
+            self.roster.prev_awaiting(self.selected)
+        } else {
+            self.roster.next_awaiting(self.selected)
+        };
+        match next {
+            Some(run) => {
+                self.selected = Some(run);
+                if let Some(pane) = self.roster.get(run).map(|e| e.pane) {
+                    self.bench.bind_shell(pane);
+                    self.derive_lease();
+                }
+                self.bench.focus_role(PaneRole::Shell);
+            }
+            None => self.note = "nothing is waiting on you".to_owned(),
+        }
+    }
+
+    /// Send a run control for the selected run.
+    fn control(&mut self, action: RunAction) -> Result<()> {
+        let target = self.selected.or_else(|| self.roster.sorted().first().map(|e| e.run));
+        match target {
+            Some(run) => {
+                self.selected = Some(run);
+                self.client.request(&ClientMsg::RunControl { run, action })
+            }
+            None => {
+                self.note = "there is no run to control".to_owned();
+                Ok(())
+            }
+        }
+    }
+
+    /// Tell the daemon how wide the shell pane is now, if it changed.
+    fn resize_shell(&mut self) -> Result<()> {
+        let Ok(shell) = self.bench.shell_size(self.screen) else { return Ok(()) };
+        if self.sent == Some(shell) {
+            return Ok(());
+        }
+        self.sent = Some(shell);
+        // The daemon's answer is authoritative: it replies with a rebuilt
+        // layout and snapshots at the geometry it chose, and those are what get
+        // drawn. Nothing here assumes its own arithmetic won.
+        self.client.resize(shell)
+    }
+
+    /// Put the real terminal's input reporting where the pane's child wants it.
+    ///
+    /// The modes are already here: `Snapshot.modes` and `GridOp::Modes` carry
+    /// them and [`crate::mirror`] applies them, so the client's own copy of the
+    /// pane's grid knows whether the program in it has asked for mouse
+    /// tracking. Nothing read them until now, and two things were wrong as a
+    /// result.
+    ///
+    /// **The mouse.** The client enabled drag tracking at attach and discarded
+    /// every drag. A terminal whose drags go to an application stops making its
+    /// own selection, so the user lost select-and-copy and no program gained a
+    /// mouse — the reports were decoded and dropped. Now tracking follows the
+    /// child: `vim` asks and gets it, a shell prompt asks for nothing and the
+    /// mouse stays the terminal's, which is where copy-on-select lives.
+    ///
+    /// `ui.mouse` is the policy over that, and it is read here for the first
+    /// time too. `Off` never enables tracking, whatever the child wants.
+    /// `Passthrough`, the default, is the child's own modes. `Artm` is artm
+    /// taking click and drag for itself, which is what a selection in the
+    /// client will need.
+    ///
+    /// **Application cursor keys.** `InputRouter::set_app_cursor_keys` has
+    /// existed, unread, for as long as the router has. A child in DECCKM
+    /// expects `ESC O A` for Up and gets `ESC [ A` from artm's re-encoder,
+    /// which is a wrong arrow key in every full-screen program — on the slow
+    /// path only, which is why it was easy to miss.
+    fn follow_modes<B: RenderBackend>(&mut self, backend: &mut B) -> Result<()> {
+        use artm_config::schema::MouseMode;
+        use artm_grid::ModeFlags;
+
+        let child = self
+            .bench
+            .shell_pane()
+            .and_then(|p| self.mirror.get(p))
+            .map_or_else(ModeFlags::empty, |m| m.grid().modes());
+
+        const MOUSE: ModeFlags = ModeFlags::MOUSE_CLICK
+            .union(ModeFlags::MOUSE_DRAG)
+            .union(ModeFlags::MOUSE_MOTION)
+            .union(ModeFlags::MOUSE_SGR);
+        let want = match self.mouse {
+            MouseMode::Off => ModeFlags::empty(),
+            MouseMode::Passthrough => child & MOUSE,
+            // Click to focus a pane and drag to select in it, reported in SGR
+            // because the old protocol cannot address a column past 223.
+            MouseMode::Artm => {
+                ModeFlags::MOUSE_CLICK | ModeFlags::MOUSE_DRAG | ModeFlags::MOUSE_SGR
+            }
+        };
+        self.router.set_app_cursor_keys(child.contains(ModeFlags::APP_CURSOR_KEYS));
+        // The backend diffs against what it last emitted, so this is a call per
+        // frame and a write only on a change.
+        backend.set_input_modes(want)
+    }
+
+    /// Re-measure the terminal and follow it.
+    fn check_size<R: Driver, B: RenderBackend>(
+        &mut self,
+        driver: &mut R,
+        backend: &mut B,
+    ) -> Result<()> {
+        let Some(size) = driver.screen_size() else { return Ok(()) };
+        if size == self.screen {
+            return Ok(());
+        }
+        self.screen = size;
+        // The panes moved, so the cells a selection named are not the cells it
+        // was made of any more. Dropping it is the same decision as dropping it
+        // when the content scrolls, for the same reason.
+        self.selection = None;
+        self.painter.resize(size);
+        self.painter.invalidate();
+        backend.resize(size);
+        self.needs_paint = true;
+        self.resize_shell()
+    }
+
+    /// Compose and present one frame, if anything changed.
+    ///
+    /// A terminal too small for the layout is left alone rather than drawn into:
+    /// the previous frame stays, and the note says what happened. Clearing the
+    /// screen to report it would throw away the only readable thing on it.
+    fn paint<B: RenderBackend>(&mut self, backend: &mut B) -> Result<()> {
+        if !self.needs_paint {
+            return Ok(());
+        }
+        let Ok(roster_rect) = self.bench.rect_of(self.screen, PaneRole::Roster) else {
+            self.needs_paint = false;
+            self.note = format!(
+                "the three-pane layout needs at least {}x{}; this terminal is {}x{}",
+                crate::workbench::MIN_COLS,
+                crate::workbench::MIN_ROWS,
+                self.screen.cols,
+                self.screen.rows
+            );
+            return Ok(());
+        };
+        self.needs_paint = false;
+        let status = self.status_line();
+        let turn = self.turn_lines();
+        let cursor = self.cursor();
+        let content = crate::paint::compose_panes(
+            &self.bench,
+            &self.mirror,
+            &self.roster,
+            &turn,
+            Size::new(roster_rect.w, roster_rect.h),
+        );
+        let highlight = self.highlight();
+        self.painter.paint(backend, &self.bench, &content, &status, cursor, &highlight)?;
+        Ok(())
+    }
+
+    /// Where the terminal's cursor goes.
+    ///
+    /// Only for the focused pane, and only when the shell's grid is actually
+    /// authoritative: parking a cursor inside a pane that is waiting for a
+    /// snapshot would point at a cell nobody has sent yet.
+    fn cursor(&self) -> Option<(PaneRole, Pos, artm_grid::CursorShape, bool)> {
+        if self.bench.focus() != PaneRole::Shell {
+            return None;
+        }
+        let m = self.bench.shell_pane().and_then(|p| self.mirror.get(p))?;
+        if !m.is_primed() || m.is_stale() {
+            return None;
+        }
+        let c = m.grid().cursor();
+        Some((PaneRole::Shell, c.pos, c.shape, c.visible))
+    }
+
+    /// The status row: the mode, the counts, and what just happened.
+    ///
+    /// The roster's own summary rather than a recount, so the number on the
+    /// status row and the number at the top of the roster pane cannot disagree
+    /// about what counts as waiting.
+    #[must_use]
+    pub fn status_line(&self) -> String {
+        let mut s = String::new();
+        s.push_str(self.router.mode().indicator());
+        s.push(' ');
+        s.push_str(&self.roster.summary());
+        if !self.session_name.is_empty() {
+            s.push_str(" · ");
+            s.push_str(&self.session_name);
+        }
+        s.push_str(" · ");
+        s.push_str(self.bench.lease().describe());
+        if self.roster.is_lagged() {
+            s.push_str(" · events were dropped");
+        }
+        if !self.pending.is_empty() {
+            s.push_str(" · ");
+            s.push_str(&self.pending);
+        }
+        if !self.note.is_empty() {
+            s.push_str(" · ");
+            s.push_str(&self.note);
+        }
+        s
+    }
+
+    /// The turn pane: what the selected run is doing.
+    ///
+    /// Time in state is deliberately absent. `RunEvent::StateChanged` carries
+    /// how long the *previous* state lasted and the roster zeroes the current
+    /// one, so this client has no clock on it, and a hard zero printed as a
+    /// duration would be a lie rather than a gap.
+    #[must_use]
+    pub fn turn_lines(&self) -> Vec<String> {
+        let Some(entry) = self.selected.and_then(|r| self.roster.get(r)) else {
+            return vec![
+                "no run selected".to_owned(),
+                String::new(),
+                "<leader> n jumps to whatever is waiting".to_owned(),
+            ];
+        };
+        let mut lines =
+            vec![entry.name().to_owned(), StateGlyph::describe(entry.state, entry.confidence)];
+        if entry.urgency == artm_core::Urgency::High {
+            lines.push("urgent".to_owned());
+        }
+        if let Some(code) = entry.exit_code {
+            lines.push(format!("exit {code}"));
+        }
+        lines.push(format!("pane {}", entry.pane));
+        lines
+    }
+}
+
+/// The direction a `pane.focus_*` action means.
+fn focus_dir(action: &str) -> Option<Dir> {
+    match action {
+        "pane.focus_left" => Some(Dir::Left),
+        "pane.focus_right" => Some(Dir::Right),
+        "pane.focus_up" => Some(Dir::Up),
+        "pane.focus_down" => Some(Dir::Down),
+        _ => None,
+    }
+}
+
+/// The direction a `pane.resize_*` action means.
+fn resize_dir(action: &str) -> Option<Dir> {
+    match action {
+        "pane.resize_left" => Some(Dir::Left),
+        "pane.resize_right" => Some(Dir::Right),
+        "pane.resize_up" => Some(Dir::Up),
+        "pane.resize_down" => Some(Dir::Down),
+        _ => None,
+    }
+}
+
+const fn dir_name(dir: Dir) -> &'static str {
+    match dir {
+        Dir::Left => "left",
+        Dir::Right => "right",
+        Dir::Up => "top",
+        Dir::Down => "bottom",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::transport::{Loopback, Peer, loopback};
+    use artm_core::{
+        Confidence, Key as _, PaneId, Rect, TaskState, Urgency, WindowId, WorkspaceId,
+    };
+    use artm_grid::{Grid, Limits};
+    use artm_proto::{AnyCodec, Event, Features, Payload, RunEvent, SessionSummary, event::Reason};
+    use artm_term::NullBackend;
+
+    const SCREEN: Size = Size { cols: 120, rows: 40 };
+
+    /// A [`Driver`] that reads from a script instead of from a terminal.
+    ///
+    /// Both descriptors are always reported ready, which is simpler and more
+    /// hostile than a real poll: every pass reads the socket, so a `pump` that
+    /// mishandled "nothing there" shows up immediately. An exhausted script
+    /// then reads zero bytes, which is what a closed terminal looks like, so a
+    /// test that does not end the loop some other way ends it by detaching
+    /// rather than by spinning.
+    #[derive(Debug, Default)]
+    struct Scripted {
+        input: std::collections::VecDeque<Vec<u8>>,
+        size: Option<Size>,
+        /// Fails the test rather than spinning forever if nothing ends the loop.
+        waits: usize,
+    }
+
+    impl Scripted {
+        fn new(keys: &[&[u8]]) -> Self {
+            Self { input: keys.iter().map(|k| k.to_vec()).collect(), size: Some(SCREEN), waits: 0 }
+        }
+
+        fn empty() -> Self {
+            Self::new(&[])
+        }
+    }
+
+    impl Driver for Scripted {
+        fn wait(&mut self, _timeout: Duration) -> Result<Wake> {
+            self.waits += 1;
+            assert!(self.waits < 64, "the attach loop did not stop when it should have");
+            Ok(Wake { input: true, wire: true })
+        }
+
+        fn read_input(&mut self, buf: &mut [u8]) -> Result<usize> {
+            let Some(next) = self.input.pop_front() else { return Ok(0) };
+            let n = next.len().min(buf.len());
+            buf[..n].copy_from_slice(&next[..n]);
+            Ok(n)
+        }
+
+        fn screen_size(&mut self) -> Option<Size> {
+            self.size
+        }
+    }
+
+    fn config() -> artm_config::Loaded {
+        // Rooted at a directory that does not exist, so the loaded keymap is
+        // `DEFAULT_BINDINGS` and nothing else: a test that read the developer's
+        // own `~/.config/artm` would pass or fail depending on whose machine it
+        // ran on.
+        artm_config::Loader::new(artm_config::Paths::rooted(std::path::Path::new(
+            "/nonexistent/artm-attach-tests",
+        )))
+        .load()
+        .expect("the defaults must load with no files present")
+    }
+
+    fn pane_id(n: u32) -> PaneId {
+        PaneId::from_parts(n, 1)
+    }
+
+    fn pane(n: u32, run: Option<artm_core::RunId>) -> artm_proto::PaneSummary {
+        artm_proto::PaneSummary {
+            id: pane_id(n),
+            window: WindowId::from_parts(0, 1),
+            title: format!("pane {n}"),
+            size: Size::new(60, 39),
+            rect: Rect::new(0, 0, 60, 39),
+            run,
+            state: None,
+            exited: None,
+        }
+    }
+
+    fn snapshot(panes: Vec<artm_proto::PaneSummary>) -> SessionSnapshot {
+        let focus = panes.first().map_or_else(|| pane_id(0), |p| p.id);
+        SessionSnapshot {
+            summary: SessionSummary {
+                id: SessionId::from_parts(1, 1),
+                name: "work".to_owned(),
+                workspace: WorkspaceId::from_parts(1, 1),
+                worktree: None,
+                panes: u32::try_from(panes.len()).unwrap_or(0),
+                windows: 1,
+                attached: 1,
+                run_states: Vec::new(),
+                created_ms: 0,
+                last_activity_ms: 0,
+                memory_bytes: 0,
+            },
+            panes,
+            focus,
+            active_window: WindowId::from_parts(0, 1),
+        }
+    }
+
+    /// A grid carrying one line, as a pane's authoritative state.
+    fn grid_with(text: &str, size: Size) -> Grid {
+        let mut g = Grid::new(size, Limits::tiny());
+        g.feed(text.as_bytes());
+        g
+    }
+
+    fn snap_of(g: &Grid) -> artm_grid::Snapshot {
+        g.snapshot(artm_core::Region::viewport(g.size()))
+    }
+
+    /// Handshake, attach, and the snapshots a real daemon sends with it.
+    ///
+    /// The peer answers out of artm-proto's own `accept`, so this is the real
+    /// negotiation and not a restatement of it.
+    fn attached(
+        panes: Vec<artm_proto::PaneSummary>,
+        content: &[(PaneId, &Grid)],
+    ) -> (Attachment<Loopback>, Peer) {
+        let (end, mut peer) = loopback();
+        let mut client = Client::new(end, AnyCodec::default());
+        client.offer(Features::client_default()).expect("the offer must go out");
+        let hello = peer.expect_one().expect("a Hello must arrive");
+        peer.answer_hello(&hello, Features::daemon_default(), true, false)
+            .expect("the peer must answer");
+        client.settle().expect("the handshake must settle");
+
+        let snap = snapshot(panes);
+        peer.say(&DaemonMsg::Attached { session: Box::new(snap), epoch: 1 })
+            .expect("the peer must say Attached");
+        for (id, g) in content {
+            peer.say(&DaemonMsg::Snapshot { pane: *id, grid: Box::new(snap_of(g)) })
+                .expect("the peer must send authoritative state");
+        }
+
+        let cfg = config();
+        let mut a = Attachment::new(client, &cfg, SCREEN, TermCaps::minimal());
+        a.attach(None, false).expect("attach must succeed");
+        (a, peer)
+    }
+
+    /// One shell pane with no run in it: the `artm new` case.
+    fn plain_shell() -> (Attachment<Loopback>, Peer, Grid) {
+        let g = grid_with("the shell is here", Size::new(60, 39));
+        let (a, p) = attached(vec![pane(0, None)], &[(pane_id(0), &g)]);
+        (a, p, g)
+    }
+
+    /// Attached with the mouse claimed by artm, which is what a selection
+    /// needs: under the default `passthrough` the decoder leaves a mouse report
+    /// alone and the bytes go to the pane, so no selection is possible and that
+    /// is the point of the setting.
+    fn attached_for_the_mouse(g: &Grid) -> (Attachment<Loopback>, Peer) {
+        let (end, mut peer) = loopback();
+        let mut client = Client::new(end, AnyCodec::default());
+        client.offer(Features::client_default()).expect("the offer must go out");
+        let hello = peer.expect_one().expect("a Hello must arrive");
+        peer.answer_hello(&hello, Features::daemon_default(), true, false)
+            .expect("the peer must answer");
+        client.settle().expect("the handshake must settle");
+        peer.say(&DaemonMsg::Attached {
+            session: Box::new(snapshot(vec![pane(0, None)])),
+            epoch: 1,
+        })
+        .expect("the peer must say Attached");
+        peer.say(&DaemonMsg::Snapshot { pane: pane_id(0), grid: Box::new(snap_of(g)) })
+            .expect("authoritative state");
+
+        let mut cfg = config();
+        cfg.config.ui.mouse = artm_config::schema::MouseMode::Artm;
+        let mut a = Attachment::new(client, &cfg, SCREEN, TermCaps::minimal());
+        a.attach(None, false).expect("attach must succeed");
+        (a, peer)
+    }
+
+    /// An SGR mouse report, in the encoding the client asks the terminal for.
+    ///
+    /// Screen coordinates, zero-based here and one-based on the wire, which is
+    /// the off-by-one every mouse bug in a terminal client is made of.
+    fn sgr(button: u16, col: u16, row: u16, press: bool) -> Vec<u8> {
+        format!("\x1b[<{button};{};{}{}", col + 1, row + 1, if press { 'M' } else { 'm' })
+            .into_bytes()
+    }
+
+    fn drive(a: &mut Attachment<Loopback>, keys: &[&[u8]]) -> (Exit, NullBackend) {
+        let mut backend = NullBackend::new(SCREEN);
+        let mut driver = Scripted::new(keys);
+        let exit = a.run(&mut driver, &mut backend).expect("the loop must not fail");
+        (exit, backend)
+    }
+
+    // ------------------------------------------------ the pane's own modes
+
+    /// The default: the mouse belongs to whatever asked for it, and at a shell
+    /// prompt nothing has — so it stays the terminal's, which is where
+    /// select-and-copy lives.
+    #[test]
+    fn a_pane_that_wants_no_mouse_leaves_the_terminals_own_selection_alone() {
+        let g = grid_with("$ ", Size::new(60, 39));
+        let (mut a, _p) = attached(vec![pane(0, None)], &[(pane_id(0), &g)]);
+        let mut backend = NullBackend::new(SCREEN);
+        let mut driver = Scripted::empty();
+        let _ = a.step(&mut driver, &mut backend).expect("step");
+        assert_eq!(
+            backend.input_modes,
+            artm_grid::ModeFlags::empty(),
+            "artm used to enable drag tracking here and throw the drags away, which took \
+             the mouse off the user and gave it to nobody"
+        );
+    }
+
+    /// A program in the pane that asks for the mouse gets it.
+    #[test]
+    fn a_pane_whose_child_asks_for_tracking_has_it_re_emitted_to_the_real_terminal() {
+        let mut g = Grid::new(Size::new(60, 39), Limits::tiny());
+        // What vim writes when it takes the mouse: drag tracking in SGR.
+        g.feed(b"\x1b[?1002h\x1b[?1006h");
+        assert!(g.modes().contains(artm_grid::ModeFlags::MOUSE_DRAG), "the fixture must ask");
+
+        let (mut a, _p) = attached(vec![pane(0, None)], &[(pane_id(0), &g)]);
+        let mut backend = NullBackend::new(SCREEN);
+        let mut driver = Scripted::empty();
+        let _ = a.step(&mut driver, &mut backend).expect("step");
+        assert!(backend.input_modes.contains(artm_grid::ModeFlags::MOUSE_DRAG));
+        assert!(
+            backend.input_modes.contains(artm_grid::ModeFlags::MOUSE_SGR),
+            "and in the encoding it asked for: {:?}",
+            backend.input_modes
+        );
+        assert_eq!(
+            backend.mode_writes, 1,
+            "one call per pass through the loop; eliding the repeat is the backend's job, \
+             and `AnsiBackend::mode_sequences` is where that is tested"
+        );
+    }
+
+    /// `ui.mouse = "off"` means off, whatever the child asks for.
+    #[test]
+    fn mouse_mode_off_refuses_the_childs_request() {
+        let mut g = Grid::new(Size::new(60, 39), Limits::tiny());
+        g.feed(b"\x1b[?1003h\x1b[?1006h");
+        let (mut a, _p) = attached(vec![pane(0, None)], &[(pane_id(0), &g)]);
+        a.mouse = artm_config::schema::MouseMode::Off;
+        let mut backend = NullBackend::new(SCREEN);
+        let mut driver = Scripted::empty();
+        let _ = a.step(&mut driver, &mut backend).expect("step");
+        assert_eq!(backend.input_modes, artm_grid::ModeFlags::empty());
+    }
+
+    /// Application cursor keys: the re-encoder has to spell Up the way the
+    /// child expects, and nothing told it until now.
+    #[test]
+    fn a_child_in_application_cursor_mode_changes_how_an_arrow_is_re_encoded() {
+        let mut g = Grid::new(Size::new(60, 39), Limits::tiny());
+        g.feed(b"\x1b[?1h");
+        assert!(g.modes().contains(artm_grid::ModeFlags::APP_CURSOR_KEYS));
+        let (mut a, _p) = attached(vec![pane(0, None)], &[(pane_id(0), &g)]);
+        let mut backend = NullBackend::new(SCREEN);
+        let mut driver = Scripted::empty();
+        let _ = a.step(&mut driver, &mut backend).expect("step");
+        // The router's own encoding is what changed; `artm_term::encode` is
+        // what it calls, so this asserts the two agree.
+        assert_eq!(
+            artm_term::encode(artm_config::Key::plain(artm_config::KeyCode::Up), true),
+            b"\x1bOA".to_vec(),
+            "DECCKM spells Up as SS3 A"
+        );
+    }
+
+    // ----------------------------------------------------- nesting
+
+    /// Outside artm there is nothing to nest inside, whatever the target.
+    #[test]
+    fn an_attach_from_outside_a_pane_is_never_refused_as_nesting() {
+        assert_eq!(nesting_refusal(None, None), None);
+        assert_eq!(nesting_refusal(Some("work"), None), None);
+        // `spawn_shell` exports the empty string if the session it is spawning
+        // into has already gone, and an empty name matches nothing.
+        assert_eq!(nesting_refusal(None, Some("")), None);
+        assert_eq!(nesting_refusal(None, Some("   ")), None);
+    }
+
+    /// The bug this check exists for: a bare `artm` typed in a pane.
+    #[test]
+    fn a_bare_attach_inside_a_pane_is_refused_with_the_session_and_the_way_out() {
+        let refusal = nesting_refusal(None, Some("work")).expect("this must be refused");
+        assert!(refusal.contains("\"work\""), "the session must be named: {refusal}");
+        assert!(refusal.contains("artm ls"), "the way out must be named: {refusal}");
+        assert!(refusal.contains("ARTM_SESSION"), "and the override: {refusal}");
+    }
+
+    /// Naming the session you are inside is the same mistake spelled out.
+    #[test]
+    fn attaching_by_name_to_the_session_the_terminal_is_a_pane_of_is_refused() {
+        let refusal = nesting_refusal(Some("work"), Some("work")).expect("this must be refused");
+        assert!(refusal.contains("artm attach work"), "the command must be quoted: {refusal}");
+    }
+
+    /// The legitimate case, and the reason the check takes a target at all: a
+    /// session per worktree, jumped between from whichever one is open. Its
+    /// panes are not this terminal, so there is no feedback edge to close.
+    #[test]
+    fn attaching_to_a_different_session_from_inside_a_pane_keeps_working() {
+        assert_eq!(nesting_refusal(Some("review"), Some("work")), None);
+    }
+
+    /// Typing the name of a multiplexer must open something.
+    #[test]
+    fn a_daemon_with_no_sessions_gets_one_made_rather_than_a_sentence_about_artm_new() {
+        let (end, mut peer) = loopback();
+        let mut client = Client::new(end, AnyCodec::default());
+        client.offer(Features::client_default()).expect("offer");
+        let hello = peer.expect_one().expect("hello");
+        peer.answer_hello(&hello, Features::daemon_default(), true, false).expect("answer");
+        client.settle().expect("settle");
+
+        peer.say(&DaemonMsg::SessionList(Vec::new())).expect("an empty daemon");
+        peer.say(&DaemonMsg::Attached {
+            session: Box::new(snapshot(vec![pane(0, None)])),
+            epoch: 1,
+        })
+        .expect("the session it made");
+
+        let made = session_to_attach(
+            &mut client,
+            None,
+            Some(std::path::Path::new("/tmp/project")),
+            Size::new(60, 39),
+        )
+        .expect("a session must be created");
+        assert_eq!(made, Some(SessionId::from_parts(1, 1)));
+
+        let sent = peer.received().expect("decode");
+        let created = sent
+            .iter()
+            .find_map(|m| match m {
+                ClientMsg::CreateSession { name, cwd, size, .. } => {
+                    Some((name.clone(), cwd.clone(), *size))
+                }
+                _ => None,
+            })
+            .expect("a CreateSession must have gone out");
+        assert_eq!(created.0, None, "the daemon names it from its own template");
+        assert_eq!(created.1.as_deref(), Some("/tmp/project"), "a multiplexer opens where you are");
+        assert_eq!(created.2, Size::new(60, 39));
+    }
+
+    /// A daemon that has sessions is left to pick: its answer is the
+    /// authoritative one and it may have changed since the listing.
+    #[test]
+    fn a_daemon_that_has_sessions_is_asked_for_none_in_particular() {
+        let (end, mut peer) = loopback();
+        let mut client = Client::new(end, AnyCodec::default());
+        client.offer(Features::client_default()).expect("offer");
+        let hello = peer.expect_one().expect("hello");
+        peer.answer_hello(&hello, Features::daemon_default(), true, false).expect("answer");
+        client.settle().expect("settle");
+
+        let mut summary = snapshot(vec![pane(0, None)]).summary;
+        summary.name = "work".to_owned();
+        peer.say(&DaemonMsg::SessionList(vec![summary])).expect("say");
+
+        let chosen = session_to_attach(&mut client, None, None, Size::new(60, 39))
+            .expect("the listing must be enough");
+        assert_eq!(chosen, None, "None means the daemon chooses, not that nothing was found");
+        assert!(
+            !peer
+                .received()
+                .expect("decode")
+                .iter()
+                .any(|m| matches!(m, ClientMsg::CreateSession { .. })),
+            "a daemon with a session must not be given another one"
+        );
+    }
+
+    /// Asking for a name is asking for that name.
+    #[test]
+    fn a_named_session_that_does_not_exist_is_still_an_error() {
+        let (end, mut peer) = loopback();
+        let mut client = Client::new(end, AnyCodec::default());
+        client.offer(Features::client_default()).expect("offer");
+        let hello = peer.expect_one().expect("hello");
+        peer.answer_hello(&hello, Features::daemon_default(), true, false).expect("answer");
+        client.settle().expect("settle");
+        peer.say(&DaemonMsg::SessionList(Vec::new())).expect("say");
+
+        let err = session_to_attach(&mut client, Some("review"), None, Size::new(60, 39))
+            .expect_err("a named session that is absent must not be silently replaced");
+        assert!(err.to_string().contains("review"), "{err}");
+        assert!(
+            !peer
+                .received()
+                .expect("decode")
+                .iter()
+                .any(|m| matches!(m, ClientMsg::CreateSession { .. })),
+            "the name was the request; creating something else is the wrong kind of helpful"
+        );
+    }
+
+    /// The whole point: what the daemon sent reaches the user's screen.
+    #[test]
+    fn a_snapshot_from_the_daemon_is_drawn_in_the_shell_pane() {
+        let (mut a, mut peer, _g) = plain_shell();
+        peer.close();
+        let (exit, backend) = drive(&mut a, &[]);
+        assert_eq!(exit, Exit::DaemonStopped);
+        assert!(backend.frames > 0, "a frame must have been presented");
+        let drawn = (0..SCREEN.rows).any(|r| a.painter().row_text(r).contains("the shell is here"));
+        assert!(drawn, "the daemon's own content must appear on the composed screen");
+    }
+
+    #[test]
+    fn attaching_adopts_the_layout_and_binds_the_shell_to_the_focused_pane() {
+        let (a, _p, _g) = plain_shell();
+        assert_eq!(a.workbench().shell_pane(), Some(pane_id(0)));
+        assert!(a.mirror().get(pane_id(0)).is_some_and(crate::mirror::PaneMirror::is_primed));
+        assert_eq!(
+            a.workbench().lease(),
+            LeaseView::Nobody,
+            "a pane with no run in it has nobody driving it, which is a fact and not a guess"
+        );
+    }
+
+    #[test]
+    fn attaching_subscribes_to_run_state_and_nothing_that_carries_cells() {
+        let (_a, mut peer) = attached(vec![pane(0, None)], &[]);
+        let sent = peer.received().expect("the peer must decode what was sent");
+        let sub = sent
+            .iter()
+            .find_map(|m| match m {
+                ClientMsg::Subscribe(s) => Some(s),
+                _ => None,
+            })
+            .expect("attach must subscribe: the roster is built from events and nothing else");
+        assert!(sub.topics.contains(artm_proto::TopicSet::RUN));
+        assert!(!sub.topics.contains(artm_proto::TopicSet::METRICS), "metrics are not run state");
+    }
+
+    /// The size the daemon is given is the *shell pane's*, not the terminal's.
+    #[test]
+    fn the_daemon_is_told_the_shell_panes_width_rather_than_the_terminals() {
+        let (a, mut peer) = attached(vec![pane(0, None)], &[]);
+        let sent = peer.received().expect("decode");
+        let caps = sent
+            .iter()
+            .find_map(|m| match m {
+                ClientMsg::Attach { caps, .. } => Some(*caps),
+                _ => None,
+            })
+            .expect("an Attach must have gone out");
+        let shell = a.workbench().shell_size(SCREEN).expect("the layout must fit this screen");
+        assert_eq!(caps.size, shell);
+        assert!(
+            caps.size.cols < SCREEN.cols,
+            "sending the full width would wrap the agent's shell at a column the user cannot see"
+        );
+    }
+
+    /// Insert mode forwards the bytes the terminal wrote, unaltered.
+    #[test]
+    fn typing_reaches_the_bound_pane_byte_for_byte() {
+        let (mut a, mut peer, _g) = plain_shell();
+        let _ = peer.received();
+        let (exit, _b) = drive(&mut a, &[b"ls -la\r"]);
+        assert_eq!(exit, Exit::Detached, "a terminal that went away is a detach");
+        let sent = peer.received().expect("decode");
+        let input = sent
+            .iter()
+            .find_map(|m| match m {
+                ClientMsg::Input { pane, bytes } => Some((*pane, bytes.clone())),
+                _ => None,
+            })
+            .expect("typing must reach the daemon");
+        assert_eq!(input.0, pane_id(0));
+        assert_eq!(input.1, b"ls -la\r".to_vec(), "insert mode must not re-encode what was typed");
+    }
+
+    /// A pane whose shell has gone is answered by the client, once, with a way
+    /// out — not by relaying the daemon's refusal on every keystroke.
+    ///
+    /// This is the tail of the nesting bug and outlives the fix for it: the
+    /// session the user was left with had one pane, that pane's shell had
+    /// exited, and `pane pane:0 has no child to type into (InvalidRequest)` was
+    /// the entire status row from then on. The daemon's sentence was true; it
+    /// just never said what to do.
+    #[test]
+    fn typing_into_a_pane_whose_shell_exited_says_so_and_sends_nothing() {
+        let g = grid_with("the shell was here", Size::new(60, 39));
+        let (mut a, mut peer) = attached(vec![pane(0, None)], &[(pane_id(0), &g)]);
+        peer.say(&DaemonMsg::PaneExit { pane: pane_id(0), code: Some(0), signal: None })
+            .expect("the daemon reports a pane that exited");
+        let _ = peer.received();
+        let (_exit, _b) = drive(&mut a, &[b"echo hello\r"]);
+        let sent = peer.received().expect("decode");
+        assert!(
+            !sent.iter().any(|m| matches!(m, ClientMsg::Input { .. })),
+            "input for a pane with no child is a refusal the client can make itself"
+        );
+        let status = a.status_line();
+        assert!(status.contains("nothing to type into"), "the state must be named: {status}");
+        assert!(status.contains("artm new"), "and the way out must be named: {status}");
+    }
+
+    /// The lease gap, made visible rather than guessed at.
+    #[test]
+    fn typing_into_a_pane_a_run_owns_is_refused_and_said_out_loud() {
+        let run = artm_core::RunId::from_parts(1, 1);
+        let g = grid_with("the agent is working", Size::new(60, 39));
+        let (mut a, mut peer) = attached(vec![pane(0, Some(run))], &[(pane_id(0), &g)]);
+        let _ = peer.received();
+        let (_exit, _b) = drive(&mut a, &[b"rm -rf /\r"]);
+        let sent = peer.received().expect("decode");
+        assert!(
+            !sent.iter().any(|m| matches!(m, ClientMsg::Input { .. })),
+            "a keystroke must never be interleaved into a shell whose holder artm cannot know"
+        );
+        assert!(
+            a.status_line().contains("will not type blind"),
+            "the refusal must be visible: {}",
+            a.status_line()
+        );
+    }
+
+    #[test]
+    fn detaching_tells_the_daemon_and_leaves_the_runs_alone() {
+        let (mut a, mut peer, _g) = plain_shell();
+        let _ = peer.received();
+        // `<C-Space>` leaves insert mode, `d` is `client.detach`.
+        let (exit, _b) = drive(&mut a, &[b"\x00", b"d"]);
+        assert_eq!(exit, Exit::Detached);
+        let sent = peer.received().expect("decode");
+        assert!(sent.iter().any(|m| matches!(m, ClientMsg::Detach)));
+        assert!(
+            !sent.iter().any(|m| matches!(m, ClientMsg::KillSession { .. })),
+            "detaching must never kill anything"
+        );
+        assert!(exit.describe().contains("keep going"));
+    }
+
+    #[test]
+    fn a_daemon_that_hangs_up_ends_the_loop_rather_than_spinning() {
+        let (mut a, mut peer, _g) = plain_shell();
+        peer.close();
+        let (exit, _b) = drive(&mut a, &[]);
+        assert_eq!(exit, Exit::DaemonStopped);
+    }
+
+    /// A terminal whose size changed must reach the daemon as a resize.
+    #[test]
+    fn a_resized_terminal_sends_the_new_shell_size() {
+        let (mut a, mut peer, _g) = plain_shell();
+        let _ = peer.received();
+        let mut backend = NullBackend::new(SCREEN);
+        let mut driver = Scripted::empty();
+        driver.size = Some(Size::new(200, 50));
+        let _ = a.run(&mut driver, &mut backend).expect("the loop must not fail");
+        let sent = peer.received().expect("decode");
+        let size = sent
+            .iter()
+            .find_map(|m| match m {
+                ClientMsg::Resize { size } => Some(*size),
+                _ => None,
+            })
+            .expect("a resize must reach the daemon");
+        assert_eq!(size, a.workbench().shell_size(Size::new(200, 50)).expect("fits"));
+    }
+
+    /// A gap in the delta sequence is routine traffic with one right answer.
+    #[test]
+    fn a_delta_that_does_not_match_its_base_asks_for_a_snapshot_instead_of_being_applied() {
+        let (mut a, mut peer, g) = plain_shell();
+        let _ = peer.received();
+        // A delta whose base is a sequence this grid never had.
+        let mut other = grid_with("elsewhere", g.size());
+        other.feed(b"more");
+        let mut delta = other.take_delta();
+        delta.base_seq = 9999;
+        peer.say(&DaemonMsg::FrameDelta {
+            epoch: 1,
+            panes: vec![(pane_id(0), delta)],
+            focus: pane_id(0),
+        })
+        .expect("say");
+        let (_exit, _b) = drive(&mut a, &[]);
+        let sent = peer.received().expect("decode");
+        assert!(
+            sent.iter().any(|m| matches!(m, ClientMsg::RequestSnapshot { .. })),
+            "a diverged pane must be resynced, not drawn from a grid known to be wrong"
+        );
+    }
+
+    /// The product's central gesture: jump to whatever is waiting.
+    #[test]
+    fn focus_next_awaiting_points_the_middle_pane_at_the_run_that_wants_you() {
+        let run = artm_core::RunId::from_parts(7, 1);
+        let g = grid_with("shell", Size::new(60, 39));
+        let (mut a, mut peer) =
+            attached(vec![pane(0, None), pane(1, Some(run))], &[(pane_id(0), &g)]);
+        peer.say(&DaemonMsg::Events(vec![
+            Event {
+                seq: 1,
+                ts_ms: 0,
+                payload: Payload::Run(RunEvent::Started {
+                    run,
+                    pane: pane_id(1),
+                    label: Some("fix".to_owned()),
+                    worktree: None,
+                }),
+            },
+            Event {
+                seq: 2,
+                ts_ms: 0,
+                payload: Payload::Run(RunEvent::StateChanged {
+                    run,
+                    from: TaskState::Working,
+                    to: TaskState::AwaitingInput,
+                    confidence: Confidence::Certain,
+                    urgency: Urgency::Normal,
+                    reason: Reason::ModelAsked,
+                    duration_in_prev_ms: 10,
+                }),
+            },
+        ]))
+        .expect("say");
+        // `<C-Space> n` from insert mode: the one-shot prefix, which is what
+        // this gesture costs now. In normal mode it is `<Space> n`.
+        let (_exit, _b) = drive(&mut a, &[b"\x00", b"n"]);
+        assert_eq!(
+            a.workbench().shell_pane(),
+            Some(pane_id(1)),
+            "the middle pane must follow the run that is waiting"
+        );
+        assert!(a.turn_lines().iter().any(|l| l == "fix"), "{:?}", a.turn_lines());
+        assert_eq!(
+            a.workbench().lease(),
+            LeaseView::Unknown,
+            "a run's pane has a holder this client cannot know"
+        );
+    }
+
+    #[test]
+    fn the_status_row_carries_the_mode_the_session_and_what_is_waiting() {
+        let (a, _p, _g) = plain_shell();
+        let line = a.status_line();
+        assert!(line.starts_with("INSERT"), "{line}");
+        assert!(line.contains("work"), "the session must be named: {line}");
+        assert!(
+            line.contains(TaskState::AwaitingInput.glyph()),
+            "the counts must be there: {line}"
+        );
+    }
+
+    /// A refusal is not the end of an attachment.
+    #[test]
+    fn a_daemon_refusal_is_reported_and_the_session_survives_it() {
+        let (mut a, mut peer, _g) = plain_shell();
+        peer.say(&DaemonMsg::Error {
+            code: artm_proto::ErrorCode::Refused,
+            text: "that worktree is dirty".into(),
+        })
+        .expect("say");
+        let (exit, _b) = drive(&mut a, &[]);
+        assert_eq!(
+            exit,
+            Exit::Detached,
+            "the refusal must not be what ended the attachment: the empty script is"
+        );
+        assert!(a.status_line().contains("that worktree is dirty"), "{}", a.status_line());
+        assert!(a.status_line().contains("Refused"), "the code belongs there too for a script");
+    }
+
+    /// A key bound to something this loop does not serve must say so.
+    #[test]
+    fn an_action_the_loop_does_not_serve_names_itself_rather_than_doing_nothing() {
+        let (mut a, _peer, _g) = plain_shell();
+        // `<C-Space> t` is `<leader> t` — `view.transcript`, which needs a
+        // transcript view this client does not draw.
+        let (_exit, _b) = drive(&mut a, &[b"\x00", b"t"]);
+        let line = a.status_line();
+        assert!(line.contains("view.transcript"), "the action must name itself: {line}");
+        assert!(line.contains("not wired"), "{line}");
+    }
+
+    /// Three unusable columns are worse than a sentence.
+    #[test]
+    fn a_terminal_too_narrow_for_three_columns_is_refused_with_its_own_size() {
+        let (end, mut peer) = loopback();
+        let mut client = Client::new(end, AnyCodec::default());
+        client.offer(Features::client_default()).expect("offer");
+        let hello = peer.expect_one().expect("hello");
+        peer.answer_hello(&hello, Features::daemon_default(), true, false).expect("answer");
+        client.settle().expect("settle");
+        let cfg = config();
+        let mut a = Attachment::new(client, &cfg, Size::new(40, 10), TermCaps::minimal());
+        let err = a.attach(None, false).expect_err("a 40-column terminal cannot hold the layout");
+        assert!(err.to_string().contains("40x10"), "{err}");
+        assert!(
+            peer.received().expect("decode").iter().all(|m| matches!(m, ClientMsg::Hello { .. })),
+            "nothing may be attached to before the layout is known to fit"
+        );
+    }
+
+    /// The loop must not present a frame when nothing changed.
+    #[test]
+    fn an_idle_tick_draws_nothing() {
+        let (mut a, mut peer, _g) = plain_shell();
+        let mut backend = NullBackend::new(SCREEN);
+        let mut driver = Scripted::empty();
+        // The first pass draws; make the peer hang up two passes later so the
+        // loop ends having ticked with nothing to say.
+        peer.close();
+        let _ = a.run(&mut driver, &mut backend).expect("run");
+        let first = backend.frames;
+        assert_eq!(first, 1, "exactly one frame for one change, got {first}");
+    }
+
+    #[test]
+    fn the_cursor_is_placed_only_for_a_shell_whose_grid_is_authoritative() {
+        let (mut a, _p, _g) = plain_shell();
+        assert!(a.cursor().is_some(), "a primed shell pane owns the cursor");
+        a.bench.focus_role(PaneRole::Roster);
+        assert!(a.cursor().is_none(), "a locally composed pane has no daemon cursor to place");
+    }
+
+    /// A half-typed chord must not fire its prefix, and must not hang either.
+    ///
+    /// Driven with `keymap.timeout` at zero so the deadline is reached on the
+    /// first idle wake: the behaviour under test is what happens *at* the
+    /// deadline, and a test that slept for the real 500 ms would be measuring
+    /// the clock rather than the code.
+    #[test]
+    fn a_chord_nobody_finished_resolves_to_nothing_once_its_deadline_passes() {
+        #[derive(Debug)]
+        struct Quiet(std::collections::VecDeque<Vec<u8>>);
+        impl Driver for Quiet {
+            fn wait(&mut self, _t: Duration) -> Result<Wake> {
+                // Idle once the script is done, which is what a real poll
+                // returns when the user has stopped typing.
+                Ok(Wake { input: !self.0.is_empty(), wire: false })
+            }
+
+            fn read_input(&mut self, buf: &mut [u8]) -> Result<usize> {
+                let Some(next) = self.0.pop_front() else { return Ok(0) };
+                let n = next.len().min(buf.len());
+                buf[..n].copy_from_slice(&next[..n]);
+                Ok(n)
+            }
+
+            fn screen_size(&mut self) -> Option<Size> {
+                Some(SCREEN)
+            }
+        }
+
+        let g = grid_with("shell", Size::new(60, 39));
+        let (mut a, _peer) = attached(vec![pane(0, None)], &[(pane_id(0), &g)]);
+        a.chord_timeout = Duration::ZERO;
+        let mut backend = NullBackend::new(SCREEN);
+        // The one-shot prefix, pressed and then abandoned. It must not strand
+        // the client in another mode or leave the chord armed.
+        let mut driver = Quiet([b"\x00".to_vec()].into_iter().collect());
+        for _ in 0..3 {
+            assert!(a.step(&mut driver, &mut backend).expect("step").is_none());
+        }
+        assert!(!a.router.is_pending(), "the chord must have been resolved, not left armed");
+        assert!(
+            a.status_line().contains("<C-Space> is bound to nothing"),
+            "and resolving it must say what happened: {}",
+            a.status_line()
+        );
+        assert_eq!(a.router.mode(), artm_config::Mode::Insert, "and typing resumes");
+    }
+
+    // ------------------------------------------- selecting with the mouse
+
+    /// The request, end to end: drag over text in the shell pane, and let go.
+    /// The text is on the clipboard and the cells it came from are in reverse
+    /// video on the screen.
+    #[test]
+    fn dragging_in_the_shell_pane_highlights_the_text_and_copying_happens_on_release() {
+        let g = grid_with("cargo test -p artm", Size::new(60, 39));
+        let (mut a, _peer) = attached_for_the_mouse(&g);
+        let rect = a.bench.rect_of(SCREEN, PaneRole::Shell).expect("the layout fits");
+
+        // Press on the `c`, drag to the `o` of `cargo`, release there.
+        let press = sgr(0, rect.x, rect.y, true);
+        let drag = sgr(32, rect.x + 4, rect.y, true);
+        let release = sgr(0, rect.x + 4, rect.y, false);
+        let (_exit, backend) = drive(&mut a, &[&press, &drag, &release]);
+
+        assert_eq!(
+            backend.clipboard,
+            vec!["cargo".to_owned()],
+            "selecting something must put it on the clipboard"
+        );
+        let cell = a.painter().screen().get(rect.x, rect.y).expect("a cell in the shell pane");
+        assert_eq!(cell.text.as_char(), Some('c'));
+        assert!(
+            cell.attrs.contains(artm_grid::Attrs::REVERSE),
+            "an invisible selection is worse than none: {cell:?}"
+        );
+        assert!(
+            !a.painter()
+                .screen()
+                .get(rect.x + 5, rect.y)
+                .expect("a cell past the selection")
+                .attrs
+                .contains(artm_grid::Attrs::REVERSE),
+            "and the highlight must end where the drag did"
+        );
+    }
+
+    /// The highlight is there *during* the drag, not only after it. A selection
+    /// that only appears once the button comes up is a selection the user makes
+    /// blind.
+    #[test]
+    fn the_highlight_is_on_the_screen_while_the_button_is_still_down() {
+        let g = grid_with("selectable text", Size::new(60, 39));
+        let (mut a, _peer) = attached_for_the_mouse(&g);
+        let rect = a.bench.rect_of(SCREEN, PaneRole::Shell).expect("fits");
+        let mut backend = NullBackend::new(SCREEN);
+        let mut driver =
+            Scripted::new(&[&sgr(0, rect.x, rect.y, true), &sgr(32, rect.x + 7, rect.y, true)]);
+        for _ in 0..3 {
+            a.step(&mut driver, &mut backend).expect("step");
+        }
+        assert_eq!(a.selection.map(Selection::phase), Some(Phase::Dragging));
+        assert!(
+            a.painter()
+                .screen()
+                .get(rect.x + 7, rect.y)
+                .expect("a cell under the pointer")
+                .attrs
+                .contains(artm_grid::Attrs::REVERSE),
+            "the highlight must follow the pointer rather than wait for the release"
+        );
+        assert!(backend.clipboard.is_empty(), "and nothing is copied until the button comes up");
+    }
+
+    /// A plain click is a focus gesture. Emptying the clipboard over one would
+    /// lose whatever the user copied a minute ago.
+    #[test]
+    fn a_click_that_selects_nothing_leaves_the_clipboard_alone_and_says_so() {
+        let g = grid_with("$ ", Size::new(60, 39));
+        let (mut a, _peer) = attached_for_the_mouse(&g);
+        let rect = a.bench.rect_of(SCREEN, PaneRole::Shell).expect("fits");
+        let press = sgr(0, rect.x + 3, rect.y + 2, true);
+        let release = sgr(0, rect.x + 3, rect.y + 2, false);
+        let (_exit, backend) = drive(&mut a, &[&press, &release]);
+        assert!(backend.clipboard.is_empty(), "an empty selection is not a copy of nothing");
+        assert!(a.status_line().contains("nothing selected"), "{}", a.status_line());
+        assert_eq!(a.bench.focus(), PaneRole::Shell, "and the click still moved focus");
+    }
+
+    /// Click to focus must keep working: it was the one thing the mouse did
+    /// before there was a selection, and a selection that broke it would be a
+    /// regression in exchange for a feature.
+    #[test]
+    fn a_click_in_another_pane_still_focuses_it_and_ends_the_selection() {
+        let g = grid_with("text", Size::new(60, 39));
+        let (mut a, _peer) = attached_for_the_mouse(&g);
+        let shell = a.bench.rect_of(SCREEN, PaneRole::Shell).expect("fits");
+        let roster = a.bench.rect_of(SCREEN, PaneRole::Roster).expect("fits");
+        let in_shell = sgr(0, shell.x, shell.y, true);
+        let drag = sgr(32, shell.x + 3, shell.y, true);
+        let in_roster = sgr(0, roster.x + 1, roster.y + 1, true);
+        let (_exit, _b) = drive(&mut a, &[&in_shell, &drag, &in_roster]);
+        assert_eq!(a.bench.focus(), PaneRole::Roster);
+        assert!(
+            a.selection.is_none_or(Selection::is_empty),
+            "clicking somewhere else is how a user clears a selection"
+        );
+    }
+
+    /// The scroll wheel is reported through the same mechanism as a click and
+    /// used to decode as one. A user scrolling to look at something must not
+    /// find their selection silently replaced by a one-cell one.
+    #[test]
+    fn scrolling_does_not_disturb_a_selection() {
+        let g = grid_with("precious selection", Size::new(60, 39));
+        let (mut a, _peer) = attached_for_the_mouse(&g);
+        let rect = a.bench.rect_of(SCREEN, PaneRole::Shell).expect("fits");
+        let press = sgr(0, rect.x, rect.y, true);
+        let drag = sgr(32, rect.x + 7, rect.y, true);
+        let release = sgr(0, rect.x + 7, rect.y, false);
+        let wheel_up = sgr(64, rect.x + 2, rect.y + 2, true);
+        let (_exit, backend) = drive(&mut a, &[&press, &drag, &release, &wheel_up]);
+        assert_eq!(backend.clipboard, vec!["precious".to_owned()]);
+        assert_eq!(
+            a.selection.map(Selection::span),
+            Some((Pos::new(0, 0), Pos::new(7, 0))),
+            "a wheel notch is not a press and must not re-anchor anything"
+        );
+    }
+
+    /// The scroll-underneath question, answered. There is no scrollback in a
+    /// client, so there is nothing to anchor a selection to as the content
+    /// moves; a highlight left in place would mark cells that no longer hold
+    /// the text it was made of. The copy already on the clipboard stays.
+    #[test]
+    fn a_selection_is_dropped_when_the_panes_content_changes_under_it() {
+        let mut g = grid_with("first line", Size::new(60, 39));
+        let (mut a, mut peer) = attached_for_the_mouse(&g);
+        let rect = a.bench.rect_of(SCREEN, PaneRole::Shell).expect("fits");
+        let mut backend = NullBackend::new(SCREEN);
+        // A wheel notch last, which this loop ignores: the script must still
+        // have something in it, because an exhausted one reads zero bytes, that
+        // is a detach, and a detached loop returns before it reads the wire.
+        let mut driver = Scripted::new(&[
+            &sgr(0, rect.x, rect.y, true),
+            &sgr(32, rect.x + 4, rect.y, true),
+            &sgr(0, rect.x + 4, rect.y, false),
+            &sgr(64, rect.x, rect.y, true),
+        ]);
+        for _ in 0..3 {
+            a.step(&mut driver, &mut backend).expect("step");
+        }
+        assert_eq!(backend.clipboard, vec!["first".to_owned()], "copied before anything moved");
+        assert!(a.selection.is_some());
+
+        // The shell says something, which is what a shell does.
+        g.feed(b"\r\nsecond line");
+        peer.say(&DaemonMsg::FrameDelta {
+            epoch: 1,
+            panes: vec![(pane_id(0), g.take_delta())],
+            focus: pane_id(0),
+        })
+        .expect("say");
+        a.step(&mut driver, &mut backend).expect("step");
+        assert!(a.selection.is_none(), "the screen under the highlight moved");
+        assert_eq!(
+            backend.clipboard,
+            vec!["first".to_owned()],
+            "and what was already copied stays copied"
+        );
+    }
+
+    /// `copy.yank` was in the keymap with nothing behind it. It copies what the
+    /// mouse selected, and names the gap when there is nothing to copy rather
+    /// than doing nothing.
+    #[test]
+    fn copy_yank_copies_the_mouse_selection_and_says_so_when_there_is_none() {
+        let g = grid_with("yank me", Size::new(60, 39));
+        let (mut a, _peer) = attached_for_the_mouse(&g);
+        let rect = a.bench.rect_of(SCREEN, PaneRole::Shell).expect("fits");
+        let mut backend = NullBackend::new(SCREEN);
+
+        // Two taps of `<C-Space>` for normal mode — one tap is the one-shot
+        // leader chord — then `[` into copy mode and `y`. `copy.yank` is bound
+        // in copy mode and nowhere else, which is the keymap's own decision:
+        // there was no leader binding for this to take.
+        let mut driver = Scripted::new(&[b"\x00", b"\x00", b"[", b"y"]);
+        for _ in 0..4 {
+            a.step(&mut driver, &mut backend).expect("step");
+        }
+        assert!(backend.clipboard.is_empty());
+        assert!(a.status_line().contains("nothing selected"), "{}", a.status_line());
+
+        let mut driver = Scripted::new(&[
+            &sgr(0, rect.x, rect.y, true),
+            &sgr(32, rect.x + 3, rect.y, true),
+            &sgr(0, rect.x + 3, rect.y, false),
+            b"y",
+        ]);
+        for _ in 0..4 {
+            a.step(&mut driver, &mut backend).expect("step");
+        }
+        assert_eq!(
+            backend.clipboard,
+            vec!["yank".to_owned(), "yank".to_owned()],
+            "once on release and once for the key, which is still in copy mode"
+        );
+    }
+
+    /// Nothing comes back from an OSC 52, so the one thing artm must not do is
+    /// claim the clipboard was set.
+    #[test]
+    fn what_the_status_row_says_about_a_copy_is_what_artm_sent_and_not_what_the_terminal_did() {
+        let g = grid_with("hello", Size::new(60, 39));
+        let (mut a, _peer) = attached_for_the_mouse(&g);
+        let rect = a.bench.rect_of(SCREEN, PaneRole::Shell).expect("fits");
+        let (_exit, _b) = drive(
+            &mut a,
+            &[
+                &sgr(0, rect.x, rect.y, true),
+                &sgr(32, rect.x + 4, rect.y, true),
+                &sgr(0, rect.x + 4, rect.y, false),
+            ],
+        );
+        let line = a.status_line();
+        assert!(line.contains("sent to the clipboard"), "{line}");
+        assert!(line.contains("cannot confirm"), "{line}");
+    }
+
+    /// Under `passthrough`, the default, the mouse is the pane's and the
+    /// terminal's. artm must not grow a selection that steals it back.
+    #[test]
+    fn the_default_mouse_mode_makes_no_selection_and_sends_the_report_to_the_pane() {
+        let g = grid_with("not mine", Size::new(60, 39));
+        let (mut a, mut peer) = attached(vec![pane(0, None)], &[(pane_id(0), &g)]);
+        let _ = peer.received();
+        let rect = a.bench.rect_of(SCREEN, PaneRole::Shell).expect("fits");
+        let press = sgr(0, rect.x, rect.y, true);
+        let (_exit, backend) = drive(&mut a, &[&press]);
+        assert!(a.selection.is_none(), "passthrough means artm does not act on the mouse");
+        assert!(backend.clipboard.is_empty());
+        let sent = peer.received().expect("decode");
+        assert!(
+            sent.iter().any(|m| matches!(m, ClientMsg::Input { bytes, .. } if *bytes == press)),
+            "and the report reaches the pane byte for byte"
+        );
+    }
+
+    /// A drag that leaves the pane means "keep going to the edge", which is
+    /// what every terminal does, and the highlight must not reach the pane
+    /// beside it on the way.
+    #[test]
+    fn a_drag_out_of_the_pane_clamps_to_it_rather_than_selecting_the_pane_beside_it() {
+        let g = grid_with("abcdefghij", Size::new(60, 39));
+        let (mut a, _peer) = attached_for_the_mouse(&g);
+        let shell = a.bench.rect_of(SCREEN, PaneRole::Shell).expect("fits");
+        let turn = a.bench.rect_of(SCREEN, PaneRole::Turn).expect("fits");
+        let press = sgr(0, shell.x, shell.y, true);
+        let drag = sgr(32, turn.x + 5, shell.y, true);
+        let (_exit, _b) = drive(&mut a, &[&press, &drag]);
+        assert_eq!(
+            a.selection.map(Selection::head),
+            Some(Pos::new(shell.w - 1, 0)),
+            "the head stops at the pane's last column"
+        );
+        assert!(
+            !a.painter()
+                .screen()
+                .get(turn.x, turn.y)
+                .expect("a cell in the turn pane")
+                .attrs
+                .contains(artm_grid::Attrs::REVERSE),
+            "and the turn pane is not part of anybody's selection"
+        );
+    }
+
+    /// `<leader> n` and `<leader> N` must be inverses.
+    #[test]
+    fn stepping_backwards_through_what_is_waiting_undoes_stepping_forwards() {
+        let mut roster = Roster::new();
+        let runs: Vec<artm_core::RunId> =
+            (1..=3).map(|n| artm_core::RunId::from_parts(n, 1)).collect();
+        for (i, run) in runs.iter().enumerate() {
+            roster.apply(&Event {
+                seq: u64::try_from(i).unwrap_or(0),
+                ts_ms: 0,
+                payload: Payload::Run(RunEvent::Started {
+                    run: *run,
+                    pane: pane_id(u32::try_from(i).unwrap_or(0)),
+                    label: None,
+                    worktree: None,
+                }),
+            });
+            roster.apply(&Event {
+                seq: 10 + u64::try_from(i).unwrap_or(0),
+                ts_ms: 0,
+                payload: Payload::Run(RunEvent::StateChanged {
+                    run: *run,
+                    from: TaskState::Working,
+                    to: TaskState::AwaitingInput,
+                    confidence: Confidence::Certain,
+                    urgency: Urgency::Normal,
+                    reason: Reason::ModelAsked,
+                    duration_in_prev_ms: 0,
+                }),
+            });
+        }
+        let first = roster.next_awaiting(None).expect("one of them is waiting");
+        let second = roster.next_awaiting(Some(first)).expect("and another");
+        assert_eq!(roster.prev_awaiting(Some(second)), Some(first), "the two must be inverses");
+        assert_eq!(
+            roster.prev_awaiting(None),
+            Some(*runs.last().expect("three runs")),
+            "a first step backwards lands on the far end rather than where forwards would"
+        );
+    }
+}

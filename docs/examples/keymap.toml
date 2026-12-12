@@ -1,8 +1,13 @@
 # An example keymap layer: `~/.config/artm/keymap.toml`.
 #
-# artm is modally bound, not prefix-bound (ADR-0007). Insert mode has no default
-# bindings at all — not one — so everything you type reaches the pane untouched.
-# `<C-Space>` enters a sticky normal mode where keys are cheap and composable.
+# artm is modally bound (ADR-0007). Insert mode has no default bindings at all
+# — not one — so everything you type reaches the pane untouched.
+#
+# `<C-Space>` does two things, and no timeout decides between them: one tap
+# opens a one-shot chord against the leader bindings below and drops you back
+# into insert when it resolves (`<C-Space> n` from a shell prompt), and two taps
+# enter the sticky normal mode where keys are cheap and composable (`h j k l`,
+# `=`, `d`). Set `prefix = ""` to keep only the second.
 
 [keymap]
 base = "extend"
@@ -10,8 +15,11 @@ leader = "<Space>"
 # Not <Esc>: vim runs inside panes, and an <Esc>-based mode switch forces a
 # disambiguation timeout that makes every <Esc> feel laggy.
 mode_switch = "<C-Space>"
-# Empty by default. <C-b> collides with readline and with nested tmux.
-prefix = ""
+# The one-shot prefix, reached from insert mode. The same key as mode_switch on
+# purpose: one tap is a chord, two is the mode. It was empty until the attach
+# loop existed to need it, and the reason was <C-b> -- readline owns it, nested
+# tmux owns it twice -- rather than prefixes. <C-Space> is owned by nothing.
+prefix = "<C-Space>"
 timeout = "600ms"
 timeout_leader = "2s"
 which_key_delay = "400ms"

@@ -68,6 +68,17 @@ both of which the rest of artm depends on:
 - Arrays **replace wholesale**, with `+key` appending and `-key` removing.
 - Arrays of tables merge by an **identifying key**: `id`, `name`, `class` or
   `keys`. A new identified entry is appended rather than replacing the array.
+- A table that is an **internally tagged enum** — `[provider.credential]` and
+  `[provider.system_prompt]`, the schema's `#[serde(tag = "kind")]` types — is
+  **replaced wholesale when its tag changes**, and merges deep when it does
+  not. The other keys of such a table belong to the variant its tag names, so
+  merging a new variant onto an old one yields the union of two variants'
+  fields; with `deny_unknown_fields` on every one of them, that union does not
+  merely look odd, it fails the load with the name of a key the user never
+  wrote. The rule is keyed on the **path**, not on the key name, because
+  `[provider]` has an ordinary field called `kind` and replacing that table
+  would silently reset the model a lower layer chose. `layer::TAGGED_TABLES`
+  holds the list and a test fails when the schema grows one it does not name.
 
 A syntax error names the **file and line** and fails the whole load.
 
@@ -297,6 +308,28 @@ composable and countable.
 **Why not a prefix key** (tmux's `C-b x`): an agent session is mostly *reading*,
 with bursts of navigation. A prefix taxes every single operation to keep the
 keyspace clean. A sticky mode makes a burst of ten navigations ten keystrokes.
+
+**Amended: a one-shot prefix is served, and is on by default.** The argument
+above is about a *burst*, and it holds: ten navigations under a prefix cost
+twenty keystrokes. It says nothing about the **single** operation, which is the
+common case from a shell prompt — "show me the run that is waiting" is one
+action, and reaching it modally costs three keystrokes (`<C-Space>`, `<Space>`,
+the key) of which two are ceremony.
+
+So `keymap.prefix` — declared in the schema from the beginning and read by
+nothing — is implemented and defaults to `<C-Space>`. Pressing it in insert
+mode opens a chord against Normal mode's **leader** bindings and returns to
+insert when the chord resolves. It is the same key as `mode_switch` and they do
+not collide: **one tap opens a chord, two is the sticky switch.** Nothing is
+decided by a timeout, because a mode that depends on how fast you type is a
+mode you cannot trust.
+
+The decision this amends was never about the mechanism being wrong, it was
+about `<C-b>`: readline owns it and nested tmux owns it twice, which is why the
+key was left empty rather than the feature left out. `<C-Space>` is owned by
+nothing. `prefix = ""` restores this ADR exactly as first written, and
+`crates/artm/src/keys.rs` has that configuration under test beside the
+default.
 
 **Why `Esc` is deliberately not the mode switch.** vim runs inside panes. An
 `Esc`-based mode switch forces a disambiguation timeout on every `Esc`, which

@@ -2,7 +2,13 @@
 
 Model providers behind one trait, and the structured turn decision they return.
 
-**Current state: the decision is complete, the loop that uses it is not.**
+**Current state: the decision is complete, the loop that uses it is not — but
+one request can now be made on purpose.** `probe` asks
+`/v1/messages/count_tokens` whether a credential, an endpoint and a model id
+work, which is the question `artm provider check --probe` puts to a daemon. It
+is free, unmetered and unstreamed, so it is the one call this crate can make
+without spending anything, and it is five verdicts rather than a boolean
+because the four failures send a user to four different places.
 Everything that decides something — the request body, the SSE state machine, the
 response interpretation, the retry rails, the cost ledger — is implemented and
 tested with no network anywhere. One backend exists (Anthropic, over `reqwest`),
@@ -23,11 +29,12 @@ records are in [SPEC.md](SPEC.md).
 | `sse` | `SseDecoder`, `Assembler`, `MessagesResponse` | 14 |
 | `anthropic` | `AnthropicProvider`, `AnthropicConfig`, `build_request`, `Credential` | 17 |
 | `provider` | `Provider`, `TurnPrompt`, `TurnFuture` | 1 |
+| `probe` | `probe_body`, `classify`, `ProbeOutcome` — one free request that proves a configuration | 10 |
 | `replay` | `ReplayProvider`, `Recording` | 9 |
 | `tests/replay.rs` | A five-turn recorded run, end to end | 11 |
 | `tests/live_api.rs` | The real API — **ignored** | 2 ignored |
 
-141 tests, all passing. 2 ignored, both deliberately.
+151 tests, all passing. 2 ignored, both deliberately.
 
 ## The shape the run loop builds against
 

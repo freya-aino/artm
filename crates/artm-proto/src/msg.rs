@@ -25,7 +25,7 @@ pub const PROTO_MAJOR: u16 = 0;
 /// which rides no message of its own and so needs no feature bit: an old client
 /// decoding a `StateChanged` whose reason is a tag it has never seen fails on
 /// that one event rather than mis-reading it as another reason.
-pub const PROTO_MINOR: u16 = 2;
+pub const PROTO_MINOR: u16 = 3;
 
 pub const MAGIC: [u8; 4] = *b"ARTM";
 
@@ -55,6 +55,13 @@ bitflags::bitflags! {
         // Bits 8..=15 are RESERVED for the turn protocol and must not be
         // allocated to anything else. See [`TURN_PROTOCOL_RESERVED`] and this
         // crate's `SPEC.md`, ADR-0023.
+        //
+        /// The peer understands [`ClientMsg::CheckProvider`] and
+        /// [`DaemonMsg::ProviderStatus`].
+        ///
+        /// Bit 16: the first allocation from above the reserved range, taken
+        /// rather than bit 8 precisely because 8..=15 are promised elsewhere.
+        const PROVIDER_CHECK = 1 << 16;
     }
 }
 
@@ -92,6 +99,7 @@ impl Features {
             .union(Self::SYNC_OUTPUT)
             .union(Self::EVENTS)
             .union(Self::SCROLLBACK)
+            .union(Self::PROVIDER_CHECK)
     }
 
     /// What this build of the daemon supports.
@@ -105,6 +113,7 @@ impl Features {
             .union(Self::PASSTHROUGH)
             .union(Self::SCROLLBACK)
             .union(Self::JSON_CODEC)
+            .union(Self::PROVIDER_CHECK)
     }
 }
 
@@ -214,6 +223,79 @@ pub struct SessionSnapshot {
     pub panes: Vec<PaneSummary>,
     pub focus: PaneId,
     pub active_window: WindowId,
+}
+
+/// What a daemon would use for a run, and whether it works.
+///
+/// The answer to `artm provider check`, and it is the *daemon's* answer on
+/// purpose: a credential is resolved in the daemon's own environment — an
+/// environment variable of its process, a file it can read, a command it can
+/// run — so a client that resolved one locally would be answering a question
+/// nobody asked. The daemon is also the only peer that knows whether runs are
+/// enabled at all.
+///
+/// Nothing here is a secret. [`Self::credential_source`] names where the
+/// credential is read from and [`Self::credential`] describes the resolved
+/// value's form and length, which is what distinguishes a truncated paste from
+/// a revoked key without putting either on a screen.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderStatus {
+    /// `provider.kind`, as configured.
+    pub kind: String,
+    pub model: String,
+    pub effort: String,
+    /// The endpoint a turn would call.
+    pub endpoint: String,
+    /// Where the credential is read from, e.g. `environment variable
+    /// $ANTHROPIC_API_KEY`.
+    pub credential_source: String,
+    /// The resolved credential's form and length. `None` when it did not
+    /// resolve, and then [`Self::credential_error`] says why.
+    pub credential: Option<String>,
+    pub credential_error: Option<String>,
+    /// Whether this daemon would start a run at all. False under
+    /// `artmd --no-runs`, where everything above is still worth reporting.
+    pub runs_enabled: bool,
+    /// The result of reaching the endpoint, when one was asked for.
+    pub probe: Option<ProbeReport>,
+}
+
+/// What one probe request found.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProbeReport {
+    pub verdict: ProbeVerdict,
+    /// The sentence the provider crate wrote for this verdict.
+    pub detail: String,
+    pub latency_ms: u64,
+}
+
+/// A probe's verdict.
+///
+/// `Accepted` is the only one that proves anything: see
+/// [`Self::is_proven`]. The others are four different places to look, which is
+/// why this is not a boolean.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProbeVerdict {
+    /// The endpoint authenticated the credential and knows the model.
+    Accepted,
+    /// The endpoint answered but has no token counter, so the credential was
+    /// not checked. Expected of a gateway.
+    NotImplemented,
+    /// The credential was refused.
+    Unauthorized,
+    /// The model id was refused.
+    ModelRejected,
+    /// No answer, or an answer nothing could be read from.
+    Unreachable,
+}
+
+impl ProbeVerdict {
+    /// Whether the configuration is now known to work.
+    #[must_use]
+    pub const fn is_proven(self) -> bool {
+        matches!(self, Self::Accepted)
+    }
 }
 
 /// Why a handshake was refused.
@@ -332,6 +414,17 @@ pub enum ClientMsg {
         run: artm_core::RunId,
         action: RunAction,
     },
+    /// Report what this daemon would use for a run, and optionally reach the
+    /// provider to prove it.
+    ///
+    /// Appended rather than inserted, and gated on
+    /// [`Features::PROVIDER_CHECK`], per [`TURN_PROTOCOL_RESERVED`]'s rule.
+    CheckProvider {
+        /// Make one request to the provider. Free and unmetered — it is a token
+        /// count, not a turn — but it does reach the network, so it is asked
+        /// for rather than assumed.
+        probe: bool,
+    },
     /// Block until a run reaches a state, for scripting. The daemon answers with
     /// `WaitResult`.
     Wait {
@@ -412,6 +505,9 @@ pub enum DaemonMsg {
         timed_out: bool,
     },
 
+    /// The answer to [`ClientMsg::CheckProvider`].
+    ProviderStatus(Box<ProviderStatus>),
+
     Error {
         code: ErrorCode,
         text: String,
@@ -433,6 +529,7 @@ impl ClientMsg {
     pub const fn required_feature(&self) -> Option<Features> {
         match self {
             Self::Subscribe(_) | Self::Unsubscribe => Some(Features::EVENTS),
+            Self::CheckProvider { .. } => Some(Features::PROVIDER_CHECK),
             Self::Scroll { .. } | Self::RequestSnapshot { .. } => Some(Features::SCROLLBACK),
             // Passthrough is a field rather than its own message, so the bit is
             // required only when the field is set. Attaching without it must
@@ -472,6 +569,7 @@ impl DaemonMsg {
     pub const fn required_feature(&self) -> Option<Features> {
         match self {
             Self::Events(_) => Some(Features::EVENTS),
+            Self::ProviderStatus(_) => Some(Features::PROVIDER_CHECK),
             Self::Passthrough { .. } => Some(Features::PASSTHROUGH),
             Self::Snapshot { .. } => Some(Features::SCROLLBACK),
             Self::HelloOk { .. }

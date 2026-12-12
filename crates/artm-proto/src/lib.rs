@@ -34,9 +34,9 @@ pub use frame::{
     CHANNEL_CONTROL, Codec, FlushState, FrameFlags, FrameHeader, FrameReader, FrameWriter,
     HEADER_LEN, MAX_PAYLOAD, PushResult,
 };
-pub use handshake::{DEFAULT_SESSION, Negotiated, lock_path, socket_dir, socket_path};
+pub use handshake::{DEFAULT_SESSION, Negotiated, SESSION_ENV, lock_path, socket_dir, socket_path};
 pub use msg::{
     ClientCaps, ClientMsg, DaemonMsg, ErrorCode, Features, HelloError, LayoutOp, PROTO_MAJOR,
-    PROTO_MINOR, PaneSummary, RunAction, ScrollTarget, SessionSnapshot, SessionSummary,
-    TURN_PROTOCOL_RESERVED,
+    PROTO_MINOR, PaneSummary, ProbeReport, ProbeVerdict, ProviderStatus, RunAction, ScrollTarget,
+    SessionSnapshot, SessionSummary, TURN_PROTOCOL_RESERVED,
 };

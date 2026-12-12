@@ -15,11 +15,12 @@ called `ask_user`; when it says a command failed, it is because artm read the
 exit status out of band. There is no screen-scraping and no heuristic anywhere
 in the tree.
 
-Linux, Rust, 15 crates, 1,151 tests.
+Linux, Rust, 15 crates, 1,289 tests.
 
-> **Status: it runs, and it has never called a model.** `artmd` serves clients,
-> owns PTYs and streams frames; `artm` talks to it; a shell in a pane reaches
-> your screen. But the machine this was built on has no API key, so the turn
+> **Status: it runs, you can attach to it, and it has never called a model.**
+> `artmd` serves clients, owns PTYs and streams frames; `artm` talks to it; and
+> `artm attach` puts the agent's real shell on your screen in three panes. But
+> the machine this was built on has no API key, so the turn
 > loop has been assembled, wired and tested — and never driven in anger. That is
 > [gap 1](#what-is-missing), and it is the one thing standing between artm and
 > being useful. Treat this as a working skeleton with an untested heart, not as
@@ -58,28 +59,104 @@ cargo install --git https://github.com/freya-aino/artm artm artmd
 ```sh
 cargo build --release          # if you are working on it rather than using it
 
-# The daemon. It does not claim a terminal, and it logs to a file rather than to
-# stderr: a log line written onto a composed screen corrupts the compositor's
-# front buffer with nothing downstream able to detect it.
-./target/release/artmd --log-file /tmp/artmd.log &
+# Open it. No daemon running? It starts one. No session? It makes one, in the
+# directory you are standing in.
+./target/release/artm
 
-# The client.
+# The rest of the verbs, none of which need a terminal.
 ./target/release/artm new work          # a session with a real shell in it
 ./target/release/artm ls --mem          # what exists, and what it costs
 ./target/release/artm run "fix the failing test" --label fix
 ./target/release/artm wait --label fix --timeout-ms 60000
 ./target/release/artm kill work
 ./target/release/artm kill-server
+
+# The daemon, when you would rather run it yourself -- under a service manager,
+# or with a key in its environment. It claims no terminal, and it logs to a
+# file rather than to stderr: a log line written onto a composed screen
+# corrupts the compositor's front buffer with nothing downstream able to
+# detect it.
+./target/release/artmd --log-file /tmp/artmd.log &
 ```
 
 `artm run` needs `ANTHROPIC_API_KEY` in the **daemon's** environment and fails
 with a sentence naming it when it is missing. `artmd --no-runs` serves
 everything else and refuses runs up front instead of per run.
 
-`artm attach` is **not implemented**: it connects, claims the terminal, and
-returns an error. Everything it needs — the mirror, the compositor, the key
-router, the three-pane layout — is built and tested; the loop that drives them
-off one poll is not written. It is the client's only remaining gap.
+```sh
+./target/release/artm provider check            # what a run would use
+./target/release/artm provider check --probe    # and whether it actually works
+```
+
+`artm provider check` is answered by the **daemon**, which is the point: a
+credential is resolved in the daemon's environment — one of its environment
+variables, a file it can read, a command it can run — so a client that checked
+its own would be answering a question nobody asked. It reports the kind, the
+model, the effort, the endpoint, where the credential is read from, whether it
+resolved, and whether this daemon starts runs at all. The credential itself is
+never printed: the line says `resolved to an API key of 108 characters`, which
+is enough to tell a truncated paste from a revoked key and not enough to be
+one.
+
+`--probe` makes one request — `/v1/messages/count_tokens`, which is free,
+unmetered and not streamed — and reports one of five verdicts. Only
+`Accepted` proves anything, and a gateway without a token counter is reported
+as *the credential was NOT checked* rather than as a failure, because the
+recommended way to reach another model today is a gateway speaking the
+Anthropic Messages API.
+
+```sh
+./target/release/artm                   # the three panes: runs, shell, turn
+```
+
+**That is the whole of it.** `artm` with no verb attaches, as `tmux` and
+`zellij` do when you type their names; with no daemon it starts one
+(`daemon.autostart`, which defaulted to `true` from the day the schema was
+written and was honoured by nothing until the attach loop existed to need it);
+and with no session it creates one in your working directory. `artm attach
+<name>` still names a session, and a name that does not exist is still an
+error, because the name was the request.
+
+`artm attach` **works**. One poll over the terminal and the socket drives the
+mirror, the compositor, the key router and the three-pane layout; the daemon's
+deltas arrive and are drawn, typing reaches the agent's shell, `<C-Space>`
+leaves insert mode and `d` detaches without touching a run. It is driven
+against the real daemon by a test that types `echo` into a real bash and asserts
+the shell's own echo reaches the composed screen.
+
+Typing goes to your shell — `$SHELL`, not bash — because insert mode forwards
+every byte untouched. Commands are reached with **`<C-Space>`**, which does two
+things and lets no timeout decide between them: **one tap** opens a chord
+against the leader bindings and returns you to the shell when it resolves, so
+`<C-Space> n` jumps to whichever run is waiting on you; **two taps** enter the
+sticky normal mode, where `h j k l` move focus, `=` equalises, `d` detaches and
+`Q` kills the session. That one-tap prefix is ADR-0007's amendment: the ADR's
+case against a prefix was about a *burst* of ten navigations, and it still
+holds, but it said nothing about the single operation that is the common case
+from a prompt.
+
+**The mouse belongs to whoever asked for it.** `vim` in the shell pane gets
+tracking because it turned it on; a shell prompt asks for nothing, so the mouse
+stays your terminal's and click-drag selection — and your terminal's
+copy-on-select — keeps working. `ui.mouse` is the policy: `off` never claims
+it, `passthrough` is the child's own modes, `artm` takes click and drag for the
+client. artm used to claim drag tracking on every attach and then discard every
+drag, which took selection away from the user and gave a mouse to nobody.
+
+Under `artm` it now has a selection of its own: drag in the shell pane and what
+you cover is highlighted as you go, and letting go copies it with an OSC 52, so
+the text lands on the clipboard of the machine in front of you even across ssh.
+Nothing replies to an OSC 52, so the status row says what artm sent rather than
+claiming your terminal took it. A selection goes away when the pane's output
+scrolls under it, because there is no scrollback in a client to anchor it to —
+what was already copied stays copied.
+
+Two more things are worth knowing before you attach. **It serves thirteen of
+the keymap's chords** and every other binding names itself on the status row
+instead of doing nothing. And **it will not type into a pane that has a run in
+it**: nothing on the wire carries artm-shell's lease holder, so a run's pane is
+read-only and says so, while a pane with no run is yours. See
+[crates/artm/README.md](crates/artm/README.md#what-is-missing).
 
 ## How it is put together
 
@@ -89,28 +166,32 @@ is a `grep -c '#[test]'`.
 | Crate | What it owns | Tests |
 |---|---|---|
 | [artm-core](crates/artm-core/README.md) | Ids, geometry, the task vocabulary, slot maps | 30 |
-| [artm-config](crates/artm-config/README.md) | Layered configuration, the trust gate, the keymap | 95 |
+| [artm-config](crates/artm-config/README.md) | Layered configuration, the trust gate, the keymap | 100 |
 | [artm-grid](crates/artm-grid/README.md) | Terminal emulation, scrollback, grid deltas | 67 |
 | [artm-pty](crates/artm-pty/README.md) | Forking onto a PTY; child exit as a `pidfd` | 23 |
-| [artm-proto](crates/artm-proto/README.md) | The wire protocol, framing, negotiation | 78 |
+| [artm-proto](crates/artm-proto/README.md) | The wire protocol, framing, negotiation | 79 |
 | [artm-session](crates/artm-session/README.md) | Sessions, windows, panes, the layout tree | 46 |
 | [artm-worktree](crates/artm-worktree/README.md) | Worktree lifecycle and the removal rails | 51 |
 | [artm-shell](crates/artm-shell/README.md) | The framed bash: dispatch, capture, the lease | 141 |
 | [artm-sandbox](crates/artm-sandbox/README.md) | The bubblewrap profile, its rails and its argv | 59 |
-| [artm-term](crates/artm-term/README.md) | The local terminal: TTY, compositor, input | 69 |
-| [artm-provider](crates/artm-provider/README.md) | The model call, SSE, interpretation, cost | 141 |
+| [artm-term](crates/artm-term/README.md) | The local terminal: TTY, compositor, input, the clipboard | 90 |
+| [artm-provider](crates/artm-provider/README.md) | The model call, SSE, interpretation, cost, the probe | 151 |
 | `artm-run` | The turn loop, the floor queue, the ceilings | 84 |
-| [artm](crates/artm/README.md) | The client: CLI, protocol, three panes | 173 |
-| [artmd](crates/artmd/README.md) | The daemon: the loop that uses all of it | 89 |
+| [artm](crates/artm/README.md) | The client: CLI, protocol, three panes, the attach loop, the selection | 263 |
+| [artmd](crates/artmd/README.md) | The daemon: the loop that uses all of it | 100 |
 | [artm-tests](crates/artm-tests/README.md) | Cross-crate vocabulary tests | 5 |
 
-**1,151 tests pass and none fail**, with 23 more `#[ignore]`d because they fork
+**1,289 tests pass and none fail**, with 23 more `#[ignore]`d because they fork
 a real `bash`, a real `bwrap`, or reach the real Anthropic API.
 
-Eight of `artmd`'s are **end to end over a real unix socket**, driving the real
+Ten of `artmd`'s are **end to end over a real unix socket**, driving the real
 client against the real daemon: a handshake, a session, a shell forked onto a
-PTY, and what that shell printed arriving in the client's own mirror as a delta
-it applied. Nothing in that path is substituted.
+PTY, what that shell printed arriving in the client's own mirror as a delta it
+applied, and — since the attach loop exists — the whole three-pane client
+attaching, typing through the real keymap and detaching, and `artm provider
+check` asked of the daemon and rendered by the client. Nothing in that path is
+substituted except the terminal's own descriptor, which is a socket pair,
+because a test that claimed the tty would break the session that ran it.
 
 ## Decisions worth knowing before reading the code
 
@@ -164,7 +245,15 @@ locking anywhere in `artmd`, and every crate below it owns its state behind
    inside it, the provider, the turn loop — and orders every pre-fork failure
    onto the caller's thread, so a run that cannot start fails at `artm run` with
    a sentence. That much is confirmed. Everything after it is untried.
-2. **`artm attach` is not implemented**, as above.
+2. **`artm attach` serves twelve chords and no signal.** The loop is built and
+   tested; what is thin is what it does with the keymap, which binds over a
+   hundred chords. Copy mode is blocked on gap 3 below. And a resize is noticed
+   by re-measuring on a 100 ms tick rather than by `SIGWINCH`, because
+   `rustix`'s `sigaction` is `unsafe` and this tree forbids `unsafe` outside
+   `artm-pty` — so a resize reaches the daemon within a tick instead of at once.
+   The lease a client shows is also still local: nothing on the wire carries
+   artm-shell's holder, so attaching to a *run's* pane is read-only by
+   construction rather than by choice.
 3. **Scrollback has no path to a client.** `ScrollTarget` asks for rows above
    the viewport, `Snapshot` is the only message that carries rows, and
    `Grid::snapshot` is clamped to the viewport *by design* so that attach cost
@@ -277,6 +366,20 @@ and sessions outliving clients is the reason it exists. A client and daemon
 that disagree about `PROTO_MAJOR` cannot half-talk to each other — the major
 version is part of the socket path, so the client finds no socket rather than
 mis-decoding a frame.
+
+**Another provider.** `provider.kind` accepts `anthropic` and nothing else.
+The key used to also accept `openai-compatible` and `mock`, which
+`artmd/src/launch.rs` then ignored — it builds an Anthropic backend
+unconditionally — so the first sent Anthropic-shaped requests to an OpenAI
+endpoint and reported whatever 400 came back, and the second made real calls
+while reading as a dry run. Both are now refused at load with what to do
+instead. What to do instead is a gateway that speaks the Anthropic Messages API
+with `provider.base_url` pointed at it, which works today and keeps artm's
+`bash`/`ask_user` tool contract intact. A real second backend is not an HTTP
+problem: the turn decision is read out of Anthropic `tool_use` blocks and the
+confidence rules depend on them, so it needs a second SSE assembler, a second
+mapping into `Decision`, and a pricing answer for model ids the cost ledger has
+never heard of.
 
 `Cargo.toml` used to claim "Linux, Rust, no C". That is no longer true: `libc`
 arrives by two independent routes, `tokio → signal-hook-registry` and

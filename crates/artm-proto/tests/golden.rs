@@ -210,6 +210,7 @@ fn every_client_msg() -> Vec<ClientMsg> {
             label: None,
         },
         ClientMsg::RunControl { run: run(), action: RunAction::Interrupt },
+        ClientMsg::CheckProvider { probe: false },
         ClientMsg::Wait { run: Some(run()), label: None, state: None, timeout_ms: None },
     ];
     for m in &all {
@@ -231,6 +232,7 @@ fn every_client_msg() -> Vec<ClientMsg> {
             | ClientMsg::Unsubscribe
             | ClientMsg::SpawnRun { .. }
             | ClientMsg::RunControl { .. }
+            | ClientMsg::CheckProvider { .. }
             | ClientMsg::Wait { .. } => {}
         }
     }
@@ -264,6 +266,7 @@ fn every_daemon_msg() -> Vec<DaemonMsg> {
             code: Some(0),
             timed_out: false,
         },
+        DaemonMsg::ProviderStatus(Box::new(provider_status())),
         DaemonMsg::Error { code: ErrorCode::NotFound, text: "nope".to_owned() },
     ];
     for m in &all {
@@ -282,7 +285,38 @@ fn every_daemon_msg() -> Vec<DaemonMsg> {
             | DaemonMsg::PaneExit { .. }
             | DaemonMsg::Events(_)
             | DaemonMsg::WaitResult { .. }
+            | DaemonMsg::ProviderStatus(_)
             | DaemonMsg::Error { .. } => {}
+        }
+    }
+    all
+}
+
+fn provider_status() -> artm_proto::ProviderStatus {
+    artm_proto::ProviderStatus {
+        kind: "anthropic".to_owned(),
+        model: "claude-opus-5-5".to_owned(),
+        effort: "high".to_owned(),
+        endpoint: "https://api.anthropic.com".to_owned(),
+        credential_source: "environment variable $ANTHROPIC_API_KEY".to_owned(),
+        credential: None,
+        credential_error: Some("unset".to_owned()),
+        runs_enabled: true,
+        probe: None,
+    }
+}
+
+fn every_probe_verdict() -> Vec<artm_proto::ProbeVerdict> {
+    use artm_proto::ProbeVerdict as V;
+    let all =
+        vec![V::Accepted, V::NotImplemented, V::Unauthorized, V::ModelRejected, V::Unreachable];
+    for v in &all {
+        match v {
+            V::Accepted
+            | V::NotImplemented
+            | V::Unauthorized
+            | V::ModelRejected
+            | V::Unreachable => {}
         }
     }
     all
@@ -698,13 +732,25 @@ fn a_state_change_event_is_pinned() {
 #[test]
 fn every_client_msg_variant_keeps_its_tag() {
     pin_tags("ClientMsg", &every_client_msg());
-    assert_eq!(every_client_msg().len(), 18, "ClientMsg's variant count is itself pinned");
+    assert_eq!(every_client_msg().len(), 19, "ClientMsg's variant count is itself pinned");
 }
 
 #[test]
 fn every_daemon_msg_variant_keeps_its_tag() {
     pin_tags("DaemonMsg", &every_daemon_msg());
-    assert_eq!(every_daemon_msg().len(), 15, "DaemonMsg's variant count is itself pinned");
+    assert_eq!(every_daemon_msg().len(), 16, "DaemonMsg's variant count is itself pinned");
+}
+
+/// The probe's verdict is the one field of a `ProviderStatus` a script would
+/// branch on, so its tags are pinned like any other wire enum.
+#[test]
+fn every_probe_verdict_keeps_its_tag() {
+    pin_tags("ProbeVerdict", &every_probe_verdict());
+    assert_eq!(every_probe_verdict().len(), 5);
+    assert!(artm_proto::ProbeVerdict::Accepted.is_proven());
+    for v in every_probe_verdict().into_iter().skip(1) {
+        assert!(!v.is_proven(), "only Accepted proves anything: {v:?}");
+    }
 }
 
 #[test]
@@ -815,15 +861,18 @@ fn feature_bits_keep_their_values() {
     assert_eq!(Features::PASSTHROUGH.bits(), 1 << 5);
     assert_eq!(Features::SCROLLBACK.bits(), 1 << 6);
     assert_eq!(Features::JSON_CODEC.bits(), 1 << 7);
+    // Bit 16, not bit 8: 8..=15 are promised to the turn protocol, so the first
+    // bit allocated after that promise was made is the first one above it.
+    assert_eq!(Features::PROVIDER_CHECK.bits(), 1 << 16);
     assert_eq!(
         Features::all().bits(),
-        0xff,
-        "eight bits are allocated; a ninth means a bit was taken without a \
+        0x1_00ff,
+        "nine bits are allocated; a tenth means a bit was taken without a \
          golden, or taken out of the range reserved for the turn protocol"
     );
     // The set is exchanged as a transparent u32, so the width is wire too.
     pin(&Features::SCROLLBACK, "40");
-    pin(&Features::all(), "ff01");
+    pin(&Features::all(), "ff8104");
 }
 
 #[test]
@@ -959,7 +1008,10 @@ fn a_peer_that_did_not_negotiate_a_bit_is_never_sent_a_message_that_rides_it() {
     // nothing.
     let bare = Negotiated { features: Features::empty(), codec: Codec::Postcard, proto_minor: 0 };
     let gated = every_daemon_msg().iter().filter(|m| !bare.allows(m.required_feature())).count();
-    assert_eq!(gated, 3, "Events, Passthrough and Snapshot are the gated daemon messages");
+    assert_eq!(
+        gated, 4,
+        "Events, Passthrough, Snapshot and ProviderStatus are the gated daemon messages"
+    );
     assert!(bare.allows(DaemonMsg::Detached.required_feature()));
 }
 

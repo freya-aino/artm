@@ -10,6 +10,8 @@
 //! - scalars override
 //! - arrays replace, with `+key` appending and `-key` removing
 //! - arrays of tables merge by an identifying key (`id`, `name`, `class`, `keys`)
+//! - **a tagged table whose tag changes is replaced, not merged** — see
+//!   [`TAGGED_TABLES`]
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -78,6 +80,70 @@ impl Layer {
 /// This is what lets a user file redefine one entry of an identified array by
 /// name without restating the whole list.
 const IDENTITY_KEYS: &[&str] = &["id", "name", "class", "keys", "server"];
+
+/// Tables that are an internally tagged enum, by dotted path.
+///
+/// These are the schema's `#[serde(tag = "kind")]` enums, and deep merge is
+/// *wrong* for them. A tagged table's other keys belong to the variant its tag
+/// names, so merging a new variant's keys onto an old variant's leaves the
+/// union of two variants' fields — and every one of these enums also carries
+/// `deny_unknown_fields`, so the result does not merely look odd, it fails to
+/// load.
+///
+/// The bug this fixes was reachable from the project's own documentation.
+/// `[provider.credential]` defaults to `{ kind = "env", var = "..." }`, so a
+/// user file saying
+///
+/// ```toml
+/// [provider.credential]
+/// kind = "file"
+/// path = "/home/you/.secrets/anthropic"
+/// ```
+///
+/// — which `docs/examples/provider.toml` suggests in so many words — merged to
+/// `{ kind = "file", var = "...", path = "..." }` and the daemon refused to
+/// start with `unknown field 'var', expected 'path'`. Switching a credential
+/// from an environment variable to a file or a password manager was therefore
+/// impossible, and the error named the key the user had not written.
+///
+/// **Paths rather than a bare `kind` test**, deliberately: `[provider]` has an
+/// ordinary field *called* `kind`, and a rule keyed on the name alone would
+/// replace the whole `[provider]` table when a layer set it — silently
+/// resetting the model and the effort a lower layer had chosen. The tag of a
+/// union and a field that happens to share its name are different things, and
+/// only the schema knows which is which.
+///
+/// `every_tagged_table_in_the_schema_is_listed_here` fails the day a third one
+/// is added, which is the only thing that keeps this list honest.
+pub const TAGGED_TABLES: &[&str] = &["provider.credential", "provider.system_prompt"];
+
+/// The key that carries the variant, for every enum in [`TAGGED_TABLES`].
+const TAG_KEY: &str = "kind";
+
+/// Whether these two tables are the same tagged table naming different
+/// variants.
+///
+/// Both halves matter. A base with no tag is a partial table from a layer that
+/// said nothing about the variant, and merging is right there; two tables
+/// naming the *same* variant are two partial descriptions of one thing, and
+/// merging is right there too — which is what lets a user file change only the
+/// `var` of an env credential.
+fn tag_changed(base: &toml::Table, over: &toml::Table) -> bool {
+    match (base.get(TAG_KEY), over.get(TAG_KEY)) {
+        (Some(b), Some(o)) => b != o,
+        _ => false,
+    }
+}
+
+/// Drop the provenance of everything under a path that is being replaced.
+///
+/// Without this, `artm config dump --origin` would keep attributing the
+/// replaced variant's keys to the file that set them, for keys that are no
+/// longer in the configuration at all.
+fn forget_origins(path: &str, origins: &mut BTreeMap<String, Origin>) {
+    let prefix = format!("{path}.");
+    origins.retain(|key, _| key != path && !key.starts_with(&prefix));
+}
 
 /// A parsed configuration layer.
 #[derive(Debug, Clone)]
@@ -207,6 +273,14 @@ fn merge_value(
 ) {
     match (base, over) {
         (toml::Value::Table(b), toml::Value::Table(o)) => {
+            // A tagged table whose tag changed is a different variant, not an
+            // extension of the one below it. See `TAGGED_TABLES`.
+            if TAGGED_TABLES.contains(&path) && tag_changed(b, o) {
+                forget_origins(path, origins);
+                *b = o.clone();
+                record_origins(over, path, origin, origins);
+                return;
+            }
             for (key, oval) in o {
                 // `+key` appends to an array, `-key` removes from it.
                 if let Some(bare) = key.strip_prefix('+') {
@@ -320,6 +394,115 @@ mod tests {
             Some(100),
             "an untouched key from a lower layer must survive"
         );
+    }
+
+    /// The bug: a credential could not be switched from an environment
+    /// variable to a file, because the default's `var` survived the merge and
+    /// `deny_unknown_fields` then refused the result.
+    #[test]
+    fn a_tagged_table_whose_kind_changes_replaces_the_variant_below_it() {
+        let mut m = Merged::new();
+        m.apply(&doc(
+            "[provider.credential]\nkind = \"env\"\nvar = \"ANTHROPIC_API_KEY\"\n",
+            "defaults",
+            Layer::Defaults,
+        ));
+        m.apply(&doc(
+            "[provider.credential]\nkind = \"file\"\npath = \"/home/u/.secrets/key\"\n",
+            "/home/u/provider.toml",
+            Layer::User,
+        ));
+        let t = m.get("provider.credential").expect("the table survives").clone();
+        let t = t.as_table().expect("a table").clone();
+        assert_eq!(t.get("kind").and_then(|v| v.as_str()), Some("file"));
+        assert_eq!(t.get("path").and_then(|v| v.as_str()), Some("/home/u/.secrets/key"));
+        assert!(
+            !t.contains_key("var"),
+            "the old variant's keys must not survive, or deny_unknown_fields refuses the \
+             load with the name of a key the user never wrote: {t:?}"
+        );
+        assert!(
+            m.origin_of("provider.credential.var").is_none(),
+            "and the provenance of a key that is gone must go with it"
+        );
+        assert_eq!(m.origin_of("provider.credential.path").map(|o| o.layer), Some(Layer::User));
+    }
+
+    /// The other half: two layers describing the *same* variant still merge, so
+    /// a user file can change one field of a credential without restating it.
+    #[test]
+    fn a_tagged_table_whose_kind_is_unchanged_still_merges_field_by_field() {
+        let mut m = Merged::new();
+        m.apply(&doc(
+            "[provider.credential]\nkind = \"env\"\nvar = \"ANTHROPIC_API_KEY\"\n",
+            "defaults",
+            Layer::Defaults,
+        ));
+        m.apply(&doc("[provider.credential]\nvar = \"WORK_KEY\"\n", "u.toml", Layer::User));
+        assert_eq!(
+            m.get("provider.credential.kind").and_then(|v| v.as_str()),
+            Some("env"),
+            "a layer that said nothing about the variant must not lose it"
+        );
+        assert_eq!(m.get("provider.credential.var").and_then(|v| v.as_str()), Some("WORK_KEY"));
+    }
+
+    /// A field that merely shares the tag's name is not a tag.
+    ///
+    /// `[provider]` has an ordinary `kind`, and a rule keyed on the name alone
+    /// would replace the whole table when a layer set it — resetting the model
+    /// and the effort a lower layer had chosen, silently.
+    #[test]
+    fn a_table_with_an_ordinary_field_called_kind_still_merges() {
+        let mut m = Merged::new();
+        m.apply(&doc(
+            "[provider]\nkind = \"anthropic\"\nmodel = \"claude-opus-5-5\"\neffort = \"high\"\n",
+            "defaults",
+            Layer::Defaults,
+        ));
+        m.apply(&doc("[provider]\nkind = \"mock\"\n", "u.toml", Layer::User));
+        assert_eq!(m.get("provider.kind").and_then(|v| v.as_str()), Some("mock"));
+        assert_eq!(
+            m.get("provider.model").and_then(|v| v.as_str()),
+            Some("claude-opus-5-5"),
+            "the rest of the table is not the tag's to discard"
+        );
+        assert_eq!(m.get("provider.effort").and_then(|v| v.as_str()), Some("high"));
+    }
+
+    /// The list of tagged tables is maintained by hand, so this is what keeps
+    /// it from falling behind the schema.
+    ///
+    /// It counts `#[serde(tag = ...)]` in the schema rather than naming the
+    /// paths, because the thing that must not happen is a *third* tagged enum
+    /// arriving with nobody noticing: its first user would hit the same
+    /// `unknown field` refusal, from the same cause, with the same
+    /// non-obvious message.
+    #[test]
+    fn every_tagged_table_in_the_schema_is_listed_here() {
+        let schema = include_str!("schema.rs");
+        let tagged = schema.matches("serde(tag = ").count();
+        assert_eq!(
+            tagged,
+            TAGGED_TABLES.len(),
+            "the schema has {tagged} internally tagged enums and TAGGED_TABLES lists {}. \
+             Add the new one's dotted path, or its first user will be told that a key \
+             they never wrote is unknown.",
+            TAGGED_TABLES.len()
+        );
+        // And every listed path really is a table with a tag in it, as the
+        // defaults serialize.
+        let value = toml::Value::try_from(crate::schema::Config::default()).expect("serialize");
+        for path in TAGGED_TABLES {
+            let mut cur = &value;
+            for part in path.split('.') {
+                cur = cur.get(part).unwrap_or_else(|| panic!("{path} is not in the schema"));
+            }
+            assert!(
+                cur.as_table().is_some_and(|t| t.contains_key(TAG_KEY)),
+                "{path} is listed as a tagged table but has no {TAG_KEY:?} key: {cur:?}"
+            );
+        }
     }
 
     #[test]

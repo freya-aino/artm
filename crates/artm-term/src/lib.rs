@@ -12,13 +12,15 @@
 //!   legitimately diverge on resize, reattach and resync.
 
 pub mod ansi;
+pub mod clipboard;
 pub mod compositor;
 pub mod input;
 pub mod render;
 pub mod tty;
 
 pub use ansi::AnsiBackend;
-pub use compositor::{Chrome, Compositor, Screen};
-pub use input::{InputDecoder, InputEvent, MouseEvent, bracketed_paste, encode};
+pub use clipboard::{Copied, osc52};
+pub use compositor::{Chrome, Compositor, Restyle, Screen};
+pub use input::{InputDecoder, InputEvent, MouseEvent, Wheel, bracketed_paste, encode};
 pub use render::{NullBackend, RenderBackend, RenderOp, TermCaps};
 pub use tty::{RealTerminal, TtyGuard};

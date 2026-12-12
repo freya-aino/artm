@@ -1,8 +1,9 @@
 # artm — specification
 
-**Status: to-be, and largely built.** See [README.md](README.md) for what is;
-the one verb still unbuilt is `attach`, whose loop is not written.
-See [README.md](README.md) for the current state.
+**Status: to-be, and built.** Every verb in the table below is served,
+`attach` included. See [README.md](README.md) for what exists and for the
+gaps that remain inside it — most of the keymap, and a lease the wire cannot
+yet describe.
 
 ## Scope
 
@@ -32,17 +33,124 @@ The interactive path, in order:
    serves the modal layer only.
 6. On exit, by any path including a panic, restore the terminal.
 
-> **This is the glue that does not exist.** artm-term declares `artm-proto` and
-> uses nothing from it: no code anywhere applies a delta arriving from a daemon
-> to a compositor. That seam is this crate's main job.
+> **This was the glue that did not exist**, and `src/attach.rs` is now it.
+> Steps 1-6 are implemented and the loop is driven against the real daemon by
+> `crates/artmd/tests/socket.rs`. Two deviations from the list above, both
+> deliberate and both recorded in the module's own doc: the descriptor handed
+> to `TtyGuard` is a duplicate of stdin rather than artm-term's `enter_stdin`,
+> because `tests/safety.rs` forbids naming that function in this crate; and the
+> daemon is started into its own **process group** rather than its own session,
+> because `setsid` needs `pre_exec` and this crate forbids `unsafe` — a daemon
+> claims no terminal, so it does not need to lead a session, and the group is
+> what keeps a `^C` in the client's terminal from reaching it.
+>
+> `daemon.autostart` is honoured, for `attach` only. A verb that merely reports
+> state must not start a daemon in order to tell you it has no sessions.
 
 Resize: `SIGWINCH` must reach the daemon as a resize message, and the daemon's
 authoritative new geometry must come back as a snapshot rather than being
 assumed locally.
 
+> **The signal is not used.** `rustix::process::sigaction` is `unsafe` and this
+> workspace forbids `unsafe` outside artm-pty, so the size is re-measured on
+> every wake and the poll carries a 100 ms ceiling. The requirement that
+> matters — the daemon hears about the resize, and its answer rather than local
+> arithmetic is what gets drawn — holds; the latency does not. The size sent is
+> the *shell pane's*, not the terminal's, because the three-pane layout is the
+> client's and the daemon reflows the agent's shell to whatever size it is
+> given.
+
 Detach must leave every agent running. A client crash must be indistinguishable,
 from the daemon's side, from a clean detach.
 
+## Nesting
+
+A client **must not** attach a terminal to the session that terminal is a pane
+of. It must refuse before it claims the terminal or starts a daemon, and the
+refusal must name the session it is inside and an action the user can take.
+
+Attaching from inside a pane to a **different** session **must keep working**.
+It is a real workflow — a session per worktree, moved between from whichever one
+is open — and it is not what this rule is about.
+
+The client knows it is inside a pane from `$ARTM_SESSION`
+(`artm_proto::SESSION_ENV`), which the daemon exports into every pane it spawns
+and whose value is the session's name. That makes the variable a contract
+between the two binaries, which is why its name lives in artm-proto beside the
+socket path rather than in either of them.
+
+> **Why a refusal and not a repair**, since the obvious reading of "artm inside
+> artm" is that it should merely look odd. Three separate mechanisms were
+> observed, and the third has no fix:
+>
+> 1. **The geometry collapses.** The size a client sends is its shell pane's,
+>    about a third of its terminal, and [artmd](../artmd/SPEC.md#session-geometry)
+>    applies it to the whole session. A nested client's terminal *is* a pane of
+>    that session, so the size it measures is a function of the size it just
+>    sent: each round divides by three, and two rounds from a 240-column
+>    terminal leave the session under `MIN_COLS`, at which point the nested
+>    client stops drawing *and* stops resizing. The outer client never puts the
+>    size back, because it re-sends only when its own terminal changes.
+> 2. **The pane renders itself.** The nested client draws its shell column from
+>    the grid of the pane it writes into. That converges rather than amplifies —
+>    the recursion is clipped by the column — but what it converges on is a
+>    picture of a picture of nothing.
+> 3. **Keystrokes stop reaching a shell.** The nested client holds the pane's
+>    pty in raw mode, so keys the outer client forwards to that pane are read by
+>    the *inner* client's router. Nothing echoes and nothing runs; and once the
+>    pane's shell eventually exits, the daemon answers every further keystroke
+>    with "pane … has no child to type into", which is how the bug was first
+>    reported.
+>
+> Fixing (1) alone leaves (3), and (3) is not a bug but a fact: one terminal,
+> one owner. `tmux` reaches the same conclusion and says so in the same shape.
+
+A pane whose child has exited is a related and separate case: the client
+**must** answer typing into it itself, naming the exit and a way out, rather
+than relaying the daemon's per-keystroke refusal.
+## Selecting with the mouse, and the clipboard
+
+Under `ui.mouse = "artm"` the client takes click and drag tracking for itself,
+and what it does with them is: click to focus a pane, drag in the shell pane to
+select, release to copy. Requirements, in the order they bite:
+
+- **A selection is visible or it does not exist.** The highlight goes up while
+  the button is still down, through
+  [`Compositor::restyle`](../artm-term/SPEC.md#a-composed-frame-is-writable-and-restylable-by-rect),
+  which keeps the glyphs and the pane's own colours. An invisible selection is
+  worse than none: the user cannot tell it from a dead mouse.
+- **The model is plain and the loop is a driver.** `src/select.rs` is anchor,
+  head and phase in the *pane's* coordinate space, with no pane, socket or
+  backend in it. Screen coordinates would be wrong after a resize moved the
+  pane; grid coordinates would need the grid in order to draw.
+- **A selection is a run of text, not a block:** the tail of its first row, the
+  rows between, the head of its last, with each row's trailing blanks dropped.
+  A grid row is padded to the pane's width, so keeping the padding would make
+  every multi-row selection useless.
+- **An empty or whitespace-only selection copies nothing and clears nothing.** A
+  single click is a focus gesture, and a clipboard emptied by one loses what
+  the user copied a minute ago.
+- **A selection does not survive the pane's content moving.** There is no
+  scrollback in a client ([gap 3](../../README.md#what-is-missing)), so there is
+  nothing to anchor a selection to as output scrolls under it, and a highlight
+  left in place would mark cells that no longer hold the text it was made of.
+  The same answer covers a resize. What was already copied stays copied.
+- **The copy is an OSC 52, and the status row says what artm *sent*.** Nothing
+  replies, so a terminal without the feature is indistinguishable from one that
+  obliged, and artm must not claim otherwise. Too much text is refused rather
+  than truncated. Both rules are artm-term's and
+  [specified there](../artm-term/SPEC.md#the-clipboard-is-an-osc-52-and-nothing-comes-back);
+  a selection of one viewport cannot reach the limit, which is why the limit
+  lives where it can be tested.
+- **`ui.mouse = "passthrough"`, the default, keeps all of this off.** The mouse
+  then belongs to the program in the pane, or, when nothing has asked for it,
+  to the terminal — which is where its own copy-on-select lives, and taking
+  that away to offer a worse copy of it would be a bad trade.
+
+`copy.yank` is served and copies the mouse's selection; it is bound in copy
+mode, which is the only place the default keymap puts it. Copy mode **proper**
+— a keyboard way to make a selection, with motions — needs scrollback and is
+not here.
 ## CLI surface
 
 These verbs are already referred to by doc comments and tests elsewhere in the
@@ -50,6 +158,7 @@ workspace, so they are specified rather than optional:
 
 | Command | Does |
 |---|---|
+| `artm` | No verb at all: attach, starting a daemon and creating a session if there is none |
 | `artm attach [target]` | Attach to a session; with no target, the most recently *active* one |
 | `artm ls` | List sessions, windows, panes and run states. Works without a tty |
 | `artm trust [--allow-exec] <path>` | Approve a project config; `--allow-exec` is a separate grant |

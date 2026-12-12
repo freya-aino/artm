@@ -52,17 +52,21 @@ exactly: the remainder goes somewhere deterministic rather than being lost.
 
 ## Panes
 
-A pane is one terminal owning one pty, with a kind: an agent run, a plain shell,
-or a viewer.
+A pane is one terminal owning one pty, with a kind: a plain shell, or a viewer
+that artm renders itself.
 
 - **Title precedence is fixed**: an explicit user name, then the OSC title the
   program set, then a default derived from the kind. A user who named a pane
   must not have that name overwritten by a program.
-- Agent panes are **identifiable as such**, because the status bar and the run
-  state machine both need to know. They carry no harness name: artm is the
-  harness, so there is nothing left to name, and *which* run a pane is showing
-  is the pane's `run` field — the same fact `artm-proto`'s `PaneSummary` puts on
-  the wire — rather than a second copy buried in its kind.
+- **A pane holds an agent exactly when it holds a run.** There is no agent
+  *kind*: there used to be, meaning "artm's own turn loop renders here and
+  there is no pty", and that kind of pane stopped existing when the harness
+  became a process of its own
+  ([ADR-0038](../artm-agent/SPEC.md#adr-0038--the-harness-is-a-process-and-its-interface-is-a-chat)).
+  An agent is a child in a pty like any other child, so the fact that
+  distinguishes its pane is the `run` field — which `artm-proto`'s
+  `PaneSummary` already puts on the wire — and not a second copy of it buried
+  in a kind that could disagree.
 - A viewer pane names a view that something still owns. There is no cache report
   and no MCP status view, because the pivot deleted both of those subsystems.
 - Feeding output marks the pane **dirty**; the daemon's frame tick consults

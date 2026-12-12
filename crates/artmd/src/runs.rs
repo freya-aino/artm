@@ -49,12 +49,12 @@ pub struct RunRecord {
     pub session: SessionId,
     pub pane: PaneId,
     pub label: Option<String>,
-    /// What is running this agent: this daemon's turn loop, or a child in the
-    /// pane's pty.
+    /// The `[[harness]]` entry this agent was started from, and `None` for an
+    /// agent artm did not start.
     ///
-    /// The client's one use for it is whether its keystrokes can reach the
-    /// agent, and the daemon's is telling an adopted agent from a launched one.
-    pub host: artm_proto::AgentHost,
+    /// It tells an adopted agent from a spawned one, and gives a client a name
+    /// to show. It is never a permission: every agent is a child in a pane.
+    pub harness: Option<String>,
     pub worktree: Option<artm_core::WorktreeId>,
     pub state: TaskState,
     pub started_ms: u64,
@@ -256,7 +256,7 @@ mod tests {
             session,
             pane: PaneId::from_parts(0, 1),
             label: label.map(ToOwned::to_owned),
-            host: artm_proto::AgentHost::Daemon,
+            harness: None,
             worktree: None,
             state: TaskState::Starting,
             started_ms: 0,

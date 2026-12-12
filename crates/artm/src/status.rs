@@ -94,11 +94,25 @@ pub struct RosterEntry {
     /// the session they are in, so this cannot be folded from the event stream.
     /// See [`Roster::adopt_agents`].
     pub session: Option<artm_core::SessionId>,
-    /// What is running this agent, once the inventory has said.
+    /// The harness this agent came from, once the inventory has said.
     ///
-    /// `None` means the client does not know yet, which is a reason to refuse
-    /// to type rather than a reason to guess.
-    pub host: Option<artm_proto::AgentHost>,
+    /// A name for a line that has room for it, and nothing more: it is never
+    /// consulted about whether a client may type, because every agent is a
+    /// child process in a pane's pty and reads what you send it.
+    ///
+    /// `None` after the inventory has spoken is a *fact* — an agent artm did
+    /// not start has no name artm could print — which is why it is
+    /// [`Self::listed`] and not this field that says whether the client is
+    /// still owed an answer.
+    pub harness: Option<String>,
+    /// Whether an inventory listing has described this agent.
+    ///
+    /// The client hears of a run through `RunEvent::Started`, which names a run
+    /// and a pane and nothing else. Everything else — which session it is in,
+    /// which harness it came from — arrives with `AgentList`, and this is how
+    /// the client knows it has not arrived yet rather than inferring it from a
+    /// field that is legitimately empty.
+    pub listed: bool,
     pub label: String,
     /// Shown when the user set no label. The harness name used to serve this
     /// purpose; artm is the harness now, so there is no name to borrow and the
@@ -119,7 +133,8 @@ impl RosterEntry {
             run,
             pane,
             session: None,
-            host: None,
+            harness: None,
+            listed: false,
             label: String::new(),
             fallback_name: format!("run {}", run.raw()),
             // Unknown, not Starting: artm has heard a run exists and nothing
@@ -137,25 +152,10 @@ impl RosterEntry {
     /// The distinction the sort and the counts rest on: a `needs_attention`
     /// state at `Confidence::Low` is a *maybe*, and a product that shouts about
     /// maybes trains you to ignore it.
-    /// Whether keystrokes from this client could reach the agent at all.
-    ///
-    /// A fact about the pane rather than a judgement: an agent the daemon
-    /// drives renders into a pane that has no pty, so there is nothing there to
-    /// type into. Unknown counts as no — the client refuses rather than
-    /// discovering it one keystroke at a time.
-    #[must_use]
-    pub fn takes_input(&self) -> bool {
-        self.host.as_ref().is_some_and(artm_proto::AgentHost::takes_input)
-    }
-
     /// The harness's name, for a line that has room for it.
     #[must_use]
     pub fn harness(&self) -> Option<&str> {
-        match &self.host {
-            Some(artm_proto::AgentHost::Pane { harness }) => harness.as_deref(),
-            Some(artm_proto::AgentHost::Daemon) => Some("artm"),
-            None => None,
-        }
+        self.harness.as_deref()
     }
 
     #[must_use]
@@ -297,7 +297,8 @@ impl Roster {
             match self.entries.iter_mut().find(|e| e.run == a.run) {
                 Some(e) => {
                     e.session = Some(a.session);
-                    e.host = Some(a.host.clone());
+                    e.harness = a.harness.clone();
+                    e.listed = true;
                     e.pane = a.pane;
                     if e.label.is_empty()
                         && let Some(label) = &a.label
@@ -308,7 +309,8 @@ impl Roster {
                 None => {
                     let mut e = RosterEntry::new(a.run, a.pane);
                     e.session = Some(a.session);
-                    e.host = Some(a.host.clone());
+                    e.harness = a.harness.clone();
+                    e.listed = true;
                     e.label = a.label.clone().unwrap_or_default();
                     e.state = a.state;
                     e.confidence = a.confidence;
@@ -341,7 +343,7 @@ impl Roster {
     /// through `RunEvent::Started` has no session until a listing says so.
     #[must_use]
     pub fn wants_inventory(&self) -> bool {
-        self.entries.iter().any(|e| e.session.is_none() || e.host.is_none())
+        self.entries.iter().any(|e| e.session.is_none() || !e.listed)
     }
 
     /// Fold one event in.

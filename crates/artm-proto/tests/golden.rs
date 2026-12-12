@@ -327,7 +327,7 @@ fn agent_summary() -> artm_proto::AgentSummary {
         pane: pane(),
         run: run(),
         label: Some("review".to_owned()),
-        host: artm_proto::AgentHost::Pane { harness: Some("claude".to_owned()) },
+        harness: Some("claude".to_owned()),
         state: TaskState::Working,
         confidence: Confidence::Certain,
         exit_code: None,
@@ -344,7 +344,7 @@ fn provider_status() -> artm_proto::ProviderStatus {
         credential_source: "environment variable $ANTHROPIC_API_KEY".to_owned(),
         credential: None,
         credential_error: Some("unset".to_owned()),
-        runs_enabled: true,
+        provider_reachable: true,
         probe: None,
     }
 }

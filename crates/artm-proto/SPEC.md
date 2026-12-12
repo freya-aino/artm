@@ -278,6 +278,19 @@ artm defends against — it could as easily start a pane and type into it — an
 in `AGENT_ENV` is addressing, not authority: it names a pane unambiguously where a
 `PaneId` from a per-session slot map cannot.
 
+**What the summary no longer carries, and why that is a simplification.** An
+`AgentSummary` had an `AgentHost` on it: `Daemon` for an agent this daemon's own
+turn loop drove, `Pane { harness }` for a child process in a pty. The client's
+one use for it was deciding whether a keystroke could reach the agent at all —
+a daemon-driven run rendered into a pane with *no pty*, so there was nothing
+there to type into. That kind of agent stopped existing when the turn loop
+became a process of its own
+([ADR-0038](../artm-agent/SPEC.md#adr-0038--the-harness-is-a-process-and-its-interface-is-a-chat)),
+so the field is now `harness: Option<String>` — a name for a line that has room
+for it, and never a permission. **Every agent is a child in a pane's pty, so
+every agent reads what you type**, and `PROTO_MINOR` is 6 because a removal is
+as breaking under postcard as an addition.
+
 **The configuration table reuses a name ADR-0020 deleted, deliberately.** `HarnessSpec`
 is `name`, an argv, an environment, a working directory and a report mode. It has no
 state rules, no priority order, no exit classifier, no render or deliver templates and

@@ -39,8 +39,7 @@ pub use handshake::{
     socket_dir, socket_path,
 };
 pub use msg::{
-    AgentHost, AgentReport, AgentSummary, ClientCaps, ClientMsg, DaemonMsg, ErrorCode, Features,
-    HelloError, LayoutOp, PROTO_MAJOR, PROTO_MINOR, PaneSummary, ProbeReport, ProbeVerdict,
-    ProviderStatus, RunAction, ScrollTarget, SessionPath, SessionSnapshot, SessionSummary,
-    TURN_PROTOCOL_RESERVED,
+    AgentReport, AgentSummary, ClientCaps, ClientMsg, DaemonMsg, ErrorCode, Features, HelloError,
+    LayoutOp, PROTO_MAJOR, PROTO_MINOR, PaneSummary, ProbeReport, ProbeVerdict, ProviderStatus,
+    RunAction, ScrollTarget, SessionPath, SessionSnapshot, SessionSummary, TURN_PROTOCOL_RESERVED,
 };

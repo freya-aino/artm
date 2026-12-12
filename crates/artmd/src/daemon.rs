@@ -1216,9 +1216,8 @@ impl Daemon {
         let Some(s) = self.reg.get_mut(session) else {
             return self.fail(client, ErrorCode::NotFound, format!("no session {session}"));
         };
-        // A shell pane, not an agent pane: `PaneKind::Agent` means the daemon's
-        // turn loop renders into it and there is no pty. A harness has real
-        // bytes, so it is an ordinary pane with an extraordinary child.
+        // An ordinary pane with an extraordinary child: a harness writes real
+        // bytes to a real pty, and nothing in this daemon renders into a pane.
         let pane = s.panes.insert_with(|id| {
             let window = s.windows.first().map_or_else(|| WindowId::from_parts(0, 1), |w| w.id);
             Pane::new(id, window, PaneKind::Shell, size, pane_cwd, limits)
@@ -1252,7 +1251,7 @@ impl Daemon {
             session,
             pane,
             label: label.map(ToOwned::to_owned),
-            host: artm_proto::AgentHost::Pane { harness: Some(spec.name.clone()) },
+            harness: Some(spec.name.clone()),
             worktree,
             state: TaskState::Starting,
             started_ms: now_ms,
@@ -1443,14 +1442,13 @@ impl Daemon {
                 // know what they ran. Naming it from the pane's title would be
                 // a guess, and this is the one path in the daemon that exists
                 // to avoid guessing.
-                let host = artm_proto::AgentHost::Pane { harness: None };
                 let worktree = self.reg.get(session).and_then(|s| s.worktree);
                 self.runs.insert(RunRecord {
                     id: run,
                     session,
                     pane,
                     label: report.label.clone(),
-                    host,
+                    harness: None,
                     worktree,
                     state: TaskState::Starting,
                     started_ms: now_ms,
@@ -1527,7 +1525,7 @@ impl Daemon {
                 pane: r.pane,
                 run: r.id,
                 label: r.label.clone(),
-                host: r.host.clone(),
+                harness: r.harness.clone(),
                 state: r.state,
                 confidence: Confidence::Certain,
                 exit_code: r.exit_code,
@@ -1613,7 +1611,7 @@ impl Daemon {
             // Starting an agent needs no provider in this process — the agent
             // brings its own. What this says is whether *this* daemon could
             // answer the probe below at all.
-            runs_enabled: self.prober.reachable(),
+            provider_reachable: self.prober.reachable(),
             probe: None,
         };
 
@@ -2113,7 +2111,6 @@ impl Daemon {
                         id: pid,
                         size: p.grid.size(),
                         cwd: p.cwd.clone(),
-                        agent: p.is_agent(),
                         run: p.run,
                     })
                     .collect(),
@@ -2127,7 +2124,7 @@ impl Daemon {
                 session: r.session,
                 pane: r.pane,
                 label: r.label.clone(),
-                host: r.host.clone(),
+                harness: r.harness.clone(),
                 state: r.state,
                 started_ms: r.started_ms,
                 summary: r.summary.clone(),
@@ -2178,7 +2175,7 @@ impl Daemon {
                 session: r.session,
                 pane: r.pane,
                 label: r.label.clone(),
-                host: r.host.clone(),
+                harness: r.harness.clone(),
                 worktree: None,
                 state: if was_live { TaskState::Killed } else { r.state },
                 started_ms: r.started_ms,
@@ -2450,8 +2447,8 @@ pub(crate) mod tests {
         let agent = agents[0];
         assert_eq!(agent.label.as_deref(), Some("review"));
         assert_eq!(
-            agent.host,
-            artm_proto::AgentHost::Pane { harness: Some("claude".to_owned()) },
+            agent.harness.as_deref(),
+            Some("claude"),
             "a spawned harness names itself, which an adopted pane cannot"
         );
         assert_ne!(agent.pane, before, "it got a pane of its own");
@@ -2684,12 +2681,7 @@ pub(crate) mod tests {
 
         let agent = d.runs.by_pane(pane).expect("the pane now has a run");
         assert_eq!(agent.label.as_deref(), Some("review"), "the harness may name itself");
-        assert_eq!(
-            agent.host,
-            artm_proto::AgentHost::Pane { harness: None },
-            "an agent artm did not start is hosted in the pane and unnamed"
-        );
-        assert!(agent.host.takes_input(), "and a client may type into it");
+        assert_eq!(agent.harness, None, "an agent artm did not start has no name artm could print");
     }
 
     /// A second report is a transition, not a second agent.
@@ -4115,7 +4107,7 @@ pub(crate) mod tests {
         assert_eq!(status.model, "claude-opus-5-5", "the configured model, resolved to its id");
         assert_eq!(status.effort, "high");
         assert!(status.endpoint.starts_with("http"), "{}", status.endpoint);
-        assert!(status.runs_enabled, "this daemon can reach a provider");
+        assert!(status.provider_reachable, "this daemon can reach a provider");
         assert!(
             status.credential_source.contains("artm-no-such-credential-file"),
             "the source must be named without being read: {}",
@@ -4180,7 +4172,7 @@ pub(crate) mod tests {
         let mut d = Daemon::new(cfg, Box::new(MockSupervisor::new()), Box::new(RefusingProber), 0);
         let c = join(&mut d);
         let status = status_of(&d.handle(c, &ClientMsg::CheckProvider { probe: false }, 0));
-        assert!(!status.runs_enabled, "a refusing prober is not a reachable provider");
+        assert!(!status.provider_reachable, "a refusing prober reaches no provider");
     }
 
     /// And one that can is handed off rather than answered twice.

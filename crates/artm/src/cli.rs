@@ -508,8 +508,8 @@ pub fn render_provider(
         (None, Some(e)) => out.line(&format!("\tDID NOT RESOLVE: {e}"))?,
         (None, None) => out.line("\tDID NOT RESOLVE, and the daemon said why not")?,
     }
-    if !status.runs_enabled {
-        out.line("runs\tdisabled on this daemon; `artm run` will be refused")?;
+    if !status.provider_reachable {
+        out.line("provider\tunreachable from this daemon; a probe will not be attempted")?;
     }
     match &status.probe {
         // "Not requested" and "requested and not attempted" are different
@@ -547,11 +547,9 @@ fn render_agents(out: &mut Output, agents: &[artm_proto::AgentSummary]) -> Resul
     }
     for a in agents {
         let glyph = crate::status::StateGlyph::of(a.state, a.confidence);
-        let host = match &a.host {
-            artm_proto::AgentHost::Daemon => "artm".to_owned(),
-            artm_proto::AgentHost::Pane { harness: Some(h) } => h.clone(),
-            artm_proto::AgentHost::Pane { harness: None } => "-".to_owned(),
-        };
+        // "-" rather than a guess: an agent artm did not start has no name to
+        // print, and the pane's title would be whatever its program last set.
+        let host = a.harness.clone().unwrap_or_else(|| "-".to_owned());
         out.line(&format!(
             "{} {} {} {} {} {}",
             a.run,
@@ -1123,7 +1121,7 @@ mod tests {
             pane: artm_core::PaneId::from_parts(0, 1),
             run: artm_core::RunId::from_parts(2, 1),
             label: Some("review".to_owned()),
-            host: artm_proto::AgentHost::Pane { harness: Some("claude".to_owned()) },
+            harness: Some("claude".to_owned()),
             state: artm_core::TaskState::AwaitingInput,
             confidence: artm_core::Confidence::Medium,
             exit_code: None,
@@ -1497,7 +1495,7 @@ mod tests {
             credential_source: "environment variable $ANTHROPIC_API_KEY".to_owned(),
             credential: Some("an API key of 108 characters".to_owned()),
             credential_error: None,
-            runs_enabled: true,
+            provider_reachable: true,
             probe: Some(artm_proto::ProbeReport {
                 verdict: artm_proto::ProbeVerdict::Accepted,
                 detail: "the endpoint accepted the credential and the model".to_owned(),
@@ -1528,14 +1526,14 @@ mod tests {
             credential_source: "file /home/you/.secrets/anthropic".to_owned(),
             credential: None,
             credential_error: Some("no such file".to_owned()),
-            runs_enabled: false,
+            provider_reachable: false,
             probe: None,
         };
         let (mut out, captured) = Output::buffer();
         render_provider(&mut out, &base, false).expect("render");
         let text = captured.text();
         assert!(text.contains("DID NOT RESOLVE: no such file"), "{text}");
-        assert!(text.contains("runs\tdisabled"), "{text}");
+        assert!(text.contains("provider\tunreachable"), "{text}");
         assert!(text.contains("probe\tnot requested"), "{text}");
 
         let unproven = artm_proto::ProviderStatus {

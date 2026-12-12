@@ -36,7 +36,18 @@ pub const PROTO_MAJOR: u16 = 0;
 /// [`Reason::HarnessReported`](crate::Reason::HarnessReported) — which, like
 /// `Reason::ModelAsked` before it, rides a field rather than a message and so
 /// makes an old peer fail on one event instead of mis-reading it.
-pub const PROTO_MINOR: u16 = 5;
+///
+/// Bumped to 6 by a *removal*, which is the rarer case and the one worth
+/// spelling out: `AgentSummary.host` was an `AgentHost` enum distinguishing an
+/// agent the daemon drove from a harness in a pane, and the first kind stopped
+/// existing when the turn loop became a process of its own. The field is now
+/// `harness: Option<String>`. Under postcard this is as breaking as any other
+/// shape change — the bytes of a two-variant enum and of an `Option<String>`
+/// have nothing in common — so it is a minor bump and not a silent edit.
+/// `ProviderStatus.runs_enabled` became `provider_reachable` in the same pass,
+/// which costs no bytes at all (a `bool` is a `bool`) but would have been a lie
+/// to leave standing.
+pub const PROTO_MINOR: u16 = 6;
 
 pub const MAGIC: [u8; 4] = *b"ARTM";
 
@@ -301,9 +312,12 @@ pub struct ProviderStatus {
     /// resolve, and then [`Self::credential_error`] says why.
     pub credential: Option<String>,
     pub credential_error: Option<String>,
-    /// Whether this daemon would start a run at all. False under
-    /// `artmd --no-runs`, where everything above is still worth reporting.
-    pub runs_enabled: bool,
+    /// Whether this daemon can reach a provider at all. False under
+    /// `artmd --no-provider`, where everything above is still worth reporting.
+    ///
+    /// It says nothing about whether an agent can run: an agent is a process
+    /// with its own credential, and this daemon only ever spawns it.
+    pub provider_reachable: bool,
     /// The result of reaching the endpoint, when one was asked for.
     pub probe: Option<ProbeReport>,
 }
@@ -563,33 +577,6 @@ pub struct AgentReport {
     pub label: Option<String>,
 }
 
-/// What is running an agent.
-///
-/// Two cases and no third, and the difference is a fact about the pane rather
-/// than a judgement: a run the daemon drives has no pty at all — its pane is
-/// fed the turn's own rendering — so there is nothing there to type into, while
-/// a harness in a pane is a child process reading its terminal. A client that
-/// got this wrong would either refuse to let you answer an agent or send
-/// keystrokes nothing will ever read.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum AgentHost {
-    /// This daemon's own turn loop. No pty, read-only.
-    Daemon,
-    /// A child process in the pane's pty. `harness` is the `[[harness]]` entry
-    /// it was started from, and `None` for an agent artm did not start — one
-    /// somebody ran in a pane by hand, which artm learns of when it reports.
-    Pane { harness: Option<String> },
-}
-
-impl AgentHost {
-    /// Whether keystrokes from a client reach this agent.
-    #[must_use]
-    pub const fn takes_input(&self) -> bool {
-        matches!(self, Self::Pane { .. })
-    }
-}
-
 /// One agent, as the inventory describes it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentSummary {
@@ -597,9 +584,17 @@ pub struct AgentSummary {
     pub pane: PaneId,
     pub run: artm_core::RunId,
     pub label: Option<String>,
-    /// What is running this agent, which decides whether a client may type
-    /// into its view.
-    pub host: AgentHost,
+    /// The `[[harness]]` entry this agent was started from, and `None` for one
+    /// artm did not start — somebody ran it in a pane by hand, and artm learnt
+    /// of it when it reported.
+    ///
+    /// It is a name for a line that has room for it, never a permission: every
+    /// agent is a child process in a pane's pty, so every agent reads what you
+    /// type. There used to be an `AgentHost` here because an agent could also
+    /// be the daemon's own turn loop, rendering into a pane with no pty; that
+    /// kind of agent no longer exists
+    /// ([ADR-0038](../../artm-agent/SPEC.md#adr-0038--the-harness-is-a-process-and-its-interface-is-a-chat)).
+    pub harness: Option<String>,
     pub state: artm_core::TaskState,
     pub confidence: artm_core::Confidence,
     pub exit_code: Option<i32>,

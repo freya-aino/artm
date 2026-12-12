@@ -924,39 +924,40 @@ impl<D: Duplex> Attachment<D> {
         }
     }
 
-    /// The view's lease, from three facts and no guesses.
+    /// The view's lease, from two facts and no guesses.
     ///
-    /// A pane with no run in it is an ordinary terminal and takes typing. A
-    /// pane with an agent in it depends on **what is hosting that agent**, and
-    /// this is the one place the client says something stronger than `Unknown`
-    /// about a pane with a run in it:
+    /// **Every agent is a child process in a pane's pty**, so every live pane
+    /// takes typing: a chat harness reads its terminal, and answering one *is*
+    /// typing into its view. That is what collapsed this function. It used to
+    /// have a third case — an agent the daemon drove, rendering into a pane
+    /// with no pty, which could never be typed into and whose question needed a
+    /// turn protocol nobody had designed — and that kind of agent stopped
+    /// existing when the loop became a process of its own
+    /// ([ADR-0038](../../artm-agent/SPEC.md#adr-0038--the-harness-is-a-process-and-its-interface-is-a-chat)).
     ///
-    /// - A **harness in a pane** is a child process in a pty. artm never writes
-    ///   to that pty, so there is nothing for a keystroke to interleave with,
-    ///   and answering such an agent *is* typing into its view. Refusing would
-    ///   make a foreign harness a second-class citizen, which is the thing this
-    ///   whole layer exists to prevent.
-    /// - An agent **the daemon drives** renders into a pane that has no pty at
-    ///   all. [`LeaseView::Blocked`] when it has certainly asked a question —
-    ///   that much is a `RunEvent` artm received — and never typeable, because
-    ///   answering it needs a turn protocol that does not exist yet.
-    /// - **Not knowing** is a refusal. An uncertainly-waiting agent does not
-    ///   unlock anything either: the whole argument of [`crate::status`] is
-    ///   that a maybe must not be acted on as a certainty, and typing into a
-    ///   live pty is acting on it.
+    /// What is left:
+    ///
+    /// - A pane this client cannot see, or one whose child has exited, is
+    ///   [`LeaseView::Unknown`] — a refusal, because artm will not type blind.
+    /// - A live pane is typeable. [`LeaseView::Blocked`] when the agent in it
+    ///   has *certainly* asked something, which is only a louder way of saying
+    ///   the same thing: `could_claim` includes it, so a keystroke claims the
+    ///   lease and goes through.
+    ///
+    /// An *uncertainly* waiting agent gets no special treatment, deliberately:
+    /// the whole argument of [`crate::status`] is that a maybe must not be
+    /// acted on as a certainty.
     fn derive_view_lease(&self) -> LeaseView {
         let Some(pane) = self.bench.view_pane() else { return LeaseView::Unknown };
-        if self.panes.iter().any(|s| s.id == pane && s.exited.is_some()) {
+        let Some(summary) = self.panes.iter().find(|s| s.id == pane) else {
+            return LeaseView::Unknown;
+        };
+        if summary.exited.is_some() {
             return LeaseView::Unknown;
         }
-        if self.panes.iter().any(|s| s.id == pane && s.run.is_none()) {
-            return LeaseView::Nobody;
-        }
         match self.roster.entries().find(|e| e.pane == pane) {
-            Some(e) if e.takes_input() => LeaseView::Nobody,
             Some(e) if e.is_certainly_waiting() => LeaseView::Blocked,
-            Some(e) if e.state.is_busy() => LeaseView::Agent,
-            _ => LeaseView::Unknown,
+            _ => LeaseView::Nobody,
         }
     }
 
@@ -1179,19 +1180,6 @@ impl<D: Duplex> Attachment<D> {
         // says that instead and sends nothing.
         if let Some(code) = self.panes.iter().find(|s| s.id == pane).and_then(|s| s.exited) {
             self.note = format!("pane {pane} exited ({code}); there is nothing in it to type into");
-            self.needs_paint = true;
-            return Ok(());
-        }
-        // An agent the daemon drives is the one case where a refusal needs to
-        // name the gap rather than the state: its pane has no pty at all, so
-        // every keystroke would come back as "no child to type into", once per
-        // key. Answering it needs the turn protocol, which is not built.
-        if self.bench.lease_of(role) == LeaseView::Blocked
-            && self.roster.entries().any(|e| e.pane == pane && !e.takes_input())
-        {
-            self.note = "this agent is waiting on you, and artm cannot answer it yet: a run \
-                         the daemon drives has no terminal to type into"
-                .to_owned();
             self.needs_paint = true;
             return Ok(());
         }
@@ -2197,23 +2185,22 @@ mod tests {
         assert!(status.contains("exited"), "and why: {status}");
     }
 
-    /// The lease gap, made visible rather than guessed at.
+    /// A pane with an agent in it is a terminal with a program in it.
+    ///
+    /// This used to be a refusal, and the reason it is not one any more is the
+    /// whole of the rewrite: an agent is a process reading its own pty, so a
+    /// keystroke interleaves with nothing and answering an agent *is* typing.
     #[test]
-    fn typing_into_a_pane_a_run_owns_is_refused_and_said_out_loud() {
+    fn typing_into_a_pane_an_agent_owns_reaches_the_agent() {
         let run = artm_core::RunId::from_parts(1, 1);
         let g = grid_with("the agent is working", Size::new(60, 39));
         let (mut a, mut peer) = attached(vec![pane(0, Some(run))], &[(pane_id(0), &g)]);
         let _ = peer.received();
-        let (_exit, _b) = drive(&mut a, &[b"rm -rf /\r"]);
+        let (_exit, _b) = drive(&mut a, &[b"yes\r"]);
         let sent = peer.received().expect("decode");
         assert!(
-            !sent.iter().any(|m| matches!(m, ClientMsg::Input { .. })),
-            "a keystroke must never be interleaved into a shell whose holder artm cannot know"
-        );
-        assert!(
-            a.status_line().contains("will not type blind"),
-            "the refusal must be visible: {}",
-            a.status_line()
+            sent.iter().any(|m| matches!(m, ClientMsg::Input { pane, .. } if *pane == pane_id(0))),
+            "the agent's own terminal must receive it: {sent:?}"
         );
     }
 
@@ -2474,7 +2461,7 @@ mod tests {
             pane: pane_id(1),
             run,
             label: Some("fix".to_owned()),
-            host: artm_proto::AgentHost::Pane { harness: Some("claude".to_owned()) },
+            harness: Some("claude".to_owned()),
             state: TaskState::AwaitingInput,
             confidence: Confidence::Certain,
             exit_code: None,
@@ -2500,11 +2487,17 @@ mod tests {
         );
     }
 
-    /// A run that is only *maybe* waiting must not unlock its pane: the whole
-    /// point of `Confidence` is that an uncertain state is not acted on as a
-    /// certain one, and typing into a live pty is acting on it.
+    /// A maybe changes how an agent is *drawn*, never whether its terminal
+    /// takes typing.
+    ///
+    /// The confidence rule is about artm not acting on a guess. A person
+    /// typing into a pane is not artm acting: the pane holds a live process,
+    /// the keystrokes are theirs, and refusing them would be artm acting on the
+    /// guess in the other direction. What the uncertainty must still cost is
+    /// the lease's *claim* — the header says "idle", not "waiting on you",
+    /// because artm has not been told it is.
     #[test]
-    fn an_uncertainly_waiting_run_leaves_its_pane_refused_rather_than_claimable() {
+    fn an_uncertainly_waiting_run_is_typeable_but_not_announced_as_waiting() {
         let run = artm_core::RunId::from_parts(7, 1);
         let g = grid_with("> ?", Size::new(48, 39));
         let (mut a, mut peer) =
@@ -2540,13 +2533,18 @@ mod tests {
         assert_eq!(a.workbench().view_pane(), Some(pane_id(1)), "the pane is still shown");
         assert_eq!(
             a.workbench().lease(),
-            LeaseView::Unknown,
-            "but artm will not type into it on the strength of a maybe"
+            LeaseView::Mine,
+            "the person typed into a live terminal, which is theirs to do"
+        );
+        assert!(
+            !a.status_line().contains("waiting on you"),
+            "but artm must not announce a maybe as a certainty: {}",
+            a.status_line()
         );
         let sent = peer.received().expect("decode");
         assert!(
-            !sent.iter().any(|m| matches!(m, ClientMsg::Input { bytes, .. } if bytes == b"y")),
-            "and nothing was sent: {sent:?}"
+            sent.iter().any(|m| matches!(m, ClientMsg::Input { bytes, .. } if bytes == b"y")),
+            "and the keystrokes reached the pane: {sent:?}"
         );
     }
 
@@ -2699,10 +2697,14 @@ mod tests {
         assert!(a.note.contains("codex"), "the choices must be named: {}", a.note);
     }
 
-    /// An agent the daemon drives has no pty, so the refusal has to name the
-    /// gap rather than repeating "no child to type into" once per keystroke.
+    /// The case that used to be refused, asserted as the thing it now does.
+    ///
+    /// A waiting agent's keystroke went nowhere when the daemon drove the turn
+    /// loop: that pane had no pty, and the client said so rather than sending
+    /// one key at a time into nothing. Now every agent is a process in a pty,
+    /// and the answer goes to it.
     #[test]
-    fn typing_at_an_agent_the_daemon_drives_names_the_gap_and_sends_nothing() {
+    fn typing_at_a_waiting_agent_answers_it() {
         let run = artm_core::RunId::from_parts(7, 1);
         let (mut a, mut peer) = attached(vec![pane(0, None), pane(1, Some(run))], &[]);
         peer.say(&DaemonMsg::Events(waiting_events(1, run, pane_id(1)))).expect("say");
@@ -2711,7 +2713,7 @@ mod tests {
             pane: pane_id(1),
             run,
             label: None,
-            host: artm_proto::AgentHost::Daemon,
+            harness: Some("artm-agent".to_owned()),
             state: TaskState::AwaitingInput,
             confidence: Confidence::Certain,
             exit_code: None,
@@ -2722,11 +2724,10 @@ mod tests {
 
         let sent = peer.received().expect("decode");
         assert!(
-            !sent.iter().any(|m| matches!(m, ClientMsg::Input { .. })),
-            "a pane with no pty must not be typed into: {sent:?}"
+            sent.iter().any(|m| matches!(m, ClientMsg::Input { pane, bytes }
+                if *pane == pane_id(1) && bytes == b"y")),
+            "the answer must reach the agent's own terminal: {sent:?}"
         );
-        assert!(a.note.contains("cannot answer it yet"), "{}", a.note);
-        assert!(a.note.contains("no terminal"), "and why: {}", a.note);
     }
 
     /// The sidebar's lines are artm's own text, so they take no typing — and

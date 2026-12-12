@@ -54,13 +54,14 @@ pub struct PaneState {
     pub id: PaneId,
     pub size: Size,
     pub cwd: PathBuf,
-    pub agent: bool,
+    /// The run that was in this pane, if there was one.
+    ///
+    /// There used to be an `agent: bool` beside it, from when a pane's *kind*
+    /// said whether an agent was in it. It said the same thing as
+    /// `run.is_some()` and could disagree with it, so it is gone; an older
+    /// `state.json` that still carries it reads fine, because serde ignores a
+    /// field nothing asks for.
     pub run: Option<RunId>,
-}
-
-/// What an older `state.json` meant by saying nothing about the host.
-fn daemon_host() -> artm_proto::AgentHost {
-    artm_proto::AgentHost::Daemon
 }
 
 /// One run's record, without its live half.
@@ -70,13 +71,14 @@ pub struct RunState {
     pub session: SessionId,
     pub pane: PaneId,
     pub label: Option<String>,
-    /// What was running this agent — see [`artm_proto::AgentHost`].
+    /// The `[[harness]]` entry this agent came from, if artm started it.
     ///
     /// `default` so a `state.json` written before harnesses existed still
-    /// reads: every run in such a file was one the daemon drove, which is what
-    /// the default is.
-    #[serde(default = "daemon_host")]
-    pub host: artm_proto::AgentHost,
+    /// reads: every run in such a file was one the daemon's own turn loop
+    /// drove, and that loop does not exist any more, so there is no harness
+    /// name to invent for it.
+    #[serde(default)]
+    pub harness: Option<String>,
     pub state: TaskState,
     pub started_ms: u64,
     pub summary: Option<String>,
@@ -224,7 +226,6 @@ mod tests {
                     id: PaneId::from_parts(0, 1),
                     size: Size::new(120, 40),
                     cwd: PathBuf::from("/tmp"),
-                    agent: true,
                     run: Some(RunId::from_parts(0, 1)),
                 }],
             }],
@@ -233,7 +234,7 @@ mod tests {
                 session: SessionId::from_parts(0, 1),
                 pane: PaneId::from_parts(0, 1),
                 label: Some("review".into()),
-                host: artm_proto::AgentHost::Daemon,
+                harness: None,
                 state: TaskState::Working,
                 started_ms: 1,
                 summary: None,

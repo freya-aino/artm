@@ -205,15 +205,17 @@ pub enum LeaseView {
     Unknown,
     /// At a prompt, nobody driving.
     Nobody,
-    /// A turn is running; the shell pane is read-only.
-    Agent,
     /// This client holds it and may type.
     Mine,
     /// Another attached client holds it.
     OtherClient,
-    /// The run asked a question and is waiting on an answer. The shell is free
-    /// — a question never touches the PTY — which is exactly the state the
-    /// middle pane exists for.
+    /// The agent asked a question and is waiting on an answer.
+    ///
+    /// Claimable, like [`Self::Nobody`]: the agent is a process reading its
+    /// terminal, so answering it is typing. The variant exists because the
+    /// header should say *"waiting on you"* rather than *"idle"* — the
+    /// difference is what the sidebar exists to surface, and losing it in the
+    /// one place the user is about to type would be a strange place to lose it.
     Blocked,
 }
 
@@ -236,7 +238,6 @@ impl LeaseView {
         match self {
             Self::Unknown => "lease unknown — artm will not type blind",
             Self::Nobody => "idle — type to take it",
-            Self::Agent => "the agent is driving — read only",
             Self::Mine => "yours",
             Self::OtherClient => "another client is typing — read only",
             Self::Blocked => "waiting on you",
@@ -794,26 +795,22 @@ mod tests {
 
     #[test]
     fn only_this_clients_own_hold_permits_typing() {
-        for lease in [
-            LeaseView::Unknown,
-            LeaseView::Nobody,
-            LeaseView::Agent,
-            LeaseView::OtherClient,
-            LeaseView::Blocked,
-        ] {
+        for lease in
+            [LeaseView::Unknown, LeaseView::Nobody, LeaseView::OtherClient, LeaseView::Blocked]
+        {
             assert!(!lease.may_type(), "{lease:?} must not permit typing");
         }
         assert!(LeaseView::Mine.may_type());
     }
 
-    /// Blocked is free even though the run is not idle, because a question
-    /// never touches the PTY — which is exactly the state the view exists for.
+    /// Blocked is claimable even though the agent is not idle: the agent is a
+    /// process reading a terminal, and answering it is typing into it.
     #[test]
     fn a_blocked_run_leaves_its_pane_claimable() {
         assert!(LeaseView::Blocked.could_claim());
         assert!(LeaseView::Nobody.could_claim());
-        assert!(!LeaseView::Agent.could_claim(), "a running turn must not be interleaved with");
-        assert!(!LeaseView::Unknown.could_claim());
+        assert!(!LeaseView::Unknown.could_claim(), "artm will not type blind");
+        assert!(!LeaseView::OtherClient.could_claim(), "and will not interleave with a peer");
     }
 
     #[test]
@@ -821,7 +818,6 @@ mod tests {
         for lease in [
             LeaseView::Unknown,
             LeaseView::Nobody,
-            LeaseView::Agent,
             LeaseView::Mine,
             LeaseView::OtherClient,
             LeaseView::Blocked,

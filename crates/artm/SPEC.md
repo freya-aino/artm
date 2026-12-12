@@ -119,11 +119,16 @@ The requirements, in order of what breaks if they are dropped:
     default names one after a branch. The path comes from `ListSessionPaths`,
     and a project whose path has not arrived — or whose daemon is too old to
     send one — is drawn under its name.
-11. **Whether a keystroke can reach an agent is a fact, never a guess.** A
-    harness in a pane is a child in a pty and takes typing; an agent the daemon
-    drives has no pty at all and the refusal says so, naming the gap rather
-    than repeating "no child to type into" once per keystroke; and not knowing
-    yet is a refusal too. An uncertainly-waiting agent unlocks nothing.
+11. **Whether a keystroke can reach an agent is a fact, never a guess** — and
+    the fact is now short, because every agent is a child process in a pane's
+    pty. A live pane takes typing; a pane whose child has exited, or one this
+    client cannot see, is a refusal that names which. Nothing is inferred from
+    the agent's *state*: an uncertainly-waiting agent is typeable like any
+    other live pane, and what the uncertainty costs it is the announcement —
+    the header says "idle" rather than "waiting on you", because artm has not
+    been told that it is. This requirement used to have a third case, for an
+    agent the daemon drove into a pane with no pty, and that kind of agent no
+    longer exists.
 
 ## ADR-0037 — one sidebar tree, and the centre is not a shell
 
@@ -159,6 +164,16 @@ width, a horizontal resize had to move the sidebar's boundary and then re-halve
 what was left, and `halve_main` existed to keep that true. With one mirrored
 pane there is one size to send and one boundary to move. Three tests went with
 it, restated rather than deleted.
+
+**And what the second layer bought it.** The harness becoming a process of its
+own ([ADR-0038](../artm-agent/SPEC.md#adr-0038--the-harness-is-a-process-and-its-interface-is-a-chat))
+collapsed the lease as well. An agent used to be either a child in a pty or the
+daemon's own turn loop rendering into a pane that had none, and the client had
+to know which before it could let you type — `AgentHost` on the wire,
+`takes_input()` in the roster, a `LeaseView::Agent` meaning "read only", and a
+refusal in `forward_to_pane` whose whole job was to say that answering such an
+agent needed a protocol nobody had designed. All of it is gone. One kind of
+agent, one rule: a live pane takes typing.
 
 **What it costs.** You cannot see an agent and its shell at the same time, and
 you cannot see two agents at once. Both are splits this layout does not have

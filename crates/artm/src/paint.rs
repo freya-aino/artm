@@ -688,7 +688,7 @@ mod tests {
             pane: pane(9),
             run: RunId::from_parts(1, 1),
             label: None,
-            host: artm_proto::AgentHost::Pane { harness: Some("claude".to_owned()) },
+            harness: Some("claude".to_owned()),
             state: TaskState::AwaitingInput,
             confidence: Confidence::Certain,
             exit_code: None,

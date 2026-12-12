@@ -21,8 +21,6 @@ use serde::{Deserialize, Serialize};
 pub enum PaneKind {
     /// A plain shell.
     Shell,
-    /// An agent run: artm calling a provider and executing what it decides.
-    Agent,
     /// An artm-rendered view rather than a child process: the dashboard, a
     /// picker, a transcript viewer. Has no PTY.
     Viewer { view: ViewKind },
@@ -108,14 +106,23 @@ impl Pane {
         }
         match &self.kind {
             PaneKind::Shell => "shell",
-            PaneKind::Agent => "agent",
             PaneKind::Viewer { .. } => "view",
         }
     }
 
+    /// Whether there is an agent in this pane.
+    ///
+    /// Having a run in it, and nothing else. There used to be a
+    /// `PaneKind::Agent` that meant "artm's own turn loop renders here and
+    /// there is no pty"; that kind of pane stopped existing when the harness
+    /// became a process
+    /// ([ADR-0038](../../artm-agent/SPEC.md#adr-0038--the-harness-is-a-process-and-its-interface-is-a-chat)),
+    /// so every pane with an agent in it is now an ordinary pane with a child
+    /// — and what distinguishes it is the run, which was always the fact that
+    /// mattered.
     #[must_use]
     pub const fn is_agent(&self) -> bool {
-        matches!(self.kind, PaneKind::Agent)
+        self.run.is_some()
     }
 
     #[must_use]
@@ -148,8 +155,8 @@ mod tests {
 
     #[test]
     fn title_prefers_an_explicit_name_then_osc_then_the_kind() {
-        let mut p = pane(PaneKind::Agent);
-        assert_eq!(p.title(), "agent", "falls back to the kind");
+        let mut p = pane(PaneKind::Shell);
+        assert_eq!(p.title(), "shell", "falls back to the kind");
 
         p.feed(b"\x1b]0;building\x07");
         assert_eq!(p.title(), "building", "the child's OSC title wins over the kind");
@@ -164,20 +171,14 @@ mod tests {
         assert_eq!(pane(PaneKind::Viewer { view: ViewKind::Dashboard }).title(), "view");
     }
 
+    /// An agent in a pane is a run in a pane, and nothing else.
     #[test]
-    fn agent_panes_are_identifiable_without_naming_a_harness() {
-        let mut a = pane(PaneKind::Agent);
-        assert!(a.is_agent());
-        assert_eq!(
-            a.run, None,
-            "the kind says what a pane is; the run id says which run it is, and it \
-             is attached later"
-        );
-        a.run = Some(RunId::from_parts(1, 1));
-        assert!(a.is_agent(), "attaching a run does not change the kind");
-
-        let s = pane(PaneKind::Shell);
-        assert!(!s.is_agent());
+    fn a_pane_holds_an_agent_exactly_when_it_holds_a_run() {
+        let mut p = pane(PaneKind::Shell);
+        assert!(!p.is_agent(), "a pane with no run in it is a terminal");
+        p.run = Some(RunId::from_parts(1, 1));
+        assert!(p.is_agent(), "and one with a run in it is where an agent is");
+        assert!(p.is_alive(), "which says nothing about the kind: it is still a pane with a pty");
     }
 
     #[test]
@@ -194,7 +195,6 @@ mod tests {
         // forgetting it here is a compile error, not a silently unchecked case.
         let all = [
             PaneKind::Shell,
-            PaneKind::Agent,
             PaneKind::Viewer { view: ViewKind::Dashboard },
             PaneKind::Viewer { view: ViewKind::AgentPicker },
             PaneKind::Viewer { view: ViewKind::WorktreePicker },
@@ -209,7 +209,7 @@ mod tests {
             assert!(!shown.contains("mcp"), "{shown} names MCP brokering");
             // Exhaustive, wildcard-free: the compiler is the real assertion.
             match kind {
-                PaneKind::Shell | PaneKind::Agent => {}
+                PaneKind::Shell => {}
                 PaneKind::Viewer { view } => match view {
                     ViewKind::Dashboard
                     | ViewKind::AgentPicker

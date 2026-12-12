@@ -346,9 +346,8 @@ fn a_harness_reports_its_state_and_an_attached_client_hears_about_it() {
             assert_eq!(agents[0].session, session, "the agent knows its project");
             assert_eq!(agents[0].state, artm_core::TaskState::AwaitingInput);
             assert_eq!(
-                agents[0].host,
-                artm_proto::AgentHost::Pane { harness: None },
-                "a pane artm did not spawn as a harness is hosted and unnamed"
+                agents[0].harness, None,
+                "a pane artm did not spawn as a harness has no name to print"
             );
             agents[0].run
         }
@@ -892,7 +891,7 @@ fn the_provider_check_verb_is_answered_by_the_daemon_over_the_socket() {
             status.credential_error.is_none(),
             "exactly one of resolved-to and did-not-resolve, never both and never neither"
         );
-        assert!(!status.runs_enabled, "this harness starts a daemon that reaches nothing");
+        assert!(!status.provider_reachable, "this harness starts a daemon that reaches nothing");
         assert!(
             !status.probe.as_ref().is_some_and(|p| p.verdict.is_proven()),
             "a daemon that cannot reach a provider cannot have proven one: {:?}",
@@ -905,7 +904,7 @@ fn the_provider_check_verb_is_answered_by_the_daemon_over_the_socket() {
         artm::cli::render_provider(&mut out, &status, probe).expect("render");
         let text = captured.text();
         assert!(text.contains("model\tclaude-opus-5-5"), "{text}");
-        assert!(text.contains("runs\tdisabled"), "{text}");
+        assert!(text.contains("provider\tunreachable"), "{text}");
         assert!(!text.contains("ANTHROPIC_API_KEY="), "no value, ever: {text}");
     }
 }

@@ -364,7 +364,7 @@ impl AgentTree {
 mod tests {
     use super::*;
     use artm_core::{Confidence, Key as _, TaskState, Urgency};
-    use artm_proto::{AgentHost, AgentSummary, Event, Payload, RunEvent, SessionSummary};
+    use artm_proto::{AgentSummary, Event, Payload, RunEvent, SessionSummary};
 
     fn session(n: u32) -> SessionId {
         SessionId::from_parts(n, 1)
@@ -429,7 +429,7 @@ mod tests {
             pane: pane(n),
             run: run(n),
             label: None,
-            host: AgentHost::Pane { harness: harness.map(ToOwned::to_owned) },
+            harness: harness.map(ToOwned::to_owned),
             state: TaskState::Working,
             confidence: Confidence::Certain,
             exit_code: None,
@@ -701,26 +701,29 @@ mod tests {
         assert!(e.is_certainly_waiting());
     }
 
-    /// The one decision the host field exists for.
+    /// What the harness name is, and what it is not.
     #[test]
-    fn whether_a_client_may_type_is_a_fact_about_the_host() {
+    fn a_harness_name_is_a_label_and_an_unlisted_agent_is_still_owed_an_answer() {
         let mut roster = Roster::new();
-        roster.apply_all(&[started(1, 1, 1, "unknown"), started(2, 2, 2, "daemon")]);
-        roster.adopt_agents(&[
-            agent(1, 1, Some("claude")),
-            AgentSummary { host: AgentHost::Daemon, ..agent(2, 1, None) },
-        ]);
-        assert!(roster.get(run(1)).expect("hosted").takes_input());
+        roster.apply_all(&[started(1, 1, 1, "named"), started(2, 2, 2, "anonymous")]);
+        roster.adopt_agents(&[agent(1, 1, Some("claude")), agent(2, 1, None)]);
+        assert_eq!(roster.get(run(1)).expect("named").harness(), Some("claude"));
+        assert_eq!(
+            roster.get(run(2)).expect("anonymous").harness(),
+            None,
+            "an agent artm did not start has no name artm could print"
+        );
         assert!(
-            !roster.get(run(2)).expect("driven").takes_input(),
-            "a run the daemon drives has no pty to type into"
+            !roster.wants_inventory(),
+            "both were listed, so there is nothing left to ask for: a nameless agent is an \
+             answer, not a missing one"
         );
 
         let mut bare = Roster::new();
         bare.apply_all(&[started(1, 3, 3, "fresh")]);
         assert!(
-            !bare.get(run(3)).expect("fresh").takes_input(),
-            "and not knowing is a reason to refuse, not to guess"
+            bare.wants_inventory(),
+            "an agent heard of through an event alone has not been described yet"
         );
     }
 }

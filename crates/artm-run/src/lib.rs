@@ -97,4 +97,4 @@ pub use lifecycle::{
 pub use limits::{LimitStop, Limits, Spent};
 pub use settings::{LeasePolicy, RunSettings, TurnPolicy};
 pub use state::{Run, ToolResult};
-pub use turn::{DispatchFuture, Shape, ShellSide, Step, drive, render_outcome, step};
+pub use turn::{DispatchFuture, Shape, ShellSide, Step, TurnReport, drive, render_outcome, step};

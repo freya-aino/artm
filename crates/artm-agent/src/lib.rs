@@ -47,7 +47,9 @@
 //! say that is to say it.
 
 pub mod chat;
+pub mod driver;
 pub mod report;
 
 pub use chat::{Chat, Entry};
+pub use driver::{Control, Harness, Update};
 pub use report::Reporter;

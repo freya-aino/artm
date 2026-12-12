@@ -1,0 +1,609 @@
+//! The loop: one task, two channels, and a conversation in the middle.
+//!
+//! The run, the provider and the shell live in here and nothing else touches
+//! them; the interface owns the transcript and the composer and never touches
+//! these. Between the two are two channels — [`Control`] in, [`Update`] out —
+//! and that is the whole of the coupling.
+//!
+//! **Why channels rather than one object the interface calls into.** A turn is
+//! an `await` that can last minutes, and the thing it borrows mutably is
+//! everything: the run, the provider, the shell. An interface that called
+//! `step()` directly could not read a keystroke until the turn came back, which
+//! for a chat is the one unacceptable behaviour. With the loop in a task of its
+//! own, the interface is free the whole time the model is thinking, and what
+//! arrives from the model arrives as a message like any other. `artmd` runs its
+//! own loop in exactly this shape, for the same reason.
+//!
+//! **What a control can and cannot do.** A control is honoured **between
+//! turns**: the loop drains the channel before spending another model call, and
+//! an interrupt that arrives mid-turn takes effect when that turn ends. This is
+//! a real limitation and it is not the one it looks like — a command that runs
+//! away is stopped by the turn deadline and the interrupt ladder *inside*
+//! `artm-shell`, which owns the pty and is the only thing that can; what waits
+//! is artm's own idea of "stop asking the model". The alternative is sharing the
+//! shell between the loop and the interface, and two owners of one pty is the
+//! failure `artm-shell`'s lease exists to prevent.
+
+use std::time::Instant;
+
+use artm_core::{Result, TaskState};
+use artm_provider::Provider;
+use artm_run::{Run, Shape, ShellSide, Step, TurnReport};
+use tokio::sync::mpsc;
+
+use crate::chat::Entry;
+use crate::report::{Reporter, state as report_for};
+
+/// What the interface tells the loop.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Control {
+    /// A message from the person. Answers an outstanding question, or starts
+    /// the run talking again after it finished.
+    Answer(String),
+    /// Stop what is running, as `^C` in a shell would.
+    Interrupt,
+    /// Stop the run and end the loop.
+    Stop,
+}
+
+/// What the loop tells the interface.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Update {
+    /// Something to put in the transcript.
+    Entry(Entry),
+    /// Where the run has got to, for the status row.
+    State(TaskState),
+    /// What the run has spent, in nanodollars, as the provider's ledger has it.
+    Spent(u64),
+    /// artm is wrong and the loop has stopped. Not a model refusal — those are
+    /// an [`Entry`] — but a credential that cannot be read, a malformed
+    /// conversation, a shell that is gone.
+    Failed(String),
+    /// The loop is over and nothing further will arrive.
+    Ended,
+}
+
+/// How many turns one run may take before this loop refuses to go round again.
+///
+/// A guard against a bug here rather than a policy knob: the policy ceiling is
+/// `run.max_turns` in the configuration, enforced inside `artm-run`, and a loop
+/// that ignored it would spend a user's money on artm's mistake.
+pub const MAX_STEPS: u32 = 10_000;
+
+/// Drive one agent until it is told to stop or runs out of turns.
+///
+/// Returns when the control channel closes, a `Stop` arrives, or artm itself is
+/// wrong. Everything the model or the shell did is an [`Update`] on the way
+/// past, because those are facts about the conversation the person is having.
+pub async fn drive<P: Provider, S: ShellSide>(
+    mut run: Run,
+    mut provider: P,
+    mut shell: S,
+    shape: Shape,
+    reporter: &Reporter,
+    mut control: mpsc::UnboundedReceiver<Control>,
+    updates: &mpsc::UnboundedSender<Update>,
+) {
+    let mut announced: Option<TaskState> = None;
+    for _ in 0..MAX_STEPS {
+        // Waiting on a person: the one state where nothing is spent and the
+        // loop blocks outright. A run that has finished is here too, because
+        // `Finished` is not terminal — answering it puts it back to work.
+        while run.is_suspended() || run.state().is_terminal() {
+            announce(updates, reporter, &mut announced, run.state(), question_of(&run));
+            match control.recv().await {
+                Some(Control::Answer(text)) => {
+                    if run.state().is_terminal() {
+                        say(
+                            updates,
+                            Update::Entry(Entry::Note {
+                                text: "this run is over; start another agent to carry on"
+                                    .to_owned(),
+                            }),
+                        );
+                        continue;
+                    }
+                    say(updates, Update::Entry(Entry::You { text: text.clone() }));
+                    if let Err(e) = run.answer(text, Instant::now()) {
+                        say(updates, Update::Entry(Entry::Note { text: e.to_string() }));
+                    }
+                }
+                Some(Control::Interrupt) => {
+                    say(
+                        updates,
+                        Update::Entry(Entry::Note {
+                            text: "nothing is running to interrupt".to_owned(),
+                        }),
+                    );
+                }
+                Some(Control::Stop) | None => {
+                    say(updates, Update::Ended);
+                    return;
+                }
+            }
+        }
+
+        // A control that arrived while the last turn was in flight, honoured
+        // before another model call is paid for. See the module doc.
+        match control.try_recv() {
+            Ok(Control::Stop) => {
+                let _ = shell.interrupt(artm_shell::InterruptLevel::Kill);
+                run.kill("you stopped this agent");
+                announce(updates, reporter, &mut announced, run.state(), None);
+                say(updates, Update::Ended);
+                return;
+            }
+            Ok(Control::Interrupt) => {
+                let _ = shell.interrupt(artm_shell::InterruptLevel::Int);
+                say(updates, Update::Entry(Entry::Note { text: "interrupted".to_owned() }));
+            }
+            Ok(Control::Answer(text)) => {
+                // Mid-turn typing: the run is working, so there is no question
+                // outstanding to answer. Said rather than swallowed.
+                say(
+                    updates,
+                    Update::Entry(Entry::Note {
+                        text: format!("not sent — the agent is working, not waiting: {text:?}"),
+                    }),
+                );
+            }
+            Err(mpsc::error::TryRecvError::Empty) => {}
+            Err(mpsc::error::TryRecvError::Disconnected) => {
+                say(updates, Update::Ended);
+                return;
+            }
+        }
+
+        announce(updates, reporter, &mut announced, run.state(), None);
+        let step = match artm_run::step(&mut run, &mut provider, &mut shell, shape, Instant::now())
+            .await
+        {
+            Ok(step) => step,
+            Err(e) => {
+                // artm is wrong. The transcript keeps what happened up to here
+                // and the interface says so; retrying would spend money on a
+                // mistake that will not fix itself.
+                say(updates, Update::Failed(e.to_string()));
+                say(updates, Update::Ended);
+                return;
+            }
+        };
+        for entry in entries_for(&step) {
+            say(updates, Update::Entry(entry));
+        }
+        say(updates, Update::Spent(provider.ledger().cost.nanodollars()));
+        announce(updates, reporter, &mut announced, run.state(), question_of(&run));
+    }
+    say(
+        updates,
+        Update::Entry(Entry::Note {
+            text: format!("this agent has taken {MAX_STEPS} turns and artm has stopped asking"),
+        }),
+    );
+    say(updates, Update::Ended);
+}
+
+/// The transcript entries one step produced, in the order they happened.
+///
+/// The model's prose comes before what it did, because that is the order it
+/// wrote them in and the sentence is usually what makes the command make sense.
+#[must_use]
+pub fn entries_for(step: &Step) -> Vec<Entry> {
+    let report: &TurnReport = step.report();
+    let mut out = Vec::new();
+    if let Some(said) = &report.said {
+        let said = said.trim();
+        if !said.is_empty() {
+            out.push(Entry::Said { text: said.to_owned() });
+        }
+    }
+    if let Some(command) = &report.command {
+        out.push(Entry::Ran {
+            command: command.clone(),
+            outcome: report.outcome.clone().unwrap_or_default(),
+            failed: report.failed,
+        });
+    }
+    match step {
+        Step::Continued { .. } => {}
+        Step::Suspended { question, .. } => {
+            out.push(Entry::Asked { question: question.clone() });
+        }
+        Step::Finished { summary, .. } => out.push(Entry::Done { summary: summary.clone() }),
+        Step::Stopped { reason, .. } => out.push(Entry::Stopped { reason: reason.clone() }),
+    }
+    out
+}
+
+/// Tell the interface, and the multiplexer, where the run is — once per change.
+///
+/// Once per *change* on purpose: a report is a transition, and a harness that
+/// reconnected to the daemon on every turn of a long run would be a connection
+/// storm nobody asked for.
+fn announce(
+    updates: &mpsc::UnboundedSender<Update>,
+    reporter: &Reporter,
+    announced: &mut Option<TaskState>,
+    state: TaskState,
+    note: Option<String>,
+) {
+    if *announced == Some(state) {
+        return;
+    }
+    *announced = Some(state);
+    say(updates, Update::State(state));
+    if let Err(e) = reporter.report(&report_for(state, note)) {
+        // The multiplexer not hearing about this agent is not the agent's
+        // problem, and it is certainly not the user's: it is said in the
+        // transcript, once, and the run carries on.
+        say(
+            updates,
+            Update::Entry(Entry::Note {
+                text: format!("could not tell artm what this agent is doing: {e}"),
+            }),
+        );
+    }
+}
+
+/// What the run is waiting on, if it is waiting.
+fn question_of(run: &Run) -> Option<String> {
+    run.question().map(ToOwned::to_owned)
+}
+
+/// Send, ignoring a closed channel: the interface has gone, and the loop's next
+/// turn around will see the control channel closed and stop.
+fn say(updates: &mpsc::UnboundedSender<Update>, update: Update) {
+    let _ = updates.send(update);
+}
+
+/// A run, a provider and a shell, assembled.
+///
+/// Exists so the binary's assembly and a test's assembly hand [`drive`] the
+/// same shape, and so the one unavoidable `Result` in the assembly is returned
+/// where it can be reported rather than inside a task nobody is awaiting.
+#[derive(Debug)]
+pub struct Harness<P: Provider, S: ShellSide> {
+    pub run: Run,
+    pub provider: P,
+    pub shell: S,
+    pub shape: Shape,
+}
+
+impl<P: Provider, S: ShellSide> Harness<P, S> {
+    /// Drive it, until it stops.
+    pub async fn run(
+        self,
+        reporter: &Reporter,
+        control: mpsc::UnboundedReceiver<Control>,
+        updates: &mpsc::UnboundedSender<Update>,
+    ) {
+        drive(self.run, self.provider, self.shell, self.shape, reporter, control, updates).await;
+    }
+}
+
+/// The first thing a fresh agent is told, and the conversation it starts.
+///
+/// A task is required: `artm-provider`'s `Conversation` starts with the
+/// person's message because the API requires a user message first, and a run
+/// with no objective is not a run.
+pub fn conversation(
+    task: &str,
+    shape: Shape,
+    budget: artm_shell::Budget,
+) -> artm_provider::Conversation {
+    artm_provider::Conversation::new(
+        artm_provider::SystemPrompt::harness(shape.tools, Shape::brief(budget)),
+        task,
+    )
+}
+
+/// Build a run from a loaded configuration.
+pub fn run_for(
+    id: artm_core::RunId,
+    cfg: &artm_config::Config,
+    task: &str,
+    shape: Shape,
+) -> Result<Run> {
+    let settings = artm_run::RunSettings::from_config(cfg);
+    let budget = settings.budget;
+    Ok(Run::new(id, settings, conversation(task, shape, budget), Instant::now()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use artm_core::Key as _;
+    use artm_provider::{Model, Recording, ReplayProvider};
+    use artm_shell::{InterruptLevel, TurnOutcome, TurnRequest, TurnText};
+    use serde_json::{Value, json};
+    use std::time::Duration;
+
+    /// A shell that runs nothing and says it finished, so a whole conversation
+    /// happens with no pty, no network and no money.
+    #[derive(Debug, Default)]
+    struct StubShell {
+        dispatched: std::rc::Rc<std::cell::RefCell<Vec<String>>>,
+        interrupts: std::rc::Rc<std::cell::RefCell<Vec<InterruptLevel>>>,
+        output: String,
+    }
+
+    impl ShellSide for StubShell {
+        fn is_ready(&self) -> bool {
+            true
+        }
+
+        fn dispatch<'a>(
+            &'a mut self,
+            req: &'a TurnRequest,
+            _deadline: Option<Duration>,
+            _ceiling: InterruptLevel,
+        ) -> artm_run::DispatchFuture<'a> {
+            Box::pin(async move {
+                if let artm_shell::TurnIntent::Command { command, .. } = &req.intent {
+                    self.dispatched.borrow_mut().push(command.clone());
+                }
+                let mut text = TurnText::empty(80);
+                text.body = self.output.clone();
+                Ok(TurnOutcome::Finished { exit: 0, text, wall: Duration::from_secs(1) })
+            })
+        }
+
+        fn interrupt(&mut self, ceiling: InterruptLevel) -> Result<()> {
+            self.interrupts.borrow_mut().push(ceiling);
+            Ok(())
+        }
+    }
+
+    fn body(content: Value) -> Recording {
+        Recording::Body(json!({
+            "id": "msg_1",
+            "model": "claude-opus-5-5",
+            "stop_reason": "tool_use",
+            "content": content,
+            "usage": { "input_tokens": 100, "output_tokens": 10 },
+        }))
+    }
+
+    fn says_and_runs(said: &str, command: &str) -> Recording {
+        body(json!([
+            { "type": "text", "text": said },
+            { "type": "tool_use", "id": "toolu_1", "name": "bash",
+              "input": { "command": command } }
+        ]))
+    }
+
+    fn asks(question: &str) -> Recording {
+        body(json!([
+            { "type": "tool_use", "id": "toolu_2", "name": "ask_user",
+              "input": { "question": question } }
+        ]))
+    }
+
+    fn finishes(summary: &str) -> Recording {
+        body(json!([
+            { "type": "tool_use", "id": "toolu_3", "name": "finish",
+              "input": { "summary": summary } }
+        ]))
+    }
+
+    /// Drive a scripted agent and collect everything it said.
+    ///
+    /// `pre` is sent before the loop starts, which is how a test reaches the
+    /// one case a reaction cannot: a message typed while the agent is working.
+    /// `answers` stands in for a person at the keyboard: each question gets the
+    /// next one, and anything that ends the run ends the test.
+    fn transcript(
+        script: Vec<Recording>,
+        pre: Vec<Control>,
+        answers: Vec<&'static str>,
+    ) -> Vec<Update> {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("a current-thread runtime");
+        let local = tokio::task::LocalSet::new();
+        local.block_on(&rt, async move {
+            let cfg = artm_config::Config::default();
+            let shape = Shape::default();
+            let run = run_for(artm_core::RunId::from_parts(1, 1), &cfg, "fix the build", shape)
+                .expect("a run");
+            let provider = ReplayProvider::new(Model::Opus55, script);
+            let shell = StubShell { output: "ok".to_owned(), ..StubShell::default() };
+
+            let (ctl_tx, ctl_rx) = mpsc::unbounded_channel();
+            let (up_tx, mut up_rx) = mpsc::unbounded_channel();
+            for c in pre {
+                ctl_tx.send(c).expect("the loop is listening");
+            }
+
+            let harness = Harness { run, provider, shell, shape };
+            let task = tokio::task::spawn_local(async move {
+                harness.run(&Reporter::detached(), ctl_rx, &up_tx).await;
+            });
+
+            let mut answers = answers.into_iter();
+            let mut out = Vec::new();
+            while let Some(u) = up_rx.recv().await {
+                let reply = match &u {
+                    Update::Entry(Entry::Asked { .. }) => Some(
+                        answers.next().map_or(Control::Stop, |a| Control::Answer(a.to_owned())),
+                    ),
+                    Update::Entry(Entry::Done { .. } | Entry::Stopped { .. })
+                    | Update::Failed(_) => Some(Control::Stop),
+                    _ => None,
+                };
+                let ended = matches!(u, Update::Ended);
+                out.push(u);
+                if let Some(c) = reply {
+                    // A closed channel means the loop has already stopped,
+                    // which is not a failure of the test.
+                    let _ = ctl_tx.send(c);
+                }
+                if ended {
+                    break;
+                }
+            }
+            drop(ctl_tx);
+            task.await.expect("the loop must not panic");
+            out
+        })
+    }
+
+    fn entries(updates: &[Update]) -> Vec<Entry> {
+        updates
+            .iter()
+            .filter_map(|u| match u {
+                Update::Entry(e) => Some(e.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The shape of a conversation: prose, a command and its output, a
+    /// question, an answer, and an end.
+    #[test]
+    fn a_whole_conversation_arrives_as_a_transcript() {
+        let updates = transcript(
+            vec![
+                says_and_runs("Running the tests.", "cargo test"),
+                asks("May I commit it?"),
+                says_and_runs("Committing.", "git commit -am fix"),
+                finishes("committed on artm/fix-1"),
+            ],
+            vec![],
+            vec!["yes"],
+        );
+        let entries = entries(&updates);
+        let shape: Vec<&str> = entries
+            .iter()
+            .map(|e| match e {
+                Entry::Said { .. } => "said",
+                Entry::Ran { .. } => "ran",
+                Entry::Asked { .. } => "asked",
+                Entry::You { .. } => "you",
+                Entry::Done { .. } => "done",
+                Entry::Stopped { .. } => "stopped",
+                Entry::Note { .. } => "note",
+            })
+            .collect();
+        assert_eq!(
+            shape,
+            vec!["said", "ran", "asked", "you", "said", "ran", "done"],
+            "{entries:#?}"
+        );
+        assert!(
+            matches!(updates.last(), Some(Update::Ended)),
+            "the loop must say when it is over: {:?}",
+            updates.last()
+        );
+    }
+
+    /// The states a status row and a multiplexer both read, in order, with no
+    /// repeats: a report is a transition.
+    #[test]
+    fn the_state_is_announced_once_per_change() {
+        let updates =
+            transcript(vec![says_and_runs("Looking.", "ls"), asks("Which one?")], vec![], vec![]);
+        let states: Vec<TaskState> = updates
+            .iter()
+            .filter_map(|u| match u {
+                Update::State(s) => Some(*s),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            states,
+            vec![TaskState::Starting, TaskState::Working, TaskState::AwaitingInput],
+            "a fresh run announces that it is starting before it has spent anything: {states:?}"
+        );
+    }
+
+    /// A question stops the loop dead until a person answers, which is the one
+    /// place in artm where nothing is spent while waiting.
+    #[test]
+    fn a_question_waits_for_a_person_and_the_answer_is_in_the_transcript() {
+        let updates = transcript(vec![asks("May I force-push?")], vec![], vec![]);
+        let entries = entries(&updates);
+        assert!(
+            matches!(entries.last(), Some(Entry::Asked { question }) if question.contains("force-push")),
+            "{entries:?}"
+        );
+        // The control channel was dropped, so the loop ended rather than
+        // spinning: a closed interface is a stopped agent.
+        assert!(matches!(updates.last(), Some(Update::Ended)));
+    }
+
+    /// Typing while the agent is working is said rather than swallowed: a
+    /// keystroke that disappears is indistinguishable from one artm never got.
+    #[test]
+    fn a_message_sent_mid_turn_is_refused_out_loud() {
+        let updates = transcript(
+            vec![says_and_runs("Working.", "sleep 1"), finishes("done")],
+            vec![Control::Answer("are you there?".to_owned())],
+            vec![],
+        );
+        let notes: Vec<String> = entries(&updates)
+            .into_iter()
+            .filter_map(|e| match e {
+                Entry::Note { text } => Some(text),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            notes.iter().any(|n| n.contains("not sent") && n.contains("are you there?")),
+            "{notes:?}"
+        );
+    }
+
+    /// What the model spends is reported as it is spent, from the provider's
+    /// own ledger rather than from an estimate here.
+    #[test]
+    fn what_a_turn_cost_comes_from_the_providers_ledger() {
+        let updates = transcript(vec![finishes("nothing to do")], vec![], vec![]);
+        let spent: Vec<u64> = updates
+            .iter()
+            .filter_map(|u| match u {
+                Update::Spent(n) => Some(*n),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(spent.len(), 1, "one per turn: {spent:?}");
+        assert!(spent[0] > 0, "a turn with usage on it costs something: {spent:?}");
+    }
+
+    /// A step's entries are the model's prose first, then what it did, because
+    /// that is the order it wrote them in.
+    #[test]
+    fn prose_comes_before_the_command_it_explains() {
+        let step = Step::Continued {
+            state: TaskState::Working,
+            report: TurnReport {
+                said: Some("Checking the build.".to_owned()),
+                command: Some("cargo build".to_owned()),
+                outcome: Some("[exit 0]".to_owned()),
+                failed: false,
+            },
+        };
+        match entries_for(&step).as_slice() {
+            [Entry::Said { text }, Entry::Ran { command, .. }] => {
+                assert_eq!(text, "Checking the build.");
+                assert_eq!(command, "cargo build");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// An empty narration is not an empty bubble.
+    #[test]
+    fn a_turn_that_said_nothing_adds_no_line_for_it() {
+        let step = Step::Continued {
+            state: TaskState::Working,
+            report: TurnReport {
+                said: Some("   ".to_owned()),
+                command: Some("ls".to_owned()),
+                ..TurnReport::default()
+            },
+        };
+        assert_eq!(entries_for(&step).len(), 1, "{:?}", entries_for(&step));
+    }
+}

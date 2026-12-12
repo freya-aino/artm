@@ -2,11 +2,16 @@
 
 Git worktree lifecycle: origin tracking, status sampling, and the removal rails.
 
-**Current state: complete, and with no caller.** The rails, the origin model, the
-porcelain parsers, the templating and the real `git` backend are all implemented
-and tested. What is missing is a consumer: `artm-run` is still a placeholder, so
-no worktree has ever been created, sampled or removed for a real agent run. The
-design, the rails and ADR-0006 and ADR-0009 are in [SPEC.md](SPEC.md).
+**Current state: complete, and called from two places.** The rails, the origin
+model, the porcelain parsers, the templating and the real `git` backend are all
+implemented and tested. Two callers now exist: `artmd` creates a worktree when
+it spawns a harness into a pane, through a `Box<dyn GitBackend>` injected at
+construction so the path is testable with no repository in sight, and
+`artm-agent` creates its own at startup with `GitCli` when nothing handed it
+one. Exactly one of the two makes it for any given agent. What still has no
+caller is the *removal* half: nothing samples or removes a worktree, so the
+rails that refuse a removal have never refused a real one. The design, the
+rails and ADR-0006 and ADR-0009 are in [SPEC.md](SPEC.md).
 
 > **This crate was `artm-agent`, and these documents said so until this pass.**
 > Commit `e4b8176` dissolved `artm-agent` when artm became the harness rather
@@ -116,8 +121,10 @@ this crate under `setsid`.
 > methods still *default* to `Unsupported`, which is what a reader skimming the
 > trait definition sees — but `GitCli` overrides all of them.
 
-- **Nothing consumes this crate.** `artm-run` is a `//! placeholder`, so every
-  decision here is tested and none of it has run in anger.
+- **The removal rails have no caller.** Creation is wired (`artmd`'s
+  `SpawnHarness`, `artm-agent`'s startup); nothing yet samples a worktree's
+  status or asks to remove one, so the rails that would refuse — dirty tree,
+  unpushed commits, not ours — are tested and have never refused anything real.
 - **The rails and the backend are not tested together.** `tests/git_cli.rs`
   exercises the backend; the unit tests exercise the rails against hand-built
   `Status` values. No test builds a `RemovalContext` from a `Status` that `GitCli`

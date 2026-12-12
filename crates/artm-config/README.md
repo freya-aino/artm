@@ -147,11 +147,14 @@ assertion — plus `the_default_keymap_resolves_and_is_free_of_unintended_ambigu
   definition. Two default bindings pointing at deleted subsystems
   (`view.mcp_status`, `view.cache_report`, `cache.propose_gc`) are gone, and the
   `cache` and `mcp` action namespaces with them.
-- **No consumer outside this crate** for `DaemonConfig`, `WorktreeConfig`,
-  `NotifyConfig`, `ProviderConfig`, `SandboxConfig`, `ShellConfig` or
-  `RunConfig`. `artm-run` is the intended reader of the last four and is
-  `//! placeholder`. The only live cross-crate use of this crate today is
-  `artm-term`, which imports `Key`, `KeyCode` and `Mods`.
+- **`NotifyConfig` has no consumer** anywhere: nothing notifies. The rest have
+  readers now — `artm-run`'s `settings` converts `ProviderConfig`,
+  `SandboxConfig`, `ShellConfig` and `RunConfig` into the components one run
+  needs, `artmd` reads `DaemonConfig` and the new `[[harness]]` table,
+  `artm-agent` reads the provider and sandbox halves for itself, and `artm-term`
+  imports `Key`, `KeyCode` and `Mods`. `WorktreeConfig` is read where a
+  worktree is created, which is `artmd`'s `SpawnHarness` and `artm-agent`'s
+  startup.
 - **`provider.system_prompt`'s `file` variant** does not resolve relative paths
   yet; `SPEC.md` says it resolves against the config directory that set the key,
   and the provenance table has the information, but nothing joins them.

@@ -42,6 +42,8 @@ daemon's event loop decodes on every wakeup. Alongside them:
 
 - `bitflags` and `smallvec` are declared in `Cargo.toml` and used by nothing
   here. See the open decision at the end of [SPEC.md](SPEC.md).
-- `EpollToken` and `TokenKind` have no consumer anywhere in the workspace yet,
-  because the daemon that would decode them does not exist. See
-  [artmd](../artmd/SPEC.md).
+- `EpollToken` and `TokenKind` have no consumer anywhere in the workspace. The
+  daemon exists now and does not use them: it drains ptys on a frame tick rather
+  than waking on an `epoll` event, which `artmd`'s SPEC argues for and bounds.
+  So this is dead vocabulary waiting on a decision — either the daemon moves to
+  `epoll` and decodes these, or they go. See [artmd](../artmd/SPEC.md).

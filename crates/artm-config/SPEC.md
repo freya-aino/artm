@@ -499,18 +499,22 @@ oversight.
 
 ## Open decisions
 
-- **`keymap.rs` has a consumer that nothing drives.** The client's
-  `keys::InputRouter` resolves chords and dispatches actions, and
-  `PassthroughConfig` is honoured there; what has no caller is the attach loop
-  that would feed it real keystrokes. `MouseMode` is still unread by anything.
+- **`keymap.rs` is driven now.** The client's `keys::InputRouter` resolves
+  chords and dispatches actions, `PassthroughConfig` is honoured there, and the
+  attach loop feeds it real keystrokes. What is thin is coverage of the keymap's
+  surface rather than the path to it: the loop binds a dozen chords of the
+  hundred-odd the default map names. `MouseMode` is read by the client's
+  selection path.
 - **`DaemonConfig` is consumed now**, by `artmd`: `log_file`, `log_level`,
   `on_exit`, `idle_shutdown` and `watch_config`'s `SIGHUP` path all do
   something, and `socket` is read and reported as needing a restart when a
   reload changes it. `UiConfig::frame_interval`, `scrollback_lines` and
-  `scrollback_bytes_max` are read there too. **`WorktreeConfig` and
-  `NotifyConfig` still have no consumer** anywhere.
-- **The hook executor does not exist.** Owned by `artm-run`; see
-  [Hooks](#hooks) for what it owes.
+  `scrollback_bytes_max` are read there too. **`WorktreeConfig` is read where a
+  worktree is created** — `artmd`'s `SpawnHarness` and `artm-agent`'s startup —
+  and **`NotifyConfig` still has no consumer** anywhere: nothing notifies.
+- **The hook executor exists and nothing calls it.** Owned by `artm-run`
+  (`hooks.rs`, 15 tests), and no run fires a hook; see [Hooks](#hooks) for what
+  it owes.
 - **The CLI verbs the specs and tests refer to** (`artm trust`,
   `artm trust --allow-exec`, `artm config dump --origin`, `artm keys check`) do
   not exist. See [artm](../artm/SPEC.md).

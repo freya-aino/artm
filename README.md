@@ -300,7 +300,7 @@ locking anywhere in `artmd`, and every crate below it owns its state behind
    and `from_ref`, `artm-worktree` is complete including the real `git` backend,
    and nothing joins them: the daemon refuses those two fields and says to pass
    the worktree's path as `cwd`.
-8. **`artm-provider` and `artm-tests` have no `SPEC.md`**, which breaks this
+8. **`artm-tests` has no `SPEC.md`**, which breaks this
    project's own documentation convention and is recorded as such in
    [SPEC.md](SPEC.md#open-decisions-at-workspace-level). `artm-run` was the
    worse case — neither document, and three ADRs cited from its source that

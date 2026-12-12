@@ -5,9 +5,11 @@ Ephemeral per-run isolation: the bubblewrap argv builder and its backends.
 **Current state: decisions and argv complete, integration not.** The argv
 builder, the profile model, the twelve numbered rails and both backends are
 implemented and tested, and the real `bwrap` path has been exercised against
-bubblewrap 0.13.1 on Linux 6.18. What does not exist is a caller: nothing yet
-builds a profile for a real run, because `artm-run` is still a placeholder. The
-design, the rules and ADR-0016 are in [SPEC.md](SPEC.md).
+bubblewrap 0.13.1 on Linux 6.18. A caller exists now — `artm-agent` detects a
+backend from `sandbox.profile` and builds a `LaunchSpec` for its own bash, and
+`artm-run`'s `lifecycle` assembles the profile — but no profile has wrapped a
+shell in anger, because that needs a model call and nothing has made one
+outside a test. The design, the rules and ADR-0016 are in [SPEC.md](SPEC.md).
 
 ## What is here
 
@@ -85,10 +87,11 @@ setsid timeout 180 cargo test -p artm-sandbox --test real_bwrap -- --ignored \
 
 ## Known gaps
 
-- **Nothing calls this crate.** `artm-run` and `artmd` depend on it and both are
-  placeholders, so no profile is built for a real run and the sandbox has never
-  wrapped the actual agent shell. That is the next piece of work, and it is
-  outside this crate.
+- **No sandbox has wrapped a real agent shell.** `artm-agent` detects the
+  backend and `artm-run`'s `lifecycle` builds the profile, so the path is
+  assembled rather than hypothetical; what has never happened is the turn that
+  would run inside it. `artmd` no longer depends on this crate at all — it forks
+  a login shell and nothing else.
 - **`artm-shell`'s `ShellPlan::prepare` does not create `$run_dir/home`.** The
   default profile sets `HOME` to it (see `SandboxProfile::scratch_home`), and a
   missing `$HOME` is a failed launch rather than a failed command. Whoever wires

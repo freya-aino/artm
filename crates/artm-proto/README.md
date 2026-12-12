@@ -162,11 +162,14 @@ Events: `state_changes_are_never_droppable`,
 
 ## Known gaps
 
-- **Nothing speaks it.** `FrameReader`, `FrameWriter`, `LayoutOp`, `RunAction`
-  and `Subscription` have no consumer outside this crate. The protocol is
-  complete and unused, which is a real gap and not a stylistic one: a protocol
-  nobody has implemented against is a protocol whose awkward parts have not been
-  found yet.
+- **Two things speak it, which is how the awkward parts got found.** `artmd`
+  and `artm` exchange every message here over a real unix socket, and
+  `artm-agent` is a third client for the reporting half. `FrameReader`,
+  `FrameWriter`, `LayoutOp`, `RunAction` and `Subscription` all have consumers.
+  What that found: a `PaneId` is ambiguous outside its session (hence
+  `AGENT_ENV`'s token), and a reply a client never negotiated the bit for is
+  dropped by the delivery filter rather than refused — which is why
+  `FeatureNotNegotiated` exists.
 - **The turn-level messages are deliberately missing.** There is no message for
   dispatching a turn, reporting a `TurnOutcome`, listing detached jobs or
   negotiating the shell lease — the vocabulary
@@ -179,10 +182,13 @@ Events: `state_changes_are_never_droppable`,
   `Features` and `TopicSet` bits 8..=15 — plus a five-step rule for spending it,
   in
   [ADR-0023](SPEC.md#adr-0023--reserve-the-turn-protocols-bits-without-designing-its-messages).
-- `SpawnRun` carries no per-run provider or ceiling overrides; those come from
-  the resolved config. Adding them means a new gated variant rather than a new
-  field, because under postcard a new field is as breaking as an inserted
-  variant.
+- `SpawnHarness` carries a harness name, a label and a branch, and no per-agent
+  provider or ceiling overrides; those come from the resolved config and from
+  the agent's own process. Adding one means a new gated variant rather than a
+  new field, because under postcard a new field is as breaking as an inserted
+  variant. (`SpawnRun` is still in the vocabulary and is refused by every
+  daemon: see
+  [ADR-0038](../artm-agent/SPEC.md#adr-0038--the-harness-is-a-process-and-its-interface-is-a-chat).)
 - `Reason` cannot yet express a state change that came from the *model's*
   decision rather than from an observation of the shell —
   `artm_provider::RefusalKind`'s safety refusal, `max_tokens` truncation and the

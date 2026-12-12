@@ -56,9 +56,8 @@ assumed locally.
 > every wake and the poll carries a 100 ms ceiling. The requirement that
 > matters — the daemon hears about the resize, and its answer rather than local
 > arithmetic is what gets drawn — holds; the latency does not. The size sent is
-> the *shell pane's*, not the terminal's, because the pane layout is the
-> client's and the daemon reflows the agent's shell to whatever size it is
-> given.
+> the *view's*, not the terminal's, because the pane layout is the client's and
+> the daemon reflows the session to whatever size it is given.
 
 Detach must leave every agent running. A client crash must be indistinguishable,
 from the daemon's side, from a clean detach.
@@ -241,7 +240,7 @@ than relaying the daemon's per-keystroke refusal.
 ## Selecting with the mouse, and the clipboard
 
 Under `ui.mouse = "artm"` the client takes click and drag tracking for itself,
-and what it does with them is: click to focus a pane, drag in the shell pane to
+and what it does with them is: click to focus a pane, drag in the view to
 select, release to copy. Requirements, in the order they bite:
 
 - **A selection is visible or it does not exist.** The highlight goes up while

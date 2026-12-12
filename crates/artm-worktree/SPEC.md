@@ -41,7 +41,7 @@ reviewable without reading an executor.
 The expander outlived the harness files it was written for. It is still here
 because worktree paths and branch names are templated — `branch_slug` and
 `worktree_path` are its only remaining callers in this crate — and because
-`artm-run` will want it for the prompt and command templating the turn loop does.
+`artm-run` wants it for the prompt and command templating the turn loop does.
 
 > **Normative.** An unknown variable is an **error**, never an empty string.
 
@@ -178,9 +178,11 @@ artm's own bookkeeping says.
 
 ## Open decisions
 
-- **This crate has no consumer.** Nothing creates, samples or removes a worktree,
-  because `artm-run` — the turn loop that would — is a `//! placeholder`. Every
-  decision here is implemented and tested; none of it has ever run in anger.
+- **Half of this crate has a consumer.** Creation is called: `artmd` makes a
+  worktree when it spawns a harness, and `artm-agent` makes its own when
+  nothing handed it one. Nothing samples or removes one, so every decision on
+  the removal side is implemented, tested, and has never refused a real
+  removal.
 - **The removal path is not integration-tested.** `tests/git_cli.rs` covers
   `version`, `list_worktrees`, `status`, `add_worktree`, `remove_worktree` and
   `prune` against real scratch repositories, but the rails and the backend have

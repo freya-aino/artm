@@ -113,7 +113,11 @@ windows the client happened to be viewing.
 
 ## Open decisions
 
-- `Registry`, `Session` and `Window` have no consumer outside this crate,
-  because the daemon that would own them does not exist. See
-  [artmd](../artmd/SPEC.md).
-- `tracing` and `smallvec` are declared dependencies and unused.
+- `Registry`, `Session` and `Window` are owned by
+  [artmd](../artmd/SPEC.md) now: every session, pane and layout the daemon
+  serves is one of these, and the client sees them only as `artm-proto`
+  summaries. What is still unexercised is the *window* half — nothing creates a
+  second window in a session, so the layout algebra is tested here and never
+  driven there.
+- `tracing` is a declared dependency and unused; `smallvec` is used by
+  `layout.rs`.

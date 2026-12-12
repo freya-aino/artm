@@ -106,7 +106,7 @@ changed kept its name and had its documentation corrected.
 | `RunAction::ReloadRules` | Classifier rules were deleted with `classify.rs`. |
 | `RunAction::Restart` | Assumed a foreign agent process with an argv to re-run. |
 | `RunAction::SendText` | A harness "submit convention"; typing into a run's shell is `Input`, governed by the lease. Answering a question is turn protocol. |
-| `harness` on `SpawnRun`, `CreateSession`, `PaneSummary`, `RunEvent::Started` | There is no harness to name. artm is the harness. |
+| `harness` on `SpawnRun`, `CreateSession`, `PaneSummary`, `RunEvent::Started` | There was no harness to name: artm was the harness. **Partly undone, deliberately** — a harness is a process again, so `AgentSummary.harness` and `SpawnHarness.harness` name one, and `[[harness]]` in the configuration is where the name comes from. The four fields above stay gone: a name on a `CreateSession` or a `RunEvent::Started` would be a field on a message that has no business carrying it, and the removal table's argument — a concept with no mechanism is gone — now cuts the other way for the two that do. See [ADR-0036](#adr-0036--a-harness-reports-its-own-state-artm-never-infers-one). |
 | `SpawnRun::extra_args` | Argv passthrough to a CLI artm no longer launches. |
 | `Reason::Rule` | A named regex rule and the text it matched on. |
 | `Reason::Flapping`, `RunEvent::StateFlapping` | The flap guard existed because rules contradicted each other. Facts do not flap. |

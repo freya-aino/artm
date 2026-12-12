@@ -149,12 +149,18 @@ thinking block bound to one account's conversation.
 
 ## Known gaps
 
-- **Nothing calls this crate.** `artm-run` is an empty main, so no loop
-  assembles tool results from `TurnOutcome`, applies a budget, or decides when a
-  run is over. Every integration test here plays that part by hand, which means
-  the loop's own mistakes are untested because the loop does not exist.
-- **No run-level spend or turn budget.** `Ledger` reports and nothing refuses. A
-  run can cost whatever it costs.
+- **No model call has been made outside a test.** The loop that calls this
+  crate exists — `artm-run`'s `turn::drive`, driven by `artm-agent`, one process
+  per agent — and it assembles tool results from a `TurnOutcome`, applies a
+  budget and decides when a run is over. What has never happened is that loop
+  reaching the real API: the one request this workspace makes on purpose is the
+  free `count_tokens` probe behind `artm provider check`.
+- **A run-level budget exists elsewhere.** `Ledger` reports and refuses
+  nothing, which is this crate's decision; the refusing is
+  [`artm-run`'s](../artm-run/SPEC.md#adr-0028--a-ceiling-stops-a-run-as-failed-and-names-the-key-to-raise),
+  against `run.max_turns`, `run.max_wall` and `run.max_tokens`, checked before
+  the call rather than after it. What is still missing is a *spend* ceiling in
+  nanodollars: the ledger counts them and no ceiling consults them.
 - **`bash` restart is refused, not implemented.** `{"restart": true}` comes back
   as `RefusalKind::UnsupportedToolInput` with a reason the model can act on. It
   needs a `TurnIntent::RestartShell` in artm-shell, which is a change in someone

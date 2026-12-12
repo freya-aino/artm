@@ -73,7 +73,7 @@ for the second.
 | `artm-session` | Session, window, pane model and layout algebra | [SPEC](crates/artm-session/SPEC.md) |
 | `artm-worktree` | Git worktree lifecycle, origin tracking, removal rails | [SPEC](crates/artm-worktree/SPEC.md) |
 | `artm-shell` | The bash turn harness: framing, capture, leases, budget | [SPEC](crates/artm-shell/SPEC.md) |
-| `artm-provider` | Model providers: the call that returns a turn decision | *owed* |
+| `artm-provider` | Model providers: the call that returns a turn decision | [SPEC](crates/artm-provider/SPEC.md) |
 | `artm-run` | The turn loop that joins provider, shell, sandbox, worktree | [SPEC](crates/artm-run/SPEC.md) |
 | `artm-agent` | The harness binary: one agent, one context, one chat | [SPEC](crates/artm-agent/SPEC.md) |
 | `artm-sandbox` | Bubblewrap isolation around a run and its commands | [SPEC](crates/artm-sandbox/SPEC.md) |
@@ -82,9 +82,9 @@ for the second.
 | `artm` | The client binary and CLI | [SPEC](crates/artm/SPEC.md) |
 | `artm-tests` | Cross-crate integration tests; no public API | *owed* |
 
-Two of the sixteen crates still fall short of this project's own documentation
+One of the sixteen crates still falls short of this project's own documentation
 convention, which is listed as a gate below rather than tolerated quietly:
-`artm-provider` and `artm-tests` each carry a `README.md` and no `SPEC.md`.
+`artm-tests` carries a `README.md` and no `SPEC.md`.
 `artm-run` was the worse case — neither document, and three ADRs cited from its
 source (0027, 0028, 0029) that existed nowhere — and it now carries both, with
 those three ADRs written from what the code does rather than from what it was
@@ -287,7 +287,7 @@ quietly inflate a count.
 | Docs | `RUSTDOCFLAGS=-D warnings cargo doc --workspace --no-deps --locked` | **Fails, 2** unresolved intra-doc links: `crates/artm-worktree/src/lib.rs:6` (`[`Origin`]`, wants `worktree::Origin`) and `crates/artm-shell/src/capture.rs:125` (`[`Self::feed`]`, no such method) |
 | Markdown links | `python3 scripts/check-md-links.py` — every relative link and anchor resolves | **Passes**: 301 relative links across 37 files, 162 of them anchored. It has been green since `artm-provider` and `artm-run` grew the SPECs the last broken links pointed at |
 | Licences | `scripts/check-licences.sh` | **Passes**: both texts present, all 15 manifests agree |
-| Component docs | Every crate carries both a `SPEC.md` and a `README.md` | **Fails, 2 crates** — and this gate is still **not implemented** in CI. artm-provider and artm-tests each have a README and no SPEC; artm-run had neither and now has both |
+| Component docs | Every crate carries both a `SPEC.md` and a `README.md` | **Fails, 1 crate** — and this gate is still **not implemented** in CI. artm-tests has a README and no SPEC; artm-run had neither and now has both |
 
 **There is deliberately no `libc` gate**, and the row that used to assert one has
 been deleted rather than marked failing. `libc 0.2.191` is a normal dependency by
@@ -465,6 +465,15 @@ and [ADR-0034](#adr-0034--retire-the-zero-c-invariant-and-the-dependency-ceiling
 **What survives.** Everything that was never about guessing: the pty layer, the
 grid, the protocol, the session and layout model, the worktree lifecycle and its
 removal rails, and the taste behind the retired invariants.
+
+**Where the harness ended up, which this ADR does not say.** "artm is the
+harness" was read for a while as "the daemon is the harness", and the daemon
+grew a turn loop because that was where the sessions were. It is a process of
+its own now — `artm-agent`, one per agent, with its own worktree, sandbox and
+chat — and the daemon holds no credential, no model client and no sandbox. The
+decision here is unchanged: artm issues the command and reads the exit status
+rather than inferring either. What changed is which process does it. See
+[ADR-0038](crates/artm-agent/SPEC.md#adr-0038--the-harness-is-a-process-and-its-interface-is-a-chat).
 
 **Consequences for the shell.** Being the harness means framing bash well enough
 that a turn is observable. `artm-shell` does that with three channels: nonce-signed

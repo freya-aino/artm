@@ -236,10 +236,12 @@ unusable session. A zero size falls back to something usable.
 
 ## Open decisions
 
-- **This crate declares `artm-proto` and uses nothing from it.** The client's
-  wire wiring does not exist: nothing here applies an arriving `GridDelta` or
-  `Snapshot` to a compositor. That glue is the main work left, and it belongs
-  partly here and partly in [artm](../artm/SPEC.md).
+- **This crate declares `artm-proto` and uses nothing from it.** The wiring it
+  was declared for was built next door instead: `artm`'s `mirror.rs` applies an
+  arriving `GridDelta` or `Snapshot` to a grid and composes from it, which works
+  and is tested. So the question is no longer "who writes the glue" but "which
+  crate should own it" — and until that is answered, the dependency is unused
+  and should either be spent or dropped. See [artm](../artm/SPEC.md).
 - `render.rs` contains a local `mod smallvec_shim { pub type SmallVec<T> = Vec<T>; }`
   described as a stand-in "so this module does not need another dependency" —
   while `smallvec` is already a declared dependency of this crate. Either use

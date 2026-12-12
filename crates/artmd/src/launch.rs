@@ -282,7 +282,7 @@ async fn drive_run(
             tracing::debug!(run = %run_id, ?event, "shell event");
         }
         match step {
-            Step::Continued { state } => {
+            Step::Continued { state, .. } => {
                 say(Update::State {
                     run: run_id,
                     to: state,
@@ -298,7 +298,7 @@ async fn drive_run(
                     bytes: format!("artm: {}\r\n", run.description()).into_bytes(),
                 });
             }
-            Step::Suspended { question } => {
+            Step::Suspended { question, .. } => {
                 say(Update::Output {
                     run: run_id,
                     bytes: format!("artm: {question}\r\n").into_bytes(),
@@ -321,7 +321,7 @@ async fn drive_run(
                     Some(Control::Answer(text)) => run.answer(text, Instant::now())?,
                 }
             }
-            Step::Finished { summary } => {
+            Step::Finished { summary, .. } => {
                 say(Update::Finished {
                     run: run_id,
                     summary,
@@ -330,7 +330,7 @@ async fn drive_run(
                 });
                 return Ok(());
             }
-            Step::Stopped { state, reason } => {
+            Step::Stopped { state, reason, .. } => {
                 say(match state {
                     TaskState::Killed => Update::Failed { run: run_id, reason },
                     _ => Update::Failed { run: run_id, reason },

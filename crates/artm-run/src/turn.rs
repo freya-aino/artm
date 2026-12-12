@@ -90,19 +90,46 @@ pub trait ShellSide: std::fmt::Debug {
     }
 }
 
+/// What one turn did, for whoever is watching it happen.
+///
+/// The loop used to report only where a run had got to, which is all a roster
+/// line needs: a glyph and a state. It is not enough for anything that shows a
+/// person the turn itself — a chat, a transcript view — because the three
+/// things such a view is made of are consumed inside [`step`] and were thrown
+/// away: what the model said, what it ran, and what came back.
+///
+/// Every field is **display-only**. `said` is the model's prose, `command` is
+/// the text artm dispatched, and `outcome` is the text the model was shown
+/// afterwards — the same string, so a reader sees what the model saw rather
+/// than a second rendering of it. Nothing here is parsed, by anything, ever:
+/// the facts a caller acts on are the `TaskState` on the step and the
+/// `OutcomeClass` on the run.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TurnReport {
+    /// The sentence the model wrote before calling a tool, if it wrote one.
+    pub said: Option<String>,
+    /// The command artm dispatched, if the turn dispatched one.
+    pub command: Option<String>,
+    /// What the model was shown in the `tool_result`, elided as the budget
+    /// elides it.
+    pub outcome: Option<String>,
+    /// Whether that result was marked as an error for the model.
+    pub failed: bool,
+}
+
 /// One iteration of the loop.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Step {
     /// A command ran, its result was appended, and the run continues.
-    Continued { state: TaskState },
+    Continued { state: TaskState, report: TurnReport },
     /// The model called `ask_user`. The run is `AwaitingInput` and the shell is
     /// free.
-    Suspended { question: String },
+    Suspended { question: String, report: TurnReport },
     /// The model called `finish`. The run is `Finished`, which is not terminal.
-    Finished { summary: String },
+    Finished { summary: String, report: TurnReport },
     /// artm stopped the run: a refusal, a ceiling, or a shell that cannot be
     /// used. The reason is written for the human reading the roster.
-    Stopped { state: TaskState, reason: String },
+    Stopped { state: TaskState, reason: String, report: TurnReport },
 }
 
 impl Step {
@@ -110,6 +137,17 @@ impl Step {
     #[must_use]
     pub const fn continues(&self) -> bool {
         matches!(self, Self::Continued { .. })
+    }
+
+    /// What this turn did, for a view that shows the turn rather than the run.
+    #[must_use]
+    pub const fn report(&self) -> &TurnReport {
+        match self {
+            Self::Continued { report, .. }
+            | Self::Suspended { report, .. }
+            | Self::Finished { report, .. }
+            | Self::Stopped { report, .. } => report,
+        }
     }
 }
 
@@ -152,21 +190,31 @@ pub async fn step(
     shape: Shape,
     now: Instant,
 ) -> Result<Step> {
+    // The early returns describe where the run already is, so their reports
+    // are empty: no turn was taken, and a report is about a turn.
     if run.is_suspended() {
         return Ok(match run.question() {
-            Some(q) => Step::Suspended { question: q.to_owned() },
-            None => Step::Finished { summary: run.summary().unwrap_or_default().to_owned() },
+            Some(q) => Step::Suspended { question: q.to_owned(), report: TurnReport::default() },
+            None => Step::Finished {
+                summary: run.summary().unwrap_or_default().to_owned(),
+                report: TurnReport::default(),
+            },
         });
     }
     if run.state().is_terminal() {
         return Ok(Step::Stopped {
             state: run.state(),
             reason: run.stop_reason().unwrap_or("the run is over").to_owned(),
+            report: TurnReport::default(),
         });
     }
 
     if let Err(stop) = run.begin_turn(provider.ledger(), now) {
-        return Ok(Step::Stopped { state: run.state(), reason: stop.to_string() });
+        return Ok(Step::Stopped {
+            state: run.state(),
+            reason: stop.to_string(),
+            report: TurnReport::default(),
+        });
     }
 
     let decision = {
@@ -180,6 +228,7 @@ pub async fn step(
         provider.turn(&prompt).await?
     };
     run.record_decision(&decision, now);
+    let mut report = TurnReport { said: decision.narration.clone(), ..TurnReport::default() };
 
     let budget = run.settings().budget;
     let deadline = run.settings().turn.deadline;
@@ -187,6 +236,9 @@ pub async fn step(
 
     match decision.into_request(budget) {
         Some(req) => {
+            if let artm_shell::TurnIntent::Command { command, .. } = &req.intent {
+                report.command = Some(command.clone());
+            }
             if !shell.is_ready() {
                 // Nothing was dispatched, so nothing is owed an exit status.
                 let reason = "the run's shell has not reached its first prompt, so no turn can be \
@@ -194,30 +246,34 @@ pub async fn step(
                     .to_owned();
                 answer_all(run, &decision, &reason, true, shell)?;
                 run.lose_the_thread(&reason);
-                return Ok(Step::Stopped { state: run.state(), reason });
+                report.failed = true;
+                return Ok(Step::Stopped { state: run.state(), reason, report });
             }
             let outcome = shell.dispatch(&req, deadline, ceiling).await?;
             run.record_outcome(&outcome);
             let (text, is_error) = render_outcome(&outcome);
             answer_all(run, &decision, &text, is_error, shell)?;
-            Ok(Step::Continued { state: run.state() })
+            report.outcome = Some(text);
+            report.failed = is_error;
+            Ok(Step::Continued { state: run.state(), report })
         }
         None => match &decision.decision {
             Decision::Act(artm_shell::TurnIntent::Question { text }) => {
                 // The shell is left alone: a question never touches the PTY,
                 // and the outstanding `ask_user` call is answered by the human,
                 // through `Run::answer`.
-                Ok(Step::Suspended { question: text.clone() })
+                Ok(Step::Suspended { question: text.clone(), report })
             }
             Decision::Act(artm_shell::TurnIntent::Done { summary }) => {
-                Ok(Step::Finished { summary: summary.clone() })
+                Ok(Step::Finished { summary: summary.clone(), report })
             }
             Decision::Refused(refusal) => {
                 // Still answered: the refusal's own reason, written for the
                 // model as much as for the roster.
                 let reason = refusal.reason.clone();
                 answer_all(run, &decision, &reason, true, shell)?;
-                Ok(Step::Stopped { state: run.state(), reason })
+                report.failed = true;
+                Ok(Step::Stopped { state: run.state(), reason, report })
             }
             // A command that produced no request is impossible --
             // `into_request` returns `Some` for exactly this variant -- but an
@@ -326,7 +382,7 @@ pub async fn drive(
     shape: Shape,
     max_steps: u32,
 ) -> Result<Step> {
-    let mut last = Step::Continued { state: run.state() };
+    let mut last = Step::Continued { state: run.state(), report: TurnReport::default() };
     for _ in 0..max_steps {
         last = step(run, provider, shell, shape, Instant::now()).await?;
         if !last.continues() {
@@ -334,4 +390,254 @@ pub async fn drive(
         }
     }
     Ok(last)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use artm_core::{Key as _, RunId};
+    use artm_provider::{Conversation, Model, Recording, ReplayProvider, SystemPrompt, ToolSet};
+    use artm_shell::{Budget, TurnText};
+    use serde_json::{Value, json};
+
+    /// A shell that runs nothing and says it finished.
+    ///
+    /// The seam this crate advertises and had never used: with a scripted
+    /// provider on one side and this on the other, a whole turn runs with no
+    /// network, no pty and no money. `turn.rs` had no tests at all before this
+    /// — `Cargo.toml` says so in as many words — and these are the first.
+    #[derive(Debug)]
+    struct StubShell {
+        ready: bool,
+        /// What `dispatch` answers with, and what it was asked to run.
+        exit: i32,
+        output: String,
+        dispatched: Vec<String>,
+    }
+
+    impl StubShell {
+        fn new(output: &str) -> Self {
+            Self { ready: true, exit: 0, output: output.to_owned(), dispatched: Vec::new() }
+        }
+    }
+
+    impl ShellSide for StubShell {
+        fn is_ready(&self) -> bool {
+            self.ready
+        }
+
+        fn dispatch<'a>(
+            &'a mut self,
+            req: &'a TurnRequest,
+            _deadline: Option<Duration>,
+            _ceiling: InterruptLevel,
+        ) -> DispatchFuture<'a> {
+            Box::pin(async move {
+                if let artm_shell::TurnIntent::Command { command, .. } = &req.intent {
+                    self.dispatched.push(command.clone());
+                }
+                let mut text = TurnText::empty(80);
+                text.body = self.output.clone();
+                Ok(TurnOutcome::Finished { exit: self.exit, text, wall: Duration::from_secs(1) })
+            })
+        }
+
+        fn interrupt(&mut self, _ceiling: InterruptLevel) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    fn run_with(task: &str) -> Run {
+        let cfg = artm_config::Config::default();
+        let settings = crate::RunSettings::from_config(&cfg);
+        let brief = Shape::brief(Budget::default());
+        let conversation = Conversation::new(SystemPrompt::harness(ToolSet::full(), brief), task);
+        Run::new(RunId::from_parts(1, 1), settings, conversation, Instant::now())
+    }
+
+    fn body(content: Value) -> Recording {
+        Recording::Body(json!({
+            "id": "msg_1",
+            "model": "claude-opus-5-5",
+            "stop_reason": "tool_use",
+            "content": content,
+            "usage": { "input_tokens": 100, "output_tokens": 10 },
+        }))
+    }
+
+    fn says_and_runs(said: &str, command: &str) -> Recording {
+        body(json!([
+            { "type": "text", "text": said },
+            {
+                "type": "tool_use", "id": "toolu_1", "name": "bash",
+                "input": { "command": command }
+            }
+        ]))
+    }
+
+    fn asks(question: &str) -> Recording {
+        body(json!([
+            {
+                "type": "tool_use", "id": "toolu_2", "name": "ask_user",
+                "input": { "question": question }
+            }
+        ]))
+    }
+
+    fn block_on<F: Future>(f: F) -> F::Output {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("a current-thread runtime");
+        let local = tokio::task::LocalSet::new();
+        local.block_on(&rt, f)
+    }
+
+    /// What the report exists for: a view that shows the turn needs what the
+    /// model said, what it ran, and what came back — and all three were being
+    /// consumed inside `step` and thrown away.
+    #[test]
+    fn a_turn_reports_what_the_model_said_what_it_ran_and_what_came_back() {
+        let mut run = run_with("fix the build");
+        let mut provider = ReplayProvider::new(
+            Model::Opus55,
+            vec![says_and_runs("Running the tests.", "cargo test")],
+        );
+        let mut shell = StubShell::new("test result: ok. 12 passed");
+
+        let step =
+            block_on(step(&mut run, &mut provider, &mut shell, Shape::default(), Instant::now()))
+                .expect("a scripted turn");
+
+        assert!(matches!(step, Step::Continued { state: TaskState::Working, .. }), "{step:?}");
+        let report = step.report();
+        assert_eq!(report.said.as_deref(), Some("Running the tests."));
+        assert_eq!(report.command.as_deref(), Some("cargo test"));
+        let outcome = report.outcome.as_deref().expect("a dispatched turn has an outcome");
+        assert!(outcome.contains("test result: ok"), "{outcome}");
+        assert!(outcome.contains("[exit 0"), "the status the model was shown comes too: {outcome}");
+        assert!(!report.failed);
+        assert_eq!(shell.dispatched, vec!["cargo test".to_owned()]);
+    }
+
+    /// The report is the text the *model* was shown, not a second rendering of
+    /// it, so a reader of the chat and the model cannot be looking at different
+    /// things.
+    #[test]
+    fn the_reported_outcome_is_the_text_the_model_was_answered_with() {
+        let mut run = run_with("fix the build");
+        let mut provider =
+            ReplayProvider::new(Model::Opus55, vec![says_and_runs("Looking.", "ls")]);
+        let mut shell = StubShell::new("a-file\nb-file");
+
+        let step =
+            block_on(step(&mut run, &mut provider, &mut shell, Shape::default(), Instant::now()))
+                .expect("a scripted turn");
+
+        let answered = run
+            .conversation()
+            .messages()
+            .last()
+            .expect("the tool_result was appended")
+            .content
+            .first()
+            .and_then(|v| v.get("content"))
+            .and_then(Value::as_str)
+            .expect("a tool_result carries its text")
+            .to_owned();
+        assert_eq!(step.report().outcome.as_deref(), Some(answered.as_str()));
+    }
+
+    /// A question is a turn that dispatched nothing: no command, no outcome,
+    /// and the question itself is the step.
+    #[test]
+    fn a_question_reports_the_prose_without_a_command() {
+        let mut run = run_with("fix the build");
+        let mut provider = ReplayProvider::new(Model::Opus55, vec![asks("May I force-push?")]);
+        let mut shell = StubShell::new("");
+
+        let step =
+            block_on(step(&mut run, &mut provider, &mut shell, Shape::default(), Instant::now()))
+                .expect("a scripted turn");
+
+        match &step {
+            Step::Suspended { question, report } => {
+                assert_eq!(question, "May I force-push?");
+                assert_eq!(report.command, None, "nothing was dispatched");
+                assert_eq!(report.outcome, None);
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(run.state(), TaskState::AwaitingInput);
+        assert!(shell.dispatched.is_empty(), "a question never touches the shell");
+    }
+
+    /// The step a run is already in describes the run, not a turn, so its
+    /// report is empty rather than stale.
+    #[test]
+    fn a_step_that_took_no_turn_reports_nothing() {
+        let mut run = run_with("fix the build");
+        let mut provider = ReplayProvider::new(Model::Opus55, vec![asks("May I?")]);
+        let mut shell = StubShell::new("");
+        let _ =
+            block_on(step(&mut run, &mut provider, &mut shell, Shape::default(), Instant::now()))
+                .expect("the question");
+
+        // Suspended, and asked again without an answer: the second step takes
+        // no turn and spends nothing.
+        let again =
+            block_on(step(&mut run, &mut provider, &mut shell, Shape::default(), Instant::now()))
+                .expect("a suspended run is not an error");
+        assert_eq!(again.report(), &TurnReport::default(), "{again:?}");
+        assert!(matches!(again, Step::Suspended { .. }));
+    }
+
+    /// Answering is a human message in and a turn back out, which is the whole
+    /// of what a chat does.
+    #[test]
+    fn an_answer_resumes_the_run_and_the_next_turn_reports_again() {
+        let mut run = run_with("fix the build");
+        let mut provider = ReplayProvider::new(
+            Model::Opus55,
+            vec![asks("May I force-push?"), says_and_runs("Pushing.", "git push --force")],
+        );
+        let mut shell = StubShell::new("done");
+
+        let _ =
+            block_on(step(&mut run, &mut provider, &mut shell, Shape::default(), Instant::now()))
+                .expect("the question");
+        run.answer("yes, go ahead", Instant::now()).expect("a suspended run takes an answer");
+        assert_eq!(run.state(), TaskState::Working);
+
+        let step =
+            block_on(step(&mut run, &mut provider, &mut shell, Shape::default(), Instant::now()))
+                .expect("the turn after the answer");
+        assert_eq!(step.report().command.as_deref(), Some("git push --force"));
+        assert_eq!(shell.dispatched, vec!["git push --force".to_owned()]);
+    }
+
+    /// A shell that is not at a prompt is a stop, and the report says what
+    /// would have run — which is the thing a reader needs to decide whether to
+    /// care.
+    #[test]
+    fn a_turn_into_a_shell_that_is_not_ready_reports_the_command_it_could_not_run() {
+        let mut run = run_with("fix the build");
+        let mut provider =
+            ReplayProvider::new(Model::Opus55, vec![says_and_runs("Trying.", "cargo build")]);
+        let mut shell = StubShell { ready: false, ..StubShell::new("") };
+
+        let step =
+            block_on(step(&mut run, &mut provider, &mut shell, Shape::default(), Instant::now()))
+                .expect("a scripted turn");
+
+        match &step {
+            Step::Stopped { reason, report, .. } => {
+                assert!(reason.contains("first prompt"), "{reason}");
+                assert_eq!(report.command.as_deref(), Some("cargo build"));
+                assert!(report.failed, "and the turn is marked as having failed");
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(shell.dispatched.is_empty());
+    }
 }

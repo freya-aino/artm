@@ -108,8 +108,8 @@ from any attached client replaces it: the session's layout is rebuilt at that
 size, every pane's grid and pty is resized to match, the epoch is bumped so
 deltas computed for the old geometry are discarded rather than applied, and
 every attached client is sent the new layout and fresh snapshots. The size a
-client sends is its *shell pane's* and not its terminal's, because the
-pane layout is the client's own and the daemon knows nothing about it.
+client sends is **the pane it is showing**'s and not its terminal's, because
+the pane layout is the client's own and the daemon knows nothing about it.
 
 This is the "last client to resize wins" rule, stated because its consequences
 are easy to meet and hard to guess at:

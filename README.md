@@ -192,13 +192,15 @@ is a `grep -c '#[test]'`.
 **1,355 tests pass and none fail**, with 23 more `#[ignore]`d because they fork
 a real `bash`, a real `bwrap`, or reach the real Anthropic API.
 
-Thirteen of `artmd`'s are **end to end over a real unix socket**, driving the
+Fourteen of `artmd`'s are **end to end over a real unix socket**, driving the
 real client against the real daemon: a handshake, a session, a shell forked
 onto a PTY, what that shell printed arriving in the client's own mirror as a
 delta it applied, the folder each session's shell is in coming back as the
-spaces pane's label, and — since the attach loop exists — the whole attached
-client attaching, typing through the real keymap and detaching, and `artm
-provider check` asked of the daemon and rendered by the client. Nothing in that path is
+label of a project in the sidebar, a harness reporting `awaiting_input` from a
+second connection while an attached client hears the transition, and — since
+the attach loop exists — the whole attached client attaching, typing through
+the real keymap and detaching, and `artm provider check` asked of the daemon
+and rendered by the client. Nothing in that path is
 substituted except the terminal's own descriptor, which is a socket pair,
 because a test that claimed the tty would break the session that ran it.
 

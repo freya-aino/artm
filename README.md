@@ -15,11 +15,12 @@ called `ask_user`; when it says a command failed, it is because artm read the
 exit status out of band. There is no screen-scraping and no heuristic anywhere
 in the tree.
 
-Linux, Rust, 15 crates, 1,289 tests.
+Linux, Rust, 15 crates, 1,315 tests.
 
 > **Status: it runs, you can attach to it, and it has never called a model.**
 > `artmd` serves clients, owns PTYs and streams frames; `artm` talks to it; and
-> `artm attach` puts the agent's real shell on your screen in three panes. But
+> `artm attach` puts the agent's real shell on your screen beside the agent that
+> is waiting for you. But
 > the machine this was built on has no API key, so the turn
 > loop has been assembled, wired and tested — and never driven in anger. That is
 > [gap 1](#what-is-missing), and it is the one thing standing between artm and
@@ -118,7 +119,7 @@ and with no session it creates one in your working directory. `artm attach
 error, because the name was the request.
 
 `artm attach` **works**. One poll over the terminal and the socket drives the
-mirror, the compositor, the key router and the three-pane layout; the daemon's
+mirror, the compositor, the key router and the pane layout; the daemon's
 deltas arrive and are drawn, typing reaches the agent's shell, `<C-Space>`
 leaves insert mode and `d` detaches without touching a run. It is driven
 against the real daemon by a test that types `echo` into a real bash and asserts
@@ -177,17 +178,17 @@ is a `grep -c '#[test]'`.
 | [artm-term](crates/artm-term/README.md) | The local terminal: TTY, compositor, input, the clipboard | 90 |
 | [artm-provider](crates/artm-provider/README.md) | The model call, SSE, interpretation, cost, the probe | 151 |
 | `artm-run` | The turn loop, the floor queue, the ceilings | 84 |
-| [artm](crates/artm/README.md) | The client: CLI, protocol, three panes, the attach loop, the selection | 263 |
+| [artm](crates/artm/README.md) | The client: CLI, protocol, the four panes, the attach loop, the selection | 289 |
 | [artmd](crates/artmd/README.md) | The daemon: the loop that uses all of it | 100 |
 | [artm-tests](crates/artm-tests/README.md) | Cross-crate vocabulary tests | 5 |
 
-**1,289 tests pass and none fail**, with 23 more `#[ignore]`d because they fork
+**1,315 tests pass and none fail**, with 23 more `#[ignore]`d because they fork
 a real `bash`, a real `bwrap`, or reach the real Anthropic API.
 
 Ten of `artmd`'s are **end to end over a real unix socket**, driving the real
 client against the real daemon: a handshake, a session, a shell forked onto a
 PTY, what that shell printed arriving in the client's own mirror as a delta it
-applied, and — since the attach loop exists — the whole three-pane client
+applied, and — since the attach loop exists — the whole attached client
 attaching, typing through the real keymap and detaching, and `artm provider
 check` asked of the daemon and rendered by the client. Nothing in that path is
 substituted except the terminal's own descriptor, which is a socket pair,
@@ -215,7 +216,7 @@ obtained. `Unknown` survives for exactly one case — a shell whose framing brok
 about a run you are relying on.
 
 **Two diff stages, on purpose** ([ADR-0013](SPEC.md#decision-record)). The
-daemon sends *grid* deltas over the socket; the client composes three panes and
+daemon sends *grid* deltas over the socket; the client composes its panes and
 diffs *that* against its own screen. A pane producing 100 MB/s therefore costs
 sixty deltas a second on the socket rather than 100 MB/s.
 

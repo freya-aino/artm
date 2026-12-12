@@ -1,6 +1,6 @@
 [package]
 name = "artm"
-description = "The artm client: the three-pane terminal, and the CLI that spawns agent runs"
+description = "The artm client: the terminal workbench, and the CLI that spawns agent runs"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

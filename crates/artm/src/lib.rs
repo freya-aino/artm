@@ -1,5 +1,5 @@
 //! The artm client: the CLI, the client half of the wire protocol, and the
-//! three-pane terminal.
+//! workbench of panes.
 //!
 //! Four decisions shape this crate, each with a consequence worth knowing
 //! before reading further.
@@ -51,6 +51,7 @@ pub mod mirror;
 pub mod out;
 pub mod paint;
 pub mod select;
+pub mod spaces;
 pub mod status;
 pub mod transport;
 pub mod workbench;
@@ -68,6 +69,7 @@ pub use mirror::{Applied, Mirror, PaneMirror};
 pub use out::Output;
 pub use paint::Painter;
 pub use select::{Phase, Selection};
+pub use spaces::{Space, Spaces};
 pub use status::{Roster, RosterEntry};
 pub use transport::{Duplex, Loopback, Peer, loopback};
 pub use workbench::{PaneRole, Workbench};

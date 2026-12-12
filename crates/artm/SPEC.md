@@ -56,12 +56,71 @@ assumed locally.
 > every wake and the poll carries a 100 ms ceiling. The requirement that
 > matters — the daemon hears about the resize, and its answer rather than local
 > arithmetic is what gets drawn — holds; the latency does not. The size sent is
-> the *shell pane's*, not the terminal's, because the three-pane layout is the
+> the *shell pane's*, not the terminal's, because the pane layout is the
 > client's and the daemon reflows the agent's shell to whatever size it is
 > given.
 
 Detach must leave every agent running. A client crash must be indistinguishable,
 from the daemon's side, from a clean detach.
+
+## The panes
+
+Four, and the division is between **lines artm composes** and **terminals the
+daemon owns**:
+
+| Pane | What it is | Width |
+|---|---|---|
+| spaces | Every session this daemon holds, the attached one first | sidebar, top |
+| agents | Every run in this session, whatever is waiting on you first | sidebar, below |
+| shell | The agent's real shell, under artm-shell's lease | half of the rest |
+| agent | The pane of the run that is waiting on you, mirrored | half of the rest |
+
+The requirements, in order of what breaks if they are dropped:
+
+1. **The pane holding the run that is waiting on you is the shell's equal in
+   size.** It is a terminal showing an agent's own screen — its question, its
+   menu — and the root SPEC calls `AwaitingInput` the state the whole product
+   exists to surface. A summary of it in a narrow column is the product's
+   central signal rendered as an afterthought.
+2. **The two mirrored panes are the same size as each other.** Not an
+   aesthetic: the client sends the daemon one size per attachment and the
+   daemon applies it to the session, so two mirrored panes of different widths
+   means one of them is drawing text that wrapped at a width it is not being
+   shown at. A horizontal resize therefore moves the sidebar's boundary and
+   re-halves what is left, whatever pane has focus.
+3. **`<leader> n` moves the agent pane, never the shell.** The gesture that
+   takes you to a question must not cost you the shell you were reading.
+4. **The sidebar's panes take no typing**, and say so rather than swallowing a
+   keystroke.
+5. **Each pane gives up its last column to a vertical rule**, so a line that
+   fills a pane cannot run into the first character of the pane beside it. The
+   rules are geometry (`Workbench::rules`, `Workbench::content_rect`) rather
+   than decoration drawn over the panes: a rule painted over composed content
+   would bleed through on the next frame that did not redraw it.
+6. **The sidebar has a ceiling** (`MAX_SIDEBAR_COLS`). A proportion that reads
+   well at 80 columns is forty columns of short names at 300. A horizontal
+   resize pins the sidebar where the user put it and `=` gives the ceiling
+   back.
+7. **The spaces pane is folded from events, not polled.** One `ListSessions`
+   before the attach — while a reply is still the next thing on the socket —
+   and `SessionCreated`/`SessionClosed`/`SessionAttached`/`SessionDetached`
+   after it.
+
+> **Two gaps, both outside this crate.** A space wants to be a *project*,
+> named for the directory the work is in, and neither half of that name reaches
+> the client. `artmd` creates every session in one hard-coded workspace, so the
+> grouping by workspace has nothing to group; and `SessionSummary` carries no
+> path, so the label is the session's name. Adding a field to that struct is
+> **not** an additive wire change — postcard is not self-describing, which is
+> the argument of `artm-proto/tests/golden.rs` — so a real project label is a
+> `PROTO_MAJOR` bump or a feature-gated message. The grouping is implemented
+> and draws a header only when the sessions genuinely span more than one
+> workspace, so the pane starts telling the truth the day the daemon does.
+
+> **The turn pane is gone.** What it drew — the selected run's name, its state
+> with its confidence, its urgency and its exit code — is on the status row,
+> which is where four facts belong once the column they had is being used by
+> the agent's own screen.
 
 ## Nesting
 
@@ -84,10 +143,11 @@ socket path rather than in either of them.
 > observed, and the third has no fix:
 >
 > 1. **The geometry collapses.** The size a client sends is its shell pane's,
->    about a third of its terminal, and [artmd](../artmd/SPEC.md#session-geometry)
+>    a little under half of its terminal, and
+>    [artmd](../artmd/SPEC.md#session-geometry)
 >    applies it to the whole session. A nested client's terminal *is* a pane of
 >    that session, so the size it measures is a function of the size it just
->    sent: each round divides by three, and two rounds from a 240-column
+>    sent: each round roughly halves it, and a few rounds from a 240-column
 >    terminal leave the session under `MIN_COLS`, at which point the nested
 >    client stops drawing *and* stops resizing. The outer client never puts the
 >    size back, because it re-sends only when its own terminal changes.

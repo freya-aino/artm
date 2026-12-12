@@ -1,10 +1,10 @@
 # artm
 
 The artm client: the CLI, the client half of the wire protocol, and the
-three-pane terminal.
+terminal workbench.
 
-**Current state: every verb served, including `attach`.** Thirteen modules,
-**263 tests, all passing** — 255 unit tests and eight source-scanning safety
+**Current state: every verb served, including `attach`.** Fourteen modules,
+**289 tests, all passing** — 281 unit tests and eight source-scanning safety
 tests — observed on 2026-12-12 in a run of `scripts/test.sh`. The daemon verbs
 are additionally driven against the real `artmd` over a real socket by
 `crates/artmd/tests/socket.rs`, and so, now, is the attach loop: one test there
@@ -17,10 +17,11 @@ own echo arrives as a delta and is composed onto the screen.
 | `client` | The handshake, the request/reply pairs, the event stream | Complete against `transport::loopback` |
 | `transport` | `Duplex`: a blocking byte channel. The real one is a `UnixStream`; the tested one is in-process | Complete |
 | `mirror` | An arriving `Snapshot` or `GridDelta` applied to a local `Grid` | Complete |
-| `paint` | Those grids composed into three panes and diffed by `artm_term::Compositor` | Complete |
-| `workbench` | The layout: three panes, a status row, focus and leases | Complete |
+| `paint` | Those grids composed into the four panes and diffed by `artm_term::Compositor` | Complete |
+| `workbench` | The layout: a stacked sidebar, two equal terminals, a status row, focus and leases | Complete |
 | `keys` | artm-config's keymap joined to artm-term's decoder | Complete |
 | `status` | The roster and the status line, from `RunEvent`s | Complete |
+| `spaces` | The sessions this daemon holds, from one listing and the session events after it | Complete |
 | `dash` | `artm dash`: the event stream folded into a roster and printed as lines | Complete |
 | `attach` | The loop: one poll over the terminal and the socket, and what each wake means | Complete; a dozen of the keymap's actions served |
 | `select` | A selection in the shell pane: anchor, head, phase, the rects to highlight and the text under them | Complete |
@@ -113,7 +114,7 @@ The seam that would simplify this crate **now exists and is only half used**:
 delete `paint`'s per-pane `Grid` — a terminal emulator per text pane, because
 until now there was no writable screen and `Chrome::overlays` writes at column
 zero, which is no use to a pane starting at column 24 — and moving the roster
-and turn panes over to it is a change with its own risk (the titles carry SGR,
+and spaces panes over to it is a change with its own risk (the titles carry SGR,
 the lines are sanitized and clipped on the way through the emulator) that the
 mouse did not need. It is the next cleanup here.
 

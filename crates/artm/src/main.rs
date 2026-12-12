@@ -167,6 +167,10 @@ fn attach(
         artm::Workbench::new().shell_size(screen)?,
     )?;
 
+    // The spaces pane's baseline, while a reply is still the next thing on the
+    // socket: after the attach everything arriving is unsolicited.
+    let sessions = artm::attach::list_sessions(&mut client);
+
     let frames = std::fs::File::from(dup(guard.fd())?);
     let keys = dup(guard.fd())?;
 
@@ -177,6 +181,7 @@ fn attach(
     let result = (|| {
         backend.enter()?;
         attached.attach(session, *passthrough)?;
+        attached.set_spaces(&sessions);
         // The reply timeout has nothing left to protect: past the `Attach`
         // every message is unsolicited, and the loop's own poll is what waits.
         attached

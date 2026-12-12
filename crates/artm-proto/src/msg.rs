@@ -563,6 +563,33 @@ pub struct AgentReport {
     pub label: Option<String>,
 }
 
+/// What is running an agent.
+///
+/// Two cases and no third, and the difference is a fact about the pane rather
+/// than a judgement: a run the daemon drives has no pty at all — its pane is
+/// fed the turn's own rendering — so there is nothing there to type into, while
+/// a harness in a pane is a child process reading its terminal. A client that
+/// got this wrong would either refuse to let you answer an agent or send
+/// keystrokes nothing will ever read.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentHost {
+    /// This daemon's own turn loop. No pty, read-only.
+    Daemon,
+    /// A child process in the pane's pty. `harness` is the `[[harness]]` entry
+    /// it was started from, and `None` for an agent artm did not start — one
+    /// somebody ran in a pane by hand, which artm learns of when it reports.
+    Pane { harness: Option<String> },
+}
+
+impl AgentHost {
+    /// Whether keystrokes from a client reach this agent.
+    #[must_use]
+    pub const fn takes_input(&self) -> bool {
+        matches!(self, Self::Pane { .. })
+    }
+}
+
 /// One agent, as the inventory describes it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentSummary {
@@ -570,12 +597,9 @@ pub struct AgentSummary {
     pub pane: PaneId,
     pub run: artm_core::RunId,
     pub label: Option<String>,
-    /// The `[[harness]]` entry this agent runs, or `None` when this daemon's
-    /// own turn loop drives it.
-    ///
-    /// The client's one use for it: an agent the daemon drives has no pty to
-    /// type into, and one in a pane does.
-    pub harness: Option<String>,
+    /// What is running this agent, which decides whether a client may type
+    /// into its view.
+    pub host: AgentHost,
     pub state: artm_core::TaskState,
     pub confidence: artm_core::Confidence,
     pub exit_code: Option<i32>,

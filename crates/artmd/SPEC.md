@@ -185,6 +185,39 @@ waiting on an agent is the case the product exists for. A finished run's
 transcript and journal are bounded by `run.transcript_max` and expire under
 `run.retain` / `run.retain_count`, whichever bites first.
 
+### A state the daemon was told
+
+A run's state has two sources now, and the daemon keeps them distinguishable
+rather than merging them. Its own turn loop produces one through `Update`; a
+**harness** produces the other through `ClientMsg::ReportAgentState`, which
+[ADR-0036](../artm-proto/SPEC.md#adr-0036--a-harness-reports-its-own-state-artm-never-infers-one)
+governs. What this daemon owes that decision:
+
+- **Every reported transition goes through `RunTable::change_state`**, like
+  every other one, so `duration_in_prev_ms` is computed from the daemon's clock
+  rather than the reporter's, `urgency_of` applies, waiters settle, and the
+  event is journalled. A second path for reported states would be a second set
+  of those rules to keep in step.
+- **The reason is `Reason::HarnessReported` and the confidence is the
+  reporter's.** Nothing here upgrades a `Medium` to a `Certain`; a shim that
+  inferred a state says so, and the client is entitled to draw it as a maybe.
+- **A pane with no run is adopted on its first report**, which is how an agent
+  nobody asked artm to start becomes an agent artm can tell you about. The run
+  id is minted from `RunTable::next_id` like any other, because run ids are
+  persisted and never reused, and the record is restored by `persist.rs` with
+  its `AgentHost`.
+- **The token is resolved, never searched.** `AGENT_ENV` carries a session and a
+  pane together, and the pane is looked up *through its session*: a `PaneId`
+  comes from a per-session slot map, so a search across sessions would find the
+  wrong pane. A token that does not resolve is refused and named.
+- **A report from a connection that did not negotiate `AGENT_STATE` is refused
+  out loud**, not dropped. The delivery filter would silently discard an
+  `AgentList`, and a harness whose report went nowhere would believe it had
+  been heard.
+- **An agent hosted in a pane can be interrupted and killed** even though it has
+  no turn loop: the pane has a child, and signalling it is what interrupting it
+  means. Refusing would be refusing something the daemon plainly can do.
+
 ## Signals and reload
 
 - `SIGHUP` reloads configuration **atomically**: a new configuration is built

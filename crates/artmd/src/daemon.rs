@@ -248,14 +248,27 @@ impl Daemon {
                 let paths = self.session_paths();
                 self.reply(client, DaemonMsg::SessionPaths(paths))
             }
-            // Served in the next commit; refused with a sentence until then,
-            // because a daemon that accepted a report and did nothing with it
-            // would have a harness believing it had been heard.
-            ClientMsg::ReportAgentState { .. } | ClientMsg::ListAgents => self.fail(
-                client,
-                ErrorCode::InvalidRequest,
-                "this daemon understands the agent vocabulary but does not serve it yet",
-            ),
+            ClientMsg::ReportAgentState { token, report } => {
+                self.report_agent_state(client, token, report, now_ms)
+            }
+            ClientMsg::ListAgents => {
+                // Said out loud rather than left to `deliver`, which would drop
+                // the `AgentList` and leave the client waiting for an answer
+                // that was never going to arrive. An `Error` rides no feature
+                // bit, so this one always lands.
+                if self.allows(client, artm_proto::Features::AGENT_STATE) {
+                    let agents = self.agents();
+                    self.reply(client, DaemonMsg::AgentList(agents))
+                } else {
+                    self.fail(
+                        client,
+                        ErrorCode::FeatureNotNegotiated,
+                        "this connection did not negotiate AGENT_STATE, so the daemon cannot \
+                         answer with an AgentList: the client would mis-decode it rather than \
+                         ignore it",
+                    )
+                }
+            }
             ClientMsg::SpawnHarness { .. } => self.fail(
                 client,
                 ErrorCode::InvalidRequest,
@@ -530,6 +543,11 @@ impl Daemon {
                 artm_proto::SESSION_ENV,
                 self.reg.get(session).map_or(String::new(), |s| s.name.clone()),
             )
+            // The token a process in this pane reports its agent's state
+            // through. Minted here because only the daemon can: it names the
+            // session *and* the pane, which a `PaneId` alone cannot, since
+            // every session's slot map hands out the same first id.
+            .env_var(artm_proto::AGENT_ENV, artm_proto::agent_token(session, pane))
             .env_var("TERM", "xterm-256color");
         let handle = self.sup.spawn(&cfg)?;
         if let Some(s) = self.reg.get_mut(session)
@@ -1136,6 +1154,9 @@ impl Daemon {
             session,
             pane,
             label: label.map(ToOwned::to_owned),
+            // This daemon's own turn loop drives it, and the pane it draws into
+            // has no pty — which is the one thing the client needs to know.
+            host: artm_proto::AgentHost::Daemon,
             worktree,
             state: TaskState::Starting,
             started_ms: now_ms,
@@ -1185,6 +1206,221 @@ impl Daemon {
         out
     }
 
+    /// Interrupt or kill an agent that is a child in a pane.
+    ///
+    /// A `Kill` concludes the run here rather than waiting for the child to
+    /// exit, because the pty's exit arrives as a `PaneExited` that this record
+    /// is already wired to; an `Interrupt` publishes nothing, since what
+    /// happens next is the agent's to say — and it will say it, through the
+    /// same report channel.
+    fn signal_pane(
+        &mut self,
+        client: ClientId,
+        run: RunId,
+        session: SessionId,
+        pane: PaneId,
+        action: &RunAction,
+        now_ms: u64,
+    ) -> Vec<Out> {
+        let handle = self.reg.get(session).and_then(|s| s.panes.get(pane)).and_then(|p| p.pty);
+        let Some(handle) = handle else {
+            return self.fail(
+                client,
+                ErrorCode::InvalidRequest,
+                format!("run {run} is in pane {pane}, which has no child to signal"),
+            );
+        };
+        let signal = match action {
+            RunAction::Kill => artm_pty::Signal::Term,
+            _ => artm_pty::Signal::Int,
+        };
+        if let Err(e) = self.sup.signal(handle, signal) {
+            return self.fail(client, ErrorCode::Internal, e.to_string());
+        }
+        if matches!(action, RunAction::Kill) {
+            return self.conclude_run(
+                run,
+                TaskState::Killed,
+                "the agent's process was signalled",
+                None,
+                OutcomeClass::UserAbort,
+                now_ms,
+            );
+        }
+        Vec::new()
+    }
+
+    /// Record what a harness says about its own agent.
+    ///
+    /// The one path by which a state artm did not observe becomes a state artm
+    /// publishes, and every line of it is about keeping that honest. The
+    /// reporter is a short-lived client inside the pane — `artm agent waiting`,
+    /// or a harness that speaks the vocabulary itself — not the attached
+    /// multiplexer, so it is attached to nothing and its pane cannot be
+    /// resolved the way an attached client's is. That is what the token is for.
+    ///
+    /// A pane with no run becomes one: an agent artm did not start is adopted
+    /// on its first word. The alternative was to refuse until something had
+    /// registered the pane, which would mean a second message to get wrong and
+    /// a harness that has to be told what it already knows.
+    ///
+    /// The confidence is the reporter's, not this function's. A harness told by
+    /// its model sends [`Confidence::Certain`]; a shim that inferred the state
+    /// sends [`Confidence::Medium`], and nothing here upgrades it. See
+    /// ADR-0036.
+    fn report_agent_state(
+        &mut self,
+        client: ClientId,
+        token: &str,
+        report: &artm_proto::AgentReport,
+        now_ms: u64,
+    ) -> Vec<Out> {
+        // A report has no reply to drop, so this refusal is not about delivery:
+        // it is about not acting on a message from a peer that never agreed to
+        // the vocabulary it is written in.
+        if !self.allows(client, artm_proto::Features::AGENT_STATE) {
+            return self.fail(
+                client,
+                ErrorCode::FeatureNotNegotiated,
+                "this connection did not negotiate AGENT_STATE, so the daemon will not record \
+                 what it reports",
+            );
+        }
+        let Some((session, pane)) = artm_proto::parse_agent_token(token) else {
+            return self.fail(
+                client,
+                ErrorCode::NotFound,
+                format!(
+                    "{token:?} is not an agent token this daemon minted; ${} is set in every \
+                     pane it spawns",
+                    artm_proto::AGENT_ENV
+                ),
+            );
+        };
+        // Through the named session, never by searching: a `PaneId` comes from
+        // a per-session slot map, so the same id denotes a pane in every
+        // session and a search would find the wrong one.
+        let known = self
+            .reg
+            .get(session)
+            .and_then(|s| s.panes.get(pane))
+            .map(|p| (p.run, p.exit.is_some()));
+        let Some((existing, exited)) = known else {
+            return self.fail(
+                client,
+                ErrorCode::NotFound,
+                format!("no pane {pane} in session {session}; the agent's pane has gone"),
+            );
+        };
+        if exited {
+            return self.fail(
+                client,
+                ErrorCode::InvalidRequest,
+                format!("pane {pane} has exited, so nothing in it has a state to report"),
+            );
+        }
+
+        let mut out = Vec::new();
+        let run = match existing {
+            Some(run) => run,
+            None => {
+                let run = self.runs.next_id();
+                // Hosted in the pane by construction: the token named a pane,
+                // and whatever sent it is running in that pane.
+                //
+                // The harness is unnamed, and that is not a gap. A pane this
+                // daemon spawned *as* a configured harness gets its run record
+                // then and there, so it never reaches this branch; a pane with
+                // no run is one somebody started by hand, and artm does not
+                // know what they ran. Naming it from the pane's title would be
+                // a guess, and this is the one path in the daemon that exists
+                // to avoid guessing.
+                let host = artm_proto::AgentHost::Pane { harness: None };
+                let worktree = self.reg.get(session).and_then(|s| s.worktree);
+                self.runs.insert(RunRecord {
+                    id: run,
+                    session,
+                    pane,
+                    label: report.label.clone(),
+                    host,
+                    worktree,
+                    state: TaskState::Starting,
+                    started_ms: now_ms,
+                    state_since_ms: now_ms,
+                    question: None,
+                    summary: None,
+                    stop_reason: None,
+                    exit_code: None,
+                    outcome: None,
+                    // Nothing in this daemon drives it, so there is nothing to
+                    // send a control message to. `run_control` signals the
+                    // pane's child instead.
+                    control: None,
+                });
+                if let Some(s) = self.reg.get_mut(session)
+                    && let Some(p) = s.pane_mut(pane)
+                {
+                    p.run = Some(run);
+                }
+                out.extend(self.publish(
+                    Payload::Run(RunEvent::Started {
+                        run,
+                        pane,
+                        label: report.label.clone(),
+                        worktree,
+                    }),
+                    now_ms,
+                ));
+                run
+            }
+        };
+        if let Some(r) = self.runs.get_mut(run) {
+            if let Some(label) = &report.label {
+                r.label = Some(label.clone());
+            }
+            r.question = report.note.clone();
+        }
+        out.extend(self.change_state(
+            run,
+            report.state,
+            report.confidence,
+            Reason::HarnessReported { detail: report.note.clone() },
+            now_ms,
+        ));
+        out
+    }
+
+    /// Whether this client negotiated a feature.
+    ///
+    /// For the handful of requests whose *answer* rides a bit: the delivery
+    /// filter would drop that answer, which is correct and silent, so the
+    /// request is refused with a sentence instead.
+    fn allows(&self, client: ClientId, feature: artm_proto::Features) -> bool {
+        self.clients.get(client).is_some_and(|c| c.negotiated.allows(feature))
+    }
+
+    /// Every agent this daemon knows of, in every session.
+    ///
+    /// Every session on purpose: a client draws a tree of projects and their
+    /// agents, and a `RunEvent` names a run and a pane but never the session
+    /// they are in, so this is the only way to attribute one.
+    fn agents(&self) -> Vec<artm_proto::AgentSummary> {
+        self.runs
+            .iter()
+            .map(|r| artm_proto::AgentSummary {
+                session: r.session,
+                pane: r.pane,
+                run: r.id,
+                label: r.label.clone(),
+                host: r.host.clone(),
+                state: r.state,
+                confidence: Confidence::Certain,
+                exit_code: r.exit_code,
+                worktree: r.worktree,
+            })
+            .collect()
+    }
+
     fn run_control(
         &mut self,
         client: ClientId,
@@ -1203,6 +1439,17 @@ impl Daemon {
             RunAction::Interrupt | RunAction::Kill => {
                 let control = Control::from(action);
                 let Some(tx) = record.control.clone() else {
+                    // No turn loop does not mean nothing to stop. An agent
+                    // hosted in a pane is a child process in a pty, and
+                    // signalling it is what interrupting it means — the same
+                    // thing typing `^C` into its view would do, which is why
+                    // refusing here would be refusing something artm plainly
+                    // can do.
+                    let (session, pane, hosted) =
+                        (record.session, record.pane, record.host.takes_input());
+                    if hosted {
+                        return self.signal_pane(client, run, session, pane, action, now_ms);
+                    }
                     return self.fail(
                         client,
                         ErrorCode::InvalidRequest,
@@ -1850,6 +2097,7 @@ impl Daemon {
                 session: r.session,
                 pane: r.pane,
                 label: r.label.clone(),
+                host: r.host.clone(),
                 state: r.state,
                 started_ms: r.started_ms,
                 summary: r.summary.clone(),
@@ -1900,6 +2148,7 @@ impl Daemon {
                 session: r.session,
                 pane: r.pane,
                 label: r.label.clone(),
+                host: r.host.clone(),
                 worktree: None,
                 state: if was_live { TaskState::Killed } else { r.state },
                 started_ms: r.started_ms,
@@ -2067,6 +2316,335 @@ pub(crate) mod tests {
 
     fn only(out: &[Out], to: ClientId) -> Vec<&DaemonMsg> {
         out.iter().filter(|o| o.to == to).map(|o| &o.msg).collect()
+    }
+
+    // ---- what a harness reports ----
+
+    /// The pane a session's first pane is, and the token a process in it would
+    /// find in its environment.
+    fn first_pane(d: &Daemon, session: SessionId) -> PaneId {
+        d.reg.get(session).and_then(artm_session::Session::focus).expect("a session has a pane")
+    }
+
+    fn token_for(d: &Daemon, session: SessionId) -> String {
+        artm_proto::agent_token(session, first_pane(d, session))
+    }
+
+    fn report(state: TaskState, confidence: Confidence) -> artm_proto::AgentReport {
+        artm_proto::AgentReport { state, confidence, note: None, label: None }
+    }
+
+    fn run_events(out: &[Out]) -> Vec<RunEvent> {
+        out.iter()
+            .filter_map(|o| match &o.msg {
+                DaemonMsg::Events(evs) => Some(evs.clone()),
+                _ => None,
+            })
+            .flatten()
+            .filter_map(|e| match e.payload {
+                Payload::Run(r) => Some(r),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn watch_runs(d: &mut Daemon, client: ClientId) {
+        d.handle(
+            client,
+            &ClientMsg::Subscribe(Subscription {
+                topics: TopicSet::all(),
+                since_seq: None,
+                filter: artm_proto::EventFilter::default(),
+                coalesce_ms: 0,
+            }),
+            0,
+        );
+    }
+
+    /// The whole of what this daemon gains: an agent it never launched becomes
+    /// an agent it can tell you about, because the agent said so.
+    #[test]
+    fn a_harness_report_adopts_the_pane_as_an_agent_and_publishes_it() {
+        let mut d = daemon();
+        let c = join(&mut d);
+        let session = create(&mut d, c, "work");
+        let pane = first_pane(&d, session);
+        watch_runs(&mut d, c);
+
+        let out = d.handle(
+            c,
+            &ClientMsg::ReportAgentState {
+                token: token_for(&d, session),
+                report: artm_proto::AgentReport {
+                    note: Some("may I apply the patch?".to_owned()),
+                    label: Some("review".to_owned()),
+                    ..report(TaskState::AwaitingInput, Confidence::Certain)
+                },
+            },
+            20,
+        );
+        let evs = run_events(&out);
+        assert!(
+            matches!(evs.first(), Some(RunEvent::Started { pane: p, .. }) if *p == pane),
+            "the pane must be adopted first: {evs:?}"
+        );
+        assert!(
+            matches!(
+                evs.get(1),
+                Some(RunEvent::StateChanged {
+                    to: TaskState::AwaitingInput,
+                    confidence: Confidence::Certain,
+                    reason: Reason::HarnessReported { .. },
+                    urgency: artm_core::Urgency::High,
+                    ..
+                })
+            ),
+            "and the state must arrive as reported, with the reason that says so: {evs:?}"
+        );
+
+        let agent = d.runs.by_pane(pane).expect("the pane now has a run");
+        assert_eq!(agent.label.as_deref(), Some("review"), "the harness may name itself");
+        assert_eq!(
+            agent.host,
+            artm_proto::AgentHost::Pane { harness: None },
+            "an agent artm did not start is hosted in the pane and unnamed"
+        );
+        assert!(agent.host.takes_input(), "and a client may type into it");
+    }
+
+    /// A second report is a transition, not a second agent.
+    #[test]
+    fn a_later_report_changes_the_state_and_adopts_nothing() {
+        let mut d = daemon();
+        let c = join(&mut d);
+        let session = create(&mut d, c, "work");
+        let token = token_for(&d, session);
+        d.handle(
+            c,
+            &ClientMsg::ReportAgentState {
+                token: token.clone(),
+                report: report(TaskState::Working, Confidence::Certain),
+            },
+            10,
+        );
+        watch_runs(&mut d, c);
+        let out = d.handle(
+            c,
+            &ClientMsg::ReportAgentState {
+                token,
+                report: report(TaskState::AwaitingInput, Confidence::Certain),
+            },
+            30,
+        );
+        assert_eq!(d.runs.len(), 1, "one agent, not two");
+        let evs = run_events(&out);
+        assert_eq!(evs.len(), 1, "{evs:?}");
+        assert!(
+            matches!(
+                evs.first(),
+                Some(RunEvent::StateChanged {
+                    from: TaskState::Working,
+                    to: TaskState::AwaitingInput,
+                    duration_in_prev_ms: 20,
+                    ..
+                })
+            ),
+            "and the time in the previous state is the daemon's arithmetic: {evs:?}"
+        );
+    }
+
+    /// A shim that inferred a state says so, and the daemon does not upgrade
+    /// it: an uncertain state must stay uncertain all the way to the screen.
+    #[test]
+    fn a_reported_confidence_is_the_harnesss_and_is_not_improved_on() {
+        let mut d = daemon();
+        let c = join(&mut d);
+        let session = create(&mut d, c, "work");
+        watch_runs(&mut d, c);
+        let out = d.handle(
+            c,
+            &ClientMsg::ReportAgentState {
+                token: token_for(&d, session),
+                report: report(TaskState::AwaitingInput, Confidence::Medium),
+            },
+            10,
+        );
+        let evs = run_events(&out);
+        assert!(
+            evs.iter().any(|e| matches!(
+                e,
+                RunEvent::StateChanged { confidence: Confidence::Medium, .. }
+            )),
+            "{evs:?}"
+        );
+    }
+
+    #[test]
+    fn a_report_whose_token_names_nothing_is_refused_by_name() {
+        let mut d = daemon();
+        let c = join(&mut d);
+        create(&mut d, c, "work");
+        // Not a token at all: the daemon hands it back, because the sender's
+        // environment is the only place to look for the mistake.
+        let out = d.handle(
+            c,
+            &ClientMsg::ReportAgentState {
+                token: "not-a-token".to_owned(),
+                report: report(TaskState::Working, Confidence::Certain),
+            },
+            10,
+        );
+        let msgs = only(&out, c);
+        assert!(
+            matches!(
+                msgs.first(),
+                Some(DaemonMsg::Error { code: ErrorCode::NotFound, text })
+                    if text.contains("not-a-token") && text.contains(artm_proto::AGENT_ENV)
+            ),
+            "the token and the variable it comes from must both be named: {msgs:?}"
+        );
+
+        // A well-formed token for a pane that is not there: the ids are the
+        // useful thing to say, because the token parsed.
+        let out = d.handle(
+            c,
+            &ClientMsg::ReportAgentState {
+                token: "ff.ff".to_owned(),
+                report: report(TaskState::Working, Confidence::Certain),
+            },
+            10,
+        );
+        let msgs = only(&out, c);
+        assert!(
+            matches!(
+                msgs.first(),
+                Some(DaemonMsg::Error { code: ErrorCode::NotFound, text }) if text.contains("pane")
+            ),
+            "{msgs:?}"
+        );
+        assert!(d.runs.is_empty(), "and nothing was adopted");
+    }
+
+    /// `artm wait` is how a script learns an agent wants it, and it must not
+    /// matter whose harness the agent belongs to.
+    #[test]
+    fn a_wait_for_awaiting_input_is_released_by_a_foreign_harnesss_report() {
+        let mut d = daemon();
+        let c = join(&mut d);
+        let session = create(&mut d, c, "work");
+        let token = token_for(&d, session);
+        d.handle(
+            c,
+            &ClientMsg::ReportAgentState {
+                token: token.clone(),
+                report: report(TaskState::Working, Confidence::Certain),
+            },
+            10,
+        );
+        let run = d.runs.by_pane(first_pane(&d, session)).expect("adopted").id;
+
+        let waiter = join(&mut d);
+        let out = d.handle(
+            waiter,
+            &ClientMsg::Wait {
+                run: Some(run),
+                label: None,
+                state: Some(TaskState::AwaitingInput),
+                timeout_ms: None,
+            },
+            20,
+        );
+        assert!(only(&out, waiter).is_empty(), "the wait must block, not answer");
+
+        let out = d.handle(
+            c,
+            &ClientMsg::ReportAgentState {
+                token,
+                report: report(TaskState::AwaitingInput, Confidence::Certain),
+            },
+            30,
+        );
+        assert!(
+            only(&out, waiter)
+                .iter()
+                .any(|m| matches!(m, DaemonMsg::WaitResult { timed_out: false, .. })),
+            "the report must release the waiter: {:?}",
+            only(&out, waiter)
+        );
+    }
+
+    /// The inventory exists because a `RunEvent` names a run and a pane but
+    /// never the session they are in.
+    #[test]
+    fn the_inventory_names_every_agents_session_across_every_session() {
+        let mut d = daemon();
+        let c = join(&mut d);
+        let one = create(&mut d, c, "one");
+        let two = create(&mut d, c, "two");
+        for session in [one, two] {
+            d.handle(
+                c,
+                &ClientMsg::ReportAgentState {
+                    token: token_for(&d, session),
+                    report: report(TaskState::Working, Confidence::Certain),
+                },
+                10,
+            );
+        }
+        let out = d.handle(c, &ClientMsg::ListAgents, 20);
+        let agents = only(&out, c)
+            .iter()
+            .find_map(|m| match m {
+                DaemonMsg::AgentList(a) => Some(a.clone()),
+                _ => None,
+            })
+            .expect("an inventory must come back");
+        assert_eq!(agents.len(), 2, "{agents:?}");
+        let mut sessions: Vec<SessionId> = agents.iter().map(|a| a.session).collect();
+        sessions.sort_by_key(|s| s.raw());
+        assert_eq!(sessions, vec![one, two], "both sessions, not just the asker's");
+    }
+
+    /// A client that never negotiated the bit is told so rather than left
+    /// waiting for an answer the delivery filter would have dropped.
+    #[test]
+    fn an_ungated_agent_message_is_refused_out_loud() {
+        let mut d = daemon();
+        let c = d.admit(negotiated(Features::EVENTS), "old".into(), 0);
+        create(&mut d, c, "work");
+        let out = d.handle(c, &ClientMsg::ListAgents, 10);
+        let msgs = only(&out, c);
+        assert!(
+            matches!(
+                msgs.first(),
+                Some(DaemonMsg::Error { code: ErrorCode::FeatureNotNegotiated, .. })
+            ),
+            "{msgs:?}"
+        );
+    }
+
+    /// An agent in a pane is a child process, so interrupting it is signalling
+    /// it — the same thing typing `^C` into its view does.
+    #[test]
+    fn interrupting_an_agent_in_a_pane_signals_its_child() {
+        let mut d = daemon();
+        let c = join(&mut d);
+        let session = create(&mut d, c, "work");
+        d.handle(
+            c,
+            &ClientMsg::ReportAgentState {
+                token: token_for(&d, session),
+                report: report(TaskState::Working, Confidence::Certain),
+            },
+            10,
+        );
+        let run = d.runs.by_pane(first_pane(&d, session)).expect("adopted").id;
+        let out = d.handle(c, &ClientMsg::RunControl { run, action: RunAction::Interrupt }, 20);
+        assert!(
+            !only(&out, c).iter().any(|m| matches!(m, DaemonMsg::Error { .. })),
+            "a hosted agent has something to interrupt: {:?}",
+            only(&out, c)
+        );
     }
 
     // ---- the basics ----

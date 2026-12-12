@@ -180,6 +180,12 @@ pub struct RunRecord {
     pub session: SessionId,
     pub pane: PaneId,
     pub label: Option<String>,
+    /// What is running this agent: this daemon's turn loop, or a child in the
+    /// pane's pty.
+    ///
+    /// The client's one use for it is whether its keystrokes can reach the
+    /// agent, and the daemon's is telling an adopted agent from a launched one.
+    pub host: artm_proto::AgentHost,
     pub worktree: Option<artm_core::WorktreeId>,
     pub state: TaskState,
     pub started_ms: u64,
@@ -383,6 +389,7 @@ mod tests {
             session,
             pane: PaneId::from_parts(0, 1),
             label: label.map(ToOwned::to_owned),
+            host: artm_proto::AgentHost::Daemon,
             worktree: None,
             state: TaskState::Starting,
             started_ms: 0,

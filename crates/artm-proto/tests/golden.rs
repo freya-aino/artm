@@ -327,7 +327,7 @@ fn agent_summary() -> artm_proto::AgentSummary {
         pane: pane(),
         run: run(),
         label: Some("review".to_owned()),
-        harness: Some("claude".to_owned()),
+        host: artm_proto::AgentHost::Pane { harness: Some("claude".to_owned()) },
         state: TaskState::Working,
         confidence: Confidence::Certain,
         exit_code: None,

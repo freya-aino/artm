@@ -4,7 +4,7 @@ The artm daemon: owns PTYs, sessions and agent state.
 
 **Current state: it runs.** `artmd` binds its socket, serves the client,
 spawns shells on real PTYs, streams grid deltas at frame rate, publishes events,
-persists state, reloads configuration and shuts down to policy. **101 tests**,
+persists state, reloads configuration and shuts down to policy. **109 tests**,
 thirteen of them end to end over a real unix socket against the real `artm`
 client — measured on 2026-12-12 with `scripts/test.sh artmd`. Four of those
 thirteen are recent: the real attach loop driven against this daemon, `artm
@@ -14,6 +14,15 @@ which hands the client the folder each session's shell is in so its spaces pane
 can name a session after its project.
 
 What that sentence does *not* include is in [What has never run](#what-has-never-run).
+
+A run's state now has two sources, and they stay distinguishable: this daemon's
+own turn loop, and a **harness** reporting through `ReportAgentState` — which
+also adopts the pane it came from as an agent, so something nobody asked artm to
+start is still something artm can tell you about. Every reported transition goes
+through `RunTable::change_state` like any other, so the clock, the urgency, the
+waiters and the journal are the same ones; the reason is
+`Reason::HarnessReported` and the confidence is the reporter's, never improved
+on here. See [SPEC.md](SPEC.md#a-state-the-daemon-was-told).
 
 | Module | What it owns | State |
 |---|---|---|

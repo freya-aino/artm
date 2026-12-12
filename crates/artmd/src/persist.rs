@@ -58,6 +58,11 @@ pub struct PaneState {
     pub run: Option<RunId>,
 }
 
+/// What an older `state.json` meant by saying nothing about the host.
+fn daemon_host() -> artm_proto::AgentHost {
+    artm_proto::AgentHost::Daemon
+}
+
 /// One run's record, without its live half.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RunState {
@@ -65,6 +70,13 @@ pub struct RunState {
     pub session: SessionId,
     pub pane: PaneId,
     pub label: Option<String>,
+    /// What was running this agent — see [`artm_proto::AgentHost`].
+    ///
+    /// `default` so a `state.json` written before harnesses existed still
+    /// reads: every run in such a file was one the daemon drove, which is what
+    /// the default is.
+    #[serde(default = "daemon_host")]
+    pub host: artm_proto::AgentHost,
     pub state: TaskState,
     pub started_ms: u64,
     pub summary: Option<String>,
@@ -221,6 +233,7 @@ mod tests {
                 session: SessionId::from_parts(0, 1),
                 pane: PaneId::from_parts(0, 1),
                 label: Some("review".into()),
+                host: artm_proto::AgentHost::Daemon,
                 state: TaskState::Working,
                 started_ms: 1,
                 summary: None,

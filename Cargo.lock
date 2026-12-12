@@ -31,6 +31,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "artm-agent"
+version = "0.1.3"
+dependencies = [
+ "artm-config",
+ "artm-core",
+ "artm-grid",
+ "artm-proto",
+ "artm-provider",
+ "artm-pty",
+ "artm-run",
+ "artm-sandbox",
+ "artm-shell",
+ "artm-term",
+ "artm-worktree",
+ "clap",
+ "rustix",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "artm-config"
 version = "0.1.3"
 dependencies = [

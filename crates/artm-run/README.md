@@ -68,8 +68,12 @@ reason — they spawn a process, and nothing in this crate's default run forks.
   ([ADR-0027](SPEC.md#adr-0027--the-floor-is-an-admission-queue-and-fairness-is-round-robin))
   does not stop being true while nobody is looking, and it is 476 lines that
   decide something.
-- **Hooks from a run.** The executor is here and the schema is in artm-config;
-  the loop does not call it yet, which the root README lists as a gap.
+- **A hook in anger.** The executor is here and it has callers now —
+  `artm-agent` for the `run.*` points and `worktree.post_create`, `artmd` for
+  `session.post_create` and `daemon.post_start` — but every test of it that
+  would fork is `#[ignore]`d, so no user's own hook has run on a real machine.
+  `worktree.pre_remove` has no caller at all, because nothing removes a
+  worktree.
 
 ## Rough edges
 

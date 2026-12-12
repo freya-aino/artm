@@ -294,8 +294,14 @@ locking anywhere in `artmd`, and every crate below it owns its state behind
    and `artmd/SPEC.md` requires it. It is the one requirement there that was
    read and deliberately not done: resuming after a panic inside
    `Daemon::handle` means resuming on a possibly half-updated `Registry`.
-6. **No hook has ever fired.** `artm-config` parses, validates and trust-gates
-   `HookSpec`, `artm-run` has the executor, and the daemon calls neither.
+6. **No hook has fired in anger, and one point has no caller at all.** Five of
+   the six points are wired: `artm-agent` runs `run.pre_start` and
+   `run.post_finish` inside the run's sandbox and `worktree.post_create` when it
+   made the worktree, and `artmd` runs `session.post_create`,
+   `daemon.post_start` and its own `worktree.post_create` on blocking threads.
+   `worktree.pre_remove` waits on gap 8. What has never happened is a user's
+   own hook running on a real machine: the paths are tested without forking, and
+   the two tests that fork are `#[ignore]`d.
 7. **No worktree is created for a *session*.** One is created for an agent —
    `SpawnHarness` makes it, or `artm-agent` makes its own — but
    `CreateSession`'s `branch` and `from_ref` are still refused, with a sentence

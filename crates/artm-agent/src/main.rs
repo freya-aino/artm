@@ -33,7 +33,7 @@ use artm_agent::chat::Entry;
 use artm_agent::driver::{Control, Harness, Update};
 use artm_agent::report::Reporter;
 use artm_agent::screen::{Action, Ui};
-use artm_core::{Error, Result, Size};
+use artm_core::{Error, Result, Size, TaskState};
 use artm_provider::AnthropicProvider;
 use artm_run::{RunSettings, Shape};
 use clap::Parser;
@@ -114,16 +114,52 @@ fn run(cli: Cli) -> Result<()> {
     let credential = artm_run::resolve_credential(&loaded.config.provider.credential)?;
     let anthropic = artm_run::settings::anthropic_config(&loaded.config.provider)?;
 
+    // Hooks, and why this process may run them on the host.
+    //
+    // `HookExecutor::new` takes "may run host hooks", and it is deliberately
+    // not defaulted anywhere. The answer here is `true`, and the reason is the
+    // layering rather than an assumption: `artm-config` strips `[[hook]]` out
+    // of a project layer that was not trusted *with exec*, with a warning, so a
+    // hook that survived into `loaded.config.hook` came either from the user's
+    // own configuration or from a project the user explicitly granted exec to.
+    // There is no third source. Asking again here would be asking a question
+    // the trust store has already answered, and answering it `false` would
+    // silently ignore a hook the user had just permitted.
+    let mut hooks = artm_run::HookExecutor::new(true);
+
+    // The run's identity, settled before anything that might want to name it.
+    // One process is one agent, so the pid is the run — there is no table to
+    // mint from here, and a `${run_id}` a hook prints is the pid a user can
+    // find in `ps`.
+    let run_id: artm_core::RunId = artm_core::Key::from_parts(std::process::id(), 1);
+    let run_dir = loaded.paths.run_dir(&format!("{}", std::process::id()));
+
     let here = cli.cwd.clone().unwrap_or(std::env::current_dir().map_err(Error::Io)?);
     let mut notes = Vec::new();
-    let worktree = if cli.no_worktree && cli.branch.is_none() {
+    let (worktree, branch) = if cli.no_worktree && cli.branch.is_none() {
         notes.push(format!("working in {} — no worktree of its own", here.display()));
-        here.clone()
+        // No branch name is reported rather than guessed: this agent did not
+        // choose one, and `${branch}` in a hook's argv must not quietly become
+        // whatever HEAD happened to be.
+        (here.clone(), String::new())
     } else {
         let branch = cli.branch.clone().unwrap_or_else(|| default_branch(&loaded));
         let path = make_worktree(&loaded, &here, &branch)?;
         notes.push(format!("worktree {} on {branch}", path.display()));
-        path
+        // On the host, not in a sandbox: the point of a `worktree.post_create`
+        // hook is to touch the worktree that was just made — `direnv allow`,
+        // `npm ci`, a symlink into a shared cache — and a sandbox whose whole
+        // purpose is to hide the host from the run would hide the thing the
+        // hook is for. That is why these points are gated on exec trust rather
+        // than merely sandboxed, which `artm-config`'s SPEC says in as many
+        // words.
+        let vars = hook_vars(run_id, &run_dir, &path, &branch, "starting");
+        let ran =
+            hooks.run_point("worktree.post_create", &loaded.config.hook, &vars, None, None)?;
+        if ran > 0 {
+            notes.push(format!("{ran} worktree.post_create hook(s) ran"));
+        }
+        (path, branch)
     };
 
     let requirement = if cli.no_sandbox {
@@ -135,14 +171,30 @@ fn run(cli: Cli) -> Result<()> {
             artm_config::SandboxProfile::Bubblewrap => artm_sandbox::Requirement::Preferred,
         }
     };
-    let backend = artm_sandbox::detect(requirement)?;
-    notes.push(format!("sandbox: {}", backend.name()));
+    let sandbox = artm_sandbox::detect(requirement)?;
+    notes.push(format!("sandbox: {}", sandbox.name()));
 
-    let run_id = artm_core::Key::from_parts(std::process::id(), 1);
-    let run_dir = loaded.paths.run_dir(&format!("{}", std::process::id()));
     let size = measure()?;
     let launched =
-        artm_run::plan_shell(&worktree, &run_dir, &settings, None, size.cols, backend.as_ref())?;
+        artm_run::plan_shell(&worktree, &run_dir, &settings, None, size.cols, sandbox.as_ref())?;
+
+    // `run.pre_start` runs **inside the run's own sandbox**, through the same
+    // profile the agent's bash gets. That is `artm-config`'s requirement and it
+    // is the interesting half of the hook contract: a hook that could reach
+    // further than the commands it precedes would be a hole in the sandbox
+    // shaped like a configuration key.
+    let profile = artm_run::lifecycle::run_profile(&worktree, &run_dir, &launched.plan);
+    let vars = hook_vars(run_id, &run_dir, &worktree, &branch, "starting");
+    let ran = hooks.run_point(
+        "run.pre_start",
+        &loaded.config.hook,
+        &vars,
+        Some(sandbox.as_ref()),
+        Some(&profile),
+    )?;
+    if ran > 0 {
+        notes.push(format!("{ran} run.pre_start hook(s) ran"));
+    }
 
     let reporter = Reporter::from_env(&loaded.paths.runtime, &cli.socket);
     if reporter.is_inside_artm() {
@@ -159,7 +211,7 @@ fn run(cli: Cli) -> Result<()> {
     let frames = std::fs::File::from(dup(guard.fd())?);
     let mut backend = artm_term::AnsiBackend::new(frames, size, caps);
 
-    let result = (|| -> Result<()> {
+    let result = (|| -> Result<TaskState> {
         backend.enter()?;
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -191,8 +243,57 @@ fn run(cli: Cli) -> Result<()> {
     })();
 
     let restored = guard.restore();
+    // The terminal is back before `run.post_finish` runs. A hook's output is
+    // captured — `stdout` is null and `stderr` is piped into the journal — so
+    // the ordering is not about the screen: it is that a hook which takes its
+    // timeout should not hold a raw-mode terminal while it does.
+    let state = match &result {
+        Ok(state) => *state,
+        // artm's own failure, not the model's. The run did not finish, and
+        // `${state}` says so rather than claiming a verdict.
+        Err(_) => TaskState::Failed,
+    };
+    let vars = hook_vars(run_id, &run_dir, &worktree, &branch, state.as_str());
+    let finish = hooks.run_point(
+        "run.post_finish",
+        &loaded.config.hook,
+        &vars,
+        Some(sandbox.as_ref()),
+        Some(&profile),
+    );
+
+    // Order: the terminal first, then this process's own result, then the
+    // hook's. A `post_finish` hook that fails must not be the reason a finished
+    // run reports a failure, but it must still be heard — and `on_failure =
+    // "fail"` is the user asking for exactly that.
+    restored?;
     result?;
-    restored
+    finish.map(|_| ())
+}
+
+/// The facts a hook's argv may name, for this process's one run.
+///
+/// A function rather than a struct built inline at four call sites: every point
+/// gets the same vocabulary, so a `${worktree}` means the same thing in a
+/// `pre_start` hook as in a `post_finish` one. `session` is empty when this
+/// agent is not inside a multiplexer, which is the truth — there is no session
+/// — and is better than a placeholder a hook would have to recognise.
+fn hook_vars(
+    run_id: artm_core::RunId,
+    run_dir: &std::path::Path,
+    worktree: &std::path::Path,
+    branch: &str,
+    state: &str,
+) -> artm_run::HookVars {
+    artm_run::HookVars {
+        run_id: format!("{run_id}"),
+        session: std::env::var(artm_proto::SESSION_ENV).unwrap_or_default(),
+        worktree: worktree.to_path_buf(),
+        run_dir: run_dir.to_path_buf(),
+        branch: branch.to_owned(),
+        state: state.to_owned(),
+        extra: std::collections::BTreeMap::new(),
+    }
 }
 
 /// Everything the loop needs that the terminal does not.
@@ -228,8 +329,13 @@ async fn chat<B: artm_term::RenderBackend>(
     task: Option<String>,
     mut assembly: Assembly,
     reporter: Reporter,
-) -> Result<()> {
+) -> Result<TaskState> {
     let mut ui = Ui::new(size, caps);
+    // What this loop will answer with, and what a `run.post_finish` hook will
+    // be told. It is the last state the loop *saw*, never a verdict of its own:
+    // `Unknown` until a run starts is the honest value for a chat nobody has
+    // given an objective to, and it is `TaskState::default()` for that reason.
+    let mut last = TaskState::default();
     for note in notes {
         ui.push(Entry::Note { text: note });
     }
@@ -268,6 +374,9 @@ async fn chat<B: artm_term::RenderBackend>(
                 }
             } => {
                 let ended = matches!(update, Update::Ended);
+                if let Update::State(state) = &update {
+                    last = *state;
+                }
                 ui.apply(update);
                 if ended {
                     agent = None;
@@ -280,7 +389,7 @@ async fn chat<B: artm_term::RenderBackend>(
                         // The terminal has gone. The agent's shell dies with
                         // this process, which is what `die_with_parent` in the
                         // sandbox profile is for.
-                        return Ok(());
+                        return Ok(last);
                     }
                     let mut events = Vec::new();
                     decoder.feed(&buf[..n], &mut events);
@@ -307,7 +416,7 @@ async fn chat<B: artm_term::RenderBackend>(
                                             let _ = a.control.send(c);
                                         }
                                     }
-                                    Action::Quit => return Ok(()),
+                                    Action::Quit => return Ok(last),
                                     Action::Handled | Action::Ignored => {}
                                 }
                             }

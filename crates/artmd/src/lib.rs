@@ -50,6 +50,7 @@
 pub mod clients;
 pub mod conn;
 pub mod daemon;
+pub mod hooks;
 pub mod lock;
 pub mod persist;
 pub mod provider;

@@ -161,6 +161,23 @@ pub async fn serve(
     let started = daemon.started(now_ms());
     dispatch(&mut daemon, &mut handles, started);
 
+    // The configured hooks, copied once. `serve` runs them on blocking threads
+    // and a thread cannot borrow the daemon's configuration, so this is the one
+    // copy they share. A `SIGHUP` that changes the hooks does not change these:
+    // a reload swaps the daemon's configuration atomically and this list is
+    // refreshed from it below, which is the same discipline `RunSettings`
+    // follows — a hook that is already running was started under the
+    // configuration that asked for it.
+    let mut hook_specs = daemon.hook_specs();
+    // `daemon.post_start` is the one point with no message behind it. It fires
+    // here, once the socket is bound and before the first client is served, so
+    // a hook that registers this daemon somewhere can be sure there is
+    // something to register.
+    run_hooks(
+        vec![crate::hooks::Dispatch::new("daemon.post_start", artm_run::HookVars::default())],
+        &hook_specs,
+    );
+
     loop {
         tokio::select! {
             accepted = listener.accept(), if !daemon.is_shutting_down() => {
@@ -209,6 +226,7 @@ pub async fn serve(
                     Incoming::Request { client, msg } => {
                         let out = daemon.handle(client, &msg, now);
                         dispatch(&mut daemon, &mut handles, out);
+                        run_hooks(daemon.take_hooks(), &hook_specs);
                     }
                     Incoming::Gone { client, why } => {
                         if let Some(client) = client {
@@ -271,6 +289,10 @@ pub async fn serve(
                     }
                 };
                 dispatch(&mut daemon, &mut handles, out);
+                // A reload that changed the hooks changes what the *next* point
+                // runs, never what is running: a hook already on a blocking
+                // thread was started under the configuration that asked for it.
+                hook_specs = daemon.hook_specs();
             }
         }
 
@@ -342,6 +364,33 @@ fn set_socket_private(path: &std::path::Path) -> Result<()> {
 
 /// Hand each message to the task that owns its client's socket.
 ///
+/// Run each dispatched hook point on a blocking thread.
+///
+/// Spawned and not awaited, deliberately. A hook is the user's own program with
+/// its own timeout, and the loop that called this serves every other client:
+/// awaiting one here would be the thirty-second stall [`crate::hooks`] exists
+/// to avoid. What comes back is a journal, and it goes to the log, because
+/// nothing in the protocol describes a hook yet and inventing a message for one
+/// before anybody has run one would be guessing at the shape.
+///
+/// `allow_exec` is `true` for the reason given in [`crate::hooks::run`]: a
+/// `[[hook]]` that survived configuration layering is one the user permitted.
+fn run_hooks(dispatches: Vec<crate::hooks::Dispatch>, specs: &[artm_config::schema::HookSpec]) {
+    for dispatch in dispatches {
+        let specs = specs.to_vec();
+        tokio::task::spawn_blocking(move || {
+            for record in crate::hooks::run(&dispatch, &specs, true) {
+                tracing::info!(
+                    point = dispatch.point,
+                    argv = ?record.argv,
+                    outcome = ?record.outcome,
+                    "hook"
+                );
+            }
+        });
+    }
+}
+
 /// The two backpressure rules live here, because this is the only place that
 /// can see both what the message is and whether it fits.
 fn dispatch(daemon: &mut Daemon, handles: &mut HashMap<ClientId, Handle>, out: Vec<Out>) {

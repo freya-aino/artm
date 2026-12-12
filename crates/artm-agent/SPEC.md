@@ -128,6 +128,41 @@ byte at a time. The multiplexer's view of a pane is where live bytes are, and a
 - **The first message is the task** when the command line gave none: a run needs
   an objective, and this is how a chat that opens empty acquires one.
 
+### The hook points this process owns
+
+`run.pre_start`, `run.post_finish`, and `worktree.post_create` when this process
+made the worktree. The rules, in the order they matter:
+
+- **`run.*` runs inside the run's own sandbox**, through the profile this
+  process's bash gets. That is `artm-config`'s requirement and it is the
+  interesting half of the contract: a hook that could reach further than the
+  commands it precedes would be a hole in the sandbox shaped like a
+  configuration key.
+- **`worktree.post_create` runs on the host**, because its purpose is to touch
+  the worktree that was just made — `direnv allow`, `npm ci`, a symlink into a
+  shared cache — and a sandbox whose job is to hide the host would hide exactly
+  what the hook is for. That is why those points are gated on exec trust rather
+  than merely sandboxed.
+- **This process does not ask the trust store.** `artm-config` strips
+  `[[hook]]` from a project layer that was not trusted with exec, so an entry
+  that survived into the loaded configuration came from the user's own
+  configuration or from a project they granted exec to. Asking again would be
+  asking a question already answered, and answering it conservatively would
+  silently drop a hook the user had just permitted.
+- **`${branch}` is empty when this agent did not choose a branch**, rather than
+  whatever `HEAD` happened to be. A hook receiving a plausible wrong answer is
+  worse than one receiving an obviously absent one.
+- **`run.post_finish` runs after the terminal is given back**, and its
+  `${state}` is the last state the loop *saw* — `Unknown` for a chat that was
+  never given an objective, `Failed` when artm itself failed. Not a verdict
+  computed here: this crate reports what it was told, which is the whole of
+  [ADR-0036](../artm-proto/SPEC.md#adr-0036--a-harness-reports-its-own-state-artm-never-infers-one).
+- **A failing hook does not rewrite the run's outcome.** The terminal is
+  restored first, then this process's own result decides its exit, then the
+  hook's. `on_failure = "fail"` is still honoured — it is the user asking to
+  hear about it — but a `post_finish` hook cannot turn a finished run into a
+  failed one.
+
 ## Reporting
 
 - Outside artm every report is a **no-op**: a harness you cannot run in a bare

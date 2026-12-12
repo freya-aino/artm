@@ -41,6 +41,7 @@ than started in the directory you are working in. See
 | `clients` | Per-client negotiation, subscription, queue depth | Complete |
 | `runs` | The run table, and `Deferred` for an answer a task finishes later | Complete |
 | `provider` | The `Prober` seam: one `count_tokens` request, for `artm provider check` | Complete |
+| `hooks` | The three hook points this daemon reaches, queued pure and run off-thread | Complete |
 | `lock` | Single-instance `flock`, stale-socket cleanup | Complete |
 | `persist` | `state.json`, written atomically | Complete |
 

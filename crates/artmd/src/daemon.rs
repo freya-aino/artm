@@ -91,6 +91,12 @@ pub struct Daemon {
     /// How the provider probe is made, which is all this daemon has left to do
     /// with a model at all. See [`crate::provider`].
     prober: Box<dyn Prober>,
+    /// Hook points reached and not yet run. See [`crate::hooks`].
+    ///
+    /// A queue rather than a call, because a hook is a subprocess with a
+    /// timeout and this struct does no I/O: `serve` drains it and runs each one
+    /// on a blocking thread.
+    pending_hooks: Vec<crate::hooks::Dispatch>,
     /// How a worktree gets made, injected for the same reason the launcher is:
     /// it is the one thing in here that reaches for another program, and a test
     /// must be able to drive both answers without a repository.
@@ -146,6 +152,7 @@ impl Daemon {
             runs: RunTable::new(),
             sup,
             prober,
+            pending_hooks: Vec::new(),
             git,
             epoch: 1,
             seq: 0,
@@ -551,7 +558,62 @@ impl Daemon {
             }
             None => out.extend(self.fail(client, ErrorCode::Internal, "the session vanished")),
         }
+        // Queued after the reply is built, which is also the order it happens
+        // in: the session exists and its client has been told. A
+        // `session.post_create` hook cannot prevent a session, only accompany
+        // one — see [`crate::hooks`].
+        self.queue_hook("session.post_create", session, &cwd, None);
         out
+    }
+
+    /// Note that a hook point was reached, for `serve` to run off-thread.
+    ///
+    /// Everything the hook may name is copied in here, while the session is in
+    /// scope, because the thread that runs it cannot ask this struct anything.
+    fn queue_hook(
+        &mut self,
+        point: &'static str,
+        session: SessionId,
+        worktree: &std::path::Path,
+        branch: Option<&str>,
+    ) {
+        // Nothing is queued when nothing is configured, so the common case
+        // allocates nothing and `serve` has nothing to drain.
+        if !self.cfg.config.hook.iter().any(|h| h.on == point) {
+            return;
+        }
+        let name = self.reg.get(session).map_or_else(String::new, |s| s.name.clone());
+        self.pending_hooks.push(crate::hooks::Dispatch::new(
+            point,
+            artm_run::HookVars {
+                run_id: String::new(),
+                session: name,
+                worktree: worktree.to_path_buf(),
+                run_dir: std::path::PathBuf::new(),
+                branch: branch.unwrap_or_default().to_owned(),
+                state: String::new(),
+                extra: std::collections::BTreeMap::new(),
+            },
+        ));
+    }
+
+    /// The configured hooks, for a thread that cannot borrow this struct.
+    ///
+    /// A copy, and `serve` refreshes it after a reload. Small by construction:
+    /// a hook is an argv and a timeout, and a configuration with more than a
+    /// handful is unusual.
+    #[must_use]
+    pub fn hook_specs(&self) -> Vec<artm_config::schema::HookSpec> {
+        self.cfg.config.hook.clone()
+    }
+
+    /// Hook points reached since this was last called.
+    ///
+    /// `serve` calls it after every message. Taking rather than borrowing is
+    /// what keeps a hook from running twice when two messages arrive in one
+    /// wake.
+    pub fn take_hooks(&mut self) -> Vec<crate::hooks::Dispatch> {
+        std::mem::take(&mut self.pending_hooks)
     }
 
     /// Fork a login shell onto a pty for one pane.
@@ -1193,7 +1255,17 @@ impl Daemon {
                 ToOwned::to_owned,
             );
             match self.make_worktree(&session_cwd, &session_name, &branch) {
-                Ok(path) => path,
+                Ok(path) => {
+                    // The worktree exists; the hook that wants to touch it runs
+                    // off this thread, so the pane is spawned without waiting
+                    // for it. A hook that must finish *before* the agent starts
+                    // is `run.pre_start`, which the agent's own process runs
+                    // inside the run's sandbox — that ordering is available and
+                    // this one is not, which is a distinction worth keeping
+                    // rather than papering over by blocking here.
+                    self.queue_hook("worktree.post_create", session, &path, Some(&branch));
+                    path
+                }
                 Err(e) => {
                     return self.fail(
                         client,
@@ -3638,6 +3710,45 @@ pub(crate) mod tests {
             },
             1,
         )
+    }
+
+    // ---- hooks ----
+
+    /// A configured point queues exactly one dispatch, with the facts the
+    /// thread that runs it cannot ask for.
+    #[test]
+    fn creating_a_session_queues_the_hook_point_it_reached() {
+        let mut cfg = config();
+        cfg.config.hook.push(artm_config::schema::HookSpec {
+            on: "session.post_create".to_owned(),
+            run: vec!["/bin/true".to_owned()],
+            ..artm_config::schema::HookSpec::default()
+        });
+        let mut sup = MockSupervisor::new();
+        sup.push_script(Script::say("$ "));
+        let mut d = Daemon::new(cfg, Box::new(sup), Box::new(RefusingProber), 0);
+        let c = join(&mut d);
+        let _ = create(&mut d, c, "work");
+
+        let queued = d.take_hooks();
+        assert_eq!(queued.len(), 1, "{queued:?}");
+        assert_eq!(queued[0].point, "session.post_create");
+        let vars = queued[0].vars.to_vars();
+        assert_eq!(vars.get("session"), Some("work"), "the hook can name the session");
+        assert!(
+            d.take_hooks().is_empty(),
+            "taking is taking: a hook queued once must not run twice"
+        );
+    }
+
+    /// And a daemon nobody configured hooks for queues nothing at all, which is
+    /// what keeps this free for everyone who does not use hooks.
+    #[test]
+    fn a_point_with_no_hooks_configured_queues_nothing() {
+        let mut d = daemon();
+        let c = join(&mut d);
+        let _ = create(&mut d, c, "work");
+        assert!(d.take_hooks().is_empty());
     }
 
     /// The verb that used to start a run here, and what it says now.

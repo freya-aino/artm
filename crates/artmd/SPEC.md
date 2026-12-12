@@ -285,6 +285,47 @@ and lets the daemon drop both dependencies. That is the follow-up; removing a
 working verb from `artm` is a decision rather than a cleanup, so it is not done
 quietly here.
 
+## Hooks run off the daemon's thread
+
+Three of `artm-config`'s six hook points are this daemon's: `daemon.post_start`,
+`session.post_create`, and the `worktree.post_create` that fires when
+`SpawnHarness` makes a worktree. What this daemon owes them:
+
+- **A hook never runs on the event loop.** `Daemon::handle` takes one message
+  and returns the messages it produced, with no I/O and no clock; a hook is a
+  subprocess whose timeout `artm-run` polls with `std::thread::sleep`, and
+  calling that from `handle` would stop every session in the daemon for up to
+  thirty seconds. So the daemon **queues** a `hooks::Dispatch` and stays pure,
+  `serve` drains the queue after each message, and each hook runs on a blocking
+  thread.
+- **A dispatch owns everything the hook will name.** It crosses a thread
+  boundary, so it carries a point and a bag of strings rather than a borrow of
+  the session it came from. Copying them while the session is in scope is also
+  the only way they can be *right*: a hook that ran a second later must not
+  describe a session as it is then.
+- **All three points are host hooks**, which is what makes `spawn_blocking`
+  available at all: there is no run here to borrow a sandbox profile from, and
+  `worktree.post_create` exists in order to touch the worktree that was just
+  made. A sandboxed point arriving here would need that argument made again, not
+  assumed — `artm-sandbox`'s backends are `!Send`.
+- **Nothing is queued when nothing is configured**, so a daemon without hooks
+  pays nothing and `serve` has nothing to drain.
+- **`on_failure = "fail"` cannot undo what already happened here.** The session
+  exists and its client has been told; the hook is journalled and logged at
+  error level, and that is the whole of what this daemon can do about it.
+  Holding the reply until the hook finished would be the thirty-second stall
+  above, and killing a session the user asked for because a `direnv allow`
+  exited non-zero is a worse product than telling them it did. A hook that must
+  finish *before* an agent starts is `run.pre_start`, which the agent's own
+  process runs inside the run's sandbox.
+- **A reload changes the next hook, never a running one.** `serve` refreshes its
+  copy of the specs after a `SIGHUP`; a hook already on a thread was started
+  under the configuration that asked for it, which is the same discipline
+  `RunSettings` follows.
+- **The journal goes to the log.** No protocol message describes a hook, and
+  inventing one before anybody has run a hook in anger would be guessing at the
+  shape.
+
 ## Signals and reload
 
 - `SIGHUP` reloads configuration **atomically**: a new configuration is built

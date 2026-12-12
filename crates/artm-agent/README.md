@@ -73,6 +73,15 @@ makes it, because it is the thing that knows which repository the project is
 and can refuse before anything is spawned, and the harness is started in it.
 Run by hand, the harness makes its own, since nobody else will.
 
+This agent also runs the **hooks** for the points it owns: `run.pre_start` and
+`run.post_finish` inside the run's own sandbox, through the same profile its
+bash gets, and `worktree.post_create` on the host when it made the worktree
+itself. `${run_id}`, `${worktree}`, `${run_dir}`, `${branch}`, `${session}` and
+`${state}` are the vocabulary; `${branch}` is empty when this agent did not
+choose one, because the alternative is a hook quietly receiving whatever `HEAD`
+happened to be. A `post_finish` hook runs after the terminal is given back, so
+a hook that takes its timeout is not holding a raw-mode terminal while it does.
+
 `report = "native"` means it speaks artm's agent vocabulary itself: it tells the
 daemon when it starts working, when it needs a person and when it is done, and
 the multiplexer floats a waiting agent to the top of its tree. A harness

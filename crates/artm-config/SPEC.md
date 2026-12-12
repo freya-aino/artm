@@ -290,14 +290,45 @@ What was wrong was not that hooks existed but that they were **silent**. So:
   a hook must not have. An unknown point is fatal and the message lists the
   known ones.
 - A hook with no argv is fatal.
-- A load with hooks configured **warns** that nothing executes them yet, naming
-  `artm-run` as the owner. The warning goes away when the executor lands.
+- A load **warns per point** about a hook artm never reaches, naming the point.
+  The warning used to be per configuration — "nothing executes hooks yet" —
+  which was right while nothing did and became useless the moment something
+  did: "some of your hooks will not run" is only worth saying if it says which.
+  The list is `UNREACHED_HOOK_POINTS`, and it has one member:
+  `worktree.pre_remove`, because nothing removes a worktree.
 
-`artm-run` owes: resolving the argv (no shell, no quoting), applying `timeout`,
+`artm-run` owed: resolving the argv (no shell, no quoting), applying `timeout`,
 applying `on_failure`, running the hook **inside the run's sandbox** for the
-`run.*` points, and journalling what it did. `worktree.*` and `session.*` hooks
-run outside a run's sandbox, which is why they are gated behind `allow_exec`
-rather than merely sandboxed.
+`run.*` points, and journalling what it did. All five are paid, in
+`artm-run`'s `hooks.rs`. `worktree.*` and `session.*` hooks run outside a run's
+sandbox, which is why they are gated behind `allow_exec` rather than merely
+sandboxed.
+
+**Who runs which point, now that something does.**
+
+| Point | Run by | Venue |
+|---|---|---|
+| `run.pre_start`, `run.post_finish` | [artm-agent](../artm-agent/SPEC.md), which owns the run | inside the run's sandbox, through the profile its own bash gets |
+| `worktree.post_create` | whichever of the two made the worktree: `artmd` on `SpawnHarness`, or `artm-agent` at startup | host |
+| `session.post_create`, `daemon.post_start` | `artmd` | host |
+| `worktree.pre_remove` | nobody — nothing removes a worktree | host, when it exists |
+
+**Two consequences worth knowing before writing a hook.**
+
+A host hook runs because the hook *survived layering*: this crate strips
+`[[hook]]` from a project layer that was not trusted with exec, so an entry
+that reaches a runner came from the user's own configuration or from a project
+they granted exec to. Neither runner asks the trust store again, because the
+question is already answered, and answering it a second time with a default
+would silently drop a hook the user had just permitted.
+
+`on_failure = "fail"` means different things at different points, and the
+difference is forced rather than chosen. At a `run.*` point it aborts the
+lifecycle step, because the step is still happening. At the daemon's three
+points it cannot: the session exists and its client has already been told so by
+the time a hook with a thirty-second timeout could finish. There it is an error
+in the log and a record in the journal, and nothing is undone — see
+[artmd](../artmd/SPEC.md#hooks-run-off-the-daemons-thread).
 
 ## Harnesses
 

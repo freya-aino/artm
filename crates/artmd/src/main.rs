@@ -22,7 +22,7 @@
 use std::path::PathBuf;
 
 use artm_core::Result;
-use artmd::{Daemon, SingleInstance, persist, runs, serve};
+use artmd::{Daemon, SingleInstance, persist, serve};
 use clap::Parser;
 
 #[derive(Debug, Parser)]
@@ -42,12 +42,14 @@ struct Args {
     #[arg(long)]
     log_file: Option<PathBuf>,
 
-    /// Serve clients but refuse to start runs.
+    /// Serve clients but reach no provider.
     ///
-    /// Not a debugging flag: a daemon with no provider credential cannot take a
-    /// turn, and saying so at `artm run` is better than failing per run.
-    #[arg(long)]
-    no_runs: bool,
+    /// Not a debugging flag: a daemon with no credential cannot answer `artm
+    /// provider check`, and saying so once is better than one failure per ask.
+    /// It no longer has anything to do with starting agents — an agent is a
+    /// process with its own credential, and this daemon only ever spawns it.
+    #[arg(long, alias = "no-runs")]
+    no_provider: bool,
 }
 
 fn main() -> std::process::ExitCode {
@@ -86,20 +88,14 @@ fn run(args: &Args) -> Result<()> {
     let now = serve::now_ms();
     let supervisor = Box::new(artm_pty::LinuxPtySupervisor::new());
     let state_dir = paths.state.clone();
-    let (update_tx, update_rx) = tokio::sync::mpsc::unbounded_channel();
     let (deferred_tx, deferred_rx) = tokio::sync::mpsc::unbounded_channel();
     let shared = std::rc::Rc::new(loaded);
-    let launcher: Box<dyn runs::Launcher> = if args.no_runs {
-        Box::new(runs::RefusingLauncher)
+    let prober: Box<dyn artmd::Prober> = if args.no_provider {
+        Box::new(artmd::RefusingProber)
     } else {
-        Box::new(artmd::RealLauncher::new(
-            std::rc::Rc::clone(&shared),
-            update_tx,
-            deferred_tx,
-            &state_dir,
-        ))
+        Box::new(artmd::RealProber::new(std::rc::Rc::clone(&shared), deferred_tx))
     };
-    let mut daemon = Daemon::new((*shared).clone(), supervisor, launcher, now);
+    let mut daemon = Daemon::new((*shared).clone(), supervisor, prober, now);
 
     let (state, warnings) = persist::load(&state_dir);
     for w in warnings {
@@ -119,7 +115,6 @@ fn run(args: &Args) -> Result<()> {
             session_name: args.session.clone(),
             loader,
         },
-        update_rx,
         deferred_rx,
     )
 }

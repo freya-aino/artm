@@ -16,10 +16,11 @@ second connection while an attached client hears the transition.
 
 What that sentence does *not* include is in [What has never run](#what-has-never-run).
 
-A run's state now has two sources, and they stay distinguishable: this daemon's
-own turn loop, and a **harness** reporting through `ReportAgentState` — which
-also adopts the pane it came from as an agent, so something nobody asked artm to
-start is still something artm can tell you about. Every reported transition goes
+A run's state has one source: a **harness** reporting through
+`ReportAgentState` — which also adopts the pane it came from as an agent, so
+something nobody asked artm to start is still something artm can tell you about.
+This daemon's own turn loop was the other source, and it is gone: the loop is
+[artm-agent](../artm-agent/README.md)'s, one process per agent. Every reported transition goes
 through `RunTable::change_state` like any other, so the clock, the urgency, the
 waiters and the journal are the same ones; the reason is
 `Reason::HarnessReported` and the confidence is the reporter's, never improved
@@ -27,7 +28,7 @@ on here. See [SPEC.md](SPEC.md#a-state-the-daemon-was-told).
 
 `SpawnHarness` starts one of those harnesses — a program `[[harness]]` names, in
 a new pane with a pty, in a worktree of its own, without moving focus. It is the
-daemon's first worktree-creating path, so `git` is injected the way the launcher
+daemon's only worktree-creating path, so `git` is injected the way the prober
 is; a harness that asked for a worktree and cannot have one is refused rather
 than started in the directory you are working in. See
 [SPEC.md](SPEC.md#starting-a-harness).
@@ -38,8 +39,8 @@ than started in the directory you are working in. See
 | `serve` | The tokio loop: listener, connections, clock, signals | Complete |
 | `conn` | Framing, the codec, `SO_PEERCRED` | Complete |
 | `clients` | Per-client negotiation, subscription, queue depth | Complete |
-| `runs` | The run table, the `Launcher` seam, and `Deferred` for an answer a task finishes later | Complete |
-| `launch` | The real assembly: worktree → sandbox → bash → provider | Built, never reached a model |
+| `runs` | The run table, and `Deferred` for an answer a task finishes later | Complete |
+| `provider` | The `Prober` seam: one `count_tokens` request, for `artm provider check` | Complete |
 | `lock` | Single-instance `flock`, stale-socket cleanup | Complete |
 | `persist` | `state.json`, written atomically | Complete |
 
@@ -93,15 +94,12 @@ reads `state.json`.
 
 ## What has never run
 
-- **A model call.** `launch.rs` assembles the real thing — credential, sandbox
-  backend, `plan_shell`, a bash on a PTY, `AnthropicProvider`, `artm_run::step`
-  — and every failure *before* the fork is ordered to happen on the caller's
-  thread, so a run that cannot start fails at `artm run` with a sentence. That
-  path is confirmed: with no `ANTHROPIC_API_KEY` the client gets *"the provider
-  credential is environment variable $ANTHROPIC_API_KEY, which is not set in the
-  daemon's environment"* and the run is recorded as failed. What has never
-  happened is the step after it. There is no test and there cannot be a useful
-  one, which is why `Launcher` is a trait.
+- **A model call.** Not "never" so much as "not here any more": this daemon
+  makes exactly one request to a provider, the `count_tokens` probe behind
+  `provider.rs`, and nothing in the suite has ever let it leave the machine —
+  which is why `Prober` is a trait. The turn loop that used to live here is
+  `artm-agent`'s now, and what it has and has not done is recorded in
+  [its README](../artm-agent/README.md).
 - **A second user.** `SO_PEERCRED` is checked on every accept and refuses a uid
   that is not ours; nothing has ever connected from another uid.
 - **A client that stops reading.** The backpressure path is tested at the
@@ -149,7 +147,7 @@ the daemon does not have as an error rather than as a different socket.
 ## Running it
 
 ```sh
-artmd --no-runs --log-file /tmp/artmd.log   # serve, but refuse to start runs
+artmd --no-provider --log-file /tmp/artmd.log   # serve; reach no provider
 artm ls                                      # against it
 ```
 

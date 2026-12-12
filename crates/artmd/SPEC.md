@@ -165,7 +165,9 @@ the daemon's job is not to defeat it by queueing per write.
 > ([ADR-0030](../../SPEC.md#adr-0030--artm-is-the-harness-not-a-driver-of-harnesses)):
 > it dispatches the command and reads the exit status out of band, so
 > `TaskState` is a fact rather than a verdict, `MonitorConfig` is gone from the
-> schema, and what the daemon owns per run is the turn loop in `artm-run`.
+> schema, and what the daemon owns per run is now only bookkeeping: the turn
+> loop is a separate process
+> ([ADR-0038](../artm-agent/SPEC.md#adr-0038--the-harness-is-a-process-and-its-interface-is-a-chat)).
 > Rewriting this section is this crate's own pass's job.
 >
 > The two paragraphs that used to follow this note outside the quote are pulled
@@ -187,11 +189,12 @@ transcript and journal are bounded by `run.transcript_max` and expire under
 
 ### A state the daemon was told
 
-A run's state has two sources now, and the daemon keeps them distinguishable
-rather than merging them. Its own turn loop produces one through `Update`; a
-**harness** produces the other through `ClientMsg::ReportAgentState`, which
+A run's state has exactly one source: a **harness** reporting it through
+`ClientMsg::ReportAgentState`, which
 [ADR-0036](../artm-proto/SPEC.md#adr-0036--a-harness-reports-its-own-state-artm-never-infers-one)
-governs. What this daemon owes that decision:
+governs. There used to be a second — this daemon's own turn loop, reporting
+through an in-process `Update` channel — and it is gone, which is why the rules
+below are now the only rules. What this daemon owes that decision:
 
 - **Every reported transition goes through `RunTable::change_state`**, like
   every other one, so `duration_in_prev_ms` is computed from the daemon's clock
@@ -205,7 +208,7 @@ governs. What this daemon owes that decision:
   nobody asked artm to start becomes an agent artm can tell you about. The run
   id is minted from `RunTable::next_id` like any other, because run ids are
   persisted and never reused, and the record is restored by `persist.rs` with
-  its `AgentHost`.
+  its harness name, if it has one.
 - **The token is resolved, never searched.** `AGENT_ENV` carries a session and a
   pane together, and the pane is looked up *through its session*: a `PaneId`
   comes from a per-session slot map, so a search across sessions would find the
@@ -214,9 +217,10 @@ governs. What this daemon owes that decision:
   out loud**, not dropped. The delivery filter would silently discard an
   `AgentList`, and a harness whose report went nowhere would believe it had
   been heard.
-- **An agent hosted in a pane can be interrupted and killed** even though it has
-  no turn loop: the pane has a child, and signalling it is what interrupting it
-  means. Refusing would be refusing something the daemon plainly can do.
+- **Interrupting or killing an agent is signalling a process.** Every agent is
+  a child in a pane, so `RunAction::{Interrupt, Kill}` goes to the pane's
+  process group — the same thing typing `^C` into its view does. There is no
+  channel to a turn loop to prefer, because there is no turn loop here.
 
 ### Starting a harness
 
@@ -227,9 +231,9 @@ a new pane of a session. What it owes:
   could hand over an argv would make this a remote execution service rather
   than a multiplexer, and the trust gate on the configuration side would be
   pointless.
-- **The pane is an ordinary pane with a pty.** `PaneKind::Agent` means the
-  daemon's turn loop renders into it and there is nothing to type into; a
-  harness is a child process whose bytes are its own.
+- **The pane is an ordinary pane with a pty**, because a harness is a child
+  process whose bytes are its own. Every pane with an agent in it is now this
+  kind of pane; nothing renders into a pane from inside this daemon.
 - **Focus does not move.** "Into the background" is what the message means, and
   the agent becomes visible through the event stream the asking client is
   already subscribed to — `PaneCreated`, then `RunEvent::Started`.
@@ -245,9 +249,41 @@ a new pane of a session. What it owes:
   that fails for reasons outside artm, and a pane created first would have to be
   unwound. A `git` that fails after the pane is spawned leaves nothing behind
   either: the pane is removed and the failure is the client's answer.
-- The git backend is **injected**, like the launcher, because it is the one
-  thing in the daemon that reaches for another program — and both answers have
-  to be reachable in a test with no repository in sight.
+- The git backend is **injected**, like the prober, because it is one of the two
+  things in the daemon that reach outside the process — and both answers have to
+  be reachable in a test with neither a repository nor a network in sight.
+
+## What this daemon no longer does
+
+It used to run the turn loop itself: `SpawnRun` created a pane with no pty,
+`launch.rs` resolved a credential, built a sandbox, forked a framed bash and
+called Anthropic, and an `Update` channel carried every state change back. All
+of it is gone. `SpawnRun` is refused with a sentence naming `artm agent spawn`,
+and the loop lives in [artm-agent](../artm-agent/SPEC.md) — one process per
+agent, with its own worktree, its own sandbox and its own chat.
+
+What that buys, stated plainly because it is the point of the rewrite: this
+daemon holds **no credential, no model client and no sandbox**, an agent is a
+child process like any other pane's, and an agent surviving the thing that
+started it stopped being a special case.
+
+### The one thing that still reaches a provider
+
+`artm provider check` resolves a credential and makes one free `count_tokens`
+request, behind the `Prober` seam in `provider.rs`. It stays here rather than
+moving because the question is about an *environment* — which credential
+resolves, which endpoint this machine can reach — and a harness this daemon
+spawns inherits exactly that environment. A client cannot answer it: it has no
+credential, and giving one a TLS stack is what
+[ADR-0035](../artm-provider/SPEC.md) confined to a single leaf crate.
+
+**This is a wart, and it is named rather than hidden.** It is the only reason
+`artmd` still depends on `artm-provider` and on two functions out of `artm-run`
+(`settings::anthropic_config` and `resolve_credential`). The strictly correct
+version asks the thing that actually calls the model, as `artm-agent --check`,
+and lets the daemon drop both dependencies. That is the follow-up; removing a
+working verb from `artm` is a decision rather than a cleanup, so it is not done
+quietly here.
 
 ## Signals and reload
 
@@ -300,7 +336,7 @@ Writes are atomic (write-then-rename). A corrupt state file must degrade to
 | The bash turn harness | [artm-shell](../artm-shell/README.md) — done, core and async driver both |
 | Sandbox profile, rails and argv | [artm-sandbox](../artm-sandbox/README.md) — done; no caller |
 | The model call | `artm-provider` — done |
-| The turn loop | `artm-run` — done |
+| The turn loop | `artm-agent` — a process of its own, not this daemon's |
 | Configuration and trust | [artm-config](../artm-config/README.md) — done |
 | **The loop that uses all of it** | **this crate — built; see README.md** |
 

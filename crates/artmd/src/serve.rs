@@ -45,7 +45,7 @@ use crate::conn::{Connection, Queued, peer_is_us};
 use crate::daemon::{Daemon, Out};
 use crate::lock::SingleInstance;
 use crate::persist;
-use crate::runs::{Deferred, Update};
+use crate::runs::Deferred;
 
 /// How many messages may be queued for one client before the rules above
 /// apply.
@@ -127,15 +127,14 @@ enum Incoming {
 /// Run the daemon until it is told to stop.
 ///
 /// `updates` is the end of the channel a launcher writes a run's observations
-/// to, and `deferred` the end of the one it writes an answer to a request it
-/// could not answer synchronously. Both are passed in rather than created here
-/// because the launcher needs the sending ends before the daemon that will own
-/// it exists.
+/// `deferred` is the receiving end of the channel a background task writes an
+/// answer to a request the daemon could not answer synchronously. It is passed
+/// in rather than created here because the prober needs the sending end before
+/// the daemon that will own it exists.
 pub async fn serve(
     mut daemon: Daemon,
     lock: SingleInstance,
     cfg: ServeConfig,
-    mut updates: mpsc::UnboundedReceiver<Update>,
     mut deferred: mpsc::UnboundedReceiver<Deferred>,
 ) -> Result<()> {
     let listener = UnixListener::bind(lock.socket_path())?;
@@ -180,11 +179,6 @@ pub async fn serve(
                     }
                     Err(e) => tracing::warn!(error = %e, "accept failed"),
                 }
-            }
-
-            Some(update) = updates.recv() => {
-                let out = daemon.apply_update(&update, now_ms());
-                dispatch(&mut daemon, &mut handles, out);
             }
 
             // An answer a task finished after the request that asked for it had
@@ -562,13 +556,12 @@ pub fn block_on_serve(
     daemon: Daemon,
     lock: SingleInstance,
     cfg: ServeConfig,
-    updates: mpsc::UnboundedReceiver<Update>,
     deferred: mpsc::UnboundedReceiver<Deferred>,
 ) -> Result<()> {
     let runtime =
         tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(Error::Io)?;
     let local = tokio::task::LocalSet::new();
-    local.block_on(&runtime, serve(daemon, lock, cfg, updates, deferred))
+    local.block_on(&runtime, serve(daemon, lock, cfg, deferred))
 }
 
 #[cfg(test)]

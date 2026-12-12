@@ -34,7 +34,8 @@ use artm_pty::{PtyConfig, PtySupervisor, Signal};
 use artm_session::{Axis, NewSession, Pane, PaneKind, Registry};
 
 use crate::clients::{ClientState, ClientTable};
-use crate::runs::{Control, LaunchRequest, Launcher, RunRecord, RunTable, Update};
+use crate::provider::Prober;
+use crate::runs::{RunRecord, RunTable};
 
 /// One message, addressed to one client.
 #[derive(Debug, Clone, PartialEq)]
@@ -87,7 +88,9 @@ pub struct Daemon {
     pub clients: ClientTable,
     pub runs: RunTable,
     sup: Box<dyn PtySupervisor>,
-    launcher: Box<dyn Launcher>,
+    /// How the provider probe is made, which is all this daemon has left to do
+    /// with a model at all. See [`crate::provider`].
+    prober: Box<dyn Prober>,
     /// How a worktree gets made, injected for the same reason the launcher is:
     /// it is the one thing in here that reaches for another program, and a test
     /// must be able to drive both answers without a repository.
@@ -122,17 +125,17 @@ impl Daemon {
     pub fn new(
         cfg: artm_config::Loaded,
         sup: Box<dyn PtySupervisor>,
-        launcher: Box<dyn Launcher>,
+        prober: Box<dyn Prober>,
         now_ms: u64,
     ) -> Self {
-        Self::with_git(cfg, sup, launcher, Box::new(artm_worktree::worktree::GitCli::new()), now_ms)
+        Self::with_git(cfg, sup, prober, Box::new(artm_worktree::worktree::GitCli::new()), now_ms)
     }
 
     /// For a test that must choose what `git` says.
     pub fn with_git(
         cfg: artm_config::Loaded,
         sup: Box<dyn PtySupervisor>,
-        launcher: Box<dyn Launcher>,
+        prober: Box<dyn Prober>,
         git: Box<dyn artm_worktree::GitBackend>,
         now_ms: u64,
     ) -> Self {
@@ -142,7 +145,7 @@ impl Daemon {
             clients: ClientTable::new(),
             runs: RunTable::new(),
             sup,
-            launcher,
+            prober,
             git,
             epoch: 1,
             seq: 0,
@@ -325,9 +328,17 @@ impl Daemon {
                 }
                 Vec::new()
             }
-            ClientMsg::SpawnRun { session, pane, prompt, label } => {
-                self.spawn_run(client, *session, *pane, prompt, label.as_deref(), now_ms)
-            }
+            // The daemon drives no agents any more: a harness is a process,
+            // and `SpawnHarness` starts one. The refusal names the way in
+            // rather than what is missing, because nothing is missing — this is
+            // the shape the product has now.
+            ClientMsg::SpawnRun { .. } => self.fail(
+                client,
+                ErrorCode::InvalidRequest,
+                "this daemon runs no turn loop of its own: an agent is a process with its own \
+                 worktree, its own sandbox and its own chat. `artm agent spawn <harness>` starts \
+                 one, and `[[harness]]` in the configuration names it.",
+            ),
             ClientMsg::RunControl { run, action } => self.run_control(client, *run, action, now_ms),
             ClientMsg::CheckProvider { probe } => self.check_provider(client, *probe),
             ClientMsg::Wait { run, label, state, timeout_ms } => {
@@ -1113,146 +1124,7 @@ impl Daemon {
             .collect()
     }
 
-    // ---- runs ----
-
-    fn spawn_run(
-        &mut self,
-        client: ClientId,
-        session: SessionId,
-        pane: Option<PaneId>,
-        prompt: &str,
-        label: Option<&str>,
-        now_ms: u64,
-    ) -> Vec<Out> {
-        if prompt.trim().is_empty() {
-            return self.fail(
-                client,
-                ErrorCode::InvalidRequest,
-                "a run needs an objective: artm has to send the model something",
-            );
-        }
-        if self.reg.get(session).is_none() {
-            return self.fail(client, ErrorCode::NotFound, format!("no session {session}"));
-        }
-        let mut out = Vec::new();
-        let (pane, created) = match pane {
-            Some(p) => {
-                if self.reg.get(session).is_none_or(|s| s.pane(p).is_none()) {
-                    return self.fail(
-                        client,
-                        ErrorCode::NotFound,
-                        format!("no pane {p} in {session}"),
-                    );
-                }
-                (p, false)
-            }
-            None => {
-                let limits = self.limits();
-                let Some(s) = self.reg.get_mut(session) else {
-                    return self.fail(client, ErrorCode::NotFound, "the session vanished");
-                };
-                let size = s.panes.values().next().map_or(Size::new(80, 24), |p| p.grid.size());
-                let cwd = s.cwd.clone();
-                // An agent pane, not a shell pane: it has no pty of the
-                // daemon's own, because the run's shell lives inside the
-                // sandbox the turn loop built and its output arrives as
-                // `Update::Output`.
-                let id = s.panes.insert_with(|id| {
-                    let window =
-                        s.windows.first().map_or_else(|| WindowId::from_parts(0, 1), |w| w.id);
-                    Pane::new(id, window, PaneKind::Agent, size, cwd, limits)
-                });
-                (id, true)
-            }
-        };
-        if created {
-            out.extend(self.publish(Payload::PaneCreated { pane, session }, now_ms));
-        }
-
-        let run = self.runs.next_id();
-        let (cwd, size) = self
-            .reg
-            .get(session)
-            .map(|s| {
-                (
-                    s.worktree.map_or_else(|| s.cwd.clone(), |_| s.cwd.clone()),
-                    s.pane(pane).map_or(Size::new(80, 24), |p| p.grid.size()),
-                )
-            })
-            .unwrap_or_else(|| (std::path::PathBuf::from("/"), Size::new(80, 24)));
-        let req = LaunchRequest {
-            run,
-            session,
-            pane,
-            prompt: prompt.to_owned(),
-            label: label.map(ToOwned::to_owned),
-            cwd,
-            size,
-        };
-        let launched = self.launcher.launch(&req);
-        if let Some(s) = self.reg.get_mut(session)
-            && let Some(p) = s.pane_mut(pane)
-        {
-            p.run = Some(run);
-            p.kind = PaneKind::Agent;
-        }
-        let worktree = self.reg.get(session).and_then(|s| s.worktree);
-        self.runs.insert(RunRecord {
-            id: run,
-            session,
-            pane,
-            label: label.map(ToOwned::to_owned),
-            // This daemon's own turn loop drives it, and the pane it draws into
-            // has no pty — which is the one thing the client needs to know.
-            host: artm_proto::AgentHost::Daemon,
-            worktree,
-            state: TaskState::Starting,
-            started_ms: now_ms,
-            state_since_ms: now_ms,
-            question: None,
-            summary: None,
-            stop_reason: None,
-            exit_code: None,
-            outcome: None,
-            control: launched.as_ref().ok().and_then(|s| s.control.clone()),
-        });
-        out.extend(self.publish(
-            Payload::Run(RunEvent::Started {
-                run,
-                pane,
-                label: label.map(ToOwned::to_owned),
-                worktree,
-            }),
-            now_ms,
-        ));
-
-        match launched {
-            Ok(_) => {
-                self.idle_since_ms = None;
-                // Not an `Attached`: the client asked to start a run, and the
-                // thing it wants back is the run's identity, which arrives as
-                // the `Started` event it is subscribed to. A client that is not
-                // subscribed learns the run id from the roster.
-                out.extend(self.rebuilt(session, now_ms));
-            }
-            Err(e) => {
-                // The run exists and failed. That is a fact about the run, not
-                // an error about the request: `artm ls` must show it, and a
-                // client waiting on it must be released.
-                let reason = e.to_string();
-                out.extend(self.conclude_run(
-                    run,
-                    TaskState::Failed,
-                    &reason,
-                    None,
-                    OutcomeClass::Failure,
-                    now_ms,
-                ));
-                out.extend(self.fail(client, ErrorCode::Internal, reason));
-            }
-        }
-        out
-    }
+    // ---- agents ----
 
     /// Start a configured harness in a new pane of a session.
     ///
@@ -1390,7 +1262,6 @@ impl Daemon {
             stop_reason: None,
             exit_code: None,
             outcome: None,
-            control: None,
         });
         if let Some(s) = self.reg.get_mut(session)
             && let Some(p) = s.pane_mut(pane)
@@ -1589,10 +1460,6 @@ impl Daemon {
                     stop_reason: None,
                     exit_code: None,
                     outcome: None,
-                    // Nothing in this daemon drives it, so there is nothing to
-                    // send a control message to. `run_control` signals the
-                    // pane's child instead.
-                    control: None,
                 });
                 if let Some(s) = self.reg.get_mut(session)
                     && let Some(p) = s.pane_mut(pane)
@@ -1684,51 +1551,18 @@ impl Daemon {
                 record.label = Some(label.clone());
                 Vec::new()
             }
+            // Every agent is a child process in a pane, so stopping one is
+            // signalling it — the same thing typing `^C` into its view does.
+            // There is no channel to a turn loop any more, because the turn
+            // loop is in the agent's own process and signals are how processes
+            // are told things.
             RunAction::Interrupt | RunAction::Kill => {
-                let control = Control::from(action);
-                let Some(tx) = record.control.clone() else {
-                    // No turn loop does not mean nothing to stop. An agent
-                    // hosted in a pane is a child process in a pty, and
-                    // signalling it is what interrupting it means — the same
-                    // thing typing `^C` into its view would do, which is why
-                    // refusing here would be refusing something artm plainly
-                    // can do.
-                    let (session, pane, hosted) =
-                        (record.session, record.pane, record.host.takes_input());
-                    if hosted {
-                        return self.signal_pane(client, run, session, pane, action, now_ms);
-                    }
-                    return self.fail(
-                        client,
-                        ErrorCode::InvalidRequest,
-                        format!(
-                            "run {run} has no live turn loop to {}",
-                            match action {
-                                RunAction::Kill => "kill",
-                                _ => "interrupt",
-                            }
-                        ),
-                    );
-                };
-                if tx.send(control).is_err() {
-                    // The loop is gone but the record outlived it. Conclude the
-                    // run rather than reporting a plumbing failure: from the
-                    // user's side, the thing they asked to stop has stopped.
-                    return self.conclude_run(
-                        run,
-                        TaskState::Killed,
-                        "the run's turn loop had already stopped",
-                        None,
-                        OutcomeClass::UserAbort,
-                        now_ms,
-                    );
-                }
-                Vec::new()
+                let (session, pane) = (record.session, record.pane);
+                self.signal_pane(client, run, session, pane, action, now_ms)
             }
         }
     }
 
-    /// Apply one update from a live turn loop.
     /// Report what a run would use, and optionally prove it works.
     ///
     /// The daemon answers this rather than the client because every part of the
@@ -1776,7 +1610,10 @@ impl Daemon {
             credential_source: provider.credential.describe(),
             credential: None,
             credential_error: None,
-            runs_enabled: self.launcher.runs_enabled(),
+            // Starting an agent needs no provider in this process — the agent
+            // brings its own. What this says is whether *this* daemon could
+            // answer the probe below at all.
+            runs_enabled: self.prober.reachable(),
             probe: None,
         };
 
@@ -1795,7 +1632,7 @@ impl Daemon {
         // guaranteed 401 whose message says nothing the line above does not
         // already say.
         if let (true, Some(credential)) = (probe, credential) {
-            match self.launcher.probe(client, status.clone(), credential) {
+            match self.prober.probe(client, status.clone(), credential) {
                 // The answer arrives on the deferred channel, so nothing goes
                 // out now: the client sees exactly one reply either way.
                 Ok(()) => return Vec::new(),
@@ -1809,60 +1646,6 @@ impl Daemon {
             }
         }
         self.reply(client, DaemonMsg::ProviderStatus(Box::new(status)))
-    }
-
-    pub fn apply_update(&mut self, update: &Update, now_ms: u64) -> Vec<Out> {
-        let run = update.run();
-        if self.runs.get(run).is_none() {
-            tracing::warn!(%run, "an update arrived for a run the daemon has forgotten");
-            return Vec::new();
-        }
-        let out = match update {
-            Update::State { to, confidence, reason, .. } => {
-                self.change_state(run, *to, *confidence, reason.clone(), now_ms)
-            }
-            Update::Asked { question, .. } => {
-                if let Some(r) = self.runs.get_mut(run) {
-                    r.question = Some(question.clone());
-                }
-                self.change_state(
-                    run,
-                    TaskState::AwaitingInput,
-                    Confidence::Certain,
-                    Reason::ModelAsked,
-                    now_ms,
-                )
-            }
-            Update::Finished { summary, outcome, code, .. } => {
-                if let Some(r) = self.runs.get_mut(run) {
-                    r.summary = Some(summary.clone());
-                }
-                self.conclude_run(run, TaskState::Finished, summary, *code, *outcome, now_ms)
-            }
-            Update::Failed { reason, .. } => self.conclude_run(
-                run,
-                TaskState::Failed,
-                reason,
-                None,
-                OutcomeClass::Failure,
-                now_ms,
-            ),
-            Update::Output { bytes, .. } => {
-                // Through the run's *session*, not through `find_pane_mut`: a
-                // `PaneId` is minted by a per-session slot map, so the first
-                // pane of every session has the same id and a search across
-                // sessions can find the wrong one. See `README.md`.
-                let at = self.runs.get(run).map(|r| (r.session, r.pane));
-                if let Some((session, pane)) = at
-                    && let Some(s) = self.reg.get_mut(session)
-                    && let Some(p) = s.pane_mut(pane)
-                {
-                    p.feed(bytes);
-                }
-                Vec::new()
-            }
-        };
-        self.deliver(out)
     }
 
     fn change_state(
@@ -1898,7 +1681,6 @@ impl Daemon {
             if state != TaskState::Finished {
                 r.stop_reason = Some(reason.to_owned());
             }
-            r.control = None;
         }
         let mut out = Vec::new();
         if let Some(ev) = self.runs.change_state(
@@ -2410,7 +2192,6 @@ impl Daemon {
                 },
                 exit_code: r.exit_code,
                 outcome: r.outcome,
-                control: None,
             });
             if was_live {
                 out.extend(self.publish(Payload::Run(RunEvent::Orphaned { run: r.id }), now_ms));
@@ -2432,43 +2213,34 @@ impl Daemon {
     }
 }
 
-impl From<&RunAction> for Control {
-    fn from(a: &RunAction) -> Self {
-        match a {
-            RunAction::Kill => Self::Kill,
-            _ => Self::Interrupt,
-        }
-    }
-}
-
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::runs::{RefusingLauncher, Spawned};
+    use crate::provider::RefusingProber;
     use artm_proto::{ClientCaps, Codec, Features, Subscription, TopicSet};
     use artm_pty::{MockSupervisor, Script};
 
     const SIZE: Size = Size::new(80, 24);
 
-    /// A launcher that records what it was asked for and succeeds.
+    /// A prober that takes the request and answers later, like the real one.
     ///
-    /// Not a mock daemon and not a stub turn loop: it answers the one question
-    /// the daemon asks a launcher — "did this start?" — and hands back a
-    /// control channel the test can read, which is how a `RunControl` is
-    /// checked without a sandbox.
+    /// It exists to assert the *silence*: a probe that was handed off produces
+    /// no synchronous reply, because the answer is owed exactly once and the
+    /// deferred channel owes it.
     #[derive(Debug, Default)]
-    struct ScriptedLauncher {
-        launched: std::rc::Rc<std::cell::RefCell<Vec<LaunchRequest>>>,
-        control:
-            std::rc::Rc<std::cell::RefCell<Vec<tokio::sync::mpsc::UnboundedReceiver<Control>>>>,
+    struct DeferringProber {
+        asked: std::rc::Rc<std::cell::RefCell<u32>>,
     }
 
-    impl Launcher for ScriptedLauncher {
-        fn launch(&mut self, req: &LaunchRequest) -> Result<Spawned> {
-            self.launched.borrow_mut().push(req.clone());
-            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-            self.control.borrow_mut().push(rx);
-            Ok(Spawned { control: Some(tx) })
+    impl crate::provider::Prober for DeferringProber {
+        fn probe(
+            &mut self,
+            _to: ClientId,
+            _status: artm_proto::ProviderStatus,
+            _credential: artm_provider::Credential,
+        ) -> Result<()> {
+            *self.asked.borrow_mut() += 1;
+            Ok(())
         }
     }
 
@@ -2481,7 +2253,7 @@ pub(crate) mod tests {
     fn daemon_with_credential(source: artm_config::CredentialSource) -> Daemon {
         let mut cfg = config();
         cfg.config.provider.credential = source;
-        Daemon::new(cfg, Box::new(MockSupervisor::new()), Box::new(ScriptedLauncher::default()), 0)
+        Daemon::new(cfg, Box::new(MockSupervisor::new()), Box::new(DeferringProber::default()), 0)
     }
 
     fn missing_credential() -> artm_config::CredentialSource {
@@ -2508,8 +2280,8 @@ pub(crate) mod tests {
         .expect("the defaults must load")
     }
 
-    fn daemon_with(sup: MockSupervisor, launcher: Box<dyn Launcher>) -> Daemon {
-        Daemon::new(config(), Box::new(sup), launcher, 0)
+    fn daemon_with(sup: MockSupervisor, prober: Box<dyn crate::provider::Prober>) -> Daemon {
+        Daemon::new(config(), Box::new(sup), prober, 0)
     }
 
     fn daemon() -> Daemon {
@@ -2519,12 +2291,12 @@ pub(crate) mod tests {
         for _ in 0..8 {
             sup.push_script(Script::say("$ "));
         }
-        daemon_with(sup, Box::new(RefusingLauncher))
+        daemon_with(sup, Box::new(RefusingProber))
     }
 
     /// A daemon with nothing in it, for `crate::serve`'s interval test.
     pub(crate) fn idle_daemon() -> Daemon {
-        Daemon::new(config(), Box::new(MockSupervisor::new()), Box::new(RefusingLauncher), 0)
+        Daemon::new(config(), Box::new(MockSupervisor::new()), Box::new(RefusingProber), 0)
     }
 
     fn negotiated(features: Features) -> Negotiated {
@@ -2645,7 +2417,7 @@ pub(crate) mod tests {
         for _ in 0..8 {
             sup.push_script(Script::say("$ "));
         }
-        Daemon::with_git(cfg, Box::new(sup), Box::new(RefusingLauncher), Box::new(git), 0)
+        Daemon::with_git(cfg, Box::new(sup), Box::new(RefusingProber), Box::new(git), 0)
     }
 
     /// What "spawns them into the background" means, stated as four facts.
@@ -3465,7 +3237,7 @@ pub(crate) mod tests {
     fn input_reaches_the_pane_it_names() {
         let mut sup = MockSupervisor::new();
         sup.push_script(Script::say(""));
-        let mut d = daemon_with(sup, Box::new(RefusingLauncher));
+        let mut d = daemon_with(sup, Box::new(RefusingProber));
         let c = join(&mut d);
         let session = create(&mut d, c, "work");
         d.handle(
@@ -3876,188 +3648,53 @@ pub(crate) mod tests {
         )
     }
 
-    // ---- runs ----
-
+    /// The verb that used to start a run here, and what it says now.
     #[test]
-    fn spawning_a_run_makes_an_agent_pane_and_publishes_that_it_started() {
-        let launcher = ScriptedLauncher::default();
-        let seen = std::rc::Rc::clone(&launcher.launched);
-        let mut d = daemon_with(
-            {
-                let mut s = MockSupervisor::new();
-                s.push_script(Script::say("$ "));
-                s
-            },
-            Box::new(launcher),
-        );
-        let c = join(&mut d);
-        d.handle(
-            c,
-            &ClientMsg::Subscribe(Subscription {
-                coalesce_ms: 0,
-                topics: TopicSet::all(),
-                ..Subscription::default()
-            }),
-            0,
-        );
-        let session = create(&mut d, c, "work");
-        let out = d.handle(
-            c,
-            &ClientMsg::SpawnRun {
-                session,
-                pane: None,
-                prompt: "fix the test".into(),
-                label: Some("fix".into()),
-            },
-            30,
-        );
-        assert_eq!(seen.borrow().len(), 1, "the launcher was asked once");
-        assert_eq!(seen.borrow()[0].prompt, "fix the test");
-        assert_eq!(d.runs.len(), 1);
-        let record = d.runs.iter().next().unwrap();
-        assert_eq!(record.label.as_deref(), Some("fix"));
-        assert_eq!(record.state, TaskState::Starting);
-        assert!(
-            d.reg.get(session).unwrap().pane(record.pane).unwrap().is_agent(),
-            "a run's pane is an agent pane"
-        );
-        let started = out.iter().any(|o| match &o.msg {
-            DaemonMsg::Events(e) => {
-                e.iter().any(|e| matches!(&e.payload, Payload::Run(RunEvent::Started { .. })))
-            }
-            _ => false,
-        });
-        assert!(started, "{out:?}");
-    }
-
-    #[test]
-    fn a_run_with_no_objective_is_refused_because_artm_must_send_the_model_something() {
+    fn spawning_a_run_is_refused_and_names_the_way_in() {
         let mut d = daemon();
         let c = join(&mut d);
         let session = create(&mut d, c, "work");
         let out = d.handle(
             c,
-            &ClientMsg::SpawnRun { session, pane: None, prompt: "   ".into(), label: None },
+            &ClientMsg::SpawnRun { session, pane: None, prompt: "fix it".into(), label: None },
             0,
         );
         match &out[0].msg {
             DaemonMsg::Error { code, text } => {
                 assert_eq!(*code, ErrorCode::InvalidRequest);
-                assert!(text.contains("objective"), "{text}");
+                assert!(text.contains("artm agent spawn"), "the way in must be named: {text}");
+                assert!(text.contains("[[harness]]"), "and where it comes from: {text}");
             }
             other => panic!("{other:?}"),
         }
+        assert!(d.runs.is_empty(), "and nothing was recorded");
     }
 
-    /// A launcher that cannot start is not a failed *request*: the run exists
-    /// and its failure is part of its record, which is what `artm ls` has to
-    /// show and what a `wait` has to be released by.
-    #[test]
-    fn a_run_that_could_not_start_is_recorded_as_a_failed_run() {
-        let mut d = daemon();
-        let c = join(&mut d);
-        let session = create(&mut d, c, "work");
-        let out = d.handle(
-            c,
-            &ClientMsg::SpawnRun { session, pane: None, prompt: "go".into(), label: None },
-            40,
-        );
-        assert_eq!(d.runs.len(), 1, "the run exists even though it never ran");
-        let record = d.runs.iter().next().unwrap();
-        assert_eq!(record.state, TaskState::Failed);
-        assert!(record.stop_reason.as_deref().unwrap_or_default().contains("runs disabled"));
-        assert!(
-            out.iter().any(|o| matches!(&o.msg, DaemonMsg::Error { .. })),
-            "and the client is told why: {out:?}"
-        );
-    }
-
-    #[test]
-    fn an_update_from_a_turn_loop_becomes_a_published_transition() {
-        let launcher = ScriptedLauncher::default();
-        let mut d = daemon_with(MockSupervisor::new(), Box::new(launcher));
-        let c = join(&mut d);
-        d.handle(
-            c,
-            &ClientMsg::Subscribe(Subscription {
-                coalesce_ms: 0,
-                topics: TopicSet::all(),
-                ..Subscription::default()
-            }),
-            0,
-        );
-        let session = create(&mut d, c, "work");
-        d.handle(
-            c,
-            &ClientMsg::SpawnRun { session, pane: None, prompt: "go".into(), label: None },
-            50,
-        );
-        let run = d.runs.iter().next().unwrap().id;
-
-        let out = d.apply_update(&Update::Asked { run, question: "which branch?".into() }, 60);
-        assert_eq!(d.runs.get(run).unwrap().state, TaskState::AwaitingInput);
-        assert_eq!(d.runs.get(run).unwrap().question.as_deref(), Some("which branch?"));
-        let urgency = out.iter().find_map(|o| match &o.msg {
-            DaemonMsg::Events(e) => e.iter().find_map(|e| match &e.payload {
-                Payload::Run(RunEvent::StateChanged { urgency, reason, .. }) => {
-                    Some((*urgency, reason.clone()))
-                }
-                _ => None,
-            }),
-            _ => None,
-        });
-        assert_eq!(
-            urgency,
-            Some((artm_core::Urgency::High, Reason::ModelAsked)),
-            "the state the product exists to surface must say why, and loudly"
-        );
-    }
-
-    #[test]
-    fn a_runs_output_lands_in_its_pane() {
-        let launcher = ScriptedLauncher::default();
-        let mut d = daemon_with(MockSupervisor::new(), Box::new(launcher));
-        let c = join(&mut d);
-        let session = create(&mut d, c, "work");
-        d.handle(
-            c,
-            &ClientMsg::SpawnRun { session, pane: None, prompt: "go".into(), label: None },
-            0,
-        );
-        let (run, pane) = {
-            let r = d.runs.iter().next().unwrap();
-            (r.id, r.pane)
-        };
-        d.apply_update(&Update::Output { run, bytes: b"artm: working".to_vec() }, 1);
-        let text = d.reg.get(session).unwrap().pane(pane).unwrap().grid.line_text(0);
-        assert_eq!(text.as_deref().map(str::trim_end), Some("artm: working"));
-    }
-
-    // ---- waits ----
+    // ---- runs ----
 
     #[test]
     fn a_wait_on_a_run_that_has_already_finished_is_answered_at_once() {
-        let launcher = ScriptedLauncher::default();
-        let mut d = daemon_with(MockSupervisor::new(), Box::new(launcher));
+        let mut d = daemon();
         let c = join(&mut d);
         let session = create(&mut d, c, "work");
+        let token = token_for(&d, session);
         d.handle(
             c,
-            &ClientMsg::SpawnRun {
-                session,
-                pane: None,
-                prompt: "go".into(),
-                label: Some("job".into()),
+            &ClientMsg::ReportAgentState {
+                token: token.clone(),
+                report: artm_proto::AgentReport {
+                    label: Some("job".to_owned()),
+                    ..report(TaskState::Working, Confidence::Certain)
+                },
             },
             0,
         );
         let run = d.runs.iter().next().unwrap().id;
-        d.apply_update(
-            &Update::Finished {
-                run,
-                summary: "done".into(),
-                outcome: OutcomeClass::Success,
-                code: Some(0),
+        d.handle(
+            c,
+            &ClientMsg::ReportAgentState {
+                token,
+                report: report(TaskState::Finished, Confidence::Certain),
             },
             10,
         );
@@ -4070,7 +3707,11 @@ pub(crate) mod tests {
             DaemonMsg::WaitResult { state, timed_out, code, .. } => {
                 assert_eq!(*state, TaskState::Finished);
                 assert!(!*timed_out);
-                assert_eq!(*code, Some(0));
+                // A harness reported that it is done; it reported no exit code,
+                // and the daemon invents none. The code arrives when the pane's
+                // child exits, which is a different fact about a different
+                // thing.
+                assert_eq!(*code, None);
             }
             other => panic!("{other:?}"),
         }
@@ -4078,26 +3719,27 @@ pub(crate) mod tests {
 
     #[test]
     fn a_wait_is_released_by_the_transition_it_was_waiting_for() {
-        let launcher = ScriptedLauncher::default();
-        let mut d = daemon_with(MockSupervisor::new(), Box::new(launcher));
+        let mut d = daemon();
         let c = join(&mut d);
         let session = create(&mut d, c, "work");
+        // An agent exists because something in its pane said so, which is the
+        // only way one exists now.
         d.handle(
             c,
-            &ClientMsg::SpawnRun {
-                session,
-                pane: None,
-                prompt: "go".into(),
-                label: Some("job".into()),
+            &ClientMsg::ReportAgentState {
+                token: token_for(&d, session),
+                report: artm_proto::AgentReport {
+                    label: Some("job".to_owned()),
+                    ..report(TaskState::Working, Confidence::Certain)
+                },
             },
-            0,
+            5,
         );
-        let run = d.runs.iter().next().unwrap().id;
         let out = d.handle(
             c,
             &ClientMsg::Wait {
                 run: None,
-                label: Some("job".into()),
+                label: Some("job".to_owned()),
                 state: Some(TaskState::AwaitingInput),
                 timeout_ms: None,
             },
@@ -4105,7 +3747,14 @@ pub(crate) mod tests {
         );
         assert!(out.is_empty(), "nothing to say yet: {out:?}");
 
-        let out = d.apply_update(&Update::Asked { run, question: "?".into() }, 20);
+        let out = d.handle(
+            c,
+            &ClientMsg::ReportAgentState {
+                token: token_for(&d, session),
+                report: report(TaskState::AwaitingInput, Confidence::Certain),
+            },
+            20,
+        );
         let answered = out.iter().any(|o| {
             o.to == c && matches!(&o.msg, DaemonMsg::WaitResult { state, .. } if *state == TaskState::AwaitingInput)
         });
@@ -4114,13 +3763,15 @@ pub(crate) mod tests {
 
     #[test]
     fn a_wait_that_times_out_reports_the_state_the_run_is_actually_in() {
-        let launcher = ScriptedLauncher::default();
-        let mut d = daemon_with(MockSupervisor::new(), Box::new(launcher));
+        let mut d = daemon();
         let c = join(&mut d);
         let session = create(&mut d, c, "work");
         d.handle(
             c,
-            &ClientMsg::SpawnRun { session, pane: None, prompt: "go".into(), label: None },
+            &ClientMsg::ReportAgentState {
+                token: token_for(&d, session),
+                report: report(TaskState::Starting, Confidence::Certain),
+            },
             0,
         );
         let run = d.runs.iter().next().unwrap().id;
@@ -4165,13 +3816,15 @@ pub(crate) mod tests {
 
     #[test]
     fn a_client_that_hangs_up_takes_its_waits_with_it() {
-        let launcher = ScriptedLauncher::default();
-        let mut d = daemon_with(MockSupervisor::new(), Box::new(launcher));
+        let mut d = daemon();
         let c = join(&mut d);
         let session = create(&mut d, c, "work");
         d.handle(
             c,
-            &ClientMsg::SpawnRun { session, pane: None, prompt: "go".into(), label: None },
+            &ClientMsg::ReportAgentState {
+                token: token_for(&d, session),
+                report: report(TaskState::Working, Confidence::Certain),
+            },
             0,
         );
         let run = d.runs.iter().next().unwrap().id;
@@ -4233,15 +3886,7 @@ pub(crate) mod tests {
 
     #[test]
     fn killing_a_session_detaches_everybody_and_ends_its_runs() {
-        let launcher = ScriptedLauncher::default();
-        let mut d = daemon_with(
-            {
-                let mut s = MockSupervisor::new();
-                s.push_script(Script::say("$ "));
-                s
-            },
-            Box::new(launcher),
-        );
+        let mut d = daemon();
         let a = join(&mut d);
         let b = join(&mut d);
         let session = create(&mut d, a, "work");
@@ -4254,7 +3899,10 @@ pub(crate) mod tests {
         }
         d.handle(
             a,
-            &ClientMsg::SpawnRun { session, pane: None, prompt: "go".into(), label: None },
+            &ClientMsg::ReportAgentState {
+                token: token_for(&d, session),
+                report: report(TaskState::Working, Confidence::Certain),
+            },
             0,
         );
         let run = d.runs.iter().next().unwrap().id;
@@ -4360,30 +4008,21 @@ pub(crate) mod tests {
 
     #[test]
     fn a_restart_brings_back_the_run_record_and_not_the_session() {
-        let launcher = ScriptedLauncher::default();
-        let mut first = daemon_with(MockSupervisor::new(), Box::new(launcher));
+        let mut first = daemon();
         let c = join(&mut first);
         let session = create(&mut first, c, "work");
         first.handle(
             c,
-            &ClientMsg::SpawnRun {
-                session,
-                pane: None,
-                prompt: "go".into(),
-                label: Some("job".into()),
-            },
-            0,
-        );
-        let run = first.runs.iter().next().unwrap().id;
-        first.apply_update(
-            &Update::State {
-                run,
-                to: TaskState::Working,
-                confidence: Confidence::Certain,
-                reason: Reason::Starting,
+            &ClientMsg::ReportAgentState {
+                token: token_for(&first, session),
+                report: artm_proto::AgentReport {
+                    label: Some("job".to_owned()),
+                    ..report(TaskState::Working, Confidence::Certain)
+                },
             },
             1,
         );
+        let run = first.runs.iter().next().unwrap().id;
         let saved = first.state_snapshot(2);
 
         let mut second = daemon();
@@ -4398,14 +4037,22 @@ pub(crate) mod tests {
 
     #[test]
     fn a_restart_never_mints_a_run_id_the_previous_daemon_handed_out() {
-        let launcher = ScriptedLauncher::default();
-        let mut first = daemon_with(MockSupervisor::new(), Box::new(launcher));
+        let mut first = daemon();
         let c = join(&mut first);
-        let session = create(&mut first, c, "work");
-        for _ in 0..3 {
+        // Three sessions, so three agents: one pane holds one agent, and a
+        // second report about the same pane is the same agent.
+        let sessions = [
+            create(&mut first, c, "one"),
+            create(&mut first, c, "two"),
+            create(&mut first, c, "three"),
+        ];
+        for session in sessions {
             first.handle(
                 c,
-                &ClientMsg::SpawnRun { session, pane: None, prompt: "go".into(), label: None },
+                &ClientMsg::ReportAgentState {
+                    token: token_for(&first, session),
+                    report: report(TaskState::Working, Confidence::Certain),
+                },
                 0,
             );
         }
@@ -4420,13 +4067,15 @@ pub(crate) mod tests {
 
     #[test]
     fn an_orphaned_run_is_published_so_a_dashboard_stops_showing_it_as_working() {
-        let launcher = ScriptedLauncher::default();
-        let mut first = daemon_with(MockSupervisor::new(), Box::new(launcher));
+        let mut first = daemon();
         let c = join(&mut first);
         let session = create(&mut first, c, "work");
         first.handle(
             c,
-            &ClientMsg::SpawnRun { session, pane: None, prompt: "go".into(), label: None },
+            &ClientMsg::ReportAgentState {
+                token: token_for(&first, session),
+                report: report(TaskState::Working, Confidence::Certain),
+            },
             0,
         );
         let saved = first.state_snapshot(1);
@@ -4466,7 +4115,7 @@ pub(crate) mod tests {
         assert_eq!(status.model, "claude-opus-5-5", "the configured model, resolved to its id");
         assert_eq!(status.effort, "high");
         assert!(status.endpoint.starts_with("http"), "{}", status.endpoint);
-        assert!(status.runs_enabled, "this launcher launches");
+        assert!(status.runs_enabled, "this daemon can reach a provider");
         assert!(
             status.credential_source.contains("artm-no-such-credential-file"),
             "the source must be named without being read: {}",
@@ -4508,8 +4157,9 @@ pub(crate) mod tests {
         let path = dir.join("key");
         std::fs::write(&path, "sk-ant-not-a-real-key\n").expect("write");
 
-        let mut d =
-            daemon_with_credential(artm_config::CredentialSource::File { path: path.clone() });
+        let mut cfg = config();
+        cfg.config.provider.credential = artm_config::CredentialSource::File { path: path.clone() };
+        let mut d = Daemon::new(cfg, Box::new(MockSupervisor::new()), Box::new(RefusingProber), 0);
         let c = join(&mut d);
         let status = status_of(&d.handle(c, &ClientMsg::CheckProvider { probe: true }, 0));
         let _ = std::fs::remove_dir_all(&dir);
@@ -4521,17 +4171,37 @@ pub(crate) mod tests {
         assert!(probe.detail.contains("cannot reach a provider"), "{}", probe.detail);
     }
 
-    /// A perfectly configured provider on a daemon that will not start runs is
-    /// a thing to be told once, not to discover at `artm run`.
+    /// A daemon that can reach no provider says so without being probed, so
+    /// `artm provider check` is one answer rather than a timeout.
     #[test]
-    fn a_daemon_started_with_runs_disabled_says_so_in_its_provider_status() {
+    fn a_daemon_that_can_reach_no_provider_says_so_without_probing() {
         let mut cfg = config();
         cfg.config.provider.credential = missing_credential();
-        let mut d =
-            Daemon::new(cfg, Box::new(MockSupervisor::new()), Box::new(RefusingLauncher), 0);
+        let mut d = Daemon::new(cfg, Box::new(MockSupervisor::new()), Box::new(RefusingProber), 0);
         let c = join(&mut d);
         let status = status_of(&d.handle(c, &ClientMsg::CheckProvider { probe: false }, 0));
-        assert!(!status.runs_enabled);
+        assert!(!status.runs_enabled, "a refusing prober is not a reachable provider");
+    }
+
+    /// And one that can is handed off rather than answered twice.
+    #[test]
+    fn a_probe_that_was_handed_off_produces_no_synchronous_reply() {
+        let dir = std::env::temp_dir().join(format!("artm-handoff-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join("key");
+        std::fs::write(&path, "sk-ant-not-a-real-key\n").expect("write");
+
+        let prober = DeferringProber::default();
+        let asked = std::rc::Rc::clone(&prober.asked);
+        let mut cfg = config();
+        cfg.config.provider.credential = artm_config::CredentialSource::File { path: path.clone() };
+        let mut d = Daemon::new(cfg, Box::new(MockSupervisor::new()), Box::new(prober), 0);
+        let c = join(&mut d);
+        let out = d.handle(c, &ClientMsg::CheckProvider { probe: true }, 0);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(*asked.borrow(), 1, "the prober was asked once");
+        assert!(out.is_empty(), "the answer is owed once, by the deferred channel: {out:?}");
     }
 
     /// The reply rides a feature bit, so a client that did not negotiate it
@@ -4560,8 +4230,7 @@ pub(crate) mod tests {
     fn a_model_this_build_does_not_know_is_refused_by_the_check_with_the_alternatives() {
         let mut cfg = config();
         cfg.config.provider.model = "claude-opus-5.5".into();
-        let mut d =
-            Daemon::new(cfg, Box::new(MockSupervisor::new()), Box::new(RefusingLauncher), 0);
+        let mut d = Daemon::new(cfg, Box::new(MockSupervisor::new()), Box::new(RefusingProber), 0);
         let c = join(&mut d);
         let out = d.handle(c, &ClientMsg::CheckProvider { probe: false }, 0);
         match only(&out, c).as_slice() {

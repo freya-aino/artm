@@ -12,9 +12,10 @@
 //!
 //! Two things are deliberately not here, because they cannot be:
 //!
-//! - **A run.** A real run forks bash inside bubblewrap and calls Anthropic.
-//!   The daemon is started with runs refused, so `artm run` is tested as "the
-//!   request is understood and the refusal is honest" and no further.
+//! - **A real agent.** An agent is a process that makes a worktree, forks a
+//!   sandbox and calls Anthropic. What this file drives instead is the part
+//!   that is artm's: a harness *reporting* its state over the socket, which is
+//!   the whole of the daemon's side of the relationship.
 //! - **A terminal.** `artm attach` claims the tty, which a test must never do;
 //!   this drives the protocol the attach loop speaks rather than the loop.
 
@@ -55,17 +56,16 @@ impl Harness {
             .expect("the defaults must load");
             let lock = artmd::SingleInstance::acquire(&runtime_for_thread, "e2e")
                 .expect("the lock is free");
-            // Runs refused: see the module doc.
-            let launcher = Box::new(artmd::runs::RefusingLauncher);
+            // No provider is reachable from a test: see the module doc.
             let daemon = artmd::Daemon::new(
                 loaded,
                 Box::new(artm_pty::LinuxPtySupervisor::new()),
-                launcher,
+                Box::new(artmd::RefusingProber),
                 artmd::serve::now_ms(),
             );
-            let (_tx, rx) = tokio::sync::mpsc::unbounded_channel();
-            // Nothing in this harness defers a reply — the launcher refuses
-            // runs — but the channel is what the daemon reads, so it exists.
+            // Nothing in this harness defers a reply — the prober refuses
+            // before it reaches a network — but the channel is what the daemon
+            // reads, so it exists.
             let (_deferred_tx, deferred_rx) = tokio::sync::mpsc::unbounded_channel();
             let cfg = artmd::serve::ServeConfig {
                 runtime_dir: runtime_for_thread.clone(),
@@ -77,7 +77,7 @@ impl Harness {
             };
             // The socket exists from here on: `serve` binds before it awaits.
             drop(ready_tx);
-            if let Err(e) = artmd::serve::block_on_serve(daemon, lock, cfg, rx, deferred_rx) {
+            if let Err(e) = artmd::serve::block_on_serve(daemon, lock, cfg, deferred_rx) {
                 // Not `eprintln!`: the lints forbid it, and a test that fails
                 // because its daemon stopped fails on its own assertion
                 // anyway. This is for the person reading the log.
@@ -575,8 +575,9 @@ fn an_event_subscription_delivers_what_happens_next() {
     assert!(created, "a subscriber was told nothing about a session being created");
 }
 
-/// Runs are refused by this daemon, and the point of the test is that the
-/// refusal is a *protocol* answer: understood, attributed, and readable.
+/// No daemon starts a turn loop any more, and the point of the test is that
+/// the refusal is a *protocol* answer: understood, attributed, and pointing at
+/// the verb that does work.
 #[test]
 fn a_run_this_daemon_cannot_start_is_refused_with_a_sentence() {
     let h = Harness::start();
@@ -601,18 +602,14 @@ fn a_run_this_daemon_cannot_start_is_refused_with_a_sentence() {
             prompt: "fix the failing test".into(),
             label: Some("fix".into()),
         })
-        .expect_err("this daemon was started with runs refused");
-    assert!(err.to_string().contains("runs disabled"), "{err}");
+        .expect_err("no daemon runs a turn loop of its own");
+    assert!(err.to_string().contains("artm agent spawn"), "the way in must be named: {err}");
 
-    // And the run still exists, failed, because that is a fact about the run.
+    // And nothing was recorded, because nothing started.
     match client.exchange(&ClientMsg::ListSessions).expect("list") {
         DaemonMsg::SessionList(list) => {
             let states = &list.iter().find(|s| s.name == "runs").expect("the session").run_states;
-            assert_eq!(
-                states,
-                &vec![(artm_core::TaskState::Failed, 1)],
-                "a run that could not start is a failed run, not a missing one"
-            );
+            assert!(states.is_empty(), "a request that was refused leaves no run: {states:?}");
         }
         other => panic!("{other:?}"),
     }
@@ -858,16 +855,16 @@ fn the_attach_loop_draws_what_the_shell_echoes_and_detaches_without_killing_it()
 
 /// `artm provider check` end to end: the client's request, the daemon's answer.
 ///
-/// The daemon in this harness is the `--no-runs` one, which is the interesting
+/// The daemon in this harness can reach no provider, which is the interesting
 /// case rather than a limitation: a provider can be configured perfectly on a
-/// daemon that will not start a run, and the whole point of the verb is that
-/// the user is told that *once*, here, rather than at `artm run`.
+/// machine that cannot reach it, and the whole point of the verb is that the
+/// user is told that *once*, here, rather than per agent.
 ///
 /// What it asserts is deliberately independent of the machine running it. The
 /// default credential source is `$ANTHROPIC_API_KEY`, and whether that is set
 /// in a CI shell is not something this test should have an opinion about — so
 /// it pins the shape of the answer and the one invariant that cannot depend on
-/// the environment: a daemon that refuses runs never reports a proven probe.
+/// the environment: a daemon that reaches nothing never reports a proven probe.
 #[test]
 fn the_provider_check_verb_is_answered_by_the_daemon_over_the_socket() {
     let h = Harness::start();
@@ -895,10 +892,10 @@ fn the_provider_check_verb_is_answered_by_the_daemon_over_the_socket() {
             status.credential_error.is_none(),
             "exactly one of resolved-to and did-not-resolve, never both and never neither"
         );
-        assert!(!status.runs_enabled, "this harness starts a daemon with runs refused");
+        assert!(!status.runs_enabled, "this harness starts a daemon that reaches nothing");
         assert!(
             !status.probe.as_ref().is_some_and(|p| p.verdict.is_proven()),
-            "a daemon that cannot start a run cannot have proven a provider: {:?}",
+            "a daemon that cannot reach a provider cannot have proven one: {:?}",
             status.probe
         );
 

@@ -1,92 +1,32 @@
-//! Runs: what the daemon records about them, and the seam the turn loop is
-//! behind.
+//! Runs: what the daemon records about the agents in its panes.
 //!
-//! `artm-run` owns the turn loop; this module owns the bookkeeping around it.
-//! The division is the one the pivot left: a run's *state* is a fact the loop
-//! reports, so nothing here computes one. What is here is the part the loop has
-//! no business knowing — which pane the run is drawn in, which session owns it,
-//! who is waiting on it, and what to answer `artm ls` about it.
+//! A run here is **bookkeeping**, and that is all it is now. Which pane an
+//! agent is in, which session owns it, who is waiting on it, what to answer
+//! `artm ls` and `artm agent ls` about it, and the one place a state
+//! transition is computed so that `duration_in_prev_ms` comes from the
+//! daemon's clock rather than a reporter's.
 //!
-//! ## Why there is a seam at all
+//! ## What used to be here
 //!
-//! A real run forks a sandboxed bash onto a pty inside a git worktree and makes
-//! an HTTPS call to Anthropic. Every one of those is right for production and
-//! impossible in a test: the test machine has no API key, and a crate that can
-//! only be driven that way is a crate with no tests. So the daemon talks to a
-//! [`Launcher`], and [`crate::serve`] installs the real one.
+//! The seam the turn loop lived behind: a `Launcher` the daemon asked to start
+//! a run, `Control` and `Update` channels to talk to it, and a `RefusingLauncher`
+//! for `--no-runs` and for tests. All of it is gone, because the turn loop is
+//! [`artm-agent`](../../artm-agent/README.md)'s now — a process per agent, with
+//! its own worktree, its own sandbox and its own chat
+//! ([ADR-0038](../../artm-agent/SPEC.md#adr-0038--the-harness-is-a-process-and-its-interface-is-a-chat)).
+//! What a run's state *is* did not change: it was always a fact somebody
+//! observed and reported, and the only difference is that the somebody is now
+//! a process rather than a task.
 //!
-//! This is the same seam `artm-pty` draws at `MockSupervisor` and `artm-run`
-//! draws at `ShellSide`, one level up, and for the same reason: what is
-//! substituted is the fork and the network, never the logic.
+//! The daemon therefore owns no model call, no credential and no sandbox, and
+//! an agent outliving the thing that started it is no longer a special case:
+//! every agent is a child in a pane, and a pane is what this daemon has always
+//! been for.
 
 use std::collections::BTreeMap;
 
-use artm_core::{Confidence, OutcomeClass, PaneId, Result, RunId, SessionId, TaskState, Urgency};
+use artm_core::{Confidence, OutcomeClass, PaneId, RunId, SessionId, TaskState, Urgency};
 use artm_proto::Reason;
-
-/// What the daemon asks a [`Launcher`] for.
-#[derive(Debug, Clone)]
-pub struct LaunchRequest {
-    pub run: RunId,
-    pub session: SessionId,
-    pub pane: PaneId,
-    /// What the run is for. Required by the protocol: a run with no objective
-    /// is not a run.
-    pub prompt: String,
-    pub label: Option<String>,
-    /// Where the run works. The session's cwd, or its worktree if it has one.
-    pub cwd: std::path::PathBuf,
-    /// The pane's size, so the shell's `COLUMNS` matches what the user sees.
-    pub size: artm_core::Size,
-}
-
-/// A message to a running turn loop.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Control {
-    /// The user answered an `ask_user`. A `Finished` run accepts one too, which
-    /// puts it back to work — `Finished` is not terminal.
-    Answer(String),
-    /// `^C` to whatever the run's shell is running. The shell survives.
-    Interrupt,
-    /// The end of the ladder. Nothing survives.
-    Kill,
-}
-
-/// What a running turn loop tells the daemon.
-///
-/// Every variant is something the loop *observed*. There is no variant for "the
-/// run looks stuck", because nothing here guesses — see
-/// [ADR-0030](../../SPEC.md#adr-0030--artm-is-the-harness-not-a-driver-of-harnesses).
-#[derive(Debug, Clone, PartialEq)]
-pub enum Update {
-    /// The loop moved the run to a new state.
-    State { run: RunId, to: TaskState, confidence: Confidence, reason: Reason },
-    /// The model called `ask_user`. The run is `AwaitingInput`.
-    Asked { run: RunId, question: String },
-    /// The model called `finish`. Not terminal: an answer puts the run back to
-    /// work.
-    Finished { run: RunId, summary: String, outcome: OutcomeClass, code: Option<i32> },
-    /// artm could not run this at all: no credential, no sandbox, a shell that
-    /// would not start. The text is for the human reading the roster.
-    Failed { run: RunId, reason: String },
-    /// Output the run produced, for the pane's grid. The turn loop's shell is
-    /// on its own pty inside a sandbox, so this is how what it printed reaches
-    /// the screen the user is attached to.
-    Output { run: RunId, bytes: Vec<u8> },
-}
-
-impl Update {
-    #[must_use]
-    pub const fn run(&self) -> RunId {
-        match self {
-            Self::State { run, .. }
-            | Self::Asked { run, .. }
-            | Self::Finished { run, .. }
-            | Self::Failed { run, .. }
-            | Self::Output { run, .. } => *run,
-        }
-    }
-}
 
 /// A reply a background task produces after the request that asked for it has
 /// already returned.
@@ -94,83 +34,12 @@ impl Update {
 /// The daemon is synchronous by design: [`Daemon::handle`](crate::Daemon::handle)
 /// takes one message and returns the messages it produced. Anything that has to
 /// wait on a socket therefore cannot answer from inside it, and this is the way
-/// back. [`Update`] is the same idea for runs and stays separate on purpose: an
-/// update is a *fact about a run* that several subscribed clients may each need
-/// a different message about, while this is one answer to one request from one
-/// client.
+/// back. There is exactly one user left: the provider probe, which is one
+/// answer to one request from one client — see [`crate::provider`].
 #[derive(Debug)]
 pub struct Deferred {
     pub to: artm_core::ClientId,
     pub msg: artm_proto::DaemonMsg,
-}
-
-/// A launched run's handles.
-#[derive(Debug)]
-pub struct Spawned {
-    /// Where to send [`Control`] messages. `None` for a launcher that cannot be
-    /// controlled, which is only ever a test's.
-    pub control: Option<tokio::sync::mpsc::UnboundedSender<Control>>,
-}
-
-/// Whatever starts a run's turn loop.
-pub trait Launcher: std::fmt::Debug {
-    /// Start the loop for this run.
-    ///
-    /// Returning `Err` means the run never started, and the daemon reports that
-    /// as a `Failed` run rather than as an error on the client's `SpawnRun` —
-    /// the run exists and its failure is part of its record.
-    fn launch(&mut self, req: &LaunchRequest) -> Result<Spawned>;
-
-    /// Whether this launcher would actually start a run.
-    ///
-    /// Reported by `artm provider check`, because a perfectly configured
-    /// provider on a daemon started with `--no-runs` is a thing a user should
-    /// be told once rather than discover at `artm run`.
-    fn runs_enabled(&self) -> bool {
-        true
-    }
-
-    /// Reach the provider, fill in `status.probe`, and answer `to`.
-    ///
-    /// It does not return the answer because it cannot: one HTTPS round trip
-    /// has to happen somewhere other than the daemon's only thread. The
-    /// implementation spawns the request and sends the finished status down the
-    /// [`Deferred`] channel; the daemon sends nothing in the meantime, so the
-    /// client still sees exactly one reply to its request.
-    ///
-    /// The default refuses, which is the honest answer for a launcher with no
-    /// provider behind it — a test's, or `--no-runs`'.
-    fn probe(
-        &mut self,
-        to: artm_core::ClientId,
-        status: artm_proto::ProviderStatus,
-        credential: artm_provider::Credential,
-    ) -> Result<()> {
-        let _ = (to, status, credential);
-        Err(artm_core::Error::Unsupported(
-            "this daemon cannot reach a provider, so there is nothing to probe".into(),
-        ))
-    }
-}
-
-/// A launcher that starts nothing and says so.
-///
-/// Used by `artmd --no-runs` and by tests that care about everything except the
-/// turn loop. It is not a stub standing in for unfinished work: refusing to
-/// start a run is a real mode, and the message names why.
-#[derive(Debug, Default)]
-pub struct RefusingLauncher;
-
-impl Launcher for RefusingLauncher {
-    fn runs_enabled(&self) -> bool {
-        false
-    }
-
-    fn launch(&mut self, _req: &LaunchRequest) -> Result<Spawned> {
-        Err(artm_core::Error::Unsupported(
-            "this daemon was started with runs disabled, so there is no turn loop to start".into(),
-        ))
-    }
 }
 
 /// One run, as the daemon records it.
@@ -197,16 +66,14 @@ pub struct RunRecord {
     pub stop_reason: Option<String>,
     pub exit_code: Option<i32>,
     pub outcome: Option<OutcomeClass>,
-    /// Where to send control messages, while the loop is alive.
-    pub control: Option<tokio::sync::mpsc::UnboundedSender<Control>>,
 }
 
 impl RunRecord {
     /// Whether this run will never change state again.
     ///
-    /// `Finished` is deliberately not terminal: answering a finished run puts
-    /// it back to work, which is why `artm wait --state finished` can be
-    /// followed by `artm run --answer`.
+    /// `Finished` is deliberately not terminal: answering a finished agent puts
+    /// it back to work, and the answer goes to the agent's own pane — which is
+    /// where its chat is reading.
     #[must_use]
     pub const fn is_over(&self) -> bool {
         matches!(self.state, TaskState::Failed | TaskState::Killed)
@@ -399,7 +266,6 @@ mod tests {
             stop_reason: None,
             exit_code: None,
             outcome: None,
-            control: None,
         });
         id
     }
@@ -489,20 +355,5 @@ mod tests {
         assert!(!t.get(run).unwrap().is_over(), "Finished is not terminal");
         t.change_state(run, TaskState::Killed, Confidence::Certain, Reason::Starting, 2);
         assert!(t.get(run).unwrap().is_over());
-    }
-
-    #[test]
-    fn the_refusing_launcher_says_why_rather_than_pretending_to_start() {
-        let err = RefusingLauncher.launch(&LaunchRequest {
-            run: <RunId as Key>::from_parts(0, 1),
-            session: session(0),
-            pane: PaneId::from_parts(0, 1),
-            prompt: "do the thing".into(),
-            label: None,
-            cwd: std::path::PathBuf::from("/tmp"),
-            size: artm_core::Size::new(80, 24),
-        });
-        let err = err.expect_err("it refuses");
-        assert!(err.to_string().contains("runs disabled"), "{err}");
     }
 }

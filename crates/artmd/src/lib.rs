@@ -50,18 +50,18 @@
 pub mod clients;
 pub mod conn;
 pub mod daemon;
-pub mod launch;
 pub mod lock;
 pub mod persist;
+pub mod provider;
 pub mod runs;
 pub mod serve;
 
 pub use clients::{ClientState, ClientTable};
 pub use conn::{Connection, peer_is_us};
 pub use daemon::{Daemon, Out};
-pub use launch::RealLauncher;
 pub use lock::SingleInstance;
-pub use runs::{Launcher, RunRecord, RunTable, Spawned};
+pub use provider::{Prober, RealProber, RefusingProber};
+pub use runs::{RunRecord, RunTable};
 
 /// What `--version` reports and what the handshake offers as the daemon
 /// version. A client logs it, so a bug report names a build.

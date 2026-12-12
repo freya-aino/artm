@@ -11,7 +11,11 @@
 
 [keymap]
 base = "extend"
-leader = "<Space>"
+# The same key as the prefix and the mode switch, on purpose: a leader chord is
+# then the same two keys from insert mode and from normal mode. A printable
+# leader like <Space> cannot be pressed from insert mode at all, which is where
+# an artm session mostly lives.
+leader = "<C-Space>"
 # Not <Esc>: vim runs inside panes, and an <Esc>-based mode switch forces a
 # disambiguation timeout that makes every <Esc> feel laggy.
 mode_switch = "<C-Space>"

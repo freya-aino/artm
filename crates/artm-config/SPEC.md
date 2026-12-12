@@ -313,8 +313,8 @@ keyspace clean. A sticky mode makes a burst of ten navigations ten keystrokes.
 above is about a *burst*, and it holds: ten navigations under a prefix cost
 twenty keystrokes. It says nothing about the **single** operation, which is the
 common case from a shell prompt — "show me the run that is waiting" is one
-action, and reaching it modally costs three keystrokes (`<C-Space>`, `<Space>`,
-the key) of which two are ceremony.
+action, and reaching it modally costs three keystrokes (the mode switch, the
+leader, the key) of which two are ceremony.
 
 So `keymap.prefix` — declared in the schema from the beginning and read by
 nothing — is implemented and defaults to `<C-Space>`. Pressing it in insert
@@ -345,7 +345,12 @@ are never conflicts.
 Requirements on the keymap itself:
 
 - Keys parse with modifiers in any order; `Ctrl-Space` is its own code.
-- Chords are space-separated, with leader substitution.
+- Chords are space-separated, with leader substitution. **The default leader is
+  `<C-Space>`**, which is also the mode switch and the one-shot prefix: a
+  leader chord is then the same two keys from insert mode and from normal
+  mode, where a printable leader like `<Space>` could not be pressed from
+  insert mode at all. A configured leader is substituted everywhere `<leader>`
+  appears, so moving it moves every binding that uses it.
 - A binding that is a **prefix** of another is reported as ambiguous, and both
   must remain reachable. Partial chords are recognised so input waits for more
   rather than firing early.

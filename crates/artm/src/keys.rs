@@ -9,9 +9,11 @@
 //! amendment admits and which is `<C-Space>` by default. Pressing it in insert
 //! mode opens a chord against normal mode's *leader* bindings and returns to
 //! insert when the chord resolves: `<C-Space> n` at a shell prompt is the same
-//! action as `<Space> n` in normal mode, one keystroke shorter than leaving
-//! insert mode and coming back. The prefix is the mode switch, and they do not
-//! fight: one tap opens a chord, two is the sticky switch. Nothing is decided
+//! action as `<C-Space> n` in normal mode, and two keystrokes rather than the
+//! three that leaving insert mode and coming back would cost. The prefix, the
+//! leader and the mode switch are **all `<C-Space>`**, and they do not fight:
+//! one tap opens a chord, two is the sticky switch, and the chord a tap opens
+//! is spelled the same as the one normal mode would have. Nothing is decided
 //! by a timeout, because a mode that depends on how fast you type is a mode you
 //! cannot trust. Setting `prefix = ""` takes it away and leaves artm purely
 //! modal.
@@ -178,9 +180,12 @@ impl InputRouter {
 
     /// The chord so far, for a which-key popup.
     ///
-    /// A one-shot chord is spelled as it was *typed* — `<C-Space> g` — rather
-    /// than as it is looked up, which is `<Space> g`. The user pressed the
-    /// prefix and the status row has to agree with their fingers.
+    /// A one-shot chord is spelled as it was *typed* — the prefix, then the
+    /// keys — rather than as it is looked up, which is the leader then the
+    /// keys. With both defaulting to `<C-Space>` those are the same string;
+    /// they come apart the moment someone configures a leader of their own,
+    /// and the status row has to agree with their fingers rather than with the
+    /// lookup.
     #[must_use]
     pub fn pending_chord(&self) -> String {
         if self.oneshot {
@@ -577,8 +582,9 @@ mod tests {
         assert_eq!(out, vec![Dispatch::ModeChanged(Mode::Normal)]);
         assert_eq!(r.mode(), Mode::Normal);
         assert!(!r.in_oneshot());
-        // And normal mode is itself: the leader still works the long way.
-        let _ = r.feed(b" ");
+        // And normal mode is itself: the leader chord is the same two keys
+        // there as it was from insert, because the leader *is* the prefix.
+        let _ = r.feed(b"\x00");
         let out = r.feed(b"n");
         assert!(
             matches!(out.as_slice(), [Dispatch::Action { action, .. }] if action == "agent.focus_next_awaiting"),
@@ -830,10 +836,14 @@ mod tests {
     }
 
     /// The binding the product is for: jump to whatever is waiting.
+    ///
+    /// `<C-Space> n`, which is the default leader followed by the key, and the
+    /// same two bytes that serve it from insert mode through the one-shot
+    /// prefix.
     #[test]
     fn the_leader_chord_for_the_next_awaiting_run_resolves() {
         let mut r = normal();
-        let pending = r.feed(b" ");
+        let pending = r.feed(b"\x00");
         assert!(matches!(pending.as_slice(), [Dispatch::Pending(_)]), "{pending:?}");
         assert!(r.is_pending());
         assert_eq!(

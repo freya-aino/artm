@@ -1307,6 +1307,22 @@ impl Default for UnbindSpec {
 pub struct KeymapConfig {
     /// `"extend"` merges over the defaults, `"replace"` starts from nothing.
     pub base: String,
+    /// What `<leader>` stands for in a binding.
+    ///
+    /// `<C-Space>`, the same key as [`Self::mode_switch`] and
+    /// [`Self::prefix`], and that is the point rather than a collision. It
+    /// used to be `<Space>`, which made the same action two keys from normal
+    /// mode (`<Space> n`) and a different pair from insert mode
+    /// (`<C-Space> n`, through the prefix) — the leader was a key you could
+    /// only press in one of the two modes, so the sequence you learned
+    /// depended on where you were. With the leader *being* the prefix there is
+    /// one answer: `<C-Space>` then the key, from either mode.
+    ///
+    /// Space is still the better leader in an editor, where normal mode is
+    /// where you live and a printable key costs nothing. artm is the other
+    /// way round: a session is mostly insert mode with bursts of navigation,
+    /// so the leader has to be reachable from insert, and a printable key
+    /// cannot be.
     pub leader: String,
     /// Insert to normal. Not `Esc`: vim runs inside panes, and an `Esc`-based
     /// mode switch forces a timeout that makes every `Esc` feel laggy.
@@ -1315,11 +1331,14 @@ pub struct KeymapConfig {
     ///
     /// Pressing it in insert mode starts a chord against the **normal** mode's
     /// leader bindings and returns to insert when the chord resolves, so
-    /// `<C-Space> n` from a shell prompt is one keystroke shorter than leaving
-    /// insert mode, pressing the leader and coming back.
+    /// `<C-Space> n` from a shell prompt costs two keystrokes rather than the
+    /// three that leaving insert mode, pressing the leader and coming back
+    /// would.
     ///
-    /// `<C-Space>`, which is also [`Self::mode_switch`], and the two do not
-    /// collide: pressing it twice is the sticky switch. It was empty by default
+    /// `<C-Space>`, which is also [`Self::mode_switch`] and
+    /// [`Self::leader`], and none of the three collide: pressing it twice is
+    /// the sticky switch, and a leader chord is the same two keys in either
+    /// mode. It was empty by default
     /// for a reason that was about `<C-b>` — readline owns it, and nested tmux
     /// owns it twice — rather than about prefixes, and `<C-Space>` is owned by
     /// nothing. Empty disables it and leaves artm purely modal.
@@ -1337,7 +1356,7 @@ impl Default for KeymapConfig {
     fn default() -> Self {
         Self {
             base: "extend".into(),
-            leader: "<Space>".into(),
+            leader: "<C-Space>".into(),
             mode_switch: "<C-Space>".into(),
             prefix: "<C-Space>".into(),
             timeout: Millis(600),

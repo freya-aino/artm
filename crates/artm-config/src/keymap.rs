@@ -448,7 +448,10 @@ impl std::fmt::Display for KeyProblem {
 }
 
 impl Default for Key {
-    /// Space, chosen because it is the default leader and is always printable.
+    /// Space: always printable, and harmless as the value a `Key` falls back
+    /// to. It is **not** the default leader — that is `<C-Space>`, which has to
+    /// be reachable from insert mode and so cannot be printable. See
+    /// [`crate::schema::KeymapConfig::leader`].
     fn default() -> Self {
         Self::plain(KeyCode::Space)
     }
@@ -774,6 +777,25 @@ mod tests {
             let shown = k.to_string();
             assert_eq!(Key::parse(&shown).unwrap(), k, "{text} displayed as {shown}");
         }
+    }
+
+    /// The default has to be reachable from insert mode, which is where an
+    /// artm session mostly is, so it cannot be a printable key.
+    #[test]
+    fn the_default_leader_is_ctrl_space_and_so_are_the_switch_and_the_prefix() {
+        let cfg = crate::schema::KeymapConfig::default();
+        let map = Keymap::resolve(&cfg).expect("the defaults must resolve");
+        let ctrl_space = Key::parse("<C-Space>").expect("a key artm's own default names");
+        assert_eq!(map.leader, ctrl_space);
+        assert_eq!(map.mode_switch, ctrl_space);
+        assert_eq!(map.prefix, Some(ctrl_space));
+        // And the leader bindings are reachable with it: `<leader> n` is
+        // `<C-Space> n` now, in normal mode as well as through the prefix.
+        let chord = Chord::parse("<C-Space> n", Some(&ctrl_space)).expect("a two-key chord");
+        assert!(
+            map.get(Mode::Normal, &chord).is_some(),
+            "the leader substitution must land on a real binding"
+        );
     }
 
     #[test]

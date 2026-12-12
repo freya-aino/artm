@@ -23,7 +23,7 @@ yet, because `artm-run`, `artmd` and `artm` are empty. The rules are in
 | `keymap` | `Keymap`, `Chord`, `Key`, `Mode`, `Mods`, `KeyProblem` | 19 |
 | `lib` | `Loader`, `Loaded`, `LAYER_FILES` — assembling the layers | 22 |
 
-**100 tests, all passing** (was 63 before the rework).
+**101 tests, all passing** (was 63 before the rework).
 
 ## The configuration surface
 

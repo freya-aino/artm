@@ -15,7 +15,7 @@ called `ask_user`; when it says a command failed, it is because artm read the
 exit status out of band. There is no screen-scraping and no heuristic anywhere
 in the tree.
 
-Linux, Rust, 15 crates, 1,315 tests.
+Linux, Rust, 15 crates, 1,316 tests.
 
 > **Status: it runs, you can attach to it, and it has never called a model.**
 > `artmd` serves clients, owns PTYs and streams frames; `artm` talks to it; and
@@ -131,7 +131,9 @@ things and lets no timeout decide between them: **one tap** opens a chord
 against the leader bindings and returns you to the shell when it resolves, so
 `<C-Space> n` jumps to whichever run is waiting on you; **two taps** enter the
 sticky normal mode, where `h j k l` move focus, `=` equalises, `d` detaches and
-`Q` kills the session. That one-tap prefix is ADR-0007's amendment: the ADR's
+`Q` kills the session. `<C-Space>` is the leader too, so that same `<C-Space>
+n` is what a leader binding costs in normal mode — one sequence to learn, not
+one per mode. That one-tap prefix is ADR-0007's amendment: the ADR's
 case against a prefix was about a *burst* of ten navigations, and it still
 holds, but it said nothing about the single operation that is the common case
 from a prompt.
@@ -167,7 +169,7 @@ is a `grep -c '#[test]'`.
 | Crate | What it owns | Tests |
 |---|---|---|
 | [artm-core](crates/artm-core/README.md) | Ids, geometry, the task vocabulary, slot maps | 30 |
-| [artm-config](crates/artm-config/README.md) | Layered configuration, the trust gate, the keymap | 100 |
+| [artm-config](crates/artm-config/README.md) | Layered configuration, the trust gate, the keymap | 101 |
 | [artm-grid](crates/artm-grid/README.md) | Terminal emulation, scrollback, grid deltas | 67 |
 | [artm-pty](crates/artm-pty/README.md) | Forking onto a PTY; child exit as a `pidfd` | 23 |
 | [artm-proto](crates/artm-proto/README.md) | The wire protocol, framing, negotiation | 79 |
@@ -182,7 +184,7 @@ is a `grep -c '#[test]'`.
 | [artmd](crates/artmd/README.md) | The daemon: the loop that uses all of it | 100 |
 | [artm-tests](crates/artm-tests/README.md) | Cross-crate vocabulary tests | 5 |
 
-**1,315 tests pass and none fail**, with 23 more `#[ignore]`d because they fork
+**1,316 tests pass and none fail**, with 23 more `#[ignore]`d because they fork
 a real `bash`, a real `bwrap`, or reach the real Anthropic API.
 
 Ten of `artmd`'s are **end to end over a real unix socket**, driving the real

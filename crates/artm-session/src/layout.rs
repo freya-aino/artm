@@ -329,7 +329,8 @@ impl LayoutTree {
 /// Split out of [`LayoutTree::neighbor`] because the **client** needs the same
 /// answer and has no tree: `artm`'s attach loop knows a session's panes only as
 /// the rects its last `Attached` carried, and it has to resolve a neighbour to
-/// turn `H`/`J`/`K`/`L` into a [`LayoutOp::Swap`](artm_proto::LayoutOp), which
+/// turn `H`/`J`/`K`/`L` into a `LayoutOp::Swap` — artm-proto's, named rather
+/// than linked, because this crate does not depend on it — which
 /// names two panes and no direction. Two implementations of "what is to the
 /// right of this" would be two chances to disagree with the screen.
 #[must_use]

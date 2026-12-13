@@ -148,7 +148,27 @@ The requirements, in order of what breaks if they are dropped:
     listing the same way `wants_paths` asks for a folder. A listing arriving
     mid-session is **merged**, never adopted: it carries no `cwd`, so adopting
     it would throw away every folder name the pane is drawing.
-12. **Whether a keystroke can reach an agent is a fact, never a guess** — and
+12. **A divider belongs to whoever owns the thing it divides.** `<C-w>` plus a
+    direction moves the sidebar's own boundary when the focus is in the
+    sidebar — that boundary is this client's and no other client can see it —
+    and a divider *inside the session* when the focus is in the view, because
+    that is the one the user is looking at. The session's belongs to the
+    daemon and to every client attached to it, so the client sends
+    `LayoutOp::Resize` and redraws from the reply rather than computing its
+    own rects. The sign convention is vim's, which is what the keymap spells:
+    `<C-w> +` is **taller**, `-` shorter, `>` wider, `<` narrower. The daemon's
+    rule is that a pane grows when the direction and the sign agree, so
+    "taller" leaves this client as `Down` with a positive delta; the key names
+    the change the user wants, not the edge that moves.
+13. **`H`/`J`/`K`/`L` resolve their own neighbour.** `LayoutOp::Swap` names two
+    panes and no direction, and the client has no layout tree — only the rects
+    its last `Attached` carried. It calls `artm_session::layout::neighbor_in`
+    on those, which is the *same* geometric rule `LayoutTree::neighbor` uses,
+    so the pane that moves is the one on the screen. A direction with nothing
+    beside it sends nothing and says so: a request certain to be refused is
+    worse than a sentence. Focus follows the pane rather than the position,
+    which is what vim does and what `Window::swap_panes` decided.
+14. **Whether a keystroke can reach an agent is a fact, never a guess** — and
     the fact is now short, because every agent is a child process in a pane's
     pty. A live pane takes typing; a pane whose child has exited, or one this
     client cannot see, is a refusal that names which. Nothing is inferred from

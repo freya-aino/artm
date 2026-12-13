@@ -1409,11 +1409,21 @@ impl<D: Duplex> Attachment<D> {
             "pane.resize_left" | "pane.resize_right" | "pane.resize_up" | "pane.resize_down" => {
                 if let Some(dir) = resize_dir(action) {
                     let delta = i16::try_from(count).unwrap_or(i16::MAX);
-                    if self.bench.resize_focus(dir, delta) {
-                        self.resize_view()?;
+                    // Two different dividers answer to these keys, and which
+                    // one depends on where the focus is — because that is the
+                    // one the user is looking at. In the sidebar it is the
+                    // sidebar's own boundary, which is this client's and
+                    // nobody else's. In the view it is a divider inside the
+                    // *session*, which belongs to the daemon and to every
+                    // other client attached to it.
+                    if self.bench.focus() == PaneRole::Tree {
+                        if self.bench.resize_focus(dir, delta) {
+                            self.resize_view()?;
+                        } else {
+                            self.note = "the sidebar is already as wide as it goes".to_owned();
+                        }
                     } else {
-                        self.note =
-                            "both panes are full height; only the sidebar's width moves".to_owned();
+                        self.resize_session(dir, delta)?;
                     }
                 }
             }
@@ -1426,9 +1436,9 @@ impl<D: Duplex> Attachment<D> {
             "pane.close_others" => self.close_others()?,
             "pane.zoom_toggle" => self.zoom_toggle()?,
             "pane.swap_left" | "pane.swap_right" | "pane.swap_up" | "pane.swap_down" => {
-                self.note = "swapping two panes needs a layout-tree operation artm-session does \
-                             not expose; the daemon refuses LayoutOp::Swap"
-                    .to_owned();
+                if let Some(dir) = focus_dir(&action.replace("swap", "focus")) {
+                    self.swap(dir)?;
+                }
             }
             // The *cursor*, for the same reason `pane.focus_*` moves this
             // client's focus rather than the session's: see `move_cursor`.
@@ -1710,6 +1720,59 @@ impl<D: Duplex> Attachment<D> {
         self.follow_new_pane = true;
         self.note = format!("splitting pane {pane}");
         self.client.request(&ClientMsg::SetLayout { window, op: LayoutOp::Split { pane, dir } })
+    }
+
+    /// `H`/`J`/`K`/`L`: exchange the focused pane with its neighbour.
+    ///
+    /// The daemon takes two pane ids and no direction
+    /// ([`LayoutOp::Swap`]), so the neighbour is resolved here, out of the
+    /// rects the last `Attached` carried — the same geometry the screen was
+    /// drawn from, so the pane that moves is the one the user is pointing at.
+    /// A direction with nothing beside it sends nothing: `b == a` is a refusal
+    /// at the far end, and a request certain to be refused is worse than a
+    /// sentence saying there is nothing there.
+    ///
+    /// Focus stays on the pane rather than on the position, which is
+    /// `Window::swap_panes`'s decision and the one vim makes: after `L` you are
+    /// still in the pane you were in, and it is now on the right.
+    fn swap(&mut self, dir: Dir) -> Result<()> {
+        let Some((window, pane)) = self.layout_target() else { return Ok(()) };
+        let rects: Vec<(artm_core::PaneId, artm_core::Rect)> =
+            self.panes.iter().filter(|p| p.window == window).map(|p| (p.id, p.rect)).collect();
+        match artm_session::layout::neighbor_in(&rects, pane, dir) {
+            Some(other) => {
+                let (a, b) = (pane, other);
+                self.note = format!("swapping {a} with {b}");
+                self.client.request(&ClientMsg::SetLayout { window, op: LayoutOp::Swap { a, b } })
+            }
+            None => {
+                self.note = format!("there is no pane to the {} of this one", dir_name(dir));
+                Ok(())
+            }
+        }
+    }
+
+    /// `<C-w>` plus a direction, when the focus is in the view: move a divider
+    /// inside the session.
+    ///
+    /// The sign convention is vim's, because the keymap is vim's: `<C-w> +`
+    /// (`pane.resize_up`) makes the focused pane **taller**, `-` shorter, `>`
+    /// wider and `<` narrower. The daemon's own rule is that a pane grows when
+    /// the direction and the sign agree ([`LayoutOp::Resize`]), so "taller" is
+    /// `Down` with a positive delta rather than `Up` — the key names the
+    /// change the user wants, not the edge that moves, and translating between
+    /// the two here is cheaper than a second convention on the wire.
+    fn resize_session(&mut self, dir: Dir, delta: i16) -> Result<()> {
+        let Some((window, pane)) = self.layout_target() else { return Ok(()) };
+        let n = delta.max(1);
+        let (dir, delta) = match dir {
+            Dir::Up => (Dir::Down, n),
+            Dir::Down => (Dir::Down, -n),
+            Dir::Right => (Dir::Right, n),
+            Dir::Left => (Dir::Right, -n),
+        };
+        self.client
+            .request(&ClientMsg::SetLayout { window, op: LayoutOp::Resize { pane, dir, delta } })
     }
 
     /// `S` and `V`: the agent half of a split, which is the half that exists.
@@ -4639,23 +4702,6 @@ mod tests {
         assert_eq!(zooms, vec![true, false], "on, then off: {sent:?}");
     }
 
-    /// `artmd::Daemon::set_layout` refuses `Swap` outright. Sending it anyway
-    /// would trade a sentence the client can write for a round trip that ends
-    /// in a sentence about a protocol the user did not ask about.
-    #[test]
-    fn swapping_panes_names_the_operation_the_daemon_does_not_serve() {
-        let (mut a, mut peer, _g) = plain_shell();
-        let _ = peer.received();
-        let (_exit, _b) = drive(&mut a, &[b"\x00\x00", b"H"]);
-        let sent = peer.received().expect("decode");
-        assert!(
-            !sent.iter().any(|m| matches!(m, ClientMsg::SetLayout { .. })),
-            "nothing is sent for an operation that is refused: {sent:?}"
-        );
-        let status = a.status_line();
-        assert!(status.contains("Swap"), "the operation must be named: {status}");
-    }
-
     /// `S` cannot do what it says: `SpawnHarness` names a session and the
     /// daemon allocates the pane. It does the half that exists and says which
     /// half did not happen — a split performed first would leave an empty
@@ -4696,5 +4742,95 @@ mod tests {
             "the session's own focus is not this client's to move: {sent:?}"
         );
         assert_ne!(a.workbench().view_pane(), before, "but the cursor moved");
+    }
+
+    /// `L` exchanges the focused pane with the one on its right, and the
+    /// client resolves *which* that is: the daemon's `Swap` names two panes
+    /// and no direction. The rule is artm-session's own, called on the rects
+    /// the snapshot carried, so the pane that moves is the one on the screen.
+    #[test]
+    fn a_swap_names_the_neighbour_the_screen_shows() {
+        let left = artm_proto::PaneSummary { rect: Rect::new(0, 0, 30, 39), ..pane(0, None) };
+        let right = artm_proto::PaneSummary {
+            id: pane_id(1),
+            rect: Rect::new(30, 0, 30, 39),
+            ..pane(1, None)
+        };
+        let g = grid_with("two panes", Size::new(30, 39));
+        let (mut a, mut peer) = attached(vec![left, right], &[(pane_id(0), &g)]);
+        let _ = peer.received();
+
+        let (_exit, _b) = drive(&mut a, &[b"\x00\x00", b"L"]);
+        let op = peer
+            .received()
+            .expect("decode")
+            .iter()
+            .find_map(|m| match m {
+                ClientMsg::SetLayout { op: LayoutOp::Swap { a, b }, .. } => Some((*a, *b)),
+                _ => None,
+            })
+            .expect("a swap must reach the daemon");
+        assert_eq!(op, (pane_id(0), pane_id(1)), "the focused pane and the one beside it");
+    }
+
+    /// And a direction with nothing beside it sends nothing rather than a
+    /// request the daemon is certain to refuse.
+    #[test]
+    fn a_swap_with_no_neighbour_says_so_and_sends_nothing() {
+        let (mut a, mut peer, _g) = plain_shell();
+        let _ = peer.received();
+        let (_exit, _b) = drive(&mut a, &[b"\x00\x00", b"L"]);
+        assert!(
+            !peer
+                .received()
+                .expect("decode")
+                .iter()
+                .any(|m| matches!(m, ClientMsg::SetLayout { .. })),
+            "one pane has no neighbour to swap with"
+        );
+        assert!(a.status_line().contains("no pane to the right"), "{}", a.status_line());
+    }
+
+    /// `<C-w> +` means *taller* — vim's spelling, which the keymap copies —
+    /// and the daemon's rule is that a pane grows when the direction and the
+    /// sign agree. So "taller" goes out as `Down` with a positive delta, not
+    /// as `Up`. Get this backwards and every `+` shrinks the pane.
+    #[test]
+    fn a_resize_in_the_view_moves_the_sessions_divider_in_vims_sense() {
+        let g = grid_with("$ ", Size::new(60, 39));
+        let (mut a, mut peer) = attached(vec![pane(0, None), pane(1, None)], &[(pane_id(0), &g)]);
+        let _ = peer.received();
+        // Into normal mode, focus the view, then `<C-w> +`.
+        let (_exit, _b) = drive(&mut a, &[b"\x00\x00", b"l", b"\x17", b"+"]);
+        let op = peer
+            .received()
+            .expect("decode")
+            .iter()
+            .find_map(|m| match m {
+                ClientMsg::SetLayout { op: LayoutOp::Resize { pane, dir, delta }, .. } => {
+                    Some((*pane, *dir, *delta))
+                }
+                _ => None,
+            })
+            .expect("a resize must reach the daemon");
+        assert_eq!(op.1, Dir::Down, "taller is `Down` plus a positive delta");
+        assert!(op.2 > 0, "and the sign is what makes it grow: {op:?}");
+    }
+
+    /// The sidebar's own boundary is still the sidebar's: it is this client's
+    /// and nobody else's, so resizing it must not reach the daemon at all.
+    #[test]
+    fn a_resize_in_the_sidebar_stays_in_this_client() {
+        let (mut a, mut peer, _g) = plain_shell();
+        let _ = peer.received();
+        let (_exit, _b) = drive(&mut a, &[b"\x00\x00", b"h", b"\x17", b">"]);
+        assert!(
+            !peer
+                .received()
+                .expect("decode")
+                .iter()
+                .any(|m| matches!(m, ClientMsg::SetLayout { .. })),
+            "the sidebar's width is not the session's layout"
+        );
     }
 }

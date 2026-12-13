@@ -62,19 +62,19 @@ serving it means either reading a path the client may not share a filesystem
 with — artm is routinely attached over ssh — or inventing a wire format here.
 [SPEC.md](SPEC.md#artms-own-views) names the message that is missing.
 
-**Three of the layout chords, and the mode behind `r`.** The session's layout
-is the daemon's and [`attach`](src/attach.rs) now drives it (see
-[SPEC.md](SPEC.md#the-sessions-layout)), but three of the twelve bound chords
-cannot do what they say and report what is missing instead.
-`H`/`J`/`K`/`L` would be `LayoutOp::Swap`, which `artmd::Daemon::set_layout`
-refuses along with `Resize` and `Equalize`: artm-session exposes no way to
-exchange two panes in a layout tree. `S`/`V` mean *split, then start an agent in
-the new pane*, and `ClientMsg::SpawnHarness` names a session rather than a pane
-— the daemon allocates one itself — so they start the agent, in a pane of its
-own, and say which half did not happen. `r` enters `mode.pane_resize` and that
-mode is deliberately empty: the only divider this client can move is the
-sidebar's, `<C-w>` plus a direction already moves it from normal mode, and the
-daemon-side resize the mode is shaped for is the one it refuses.
+**One of the layout chords, and the mode behind `r`.** The session's layout is
+the daemon's and [`attach`](src/attach.rs) now drives all of it (see
+[SPEC.md](SPEC.md#the-sessions-layout)): splits, close, close-others, zoom,
+`H`/`J`/`K`/`L` to swap with the neighbour the client resolves itself, and
+`<C-w>` plus a direction, which moves the sidebar's boundary from the sidebar
+and a divider inside the session from the view. One chord still cannot do what
+it says. `S`/`V` mean *split, then start an agent in the new pane*, and
+`ClientMsg::SpawnHarness` names a session rather than a pane — the daemon
+allocates one itself — so they start the agent, in a pane of its own, and say
+which half did not happen. `r` enters `mode.pane_resize` and that mode is
+deliberately empty: `<C-w>` plus a direction already moves every divider there
+is from normal mode, and a sticky mode for one of them would be a second way to
+do one thing.
 
 **A resize is noticed on a tick, not on a signal.** `SIGWINCH` is the obvious
 mechanism and `rustix`'s `sigaction` is `unsafe`, which this workspace forbids
@@ -149,9 +149,9 @@ mode's cursor — which is now a job in this crate rather than a gap below it,
 since `mirror::ScrollView` holds the rows a cursor would move over.
 `view.transcript` is the one that is blocked on the *protocol*, and
 [SPEC.md](SPEC.md#artms-own-views) says exactly which message would unblock it.
-The three layout chords that report themselves are blocked on the daemon
-instead: `LayoutOp::Swap` and a `SpawnHarness` that can name a pane would turn
-`H`/`J`/`K`/`L` and `S`/`V` into a few lines each here.
+`S`/`V` are what is left of the layout chords, and they are blocked below this
+crate: `SpawnHarness` names a session and the daemon allocates the pane, so
+there is no way to start a harness in a pane that already exists.
 
 The seam that would simplify this crate **now exists and is only half used**:
 `Compositor::patch` writes a caller's own cells into a rect and

@@ -320,6 +320,21 @@ impl LayoutTree {
     /// regardless of how the tree happens to be nested.
     #[must_use]
     pub fn neighbor(&self, area: Rect, pane: PaneId, dir: Dir) -> Option<PaneId> {
+        neighbor_in(&self.rects(area), pane, dir)
+    }
+}
+
+/// The pane adjacent to `pane` in `dir`, decided from rects alone.
+///
+/// Split out of [`LayoutTree::neighbor`] because the **client** needs the same
+/// answer and has no tree: `artm`'s attach loop knows a session's panes only as
+/// the rects its last `Attached` carried, and it has to resolve a neighbour to
+/// turn `H`/`J`/`K`/`L` into a [`LayoutOp::Swap`](artm_proto::LayoutOp), which
+/// names two panes and no direction. Two implementations of "what is to the
+/// right of this" would be two chances to disagree with the screen.
+#[must_use]
+pub fn neighbor_in(rects: &[(PaneId, Rect)], pane: PaneId, dir: Dir) -> Option<PaneId> {
+    {
         /// Edges as `(near, far, perp_near, perp_far)` along the axis of travel.
         fn edges(r: Rect, dir: Dir) -> (u32, u32, u32, u32) {
             let (x, y, right, bottom) = (u32::from(r.x), u32::from(r.y), r.right(), r.bottom());
@@ -329,12 +344,11 @@ impl LayoutTree {
             }
         }
 
-        let rects = self.rects(area);
         let from = rects.iter().find(|(p, _)| *p == pane).map(|(_, r)| *r)?;
         let (from_near, from_far, from_perp_near, from_perp_far) = edges(from, dir);
 
         let mut best: Option<(PaneId, u32, u32)> = None;
-        for &(p, r) in &rects {
+        for &(p, r) in rects {
             if p == pane || r.is_empty() {
                 continue;
             }
@@ -362,7 +376,9 @@ impl LayoutTree {
         }
         best.map(|(p, _, _)| p)
     }
+}
 
+impl LayoutTree {
     /// Move `delta` units of weight across the boundary on `dir`'s axis.
     ///
     /// Operates on the nearest enclosing split whose axis matches, which is what

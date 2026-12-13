@@ -56,9 +56,10 @@ pub mod spaces;
 pub mod status;
 pub mod transport;
 pub mod tree;
+pub mod views;
 pub mod workbench;
 
-pub use attach::{Attachment, Driver, Exit, Terminal, Wake};
+pub use attach::{Attachment, Driver, Exit, Overlay, Terminal, Wake};
 // artm-term's, re-exported because `Attachment::new` takes a `TermCaps` and
 // `Attachment::run` takes a `RenderBackend`: a caller cannot drive the attach
 // loop without naming both, and `NullBackend` is how one drives it in a test
@@ -75,6 +76,7 @@ pub use spaces::{Space, Spaces};
 pub use status::{Roster, RosterEntry};
 pub use transport::{Duplex, Loopback, Peer, loopback};
 pub use tree::{AgentTree, Node, Row};
+pub use views::{EVENT_LOG_CAP, EventLog};
 pub use workbench::{PaneRole, Workbench};
 
 /// What `--version` reports, and what the handshake offers as the client

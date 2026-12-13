@@ -8,7 +8,7 @@
 //! them off one poll. This module is that driver and nothing else: it owns no
 //! terminal state, no protocol knowledge and no layout arithmetic of its own.
 //!
-//! Six decisions, each of which is a thing the loop could plausibly have done
+//! Seven decisions, each of which is a thing the loop could plausibly have done
 //! differently:
 //!
 //! - **One poll, two descriptors, no threads.** [`Driver`] waits on the
@@ -45,6 +45,13 @@
 //!   keeping the *terminal* out of the model is why a settled selection leaves
 //!   its text in `Attachment::copy_request` for the pass to perform rather
 //!   than copying where the gesture finishes.
+//! - **artm's own views are overlays, and at most one is open.** The
+//!   which-key panel, the event log and the dashboard are all drawn over the
+//!   panes by [`crate::paint`], and which one is up is a single
+//!   `Option<Overlay>` rather than a flag apiece — so "both open" is not a
+//!   state this loop can be in, and no handler has to remember to close the
+//!   other. The panel itself is laid out from live state every frame and never
+//!   stored. [`crate::views`] explains why an overlay rather than a pane.
 //! - **An unimplemented action says so on the status row.** The default keymap
 //!   binds well over a hundred chords and this loop serves a dozen of them. The
 //!   rest report their own name rather than doing nothing, because a key that
@@ -119,6 +126,22 @@ impl Exit {
             Self::DaemonStopped => "the daemon stopped",
         }
     }
+}
+
+/// Which of artm's own views is drawn over the panes.
+///
+/// One value rather than a flag each, which is the whole mechanism behind
+/// "two overlays are never both open": see [`Attachment::overlay`]. It names
+/// the view and carries nothing — a panel is laid out from live state every
+/// frame, not stored here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Overlay {
+    /// The keymap's own bindings; see [`crate::help`].
+    WhichKey,
+    /// Recent events, newest first; see [`crate::views::EventLog`].
+    EventLog,
+    /// Run states folded from the event stream; see [`crate::views::dashboard`].
+    Dashboard,
 }
 
 /// What a [`Driver::wait`] woke up for.
@@ -425,14 +448,24 @@ pub struct Attachment<D: Duplex> {
     last_run: Option<RunId>,
     /// The chord in progress, shown so a half-typed binding is visible.
     pending: String,
-    /// Whether the which-key panel is open.
+    /// Which overlay is open, if any.
     ///
-    /// One bool, because the panel is derived from the keymap and the mode
-    /// every frame rather than built once and cached: the mode can change
-    /// under it (`<C-Space>` from inside the panel is still the mode switch),
-    /// and a cached panel would go on describing the mode you left. See
-    /// [`crate::help`].
-    help: bool,
+    /// **One field, because two overlays must never both be up.** The
+    /// which-key panel used to be a `bool` of its own; a second bool per view
+    /// would have made "both open" a representable state that every handler
+    /// had to remember not to reach, and the painter draws exactly one panel
+    /// per frame, so the second one would simply have been invisible rather
+    /// than wrong-looking. An `Option` makes the exclusion structural: opening
+    /// one is an assignment, which closes whatever was there.
+    ///
+    /// It holds *which*, never the panel itself. Every panel is rebuilt from
+    /// current state each frame — the keymap and the mode for which-key, the
+    /// ring for the log, the roster for the dashboard — because a cached panel
+    /// would go on describing the mode you left and a cached log would stop at
+    /// the event you opened it on. See [`Self::panel`].
+    overlay: Option<Overlay>,
+    /// The recent events this client kept, for `view.event_log`.
+    events: crate::views::EventLog,
     /// The last thing worth saying on the status row.
     note: String,
     /// What `ui.mouse` says the mouse is for. See [`Attachment::follow_modes`].
@@ -498,7 +531,8 @@ impl<D: Duplex> Attachment<D> {
             cursor_chosen: false,
             last_run: None,
             pending: String::new(),
-            help: false,
+            overlay: None,
+            events: crate::views::EventLog::new(),
             note: String::new(),
             mouse: loaded.config.ui.mouse,
             selection: None,
@@ -569,6 +603,10 @@ impl<D: Duplex> Attachment<D> {
     /// events keep it current from then on.
     pub fn set_spaces(&mut self, list: &[artm_proto::SessionSummary]) {
         self.spaces.adopt(list);
+        // A session that existed before this client attached has no
+        // `SessionCreated` in the stream, so the event log would report its
+        // closure by id. See `EventLog::seed_names`.
+        self.events.seed_names(list);
         if let Some(session) = self.session {
             self.spaces.set_current(session);
         }
@@ -800,7 +838,14 @@ impl<D: Duplex> Attachment<D> {
                 self.needs_paint = true;
             }
             DaemonMsg::Events(events) => {
-                self.roster.apply_all(events);
+                // One at a time rather than `Roster::apply_all`, because the
+                // log's line for an event must name the state *that* event
+                // produced: fold a batch first and every line in it would
+                // report the state the last one left.
+                for ev in events {
+                    self.roster.apply(ev);
+                    self.events.absorb(ev, &self.roster);
+                }
                 self.spaces.apply_all(events);
                 // A project or an agent that turned up while attached is
                 // missing the facts only a listing carries — the folder, the
@@ -1025,10 +1070,10 @@ impl<D: Duplex> Attachment<D> {
         // the panel and choosing from it, and closing it on the first key of
         // the chord it is explaining would hide the menu exactly when it is
         // being used. A focus report is not input at all.
-        if self.help
+        if self.overlay.is_some()
             && !matches!(d, Dispatch::Focus(_) | Dispatch::Action { .. } | Dispatch::Pending(_))
         {
-            self.help = false;
+            self.overlay = None;
             self.needs_paint = true;
         }
         match d {
@@ -1245,10 +1290,12 @@ impl<D: Duplex> Attachment<D> {
     fn action(&mut self, action: &str, count: u32) -> Result<()> {
         self.pending.clear();
         self.needs_paint = true;
-        // Every action closes the panel; `view.which_key` is the one that then
-        // reopens it, which is what makes the binding a toggle rather than a
-        // key that redraws what is already there.
-        let was_open = std::mem::take(&mut self.help);
+        // Every action closes whatever overlay is up; the three `view.*`
+        // actions are the ones that then open their own, which is what makes
+        // each binding a toggle rather than a key that redraws what is already
+        // there — and what makes `<leader> e` with the dashboard up a switch
+        // rather than two panels.
+        let was_open = self.overlay.take();
         let area = Workbench::split_status(self.screen).map(|(a, _)| a).ok();
         match action {
             "client.detach" => {
@@ -1322,10 +1369,9 @@ impl<D: Duplex> Attachment<D> {
             "copy.yank" => self.yank(),
             "run.interrupt" => self.control(RunAction::Interrupt)?,
             "run.kill" => self.control(RunAction::Kill)?,
-            "view.which_key" => {
-                self.help = !was_open;
-                self.note.clear();
-            }
+            "view.which_key" => self.toggle_overlay(was_open, Overlay::WhichKey),
+            "view.event_log" => self.toggle_overlay(was_open, Overlay::EventLog),
+            "view.dashboard" => self.toggle_overlay(was_open, Overlay::Dashboard),
             other => self.note = format!("{other} is not wired into the attach loop yet"),
         }
         Ok(())
@@ -1562,7 +1608,7 @@ impl<D: Duplex> Attachment<D> {
             return Ok(());
         }
         self.needs_paint = false;
-        let panel = self.help.then(|| self.panel()).flatten();
+        let panel = self.panel();
         self.painter.set_panel(panel);
         let status = self.status_line();
         let cursor = self.cursor();
@@ -1579,21 +1625,51 @@ impl<D: Duplex> Attachment<D> {
         Ok(())
     }
 
-    /// The which-key panel as this frame should draw it.
+    /// Open `what`, unless it was what was already open.
     ///
-    /// Rebuilt per frame from the router's own keymap and mode, so the panel
-    /// and the keys it describes cannot disagree: there is no copy of the
-    /// bindings anywhere in this loop. `None` when the terminal is too small
-    /// to hold one, which the panel decides rather than this loop.
+    /// `was` is the overlay this action closed on its way in, so pressing a
+    /// view's own binding twice closes it and pressing another view's opens
+    /// that one instead.
+    fn toggle_overlay(&mut self, was: Option<Overlay>, what: Overlay) {
+        self.overlay = (was != Some(what)).then_some(what);
+        self.note.clear();
+    }
+
+    /// The overlay as this frame should draw it.
+    ///
+    /// Rebuilt per frame from whatever the open view is a view *of* — the
+    /// router's own keymap and mode, the event ring, the roster — so a panel
+    /// and the thing it describes cannot disagree: there is no second copy of
+    /// the bindings or of the events anywhere in this loop. `None` when
+    /// nothing is open, or when the terminal is too small to hold a box, which
+    /// each panel decides rather than this loop.
     fn panel(&self) -> Option<crate::help::Panel> {
         let (area, _) = Workbench::split_status(self.screen).ok()?;
-        crate::help::Panel::for_mode(self.router.keymap(), self.router.mode(), area)
+        match self.overlay? {
+            Overlay::WhichKey => {
+                crate::help::Panel::for_mode(self.router.keymap(), self.router.mode(), area)
+            }
+            Overlay::EventLog => self.events.panel(area),
+            Overlay::Dashboard => crate::views::dashboard(&self.roster, area),
+        }
+    }
+
+    /// Which overlay is open, for a test and for a caller that wants to know.
+    #[must_use]
+    pub const fn overlay(&self) -> Option<Overlay> {
+        self.overlay
     }
 
     /// Whether the which-key panel is open, for a test and for a status row.
     #[must_use]
     pub const fn help_is_open(&self) -> bool {
-        self.help
+        matches!(self.overlay, Some(Overlay::WhichKey))
+    }
+
+    /// The events this client has kept, for a test.
+    #[must_use]
+    pub const fn event_log(&self) -> &crate::views::EventLog {
+        &self.events
     }
 
     /// Where the terminal's cursor goes.
@@ -3498,6 +3574,121 @@ mod tests {
         let _ = a.step(&mut driver, &mut backend).expect("step");
         assert!(a.help_is_open(), "the leader alone is not an answer, so the menu stays");
         assert!(a.router.in_oneshot(), "and the chord it opened is waiting for the next key");
+    }
+
+    // ------------------------------------------------ the event log and the dashboard
+
+    /// `<leader> e`, which used to report its own name. The events are the
+    /// ones the client folded on the way past, described by `dash`'s own
+    /// function, so this asserts the whole path: a daemon message, the ring,
+    /// the panel and the composed screen.
+    #[test]
+    fn leader_e_draws_the_events_this_client_kept() {
+        let (mut a, mut p, _g) = plain_shell();
+        let run = RunId::from_parts(7, 1);
+        p.say(&DaemonMsg::Events(waiting_events(1, run, pane_id(0)))).expect("say");
+        let mut backend = NullBackend::new(SCREEN);
+        // One step does both: `step` absorbs the socket before it reads the
+        // terminal. A step with an exhausted script in between would read zero
+        // bytes, which is a terminal that went away, and the loop would detach
+        // before the key was ever pressed.
+        let mut driver = Scripted::new(&[b"\x00e"]);
+        let _ = a.step(&mut driver, &mut backend).expect("step");
+        assert_eq!(a.event_log().len(), 2, "both events were kept");
+        assert_eq!(a.overlay(), Some(Overlay::EventLog));
+        // A pass paints before it reads, so the frame carrying the panel is
+        // the next one.
+        let _ = a.step(&mut Scripted::empty(), &mut backend).expect("step");
+        let screen: String = (0..SCREEN.rows).map(|r| a.painter().row_text(r)).collect();
+        assert!(screen.contains("events ·"), "the view is on the screen: {screen}");
+        assert!(
+            screen.contains("working → awaiting_input"),
+            "and the newest event is in it: {screen}"
+        );
+        assert!(
+            !a.status_line().contains("view.event_log"),
+            "the note that stood in for this is gone: {}",
+            a.status_line()
+        );
+    }
+
+    /// `<leader> d`: the same run state `artm dash` prints, on a screen.
+    #[test]
+    fn leader_d_draws_the_run_states_the_stream_folded() {
+        let (mut a, mut p, _g) = plain_shell();
+        let run = RunId::from_parts(7, 1);
+        p.say(&DaemonMsg::Events(waiting_events(1, run, pane_id(0)))).expect("say");
+        let mut backend = NullBackend::new(SCREEN);
+        let mut driver = Scripted::new(&[b"\x00d"]);
+        let _ = a.step(&mut driver, &mut backend).expect("step");
+        assert_eq!(a.overlay(), Some(Overlay::Dashboard));
+        let _ = a.step(&mut Scripted::empty(), &mut backend).expect("step");
+        let screen: String = (0..SCREEN.rows).map(|r| a.painter().row_text(r)).collect();
+        assert!(screen.contains("dashboard"), "{screen}");
+        assert!(screen.contains("awaiting_input"), "the state is named: {screen}");
+        assert!(screen.contains("fix"), "and so is the run: {screen}");
+        assert!(
+            !a.status_line().contains("view.dashboard"),
+            "the note that stood in for this is gone: {}",
+            a.status_line()
+        );
+    }
+
+    /// The structural half of the overlay rule, driven rather than reasoned
+    /// about: opening one view closes the other, because there is one field.
+    #[test]
+    fn two_overlays_are_never_open_at_once() {
+        let (mut a, _p, _g) = plain_shell();
+        let mut backend = NullBackend::new(SCREEN);
+        for (keys, expect) in [
+            (&b"\x00?"[..], Some(Overlay::WhichKey)),
+            (&b"\x00e"[..], Some(Overlay::EventLog)),
+            (&b"\x00d"[..], Some(Overlay::Dashboard)),
+            (&b"\x00d"[..], None),
+            (&b"\x00e"[..], Some(Overlay::EventLog)),
+            (&b"\x00?"[..], Some(Overlay::WhichKey)),
+        ] {
+            let mut driver = Scripted::new(&[keys]);
+            let _ = a.step(&mut driver, &mut backend).expect("step");
+            assert_eq!(a.overlay(), expect, "after {keys:?}");
+        }
+    }
+
+    /// Dismissal is the which-key panel's rule, and it is one rule because
+    /// there is one field: the next keystroke closes whichever view is up and
+    /// still does its job.
+    #[test]
+    fn the_next_keystroke_closes_a_view_too() {
+        let (mut a, mut p, _g) = plain_shell();
+        let mut backend = NullBackend::new(SCREEN);
+        let mut driver = Scripted::new(&[b"\x00e"]);
+        let _ = a.step(&mut driver, &mut backend).expect("step");
+        assert_eq!(a.overlay(), Some(Overlay::EventLog));
+        let _ = p.received().expect("drain what attaching sent");
+
+        let mut driver = Scripted::new(&[b"x"]);
+        let _ = a.step(&mut driver, &mut backend).expect("step");
+        assert_eq!(a.overlay(), None, "typing closed it");
+        assert!(
+            p.received()
+                .expect("the peer must read")
+                .iter()
+                .any(|m| matches!(m, ClientMsg::Input { .. })),
+            "the keystroke that closed it still reached the pane"
+        );
+    }
+
+    /// `<leader> t` is still a promise. It stays a named note rather than an
+    /// empty box, because no protocol message carries a transcript: see
+    /// `SPEC.md`.
+    #[test]
+    fn the_transcript_view_still_names_itself_because_nothing_carries_one() {
+        let (mut a, _p, _g) = plain_shell();
+        let mut backend = NullBackend::new(SCREEN);
+        let mut driver = Scripted::new(&[b"\x00t"]);
+        let _ = a.step(&mut driver, &mut backend).expect("step");
+        assert_eq!(a.overlay(), None, "nothing is drawn for it");
+        assert!(a.status_line().contains("view.transcript"), "{}", a.status_line());
     }
 
     /// A terminal too small for a box is left alone rather than drawn into,

@@ -471,6 +471,76 @@ appears on its own while a chord is half-typed — is configured and not wired.
 `Panel::place` takes an arbitrary prefix for exactly that reason, so it is a
 wiring rather than a rewrite.
 
+## artm's own views
+
+`<leader> e` draws the recent events and `<leader> d` draws the dashboard.
+Both bindings are artm-config's, both have been in `DEFAULT_BINDINGS` since the
+first commit, and both reported their own name on the status row until
+`src/views.rs` existed. Requirements:
+
+- **The event log is bounded, and says what it dropped.** A client that kept
+  every event a daemon ever sent would grow for as long as the attachment
+  lasts, which is the working day. The ring holds `views::EVENT_LOG_CAP`
+  events — a constant with the reasoning on it, not a literal — and the panel's
+  title reports how many fell off the end, for the same reason the roster
+  reports that events were dropped on the wire. The unbounded answer is
+  `artm dash`, which prints to a pipe, where a log belongs.
+- **The lines are `dash`'s lines.** `dash::describe` turns one event into one
+  sentence and both the verb and this view call it, so a line on the screen and
+  a line in `artm dash | grep` cannot disagree about what happened. Newest
+  first, because the reason to open a log is the thing that just happened. An
+  event `dash` has nothing to say about — a metrics sample, a pane title —
+  adds no line.
+- **The dashboard is the roster.** Run state folded from the event stream is
+  `crate::status::Roster`, which is what `dash` folds into and what the status
+  row counts; the dashboard draws the same fold, so there is no second opinion
+  about what a glyph means or what counts as waiting. A lagged roster warns
+  *above* its own counts, because every number under it is understated.
+- **Both are overlays over the panes, not a pane of their own.** The view pane
+  is mirrored: its size is the size this client sent the daemon, and the daemon
+  reflowed the whole session to it. A pane that stopped showing the mirror
+  while a view was up would either hold that geometry for content that does not
+  need it or renegotiate the session's geometry to open a log. An overlay costs
+  the pane underneath for as long as it is up and nothing else, and it is not a
+  second place the cursor can be — see *one cursor, one answer*.
+- **At most one overlay is open, structurally.** The which-key panel, the event
+  log and the dashboard share one `Option<Overlay>` in the attach loop. Two
+  bools would have made "both open" representable and left every handler to
+  remember not to reach it, while the painter draws one panel per frame — so
+  the second would have been invisible rather than visibly wrong. Opening one
+  is an assignment, which closes whatever was there; pressing a view's own
+  binding again closes it.
+- **The dismissal rule is which-key's, unchanged.** The next keystroke closes
+  whichever view is up and still does its job, an action closes it on its way
+  in so the binding is a toggle, and a half-typed chord leaves it up. One rule
+  because there is one field.
+- **No panel is cached.** Each is laid out from live state every frame — the
+  keymap and the mode, the ring, the roster — so a log does not stop at the
+  event it was opened on and a panel does not go on describing the mode you
+  left.
+- **A terminal too small for a box gets no box**, which is `help`'s answer for
+  `help`'s reason: the panel must never cover the status row, and a view drawn
+  over the one line that says where you are is worse than no view.
+
+**`<leader> t` is still a promise, and this is exactly what is missing.** The
+transcript of a run is `conversation.jsonl` in that run's directory on the
+*daemon's* host — written by `artm-agent` as the conversation grows, per
+[ADR-0040](../../SPEC.md#adr-0040--a-run-is-recoverable-and-the-transcript-is-what-makes-it-so)
+— and **no protocol message carries a line of it**. `artm-proto` has no
+transcript request and no transcript event; `RunEvent` carries state
+transitions, durations and metrics, and `AgentSummary` carries what a listing
+needs. So a transcript view would have to either read a path the client may not
+share a filesystem with (artm is routinely attached over ssh, which is the case
+the whole daemon exists for) or invent a wire format here, where the client
+cannot specify one. What is needed is one request and one reply — a
+`ClientMsg` naming a run and a line range, and a `DaemonMsg` carrying those
+lines with the run's id and the range actually served, so a view can page
+through a conversation it does not hold — plus the daemon side that reads the
+file under the same ownership rules `artmd` applies to a run's directory. Until
+that exists `view.transcript` names itself on the status row, which is the
+honest answer, and the alternative — an empty box titled "transcript" — would
+be a view that looks built.
+
 ## CLI surface
 
 These verbs are already referred to by doc comments and tests elsewhere in the

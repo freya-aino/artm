@@ -487,6 +487,21 @@ Requirements on the keymap itself:
 - A binding that is a **prefix** of another is reported as ambiguous, and both
   must remain reachable. Partial chords are recognised so input waits for more
   rather than firing early.
+- **Every mode a binding can enter must have a binding that leaves it.** A mode
+  other than insert swallows every key it has no binding for, and the mode
+  switch is only the mode switch *in* insert mode, so a mode with no `mode.*`
+  binding out of it cannot be left from the keyboard at all — the user's only
+  recourse is to kill the client. The default keymap shipped with five of them
+  (`command`, `pane-resize` and the three visual modes); copy mode was the one
+  that had its `<Esc>` from the start. `<Esc>` now leaves every mode, going one
+  step back the way vim does — visual to copy, copy to insert — and `q` leaves
+  outright. `Keymap::is_escapable` is the invariant,
+  `every_mode_a_binding_can_enter_can_also_be_left` holds the defaults to it,
+  and `KeyProblem::StrandedMode` reports a **user** keymap that unbinds its own
+  way out. A binding that re-enters the mode it is already in does not count as
+  a way out. The client keeps a floor under all of this —
+  [`artm/SPEC.md`](../artm/SPEC.md#the-keys-on-screen) — because a config can
+  always unbind what a default provides.
 - Actions are validated against a **namespace list**; an unknown action in a
   user binding fails the load. Every default action must be in a known
   namespace.

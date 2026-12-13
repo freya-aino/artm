@@ -393,6 +393,69 @@ select, release to copy. Requirements, in the order they bite:
 mode, which is the only place the default keymap puts it. Copy mode **proper**
 — a keyboard way to make a selection, with motions — needs scrollback and is
 not here.
+
+## The keys, on screen
+
+`<leader> ?` draws the keymap. The binding is
+[artm-config's](../artm-config/src/keymap.rs), it has been in
+`DEFAULT_BINDINGS` since the first commit, and the default keymap's own comment
+promises that the agentic bindings sit under `<leader>` "where they are
+discoverable via which-key". `src/help.rs` is that panel. Requirements:
+
+- **The rows are the keymap's, not a written-down list.** Every row comes out
+  of `Keymap::iter`, so a binding added in a user's `keymap.toml` appears, an
+  unbound one disappears, and a **rebound leader moves the whole menu**. A
+  help text maintained by hand would be a second source of truth, and this
+  project has already found what those are worth.
+- **A binding describes itself.** `desc` when the binding carries one,
+  otherwise the action name with its punctuation turned into spaces —
+  `agent.focus_next_awaiting` reads as "agent focus next awaiting". A table of
+  prose per action is the thing that goes stale the first time somebody adds
+  an action, and a row that says nothing is worse than a row that says the
+  action's name.
+- **Insert mode shows the menu a one-shot chord would reach.** `<C-Space> ?`
+  at a shell prompt fires the action with the mode still `Insert`, and insert
+  mode binds nothing by design, so the panel shows **normal mode's** leader
+  menu rather than an empty box. A mode with bindings of its own and no leader
+  menu — copy mode — shows what it binds.
+- **It clips and says so; it does not scroll.** A panel with a cursor is a
+  mode, and that mode's keys would be the ones the panel exists to explain.
+  What does not fit is counted on the footer, which also names `artm keys
+  list` for the whole keymap in every mode.
+- **A terminal too small for a box gets no box.** The panel covers the
+  sidebar's cursor and must never cover the status row, which are the two
+  things on screen that say where you are. The smallest layout the workbench
+  draws at all (`MIN_COLS`×`MIN_ROWS`) still gets a panel, by giving up the
+  box's margin rather than its content.
+- **The next keystroke closes it, and still does its job**, so the panel costs
+  nothing to dismiss; `<leader> ?` again closes it, so the binding is a
+  toggle; and a **half-typed chord leaves it up**, because pressing the leader
+  with the panel open is somebody choosing from the panel. While it is up the
+  terminal's cursor is hidden: a cursor under the panel is a cursor in a pane
+  the user cannot see.
+- **The panel is state the loop owns and the painter is handed.**
+  `Painter::set_panel` takes one per frame, rebuilt from the router's own
+  keymap and mode, so there is no second copy of the bindings and nothing to
+  keep in step.
+
+**No mode is a one-way door, and the mode switch is the floor.** Outside insert
+mode every unbound key is swallowed, so a mode with nothing bound to leave it
+could only be left by killing the client — which is what `:` did, because
+command mode has no line editor and had no `<Esc>` either. The keymap's half is
+[artm-config's invariant](../artm-config/SPEC.md#adr-0007--modal-not-prefix-bound);
+the client's half is two things. `InputRouter` treats `keymap.mode_switch` as
+"return to insert" in any mode where that key is bound to nothing and starts no
+chord — so a user who unbinds `<Esc>` is still not stranded, while normal mode,
+where the same key is the leader, keeps its chord. And a mode this client has
+nothing behind says so on the status row and names the key that undoes it, for
+the same reason an unimplemented action names itself: `COMMAND` and silence is
+indistinguishable from a client that has stopped responding.
+
+The **delay-driven** half of which-key — `keymap.which_key_delay`, a panel that
+appears on its own while a chord is half-typed — is configured and not wired.
+`Panel::place` takes an arbitrary prefix for exactly that reason, so it is a
+wiring rather than a rewrite.
+
 ## CLI surface
 
 These verbs are already referred to by doc comments and tests elsewhere in the

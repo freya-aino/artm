@@ -57,6 +57,8 @@ use artm_core::{Dir, Error, Pos, Result, RunId, SessionId, Size};
 use artm_proto::{ClientMsg, DaemonMsg, PaneSummary, RunAction, SessionSnapshot};
 use artm_term::{RenderBackend, TermCaps};
 
+use artm_config::Mode;
+
 use crate::client::Client;
 use crate::keys::{Dispatch, InputRouter};
 use crate::mirror::Mirror;
@@ -423,6 +425,14 @@ pub struct Attachment<D: Duplex> {
     last_run: Option<RunId>,
     /// The chord in progress, shown so a half-typed binding is visible.
     pending: String,
+    /// Whether the which-key panel is open.
+    ///
+    /// One bool, because the panel is derived from the keymap and the mode
+    /// every frame rather than built once and cached: the mode can change
+    /// under it (`<C-Space>` from inside the panel is still the mode switch),
+    /// and a cached panel would go on describing the mode you left. See
+    /// [`crate::help`].
+    help: bool,
     /// The last thing worth saying on the status row.
     note: String,
     /// What `ui.mouse` says the mouse is for. See [`Attachment::follow_modes`].
@@ -488,6 +498,7 @@ impl<D: Duplex> Attachment<D> {
             cursor_chosen: false,
             last_run: None,
             pending: String::new(),
+            help: false,
             note: String::new(),
             mouse: loaded.config.ui.mouse,
             selection: None,
@@ -989,6 +1000,25 @@ impl<D: Duplex> Attachment<D> {
 
     /// One routed input event.
     fn dispatch(&mut self, d: Dispatch) -> Result<()> {
+        // The which-key panel is dismissed by the next thing you do, and the
+        // key that dismissed it still does whatever it does. That is the
+        // cheaper of the two rules: a panel that swallowed one keystroke would
+        // make `<leader> ?` cost a key to close, and a panel closed only by a
+        // dedicated key would be a mode.
+        //
+        // Three things are not "the next thing you did". An action closes it
+        // in [`Self::action`] instead, which is what lets `<leader> ?` toggle
+        // rather than close-and-reopen. A **half-typed chord** leaves it up:
+        // pressing the leader again with the panel open is somebody reading
+        // the panel and choosing from it, and closing it on the first key of
+        // the chord it is explaining would hide the menu exactly when it is
+        // being used. A focus report is not input at all.
+        if self.help
+            && !matches!(d, Dispatch::Focus(_) | Dispatch::Action { .. } | Dispatch::Pending(_))
+        {
+            self.help = false;
+            self.needs_paint = true;
+        }
         match d {
             Dispatch::ToPane(bytes) => self.forward_to_pane(bytes)?,
             Dispatch::Paste(content) => {
@@ -999,9 +1029,9 @@ impl<D: Duplex> Attachment<D> {
                 self.forward_to_pane(artm_term::bracketed_paste(&text))?;
             }
             Dispatch::Action { action, count } => self.action(&action, count)?,
-            Dispatch::ModeChanged(_) => {
+            Dispatch::ModeChanged(mode) => {
                 self.pending.clear();
-                self.note.clear();
+                self.note = unserved_mode(mode).unwrap_or_default();
                 self.needs_paint = true;
             }
             Dispatch::Pending(chord) => {
@@ -1203,6 +1233,10 @@ impl<D: Duplex> Attachment<D> {
     fn action(&mut self, action: &str, count: u32) -> Result<()> {
         self.pending.clear();
         self.needs_paint = true;
+        // Every action closes the panel; `view.which_key` is the one that then
+        // reopens it, which is what makes the binding a toggle rather than a
+        // key that redraws what is already there.
+        let was_open = std::mem::take(&mut self.help);
         let area = Workbench::split_status(self.screen).map(|(a, _)| a).ok();
         match action {
             "client.detach" => {
@@ -1277,8 +1311,8 @@ impl<D: Duplex> Attachment<D> {
             "run.interrupt" => self.control(RunAction::Interrupt)?,
             "run.kill" => self.control(RunAction::Kill)?,
             "view.which_key" => {
-                self.note =
-                    "which-key is not drawn yet; `artm keys list` prints the keymap".to_owned();
+                self.help = !was_open;
+                self.note.clear();
             }
             other => self.note = format!("{other} is not wired into the attach loop yet"),
         }
@@ -1516,6 +1550,8 @@ impl<D: Duplex> Attachment<D> {
             return Ok(());
         }
         self.needs_paint = false;
+        let panel = self.help.then(|| self.panel()).flatten();
+        self.painter.set_panel(panel);
         let status = self.status_line();
         let cursor = self.cursor();
         let view = crate::tree::View {
@@ -1529,6 +1565,23 @@ impl<D: Duplex> Attachment<D> {
         let highlight = self.highlight();
         self.painter.paint(backend, &self.bench, &content, &status, cursor, &highlight)?;
         Ok(())
+    }
+
+    /// The which-key panel as this frame should draw it.
+    ///
+    /// Rebuilt per frame from the router's own keymap and mode, so the panel
+    /// and the keys it describes cannot disagree: there is no copy of the
+    /// bindings anywhere in this loop. `None` when the terminal is too small
+    /// to hold one, which the panel decides rather than this loop.
+    fn panel(&self) -> Option<crate::help::Panel> {
+        let (area, _) = Workbench::split_status(self.screen).ok()?;
+        crate::help::Panel::for_mode(self.router.keymap(), self.router.mode(), area)
+    }
+
+    /// Whether the which-key panel is open, for a test and for a status row.
+    #[must_use]
+    pub const fn help_is_open(&self) -> bool {
+        self.help
     }
 
     /// Where the terminal's cursor goes.
@@ -1611,6 +1664,30 @@ impl<D: Duplex> Attachment<D> {
         }
         Some(s)
     }
+}
+
+/// What to say about a mode this client has nothing behind.
+///
+/// `:` switches to command mode and command mode has no line editor, so the
+/// only visible difference used to be three letters on the status row — and
+/// `<Esc>` was bound to nothing there, which made it look like artm had
+/// stopped responding. The keymap now has a way out of every mode
+/// ([`artm_config::Keymap::is_escapable`]) and this is the other half: the row
+/// says what happened and which key undoes it, for the same reason an
+/// unimplemented *action* names itself rather than doing nothing.
+fn unserved_mode(mode: Mode) -> Option<String> {
+    let what = match mode {
+        Mode::Command => "command mode has no line editor yet",
+        Mode::Search => "search needs scrollback, which no client has yet",
+        Mode::Picker => "the picker is the sidebar; this mode draws nothing",
+        Mode::Dashboard => "the dashboard is `artm dash`; this mode draws nothing",
+        Mode::PaneResize => "resizing is `<C-w>` plus a direction in normal mode",
+        Mode::Visual | Mode::VisualLine | Mode::VisualBlock => {
+            "a keyboard selection needs scrollback; drag with the mouse instead"
+        }
+        Mode::Insert | Mode::Normal | Mode::Copy => return None,
+    };
+    Some(format!("{what} — <Esc> leaves {} mode", mode.name()))
 }
 
 /// The direction a `pane.focus_*` action means.
@@ -3183,5 +3260,163 @@ mod tests {
             Some(*runs.last().expect("three runs")),
             "a first step backwards lands on the far end rather than where forwards would"
         );
+    }
+
+    // ------------------------------------------------ modes with nothing in them
+
+    /// `:` used to be a one-way door: command mode bound nothing, every key in
+    /// it was swallowed, and the status row said `COMMAND` and no more. Both
+    /// halves of the fix are asserted here — the row says what happened, and
+    /// `<Esc>` undoes it.
+    #[test]
+    fn command_mode_says_what_it_is_and_escape_leaves_it() {
+        let (mut a, _p, _g) = plain_shell();
+        let mut backend = NullBackend::new(SCREEN);
+        // Two taps for normal mode, then `:`.
+        let mut driver = Scripted::new(&[b"\x00\x00:"]);
+        let _ = a.step(&mut driver, &mut backend).expect("step");
+        assert_eq!(a.router.mode(), artm_config::Mode::Command);
+        let status = a.status_line();
+        assert!(status.contains("COMMAND"), "{status}");
+        assert!(
+            status.contains("no line editor yet"),
+            "the row says why nothing happens: {status}"
+        );
+        assert!(status.contains("<Esc> leaves"), "and which key undoes it: {status}");
+
+        // Two, because a lone `<Esc>` waits for the decoder to rule out an
+        // escape sequence; the second resolves the first.
+        let mut driver = Scripted::new(&[b"\x1b\x1b"]);
+        let _ = a.step(&mut driver, &mut backend).expect("step");
+        assert_eq!(a.router.mode(), artm_config::Mode::Insert, "`<Esc>` got out");
+        assert!(!a.status_line().contains("no line editor"), "and the note went with it");
+    }
+
+    /// The modes that *are* served say nothing extra, so the row is not a
+    /// standing complaint about normal mode.
+    #[test]
+    fn a_mode_that_is_served_adds_no_note() {
+        let (mut a, _p, _g) = plain_shell();
+        let mut backend = NullBackend::new(SCREEN);
+        let mut driver = Scripted::new(&[b"\x00\x00"]);
+        let _ = a.step(&mut driver, &mut backend).expect("step");
+        assert_eq!(a.router.mode(), artm_config::Mode::Normal);
+        let status = a.status_line();
+        assert!(status.contains("NORMAL"), "{status}");
+        assert!(!status.contains("<Esc> leaves"), "{status}");
+    }
+
+    // ------------------------------------------------ the which-key panel
+
+    /// The binding `artm-config` has carried since the first commit, finally
+    /// drawing something. `<C-Space>` is the one-shot prefix as well as the
+    /// leader, so this is the chord a user types at a shell prompt without
+    /// leaving insert mode.
+    #[test]
+    fn leader_question_mark_draws_the_keys_over_the_panes() {
+        let (mut a, _p, _g) = plain_shell();
+        let mut backend = NullBackend::new(SCREEN);
+        let mut driver = Scripted::new(&[b"\x00?"]);
+        let _ = a.step(&mut driver, &mut backend).expect("step");
+        assert!(a.help_is_open(), "the panel is open");
+        // A pass paints before it reads, so the frame carrying the panel is
+        // the next one. The panel is state, not a one-off draw, which is
+        // exactly what makes that harmless.
+        let _ = a.step(&mut Scripted::empty(), &mut backend).expect("step");
+        let screen: String = (0..SCREEN.rows).map(|r| a.painter().row_text(r)).collect();
+        assert!(screen.contains("keys ·"), "the panel is on the screen: {screen}");
+        assert!(
+            screen.contains("agent focus next awaiting"),
+            "and it says what the keys do: {screen}"
+        );
+        assert!(
+            !a.status_line().contains("not drawn yet"),
+            "the note that stood in for this is gone: {}",
+            a.status_line()
+        );
+    }
+
+    /// And from normal mode, where it is a plain two-key chord rather than a
+    /// one-shot: `<C-Space>` is the leader *and* the mode switch, and the two
+    /// readings must not fight.
+    #[test]
+    fn the_same_chord_works_from_normal_mode() {
+        let (mut a, _p, _g) = plain_shell();
+        let mut backend = NullBackend::new(SCREEN);
+        // Two taps for the sticky mode, then the leader and the key.
+        let mut driver = Scripted::new(&[b"\x00\x00\x00?"]);
+        let _ = a.step(&mut driver, &mut backend).expect("step");
+        assert_eq!(a.router.mode(), artm_config::Mode::Normal);
+        assert!(a.help_is_open(), "the panel is open in normal mode too");
+    }
+
+    /// Dismissal, and the rule behind it: the key that closes the panel is
+    /// also the key that does the next thing.
+    #[test]
+    fn the_next_keystroke_closes_the_panel_and_still_does_its_job() {
+        let (mut a, mut p, _g) = plain_shell();
+        let mut backend = NullBackend::new(SCREEN);
+        let mut driver = Scripted::new(&[b"\x00?"]);
+        let _ = a.step(&mut driver, &mut backend).expect("step");
+        assert!(a.help_is_open());
+        let _ = p.received().expect("drain what attaching sent");
+
+        let mut driver = Scripted::new(&[b"x"]);
+        let _ = a.step(&mut driver, &mut backend).expect("step");
+        assert!(!a.help_is_open(), "typing closed it");
+        assert!(
+            p.received()
+                .expect("the peer must read")
+                .iter()
+                .any(|m| matches!(m, ClientMsg::Input { .. })),
+            "the keystroke that closed it still reached the pane"
+        );
+    }
+
+    /// Pressing it again closes it, which is what anybody will try first.
+    #[test]
+    fn the_binding_is_a_toggle() {
+        let (mut a, _p, _g) = plain_shell();
+        let mut backend = NullBackend::new(SCREEN);
+        for (n, expect) in [(1, true), (2, false), (3, true)] {
+            let mut driver = Scripted::new(&[b"\x00?"]);
+            let _ = a.step(&mut driver, &mut backend).expect("step");
+            assert_eq!(a.help_is_open(), expect, "after {n} presses");
+        }
+    }
+
+    /// Reading the panel and then choosing from it: the leader on its own
+    /// leaves the menu up, because the chord it opens is the one the panel is
+    /// explaining.
+    #[test]
+    fn a_half_typed_chord_leaves_the_panel_up() {
+        let (mut a, _p, _g) = plain_shell();
+        let mut backend = NullBackend::new(SCREEN);
+        let mut driver = Scripted::new(&[b"\x00?"]);
+        let _ = a.step(&mut driver, &mut backend).expect("step");
+        assert!(a.help_is_open());
+
+        let mut driver = Scripted::new(&[b"\x00"]);
+        let _ = a.step(&mut driver, &mut backend).expect("step");
+        assert!(a.help_is_open(), "the leader alone is not an answer, so the menu stays");
+        assert!(a.router.in_oneshot(), "and the chord it opened is waiting for the next key");
+    }
+
+    /// A terminal too small for a box is left alone rather than drawn into,
+    /// which is the same answer [`Attachment::paint`] gives for a layout that
+    /// does not fit. The flag still flips, so growing the terminal shows the
+    /// panel the user asked for.
+    #[test]
+    fn a_terminal_too_small_for_the_panel_draws_none_rather_than_a_broken_box() {
+        let (mut a, _p, _g) = plain_shell();
+        let mut backend = NullBackend::new(SCREEN);
+        let mut driver = Scripted::new(&[b"\x00?"]);
+        let _ = a.step(&mut driver, &mut backend).expect("step");
+        assert!(a.help_is_open());
+
+        a.screen = Size::new(crate::workbench::MIN_COLS, crate::workbench::MIN_ROWS);
+        assert!(a.panel().is_some(), "the smallest layout artm draws still explains itself");
+        a.screen = Size::new(20, 6);
+        assert!(a.panel().is_none(), "below the layout's own minimum there is nothing to draw on");
     }
 }

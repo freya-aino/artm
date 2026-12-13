@@ -3,9 +3,9 @@
 The artm client: the CLI, the client half of the wire protocol, and the
 terminal workbench.
 
-**Current state: every verb served, including `attach`.** Fifteen modules,
-**307 tests, all passing** — 299 unit tests and eight source-scanning safety
-tests — observed on 2026-12-12 in a run of `scripts/test.sh`. The daemon verbs
+**Current state: every verb served, including `attach`.** Sixteen modules,
+**332 tests, all passing** — 324 unit tests and eight source-scanning safety
+tests — observed on 2026-12-13 in a run of `scripts/test.sh`. The daemon verbs
 are additionally driven against the real `artmd` over a real socket by
 `crates/artmd/tests/socket.rs`, and so, now, is the attach loop: one test there
 types `echo` into a real bash through the real keymap and asserts the shell's
@@ -19,12 +19,13 @@ own echo arrives as a delta and is composed onto the screen.
 | `mirror` | An arriving `Snapshot` or `GridDelta` applied to a local `Grid` | Complete |
 | `paint` | Those grids composed into the two panes and diffed by `artm_term::Compositor` | Complete |
 | `workbench` | The layout: a sidebar, a view, a status row, focus and the lease | Complete |
-| `keys` | artm-config's keymap joined to artm-term's decoder | Complete |
+| `keys` | artm-config's keymap joined to artm-term's decoder, with the mode switch as the floor under any mode a config strands you in | Complete |
 | `status` | The roster and the status line, from `RunEvent`s | Complete |
 | `spaces` | The sessions this daemon holds, from one listing and the session events after it | Complete |
 | `tree` | The sidebar: projects, their agents and the attached project's terminals, projected from the two folds above | Complete |
 | `dash` | `artm dash`: the event stream folded into a roster and printed as lines | Complete |
 | `attach` | The loop: one poll over the terminal and the socket, and what each wake means | Complete; a dozen of the keymap's actions served |
+| `help` | The which-key panel `<leader> ?` draws: the keymap's own bindings, laid out as a box | Complete |
 | `select` | A selection in the view: anchor, head, phase, the rects to highlight and the text under them | Complete |
 | `cli::render_provider` | `artm provider check`, which the daemon answers | Complete |
 | `out` | A duplicate of fd 1, so nothing here calls `println!` | Complete |
@@ -33,15 +34,16 @@ own echo arrives as a delta and is composed onto the screen.
 ## What is missing
 
 **Most of the keymap.** `DEFAULT_BINDINGS` is 120-odd chords and
-[`attach`](src/attach.rs) serves thirteen of them: the mode switches and the
+[`attach`](src/attach.rs) serves fourteen of them: the mode switches and the
 one-shot prefix (which [`keys`](src/keys.rs) handles on its own),
 `h`/`j`/`k`/`l` focus, `=` and `<C-w>`-flavoured resize, `d` detach, `Q`
-session kill, `<leader> n`/`<leader> N` to jump to whatever is waiting, and
-`<leader> i`/`<leader> K` to interrupt or kill the selected run, and copy
-mode's `y` (`copy.yank`), which copies whatever the mouse selected. Each leader
-chord is reachable from insert mode as `<C-Space> <key>`. Everything else — copy mode and its motions, tabs, the pickers,
-splits, which-key, the transcript and event-log views — names itself on the
-status row rather than doing nothing, because a key that silently does nothing
+session kill, `<leader> n`/`<leader> N` to jump to whatever is waiting,
+`<leader> i`/`<leader> K` to interrupt or kill the selected run, `<leader> ?`
+which draws the keys themselves (see [`help`](src/help.rs)), and copy mode's
+`y` (`copy.yank`), which copies whatever the mouse selected. Each leader chord
+is reachable from insert mode as `<C-Space> <key>`. Everything else — copy mode
+and its motions, tabs, the pickers, splits, the transcript and event-log views
+— names itself on the status row rather than doing nothing, because a key that silently does nothing
 is indistinguishable from a key artm never received. Copy mode's *motions* in
 particular need scrollback, and
 [scrollback has no path to a client](../../README.md#what-is-missing).

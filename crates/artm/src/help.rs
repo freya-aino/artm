@@ -1,0 +1,452 @@
+//! The which-key panel: what `<leader> ?` puts on the screen.
+//!
+//! `artm-config` has bound `<leader> ?` to `view.which_key` since the keymap
+//! was written, and the default keymap's own doc comment promises that the
+//! agentic bindings live under `<leader>` "where they are discoverable via
+//! which-key". Nothing drew one: the action reported that it was not drawn yet
+//! and pointed at `artm keys list`, which is a different thing — it prints
+//! every binding in every mode, to a terminal you are not currently attached
+//! to, and it cannot tell you what `<leader>` is bound to *here*.
+//!
+//! This module is the panel and nothing else. It is text and arithmetic over a
+//! [`Keymap`], with no compositor, no backend and no client state in it, so the
+//! interesting cases — a leader with nothing under it, a terminal too small to
+//! hold the box, more bindings than rows — are testable without a terminal.
+//! [`crate::paint`] turns the lines into cells; [`crate::attach`] decides when
+//! one is open.
+//!
+//! Three decisions:
+//!
+//! - **The panel is the keymap's own answer, not a written-down list.** Every
+//!   row comes from [`Keymap::iter`], so a binding added in a user's
+//!   `keymap.toml` appears here, one that was unbound disappears, and a
+//!   rebound leader moves the whole menu with it. A hand-maintained help text
+//!   would be a second source of truth that drifts, which is the failure this
+//!   project keeps finding in its own documents.
+//! - **What a binding *does* is derived from its action name unless it says
+//!   otherwise.** `desc` wins when a binding carries one; otherwise
+//!   `agent.focus_next_awaiting` reads as "agent focus next awaiting". A table
+//!   of prose per action would read better and would be stale the first time
+//!   somebody adds an action without remembering it exists, and a row that
+//!   says nothing is worse than a row that says the action's name.
+//! - **It clips rather than scrolls.** A panel with its own cursor would be a
+//!   mode, and a mode needs keys, and those keys would be the ones the panel
+//!   exists to explain. What does not fit is counted and the count is on the
+//!   footer, which is honest and costs one line.
+
+use artm_config::keymap::Binding;
+use artm_config::{Chord, Key, Keymap, Mode};
+use artm_core::Rect;
+
+/// One row: the keys still to press, and what they do.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Entry {
+    /// The keys as the user must type them, which is the whole chord when the
+    /// panel is a mode's bindings and the tail when it is a prefix's menu.
+    pub keys: String,
+    pub what: String,
+}
+
+/// The widest `keys` column the panel will give up to the key names.
+///
+/// A chord longer than this is not truncated — it is the one part of a row the
+/// user has to type exactly — the *column* is what stops growing, and a longer
+/// chord pushes its own description right. Without the cap one `<C-w> <lt>`
+/// would indent every other row past it.
+const MAX_KEY_COL: usize = 12;
+
+/// The least a panel can usefully be: two border columns, a key column and a
+/// word of description across, and the box's own five rows plus one of menu
+/// down. The screen the workbench refuses below ([`crate::workbench::MIN_ROWS`])
+/// leaves exactly that, so the smallest terminal artm draws at all is also the
+/// smallest one it will explain itself on.
+const MIN_PANEL: (u16, u16) = (24, 7);
+
+/// Two spaces between a row's keys and its description, and between columns.
+const GAP: usize = 2;
+
+/// What the entries under `prefix` in `mode` are.
+///
+/// A continuation only: a chord equal to `prefix` is not a menu item, and a
+/// chord that does not start with it belongs to a different menu.
+#[must_use]
+pub fn menu(keymap: &Keymap, mode: Mode, prefix: &[Key]) -> Vec<Entry> {
+    let mut rows: Vec<Entry> = keymap
+        .iter()
+        .filter(|(m, chord, _)| {
+            *m == mode && chord.0.len() > prefix.len() && chord.0.starts_with(prefix)
+        })
+        .map(|(_, chord, binding)| Entry {
+            keys: Chord(chord.0[prefix.len()..].to_vec()).to_string(),
+            what: describe(binding),
+        })
+        .collect();
+    rows.sort_by(|a, b| order(&a.keys, &b.keys));
+    rows
+}
+
+/// Every binding of `mode`, spelled in full.
+///
+/// What the panel falls back to when the leader has nothing under it, which is
+/// every mode but normal in the default keymap.
+#[must_use]
+pub fn all_of(keymap: &Keymap, mode: Mode) -> Vec<Entry> {
+    let mut rows: Vec<Entry> = keymap
+        .iter()
+        .filter(|(m, _, _)| *m == mode)
+        .map(|(_, chord, binding)| Entry { keys: chord.to_string(), what: describe(binding) })
+        .collect();
+    rows.sort_by(|a, b| order(&a.keys, &b.keys));
+    rows
+}
+
+/// Order the rows the way a reader scans them: by the key,
+/// case-insensitively, so `n` and `N` sit together rather than a screen apart,
+/// and the lowercase one first, because that is the one somebody is looking
+/// for when they do not yet know the shifted key exists.
+fn order(a: &str, b: &str) -> std::cmp::Ordering {
+    a.to_lowercase().cmp(&b.to_lowercase()).then_with(|| b.cmp(a))
+}
+
+/// What a binding does, in words.
+///
+/// The binding's own `desc` when it has one — a user who wrote a description
+/// meant it to be read — and otherwise the action name with its punctuation
+/// turned into spaces. The namespace is kept: "run restart" and "agent spawn"
+/// say which half of artm the key reaches, and dropping it to save four
+/// columns would make `restart` ambiguous between a run and a daemon.
+#[must_use]
+pub fn describe(binding: &Binding) -> String {
+    binding
+        .desc
+        .clone()
+        .unwrap_or_else(|| binding.action.replace(['.', '_'], " ").trim().to_owned())
+}
+
+/// A laid-out panel: where it goes and what it reads.
+///
+/// The lines include the box itself, so the painter writes cells and makes no
+/// decisions. See [`Panel::place`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Panel {
+    pub rect: Rect,
+    pub lines: Vec<String>,
+}
+
+impl Panel {
+    /// The panel for `mode`, centred in `area`.
+    ///
+    /// `None` when `area` cannot hold a box worth drawing: a panel that
+    /// overflowed its area would cover the sidebar's cursor and the status row
+    /// — the two things on the screen that say where you are — to explain keys
+    /// you could no longer see the effect of.
+    ///
+    /// Which rows it shows is three cases rather than one, and insert mode is
+    /// why. The leader's bindings live in **normal** mode, and
+    /// [`crate::keys`]'s one-shot prefix resolves a chord typed at a shell
+    /// prompt against exactly those; so `<C-Space> ?` arrives here with the
+    /// mode still `Insert`, and a panel that listed insert mode's own
+    /// bindings would be an empty box — insert mode binds nothing, by design.
+    /// The order is: this mode's leader menu, else everything this mode binds,
+    /// else the leader menu that a one-shot chord from here would reach.
+    #[must_use]
+    pub fn for_mode(keymap: &Keymap, mode: Mode, area: Rect) -> Option<Self> {
+        let leader = [keymap.leader];
+        let rows = menu(keymap, mode, &leader);
+        let (title, rows) = if !rows.is_empty() {
+            (format!("keys · {} …", keymap.leader), rows)
+        } else {
+            let own = all_of(keymap, mode);
+            if own.is_empty() {
+                (format!("keys · {} …", keymap.leader), menu(keymap, Mode::Normal, &leader))
+            } else {
+                (format!("keys · {} mode", mode.name()), own)
+            }
+        };
+        Self::place(&title, &rows, area)
+    }
+
+    /// Lay `rows` out as a centred box inside `area`.
+    ///
+    /// Column-major, the way which-key panels are read: down the first column,
+    /// then the second. The number of columns is the fewest that shows every
+    /// row, capped by what the width allows, so a short menu is one tall
+    /// column rather than a wide band of mostly nothing.
+    #[must_use]
+    pub fn place(title: &str, rows: &[Entry], area: Rect) -> Option<Self> {
+        if area.w < MIN_PANEL.0 || area.h < MIN_PANEL.1 {
+            return None;
+        }
+        // The box keeps a column of the area on each side so it reads as
+        // floating over the panes rather than welded to them.
+        let max_w = usize::from(area.w.saturating_sub(2));
+        let max_h = usize::from(area.h).saturating_sub(2);
+        // The box's own rows: two borders, the title, the rule under it and the
+        // footer. What is left is menu, and never less than one row — at the
+        // smallest size [`MIN_PANEL`] admits, the box gives up its margin
+        // rather than its only row of content.
+        let body_h = max_h.saturating_sub(5).max(1);
+        let inner_max = max_w.saturating_sub(2);
+
+        let key_w = rows.iter().map(|e| e.keys.chars().count()).max().unwrap_or(1).min(MAX_KEY_COL);
+        let what_w = rows.iter().map(|e| e.what.chars().count()).max().unwrap_or(1);
+        let col_w = key_w + GAP + what_w;
+
+        let wanted = rows.len().div_ceil(body_h).max(1);
+        let fits = (inner_max + GAP) / (col_w + GAP);
+        let cols = wanted.min(fits.max(1)).max(1);
+        let body_rows = rows.len().div_ceil(cols).min(body_h).max(1);
+        let shown = (cols * body_rows).min(rows.len());
+        let hidden = rows.len() - shown;
+
+        let footer = if hidden == 0 {
+            "any key closes · `artm keys list` prints every binding".to_owned()
+        } else {
+            format!("{hidden} more · `artm keys list` prints every binding")
+        };
+
+        // The widest thing the box has to hold, so the title and the footer
+        // are never clipped by a narrow menu.
+        let inner = (cols * col_w + (cols - 1) * GAP)
+            .max(title.chars().count())
+            .max(footer.chars().count())
+            .min(inner_max)
+            .max(1);
+
+        let mut lines = Vec::with_capacity(body_rows + 4);
+        lines.push(format!("┌{}┐", "─".repeat(inner)));
+        lines.push(format!("│{}│", pad(title, inner)));
+        lines.push(format!("├{}┤", "─".repeat(inner)));
+        for r in 0..body_rows {
+            let mut text = String::new();
+            for c in 0..cols {
+                // Column-major: the index walks down a column before moving to
+                // the next, which is what makes the first column alphabetical.
+                let Some(entry) = rows.get(c * body_rows + r) else { continue };
+                if c > 0 {
+                    text.push_str(&" ".repeat(GAP));
+                }
+                let pad_to = key_w.saturating_sub(entry.keys.chars().count());
+                text.push_str(&entry.keys);
+                text.push_str(&" ".repeat(pad_to + GAP));
+                text.push_str(&entry.what);
+                // Only the trailing padding of a short description is dropped;
+                // the next column re-pads from the full width.
+                let used = text.chars().count();
+                let want = (c + 1) * col_w + c * GAP;
+                if used < want {
+                    text.push_str(&" ".repeat(want - used));
+                }
+            }
+            lines.push(format!("│{}│", pad(&text, inner)));
+        }
+        lines.push(format!("│{}│", pad(&footer, inner)));
+        lines.push(format!("└{}┘", "─".repeat(inner)));
+
+        let w = u16::try_from(inner + 2).unwrap_or(u16::MAX).min(area.w);
+        let h = u16::try_from(lines.len()).unwrap_or(u16::MAX).min(area.h);
+        let x = area.x + (area.w - w) / 2;
+        let y = area.y + (area.h - h) / 2;
+        Some(Self { rect: Rect::new(x, y, w, h), lines })
+    }
+}
+
+/// Clip or pad `s` to exactly `width` characters.
+fn pad(s: &str, width: usize) -> String {
+    let mut out: String = s.chars().take(width).collect();
+    let have = out.chars().count();
+    if have < width {
+        out.push_str(&" ".repeat(width - have));
+    }
+    out
+}
+
+/// Whether a character is part of the box this module draws, so the painter can
+/// dim the frame without being told where the frame is.
+#[must_use]
+pub const fn is_frame(c: char) -> bool {
+    matches!(c, '┌' | '┐' | '└' | '┘' | '─' | '│' | '├' | '┤')
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use artm_config::schema::{BindSpec, KeymapConfig};
+
+    fn keymap() -> Keymap {
+        Keymap::resolve(&KeymapConfig::default()).unwrap()
+    }
+
+    /// The area an 80x24 terminal leaves for the panes.
+    const AREA: Rect = Rect::new(0, 0, 80, 23);
+
+    #[test]
+    fn the_menu_is_the_leader_bindings_with_the_leader_taken_off() {
+        let km = keymap();
+        let rows = menu(&km, Mode::Normal, &[km.leader]);
+        assert!(rows.iter().any(|e| e.keys == "n" && e.what == "agent focus next awaiting"));
+        assert!(
+            rows.iter().all(|e| !e.keys.contains("C-Space")),
+            "the leader is the prefix, not part of what you still have to type: {rows:?}"
+        );
+        assert!(
+            !rows.iter().any(|e| e.keys == "h"),
+            "`h` is bound bare, not under the leader, so it is a different menu"
+        );
+    }
+
+    /// The whole reason the rows come from the keymap rather than from a list
+    /// written out here: rebinding the leader has to move the menu with it.
+    #[test]
+    fn a_rebound_leader_moves_the_whole_menu() {
+        let cfg = KeymapConfig { leader: "<C-a>".to_owned(), ..KeymapConfig::default() };
+        let km = Keymap::resolve(&cfg).unwrap();
+        let rows = menu(&km, Mode::Normal, &[km.leader]);
+        assert!(rows.iter().any(|e| e.what == "agent focus next awaiting"));
+        assert!(
+            menu(&km, Mode::Normal, &[Key::parse("<C-Space>").unwrap()]).is_empty(),
+            "nothing is under the old leader once it is not the leader"
+        );
+        let panel = Panel::for_mode(&km, Mode::Normal, AREA).unwrap();
+        assert!(
+            panel.lines[1].contains("<C-a>"),
+            "the title names the leader: {:?}",
+            panel.lines[1]
+        );
+    }
+
+    #[test]
+    fn a_binding_describes_itself_with_its_own_words_when_it_has_any() {
+        let cfg = KeymapConfig {
+            bind: vec![BindSpec {
+                keys: "<leader> z".to_owned(),
+                mode: vec!["normal".to_owned()],
+                action: "run.restart".to_owned(),
+                desc: Some("start this run again".to_owned()),
+                ..BindSpec::default()
+            }],
+            ..KeymapConfig::default()
+        };
+        let km = Keymap::resolve(&cfg).unwrap();
+        let rows = menu(&km, Mode::Normal, &[km.leader]);
+        let z = rows.iter().find(|e| e.keys == "z").expect("the bound key is in the menu");
+        assert_eq!(z.what, "start this run again");
+        let r = rows.iter().find(|e| e.keys == "r").expect("the default is still there");
+        assert_eq!(r.what, "run restart", "with no desc, the action name is the description");
+    }
+
+    /// The invariant the painter is written against: it patches a rect, and a
+    /// line shorter or longer than the rect would leave a hole in the box or
+    /// spill out of it.
+    #[test]
+    fn every_line_is_exactly_as_wide_as_the_rect() {
+        let km = keymap();
+        for cols in [24u16, 40, 60, 80, 132, 300] {
+            for rows in [7u16, 8, 12, 24, 60] {
+                let area = Rect::new(0, 0, cols, rows);
+                let panel = Panel::for_mode(&km, Mode::Normal, area).expect("fits");
+                assert!(panel.rect.w <= cols && panel.rect.h <= rows, "{cols}x{rows}: {panel:?}");
+                assert_eq!(
+                    panel.lines.len(),
+                    usize::from(panel.rect.h),
+                    "{cols}x{rows}: one line per row of the rect"
+                );
+                for line in &panel.lines {
+                    assert_eq!(
+                        line.chars().count(),
+                        usize::from(panel.rect.w),
+                        "{cols}x{rows}: {line:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_panel_is_centred_in_the_area_it_was_given() {
+        let panel = Panel::for_mode(&keymap(), Mode::Normal, Rect::new(10, 3, 100, 25)).unwrap();
+        let left = panel.rect.x - 10;
+        let right = (10 + 100) - (panel.rect.x + panel.rect.w);
+        assert!(left.abs_diff(right) <= 1, "{panel:?}");
+        let above = panel.rect.y - 3;
+        let below = (3 + 25) - (panel.rect.y + panel.rect.h);
+        assert!(above.abs_diff(below) <= 1, "{panel:?}");
+    }
+
+    #[test]
+    fn a_terminal_too_small_for_a_box_gets_none_rather_than_a_broken_one() {
+        let km = keymap();
+        assert!(Panel::for_mode(&km, Mode::Normal, Rect::new(0, 0, 23, 20)).is_none());
+        assert!(Panel::for_mode(&km, Mode::Normal, Rect::new(0, 0, 80, 6)).is_none());
+        assert!(Panel::for_mode(&km, Mode::Normal, Rect::new(0, 0, 0, 0)).is_none());
+    }
+
+    #[test]
+    fn what_does_not_fit_is_counted_rather_than_dropped_silently() {
+        let km = keymap();
+        let all = menu(&km, Mode::Normal, &[km.leader]).len();
+        let short = Panel::for_mode(&km, Mode::Normal, Rect::new(0, 0, 60, 8)).unwrap();
+        let footer = &short.lines[short.lines.len() - 2];
+        assert!(footer.contains("more"), "{footer:?}");
+        let shown = short.lines.len() - 5;
+        let hidden: usize = footer
+            .trim_start_matches('\u{2502}')
+            .split_whitespace()
+            .next()
+            .and_then(|n| n.parse().ok())
+            .expect("the count leads the footer");
+        assert_eq!(shown + hidden, all, "every row is either drawn or counted");
+
+        let roomy = Panel::for_mode(&km, Mode::Normal, Rect::new(0, 0, 120, 40)).unwrap();
+        assert!(
+            roomy.lines[roomy.lines.len() - 2].contains("any key closes"),
+            "with room for every row there is nothing to count"
+        );
+    }
+
+    /// Insert mode binds nothing — that is the point of it — so the panel a
+    /// one-shot `<C-Space> ?` opens has to be the leader menu rather than an
+    /// empty box. See [`Panel::for_mode`].
+    #[test]
+    fn insert_mode_shows_the_menu_a_one_shot_chord_would_reach() {
+        let km = keymap();
+        assert!(all_of(&km, Mode::Insert).is_empty(), "insert mode binds nothing");
+        let panel = Panel::for_mode(&km, Mode::Insert, AREA).unwrap();
+        let text = panel.lines.join("\n");
+        assert!(text.contains("agent focus next awaiting"), "{text}");
+        assert!(panel.lines[1].contains(&km.leader.to_string()));
+    }
+
+    /// Copy mode has bindings of its own and no leader menu, so it shows what
+    /// it binds. The motions are the keys somebody in copy mode needs.
+    #[test]
+    fn a_mode_with_no_leader_menu_shows_what_it_does_bind() {
+        let panel = Panel::for_mode(&keymap(), Mode::Copy, Rect::new(0, 0, 120, 40)).unwrap();
+        assert!(panel.lines[1].contains("copy mode"), "{:?}", panel.lines[1]);
+        let text = panel.lines.join("\n");
+        assert!(text.contains("copy word forward"), "{text}");
+        assert!(text.contains("search forward"), "{text}");
+    }
+
+    #[test]
+    fn rows_are_ordered_by_key_with_the_unshifted_one_first() {
+        let km = keymap();
+        let rows = menu(&km, Mode::Normal, &[km.leader]);
+        let keys: Vec<&str> = rows.iter().map(|e| e.keys.as_str()).collect();
+        let n = keys.iter().position(|k| *k == "n").unwrap();
+        assert_eq!(keys[n + 1], "N", "a key and its shifted twin sit together, lowercase first");
+    }
+
+    #[test]
+    fn the_frame_characters_are_the_ones_the_painter_dims() {
+        let panel = Panel::for_mode(&keymap(), Mode::Normal, AREA).unwrap();
+        let first = &panel.lines[0];
+        assert!(first.chars().all(is_frame), "the top row is all frame: {first:?}");
+        assert!(!is_frame('a'), "a letter is not frame");
+        assert!(
+            panel.lines[1].chars().filter(|c| is_frame(*c)).count() == 2,
+            "a body row is frame at each end and nowhere else: {:?}",
+            panel.lines[1]
+        );
+    }
+}

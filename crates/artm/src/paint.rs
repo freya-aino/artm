@@ -53,6 +53,7 @@ use artm_grid::{Cell, CursorShape, Grid};
 use artm_term::compositor::Chrome;
 use artm_term::{Compositor, RenderBackend, RenderOp, TermCaps};
 
+use crate::help::Panel;
 use crate::mirror::Mirror;
 use crate::tree::AgentTree;
 use crate::workbench::{PaneRole, Workbench};
@@ -81,6 +82,14 @@ pub struct Painter {
     /// One grid per locally composed pane. Kept across frames so a 60 Hz
     /// repaint does not allocate a terminal emulator per pane per tick.
     text: std::collections::BTreeMap<PaneRole, Grid>,
+    /// The which-key panel, drawn over everything when one is open.
+    ///
+    /// State on the painter rather than an eighth argument to [`Painter::paint`],
+    /// which is already at the number of arguments clippy stops counting as
+    /// reasonable. It is set every frame by the caller that owns the decision,
+    /// so it is a value passed in rather than a mode the painter keeps: see
+    /// [`Painter::set_panel`].
+    panel: Option<Panel>,
 }
 
 /// The style the status overlay uses.
@@ -115,12 +124,26 @@ fn sanitize(line: &str) -> String {
 impl Painter {
     #[must_use]
     pub fn new(size: Size, caps: TermCaps) -> Self {
-        Self { compositor: Compositor::new(size, caps), size, text: Default::default() }
+        Self {
+            compositor: Compositor::new(size, caps),
+            size,
+            text: Default::default(),
+            panel: None,
+        }
     }
 
     #[must_use]
     pub const fn size(&self) -> Size {
         self.size
+    }
+
+    /// What the next frame draws over the panes, if anything.
+    ///
+    /// Passed every frame rather than toggled, so the painter never holds an
+    /// opinion about whether the panel is open: the attach loop does, and a
+    /// panel that outlived its own state would be a second place to close it.
+    pub fn set_panel(&mut self, panel: Option<Panel>) {
+        self.panel = panel;
     }
 
     /// Force a full repaint.
@@ -236,6 +259,14 @@ impl Painter {
             }
         }
 
+        // Over the panes, the rules and the highlight both, because the point
+        // of the panel is that it is readable: a selection's reverse video
+        // under its rows would make half of them unreadable, and a rule drawn
+        // through it would look like a pane boundary that is not there.
+        if let Some(panel) = self.panel.as_ref() {
+            Self::draw_panel(&mut self.compositor, panel);
+        }
+
         if let Some((role, pos, shape, visible)) = cursor
             && let Some((_, rect)) = rects.iter().find(|(r, _)| *r == role)
         {
@@ -243,7 +274,9 @@ impl Painter {
                 rect.x.saturating_add(pos.col).min(self.size.cols.saturating_sub(1)),
                 rect.y.saturating_add(pos.row).min(status_row.saturating_sub(1)),
             );
-            self.compositor.set_cursor(at, shape, visible);
+            // A cursor under the panel is a cursor in a pane the user cannot
+            // see, blinking through the thing they asked to read.
+            self.compositor.set_cursor(at, shape, visible && self.panel.is_none());
         }
 
         let ops = self.compositor.diff();
@@ -254,6 +287,34 @@ impl Painter {
         backend.present(&ops)?;
         backend.end_frame()?;
         Ok(ops)
+    }
+
+    /// Write the which-key panel's cells into the frame just composed.
+    ///
+    /// Opaque: every cell of the rect is written, including the blanks, so
+    /// whatever the pane underneath was showing is covered rather than showing
+    /// through the gaps between words. The frame is dimmed rather than
+    /// coloured, and the frame is found by looking at the characters instead of
+    /// by being told where the edges are — [`crate::help`] drew the box, and a
+    /// second opinion here about which rows are border is a second thing to
+    /// keep in step with it.
+    fn draw_panel(compositor: &mut Compositor, panel: &Panel) {
+        let rect = panel.rect;
+        if rect.is_empty() {
+            return;
+        }
+        let mut cells = vec![Cell::BLANK; usize::from(rect.w) * usize::from(rect.h)];
+        for (row, line) in panel.lines.iter().take(usize::from(rect.h)).enumerate() {
+            for (col, c) in sanitize(line).chars().take(usize::from(rect.w)).enumerate() {
+                let mut cell = Cell::BLANK;
+                cell.text = artm_grid::CellText::from_char(c);
+                if crate::help::is_frame(c) {
+                    cell.fg = artm_grid::Color::indexed(8);
+                }
+                cells[row * usize::from(rect.w) + col] = cell;
+            }
+        }
+        compositor.patch(rect, &cells);
     }
 
     /// Render a locally composed pane into its own grid.
@@ -1097,5 +1158,67 @@ mod tests {
         assert_eq!(clip_into(pane, Rect::new(8, 0, 1, 1)), None, "past the right edge");
         assert_eq!(clip_into(pane, Rect::new(0, 4, 1, 1)), None, "past the bottom edge");
         assert_eq!(clip_into(pane, Rect::new(0, 0, 0, 0)), None);
+    }
+
+    /// The which-key panel reaches the screen, covers the pane under it, and
+    /// takes the cursor out of the frame while it is up.
+    #[test]
+    fn the_which_key_panel_is_drawn_over_the_panes() {
+        let bench = {
+            let mut b = Workbench::new();
+            b.bind_view(pane(1));
+            b
+        };
+        let view_size = bench.view_size(SCREEN).unwrap();
+        let mut mirror = Mirror::new();
+        mirror.ensure(pane(1), view_size);
+        let mut daemon = producer(view_size, b"");
+        // Every row full, so a hole in the panel would read as shell output.
+        for _ in 0..view_size.rows {
+            daemon.feed(b"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\r\n");
+        }
+        mirror.apply_snapshot(pane(1), &daemon.snapshot(Region::viewport(view_size))).unwrap();
+
+        let keymap =
+            artm_config::Keymap::resolve(&artm_config::schema::KeymapConfig::default()).unwrap();
+        let (area, _) = Workbench::split_status(SCREEN).unwrap();
+        let panel = crate::help::Panel::for_mode(&keymap, artm_config::Mode::Normal, area)
+            .expect("120x24 holds a panel");
+
+        let mut painter = Painter::new(SCREEN, caps());
+        let mut backend = NullBackend::with_caps(SCREEN, caps());
+        let panes = compose(&bench, &mirror, SCREEN);
+        painter.set_panel(Some(panel.clone()));
+        let cursor = Some((PaneRole::View, Pos::new(0, 0), CursorShape::Block, true));
+        let ops = painter.paint(&mut backend, &bench, &panes, "status", cursor, &[]).unwrap();
+
+        for (i, line) in panel.lines.iter().enumerate() {
+            let row = painter.row_text(panel.rect.y + u16::try_from(i).unwrap());
+            let drawn: String = row
+                .chars()
+                .skip(usize::from(panel.rect.x))
+                .take(usize::from(panel.rect.w))
+                .collect();
+            assert_eq!(drawn.trim_end(), line.trim_end(), "row {i} of the panel");
+        }
+
+        assert!(
+            ops.iter().any(|op| matches!(op, RenderOp::Cursor { visible: false, .. })),
+            "a cursor under the panel blinks through what the user asked to read: {ops:?}"
+        );
+
+        // And it goes away when nothing is open.
+        painter.set_panel(None);
+        painter.paint(&mut backend, &bench, &panes, "status", cursor, &[]).unwrap();
+        let row = painter.row_text(panel.rect.y);
+        let drawn: String =
+            row.chars().skip(usize::from(panel.rect.x)).take(usize::from(panel.rect.w)).collect();
+        // The box's own corner, not any frame character: the pane rule between
+        // the sidebar and the view crosses this row and is drawn with `│` too.
+        assert!(
+            !drawn.contains('\u{250c}'),
+            "nothing of the box survives a frame with no panel: {drawn:?}"
+        );
+        assert!(drawn.contains("xxxx"), "the pane is back under it: {drawn:?}");
     }
 }

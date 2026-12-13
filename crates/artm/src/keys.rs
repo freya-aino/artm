@@ -420,6 +420,29 @@ impl InputRouter {
         {
             self.literal_armed = true;
             return KeyOutcome::Consumed(None);
+        } else if key == self.keymap.mode_switch
+            && self.pending.is_empty()
+            && self.keymap.get(self.mode, &Chord(vec![key])).is_none()
+            && !self.keymap.is_partial(self.mode, &[key])
+        {
+            // The way out of a mode that has nothing bound to get out of it.
+            //
+            // Outside insert mode every unbound key is swallowed, so a mode
+            // with no `mode.*` binding is a one-way door and the only way back
+            // is to kill the client. The default keymap no longer has one —
+            // artm-config binds `<Esc>` and `q` out of every mode it can enter,
+            // and `Keymap::check` reports a keymap that strands you — but a
+            // user's own `keymap.toml` can still unbind those, so the mode
+            // switch is the floor rather than a convenience.
+            //
+            // The three conditions are what keep it from stealing a key that
+            // means something: in normal mode `<C-Space>` is the leader and
+            // opens a chord, which is a binding or a partial one, so this arm
+            // is never reached there. Mid-chord it is not reached either; that
+            // key resolves as unbound, clears the chord, and a second press
+            // lands here.
+            self.set_mode(Mode::Insert);
+            return KeyOutcome::Consumed(Some(Dispatch::ModeChanged(Mode::Insert)));
         }
 
         // A count prefix, in modes that have one.
@@ -1038,5 +1061,103 @@ mod tests {
         let mut r = InputRouter::from_config(&loaded);
         assert_eq!(r.mode(), Mode::Insert, "a client starts in insert mode");
         assert_eq!(only_pane(&r.feed(b"\x03")), b"\x03".to_vec());
+    }
+
+    // ------------------------------------------- no mode is a one-way door
+
+    /// The bug: `:` entered command mode, nothing in command mode was bound,
+    /// and every key there was swallowed — including `<Esc>`. The default
+    /// keymap's fix is in artm-config; this is the floor under it.
+    #[test]
+    fn escape_leaves_a_mode_with_the_default_keymap() {
+        let mut r = normal();
+        let d = r.feed(b":");
+        assert_eq!(d, vec![Dispatch::ModeChanged(Mode::Command)]);
+        // A lone `<Esc>` is held by the decoder until it can rule out an
+        // escape *sequence*, and the attach loop's chord timeout is what
+        // releases it — the same wait normal mode's `<Esc>` has always had.
+        assert_eq!(r.feed(b"\x1b"), vec![], "held while the decoder waits");
+        assert_eq!(
+            r.flush_timeout(),
+            vec![Dispatch::ModeChanged(Mode::Insert)],
+            "`<Esc>` is the way out"
+        );
+        assert_eq!(r.mode(), Mode::Insert);
+    }
+
+    /// Visual mode goes back to copy mode, the way vim does, and `q` leaves
+    /// outright — which is what copy mode already meant by `q`.
+    #[test]
+    fn escape_from_visual_goes_back_one_step_and_q_goes_all_the_way() {
+        let mut r = normal();
+        let _ = r.feed(b"[v");
+        assert_eq!(r.mode(), Mode::Visual);
+        let _ = r.feed(b"\x1b");
+        let _ = r.flush_timeout();
+        assert_eq!(r.mode(), Mode::Copy, "`<Esc>` leaves the selection, not copy mode");
+
+        let mut r = normal();
+        let _ = r.feed(b"[V");
+        assert_eq!(r.mode(), Mode::VisualLine);
+        let _ = r.feed(b"q");
+        assert_eq!(r.mode(), Mode::Insert);
+    }
+
+    /// And the floor: a user who unbinds the way out still has one, because
+    /// the mode switch leaves any mode that has nothing bound to it.
+    #[test]
+    fn the_mode_switch_leaves_a_mode_whose_own_escape_was_unbound() {
+        let cfg = artm_config::KeymapConfig {
+            unbind: vec![artm_config::schema::UnbindSpec {
+                keys: "<Esc>".to_owned(),
+                mode: vec!["command".to_owned()],
+            }],
+            ..artm_config::KeymapConfig::default()
+        };
+        let map = Keymap::resolve(&cfg).expect("resolves");
+        assert!(!map.is_escapable(Mode::Command), "the fixture must be a trap");
+
+        let mut r = InputRouter::new(map, true, true);
+        r.set_mode(Mode::Command);
+        let _ = r.feed(b"\x1b");
+        let d = r.flush_timeout();
+        assert!(
+            matches!(d.as_slice(), [Dispatch::Unbound(_)]),
+            "`<Esc>` really is bound to nothing there: {d:?}"
+        );
+        let d = r.feed(b"\x00");
+        assert_eq!(d, vec![Dispatch::ModeChanged(Mode::Insert)], "the mode switch is the floor");
+        assert_eq!(r.mode(), Mode::Insert);
+    }
+
+    /// The condition that keeps the floor from stealing a key: in normal mode
+    /// the mode switch is the leader, so it opens a chord instead.
+    #[test]
+    fn the_floor_does_not_take_the_leader_away_from_normal_mode() {
+        let mut r = normal();
+        let d = r.feed(b"\x00");
+        assert!(matches!(d.as_slice(), [Dispatch::Pending(_)]), "a chord, not an escape: {d:?}");
+        assert_eq!(r.mode(), Mode::Normal);
+        let d = r.feed(b"n");
+        assert_eq!(
+            d,
+            vec![Dispatch::Action { action: "agent.focus_next_awaiting".to_owned(), count: 1 }]
+        );
+    }
+
+    /// Copy mode binds the mode switch to nothing, so the floor applies there
+    /// too — and a half-typed chord costs one extra press rather than being
+    /// swallowed forever.
+    #[test]
+    fn a_half_typed_chord_takes_one_more_press_to_escape() {
+        let mut r = normal();
+        let _ = r.feed(b"[");
+        assert_eq!(r.mode(), Mode::Copy);
+        let d = r.feed(b"g");
+        assert!(matches!(d.as_slice(), [Dispatch::Pending(_)]), "`g p` and `g n` exist: {d:?}");
+        let d = r.feed(b"\x00");
+        assert!(matches!(d.as_slice(), [Dispatch::Unbound(_)]), "mid-chord it resolves: {d:?}");
+        let d = r.feed(b"\x00");
+        assert_eq!(d, vec![Dispatch::ModeChanged(Mode::Insert)], "and then it escapes");
     }
 }

@@ -424,6 +424,15 @@ pub enum KeyProblem {
     PaneReserveConflict { mode: Mode, keys: String, source: String },
     /// artm binds a key that is in the always-passthrough list.
     PassthroughConflict { mode: Mode, keys: String },
+    /// A mode can be entered and not left.
+    ///
+    /// A mode other than insert swallows every key it has no binding for, and
+    /// the mode switch is only the mode switch *in* insert mode, so a mode
+    /// with no `mode.*` binding out of it is a one-way door: the only way back
+    /// is to kill the client. This is the one key problem that cannot be
+    /// worked around from the keyboard, which is why it is a problem and not a
+    /// note.
+    StrandedMode { mode: Mode },
 }
 
 impl std::fmt::Display for KeyProblem {
@@ -443,6 +452,12 @@ impl std::fmt::Display for KeyProblem {
             Self::PassthroughConflict { mode, keys } => {
                 write!(f, "in {}: {keys} is in the always-passthrough list", mode.name())
             }
+            Self::StrandedMode { mode } => write!(
+                f,
+                "{} mode can be entered and not left: nothing in it is bound to a mode.* \
+                 action, and only insert mode treats the mode switch as the way out",
+                mode.name()
+            ),
         }
     }
 }
@@ -587,6 +602,14 @@ impl Keymap {
             }
         }
 
+        // A mode you can enter and not leave is the one key problem that cannot
+        // be worked around from the keyboard, so it is checked first.
+        for mode in self.reachable_modes() {
+            if !self.is_escapable(mode) {
+                problems.push(KeyProblem::StrandedMode { mode });
+            }
+        }
+
         // Both conflict kinds are *insert-mode only*. The passthrough list and a
         // pane's reserve list describe keys that must reach the pane's child;
         // in any other mode the user has deliberately left the child's input
@@ -613,6 +636,50 @@ impl Keymap {
     }
 }
 
+impl Keymap {
+    /// The modes some binding can switch into, insert excepted.
+    ///
+    /// Insert is never in this list: it is the default, it is where every
+    /// escape leads, and it is the one mode whose unbound keys go to the pane
+    /// rather than being swallowed, so it cannot strand anybody.
+    #[must_use]
+    pub fn reachable_modes(&self) -> Vec<Mode> {
+        let mut modes: Vec<Mode> = self
+            .bindings
+            .values()
+            .filter_map(|b| mode_destination(&b.action))
+            .filter(|m| *m != Mode::Insert)
+            .collect();
+        modes.sort_unstable();
+        modes.dedup();
+        modes
+    }
+
+    /// Whether anything bound in `mode` leads out of it.
+    ///
+    /// A binding back to the mode it is already in does not count: `mode.copy`
+    /// bound inside copy mode is a key that does nothing, and counting it
+    /// would make the check pass on a keymap that still strands the user.
+    #[must_use]
+    pub fn is_escapable(&self, mode: Mode) -> bool {
+        self.bindings.iter().any(|((m, _), b)| {
+            *m == mode && mode_destination(&b.action).is_some_and(|dest| dest != mode)
+        })
+    }
+}
+
+/// The mode a `mode.*` action switches to, if the action is one.
+///
+/// The action spelling is snake_case and [`Mode::parse`] takes kebab-case: one
+/// is a Rust-flavoured identifier, the other is what a config file writes.
+/// `crates/artm/src/keys.rs` has the same translation for the same reason, and
+/// the two must agree — a mode this function failed to recognise would be a
+/// mode the stranding check believed nobody could enter.
+#[must_use]
+pub fn mode_destination(action: &str) -> Option<Mode> {
+    Mode::parse(&action.strip_prefix("mode.")?.replace('_', "-")).ok()
+}
+
 /// The default keymap: `(mode, keys, action)`.
 ///
 /// Deliberately `<C-w>`-flavoured so vim knowledge transfers, with the agentic
@@ -631,6 +698,24 @@ pub const DEFAULT_BINDINGS: &[(&str, &str, &str)] = &[
     ("copy", "v", "mode.visual"),
     ("copy", "V", "mode.visual_line"),
     ("copy", "<C-v>", "mode.visual_block"),
+    // Every mode a binding above can enter needs a binding that leaves it.
+    // Copy mode had one from the start and the other five did not, which made
+    // `:` and `r` one-way doors: a mode with no bindings swallows every key
+    // (see `InputRouter::key`), so nothing in it could be pressed to get out.
+    // `<Esc>` goes one step back the way vim does — visual to copy, copy to
+    // insert — and `q` leaves outright, which is what copy mode already meant
+    // by it. `is_escapable` is the test that keeps this true for modes nobody
+    // has invented yet.
+    ("command", "<Esc>", "mode.insert"),
+    ("pane-resize", "<Esc>", "mode.insert"),
+    ("pane-resize", "q", "mode.insert"),
+    ("pane-resize", "<CR>", "mode.insert"),
+    ("visual", "<Esc>", "mode.copy"),
+    ("visual", "q", "mode.insert"),
+    ("visual-line", "<Esc>", "mode.copy"),
+    ("visual-line", "q", "mode.insert"),
+    ("visual-block", "<Esc>", "mode.copy"),
+    ("visual-block", "q", "mode.insert"),
     // --- pane focus and layout ---
     ("normal", "h", "pane.focus_left"),
     ("normal", "j", "pane.focus_down"),
@@ -725,7 +810,7 @@ pub const DEFAULT_BINDINGS: &[(&str, &str, &str)] = &[
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::schema::KeymapConfig;
+    use crate::schema::{BindSpec, KeymapConfig};
 
     #[test]
     fn single_keys_and_named_keys_parse() {
@@ -860,6 +945,88 @@ mod tests {
         assert!(validate_action("pane.").is_err(), "no verb");
         let err = validate_action("pane2.split").unwrap_err().to_string();
         assert!(err.contains("did you mean"), "a near miss should suggest: {err}");
+    }
+
+    /// The bug this test exists for: `:` entered command mode, command mode
+    /// bound nothing, every key in it was swallowed, and the mode switch is
+    /// only the mode switch in insert mode — so the only way back out was to
+    /// kill the client. Five of the six modes a default binding can enter were
+    /// like that; copy mode was the one that was not.
+    #[test]
+    fn every_mode_a_binding_can_enter_can_also_be_left() {
+        let map = Keymap::resolve(&KeymapConfig::default()).expect("defaults must resolve");
+        let reachable = map.reachable_modes();
+        assert!(
+            reachable.contains(&Mode::Command) && reachable.contains(&Mode::Visual),
+            "the modes the bug was about must be in the list: {reachable:?}"
+        );
+        for mode in reachable {
+            assert!(map.is_escapable(mode), "{} mode is a one-way door", mode.name());
+        }
+        assert!(
+            !map.check(&BTreeMap::new())
+                .iter()
+                .any(|p| matches!(p, KeyProblem::StrandedMode { .. })),
+            "and `artm keys check` agrees"
+        );
+    }
+
+    /// A user keymap can recreate the trap, and `artm keys check` is where
+    /// that is said out loud. `crates/artm/src/keys.rs` has the other half:
+    /// the mode switch leaves a mode that has no binding to leave it.
+    #[test]
+    fn a_keymap_that_strands_you_is_reported() {
+        let cfg = KeymapConfig {
+            unbind: vec![crate::schema::UnbindSpec {
+                keys: "<Esc>".to_owned(),
+                mode: vec!["command".to_owned()],
+            }],
+            ..KeymapConfig::default()
+        };
+        let map = Keymap::resolve(&cfg).expect("the keymap resolves; it is just a trap");
+        assert!(!map.is_escapable(Mode::Command));
+        let problems = map.check(&BTreeMap::new());
+        assert!(
+            problems.contains(&KeyProblem::StrandedMode { mode: Mode::Command }),
+            "{problems:?}"
+        );
+        let text = KeyProblem::StrandedMode { mode: Mode::Command }.to_string();
+        assert!(text.contains("entered and not left"), "{text}");
+    }
+
+    /// A mode whose only way out points at itself is still a trap.
+    #[test]
+    fn a_mode_that_only_switches_to_itself_is_not_escapable() {
+        let cfg = KeymapConfig {
+            base: "replace".to_owned(),
+            bind: vec![
+                BindSpec {
+                    keys: ":".to_owned(),
+                    mode: vec!["normal".to_owned()],
+                    action: "mode.command".to_owned(),
+                    ..BindSpec::default()
+                },
+                BindSpec {
+                    keys: "<Esc>".to_owned(),
+                    mode: vec!["command".to_owned()],
+                    action: "mode.command".to_owned(),
+                    ..BindSpec::default()
+                },
+            ],
+            ..KeymapConfig::default()
+        };
+        let map = Keymap::resolve(&cfg).expect("resolves");
+        assert!(!map.is_escapable(Mode::Command), "a key that re-enters the mode is not a way out");
+    }
+
+    /// The translation this crate and `artm/src/keys.rs` both do, which must
+    /// agree or the stranding check would believe a mode is unreachable.
+    #[test]
+    fn a_mode_action_names_the_mode_it_switches_to() {
+        assert_eq!(mode_destination("mode.visual_line"), Some(Mode::VisualLine));
+        assert_eq!(mode_destination("mode.insert"), Some(Mode::Insert));
+        assert_eq!(mode_destination("mode.nonsense"), None);
+        assert_eq!(mode_destination("agent.picker"), None);
     }
 
     /// The default keymap must itself be coherent, or everyone inherits the bug.

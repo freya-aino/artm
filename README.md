@@ -15,7 +15,7 @@ called `ask_user`; when it says a command failed, it is because artm read the
 exit status out of band. There is no screen-scraping and no heuristic anywhere
 in the tree.
 
-Linux, Rust, 16 crates, 1,496 tests.
+Linux, Rust, 16 crates, 1,525 tests.
 
 > **Status: it runs, you can attach to it, and it has never called a model.**
 > `artmd` serves clients, owns PTYs and streams frames; `artm` talks to it; and
@@ -142,7 +142,10 @@ sidebar's cursor when the sidebar has it — `<CR>` attaches to the project the
 cursor is in, `=` puts the layout back, `d` detaches and `Q` kills the
 session. `<C-Space>` is the leader too, so that same `<C-Space>
 n` is what a leader binding costs in normal mode — one sequence to learn, not
-one per mode. That one-tap prefix is ADR-0007's amendment: the ADR's
+one per mode. **`<C-Space> ?` draws the keys themselves**: a box over the panes
+listing what is under the leader, read out of the keymap the client is actually
+running, so a binding you added is in it and a leader you rebound moves the
+whole menu. That one-tap prefix is ADR-0007's amendment: the ADR's
 case against a prefix was about a *burst* of ten navigations, and it still
 holds, but it said nothing about the single operation that is the common case
 from a prompt.
@@ -178,7 +181,7 @@ is a `grep -c '#[test]'`.
 | Crate | What it owns | Tests |
 |---|---|---|
 | [artm-core](crates/artm-core/README.md) | Ids, geometry, the task vocabulary, slot maps | 25 |
-| [artm-config](crates/artm-config/README.md) | Layered configuration, the trust gate, the keymap | 118 |
+| [artm-config](crates/artm-config/README.md) | Layered configuration, the trust gate, the keymap | 122 |
 | [artm-grid](crates/artm-grid/README.md) | Terminal emulation, scrollback, grid deltas | 67 |
 | [artm-pty](crates/artm-pty/README.md) | Forking onto a PTY; child exit as a `pidfd`; the cgroup join | 24 |
 | [artm-proto](crates/artm-proto/README.md) | The wire protocol, framing, negotiation | 82 |
@@ -190,15 +193,19 @@ is a `grep -c '#[test]'`.
 | [artm-provider](crates/artm-provider/README.md) | The model call, SSE, interpretation, cost, the probe, the transcript | 161 |
 | [artm-run](crates/artm-run/README.md) | The turn loop, the floor queue, the ceilings, the transcript it writes | 105 |
 | [artm-agent](crates/artm-agent/README.md) | The harness: one agent, one context, one chat | 41 |
-| [artm](crates/artm/README.md) | The client: CLI, protocol, the sidebar and the view, the attach loop, the selection | 307 |
+| [artm](crates/artm/README.md) | The client: CLI, protocol, the sidebar and the view, the attach loop, the selection | 332 |
 | [artmd](crates/artmd/README.md) | The daemon: sessions, panes, agents, the run's cgroup — and no turn loop of its own | 174 |
 | [artm-tests](crates/artm-tests/README.md) | Cross-crate vocabulary tests | 5 |
 
-**1,496 tests pass and none fail**, with 24 more `#[ignore]`d because they fork
+**1,525 tests pass and none fail**, with 25 more `#[ignore]`d because they fork
 a real `bash`, a real `bwrap`, write into a real cgroup tree, or reach the real
 Anthropic API — measured on 2026-12-13 with
-[`scripts/test-in-container.sh`](scripts/test-in-container.sh), which runs every
-test binary in a container of its own. The count has
+[`scripts/test.sh`](scripts/test.sh). The figure before the which-key panel
+landed was 1,496 and 24, measured the same day with
+[`scripts/test-in-container.sh`](scripts/test-in-container.sh), which runs
+every test binary in a container of its own and does not run the one
+`#[ignore]`d doc test — which is the whole of the difference in the second
+number. The count has
 gone *down* twice, which is the direction worth explaining. Four when the
 daemon's turn loop was deleted: the tests that drove it were restated against
 the path reality uses — a harness reporting its own state — and three of them

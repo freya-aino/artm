@@ -46,6 +46,7 @@ pub mod attach;
 pub mod cli;
 pub mod client;
 pub mod dash;
+pub mod help;
 pub mod keys;
 pub mod mirror;
 pub mod out;

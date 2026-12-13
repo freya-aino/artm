@@ -23,11 +23,11 @@ yet, because `artm-run`, `artmd` and `artm` are empty. The rules are in
 | `layer` | `Document`, `Layer`, `Merged`, `Origin` — TOML-level merging | 13 |
 | `discover` | `Paths` — XDG roots with per-root env overrides | 3 |
 | `trust` | `TrustStore`, `Verdict`, `strip_exec_keys`, `EXEC_KEYS` | 14 |
-| `keymap` | `Keymap`, `Chord`, `Key`, `Mode`, `Mods`, `KeyProblem` | 20 |
+| `keymap` | `Keymap`, `Chord`, `Key`, `Mode`, `Mods`, `KeyProblem` | 24 |
 | `lib` | `Loader`, `Loaded`, `LAYER_FILES` — assembling the layers | 31 |
 
-**118 tests, all passing** (was 63 before the rework). Every row above is from
-`scripts/test.sh artm-config` on 2026-12-12 and four of them were wrong before
+**122 tests, all passing** (was 63 before the rework). Every row above is from
+`scripts/test.sh artm-config` on 2026-12-13 and four of them were wrong before
 it: this table read 28/9/13/19/22 for a crate that measured 107, which is the
 failure mode the root SPEC's gate table exists to shame — a column nobody
 re-measured. The total was 106 against a measured 107, so it had been wrong for
@@ -134,7 +134,12 @@ assertion — plus `the_default_keymap_resolves_and_is_free_of_unintended_ambigu
 `a_prefix_binding_is_reported_as_ambiguous_and_both_remain_reachable`,
 `partial_chords_are_recognised_so_input_waits_for_more`,
 `pane_reserved_keys_conflict_only_in_insert_mode`,
-`an_invalid_action_in_a_user_binding_fails_the_load`.
+`an_invalid_action_in_a_user_binding_fails_the_load`, and
+`every_mode_a_binding_can_enter_can_also_be_left` — which is a bug the default
+keymap shipped with: `:` entered command mode, command mode bound nothing, and
+nothing bound is nothing to press to get out. `Keymap::is_escapable` is the
+invariant and `KeyProblem::StrandedMode` is what `artm keys check` says when a
+user's own keymap breaks it.
 
 ## Known gaps
 

@@ -32,7 +32,7 @@ The protocol's rules and reasoning are in [SPEC.md](SPEC.md).
 | `event` | `Event`, `Payload`, `Reason`, `Subscription`, `EventFilter`, `TopicSet` | 11 |
 | `tests/golden.rs` | Byte-level encoding pins | 34 |
 
-**82 tests, all passing** (was 52 before the pruning pass: 43 unit + 9 golden).
+**85 tests, all passing** (was 52 before the pruning pass: 43 unit + 9 golden).
 `PROTO_MAJOR = 0`, `PROTO_MINOR = 10`.
 
 The minor is at 10 because of `ListWorktreeChanges` and `WorktreeChanges`, on

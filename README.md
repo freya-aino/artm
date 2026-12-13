@@ -15,7 +15,7 @@ called `ask_user`; when it says a command failed, it is because artm read the
 exit status out of band. There is no screen-scraping and no heuristic anywhere
 in the tree.
 
-Linux, Rust, 16 crates, 1,532 tests.
+Linux, Rust, 16 crates, 1,762 tests.
 
 > **Status: it runs, you can attach to it, and it has never called a model.**
 > `artmd` serves clients, owns PTYs and streams frames; `artm` talks to it; and
@@ -189,31 +189,30 @@ is a `grep -c '#[test]'`.
 | Crate | What it owns | Tests |
 |---|---|---|
 | [artm-core](crates/artm-core/README.md) | Ids, geometry, the task vocabulary, slot maps | 25 |
-| [artm-config](crates/artm-config/README.md) | Layered configuration, the trust gate, the keymap | 122 |
-| [artm-grid](crates/artm-grid/README.md) | Terminal emulation, scrollback, grid deltas | 67 |
+| [artm-config](crates/artm-config/README.md) | Layered configuration, the trust gate, the keymap | 123 |
+| [artm-grid](crates/artm-grid/README.md) | Terminal emulation, scrollback, grid deltas | 75 |
 | [artm-pty](crates/artm-pty/README.md) | Forking onto a PTY; child exit as a `pidfd`; the cgroup join | 24 |
-| [artm-proto](crates/artm-proto/README.md) | The wire protocol, framing, negotiation | 82 |
-| [artm-session](crates/artm-session/README.md) | Sessions, windows, panes, the layout tree | 46 |
-| [artm-worktree](crates/artm-worktree/README.md) | Worktree lifecycle and the removal rails | 51 |
+| [artm-proto](crates/artm-proto/README.md) | The wire protocol, framing, negotiation | 85 |
+| [artm-session](crates/artm-session/README.md) | Sessions, windows, panes, the layout tree | 64 |
+| [artm-worktree](crates/artm-worktree/README.md) | Worktree lifecycle and the removal rails | 62 |
 | [artm-shell](crates/artm-shell/README.md) | The framed bash: dispatch, capture, the lease | 141 |
 | [artm-sandbox](crates/artm-sandbox/README.md) | The bubblewrap profile, its rails and its argv | 59 |
 | [artm-term](crates/artm-term/README.md) | The local terminal: TTY, compositor, input, the clipboard | 90 |
 | [artm-provider](crates/artm-provider/README.md) | The model call, SSE, interpretation, cost, the probe, the transcript | 161 |
 | [artm-run](crates/artm-run/README.md) | The turn loop, the floor queue, the ceilings, the transcript it writes | 105 |
 | [artm-agent](crates/artm-agent/README.md) | The harness: one agent, one context, one chat | 41 |
-| [artm](crates/artm/README.md) | The client: CLI, protocol, the sidebar and the view, the attach loop, the selection | 339 |
-| [artmd](crates/artmd/README.md) | The daemon: sessions, panes, agents, the run's cgroup — and no turn loop of its own | 174 |
+| [artm](crates/artm/README.md) | The client: CLI, protocol, the sidebar and the view, the attach loop, the selection | 481 |
+| [artmd](crates/artmd/README.md) | The daemon: sessions, panes, agents, the run's cgroup — and no turn loop of its own | 221 |
 | [artm-tests](crates/artm-tests/README.md) | Cross-crate vocabulary tests | 5 |
 
-**1,532 tests pass and none fail**, with 25 more `#[ignore]`d because they fork
+**1,762 tests pass and none fail**, with 24 more `#[ignore]`d because they fork
 a real `bash`, a real `bwrap`, write into a real cgroup tree, or reach the real
 Anthropic API — measured on 2026-12-13 with
-[`scripts/test.sh`](scripts/test.sh). The figure before the which-key panel
-landed was 1,496 and 24, measured the same day with
-[`scripts/test-in-container.sh`](scripts/test-in-container.sh), which runs
-every test binary in a container of its own and does not run the one
-`#[ignore]`d doc test — which is the whole of the difference in the second
-number. The count has
+[`scripts/test-in-container.sh`](scripts/test-in-container.sh), which runs every
+test binary in a container of its own. It does not run the one `#[ignore]`d doc
+test, which is why its ignored count is one lower than `scripts/test.sh`'s. The
+same script measured 1,496 before the which-key panel and 1,532 before the nine
+parallel passes that closed gap 3 and served the keymap, both on the same day. The count has
 gone *down* twice, which is the direction worth explaining. Four when the
 daemon's turn loop was deleted: the tests that drove it were restated against
 the path reality uses — a harness reporting its own state — and three of them
@@ -292,9 +291,11 @@ locking anywhere in `artmd`, and every crate below it owns its state behind
    every pre-fork failure before the terminal is claimed, so an agent that
    cannot start says why in the shell that launched it. Everything after that is
    untried.
-2. **`artm attach` serves twelve chords and no signal.** The loop is built and
-   tested; what is thin is what it does with the keymap, which binds over a
-   hundred chords. Copy mode is served, search included; see gap 3. And a resize
+2. **`artm attach` has no `SIGWINCH`.** What stood here — "serves twelve chords"
+   — stopped being true on 2026-12-13: the loop has an arm for 159 of the
+   keymap's 160 chords, nine of them refusals that name what is missing, and the
+   one chord with no arm is `<leader> t`, whose transcript no message carries.
+   Copy mode is served, search included; see gap 3. And a resize
    is noticed by re-measuring on a 100 ms tick rather than by `SIGWINCH`, because
    `rustix`'s `sigaction` is `unsafe` and this tree forbids `unsafe` outside
    `artm-pty` — so a resize reaches the daemon within a tick instead of at once.

@@ -3,8 +3,8 @@
 The artm client: the CLI, the client half of the wire protocol, and the
 terminal workbench.
 
-**Current state: every verb served, including `attach`.** Eighteen modules,
-**339 tests, all passing** — 331 unit tests and eight source-scanning safety
+**Current state: every verb served, and 159 of the keymap's 160 chords.** Nineteen modules,
+**481 tests, all passing** — 473 unit tests and eight source-scanning safety
 tests — observed on 2026-12-13 in a run of `scripts/test.sh`. The daemon verbs
 are additionally driven against the real `artmd` over a real socket by
 `crates/artmd/tests/socket.rs`, and so, now, is the attach loop: one test there
@@ -37,8 +37,20 @@ own echo arrives as a delta and is composed onto the screen.
 
 ## What is missing
 
-**Most of the keymap.** `DEFAULT_BINDINGS` is 120-odd chords and
-[`attach`](src/attach.rs) serves two dozen of them: the mode switches and the
+**One chord of the keymap, and nine honest refusals.** `DEFAULT_BINDINGS` is
+160 chords and [`attach`](src/attach.rs) has an arm for 159 of them — a figure
+that was *twelve* on 2026-12-13 before nine parallel passes landed, and the
+count is a measurement rather than a claim: the script behind it diffs the
+action names `action()` and [`copy`](src/copy.rs) match against the keymap's
+own table. Nine of those arms are **refusals that name what is missing** rather
+than keys that work: `<leader> c` (there is no cancel rung — see
+[artm-proto's SPEC](../artm-proto/SPEC.md)), `<leader> b` (no broadcast on the
+wire), `<leader> w` and `<leader> f` (nothing names a workspace; the only
+message taking a `WorktreeId` deletes it), `g p`/`g n` and `g o` (artm-shell
+marks prompts with a nonce-signed OSC 133 and nothing carries the mark to a
+client; and artm starts no processes), and `S`/`V`, which do the agent half of
+*split-then-spawn* because `SpawnHarness` names a session rather than a pane.
+What the rest serve: the mode switches and the
 one-shot prefix (which [`keys`](src/keys.rs) handles on its own),
 `h`/`j`/`k`/`l` focus, `w`/`W` to move the cursor, `=` and `<C-w>`-flavoured
 resize, `s`/`v` split, `x` close, `o` close-others, `z` zoom, `d` detach, `Q`
@@ -49,12 +61,12 @@ which draws the keys themselves (see [`help`](src/help.rs)), `<leader> e` and
 `<leader> d` which draw the event log and the dashboard (see
 [`views`](src/views.rs)), and the whole of copy mode — its cursor, every
 motion, the three visual modes, `y`, `Y`, and `/`, `?`, `n`, `N` (see
-[`copy`](src/copy.rs)). Each leader chord is reachable from insert mode as
-`<C-Space> <key>`, and `t`/`g t`/`g T` make and cycle tabs. Everything else —
-two of the four pickers and the transcript view — names itself on the status row
-rather than doing nothing,
-because a key that silently does nothing is indistinguishable from a key artm
-never received.
+[`copy`](src/copy.rs)), the prompt and the pickers behind `<leader> l`, `p`,
+`S`, `F`, `G`, `a`, `s` and `:` (see [`prompt`](src/prompt.rs) and
+[`picker`](src/picker.rs)), and `t`/`g t`/`g T` for tabs. Each leader chord is
+reachable from insert mode as `<C-Space> <key>`. A key that silently does
+nothing is indistinguishable from a key artm never received, which is why even
+the refusals say something.
 
 **The transcript view, and it is a protocol gap rather than a client one.**
 `<leader> t` still names itself. A run's transcript is `conversation.jsonl` in

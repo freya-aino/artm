@@ -5,7 +5,7 @@ The artm daemon: owns PTYs, sessions and agent state.
 **Current state: it runs.** `artmd` binds its socket, serves the client,
 spawns shells on real PTYs, streams grid deltas at frame rate, publishes events,
 persists state, bounds each run in a cgroup leaf of its own, reloads
-configuration and shuts down to policy. **174 tests** — 160 in the library plus
+configuration and shuts down to policy. **221 tests** — 160 in the library plus
 **14 end to end** over a real unix socket against the real `artm` client —
 measured on 2026-12-13 with `scripts/test-in-container.sh artmd`, plus one
 `#[ignore]`d test that writes into a real cgroup tree and runs through

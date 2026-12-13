@@ -232,7 +232,7 @@ doc test is itself `#[ignore]`d.
 
    The loop above omits five crates that do have tests, and the sentence here
    used to say three of them had none at all. Measured on 2026-12-13 with
-   `scripts/test.sh`: `artm` 339, `artmd` 174, `artm-provider` 161, `artm-run`
+   `scripts/test.sh`: `artm` 481, `artmd` 221, `artm-provider` 161, `artm-run`
    105, `artm-agent` 41. Re-measure rather than trust the list.
 
    `artm-shell` declares 8 further tests behind `--features tokio` which a

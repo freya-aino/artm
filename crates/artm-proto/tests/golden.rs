@@ -223,6 +223,7 @@ fn every_client_msg() -> Vec<ClientMsg> {
         },
         ClientMsg::ListWorktrees,
         ClientMsg::RemoveWorktree { worktree: worktree(), include_adopted: false },
+        ClientMsg::ListWorktreeChanges,
     ];
     for m in &all {
         match m {
@@ -250,7 +251,8 @@ fn every_client_msg() -> Vec<ClientMsg> {
             | ClientMsg::ListAgents
             | ClientMsg::SpawnHarness { .. }
             | ClientMsg::ListWorktrees
-            | ClientMsg::RemoveWorktree { .. } => {}
+            | ClientMsg::RemoveWorktree { .. }
+            | ClientMsg::ListWorktreeChanges => {}
         }
     }
     all
@@ -297,6 +299,7 @@ fn every_daemon_msg() -> Vec<DaemonMsg> {
                 refusals: vec!["the worktree has uncommitted changes".to_owned()],
             }),
         },
+        DaemonMsg::WorktreeChanges(vec![worktree_changed()]),
     ];
     for m in &all {
         match m {
@@ -318,7 +321,8 @@ fn every_daemon_msg() -> Vec<DaemonMsg> {
             | DaemonMsg::Error { .. }
             | DaemonMsg::SessionPaths(_)
             | DaemonMsg::AgentList(_)
-            | DaemonMsg::WorktreeList { .. } => {}
+            | DaemonMsg::WorktreeList { .. }
+            | DaemonMsg::WorktreeChanges(_) => {}
         }
     }
     all
@@ -342,6 +346,10 @@ fn worktree_summary() -> artm_proto::WorktreeSummary {
         created_by_artm: true,
         in_use_by: 1,
     }
+}
+
+fn worktree_changed() -> artm_proto::WorktreeChanged {
+    artm_proto::WorktreeChanged { worktree: worktree(), uncommitted: 3, commits: 2 }
 }
 
 fn agent_summary() -> artm_proto::AgentSummary {
@@ -815,13 +823,13 @@ fn a_state_change_event_is_pinned() {
 #[test]
 fn every_client_msg_variant_keeps_its_tag() {
     pin_tags("ClientMsg", &every_client_msg());
-    assert_eq!(every_client_msg().len(), 25, "ClientMsg's variant count is itself pinned");
+    assert_eq!(every_client_msg().len(), 26, "ClientMsg's variant count is itself pinned");
 }
 
 #[test]
 fn every_daemon_msg_variant_keeps_its_tag() {
     pin_tags("DaemonMsg", &every_daemon_msg());
-    assert_eq!(every_daemon_msg().len(), 19, "DaemonMsg's variant count is itself pinned");
+    assert_eq!(every_daemon_msg().len(), 20, "DaemonMsg's variant count is itself pinned");
 }
 
 /// The probe's verdict is the one field of a `ProviderStatus` a script would
@@ -983,15 +991,27 @@ fn feature_bits_keep_their_values() {
     // the other as offering the capability it has itself — and this assertion
     // is the only place that could have caught it.
     assert_eq!(Features::TABS.bits(), 1 << 22);
+    // Bit 23: whether a worktree has changes in it. Its own bit because the
+    // answer costs the daemon a `git status` on a timer, and a deployment that
+    // would rather not pay for that withholds exactly this while the listing
+    // keeps working.
+    //
+    // It wanted 21 too, and was renumbered to 23 while `TABS` was in flight
+    // for 22 — so 23 was allocated before 22 was taken, and the two landed in
+    // the opposite order. Nothing in the finished file shows that, which is the
+    // point: **a bit is assigned centrally and never derived from what looks
+    // free in the tree you happen to have.** The union check below is what
+    // turns a repeat of this into a build failure.
+    assert_eq!(Features::WORKTREE_CHANGES.bits(), 1 << 23);
     assert_eq!(
         Features::all().bits(),
-        0x7f_00ff,
-        "fifteen bits are allocated; a sixteenth means a bit was taken without \
+        0xff_00ff,
+        "sixteen bits are allocated; a seventeenth means a bit was taken without \
          a golden, or taken out of the range reserved for the turn protocol"
     );
     // The set is exchanged as a transparent u32, so the width is wire too.
     pin(&Features::SCROLLBACK, "40");
-    pin(&Features::all(), "ff81fc03");
+    pin(&Features::all(), "ff81fc07");
     // No bit is allocated twice. `bitflags` is happy to define two names for
     // one value, and every other assertion in this test passes when it does.
     let named = [
@@ -1010,6 +1030,7 @@ fn feature_bits_keep_their_values() {
         Features::WORKTREE_ADMIN,
         Features::RUN_RESTART,
         Features::TABS,
+        Features::WORKTREE_CHANGES,
     ];
     let mut union = Features::empty();
     for f in named {
@@ -1153,9 +1174,9 @@ fn a_peer_that_did_not_negotiate_a_bit_is_never_sent_a_message_that_rides_it() {
     let bare = Negotiated { features: Features::empty(), codec: Codec::Postcard, proto_minor: 0 };
     let gated = every_daemon_msg().iter().filter(|m| !bare.allows(m.required_feature())).count();
     assert_eq!(
-        gated, 7,
-        "Events, Passthrough, Snapshot, ProviderStatus, SessionPaths, AgentList and \
-         WorktreeList are the gated daemon messages"
+        gated, 8,
+        "Events, Passthrough, Snapshot, ProviderStatus, SessionPaths, AgentList, \
+         WorktreeList and WorktreeChanges are the gated daemon messages"
     );
     assert!(bare.allows(DaemonMsg::Detached.required_feature()));
 }

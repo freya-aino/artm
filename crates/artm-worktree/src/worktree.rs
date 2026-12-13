@@ -77,6 +77,71 @@ impl Status {
     pub const fn has_unpushed_work(&self) -> bool {
         if self.has_upstream { self.ahead > 0 } else { self.unmerged_commits > 0 }
     }
+
+    /// How many paths are uncommitted, counting every kind of uncommitted.
+    ///
+    /// The numerator of [`Changes::uncommitted`]. A path can be counted twice —
+    /// a file staged *and* then modified again is one path with both an index
+    /// and a worktree state — and that is deliberate: this is a magnitude for a
+    /// sidebar, not an inventory, and a number that is sometimes one too high
+    /// is better than a parse that has to decide which half of `MM` to believe.
+    #[must_use]
+    pub const fn uncommitted(&self) -> u32 {
+        self.modified
+            .saturating_add(self.staged)
+            .saturating_add(self.untracked)
+            .saturating_add(self.conflicted)
+    }
+}
+
+/// Whether an agent has actually done something in a worktree.
+///
+/// A deliberately different question from [`Status`], which exists to answer
+/// *may this be deleted*. This one answers *is there anything here to look at*,
+/// which is what somebody pressing `] w` is asking, and the two definitions come
+/// apart in both directions:
+///
+/// - **Uncommitted changes count, untracked files included.** A file an agent
+///   has only just written is the most interesting thing it could have done, and
+///   it is invisible to every commit-based measure.
+/// - **Commits count, but only the ones this worktree added.** `Status` asks
+///   whether committed work exists *nowhere else* — the right question for a
+///   deletion, and the wrong one here, because an agent whose branch is pushed
+///   has still done the work. [`Changes::commits`] is counted against the ref
+///   the worktree was branched from, so it is the agent's own output rather
+///   than the repository's history.
+/// - **Stashes and `behind` do not count.** A stash is work somebody deliberately
+///   put aside, and being behind the base ref is something the *base* did.
+///
+/// There is no `is_clean`: the absence of a `Changes` is the absence of an
+/// answer, and a caller that treats "not sampled" as "clean" is the bug this
+/// type is shaped to prevent. See [`GitBackend::changes`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct Changes {
+    /// Uncommitted paths: modified, staged, untracked and conflicted together.
+    pub uncommitted: u32,
+    /// Commits this worktree has and the ref it was branched from does not.
+    pub commits: u32,
+}
+
+impl Changes {
+    /// What a sampled [`Status`] and a commit count say together.
+    #[must_use]
+    pub const fn of(status: &Status, commits: u32) -> Self {
+        Self { uncommitted: status.uncommitted(), commits }
+    }
+
+    /// Whether anything at all has happened here.
+    #[must_use]
+    pub const fn any(&self) -> bool {
+        self.uncommitted > 0 || self.commits > 0
+    }
+
+    /// One number for a one-column slot: everything, added up.
+    #[must_use]
+    pub const fn total(&self) -> u32 {
+        self.uncommitted.saturating_add(self.commits)
+    }
 }
 
 /// A git worktree artm knows about.
@@ -361,6 +426,24 @@ pub trait GitBackend: std::fmt::Debug {
     fn version(&self) -> Result<String>;
     fn list_worktrees(&self, repo: &Path) -> Result<Vec<(PathBuf, Option<String>, String)>>;
     fn status(&self, worktree: &Path) -> Result<Status>;
+    /// Whether anything has been done in this worktree, against `base`.
+    ///
+    /// Separate from [`Self::status`] because it is a different question asked
+    /// at a different rate: a status sample is taken once, before a deletion,
+    /// and must miss nothing; this one is **polled** while somebody watches a
+    /// sidebar, and pays for that by asking a cheaper question.
+    ///
+    /// `base` is the ref the worktree was branched from, which only the caller
+    /// knows — the daemon records it as
+    /// [`Origin::CreatedByArtm::from_ref`](Origin::CreatedByArtm). `None`, or a
+    /// base git cannot resolve, falls back to "commits reachable from no
+    /// remote", which is [`Status::has_unpushed_work`]'s measure and the best
+    /// available for a worktree artm did not create.
+    ///
+    /// An error means **unknown**, and a caller must not render it as clean:
+    /// a path that is not a repository, a worktree removed from under the
+    /// daemon, and a `git` that is not installed all arrive here.
+    fn changes(&self, worktree: &Path, base: Option<&str>) -> Result<Changes>;
     fn add_worktree(
         &self,
         repo: &Path,
@@ -539,10 +622,21 @@ impl GitCli {
 
         tracing::debug!(binary = ?self.binary, ?args, cwd = ?cwd, "git");
         let out = cmd.output().map_err(|e| match e.kind() {
-            std::io::ErrorKind::NotFound => Error::NotFound(format!(
-                "git binary {:?} not found; artm needs git >= {}.{}",
-                self.binary, MIN_GIT_VERSION.0, MIN_GIT_VERSION.1
-            )),
+            // ENOENT from a spawn is ambiguous: it is the binary *or* the
+            // directory it was told to run in. Naming the wrong one sends a
+            // user to install a git they already have, and the directory case
+            // is routine now that a worktree's status is polled — a removal
+            // between the poll being scheduled and the fork is exactly this.
+            std::io::ErrorKind::NotFound => match cwd {
+                Some(d) if !d.is_dir() => Error::NotFound(format!(
+                    "{} is gone: git cannot be run in a directory that no longer exists",
+                    d.display()
+                )),
+                _ => Error::NotFound(format!(
+                    "git binary {:?} not found; artm needs git >= {}.{}",
+                    self.binary, MIN_GIT_VERSION.0, MIN_GIT_VERSION.1
+                )),
+            },
             _ => Error::Io(e),
         })?;
 
@@ -605,6 +699,39 @@ impl GitBackend for GitCli {
             }
         }
         Ok(st)
+    }
+
+    fn changes(&self, worktree: &Path, base: Option<&str>) -> Result<Changes> {
+        // Two differences from `status`, and both are about what a poll may
+        // cost. `--branch` is dropped: the ahead/behind pair it computes is not
+        // the number this question wants. And `--untracked-files=normal`
+        // replaces `=all`, so an untracked directory is reported as one entry
+        // instead of being walked to the leaves — a `target/` nobody has
+        // ignored is the difference between one line and two hundred thousand.
+        // The removal rails keep `=all`, because they must not lose a file;
+        // this is a magnitude for a sidebar and a directory is a change either
+        // way.
+        let out =
+            self.run(Some(worktree), &["status", "--porcelain=v2", "--untracked-files=normal"])?;
+        let status = parse_status_v2(&out, 0);
+
+        // The commit count, from the base ref where there is one. A base git
+        // cannot resolve — a branch somebody deleted, a worktree artm adopted —
+        // falls back rather than failing: the fallback is a worse answer than
+        // the range and a far better one than reporting no changes at all.
+        let range = base.map(|b| format!("{b}..HEAD"));
+        let counted = match &range {
+            Some(r) => self.run(Some(worktree), &["rev-list", "--count", r]).ok(),
+            None => None,
+        };
+        let counted = match counted {
+            Some(s) => Some(s),
+            None => self
+                .run(Some(worktree), &["rev-list", "--count", "HEAD", "--not", "--remotes"])
+                .ok(),
+        };
+        let commits = counted.and_then(|s| s.trim().parse().ok()).unwrap_or(0);
+        Ok(Changes::of(&status, commits))
     }
 
     fn add_worktree(
@@ -1104,5 +1231,53 @@ u UU N... 100644 100644 100644 100644 aaa bbb ccc conflict.rs
         let st = parse_status_v2(out, 0);
         assert!(!st.is_dirty());
         assert!(!st.has_unpushed_work());
+    }
+
+    /// `Changes` must count every kind of uncommitted work, because a sidebar
+    /// that only noticed modified files would say nothing about an agent whose
+    /// entire output so far is files it has just written.
+    #[test]
+    fn changes_count_every_kind_of_uncommitted_work_and_the_commits_too() {
+        let out = "\
+1 M. N... 100644 100644 100644 aaa bbb staged.rs
+1 .M N... 100644 100644 100644 aaa bbb modified.rs
+u UU N... 100644 100644 100644 100644 aaa bbb ccc conflict.rs
+? untracked.rs
+";
+        let st = parse_status_v2(out, 0);
+        let ch = Changes::of(&st, 2);
+        assert_eq!(ch.uncommitted, 4, "staged, modified, conflicted and untracked all count");
+        assert_eq!(ch.commits, 2);
+        assert!(ch.any());
+        assert_eq!(ch.total(), 6);
+    }
+
+    /// The one case that must render as nothing at all. A `Changes` that
+    /// reports zero is a *sample*, so `any` is false; the "not sampled" case is
+    /// the absence of a `Changes`, which this type cannot represent on purpose.
+    #[test]
+    fn a_sampled_clean_worktree_has_no_changes_and_still_is_an_answer() {
+        let ch = Changes::of(&Status::default(), 0);
+        assert!(!ch.any());
+        assert_eq!(ch.total(), 0);
+        assert_eq!(Some(ch).map(|c| c.any()), Some(false), "an answer, unlike None");
+    }
+
+    /// A stash and being behind are not things the agent did, and counting
+    /// either would send `] w` to a worktree whose only news is somebody else's.
+    #[test]
+    fn a_stash_and_being_behind_are_not_changes() {
+        let st = Status { stash_count: 3, behind: 9, has_upstream: true, ..Default::default() };
+        assert!(!Changes::of(&st, 0).any());
+    }
+
+    /// `MM` is one path with two states, and both are counted. Pinned because
+    /// it is the one place the count is deliberately not a path count, and a
+    /// future "fix" that dedupes would be changing the contract rather than a
+    /// bug.
+    #[test]
+    fn a_path_both_staged_and_modified_is_counted_twice_on_purpose() {
+        let st = parse_status_v2("1 MM N... 100644 100644 100644 aaa bbb both.rs\n", 0);
+        assert_eq!(Changes::of(&st, 0).uncommitted, 2);
     }
 }

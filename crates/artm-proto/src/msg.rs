@@ -70,7 +70,25 @@ pub const PROTO_MAJOR: u16 = 0;
 /// introduced: see [`LayoutOp`] for the argument, and
 /// [`ClientMsg::required_feature`], where the restart's gate and this one now
 /// sit side by side.
-pub const PROTO_MINOR: u16 = 9;
+///
+/// Bumped to 10 by [`ClientMsg::ListWorktreeChanges`] and
+/// [`DaemonMsg::WorktreeChanges`], gated on [`Features::WORKTREE_CHANGES`]
+/// (bit 23). A message of its own rather than a field on [`WorktreeSummary`],
+/// and that was the *first* thing tried: under postcard a struct's fields are
+/// positional and untagged, so adding one to `WorktreeSummary` changes the
+/// bytes of a `WorktreeList` that minor 7 already ships and gates on a bit
+/// minor 7 already advertises — an old client would decode the changes as
+/// somebody's `in_use_by` and be told nothing was wrong. `SESSION_PATHS` met
+/// this exactly, declined exactly this way, and `tests/golden.rs` is what
+/// turns the temptation into a build failure.
+///
+/// **Both 9 and 10 were written as 9, and both were right when written.** The
+/// minor and the bit are allocated in *merge* order, not in the order branches
+/// are started, so "read the current value and add one" is a rule two branches
+/// can both follow into the same number. It is not derivable from a base that
+/// is about to move: it is assigned centrally, and the bits below carry the
+/// same note for the same reason.
+pub const PROTO_MINOR: u16 = 10;
 
 pub const MAGIC: [u8; 4] = *b"ARTM";
 
@@ -188,6 +206,35 @@ bitflags::bitflags! {
         /// between the three is only what the field is — a flag, an action, an
         /// op — and the rule is the same one.
         const TABS           = 1 << 22;
+        /// The peer understands [`ClientMsg::ListWorktreeChanges`] and
+        /// [`DaemonMsg::WorktreeChanges`]: whether an agent has actually done
+        /// anything in the worktree it is working in.
+        ///
+        /// Bit 23, and its own bit rather than a ride on
+        /// [`Self::WORKTREE_ADMIN`] for two reasons. The first is mechanical:
+        /// minor 7 shipped `WorktreeList` under that bit, so a peer
+        /// advertising it has already promised to decode a shape that does not
+        /// include this, and the only place a new fact can go is a new
+        /// message. The second is a cost. Answering this makes the daemon run
+        /// `git status` on a timer, and a deployment that would rather not pay
+        /// for that withholds exactly this bit — the listing keeps working and
+        /// says nothing about changes, which is precisely what an unknown
+        /// looks like everywhere else in this mechanism.
+        ///
+        /// **It is 23 and not 22, and 22 is not a hole it was keeping clear.**
+        /// This bit and [`Self::RUN_RESTART`] were both written as 21, against
+        /// the same "allocate the next free bit, lowest first"; `RUN_RESTART`
+        /// merged first and kept it. 22 then went to [`Self::TABS`], which was
+        /// in flight while this was being renumbered, so 23 was allocated
+        /// *before* 22 was taken and the two arrived in the opposite order.
+        /// Nothing about that is visible in the final file, which is the whole
+        /// problem: a bit value is permanent at 1.0 and a collision compiles
+        /// silently — one peer's `WORKTREE_CHANGES` is another's `TABS`. The
+        /// rule that comes out of it is **a bit is assigned centrally and never
+        /// derived from what looks free in the tree you happen to have**, and
+        /// `feature_bits_keep_their_values` is what makes a violation a build
+        /// failure rather than a field report.
+        const WORKTREE_CHANGES = 1 << 23;
     }
 }
 
@@ -232,6 +279,7 @@ impl Features {
             .union(Self::WORKTREE_ADMIN)
             .union(Self::RUN_RESTART)
             .union(Self::TABS)
+            .union(Self::WORKTREE_CHANGES)
     }
 
     /// What this build of the daemon supports.
@@ -252,6 +300,7 @@ impl Features {
             .union(Self::WORKTREE_ADMIN)
             .union(Self::RUN_RESTART)
             .union(Self::TABS)
+            .union(Self::WORKTREE_CHANGES)
     }
 }
 
@@ -804,6 +853,15 @@ pub enum ClientMsg {
         /// adopted a worktree into artm may also want it gone.
         include_adopted: bool,
     },
+    /// Which worktrees have something in them that an agent put there.
+    ///
+    /// Answered with [`DaemonMsg::WorktreeChanges`]. This is a **poll**: git
+    /// pushes nothing, so there is no event that could carry it, and the
+    /// client asks on its own slow timer while somebody is looking at a
+    /// sidebar. Asking more often does not make the answer fresher — the
+    /// daemon samples git on a debounce of its own and this message reads
+    /// whatever the last sample said.
+    ListWorktreeChanges,
 }
 
 /// What a harness reports about its agent.
@@ -971,6 +1029,35 @@ pub enum DaemonMsg {
         /// round the loop again.
         removal: Option<RemovalResult>,
     },
+
+    /// The answer to [`ClientMsg::ListWorktreeChanges`].
+    ///
+    /// **A worktree whose status has not been sampled is absent from this
+    /// list, and absence is the only way to say "unknown".** A sampled
+    /// worktree with nothing in it is present with zeros, which is a different
+    /// fact and renders differently: a client draws nothing for an unknown and
+    /// nothing for a clean one, but it must never *jump* to either, and only
+    /// the present-with-zeros case can be ruled out with confidence.
+    /// [`SessionPaths`](Self::SessionPaths) omits a session whose directory
+    /// the daemon cannot name for the same reason.
+    WorktreeChanges(Vec<WorktreeChanged>),
+}
+
+/// What one worktree has in it, as of the daemon's last sample.
+///
+/// Two numbers rather than a bool, because the sidebar draws a magnitude and
+/// because the two halves answer differently-shaped questions: `uncommitted` is
+/// work in progress and `commits` is work an agent finished. A caller that only
+/// wants "anything?" takes `uncommitted > 0 || commits > 0`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorktreeChanged {
+    pub worktree: WorktreeId,
+    /// Modified, staged, untracked and conflicted paths together. A path that
+    /// is both staged and modified again counts twice; see
+    /// [`artm_worktree::Changes`](../../artm-worktree/SPEC.md).
+    pub uncommitted: u32,
+    /// Commits this worktree has and the ref it was branched from does not.
+    pub commits: u32,
 }
 
 /// One worktree, as a listing describes it.
@@ -1033,6 +1120,7 @@ impl ClientMsg {
             Self::ReportAgentState { .. } | Self::ListAgents => Some(Features::AGENT_STATE),
             Self::SpawnHarness { .. } => Some(Features::HARNESS_SPAWN),
             Self::ListWorktrees | Self::RemoveWorktree { .. } => Some(Features::WORKTREE_ADMIN),
+            Self::ListWorktreeChanges => Some(Features::WORKTREE_CHANGES),
             Self::Scroll { .. } | Self::RequestSnapshot { .. } => Some(Features::SCROLLBACK),
             // A run control is ungated — interrupting a run must work against
             // a peer that offers nothing — but one of its actions is newer than
@@ -1091,6 +1179,7 @@ impl DaemonMsg {
             Self::SessionPaths(_) => Some(Features::SESSION_PATHS),
             Self::AgentList(_) => Some(Features::AGENT_STATE),
             Self::WorktreeList { .. } => Some(Features::WORKTREE_ADMIN),
+            Self::WorktreeChanges(_) => Some(Features::WORKTREE_CHANGES),
             Self::HelloOk { .. }
             | Self::HelloErr { .. }
             | Self::Pong { .. }

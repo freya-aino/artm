@@ -32,7 +32,7 @@ rails and ADR-0006 and ADR-0009 are in [SPEC.md](SPEC.md).
 | Module | Contents | Tests |
 |---|---|---|
 | `template` | `${var}` expansion with filters, `Vars`, `expand` | 14 |
-| `worktree` | `check_removable`, `Refusal`, `RemovalContext`, `Origin`, `Status`, `Worktree`, `Reconciliation` | 13 |
+| `worktree` | `check_removable`, `Refusal`, `RemovalContext`, `Origin`, `Status`, `Changes`, `Worktree`, `Reconciliation` | 13 |
 | `worktree` (git) | `GitBackend`, `GitCli`, `parse_worktree_list`, `parse_status_v2`, `parse_git_version` | 17 |
 | `tests/git_cli.rs` | `GitCli` against real scratch repositories | 7 |
 
@@ -111,6 +111,29 @@ this crate under `setsid`.
 `the_slug_filter_makes_a_branch_into_a_path_component`,
 `filters_chain_left_to_right`, `multibyte_text_is_preserved`, and
 `expanding_a_list_expands_every_element`.
+
+## Two questions, two types
+
+`Status` answers *may this be deleted*. `Changes` answers *has an agent done
+anything here* — the question behind `] w`, `[ w` and the sidebar's `±` marker.
+They are not a summary of one another:
+
+- A worktree whose branch is **pushed** has no unpushed work and plenty of
+  changes. `Status::has_unpushed_work` says no; `Changes` says yes.
+- A worktree with a **stash** and nothing else has work worth keeping and no
+  changes. `Status` refuses a removal; `Changes` reports nothing.
+
+`Changes` is a union of uncommitted paths — untracked included — and commits the
+worktree has that the ref it was branched from does not. `GitBackend::changes`
+takes that base ref from the caller, because only the caller recorded it, and
+falls back to "commits reachable from no remote" when it cannot be resolved.
+[SPEC.md](SPEC.md#what-changed-means-and-why-it-is-not-status) argues every
+clause of that from what somebody pressing the key is asking for, including the
+two things it leaves out.
+
+**An error from `changes` is an unknown and never a zero.** The type cannot
+express "not sampled" on purpose: that is the absence of a `Changes`, so nothing
+downstream can render no information as a clean tree.
 
 ## Known gaps
 

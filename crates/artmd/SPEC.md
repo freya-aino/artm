@@ -536,6 +536,92 @@ What the daemon owes a removal:
   sessions do not: a pty is a descriptor and a worktree is a directory. The id
   counter is restored with them, because the id is what a removal request names.
 
+## The one thing this daemon polls
+
+Everything else `artmd` knows is pushed to it. A pty writes, a child exits, a
+harness reports a state; the daemon folds it and publishes an event. **Nothing
+pushes a working-tree change.** There is no inotify artm could trust across a
+network filesystem, no hook a user has not installed, and no `RunEvent` that
+could honestly carry it — so the only way to know whether an agent has done
+anything in its worktree is to ask git, and the only way to keep knowing is to
+ask again. `changes.rs` is that, and the whole of its design is about not asking
+often.
+
+**What one sample costs.** Two `git` subprocesses per worktree: a
+`status --porcelain=v2 --untracked-files=normal` and a `rev-list --count`. The
+status is the expensive half on a large repository, and it is expensive in a way
+artm cannot bound — it is a tree walk against an index artm did not write.
+[artm-worktree's SPEC](../artm-worktree/SPEC.md#what-a-sample-costs) says what
+those two invocations are and what was left out of them to make a poll
+affordable.
+
+**What bounds it.** Four things, and each is a different kind of bound:
+
+1. **Nobody watching, nothing sampled.** The sweep runs only while a client that
+   negotiated `Features::WORKTREE_CHANGES` is connected. A daemon left running
+   overnight with no client attached forks nothing at all — which is the common
+   case for a daemon that has been up for a week — and the first sweep goes out
+   the moment somebody who could be shown the answer connects. This bound lives
+   in `Daemon::poll_worktrees` rather than in the sampler, because it is about
+   who is listening and only the daemon knows that.
+2. **A debounce per worktree.** `POLL_INTERVAL_MS` is 15 s, matching the figure
+   `artm-worktree`'s own module doc has named since that crate was written. It
+   is measured from when a sample *finished*, so a slow sample lengthens the gap
+   after it rather than being asked for again the moment it lands.
+3. **A cap per sweep.** `MAX_PER_SWEEP` is 4, so a daemon with forty worktrees
+   spreads its forks across ticks instead of launching eighty subprocesses in
+   one. The cap is taken round-robin by id, because `BTreeMap` iterates in id
+   order and a cap that always took the lowest ids would mean the fortieth
+   worktree was never sampled at all.
+4. **One sample in flight per worktree.** The case where asking again is worst
+   is a sample that is slow, and this is what stops it.
+
+The worst case is `2 × MAX_PER_SWEEP` forks per tick while somebody is looking,
+and `2n` forks per 15 s in the steady state for `n` worktrees. Nothing is
+configurable yet, and that is named rather than papered over with a key nobody
+has asked for.
+
+**Which side of the grid rule it falls on: neither.**
+[Tabs and scrolling back](#tabs-whose-window-is-active) arrived at *a view of a
+grid is the viewer's; anything that changes a grid is the session's*, and a
+sampled change count answers to neither clause — it is a fact about a directory
+on disk, not about a grid at all, so no client's view of it and no client's
+keystroke can make it differ from any other client's. It is therefore held once,
+in the daemon, like the worktree table it hangs off, and handed to whoever asks:
+not because the rule puts it on the session's side, but because there is only
+one directory and nothing to duplicate. The rule's test — *what does it cost to
+keep one per client?* — comes out as "a second `git status` per client for an
+identical answer", which is the clearest possible no.
+
+**It is a seam for the reason removal is.** The work blocks and
+`Daemon::handle` must not, so a `changes::Job` owns everything the thread needs,
+the thread answers with a `changes::Sample`, and the daemon absorbs it on its own
+thread. The default `Sampler` is `NoSampler`, which samples nothing: a daemon
+that was never given a way to ask git anything reports every worktree as unknown,
+which is the honest answer rather than a stub.
+
+**A sample is pulled, never pushed.** A finished sample sends no message to
+anybody; it changes what the *next* `ListWorktreeChanges` answers. Pushing one
+would make the daemon's sampling clock the client's redraw clock, and a worktree
+whose files are being written continuously would then repaint every sidebar in
+the process.
+
+**Unknown is carried end to end.** A failed sample is a `None`, which clears the
+in-flight flag and leaves whatever was last known in place — overwriting it would
+let one unreadable moment erase a fact that is still true. A worktree that has
+never been sampled is **omitted** from `DaemonMsg::WorktreeChanges` entirely,
+because there is no field in which an absence of information could be mistaken
+for a zero. A sampled worktree with nothing in it is sent, with zeros, because
+that is a different fact and the client says something different about it.
+
+**Changes are a message, not a field.** `WorktreeSummary` was the obvious place
+for two counters and is the wrong one: minor 7 already ships `WorktreeList`
+under `WORKTREE_ADMIN`, and under postcard a new field cannot be feature-gated,
+so an old client would decode the count as somebody's `in_use_by`. The bit is
+its own (`WORKTREE_CHANGES`, bit 21) for a second reason as well — answering
+this is what costs the `git status` above, so a deployment that would rather not
+pay for it withholds exactly this and keeps the listing.
+
 ## The run's cgroup, and the host probe
 
 **Status: required by

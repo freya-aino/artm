@@ -112,6 +112,21 @@ use crate::workbench::{LeaseView, PaneRole, Workbench};
 /// module doc.
 pub const IDLE_TICK: Duration = Duration::from_millis(100);
 
+/// How often this client asks which worktrees have changes in them.
+///
+/// Five seconds, against the daemon's own fifteen-second sampling debounce. The
+/// two clocks are deliberately different and deliberately in this order: asking
+/// three times per sample costs one bare message and one small list, and it
+/// means a sample that lands just after a poll is on screen within five seconds
+/// rather than within thirty. Asking *less* often than the daemon samples would
+/// make the client the slower of the two, which is the one arrangement where
+/// neither interval explains what the user sees.
+///
+/// It is the only thing in this loop on a clock of its own, and it is a poll
+/// because git pushes nothing — see
+/// [`artm_proto::ClientMsg::ListWorktreeChanges`].
+pub const CHANGES_POLL: Duration = Duration::from_secs(5);
+
 /// The read timeout the socket wants once the loop owns it.
 ///
 /// Not [`crate::cli::REPLY_TIMEOUT`]: past the handshake and the `Attach` there
@@ -672,6 +687,11 @@ pub struct Attachment<D: Duplex> {
     /// fired a half-typed chord would make `g t` unusable on any machine whose
     /// user types slower than [`IDLE_TICK`].
     pending_since: Option<Instant>,
+    /// When this client last asked which worktrees have changes.
+    ///
+    /// `None` until the first ask, which happens with the other baselines right
+    /// after the attach. See [`CHANGES_POLL`].
+    changes_polled: Option<Instant>,
 }
 
 impl<D: Duplex> Attachment<D> {
@@ -721,6 +741,7 @@ impl<D: Duplex> Attachment<D> {
             pattern: None,
             scan: None,
             copy_request: None,
+            changes_polled: None,
             needs_paint: true,
             exit: None,
             chord_timeout: Duration::from_millis(loaded.config.keymap.timeout.0),
@@ -870,7 +891,33 @@ impl<D: Duplex> Attachment<D> {
         if self.agreed(artm_proto::Features::AGENT_STATE) {
             self.client.request(&ClientMsg::ListAgents)?;
         }
+        self.poll_changes()?;
         Ok(())
+    }
+
+    /// Ask which worktrees have changes in them, at most every
+    /// [`CHANGES_POLL`].
+    ///
+    /// The one thing this client asks for on a clock. Everything else it knows
+    /// arrives because something happened — a pty wrote, a run changed state,
+    /// a session was created — and a working tree changing is the one fact in
+    /// the product that nothing anywhere can push. The debounce is here rather
+    /// than at the call sites so that calling it from the baselines, from a
+    /// tick and from an event batch all cost the same: nothing, until it is
+    /// time.
+    ///
+    /// A daemon that did not negotiate the bit is never asked at all — sending
+    /// an ungated message is a protocol error on this side — and every worktree
+    /// then stays unknown and draws nothing, which is exactly what it is.
+    fn poll_changes(&mut self) -> Result<()> {
+        if !self.agreed(artm_proto::Features::WORKTREE_CHANGES) {
+            return Ok(());
+        }
+        if self.changes_polled.is_some_and(|at| at.elapsed() < CHANGES_POLL) {
+            return Ok(());
+        }
+        self.changes_polled = Some(Instant::now());
+        self.client.request(&ClientMsg::ListWorktreeChanges)
     }
 
     /// Whether a feature was negotiated with this daemon.
@@ -922,6 +969,14 @@ impl<D: Duplex> Attachment<D> {
         }
         self.expire_chord()?;
         self.raise_chord_hint();
+        // Once per pass, debounced: the loop wakes on input, on the wire and on
+        // the idle tick, and none of those is a clock. Putting the ask here
+        // rather than on a timer of its own means a client whose terminal is
+        // busy polls no more often than one that is idle, and a detached client
+        // polls not at all because this loop is not running.
+        if self.exit.is_none() {
+            self.poll_changes()?;
+        }
         self.flush_copy(backend)?;
         self.follow_modes(backend)?;
         self.check_size(driver, backend)?;
@@ -1084,6 +1139,14 @@ impl<D: Duplex> Attachment<D> {
             DaemonMsg::AgentList(agents) => {
                 self.roster.adopt_agents(agents);
                 self.follow_selection();
+                self.needs_paint = true;
+            }
+            DaemonMsg::WorktreeChanges(changes) => {
+                // A whole answer, so it replaces rather than merges, and a
+                // repaint because a `±` may have appeared or gone. No cursor
+                // movement: `] w` moves the cursor and an arriving poll must
+                // not, or the sidebar would wander while somebody reads it.
+                self.roster.adopt_changes(changes);
                 self.needs_paint = true;
             }
             DaemonMsg::Events(events) => {
@@ -2119,6 +2182,8 @@ impl<D: Duplex> Attachment<D> {
             }
             "agent.focus_next_awaiting" => self.jump_awaiting(false),
             "agent.focus_prev_awaiting" => self.jump_awaiting(true),
+            "agent.next_changed" => self.jump_changed(false),
+            "agent.prev_changed" => self.jump_changed(true),
             // The cursor, explicitly, for a user who would rather not change
             // which pane has focus to move it.
             "agent.next_pane" => self.move_cursor(i32::try_from(count.max(1)).unwrap_or(1)),
@@ -2718,6 +2783,47 @@ impl<D: Duplex> Attachment<D> {
                 self.bench.focus_role(PaneRole::View);
             }
             None => self.note = "nothing is waiting on you".to_owned(),
+        }
+    }
+
+    /// Put the cursor on the next agent that has changed something.
+    ///
+    /// `<leader> n`'s sibling, and the same movement exactly: one cursor, the
+    /// view follows it, focus goes to the view. The difference is only which
+    /// question orders the list, and that is on purpose — a second way of
+    /// moving a cursor would be a second thing to learn about a sidebar that
+    /// has one.
+    ///
+    /// What it says when it finds nothing is three different sentences,
+    /// because three different things are wrong and only one of them is "there
+    /// is nothing to see". An agent working in the session's own folder has no
+    /// worktree at all, which is the common case today and not a failure; a
+    /// worktree nobody has sampled is an unknown, not a clean tree; and a
+    /// sampled, clean set of worktrees is genuinely nothing to go to.
+    fn jump_changed(&mut self, backwards: bool) {
+        let from = self.tree.selected_agent();
+        let next =
+            if backwards { self.roster.prev_changed(from) } else { self.roster.next_changed(from) };
+        match next {
+            Some(run) => {
+                self.cursor_chosen = true;
+                self.tree.select_agent(run);
+                self.follow_selection();
+                self.bench.focus_role(PaneRole::View);
+            }
+            None if !self.roster.any_worktree() => {
+                self.note = "no agent is working in a worktree; \
+                             `artm agent spawn <harness> --branch <branch>` makes one"
+                    .to_owned();
+            }
+            None if !self.roster.any_changes_known() => {
+                self.note = if self.agreed(artm_proto::Features::WORKTREE_CHANGES) {
+                    "no worktree has been looked at yet".to_owned()
+                } else {
+                    "this daemon does not report worktree changes".to_owned()
+                };
+            }
+            None => self.note = "nothing has changed in any worktree".to_owned(),
         }
     }
 
@@ -4372,6 +4478,117 @@ mod tests {
             "a run that said it is waiting has left the pane free to answer in"
         );
         assert!(a.workbench().lease().could_claim(), "so typing may take it");
+    }
+
+    // ------------------------------------------------- `] w` and `[ w`
+
+    fn with_worktree(
+        run: artm_core::RunId,
+        worktree: Option<artm_core::WorktreeId>,
+    ) -> artm_proto::AgentSummary {
+        artm_proto::AgentSummary {
+            session: SessionId::from_parts(1, 1),
+            pane: pane_id(1),
+            run,
+            label: Some("fix".to_owned()),
+            harness: None,
+            state: TaskState::Working,
+            confidence: Confidence::Certain,
+            exit_code: None,
+            worktree,
+        }
+    }
+
+    fn wt(n: u32) -> artm_core::WorktreeId {
+        <artm_core::WorktreeId as artm_core::Key>::from_parts(n, 1)
+    }
+
+    /// The case the keys spend most of their life in today: a run in the
+    /// session's own folder, which is not a worktree. The cursor must not move
+    /// and the client must say what is actually true, rather than reporting
+    /// that nothing has changed -- which would be a claim about the agents when
+    /// the fact is that artm has nothing to look in.
+    #[test]
+    fn next_changed_with_nothing_in_a_worktree_says_so_and_leaves_the_cursor_alone() {
+        let run = artm_core::RunId::from_parts(7, 1);
+        let g = grid_with("shell", Size::new(60, 39));
+        let (mut a, mut peer) =
+            attached(vec![pane(0, None), pane(1, Some(run))], &[(pane_id(0), &g)]);
+        peer.say(&DaemonMsg::AgentList(vec![with_worktree(run, None)])).expect("say");
+        let (_exit, _b) = drive(&mut a, &[]);
+
+        a.action("agent.next_changed", 1).expect("the action must not fail");
+        assert_eq!(a.tree().selected_agent(), None, "there was nowhere to go");
+        assert!(a.note.contains("no agent is working in a worktree"), "{:?}", a.note);
+    }
+
+    /// A worktree exists and nobody has sampled it. Still no movement -- and a
+    /// *different* sentence, because "nobody has looked" and "there is nothing
+    /// there" are the two things this mechanism exists to keep apart.
+    #[test]
+    fn next_changed_with_nothing_sampled_yet_says_nobody_has_looked() {
+        let run = artm_core::RunId::from_parts(7, 1);
+        let g = grid_with("shell", Size::new(60, 39));
+        let (mut a, mut peer) =
+            attached(vec![pane(0, None), pane(1, Some(run))], &[(pane_id(0), &g)]);
+        peer.say(&DaemonMsg::AgentList(vec![with_worktree(run, Some(wt(1)))])).expect("say");
+        let (_exit, _b) = drive(&mut a, &[]);
+
+        a.action("agent.next_changed", 1).expect("the action must not fail");
+        assert_eq!(a.tree().selected_agent(), None);
+        assert!(
+            a.note.contains("looked at yet") || a.note.contains("does not report"),
+            "{:?}",
+            a.note
+        );
+
+        // And once a sample says the worktree is clean, the sentence changes
+        // again: there is now an answer, and it is that there is nothing to go
+        // to.
+        a.absorb(&DaemonMsg::WorktreeChanges(vec![artm_proto::WorktreeChanged {
+            worktree: wt(1),
+            uncommitted: 0,
+            commits: 0,
+        }]))
+        .expect("absorb");
+        a.action("agent.next_changed", 1).expect("the action must not fail");
+        assert_eq!(a.tree().selected_agent(), None);
+        assert!(a.note.contains("nothing has changed"), "{:?}", a.note);
+    }
+
+    /// And the movement itself: the same landing as `<leader> n`, because it is
+    /// the same gesture pointed at a different question.
+    #[test]
+    fn next_changed_lands_the_cursor_and_the_view_on_the_agent_that_did_something() {
+        let run = artm_core::RunId::from_parts(7, 1);
+        let g = grid_with("shell", Size::new(60, 39));
+        let (mut a, mut peer) =
+            attached(vec![pane(0, None), pane(1, Some(run))], &[(pane_id(0), &g)]);
+        peer.say(&DaemonMsg::AgentList(vec![with_worktree(run, Some(wt(1)))])).expect("say");
+        peer.say(&DaemonMsg::WorktreeChanges(vec![artm_proto::WorktreeChanged {
+            worktree: wt(1),
+            uncommitted: 2,
+            commits: 1,
+        }]))
+        .expect("say");
+        let (_exit, _b) = drive(&mut a, &[]);
+
+        a.action("agent.next_changed", 1).expect("the action must not fail");
+        assert_eq!(a.tree().selected_agent(), Some(run));
+        assert_eq!(a.workbench().view_pane(), Some(pane_id(1)), "the view follows the cursor");
+        assert_eq!(a.workbench().focus(), PaneRole::View);
+    }
+
+    /// Nothing pushes a working-tree change, so the client has to ask. If this
+    /// regresses the sidebar is correct exactly once, at attach, and then goes
+    /// stale.
+    #[test]
+    fn the_client_asks_which_worktrees_have_changes_exactly_once_per_interval() {
+        let (mut a, mut peer, _g) = plain_shell();
+        let (_exit, _b) = drive(&mut a, &[]);
+        let sent = peer.received().expect("decode");
+        let asks = sent.iter().filter(|m| matches!(m, ClientMsg::ListWorktreeChanges)).count();
+        assert_eq!(asks, 1, "one ask per `CHANGES_POLL`, not one per pass: {sent:?}");
     }
 
     // ------------------------------------------------------- the new panes

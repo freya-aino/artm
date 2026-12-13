@@ -71,6 +71,10 @@ impl Harness {
             // `RefusingRemover`, so this channel exists only because `serve`
             // reads it.
             let (_removed_tx, removed_rx) = tokio::sync::mpsc::unbounded_channel();
+            // Nor does it sample one: the default `NoSampler` stays, so every
+            // worktree's changes are unknown and this channel exists only
+            // because `serve` reads it.
+            let (_sample_tx, sample_rx) = tokio::sync::mpsc::unbounded_channel();
             let cfg = artmd::serve::ServeConfig {
                 runtime_dir: runtime_for_thread.clone(),
                 state_dir: state_for_thread,
@@ -81,7 +85,8 @@ impl Harness {
             };
             // The socket exists from here on: `serve` binds before it awaits.
             drop(ready_tx);
-            if let Err(e) = artmd::serve::block_on_serve(daemon, lock, cfg, deferred_rx, removed_rx)
+            if let Err(e) =
+                artmd::serve::block_on_serve(daemon, lock, cfg, deferred_rx, removed_rx, sample_rx)
             {
                 // Not `eprintln!`: the lints forbid it, and a test that fails
                 // because its daemon stopped fails on its own assertion

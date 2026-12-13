@@ -124,6 +124,14 @@ pub struct RosterEntry {
     /// Milliseconds in the current state, from the event that set it.
     pub in_state_ms: u64,
     pub exit_code: Option<i32>,
+    /// The worktree this agent is working in, once the inventory has said.
+    ///
+    /// `None` is two different things and both draw the same: an inventory
+    /// that has not arrived, and an agent running in the session's own folder
+    /// — which is the common case today and not a worktree at all. Neither can
+    /// have changes attributed to it, so neither is ever drawn with a change
+    /// marker, and `] w` passes over both.
+    pub worktree: Option<artm_core::WorktreeId>,
 }
 
 impl RosterEntry {
@@ -144,6 +152,7 @@ impl RosterEntry {
             urgency: Urgency::default(),
             in_state_ms: 0,
             exit_code: None,
+            worktree: None,
         }
     }
 
@@ -273,6 +282,48 @@ pub(crate) fn tabs(windows: &[artm_core::WindowId], active: Option<artm_core::Wi
     s
 }
 
+/// What one worktree has in it, as the client was told.
+///
+/// [`artm_proto::WorktreeChanged`] without the id, which is the map's key. A
+/// value of this type is always an *answer*: a worktree nobody has sampled has
+/// no entry at all, and `Changed::default()` means a sample that found nothing
+/// — a fact, and a different one from silence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Changed {
+    pub uncommitted: u32,
+    pub commits: u32,
+}
+
+impl Changed {
+    /// Whether anything at all has happened here.
+    #[must_use]
+    pub const fn any(&self) -> bool {
+        self.uncommitted > 0 || self.commits > 0
+    }
+
+    /// One number for the sidebar: everything, added up.
+    ///
+    /// The two halves are summed rather than drawn apart because the row has
+    /// one slot for them, and because the distinction a glance wants is
+    /// *something or nothing* — which of the two kinds it is matters once you
+    /// are already looking at the agent.
+    #[must_use]
+    pub const fn total(&self) -> u32 {
+        self.uncommitted.saturating_add(self.commits)
+    }
+}
+
+/// The marker for a worktree with something in it.
+///
+/// `±` for the reason the state glyphs are what they are: one column, no
+/// colour, legible in a terminal font, and already meaning "changed" to anybody
+/// who has read a diff. It is drawn with a count and only when the count is
+/// known and non-zero — the rule [`crate::spaces::Space::shells`] follows, and
+/// for the same reason it keeps [`crate::spaces::Space::panes`] behind an
+/// `Option`: a zero is noise the eye has to subtract, and a marker for a
+/// worktree nobody has looked at would be a claim nobody made.
+pub const CHANGED: char = '±';
+
 /// Every run the client knows about, built from the event stream.
 ///
 /// From events and nothing else: the roster never asks for a cell of terminal
@@ -282,6 +333,14 @@ pub(crate) fn tabs(windows: &[artm_core::WindowId], active: Option<artm_core::Wi
 #[derive(Debug, Default, Clone)]
 pub struct Roster {
     entries: Vec<RosterEntry>,
+    /// What each worktree has in it, as of the daemon's last sample.
+    ///
+    /// A map rather than a field on an entry, because changes belong to a
+    /// *worktree* and two agents can share one — and because a project's own
+    /// worktree has no agent to hang it off at all. A worktree absent from the
+    /// map has no known status, which is the only way the daemon says
+    /// "unknown": see [`artm_proto::DaemonMsg::WorktreeChanges`].
+    changes: std::collections::BTreeMap<artm_core::WorktreeId, Changed>,
     /// The last event sequence applied, so a reconnect can resume rather than
     /// replay, and a `SubscriberLagged` is visible as a gap.
     last_seq: u64,
@@ -341,6 +400,7 @@ impl Roster {
                     e.harness = a.harness.clone();
                     e.listed = true;
                     e.pane = a.pane;
+                    e.worktree = a.worktree;
                     if e.label.is_empty()
                         && let Some(label) = &a.label
                     {
@@ -357,6 +417,7 @@ impl Roster {
                     e.confidence = a.confidence;
                     e.urgency = crate::status::urgency_for(a.state);
                     e.exit_code = a.exit_code;
+                    e.worktree = a.worktree;
                     self.entries.push(e);
                 }
             }
@@ -566,6 +627,108 @@ impl Roster {
             // first `<leader> n` would.
             None => ordered.last().copied(),
         }
+    }
+
+    /// Adopt a `WorktreeChanges` reply.
+    ///
+    /// Replaces the map wholesale, like `SessionPaths` does and for the same
+    /// reason: it is a whole answer, so arriving late, twice or out of order
+    /// changes nothing. A worktree that has dropped out of the answer has gone
+    /// back to unknown, which is the truth — it was removed, or the daemon lost
+    /// the record — and keeping the last number would be showing a count for a
+    /// directory that may not exist.
+    pub fn adopt_changes(&mut self, changes: &[artm_proto::WorktreeChanged]) {
+        self.changes = changes
+            .iter()
+            .map(|c| (c.worktree, Changed { uncommitted: c.uncommitted, commits: c.commits }))
+            .collect();
+    }
+
+    /// What is in one worktree, or `None` if nobody has sampled it.
+    #[must_use]
+    pub fn changes_of(&self, worktree: artm_core::WorktreeId) -> Option<Changed> {
+        self.changes.get(&worktree).copied()
+    }
+
+    /// What is in the worktree one agent is working in.
+    ///
+    /// `None` for an agent with no worktree, which is the common case: a run in
+    /// the session's own folder has nothing artm could attribute changes to.
+    #[must_use]
+    pub fn changes_for(&self, e: &RosterEntry) -> Option<Changed> {
+        e.worktree.and_then(|w| self.changes_of(w))
+    }
+
+    /// Whether any agent is working in a worktree at all.
+    ///
+    /// What `] w` asks before saying nothing has changed, because the two cases
+    /// read completely differently: "nothing has changed" is news about the
+    /// agents, and "no agent is in a worktree" is news about this daemon's
+    /// configuration.
+    #[must_use]
+    pub fn any_worktree(&self) -> bool {
+        self.entries.iter().any(|e| e.worktree.is_some())
+    }
+
+    /// Whether any worktree's status is known at all.
+    ///
+    /// Distinguishes "sampled and clean" from "not sampled", which the key must
+    /// say differently: one of them means there is nothing to go to, and the
+    /// other means nobody knows yet.
+    #[must_use]
+    pub fn any_changes_known(&self) -> bool {
+        self.entries.iter().any(|e| self.changes_for(e).is_some())
+    }
+
+    /// The run `agent.prev_changed` should jump to.
+    ///
+    /// [`Self::next_changed`]'s ordering walked the other way, so `] w` and
+    /// `[ w` are inverses rather than two traversals that disagree at the ends.
+    #[must_use]
+    pub fn prev_changed(&self, before: Option<RunId>) -> Option<RunId> {
+        let ordered = self.changed_order();
+        if ordered.is_empty() {
+            return None;
+        }
+        match before.and_then(|r| ordered.iter().position(|x| *x == r)) {
+            Some(i) => Some(ordered[(i + ordered.len() - 1) % ordered.len()]),
+            None => ordered.last().copied(),
+        }
+    }
+
+    /// The run `] w` should jump to: the next agent that has done something.
+    ///
+    /// The same shape as [`Self::next_awaiting`] down to the wrap, because it
+    /// is the same gesture pointed at a different question and two keys that
+    /// moved a cursor differently would be two things to learn. What it is
+    /// *not* is a filter on state: an agent that has finished and left a diff
+    /// behind is the most interesting thing on this list, and a dead run with
+    /// uncommitted work is exactly what somebody pressing this has lost track
+    /// of.
+    #[must_use]
+    pub fn next_changed(&self, after: Option<RunId>) -> Option<RunId> {
+        let ordered = self.changed_order();
+        if ordered.is_empty() {
+            return None;
+        }
+        match after.and_then(|r| ordered.iter().position(|x| *x == r)) {
+            Some(i) => Some(ordered[(i + 1) % ordered.len()]),
+            None => Some(ordered[0]),
+        }
+    }
+
+    /// The agents with known, non-zero changes, in the order the sidebar draws
+    /// them.
+    ///
+    /// `sorted()` rather than an order of its own: the cursor lands where the
+    /// eye already is, and a traversal that visited rows in a different order
+    /// than they are drawn is a cursor that appears to jump backwards.
+    fn changed_order(&self) -> Vec<RunId> {
+        self.sorted()
+            .into_iter()
+            .filter(|e| self.changes_for(e).is_some_and(|c| c.any()))
+            .map(|e| e.run)
+            .collect()
     }
 
     /// The run the "go to what is waiting for me" binding should jump to.
@@ -985,6 +1148,117 @@ mod tests {
         // cannot disagree, and guessing here would hide it if they ever did.
         assert_eq!(tabs(&ids, None), "tabs 1 2 3");
         assert_eq!(tabs(&[], None), "tabs");
+    }
+
+    // ---- `] w` and `[ w` ----
+
+    fn worktree(n: u32) -> artm_core::WorktreeId {
+        <artm_core::WorktreeId as Key>::from_parts(n, 1)
+    }
+
+    fn agent(n: u32, wt: Option<u32>) -> artm_proto::AgentSummary {
+        artm_proto::AgentSummary {
+            session: artm_core::SessionId::from_parts(1, 1),
+            pane: pane(n),
+            run: run(n),
+            label: Some(format!("a{n}")),
+            harness: None,
+            state: TaskState::Working,
+            confidence: Confidence::Certain,
+            exit_code: None,
+            worktree: wt.map(worktree),
+        }
+    }
+
+    fn seen(n: u32, uncommitted: u32, commits: u32) -> artm_proto::WorktreeChanged {
+        artm_proto::WorktreeChanged { worktree: worktree(n), uncommitted, commits }
+    }
+
+    /// The one case the whole mechanism is shaped around. A worktree nobody has
+    /// sampled must not be jumped to and must not be reported as clean: if this
+    /// regresses, `] w` sends somebody to a repository on the strength of no
+    /// information at all.
+    #[test]
+    fn an_unsampled_worktree_is_neither_jumped_to_nor_called_clean() {
+        let mut r = Roster::new();
+        r.adopt_agents(&[agent(1, Some(1))]);
+        assert!(r.any_worktree(), "the agent has a worktree");
+        assert!(!r.any_changes_known(), "and nobody has looked in it");
+        assert_eq!(r.next_changed(None), None);
+        assert_eq!(r.changes_of(worktree(1)), None);
+    }
+
+    /// A sampled, clean worktree is an *answer*, and the difference from the
+    /// case above is what lets the key say two different things.
+    #[test]
+    fn a_sampled_clean_worktree_is_known_and_still_not_jumped_to() {
+        let mut r = Roster::new();
+        r.adopt_agents(&[agent(1, Some(1))]);
+        r.adopt_changes(&[seen(1, 0, 0)]);
+        assert!(r.any_changes_known(), "a zero is an answer");
+        assert_eq!(r.next_changed(None), None, "there is still nothing to go to");
+    }
+
+    /// The common case today: a run in the session's own folder. Nothing can be
+    /// attributed to it, so the key must say so rather than say nothing has
+    /// changed — which would be a claim about agents rather than about artm.
+    #[test]
+    fn with_nothing_in_a_worktree_at_all_there_is_nothing_to_jump_to() {
+        let mut r = Roster::new();
+        r.adopt_agents(&[agent(1, None), agent(2, None)]);
+        assert!(!r.any_worktree());
+        assert!(!r.any_changes_known());
+        assert_eq!(r.next_changed(None), None);
+        assert_eq!(r.prev_changed(None), None);
+    }
+
+    /// The traversal itself, and the invariant it shares with `<leader> n`: the
+    /// two directions are inverses, and both wrap. A `] w` that stopped at the
+    /// end would leave the last changed agent unreachable from the first.
+    #[test]
+    fn the_two_directions_are_inverses_and_the_cycle_wraps() {
+        let mut r = Roster::new();
+        r.adopt_agents(&[agent(1, Some(1)), agent(2, Some(2)), agent(3, Some(3))]);
+        // Only two of the three have anything in them.
+        r.adopt_changes(&[seen(1, 2, 0), seen(2, 0, 0), seen(3, 0, 4)]);
+
+        let first = r.next_changed(None).expect("one of them has changes");
+        let second = r.next_changed(Some(first)).expect("and another");
+        assert_ne!(first, second);
+        assert_ne!(second, run(2), "the clean one is never visited");
+        assert_eq!(r.next_changed(Some(second)), Some(first), "the cycle wraps");
+        assert_eq!(r.prev_changed(Some(second)), Some(first), "the two must be inverses");
+        assert_eq!(
+            r.prev_changed(None),
+            Some(second),
+            "a first `[ w` lands on the far end, not where `] w` would"
+        );
+    }
+
+    /// Committed work counts. An agent that finished its task and committed is
+    /// the most interesting row on the list, and its tree is clean by every
+    /// uncommitted measure.
+    #[test]
+    fn commits_alone_are_enough_to_be_changed() {
+        let mut r = Roster::new();
+        r.adopt_agents(&[agent(1, Some(1))]);
+        r.adopt_changes(&[seen(1, 0, 3)]);
+        assert_eq!(r.next_changed(None), Some(run(1)));
+        assert_eq!(r.changes_of(worktree(1)).map(|c| c.total()), Some(3));
+    }
+
+    /// A whole answer replaces the last one, so a worktree that has dropped out
+    /// of it goes back to unknown rather than keeping a count for a directory
+    /// that may since have been removed.
+    #[test]
+    fn a_worktree_missing_from_a_later_answer_goes_back_to_unknown() {
+        let mut r = Roster::new();
+        r.adopt_agents(&[agent(1, Some(1))]);
+        r.adopt_changes(&[seen(1, 5, 0)]);
+        assert!(r.any_changes_known());
+        r.adopt_changes(&[]);
+        assert!(!r.any_changes_known(), "it was not kept");
+        assert_eq!(r.next_changed(None), None);
     }
 
     #[test]

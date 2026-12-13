@@ -137,6 +137,7 @@ pub async fn serve(
     cfg: ServeConfig,
     mut deferred: mpsc::UnboundedReceiver<Deferred>,
     mut removals: mpsc::UnboundedReceiver<crate::remove::Outcome>,
+    mut samples: mpsc::UnboundedReceiver<crate::changes::Sample>,
 ) -> Result<()> {
     let listener = UnixListener::bind(lock.socket_path())?;
     set_socket_private(lock.socket_path())?;
@@ -210,6 +211,16 @@ pub async fn serve(
             // the table says at the moment it sends.
             Some(outcome) = removals.recv() => {
                 daemon.worktree_removed(outcome);
+            }
+
+            // A finished `git status`. Nothing goes out: the client polls for
+            // this, so a sample changes what the *next* answer says and never
+            // pushes a message at anybody. That is deliberate — a push would
+            // make the daemon's sampling clock the client's redraw clock, and
+            // a worktree whose files are being written continuously would then
+            // repaint every sidebar in the process.
+            Some(sample) = samples.recv() => {
+                daemon.worktree_sampled(sample, now_ms());
             }
 
             Some(reply) = deferred.recv() => {
@@ -625,11 +636,12 @@ pub fn block_on_serve(
     cfg: ServeConfig,
     deferred: mpsc::UnboundedReceiver<Deferred>,
     removals: mpsc::UnboundedReceiver<crate::remove::Outcome>,
+    samples: mpsc::UnboundedReceiver<crate::changes::Sample>,
 ) -> Result<()> {
     let runtime =
         tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(Error::Io)?;
     let local = tokio::task::LocalSet::new();
-    local.block_on(&runtime, serve(daemon, lock, cfg, deferred, removals))
+    local.block_on(&runtime, serve(daemon, lock, cfg, deferred, removals, samples))
 }
 
 #[cfg(test)]

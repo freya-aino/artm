@@ -144,6 +144,10 @@ pub struct Daemon {
     /// daemon does and therefore the one with a seam of its own. See
     /// [`crate::remove`].
     remover: Box<dyn crate::remove::Remover>,
+    /// How a worktree's changes are sampled. A seam for the reason the remover
+    /// is one — the work forks `git` and this struct does no I/O — and the
+    /// default samples nothing. See [`crate::changes`].
+    sampler: Box<dyn crate::changes::Sampler>,
     /// The run's cgroup leaf: the host lever ADR-0039 puts in this daemon,
     /// injected for the same reason the remover and the git backend are. See
     /// [`crate::cgroup`].
@@ -269,6 +273,11 @@ impl Daemon {
             // operation here that deletes something: a daemon that was never
             // given a remover removes nothing.
             remover: Box::new(crate::remove::RefusingRemover),
+            // Replaced by `with_sampler` where a real one is wanted. The
+            // default samples nothing, which reports every worktree's changes
+            // as unknown — the honest answer for a daemon that was never given
+            // a way to ask git anything.
+            sampler: Box::new(crate::changes::NoSampler),
             // Replaced by `with_cgroups` on a real host. The default bounds
             // nothing, which is the right default for a mechanism whose
             // failure mode is killing processes in somebody else's cgroup: a
@@ -433,6 +442,22 @@ impl Daemon {
                         ErrorCode::FeatureNotNegotiated,
                         "this connection did not negotiate WORKTREE_ADMIN, so the daemon cannot \
                          answer with a WorktreeList",
+                    )
+                }
+            }
+            ClientMsg::ListWorktreeChanges => {
+                // The same out-loud refusal as `ListWorktrees`: a client owed
+                // an answer must be told, not left waiting on a message the
+                // delivery filter dropped.
+                if self.allows(client, artm_proto::Features::WORKTREE_CHANGES) {
+                    let changes = self.worktree_changes();
+                    self.reply(client, DaemonMsg::WorktreeChanges(changes))
+                } else {
+                    self.fail(
+                        client,
+                        ErrorCode::FeatureNotNegotiated,
+                        "this connection did not negotiate WORKTREE_CHANGES, so the daemon \
+                         cannot answer with a WorktreeChanges",
                     )
                 }
             }
@@ -733,6 +758,18 @@ impl Daemon {
         self
     }
 
+    /// Give this daemon a way to sample what is in its worktrees.
+    ///
+    /// A builder for [`Self::with_remover`]'s reason: the real sampler needs a
+    /// channel that `main` owns, and a test that is not about the poll should
+    /// not have to mention one. Without it every worktree's changes stay
+    /// unknown, which is a thing the whole mechanism can express.
+    #[must_use]
+    pub fn with_sampler(mut self, sampler: Box<dyn crate::changes::Sampler>) -> Self {
+        self.sampler = sampler;
+        self
+    }
+
     /// Give this daemon a cgroup subtree to build run leaves in.
     ///
     /// Separate from `new` because discovering one reads `/proc` and
@@ -776,6 +813,71 @@ impl Daemon {
                 in_use_by: u32::try_from(self.sessions_inside(r.path())).unwrap_or(u32::MAX),
             })
             .collect()
+    }
+
+    /// What each sampled worktree has in it.
+    ///
+    /// **A worktree that has not been sampled is left out.** That is the whole
+    /// of how an unknown crosses the wire: there is no `Option` on
+    /// [`artm_proto::WorktreeChanged`] for a client to mistake for a zero, and
+    /// a client holding a map keyed by id simply never learns of the ones that
+    /// are absent. `SessionPaths` omits a session whose directory the daemon
+    /// cannot name for the same reason.
+    fn worktree_changes(&self) -> Vec<artm_proto::WorktreeChanged> {
+        self.worktrees
+            .iter()
+            .filter_map(|r| {
+                r.changes.map(|c| artm_proto::WorktreeChanged {
+                    worktree: r.worktree.id,
+                    uncommitted: c.uncommitted,
+                    commits: c.commits,
+                })
+            })
+            .collect()
+    }
+
+    /// Start whatever samples are due, if anybody could be shown the answer.
+    ///
+    /// Called from [`Self::tick`], which is the only clock this daemon has. The
+    /// first bound in [`crate::changes`] is here rather than in the sampler:
+    /// **nobody watching, nothing sampled.** A daemon left running overnight
+    /// with no client attached forks no `git` at all, and the moment a client
+    /// that negotiated the bit connects, the first sweep goes out.
+    fn poll_worktrees(&mut self, now_ms: u64) {
+        if self.worktrees.is_empty() {
+            return;
+        }
+        let watched = self
+            .clients
+            .iter()
+            .any(|(_, c)| c.negotiated.allows(artm_proto::Features::WORKTREE_CHANGES));
+        if !watched {
+            return;
+        }
+        let jobs = self.worktrees.due_for_sampling(
+            now_ms,
+            crate::changes::POLL_INTERVAL_MS,
+            crate::changes::MAX_PER_SWEEP,
+        );
+        if jobs.is_empty() {
+            return;
+        }
+        let ids: Vec<artm_core::WorktreeId> = jobs.iter().map(|j| j.worktree).collect();
+        if let Err(e) = self.sampler.sample(jobs) {
+            // The sweep marked them out; a sampler that refused never will
+            // report back, so the flags are cleared here or they are stuck
+            // forever and the worktree is never sampled again.
+            tracing::debug!(error = %e, "a worktree sweep was refused");
+            for id in ids {
+                self.worktrees
+                    .sampled(crate::changes::Sample { worktree: id, changes: None }, now_ms);
+            }
+        }
+    }
+
+    /// Absorb a finished sample. Called by `serve` from the blocking half.
+    pub fn worktree_sampled(&mut self, sample: crate::changes::Sample, now_ms: u64) {
+        self.worktrees.sampled(sample, now_ms);
     }
 
     /// How many sessions have a pane working inside a path.
@@ -1928,8 +2030,8 @@ impl Daemon {
         // the id comes from. `WorktreeId` on the wire carried `None` for every
         // session and every agent until this line existed.
         let id = self.worktrees.next_id();
-        self.worktrees.insert(crate::worktrees::WorktreeRecord {
-            worktree: artm_worktree::Worktree {
+        self.worktrees.insert(crate::worktrees::WorktreeRecord::new(
+            artm_worktree::Worktree {
                 id,
                 workspace: WorkspaceId::from_parts(0, 1),
                 path: path.clone(),
@@ -1948,8 +2050,8 @@ impl Daemon {
                 last_seen_ms: now_ms,
                 status: None,
             },
-            repo: repo.to_path_buf(),
-        });
+            repo.to_path_buf(),
+        ));
         Ok(path)
     }
 
@@ -2704,6 +2806,7 @@ impl Daemon {
     /// the daemon's job is not to defeat it by queueing per write.
     pub fn tick(&mut self, now_ms: u64) -> Vec<Out> {
         self.reclaim_due_cgroups(now_ms);
+        self.poll_worktrees(now_ms);
         let mut out = self.drain_ptys(now_ms);
         out.extend(self.frame(now_ms));
         out.extend(self.flush_events(now_ms));
@@ -3143,8 +3246,8 @@ impl Daemon {
         // worktrees artm created and can no longer remove.
         self.worktrees.restore_slot(state.next_worktree_slot);
         for w in &state.worktrees {
-            self.worktrees.insert(crate::worktrees::WorktreeRecord {
-                worktree: artm_worktree::Worktree {
+            self.worktrees.insert(crate::worktrees::WorktreeRecord::new(
+                artm_worktree::Worktree {
                     id: w.id,
                     workspace: WorkspaceId::from_parts(0, 1),
                     path: w.path.clone(),
@@ -3164,8 +3267,8 @@ impl Daemon {
                     last_seen_ms: now_ms,
                     status: None,
                 },
-                repo: w.repo.clone(),
-            });
+                w.repo.clone(),
+            ));
         }
         let mut out = Vec::new();
         for r in &state.runs {
@@ -3442,6 +3545,14 @@ pub(crate) mod tests {
 
         fn status(&self, _worktree: &std::path::Path) -> Result<artm_worktree::worktree::Status> {
             self.check().map(|()| artm_worktree::worktree::Status::default())
+        }
+
+        fn changes(
+            &self,
+            _worktree: &std::path::Path,
+            _base: Option<&str>,
+        ) -> Result<artm_worktree::Changes> {
+            self.check().map(|()| artm_worktree::Changes::default())
         }
 
         fn add_worktree(
@@ -3877,6 +3988,204 @@ pub(crate) mod tests {
             listed[0].in_use_by, 1,
             "the agent's pane is working in it, which is what refuses a removal"
         );
+    }
+
+    /// Unknown is absent. A worktree the daemon has never sampled must not
+    /// appear in the answer at all -- a client told "0 and 0" would draw a
+    /// repository as examined and clean when nobody has examined it.
+    #[test]
+    fn an_unsampled_worktree_is_absent_from_the_changes_answer_rather_than_zero() {
+        let mut d = daemon_with_harness(harness_spec("claude", true), ScriptedGit::default());
+        let c = join(&mut d);
+        let session = create(&mut d, c, "work");
+        d.handle(
+            c,
+            &ClientMsg::SpawnHarness {
+                session,
+                harness: "claude".to_owned(),
+                label: None,
+                branch: Some("fix-the-build".to_owned()),
+            },
+            20,
+        );
+        assert_eq!(d.worktrees.len(), 1, "there is a worktree to ask about");
+
+        match only(&d.handle(c, &ClientMsg::ListWorktreeChanges, 21), c).as_slice() {
+            [DaemonMsg::WorktreeChanges(changes)] => assert!(
+                changes.is_empty(),
+                "nothing has been sampled, so nothing may be reported: {changes:?}"
+            ),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// And once a sample has landed, the numbers are what git said -- including
+    /// a sampled zero, which is an answer and must be sent.
+    #[test]
+    fn a_sampled_worktree_reports_its_counts_and_a_sampled_zero_is_still_reported() {
+        let mut d = daemon_with_harness(harness_spec("claude", true), ScriptedGit::default());
+        let c = join(&mut d);
+        let session = create(&mut d, c, "work");
+        d.handle(
+            c,
+            &ClientMsg::SpawnHarness {
+                session,
+                harness: "claude".to_owned(),
+                label: None,
+                branch: None,
+            },
+            20,
+        );
+        let id = d.worktrees.iter().next().expect("recorded").worktree.id;
+
+        d.worktree_sampled(
+            crate::changes::Sample {
+                worktree: id,
+                changes: Some(artm_worktree::Changes { uncommitted: 3, commits: 2 }),
+            },
+            30,
+        );
+        match only(&d.handle(c, &ClientMsg::ListWorktreeChanges, 31), c).as_slice() {
+            [DaemonMsg::WorktreeChanges(changes)] => {
+                assert_eq!(changes.len(), 1, "{changes:?}");
+                assert_eq!(changes[0].worktree, id);
+                assert_eq!(changes[0].uncommitted, 3);
+                assert_eq!(changes[0].commits, 2);
+            }
+            other => panic!("{other:?}"),
+        }
+
+        d.worktree_sampled(
+            crate::changes::Sample {
+                worktree: id,
+                changes: Some(artm_worktree::Changes::default()),
+            },
+            60_000,
+        );
+        match only(&d.handle(c, &ClientMsg::ListWorktreeChanges, 60_001), c).as_slice() {
+            [DaemonMsg::WorktreeChanges(changes)] => {
+                assert_eq!(changes.len(), 1, "a clean sample is an answer: {changes:?}");
+                assert_eq!(changes[0].uncommitted, 0);
+                assert_eq!(changes[0].commits, 0);
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// The first bound: nobody watching, nothing sampled. A daemon left running
+    /// overnight with no client attached must fork no git at all.
+    #[test]
+    fn nothing_is_sampled_while_no_client_could_be_shown_the_answer() {
+        #[derive(Debug, Default, Clone)]
+        struct Recording(std::rc::Rc<std::cell::RefCell<Vec<crate::changes::Job>>>);
+        impl crate::changes::Sampler for Recording {
+            fn sample(&mut self, jobs: Vec<crate::changes::Job>) -> Result<()> {
+                self.0.borrow_mut().extend(jobs);
+                Ok(())
+            }
+        }
+
+        let taken = Recording::default();
+        let mut d = daemon_with_harness(harness_spec("claude", true), ScriptedGit::default())
+            .with_sampler(Box::new(taken.clone()));
+        let c = join(&mut d);
+        let session = create(&mut d, c, "work");
+        d.handle(
+            c,
+            &ClientMsg::SpawnHarness {
+                session,
+                harness: "claude".to_owned(),
+                label: None,
+                branch: None,
+            },
+            20,
+        );
+        d.tick(30);
+        assert_eq!(taken.0.borrow().len(), 1, "a client that negotiated the bit is watching");
+
+        // Answer the sample, so the worktree is askable again and the next
+        // assertion is about the client rather than about the in-flight flag.
+        let id = d.worktrees.iter().next().expect("recorded").worktree.id;
+        d.worktree_sampled(crate::changes::Sample { worktree: id, changes: None }, 40);
+        taken.0.borrow_mut().clear();
+
+        // The same daemon once nobody is left who could read the answer.
+        d.forget(c, 50);
+        d.tick(50 + crate::changes::POLL_INTERVAL_MS * 4);
+        assert!(taken.0.borrow().is_empty(), "no client, no fork");
+
+        // And a client that withheld the bit is not somebody who could be shown
+        // it either.
+        let _old = d.admit(
+            negotiated(Features::daemon_default() & !Features::WORKTREE_CHANGES),
+            "old".into(),
+            60,
+        );
+        d.tick(60 + crate::changes::POLL_INTERVAL_MS * 8);
+        assert!(
+            taken.0.borrow().is_empty(),
+            "a peer that cannot decode the answer is not watching"
+        );
+
+        // A client that did negotiate it starts the sweeps again, which is what
+        // makes the bound a bound rather than a one-way switch.
+        let fresh = join(&mut d);
+        let _ = fresh;
+        d.tick(70 + crate::changes::POLL_INTERVAL_MS * 9);
+        assert_eq!(taken.0.borrow().len(), 1, "somebody is watching again");
+    }
+
+    /// A sampler that refuses must not leave every worktree marked as having a
+    /// sample out, or none of them is ever sampled again.
+    #[test]
+    fn a_refused_sweep_leaves_the_worktrees_askable_again() {
+        #[derive(Debug)]
+        struct Refusing;
+        impl crate::changes::Sampler for Refusing {
+            fn sample(&mut self, _jobs: Vec<crate::changes::Job>) -> Result<()> {
+                Err(artm_core::Error::Unsupported("no git here".into()))
+            }
+        }
+
+        let mut d = daemon_with_harness(harness_spec("claude", true), ScriptedGit::default())
+            .with_sampler(Box::new(Refusing));
+        let c = join(&mut d);
+        let session = create(&mut d, c, "work");
+        d.handle(
+            c,
+            &ClientMsg::SpawnHarness {
+                session,
+                harness: "claude".to_owned(),
+                label: None,
+                branch: None,
+            },
+            20,
+        );
+        d.tick(30);
+        let id = d.worktrees.iter().next().expect("recorded").worktree.id;
+        assert!(
+            !d.worktrees.get(id).expect("recorded").sampling,
+            "a refused sweep is not a sample in flight"
+        );
+    }
+
+    /// A client that did not negotiate the bit is refused out loud, like every
+    /// other gated answer.
+    #[test]
+    fn asking_for_worktree_changes_without_the_bit_is_refused_rather_than_dropped() {
+        let mut d = daemon();
+        let c = d.admit(
+            negotiated(Features::daemon_default() & !Features::WORKTREE_CHANGES),
+            "old".into(),
+            0,
+        );
+        match only(&d.handle(c, &ClientMsg::ListWorktreeChanges, 0), c).as_slice() {
+            [DaemonMsg::Error { code, text }] => {
+                assert_eq!(*code, ErrorCode::FeatureNotNegotiated);
+                assert!(text.contains("WORKTREE_CHANGES"), "{text}");
+            }
+            other => panic!("expected a refusal, got {other:?}"),
+        }
     }
 
     /// A client that did not negotiate the bit is refused out loud, like every

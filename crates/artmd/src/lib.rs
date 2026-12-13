@@ -48,6 +48,7 @@
 //! shape of that trade and for what would change the answer.
 
 pub mod cgroup;
+pub mod changes;
 pub mod clients;
 pub mod conn;
 pub mod daemon;
@@ -61,6 +62,7 @@ pub mod runs;
 pub mod serve;
 pub mod worktrees;
 
+pub use changes::{NoSampler, RealSampler, Sampler};
 pub use clients::{ClientState, ClientTable};
 pub use conn::{Connection, peer_is_us};
 pub use daemon::{Daemon, Out};

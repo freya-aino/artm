@@ -187,6 +187,27 @@ come back are dropped: the differential harness they exist for is not built.
 The gap that used to be here was the loop itself, and the way the one before it
 failed is worth keeping. `artm dash` is a daemon verb that is a *stream* rather
 than a request and a reply, it was routed through `run_remote` anyway, and so it
+## `] w`, and the rule under it
+
+`] w` and `[ w` move the sidebar's cursor to the next agent that has changed
+something, the way `<leader> n` moves it to the next one waiting on you. A
+project or an agent with changes carries `±n` on its row — after the agent
+states and the shell count, in that order, so it is the first thing a narrowing
+pane gives up.
+
+The rule worth knowing before reading the code: **unknown draws nothing, and so
+does clean.** A worktree nobody has sampled and a worktree with nothing in it
+look identical on the row, because the alternative is a row claiming a
+repository is clean when no `git status` has been taken. The difference is
+carried by the key instead — pressing `] w` with nowhere to go says something
+different for "no agent is in a worktree", "nobody has looked yet" and "nothing
+has changed".
+
+It is a poll. Nothing pushes a working-tree change, so the client asks every
+`CHANGES_POLL` from inside the loop's own pass, and a detached client asks not
+at all. [SPEC.md](SPEC.md#-w-and--w--where-has-an-agent-actually-done-something)
+argues the ordering, the drawing and the three sentences.
+
 ## The safety suite
 
 `tests/safety.rs` reads this crate's own source rather than exercising it,

@@ -11,7 +11,24 @@ into a writer, so the framing state machine cannot be caught halfway through a
 syscall. That is what makes it correct under non-blocking sockets and trivially
 unit-testable.
 
-Current version: `PROTO_MAJOR = 0`, `PROTO_MINOR = 9`.
+Current version: `PROTO_MAJOR = 0`, `PROTO_MINOR = 10`.
+
+The bump to 10 appends `ClientMsg::ListWorktreeChanges` and
+`DaemonMsg::WorktreeChanges` behind `Features::WORKTREE_CHANGES` (**bit 23**) —
+see [a new *field* cannot be gated](#a-new-field-cannot-be-gated-so-it-is-never-the-answer)
+for why the counts are a message rather than two fields on `WorktreeSummary`,
+and [absence as the only way to say "unknown"](#absence-as-the-only-way-to-say-unknown)
+for why an unsampled worktree is omitted from the list rather than sent with
+zeros.
+
+It was written as the bump to 9, against a base where 9 was free, while the
+window operations below were being written as the bump to 9 against the same
+base. **The minor and the bit are allocated in merge order, not in the order
+branches start**, so "read the current value and add one" is a rule two branches
+can both follow into the same number — which is how `WORKTREE_CHANGES` and
+`RUN_RESTART` both came to be bit 21, and how this came to be bit 23 while
+`TABS` was still in flight for 22. Neither number is derivable from a tree that
+is about to move; both are assigned centrally.
 
 The bump to 9 appends four window operations to `LayoutOp` — `NewWindow`,
 `SelectWindow`, `CycleWindow { delta }` and `CloseWindow` — behind
@@ -439,7 +456,19 @@ it, not a code the user has to look up.
 
 `Features` is a bitflag set occupying bits 0..=7: `TRUECOLOR`, `MOUSE_SGR`,
 `KITTY_KBD`, `SYNC_OUTPUT`, `EVENTS`, `PASSTHROUGH`, `SCROLLBACK`, `JSON_CODEC`.
-Bits 8..=15 are reserved (ADR-0023).
+Bits 8..=15 are reserved (ADR-0023). Above that promise: `PROVIDER_CHECK` (16),
+`SESSION_PATHS` (17), `AGENT_STATE` (18), `HARNESS_SPAWN` (19),
+`WORKTREE_ADMIN` (20), `RUN_RESTART` (21), `TABS` (22) and `WORKTREE_CHANGES`
+(23). The last three did not arrive in that order — `WORKTREE_CHANGES` was
+renumbered to 23 while `TABS` was in flight for 22, so 23 was allocated before
+22 was taken — and nothing in the finished list shows it, which is exactly the
+problem. **A bit is assigned centrally and never derived from what looks free
+in the tree you happen to have**, because a collision compiles silently: one
+peer's `TABS` would be another's `WORKTREE_CHANGES`.
+`feature_bits_keep_their_values` walks every named bit, asserts none intersects
+one before it, and asserts their union is `all()` — the only check that could
+have caught either collision, and the reason the next one will be a build
+failure.
 
 The negotiated set is the **intersection** of what both peers offer. Bit values
 are permanent — pinned by `feature_bits_keep_their_values` — because they are
@@ -500,6 +529,43 @@ distinction is worth keeping straight: a `Reason` rides an *event* the daemon
 pushes, where the worst case is one event failing to decode at a client that
 asked for nothing; a `LayoutOp` is a *request*, where the sender can check
 first.
+
+#### A new *field* cannot be gated, so it is never the answer
+
+This is the mistake the mechanism is shaped to prevent, and it is worth stating
+as a rule rather than as an example, because it is tempting every time: under
+postcard a struct's fields are positional and untagged, so **adding a field to a
+wire struct changes the bytes of every message that carries it**. There is no
+bit that can gate it, because the struct is inside a message an old peer already
+promised to decode.
+
+It has come up three times and been declined the same way three times.
+`SESSION_PATHS` wanted a `cwd` on `SessionSummary` and became a message.
+`AgentSummary`'s `host` field *changed shape* and cost a minor bump even though
+the enum it replaced had the same meaning. `WORKTREE_CHANGES` wanted two
+counters on `WorktreeSummary` and became `ClientMsg::ListWorktreeChanges` and
+`DaemonMsg::WorktreeChanges` — minor 7 already ships `WorktreeList` under
+`WORKTREE_ADMIN`, so a peer advertising that bit has promised to decode a shape
+with no room in it, and a client reading a changes count as somebody's
+`in_use_by` would be told nothing was wrong.
+
+The recipe is the one ADR-0023 lists, and `tests/golden.rs` is what makes
+skipping it a build failure rather than a field report.
+
+#### Absence as the only way to say "unknown"
+
+Two messages now carry a list in which **a missing entry is the information**:
+`SessionPaths` omits a session whose directory the daemon cannot name, and
+`WorktreeChanges` omits a worktree nobody has sampled.
+
+This is a protocol decision and not a convenience. An `Option` inside the entry
+would put the unknown next to the answer, where a client that forgot to check it
+reads `0` and draws a repository as examined and clean when nobody has examined
+it. Omitting the entry means a client holding a map keyed by id cannot make that
+mistake: it never learns of the worktree at all. A *sampled* worktree with
+nothing in it is present, with zeros, because that is a different fact — and the
+difference is what lets `artm`'s `] w` say "nothing has changed" in one case and
+"no worktree has been looked at yet" in the other.
 
 `TopicSet` is the same kind of object — an integer exchanged inside
 `Subscription` — and is governed by the same rules. A client may ask for any

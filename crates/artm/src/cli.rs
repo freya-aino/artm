@@ -707,6 +707,7 @@ pub fn daemon_variant(m: &DaemonMsg) -> &'static str {
         DaemonMsg::SessionPaths(_) => "SessionPaths",
         DaemonMsg::AgentList(_) => "AgentList",
         DaemonMsg::WorktreeList { .. } => "WorktreeList",
+        DaemonMsg::WorktreeChanges(_) => "WorktreeChanges",
     }
 }
 

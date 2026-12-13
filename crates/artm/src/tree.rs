@@ -27,15 +27,23 @@
 //!   until the inventory arrives an agent goes under [`ELSEWHERE`] rather than
 //!   under whichever project happened to be attached. A wrong parent is worse
 //!   than an admitted unknown one.
+//! - **A worktree nobody has looked at draws nothing.** The change marker
+//!   ([`crate::status::CHANGED`]) appears only where a count is both *known*
+//!   and non-zero. Unknown and clean look the same on the row — and they have
+//!   to, because the alternative is a row asserting a repository is clean when
+//!   no `git status` has been taken. The difference is still carried: `] w`
+//!   says something different for each.
 //! - **Whatever is waiting on you is at the top**, projects included: the
 //!   project holding a certainly-waiting agent sorts first, which is the same
 //!   rule `Roster::sorted` applies inside one.
+
+use std::fmt::Write as _;
 
 use artm_core::{PaneId, RunId, SessionId};
 use artm_proto::PaneSummary;
 
 use crate::spaces::Spaces;
-use crate::status::{Roster, StateGlyph, clip};
+use crate::status::{CHANGED, Roster, StateGlyph, clip};
 
 /// The group an agent goes in when its project is not known yet.
 pub const ELSEWHERE: &str = "elsewhere";
@@ -232,7 +240,11 @@ impl AgentTree {
                 Row {
                     node: Node::Project(session),
                     depth: 0,
-                    text: if text { self.project_line(space, here, width) } else { String::new() },
+                    text: if text {
+                        self.project_line(view, space, here, width)
+                    } else {
+                        String::new()
+                    },
                 },
                 &mut out,
             ) {
@@ -243,7 +255,7 @@ impl AgentTree {
                     Row {
                         node: Node::Agent(e.run),
                         depth: 1,
-                        text: if text { self.agent_line(e, width) } else { String::new() },
+                        text: if text { self.agent_line(view, e, width) } else { String::new() },
                     },
                     &mut out,
                 ) {
@@ -286,7 +298,7 @@ impl AgentTree {
                     Row {
                         node: Node::Agent(e.run),
                         depth: 1,
-                        text: if text { self.agent_line(e, width) } else { String::new() },
+                        text: if text { self.agent_line(view, e, width) } else { String::new() },
                     },
                     &mut out,
                 ) {
@@ -318,7 +330,13 @@ impl AgentTree {
         sessions
     }
 
-    fn project_line(&self, space: &crate::spaces::Space, here: bool, width: u16) -> String {
+    fn project_line(
+        &self,
+        view: &View<'_>,
+        space: &crate::spaces::Space,
+        here: bool,
+        width: u16,
+    ) -> String {
         let cursor = self.marker(Node::Project(space.session));
         let counts = space.counts();
         let mut line = format!("{cursor} {}", space.label());
@@ -340,7 +358,51 @@ impl AgentTree {
                 line.push_str(&shells);
             }
         }
+        // And last of all, the project's total, which is the same number its
+        // agents' rows carry added up rather than a count of how many of them
+        // have changes: one meaning for `±n` at every depth. Last because it is
+        // the first thing a narrowing pane should give up — the order on this
+        // row is states, then shells, then this, which is the order of how
+        // badly you want each of them when there is only room for one.
+        if let Some(total) = Self::project_changes(view, space)
+            && total > 0
+        {
+            let _ = write!(line, " {CHANGED}{total}");
+        }
         clip(&line, width)
+    }
+
+    /// How much has changed in this project, or `None` if nothing here is
+    /// known.
+    ///
+    /// Every distinct worktree under it: the ones its agents are working in,
+    /// and the session's own if it has one. Deduplicated by worktree id,
+    /// because two agents sharing a worktree share its changes and adding them
+    /// twice would make a project look busier than it is.
+    ///
+    /// `None` when not one of them has been sampled — not zero. A project drawn
+    /// as "nothing has changed here" on the strength of no information is the
+    /// one thing this mechanism must not do, and it is the case that arises
+    /// every time a client has just attached.
+    fn project_changes(view: &View<'_>, space: &crate::spaces::Space) -> Option<u32> {
+        let mut seen: Vec<artm_core::WorktreeId> = Vec::new();
+        let mut total: Option<u32> = None;
+        let worktrees = view
+            .roster
+            .entries()
+            .filter(|e| e.session == Some(space.session))
+            .filter_map(|e| e.worktree)
+            .chain(space.worktree);
+        for w in worktrees {
+            if seen.contains(&w) {
+                continue;
+            }
+            seen.push(w);
+            if let Some(c) = view.roster.changes_of(w) {
+                total = Some(total.unwrap_or(0).saturating_add(c.total()));
+            }
+        }
+        total
     }
 
     /// An agent's line: the state first, then the name, then the harness.
@@ -348,11 +410,21 @@ impl AgentTree {
     /// The glyph and its qualifier lead, because they are the thing that must
     /// survive a narrow pane; the harness's name goes last, because it is the
     /// thing you can afford to lose.
-    fn agent_line(&self, e: &crate::status::RosterEntry, width: u16) -> String {
+    fn agent_line(&self, view: &View<'_>, e: &crate::status::RosterEntry, width: u16) -> String {
         let cursor = self.marker(Node::Agent(e.run));
         let glyph = StateGlyph::of(e.state, e.confidence);
         let urgent = if e.urgency == artm_core::Urgency::High { "!" } else { " " };
         let mut line = format!("{cursor}  {}{urgent}{}", glyph.render(), e.name());
+        // Before the harness name, because this is the fact worth keeping when
+        // the pane narrows and the harness is the thing you can afford to lose.
+        // Nothing at all for an agent with no worktree, and nothing for one
+        // whose worktree has not been sampled: the absence of a marker is how
+        // an unknown is drawn, exactly as it is for a count of zero.
+        if let Some(c) = view.roster.changes_for(e)
+            && c.any()
+        {
+            let _ = write!(line, " {CHANGED}{}", c.total());
+        }
         if let Some(h) = e.harness() {
             line.push_str("  ");
             line.push_str(h);
@@ -810,5 +882,110 @@ mod tests {
         let glyph = line.find('◐').or_else(|| line.find('●')).expect("a state glyph: {line:?}");
         let shells = line.find('▫').expect("the shell count");
         assert!(glyph < shells, "states lead, shells follow: {line:?}");
+    }
+
+    // ---- the change marker ----
+
+    fn worktree(n: u32) -> artm_core::WorktreeId {
+        <artm_core::WorktreeId as artm_core::Key>::from_parts(n, 1)
+    }
+
+    fn seen(n: u32, uncommitted: u32, commits: u32) -> artm_proto::WorktreeChanged {
+        artm_proto::WorktreeChanged { worktree: worktree(n), uncommitted, commits }
+    }
+
+    /// Unknown draws nothing. If this regresses, every freshly attached client
+    /// shows a sidebar asserting that every repository in it is clean.
+    #[test]
+    fn an_unsampled_worktree_puts_no_marker_on_any_row() {
+        let mut spaces = Spaces::new();
+        spaces.adopt(&[summary(1, "artm")]);
+        let mut roster = Roster::new();
+        roster.apply_all(&[started(1, 10, 10, "build")]);
+        roster.adopt_agents(&[AgentSummary { worktree: Some(worktree(1)), ..agent(10, 1, None) }]);
+
+        let tree = AgentTree::new();
+        let lines = tree.render(&view(&spaces, &roster, &[]), 60, 10);
+        assert!(
+            lines.iter().all(|l| !l.contains('\u{b1}')),
+            "nothing has been sampled, so nothing may be claimed: {lines:?}"
+        );
+    }
+
+    /// And a sampled, clean one draws nothing either — the same as unknown, on
+    /// purpose. A marker meaning "clean" would be a column of them.
+    #[test]
+    fn a_clean_worktree_puts_no_marker_on_any_row() {
+        let mut spaces = Spaces::new();
+        spaces.adopt(&[summary(1, "artm")]);
+        let mut roster = Roster::new();
+        roster.apply_all(&[started(1, 10, 10, "build")]);
+        roster.adopt_agents(&[AgentSummary { worktree: Some(worktree(1)), ..agent(10, 1, None) }]);
+        roster.adopt_changes(&[seen(1, 0, 0)]);
+
+        let tree = AgentTree::new();
+        let lines = tree.render(&view(&spaces, &roster, &[]), 60, 10);
+        assert!(lines.iter().all(|l| !l.contains('\u{b1}')), "{lines:?}");
+    }
+
+    /// The row and its project both say it, and both say the same number: one
+    /// meaning for the marker at every depth.
+    #[test]
+    fn a_changed_worktree_marks_the_agent_and_sums_onto_its_project() {
+        let mut spaces = Spaces::new();
+        spaces.adopt(&[summary(1, "artm")]);
+        let mut roster = Roster::new();
+        roster.apply_all(&[started(1, 10, 10, "build"), started(2, 11, 11, "review")]);
+        roster.adopt_agents(&[
+            AgentSummary { worktree: Some(worktree(1)), ..agent(10, 1, None) },
+            AgentSummary { worktree: Some(worktree(2)), ..agent(11, 1, None) },
+        ]);
+        roster.adopt_changes(&[seen(1, 3, 1), seen(2, 0, 2)]);
+
+        let tree = AgentTree::new();
+        let lines = tree.render(&view(&spaces, &roster, &[]), 60, 10);
+        let project = &lines[0];
+        assert!(project.contains("\u{b1}6"), "the project sums its worktrees: {project:?}");
+        assert!(lines.iter().any(|l| l.contains("\u{b1}4")), "the first agent: {lines:?}");
+        assert!(lines.iter().any(|l| l.contains("\u{b1}2")), "the second agent: {lines:?}");
+    }
+
+    /// Two agents in one worktree share its changes. Adding the same count
+    /// twice would make a project look busier the more agents are pointed at
+    /// one directory.
+    #[test]
+    fn two_agents_in_one_worktree_are_not_counted_twice_on_the_project() {
+        let mut spaces = Spaces::new();
+        spaces.adopt(&[summary(1, "artm")]);
+        let mut roster = Roster::new();
+        roster.apply_all(&[started(1, 10, 10, "a"), started(2, 11, 11, "b")]);
+        roster.adopt_agents(&[
+            AgentSummary { worktree: Some(worktree(1)), ..agent(10, 1, None) },
+            AgentSummary { worktree: Some(worktree(1)), ..agent(11, 1, None) },
+        ]);
+        roster.adopt_changes(&[seen(1, 5, 0)]);
+
+        let tree = AgentTree::new();
+        let lines = tree.render(&view(&spaces, &roster, &[]), 60, 10);
+        assert!(lines[0].contains("\u{b1}5"), "one worktree, one count: {:?}", lines[0]);
+    }
+
+    /// An agent with no worktree at all — the common case today — is drawn
+    /// exactly as it was before any of this existed.
+    #[test]
+    fn an_agent_with_no_worktree_is_never_marked() {
+        let mut spaces = Spaces::new();
+        spaces.adopt(&[summary(1, "artm")]);
+        let mut roster = Roster::new();
+        roster.apply_all(&[started(1, 10, 10, "build")]);
+        roster.adopt_agents(&[agent(10, 1, None)]);
+        roster.adopt_changes(&[seen(1, 9, 9)]);
+
+        let tree = AgentTree::new();
+        let lines = tree.render(&view(&spaces, &roster, &[]), 60, 10);
+        assert!(
+            lines.iter().all(|l| !l.contains('\u{b1}')),
+            "changes belong to a worktree, and this agent is in none: {lines:?}"
+        );
     }
 }

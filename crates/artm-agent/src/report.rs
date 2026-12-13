@@ -189,6 +189,7 @@ const fn variant(msg: &DaemonMsg) -> &'static str {
         DaemonMsg::SessionPaths(_) => "SessionPaths",
         DaemonMsg::AgentList(_) => "AgentList",
         DaemonMsg::WorktreeList { .. } => "WorktreeList",
+        DaemonMsg::WorktreeChanges(_) => "WorktreeChanges",
         DaemonMsg::Attached { .. } => "Attached",
         DaemonMsg::Detached => "Detached",
         DaemonMsg::FrameDelta { .. } => "FrameDelta",

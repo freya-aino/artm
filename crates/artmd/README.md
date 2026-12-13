@@ -118,6 +118,7 @@ argument, and what it costs, are in
 | `provider` | The `Prober` seam: one `count_tokens` request, for `artm provider check` | Complete |
 | `hooks` | The three hook points this daemon reaches, queued pure and run off-thread | Complete |
 | `worktrees` | What this daemon remembers about the worktrees it made | Complete |
+| `changes` | The `Sampler` seam: whether a worktree has anything in it, polled and bounded | Complete |
 | `remove` | The `Remover` seam: sample, rails, `pre_remove` hook, `git worktree remove` | Complete; never run against a real repository |
 | `lock` | Single-instance `flock`, stale-socket cleanup | Complete |
 | `persist` | `state.json`, written atomically | Complete |
@@ -223,6 +224,24 @@ reads `state.json`.
   the filesystem half is not, which is the asymmetry to close next:
   `artm_run::transcript::is_sweepable` is the predicate it needs, written and
   tested in the crate that owns the file.
+
+## The one poll, and what it costs
+
+`changes.rs` asks git whether each worktree has anything in it, because nothing
+anywhere pushes that fact. Two subprocesses per worktree, bounded four ways: no
+client that negotiated `WORKTREE_CHANGES` means no fork at all, a 15-second
+debounce per worktree, at most four worktrees per sweep taken round-robin, and
+never two samples out for the same worktree. Worst case `8` forks per tick while
+somebody is attached, `2n` per 15 s in the steady state.
+
+A failed sample is an **unknown**, not a zero: it keeps whatever was last known,
+and a worktree nobody has sampled is left out of the answer altogether. A
+sampled, empty worktree is sent with zeros, because that is a different fact —
+and it is the difference that lets `artm`'s `] w` tell a user "nothing has
+changed" rather than "nobody has looked yet".
+
+[SPEC.md](SPEC.md#the-one-thing-this-daemon-polls) argues each bound and states
+the cost.
 
 ## What this daemon refuses, and why
 

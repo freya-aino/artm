@@ -37,12 +37,50 @@ pub struct WorktreeRecord {
     /// up with a cwd that no longer exists — and because a worktree does not
     /// name its own origin anywhere artm can read cheaply.
     pub repo: PathBuf,
+    /// What the last sample said, and `None` while nobody has asked.
+    ///
+    /// **Unknown is not clean.** A record that has never been sampled carries
+    /// `None`, a worktree git could not be asked about keeps whatever it last
+    /// carried, and only a successful sample ever writes a number here. The
+    /// listing omits a `None` entirely, so there is no way for the absence of
+    /// an answer to arrive at a client looking like an answer.
+    pub changes: Option<artm_worktree::Changes>,
+    /// When the last sample *finished*, for the debounce in
+    /// [`crate::changes::POLL_INTERVAL_MS`]. Measured at the finish rather than
+    /// at the start, so a slow sample lengthens the gap after it instead of
+    /// being asked for again the moment it lands.
+    pub sampled_ms: u64,
+    /// Whether a sample is out. The one case where asking again is worst is a
+    /// sample that is slow, so this is what stops it.
+    pub sampling: bool,
 }
 
 impl WorktreeRecord {
+    /// A record of a worktree that has just been made, with nothing sampled.
+    #[must_use]
+    pub const fn new(worktree: artm_worktree::Worktree, repo: PathBuf) -> Self {
+        Self { worktree, repo, changes: None, sampled_ms: 0, sampling: false }
+    }
+
     #[must_use]
     pub fn path(&self) -> &Path {
         &self.worktree.path
+    }
+
+    /// Whether this worktree is due a sample at `now_ms`.
+    ///
+    /// Pure, so the whole poll policy is testable without a repository, a clock
+    /// or a thread. A record sampled at 0 that has never been sampled is due,
+    /// which is what makes the first sweep after a client attaches do work.
+    #[must_use]
+    pub const fn due(&self, now_ms: u64, interval_ms: u64) -> bool {
+        if self.sampling {
+            return false;
+        }
+        if self.changes.is_none() && self.sampled_ms == 0 {
+            return true;
+        }
+        now_ms.saturating_sub(self.sampled_ms) >= interval_ms
     }
 }
 
@@ -51,6 +89,9 @@ impl WorktreeRecord {
 pub struct WorktreeTable {
     worktrees: BTreeMap<WorktreeId, WorktreeRecord>,
     next_slot: u32,
+    /// The last id a sweep took, so the next one starts after it. See
+    /// [`Self::due_for_sampling`].
+    sample_cursor: Option<WorktreeId>,
 }
 
 impl WorktreeTable {
@@ -123,6 +164,76 @@ impl WorktreeTable {
     pub fn containing(&self, path: &Path) -> Option<&WorktreeRecord> {
         self.worktrees.values().find(|r| is_inside(path, r.path()))
     }
+
+    /// Take up to `max` worktrees that are due a sample, and mark them out.
+    ///
+    /// The whole poll policy, as a pure function of the table and a clock
+    /// reading: who is due, how many go at once, and the flag that stops a slow
+    /// one being asked twice. Marking them here rather than at the call site is
+    /// deliberate — a caller that forgot would turn the cap into a cap per
+    /// *tick* on a queue that never drains.
+    ///
+    /// Round-robin by id. `BTreeMap` iterates in id order and the cap would
+    /// otherwise always take the same low ids, so the cursor moves past
+    /// whatever was taken and wraps: with forty worktrees and a cap of four,
+    /// the fortieth is sampled on the tenth sweep rather than never.
+    pub fn due_for_sampling(
+        &mut self,
+        now_ms: u64,
+        interval_ms: u64,
+        max: usize,
+    ) -> Vec<crate::changes::Job> {
+        if max == 0 {
+            return Vec::new();
+        }
+        let ids: Vec<WorktreeId> = self.worktrees.keys().copied().collect();
+        let start = self.sample_cursor.and_then(|c| ids.iter().position(|id| *id > c)).unwrap_or(0);
+        let mut jobs = Vec::new();
+        for i in 0..ids.len() {
+            let id = ids[(start + i) % ids.len()];
+            let Some(r) = self.worktrees.get_mut(&id) else { continue };
+            if !r.due(now_ms, interval_ms) {
+                continue;
+            }
+            r.sampling = true;
+            jobs.push(crate::changes::Job {
+                worktree: id,
+                path: r.worktree.path.clone(),
+                // The base is the ref artm branched from, and it exists only
+                // for a worktree artm made. An adopted one gets `None`, which
+                // the backend reads as "count against no remote" rather than
+                // as a guess at what somebody branched from.
+                base: match &r.worktree.origin {
+                    artm_worktree::Origin::CreatedByArtm { from_ref } => Some(from_ref.clone()),
+                    artm_worktree::Origin::Adopted | artm_worktree::Origin::PrimaryRepo => None,
+                },
+            });
+            self.sample_cursor = Some(id);
+            if jobs.len() >= max {
+                break;
+            }
+        }
+        jobs
+    }
+
+    /// Absorb a finished sample.
+    ///
+    /// A failed sample clears `sampling` and updates `sampled_ms` without
+    /// touching `changes`: the next sweep may try again after the debounce, and
+    /// in the meantime whatever was last known stays. Overwriting it with `None`
+    /// would make one unreadable moment erase a fact that is still true.
+    pub fn sampled(&mut self, sample: crate::changes::Sample, now_ms: u64) {
+        let Some(r) = self.worktrees.get_mut(&sample.worktree) else {
+            // The worktree was removed while its sample was out, which is the
+            // ordinary race rather than a fault.
+            return;
+        };
+        r.sampling = false;
+        r.sampled_ms = now_ms;
+        if let Some(changes) = sample.changes {
+            r.changes = Some(changes);
+        }
+    }
 }
 
 /// Whether `path` is `root` or below it, by component.
@@ -145,8 +256,8 @@ mod tests {
 
     fn record(table: &mut WorktreeTable, path: &str, branch: &str) -> WorktreeId {
         let id = table.next_id();
-        table.insert(WorktreeRecord {
-            worktree: artm_worktree::Worktree {
+        table.insert(WorktreeRecord::new(
+            artm_worktree::Worktree {
                 id,
                 workspace: WorkspaceId::from_parts(0, 1),
                 path: PathBuf::from(path),
@@ -158,8 +269,8 @@ mod tests {
                 last_seen_ms: 0,
                 status: None,
             },
-            repo: PathBuf::from("/repo"),
-        });
+            PathBuf::from("/repo"),
+        ));
         id
     }
 
@@ -212,5 +323,148 @@ mod tests {
         let mut t = WorktreeTable::new();
         let _ = record(&mut t, "/wt/one", "one");
         assert!(t.containing(Path::new("/home/fey/Programming/artm")).is_none());
+    }
+
+    // ---- the poll policy ----
+
+    const INTERVAL: u64 = crate::changes::POLL_INTERVAL_MS;
+
+    /// The first sweep after a client turns up must do work, or the sidebar
+    /// stays blank until fifteen seconds after the daemon started.
+    #[test]
+    fn a_worktree_nobody_has_sampled_is_due_at_once() {
+        let mut t = WorktreeTable::new();
+        let id = record(&mut t, "/wt/one", "one");
+        let jobs = t.due_for_sampling(0, INTERVAL, 4);
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].worktree, id);
+        assert_eq!(
+            jobs[0].base.as_deref(),
+            Some("main"),
+            "the base is the ref artm branched from, not a guess"
+        );
+    }
+
+    /// The debounce, and the flag under it. A sample that is slow is exactly
+    /// the case where asking again is worst, so an outstanding one is never
+    /// asked twice -- and a finished one waits out the interval.
+    #[test]
+    fn an_outstanding_sample_is_never_asked_twice_and_a_finished_one_waits() {
+        let mut t = WorktreeTable::new();
+        let id = record(&mut t, "/wt/one", "one");
+
+        assert_eq!(t.due_for_sampling(0, INTERVAL, 4).len(), 1);
+        assert!(t.due_for_sampling(0, INTERVAL, 4).is_empty(), "it is still out");
+        assert!(
+            t.due_for_sampling(INTERVAL * 10, INTERVAL, 4).is_empty(),
+            "and time passing does not make an outstanding sample askable again"
+        );
+
+        t.sampled(
+            crate::changes::Sample {
+                worktree: id,
+                changes: Some(artm_worktree::Changes { uncommitted: 2, commits: 0 }),
+            },
+            1_000,
+        );
+        assert!(t.due_for_sampling(1_000, INTERVAL, 4).is_empty(), "inside the debounce");
+        assert_eq!(
+            t.due_for_sampling(1_000 + INTERVAL, INTERVAL, 4).len(),
+            1,
+            "and due again once it has passed"
+        );
+    }
+
+    /// The cap is per sweep and the cursor is what keeps it from being a cap on
+    /// which worktrees are ever sampled at all.
+    #[test]
+    fn the_cap_spreads_the_work_across_sweeps_rather_than_starving_the_last_one() {
+        let mut t = WorktreeTable::new();
+        let ids: Vec<WorktreeId> =
+            (0..10).map(|i| record(&mut t, &format!("/wt/w{i}"), &format!("w{i}"))).collect();
+
+        let mut taken: Vec<WorktreeId> = Vec::new();
+        for _ in 0..3 {
+            let jobs = t.due_for_sampling(0, INTERVAL, 4);
+            assert!(jobs.len() <= 4, "the cap is a cap: {}", jobs.len());
+            taken.extend(jobs.iter().map(|j| j.worktree));
+        }
+        assert_eq!(taken.len(), 10, "every worktree went out within three sweeps");
+        for id in ids {
+            assert!(taken.contains(&id), "{id} starved");
+        }
+    }
+
+    /// A failed sample must not overwrite what was last known with nothing, and
+    /// must not leave the flag set: one unreadable moment would otherwise erase
+    /// a fact that is still true, or stop the worktree being asked about ever
+    /// again.
+    #[test]
+    fn a_failed_sample_keeps_the_last_answer_and_clears_the_flag() {
+        let mut t = WorktreeTable::new();
+        let id = record(&mut t, "/wt/one", "one");
+        let _ = t.due_for_sampling(0, INTERVAL, 4);
+        t.sampled(
+            crate::changes::Sample {
+                worktree: id,
+                changes: Some(artm_worktree::Changes { uncommitted: 4, commits: 1 }),
+            },
+            0,
+        );
+
+        let _ = t.due_for_sampling(INTERVAL, INTERVAL, 4);
+        t.sampled(crate::changes::Sample { worktree: id, changes: None }, INTERVAL);
+        let r = t.get(id).expect("still recorded");
+        assert_eq!(
+            r.changes,
+            Some(artm_worktree::Changes { uncommitted: 4, commits: 1 }),
+            "the last answer stands"
+        );
+        assert!(!r.sampling, "and the worktree may be asked about again");
+    }
+
+    /// A worktree removed while its sample was out. The ordinary race, and it
+    /// must not panic or resurrect a record this daemon has forgotten.
+    #[test]
+    fn a_sample_for_a_worktree_that_has_gone_is_dropped() {
+        let mut t = WorktreeTable::new();
+        let id = record(&mut t, "/wt/one", "one");
+        let _ = t.due_for_sampling(0, INTERVAL, 4);
+        t.forget(id);
+        t.sampled(
+            crate::changes::Sample {
+                worktree: id,
+                changes: Some(artm_worktree::Changes { uncommitted: 9, commits: 9 }),
+            },
+            0,
+        );
+        assert!(t.get(id).is_none(), "a forgotten worktree stays forgotten");
+    }
+
+    /// An adopted worktree has no recorded base, and inventing one would be a
+    /// heuristic. `None` is what the backend reads as "count against no
+    /// remote".
+    #[test]
+    fn an_adopted_worktree_is_sampled_with_no_base_ref() {
+        let mut t = WorktreeTable::new();
+        let id = t.next_id();
+        t.insert(WorktreeRecord::new(
+            artm_worktree::Worktree {
+                id,
+                workspace: WorkspaceId::from_parts(0, 1),
+                path: PathBuf::from("/wt/adopted"),
+                branch: Some("somebody-elses".to_owned()),
+                head: String::new(),
+                origin: Origin::Adopted,
+                locked: false,
+                created_ms: 0,
+                last_seen_ms: 0,
+                status: None,
+            },
+            PathBuf::from("/repo"),
+        ));
+        let jobs = t.due_for_sampling(0, INTERVAL, 4);
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].base, None);
     }
 }

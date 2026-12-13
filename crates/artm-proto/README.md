@@ -33,9 +33,41 @@ The protocol's rules and reasoning are in [SPEC.md](SPEC.md).
 | `tests/golden.rs` | Byte-level encoding pins | 34 |
 
 **82 tests, all passing** (was 52 before the pruning pass: 43 unit + 9 golden).
-`PROTO_MAJOR = 0`, `PROTO_MINOR = 9`.
+`PROTO_MAJOR = 0`, `PROTO_MINOR = 10`.
 
-The minor is at 9 because of the **window vocabulary**: `LayoutOp::NewWindow`,
+The minor is at 10 because of `ListWorktreeChanges` and `WorktreeChanges`, on
+`Features::WORKTREE_CHANGES` (**bit 23**): whether an agent has actually done
+anything in the worktree it is working in. Four things about it are decisions
+rather than details.
+
+It is a **message** and not two fields on `WorktreeSummary`, which is what was
+tried first. Minor 7 already ships `WorktreeList` under `WORKTREE_ADMIN`, so a
+peer advertising that bit has promised to decode a shape with no room in it, and
+under postcard a field cannot be gated at all — an old client would read a
+changes count as somebody's `in_use_by` and be told nothing was wrong.
+`SESSION_PATHS` met the same temptation and declined it the same way.
+
+It is its **own bit** rather than a ride on `WORKTREE_ADMIN`, because answering
+it makes the daemon run `git status` on a timer. A deployment that would rather
+not pay for that withholds exactly this, and the listing keeps working and says
+nothing about changes — which is what an unknown looks like everywhere else here.
+
+**The bit is 23, the minor is 10, and neither number was derived from the
+tree.** This was written as bit 21 and minor 9, both of which were free when it
+was written and both of which were taken before it merged — 21 by the restart,
+9 by the windows below. Each number is permanent on the wire and each collision
+compiles silently, so the rule that comes out of both is the same: **a bit and a
+minor are assigned centrally, in merge order, and never read off a base that is
+about to move.** `feature_bits_keep_their_values` walks every named bit and
+asserts that none intersects one before it and that their union is `all()`,
+which is the only check that would have caught either.
+
+A worktree nobody has sampled is **absent from the list**, which is the only way
+this protocol says "unknown". A sampled worktree with nothing in it is present
+with zeros, because that is a different fact, and the client says something
+different about each.
+
+The minor was at 9 because of the **window vocabulary**: `LayoutOp::NewWindow`,
 `SelectWindow`, `CycleWindow { delta }` and `CloseWindow`, on `Features::TABS`
 (**bit 22**). They are appended variants of an existing field's type rather than
 a message family, argued in
@@ -66,7 +98,6 @@ turn means telling a turn loop to drop the decision it is executing, that loop
 lives in the agent's own process, and the only thing a daemon can say to a
 process is a signal — which is `Interrupt` already.
 
-The minor was at 5 because of the **agent vocabulary**: `ReportAgentState`,
 **Scrollback did not move the minor at all**, which is the point worth noting
 about it: a window of a pane's history is an ordinary `DaemonMsg::Snapshot`
 whose `region.top` is negative, gated by the `SCROLLBACK` bit that already

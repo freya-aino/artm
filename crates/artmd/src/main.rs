@@ -106,6 +106,11 @@ fn run(args: &Args) -> Result<()> {
     // of thing — an answer to one client, and a change to this daemon's state —
     // and merging them would mean a message that is sometimes neither.
     let (removed_tx, removed_rx) = tokio::sync::mpsc::unbounded_channel();
+    // A third, for finished `git status` samples. Like `removed`, it carries a
+    // change to this daemon's state rather than an answer to a client: nobody
+    // asked for a sample, and what a client eventually reads is whatever the
+    // last one left behind.
+    let (sample_tx, sample_rx) = tokio::sync::mpsc::unbounded_channel();
     let shared = std::rc::Rc::new(loaded);
     let prober: Box<dyn artmd::Prober> = if args.no_provider {
         Box::new(artmd::RefusingProber)
@@ -137,6 +142,7 @@ fn run(args: &Args) -> Result<()> {
     };
     let mut daemon = Daemon::new((*shared).clone(), supervisor, prober, now)
         .with_remover(Box::new(artmd::RealRemover::new(deferred_tx, removed_tx)))
+        .with_sampler(Box::new(artmd::RealSampler::new(sample_tx)))
         .with_cgroups(cgroups);
 
     let (state, warnings) = persist::load(&state_dir);
@@ -167,6 +173,7 @@ fn run(args: &Args) -> Result<()> {
         },
         deferred_rx,
         removed_rx,
+        sample_rx,
     )
 }
 

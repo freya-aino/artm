@@ -288,6 +288,16 @@ mod tests {
             }
             Ok(self.status.unwrap_or_default())
         }
+        fn changes(
+            &self,
+            _worktree: &std::path::Path,
+            _base: Option<&str>,
+        ) -> Result<artm_worktree::Changes> {
+            if self.status_err {
+                return Err(artm_core::Error::Unsupported("no git here".into()));
+            }
+            Ok(artm_worktree::Changes::of(&self.status.unwrap_or_default(), 0))
+        }
         fn add_worktree(
             &self,
             _repo: &std::path::Path,

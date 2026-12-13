@@ -726,6 +726,94 @@ is the session's.**
   tab order; a client that resolved it would send a stale id the moment another
   client added a tab.
 
+## `] w` and `[ w` — where has an agent actually done something
+
+`<leader> n` moves the cursor to the next agent that is **waiting on you**.
+`] w` moves it to the next agent that has **changed something**, and `[ w` the
+other way. They are the same gesture pointed at a different question, and that
+is the whole of the design: one cursor, the view follows it, focus goes to the
+view. A second way of moving a cursor would be a second thing to learn about a
+sidebar that has one.
+
+**What orders the list.** `Roster::sorted`, exactly as `next_awaiting` uses it,
+so the cursor lands where the eye already is. A traversal with an order of its
+own would look like a cursor jumping backwards. The two directions wrap and are
+inverses of each other, and a first `[ w` lands on the far end rather than where
+a first `] w` would.
+
+**What it is not filtered by.** State. An agent that has finished and left a
+diff behind is the most interesting row on the list, and a dead run with
+uncommitted work is precisely what somebody pressing this has lost track of.
+
+**How it is drawn.** A project or an agent with changes carries `±n` — one
+column and a number, in the vocabulary the state glyphs and `Space::shells`
+already use, and under exactly the rule [requirement 11](#adr-0037--one-sidebar-tree-and-the-centre-is-not-a-shell)
+states for the shell count: **drawn only when the number is known and non-zero**.
+`Space::panes` is an `Option` for that reason and `Changes` is behind one here
+for the same reason — a count nobody has taken and a count of zero are different
+facts, and neither is a marker.
+
+An agent's `n` is everything in its worktree added up; a project's is the same
+number for every distinct worktree under it, so the marker means one thing at
+both depths. Two agents sharing a worktree are counted once, because they share
+its changes.
+
+**The project row's order is states, then shells, then this**, and that is the
+order of how badly you want each when there is only room for one: an agent
+waiting is what the sidebar exists to surface, the shell count is orientation
+behind it, and a change count is the thing you went looking for rather than the
+thing that must catch your eye. So `±n` is appended last and is the first thing
+a narrowing pane gives up, after which `clip` takes the shells and then the
+states — never the name. Requirement 11 already fixed the first two places in
+that order; this takes the third rather than arguing with it.
+
+**Unknown draws nothing, and that is the rule the whole feature is shaped
+around.** A worktree whose status has not been sampled draws exactly what a
+clean one draws: nothing. The alternative is a row asserting that a repository
+is clean when no `git status` has been taken, which is the one thing a client in
+a tree that forbids heuristics must not do. The distinction is still carried,
+and it is the *key* that says it: pressing `] w` with nothing to go to says one
+of three different things, because three different things are wrong.
+
+| What is true | What `] w` says |
+|---|---|
+| No agent is in a worktree at all — a run in the session's own folder, the common case today | names that, and how to make one |
+| A worktree exists and nobody has sampled it | "no worktree has been looked at yet" |
+| A daemon that withheld `WORKTREE_CHANGES` | says this daemon does not report them |
+| Sampled, and nothing in any of them | "nothing has changed in any worktree" |
+
+**It is a poll, and the client owns its own clock.** Nothing pushes a
+working-tree change, so `ClientMsg::ListWorktreeChanges` goes out every
+`CHANGES_POLL` (5 s) from inside the loop's own pass rather than from a timer:
+the loop wakes on input, on the wire and on the idle tick, and the debounce means
+a client whose terminal is busy polls no more often than one that is idle. A
+detached client polls not at all, because this loop is not running. Five seconds
+against the daemon's fifteen is deliberate and in that order — a client slower
+than the daemon's sampler would be the one explaining the latency, which is the
+one arrangement where neither interval explains what the user sees. See
+[artmd's SPEC](../artmd/SPEC.md#the-one-thing-this-daemon-polls) for what the
+daemon pays.
+
+**An arriving answer never moves the cursor.** It repaints, because a `±` may
+have appeared or gone. Moving the cursor on a poll would make the sidebar wander
+while somebody reads it; `] w` is the only thing that moves it.
+
+**Changes belong to a worktree, not to an agent.** `RosterEntry.worktree` comes
+from the inventory, and the counts come from a separate message keyed by
+`WorktreeId` — because two agents can share a worktree, and a project's own
+worktree has no agent to hang off at all.
+
+**And not to a grid either, which is why the rule above does not decide this
+one.** [Tabs and scrolling back](#tabs-and-the-cursor) settled that *a view of a
+grid is the viewer's; anything that changes a grid is the session's*. A sampled
+change count is on neither side of that line: it is a fact about a directory on
+disk, which no client's view and no client's keystroke can alter, so it is held
+once in the daemon and handed to whoever asks. The one thing it inherits from
+the rule is the consequence — every client sees the same number, because there
+is only one directory — and the one thing it does not is any reason to be
+per-client. See
+[artmd's SPEC](../artmd/SPEC.md#the-one-thing-this-daemon-polls).
+
 ## The keys, on screen
 
 `<leader> ?` draws the keymap. The binding is

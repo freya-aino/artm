@@ -45,13 +45,18 @@
 //!   keeping the *terminal* out of the model is why a settled selection leaves
 //!   its text in `Attachment::copy_request` for the pass to perform rather
 //!   than copying where the gesture finishes.
-//! - **artm's own views are overlays, and at most one is open.** The
-//!   which-key panel, the event log and the dashboard are all drawn over the
-//!   panes by [`crate::paint`], and which one is up is a single
-//!   `Option<Overlay>` rather than a flag apiece — so "both open" is not a
-//!   state this loop can be in, and no handler has to remember to close the
-//!   other. The panel itself is laid out from live state every frame and never
-//!   stored. [`crate::views`] explains why an overlay rather than a pane.
+//! - **Everything drawn over the panes is an overlay, and at most one is
+//!   open.** The which-key panel, the event log, the dashboard, a prompt and a
+//!   picker are all drawn over the panes by [`crate::paint`], and which one is
+//!   up is a single `Option<Overlay>` rather than a flag apiece — so "both
+//!   open" is not a state this loop can be in, and no handler has to remember
+//!   to close the other. No panel is stored; each is laid out every frame from
+//!   what it is a view of. The one distinction between them is
+//!   [`Overlay::captures`]: the three views are dismissed by the next
+//!   keystroke, which still does its job, while a prompt and a picker take the
+//!   keyboard until they are answered. [`crate::views`] explains why an overlay
+//!   rather than a pane; [`crate::prompt`] explains why capture is allowed to
+//!   override even the passthrough list.
 //! - **The session's layout is the daemon's, and a window is never guessed.**
 //!   `s`, `v`, `x`, `o` and `z` are [`ClientMsg::SetLayout`] and nothing else:
 //!   the client holds no layout tree for the session, so it names a window out
@@ -89,6 +94,8 @@ use crate::client::Client;
 use crate::keys::{Dispatch, InputRouter};
 use crate::mirror::Mirror;
 use crate::paint::Painter;
+use crate::picker::{Choice, Picked, Picker};
+use crate::prompt::Prompt;
 use crate::select::{Phase, Selection};
 use crate::spaces::Spaces;
 use crate::status::{Roster, StateGlyph};
@@ -147,13 +154,22 @@ impl Exit {
     }
 }
 
-/// Which of artm's own views is drawn over the panes.
+/// What is drawn over the panes, and what has the keyboard.
 ///
 /// One value rather than a flag each, which is the whole mechanism behind
-/// "two overlays are never both open": see [`Attachment::overlay`]. It names
-/// the view and carries nothing — a panel is laid out from live state every
-/// frame, not stored here.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// "two overlays are never both open": see [`Attachment::overlay`]. Opening one
+/// is an assignment, which closes whatever was there.
+///
+/// **Two kinds, and [`Overlay::captures`] is the difference.** The three that
+/// *read* — the keymap, the log, the dashboard — name a view and carry nothing,
+/// because their panels are laid out from live state every frame rather than
+/// stored, and the next keystroke dismisses them and still does its job. The
+/// two that *ask* carry the only state there is, the buffer or the row the
+/// cursor is on, and they take the keyboard outright until they are answered.
+/// The distinction lives here rather than in each handler: the loop's one
+/// dispatch asks `captures()` once and routes on the answer, and nothing
+/// downstream has to know which variant it is looking at.
+#[derive(Debug, PartialEq, Eq)]
 pub enum Overlay {
     /// The keymap's own bindings; see [`crate::help`].
     WhichKey,
@@ -161,6 +177,26 @@ pub enum Overlay {
     EventLog,
     /// Run states folded from the event stream; see [`crate::views::dashboard`].
     Dashboard,
+    /// A line being typed, and what the finished line is for; see
+    /// [`crate::prompt`].
+    Prompt { prompt: Prompt, intent: Intent },
+    /// A list being chosen from; see [`crate::picker`].
+    Picker(Picker),
+}
+
+impl Overlay {
+    /// Whether this overlay takes the keyboard off the keymap and the pane.
+    ///
+    /// The three views do not: each exists to be dismissed by the key you press
+    /// next, and that key still does whatever it does. A prompt and a picker do,
+    /// because every key they do not use is a key that would otherwise reach a
+    /// shell behind a box the user is reading — `<Esc>` and `<C-c>` included.
+    /// See [`crate::prompt`] for why that is correct and why it cannot strand
+    /// anybody.
+    #[must_use]
+    pub const fn captures(&self) -> bool {
+        matches!(self, Self::Prompt { .. } | Self::Picker(_))
+    }
 }
 
 /// What a [`Driver::wait`] woke up for.
@@ -417,6 +453,37 @@ pub fn session_to_attach<D: Duplex>(
     }
 }
 
+/// What a finished line of text is for.
+///
+/// The intent is the loop's and not the editor's: [`crate::prompt`] knows how
+/// to read a line and nothing about runs, sessions or branches, which is what
+/// keeps it testable without any of them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Intent {
+    /// Rename a run in the roster (`run.set_label`).
+    Label(RunId),
+    /// Type the line into a run's pane (`run.send_prompt`).
+    Send(RunId),
+    /// Make a session with this name (`session.new`).
+    NewSession,
+    /// Make a session on a branch of its own (`worktree.new_session`).
+    NewWorktreeSession,
+    /// Start the configured harness on a branch of its own
+    /// (`agent.spawn_in_new_worktree`).
+    SpawnOnBranch,
+    /// A command line (`:`).
+    Command,
+}
+
+/// What an overlay asked for as it closed.
+///
+/// A value rather than a call, because the overlay is borrowed from `self`
+/// while it answers and the thing it asks for needs all of `self`.
+enum Asked {
+    Line(Intent, String),
+    Choice(Choice),
+}
+
 /// An attached client: the panes, the mirror, the roster and the loop.
 #[derive(Debug)]
 pub struct Attachment<D: Duplex> {
@@ -507,14 +574,26 @@ pub struct Attachment<D: Duplex> {
     /// than wrong-looking. An `Option` makes the exclusion structural: opening
     /// one is an assignment, which closes whatever was there.
     ///
-    /// It holds *which*, never the panel itself. Every panel is rebuilt from
-    /// current state each frame — the keymap and the mode for which-key, the
-    /// ring for the log, the roster for the dashboard — because a cached panel
-    /// would go on describing the mode you left and a cached log would stop at
-    /// the event you opened it on. See [`Self::panel`].
+    /// Three of the five variants hold *which* and nothing else, because their
+    /// panels are rebuilt from current state each frame — the keymap and the
+    /// mode for which-key, the ring for the log, the roster for the dashboard —
+    /// and a cached panel would go on describing the mode you left or stop at
+    /// the event you opened it on. The other two hold the only state there is:
+    /// what you typed and where the cursor is. Those are laid out every frame
+    /// too, from that state. See [`Self::panel`].
     overlay: Option<Overlay>,
     /// The recent events this client kept, for `view.event_log`.
     events: crate::views::EventLog,
+    /// How long a half-typed chord may sit before the keys draw themselves.
+    ///
+    /// `keymap.which_key_delay`, which was configured and read by nothing.
+    chord_hint_after: Duration,
+    /// A `CreateSession` is in flight and its answer is to be followed.
+    ///
+    /// See [`Attachment::create_session`]: the daemon answers with the session
+    /// it made and does **not** move this client's attachment, so the client
+    /// has to ask for that itself once it knows the id.
+    follow_new_session: bool,
     /// The last thing worth saying on the status row.
     note: String,
     /// What `ui.mouse` says the mouse is for. See [`Attachment::follow_modes`].
@@ -585,6 +664,8 @@ impl<D: Duplex> Attachment<D> {
             pending: String::new(),
             overlay: None,
             events: crate::views::EventLog::new(),
+            chord_hint_after: Duration::from_millis(loaded.config.keymap.which_key_delay.0),
+            follow_new_session: false,
             note: String::new(),
             mouse: loaded.config.ui.mouse,
             selection: None,
@@ -789,6 +870,7 @@ impl<D: Duplex> Attachment<D> {
             self.absorb_input(driver)?;
         }
         self.expire_chord()?;
+        self.raise_chord_hint();
         self.flush_copy(backend)?;
         self.follow_modes(backend)?;
         self.check_size(driver, backend)?;
@@ -827,6 +909,36 @@ impl<D: Duplex> Attachment<D> {
             self.dispatch(d)?;
         }
         Ok(())
+    }
+
+    /// Draw the keys on their own once a chord has been half-typed for a while.
+    ///
+    /// `keymap.which_key_delay` was configured and read by nothing: the panel
+    /// could only be asked for with `<leader> ?`, which is no use to the person
+    /// who does not yet know what is under the leader. This is the other half,
+    /// and it is a wiring rather than a rewrite — [`crate::help::menu`] and
+    /// [`crate::help::Panel::place`] take an arbitrary prefix, and
+    /// [`Self::panel`] already draws the pending one.
+    ///
+    /// Keyed on the router's **pending keys** rather than on
+    /// [`InputRouter::is_pending`], which is also true while the decoder is
+    /// holding the front of an escape sequence: a lone `<Esc>` is exactly that,
+    /// so the panel would otherwise appear 400 ms after every press of it and
+    /// vanish when the chord timeout released it.
+    ///
+    /// It never *replaces* an overlay. A prompt that lost the keyboard to a
+    /// panel appearing over it would be the worst kind of surprise, and the
+    /// chord that opened the prompt resolved before it opened.
+    fn raise_chord_hint(&mut self) {
+        if self.overlay.is_some() || self.router.pending_keys().is_empty() {
+            return;
+        }
+        let Some(since) = self.pending_since else { return };
+        if since.elapsed() < self.chord_hint_after {
+            return;
+        }
+        self.overlay = Some(Overlay::WhichKey);
+        self.needs_paint = true;
     }
 
     /// Read the socket once and absorb everything that became complete.
@@ -875,7 +987,19 @@ impl<D: Duplex> Attachment<D> {
             self.refresh_scrolled()?;
         }
         match msg {
-            DaemonMsg::Attached { session, .. } => self.adopt(session),
+            DaemonMsg::Attached { session, .. } => {
+                let elsewhere = Some(session.summary.id) != self.session;
+                self.adopt(session);
+                // A session this client asked for: the reply says what was made
+                // and leaves the attachment where it was, so the follow-up is
+                // what actually moves the frames. See [`Self::create_session`].
+                if std::mem::take(&mut self.follow_new_session) && elsewhere {
+                    let id = self.session.ok_or_else(|| {
+                        Error::protocol("the daemon's Attached named no session".to_owned())
+                    })?;
+                    self.send_attach(id)?;
+                }
+            }
             // A listing asked for mid-loop, to fill in what an event could not
             // carry. Merged rather than adopted: see `Spaces::merge`.
             DaemonMsg::SessionList(list) => {
@@ -953,6 +1077,11 @@ impl<D: Duplex> Attachment<D> {
             // the screen the user came to read.
             DaemonMsg::Error { code, text } => {
                 self.note = format!("{text} ({code:?})");
+                // Whatever was refused, a session that was not made is not one
+                // to follow. Left armed, the next rebuild's `Attached` would be
+                // answered with an attach to the session this client is already
+                // in.
+                self.follow_new_session = false;
                 self.needs_paint = true;
             }
             _ => {}
@@ -1125,6 +1254,13 @@ impl<D: Duplex> Attachment<D> {
 
     /// One routed input event.
     fn dispatch(&mut self, d: Dispatch) -> Result<()> {
+        // An overlay that has the keyboard gets everything, and the pane gets
+        // nothing — including the keys the passthrough list would normally give
+        // it. See [`crate::prompt`] for why that is correct and why it cannot
+        // strand anybody.
+        if self.overlay.as_ref().is_some_and(Overlay::captures) {
+            return self.overlay_input(d);
+        }
         // The which-key panel is dismissed by the next thing you do, and the
         // key that dismissed it still does whatever it does. That is the
         // cheaper of the two rules: a panel that swallowed one keystroke would
@@ -1138,6 +1274,10 @@ impl<D: Duplex> Attachment<D> {
         // the panel and choosing from it, and closing it on the first key of
         // the chord it is explaining would hide the menu exactly when it is
         // being used. A focus report is not input at all.
+        // Only the overlays that *read*: one that captures was routed above and
+        // never reaches here, which is the whole of the difference between the
+        // two kinds and why it is one `matches!` on `captures` rather than a
+        // rule repeated per variant.
         if self.overlay.is_some()
             && !matches!(d, Dispatch::Focus(_) | Dispatch::Action { .. } | Dispatch::Pending(_))
         {
@@ -1165,8 +1305,21 @@ impl<D: Duplex> Attachment<D> {
                 if !reads_history(mode) {
                     self.scroll_to_bottom()?;
                 }
+                // Command mode *is* the command line: the mode switch and the
+                // prompt are the same event, so there is no window in which the
+                // user is in a mode with nothing in it. That window is what
+                // made `:` a one-way door — see [`unserved_mode`].
+                if mode == Mode::Command {
+                    self.open_prompt(
+                        Prompt::new("command").with_hint(COMMAND_HINT),
+                        Intent::Command,
+                    );
+                }
                 self.needs_paint = true;
             }
+            // Not reachable while an overlay has the keyboard, which is the
+            // only state a typed key is for.
+            Dispatch::Typed(_) => {}
             Dispatch::Pending(chord) => {
                 self.pending = chord;
                 self.needs_paint = true;
@@ -1182,6 +1335,335 @@ impl<D: Duplex> Attachment<D> {
             Dispatch::Focus(_) => {}
         }
         Ok(())
+    }
+
+    /// One input event while a prompt or a picker has the keyboard.
+    ///
+    /// Everything that is not a key or a paste is dropped, the mouse included:
+    /// a drag under the box would move a selection in a pane the user cannot
+    /// see, and the highlight would be over cells the box is covering.
+    fn overlay_input(&mut self, d: Dispatch) -> Result<()> {
+        self.needs_paint = true;
+        match d {
+            Dispatch::Typed(key) => self.overlay_key(key),
+            Dispatch::Paste(content) => {
+                if let Some(Overlay::Prompt { prompt, .. }) = self.overlay.as_mut() {
+                    prompt.paste(&String::from_utf8_lossy(&content));
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// One key for the overlay that has the keyboard.
+    ///
+    /// The overlay is taken out of `self` to answer, because what it asks for
+    /// needs the whole of `self` — a request on the socket, a cursor move, a
+    /// session to attach to — and it is put back only if it is still open. The
+    /// [`Asked`] hop is that shape and nothing more.
+    fn overlay_key(&mut self, key: artm_config::Key) -> Result<()> {
+        let Some(mut overlay) = self.overlay.take() else { return Ok(()) };
+        let mut asked = None;
+        let open = match &mut overlay {
+            Overlay::Prompt { prompt, intent } => match prompt.key(key) {
+                crate::prompt::Outcome::Open => true,
+                crate::prompt::Outcome::Cancelled => false,
+                crate::prompt::Outcome::Accepted(text) => {
+                    asked = Some(Asked::Line(intent.clone(), text));
+                    false
+                }
+            },
+            Overlay::Picker(picker) => match picker.key(key) {
+                Picked::Open => true,
+                Picked::Cancelled => false,
+                Picked::Taken(choice) => {
+                    asked = Some(Asked::Choice(choice));
+                    false
+                }
+            },
+            // Unreachable: these three do not capture, so a typed key is never
+            // routed to them. Closing is the honest answer if one ever does.
+            Overlay::WhichKey | Overlay::EventLog | Overlay::Dashboard => false,
+        };
+        if open {
+            self.overlay = Some(overlay);
+            return Ok(());
+        }
+        self.close_overlay();
+        match asked {
+            Some(Asked::Line(intent, text)) => self.perform(&intent, &text),
+            Some(Asked::Choice(choice)) => self.take(choice),
+            None => Ok(()),
+        }
+    }
+
+    /// Put a prompt up and give it the keyboard.
+    fn open_prompt(&mut self, prompt: Prompt, intent: Intent) {
+        self.router.set_capture(true);
+        self.overlay = Some(Overlay::Prompt { prompt, intent });
+        self.pending.clear();
+        self.note.clear();
+        self.needs_paint = true;
+    }
+
+    /// Put a picker up and give it the keyboard.
+    fn open_picker(&mut self, picker: Picker) {
+        self.router.set_capture(true);
+        self.overlay = Some(Overlay::Picker(picker));
+        self.pending.clear();
+        self.note.clear();
+        self.needs_paint = true;
+    }
+
+    /// Take the overlay down and give the keyboard back.
+    ///
+    /// Unconditional, so it is safe to call from a path that has already taken
+    /// the overlay out. The mode is put back to normal when the overlay *was*
+    /// the command line, because `:` is a normal-mode key and command mode with
+    /// no prompt in it is the one-way door this client used to have.
+    fn close_overlay(&mut self) {
+        self.overlay = None;
+        self.router.set_capture(false);
+        if self.router.mode() == Mode::Command {
+            self.router.set_mode(Mode::Normal);
+        }
+        self.needs_paint = true;
+    }
+
+    /// Act on a line somebody finished typing.
+    fn perform(&mut self, intent: &Intent, text: &str) -> Result<()> {
+        self.needs_paint = true;
+        match intent {
+            Intent::Label(run) => {
+                if text.is_empty() {
+                    // Not sent as an empty label: the roster falls back to the
+                    // run's id when there is no label, and clearing one is a
+                    // different request from setting one.
+                    self.note = "a label cannot be empty".to_owned();
+                    return Ok(());
+                }
+                self.note = format!("{run} is now {text:?}");
+                self.client.request(&ClientMsg::RunControl {
+                    run: *run,
+                    action: RunAction::SetLabel { label: text.to_owned() },
+                })
+            }
+            Intent::Send(run) => self.send_to_run(*run, text),
+            Intent::NewSession => {
+                self.create_session((!text.is_empty()).then(|| text.to_owned()), None)
+            }
+            Intent::NewWorktreeSession => {
+                if text.is_empty() {
+                    self.note = "a worktree needs a branch name".to_owned();
+                    return Ok(());
+                }
+                self.create_session(None, Some(text.to_owned()))
+            }
+            Intent::SpawnOnBranch => {
+                if text.is_empty() {
+                    self.note = "a worktree needs a branch name".to_owned();
+                    return Ok(());
+                }
+                self.spawn_harness(None, Some(text.to_owned()))?;
+                Ok(())
+            }
+            Intent::Command => self.command(text),
+        }
+    }
+
+    /// Type a line into the pane a run is in.
+    ///
+    /// **What `run.send_prompt` means here**, which the keymap does not say:
+    /// every agent is a child process in a pane's pty, so prompting one *is*
+    /// typing into it, and the message is the same [`ClientMsg::Input`] a
+    /// keystroke sends. The line is followed by a carriage return, because a
+    /// prompt nobody submitted is a prompt that did not happen — and `<CR>`
+    /// rather than `\n` because that is the byte a terminal sends for the key
+    /// and the pty's own line discipline is what turns it into a newline.
+    ///
+    /// The same two facts govern it that govern typing ([`Self::forward_to_pane`]
+    /// and [`Self::derive_view_lease`]): the pane has to be one of *this*
+    /// session's — the daemon resolves a `PaneId` through the attachment and
+    /// refuses anything else — and its child has to be alive. There is no third
+    /// check for "is the agent ready for this", deliberately: the only fact the
+    /// client has is a `TaskState` with a `Confidence`, and the whole argument
+    /// of [`crate::status`] is that a maybe must not be acted on as a certainty.
+    /// A line typed into a working agent lands in whatever it is running, which
+    /// is exactly what typing into its pane would have done.
+    fn send_to_run(&mut self, run: RunId, text: &str) -> Result<()> {
+        if text.is_empty() {
+            self.note = "nothing to send".to_owned();
+            return Ok(());
+        }
+        let Some(pane) = self.roster.get(run).map(|e| e.pane) else {
+            self.note = format!("{run} is not in the roster any more");
+            return Ok(());
+        };
+        let Some(summary) = self.panes.iter().find(|s| s.id == pane) else {
+            self.note = format!(
+                "{run} is not in this session; put the cursor on its project and press <CR> to \
+                 attach there first"
+            );
+            return Ok(());
+        };
+        if let Some(code) = summary.exited {
+            self.note = format!("pane {pane} exited ({code}); there is nothing in it to type into");
+            return Ok(());
+        }
+        let mut bytes = text.as_bytes().to_vec();
+        bytes.push(b'\r');
+        self.note = format!("sent to {run}");
+        self.client.request(&ClientMsg::Input { pane, bytes })
+    }
+
+    /// Ask the daemon for a session, and follow it there.
+    ///
+    /// Two things about the answer are worth knowing before reading the loop.
+    /// `CreateSession` is answered with [`DaemonMsg::Attached`] for the session
+    /// it made, and that reply does **not** move this client's attachment — the
+    /// daemon keeps sending frames for the session it was already showing. So
+    /// the client follows with an `Attach` of its own once it knows the id,
+    /// which is what [`Self::follow_new_session`] is for; adopting the snapshot
+    /// and stopping there would leave the sidebar pointing at a session the
+    /// daemon is not sending anything about.
+    ///
+    /// The folder is the attached session's, when the daemon has said what that
+    /// is. "A new session in this project" is what the key is for, and the
+    /// alternative — the client's own working directory — is where `artm` was
+    /// started, which is rarely where the user is now. With no folder known the
+    /// field is left empty and the daemon uses its own, which is the same
+    /// answer `artm new` gets.
+    ///
+    /// A `branch` makes it a worktree session. **This daemon refuses that**
+    /// today — `branch` and `from_ref` are answered with "this daemon does not
+    /// create worktrees yet", because artm-worktree's create path is not wired
+    /// to session creation — and the refusal arrives on the status row like any
+    /// other. The client half is here rather than a sentence of its own,
+    /// because the sentence would be a guess about a gap in another crate that
+    /// the daemon states precisely.
+    fn create_session(&mut self, name: Option<String>, branch: Option<String>) -> Result<()> {
+        let size = self.bench.view_size(self.screen)?;
+        let cwd = self
+            .spaces
+            .entries()
+            .find(|s| Some(s.session) == self.session)
+            .and_then(|s| s.cwd.clone());
+        self.follow_new_session = true;
+        self.note = match (&name, &branch) {
+            (_, Some(b)) => format!("making a session on {b}"),
+            (Some(n), None) => format!("making {n}"),
+            (None, None) => "making a session".to_owned(),
+        };
+        self.client.request(&ClientMsg::CreateSession { name, cwd, size, branch, from_ref: None })
+    }
+
+    /// One command line.
+    ///
+    /// **The command set is deliberately small, and every command is an action
+    /// this client already serves.** `:` has been a real mode in
+    /// `artm_config::Mode` with nothing behind it since the first commit, and
+    /// the two ways to fill it are a command language or a short list; a
+    /// language nobody asked for would be a second vocabulary to keep in step
+    /// with the keymap, and this one is spelled as the action it runs so there
+    /// is one implementation per thing artm does rather than two. What is not
+    /// in the list is refused **by name**, with the list, for the same reason
+    /// an unimplemented action names itself.
+    ///
+    /// `:q` is a detach and not a kill, which is the one place this differs
+    /// from vim on purpose: the runs are the daemon's and must outlive the
+    /// client, and a `:q` that killed a session would be the most expensive
+    /// typo in the product.
+    fn command(&mut self, line: &str) -> Result<()> {
+        let mut parts = line.splitn(2, char::is_whitespace);
+        let verb = parts.next().unwrap_or_default();
+        let rest = parts.next().unwrap_or_default().trim().to_owned();
+        match verb {
+            // A bare `:` and `<CR>`: the user changed their mind, which is
+            // what `<Esc>` means and costs them nothing to say this way too.
+            "" => Ok(()),
+            "detach" | "q" | "quit" => self.action("client.detach", 1),
+            "kill-session" => self.action("session.kill", 1),
+            "keys" | "help" => self.action("view.which_key", 1),
+            "new" => self.create_session((!rest.is_empty()).then_some(rest), None),
+            "label" => match self.selected_run() {
+                Some(run) if !rest.is_empty() => self.perform(&Intent::Label(run), &rest),
+                Some(_) => {
+                    self.note = "`:label <text>` renames the selected agent".to_owned();
+                    Ok(())
+                }
+                None => {
+                    self.note = "no agent is selected".to_owned();
+                    Ok(())
+                }
+            },
+            other => {
+                self.note = format!("`:{other}` is not a command; artm's are {COMMANDS}");
+                Ok(())
+            }
+        }
+    }
+
+    /// Act on a row somebody took out of a picker.
+    fn take(&mut self, choice: Choice) -> Result<()> {
+        match choice {
+            // The same thing `<leader> n` does when it lands on an agent: one
+            // cursor, one answer, and focus goes to the view because what you
+            // came to do is answer it.
+            Choice::Agent(run) => {
+                self.cursor_chosen = true;
+                self.tree.select_agent(run);
+                self.follow_selection();
+                self.bench.focus_role(PaneRole::View);
+                Ok(())
+            }
+            Choice::Session(session) => self.attach_to(session),
+        }
+    }
+
+    /// The agents this client knows of, as a list to choose from.
+    ///
+    /// Every agent in the roster, in the roster's own order and drawn with the
+    /// roster's own line, so the picker and the sidebar cannot disagree about
+    /// what an agent is called or what it is doing. An agent in another session
+    /// is in the list: taking it moves the cursor, and the view then says that
+    /// going there is a keystroke, which is the same thing the sidebar says.
+    fn agent_picker(&self) -> Picker {
+        let rows = self
+            .roster
+            .sorted()
+            .iter()
+            .map(|e| crate::picker::Row::new(e.line(PICKER_COLS), Choice::Agent(e.run)))
+            .collect();
+        let picker = Picker::new("agents", rows);
+        match self.tree.selected_agent() {
+            Some(run) => picker.starting_at(Choice::Agent(run)),
+            None => picker,
+        }
+    }
+
+    /// The sessions this daemon holds, as a list to choose from.
+    fn session_picker(&self) -> Picker {
+        let rows = self
+            .spaces
+            .sorted()
+            .iter()
+            .map(|s| {
+                let here = if Some(s.session) == self.session { "▸ " } else { "  " };
+                let counts = s.counts();
+                let label = if counts.is_empty() {
+                    format!("{here}{}", s.label())
+                } else {
+                    format!("{here}{} · {counts}", s.label())
+                };
+                crate::picker::Row::new(label, Choice::Session(s.session))
+            })
+            .collect();
+        let picker = Picker::new("sessions", rows);
+        match self.session {
+            Some(session) => picker.starting_at(Choice::Session(session)),
+            None => picker,
+        }
     }
 
     /// One mouse report: click to focus, drag to select, release to copy.
@@ -1372,7 +1854,9 @@ impl<D: Duplex> Attachment<D> {
         // actions are the ones that then open their own, which is what makes
         // each binding a toggle rather than a key that redraws what is already
         // there — and what makes `<leader> e` with the dashboard up a switch
-        // rather than two panels.
+        // rather than two panels. What it closes is always one of those three:
+        // an action cannot arrive while a prompt or a picker is up, because
+        // those have the keyboard.
         let was_open = self.overlay.take();
         let area = Workbench::split_status(self.screen).map(|(a, _)| a).ok();
         match action {
@@ -1450,24 +1934,67 @@ impl<D: Duplex> Attachment<D> {
             // which pane has focus to move it.
             "agent.next_pane" => self.move_cursor(i32::try_from(count.max(1)).unwrap_or(1)),
             "agent.prev_pane" => self.move_cursor(-i32::try_from(count.max(1)).unwrap_or(1)),
-            // The tree *is* the picker, so the key that used to promise one
-            // focuses it. A bound key that names a pane which exists is better
-            // than a bound key that names a pane nobody built.
-            "agent.picker" | "session.picker" | "worktree.picker" => {
+            "agent.picker" => self.open_picker(self.agent_picker()),
+            "session.picker" => self.open_picker(self.session_picker()),
+            // The two pickers whose rows this client does not hold, and the
+            // tree is still the answer for both. A `workspace.picker` would be
+            // a list of `WorkspaceId`s: nothing on the wire names a workspace
+            // — `SessionSummary` carries the id and there is no
+            // `ListWorkspaces` — so the rows would be opaque numbers. A
+            // `worktree.picker` has a listing to draw (`ListWorktrees`), and
+            // nothing to do with a row once it is taken: the only message that
+            // takes a `WorktreeId` is `RemoveWorktree`, and a picker whose one
+            // gesture is deletion is not what this key means.
+            "workspace.picker" | "worktree.picker" => {
                 self.bench.focus_role(PaneRole::Tree);
                 if self.tree.cursor().is_none() {
                     self.move_cursor(1);
                 }
+                self.note = match action {
+                    "workspace.picker" => {
+                        "the sidebar is the chooser; nothing on the wire names a workspace yet"
+                            .to_owned()
+                    }
+                    _ => "the sidebar is the chooser; `artm worktree ls` lists worktrees, and \
+                          nothing on the wire takes one but a removal"
+                        .to_owned(),
+                };
             }
             "session.attach_selected" => self.attach_selected()?,
             "agent.spawn" => {
-                self.spawn_harness(None)?;
+                self.spawn_harness(None, None)?;
             }
-            "agent.spawn_in_new_worktree" => {
-                self.note = "`artm agent spawn <harness> --branch <branch>` names the branch; \
-                             a prompt for one here needs a line editor this client does not have"
-                    .to_owned();
-            }
+            "agent.spawn_in_new_worktree" => self.open_prompt(
+                Prompt::new("branch for a new agent's worktree"),
+                Intent::SpawnOnBranch,
+            ),
+            "run.set_label" => match self.selected_run() {
+                Some(run) => {
+                    let was = self.roster.get(run).map_or("", |e| e.label.as_str()).to_owned();
+                    self.open_prompt(
+                        Prompt::new(format!("label for {run}")).with_text(&was),
+                        Intent::Label(run),
+                    );
+                }
+                None => self.note = "there is no agent to rename".to_owned(),
+            },
+            "run.send_prompt" => match self.selected_run() {
+                Some(run) => {
+                    self.open_prompt(Prompt::new(format!("send to {run}")), Intent::Send(run))
+                }
+                None => self.note = "there is no agent to send to".to_owned(),
+            },
+            // Refused rather than half-done. See [`BROADCAST_REFUSAL`].
+            "agent.broadcast" => self.note = BROADCAST_REFUSAL.to_owned(),
+            "session.new" => self.open_prompt(
+                Prompt::new("name for a new session")
+                    .with_hint("<CR> accepts · empty lets the daemon name it · <Esc> abandons"),
+                Intent::NewSession,
+            ),
+            "worktree.new_session" => self.open_prompt(
+                Prompt::new("branch for a new session's worktree"),
+                Intent::NewWorktreeSession,
+            ),
             // The keyboard half, taken because it fell out of the model: the
             // mouse was the request, and `copy.yank` was already in the keymap
             // with nothing behind it. It copies whatever the mouse selected. A
@@ -1792,7 +2319,7 @@ impl<D: Duplex> Attachment<D> {
     /// and until the protocol has one these two chords are `agent.spawn` with
     /// a footnote.
     fn split_agent(&mut self) -> Result<()> {
-        if self.spawn_harness(None)? {
+        if self.spawn_harness(None, None)? {
             self.note.push_str(
                 " — in a pane of its own rather than beside this one: nothing on the wire starts \
                  a harness in an existing pane",
@@ -1910,12 +2437,31 @@ impl<D: Duplex> Attachment<D> {
             self.note = "the cursor is not on a project".to_owned();
             return Ok(());
         };
+        self.attach_to(session)
+    }
+
+    /// Move this client to `session`.
+    ///
+    /// Shared by the `<CR>` on a project and by the session picker, because
+    /// they are the same gesture reached two ways and the size arithmetic must
+    /// not be written twice.
+    fn attach_to(&mut self, session: SessionId) -> Result<()> {
         if Some(session) == self.session {
             // Already here: make the gesture mean the other obvious thing
             // rather than nothing, and show what the cursor is on.
             self.bench.focus_role(PaneRole::View);
             return Ok(());
         }
+        self.send_attach(session)
+    }
+
+    /// Ask to be attached to `session`, whatever this client is showing.
+    ///
+    /// Separate from [`Self::attach_to`] because of one case: a session this
+    /// client has just created has already been *adopted* from the daemon's
+    /// reply, so `attach_to` would decide it is already there and send nothing
+    /// — and the daemon would go on sending frames for the previous session.
+    fn send_attach(&mut self, session: SessionId) -> Result<()> {
         let size = self.bench.view_size(self.screen)?;
         let caps = crate::client::caps_from(size, self.caps);
         self.sent = Some(size);
@@ -1926,15 +2472,23 @@ impl<D: Duplex> Attachment<D> {
     ///
     /// The name comes from the configuration this client loaded, which is the
     /// same file the daemon read: with exactly one harness configured there is
-    /// nothing to ask, and with several, naming one needs a picker this client
-    /// does not draw yet. `artm agent spawn <name>` is the way in meanwhile,
-    /// and the note says so rather than leaving the key dead.
+    /// nothing to ask, and with several, naming one needs a picker over the
+    /// *harness list*, which is a different list from any of the four the
+    /// keymap asks for. `artm agent spawn <name>` is the way in meanwhile, and
+    /// the note says so rather than leaving the key dead.
+    ///
+    /// `branch` is `agent.spawn_in_new_worktree`'s half: the prompt supplies
+    /// it and the daemon allocates the pane, so there is nothing for the client
+    /// to lay out. The new pane is deliberately not focused — that is what
+    /// [`ClientMsg::SpawnHarness`] means by "into the background" — and the
+    /// agent becomes visible through the event stream this client is already
+    /// subscribed to.
     ///
     /// `Ok(true)` when the request went out, which is what
     /// [`Self::split_agent`] needs to know before adding its footnote to the
     /// note: appending "in a pane of its own" to a refusal would describe a
     /// pane nobody made.
-    fn spawn_harness(&mut self, harness: Option<String>) -> Result<bool> {
+    fn spawn_harness(&mut self, harness: Option<String>, branch: Option<String>) -> Result<bool> {
         let Some(session) = self.session else {
             self.note = "this client is not attached to a session".to_owned();
             return Ok(false);
@@ -1960,12 +2514,15 @@ impl<D: Duplex> Attachment<D> {
                 return Ok(false);
             }
         };
-        self.note = format!("starting {name}");
+        self.note = match &branch {
+            Some(b) => format!("starting {name} on {b}"),
+            None => format!("starting {name}"),
+        };
         self.client.request(&ClientMsg::SpawnHarness {
             session,
             harness: name,
             label: None,
-            branch: None,
+            branch,
         })?;
         Ok(true)
     }
@@ -2141,35 +2698,65 @@ impl<D: Duplex> Attachment<D> {
     ///
     /// `was` is the overlay this action closed on its way in, so pressing a
     /// view's own binding twice closes it and pressing another view's opens
-    /// that one instead.
+    /// that one instead. Compared by reference because two of the five
+    /// variants carry a model and so [`Overlay`] is not `Copy`; a prompt is
+    /// never equal to a view, so a key that opens a view with a prompt up
+    /// opens it — which cannot happen anyway, since a prompt has the keyboard.
     fn toggle_overlay(&mut self, was: Option<Overlay>, what: Overlay) {
-        self.overlay = (was != Some(what)).then_some(what);
+        self.overlay = (was.as_ref() != Some(&what)).then_some(what);
         self.note.clear();
     }
 
     /// The overlay as this frame should draw it.
     ///
-    /// Rebuilt per frame from whatever the open view is a view *of* — the
-    /// router's own keymap and mode, the event ring, the roster — so a panel
-    /// and the thing it describes cannot disagree: there is no second copy of
-    /// the bindings or of the events anywhere in this loop. `None` when
-    /// nothing is open, or when the terminal is too small to hold a box, which
-    /// each panel decides rather than this loop.
+    /// Rebuilt per frame from whatever the open overlay is a view *of* — the
+    /// router's own keymap and mode, the event ring, the roster, or the buffer
+    /// somebody is typing into — so a panel and the thing it describes cannot
+    /// disagree: there is no second copy of the bindings or of the events
+    /// anywhere in this loop, and no laid-out box that outlived the state it
+    /// was drawn from. `None` when nothing is open, or when the terminal is too
+    /// small to hold a box, which each panel decides rather than this loop.
+    ///
+    /// A **half-typed chord** shows what may follow it rather than the whole
+    /// mode's menu, which is what `keymap.which_key_delay` raises the panel
+    /// *for*: the question a user who has pressed the leader and stopped is
+    /// asking is "what is under this key", and the answer to that is the menu
+    /// under the prefix. The prefix is the router's, so the panel and the keys
+    /// that would resolve are looked up the same way.
     fn panel(&self) -> Option<crate::help::Panel> {
         let (area, _) = Workbench::split_status(self.screen).ok()?;
-        match self.overlay? {
+        match self.overlay.as_ref()? {
             Overlay::WhichKey => {
-                crate::help::Panel::for_mode(self.router.keymap(), self.router.mode(), area)
+                let keys = self.router.pending_keys();
+                if keys.is_empty() {
+                    return crate::help::Panel::for_mode(
+                        self.router.keymap(),
+                        self.router.mode(),
+                        area,
+                    );
+                }
+                // A one-shot chord resolves against normal mode's bindings
+                // whatever mode it was started from, so the menu has to be
+                // looked up there too or `<C-Space> g` at a shell prompt would
+                // draw an empty box.
+                let mode = if self.router.in_oneshot() { Mode::Normal } else { self.router.mode() };
+                let rows = crate::help::menu(self.router.keymap(), mode, &keys);
+                let title = format!("keys · {} …", self.router.pending_chord());
+                crate::help::Panel::place(&title, &rows, area)
             }
             Overlay::EventLog => self.events.panel(area),
             Overlay::Dashboard => crate::views::dashboard(&self.roster, area),
+            Overlay::Prompt { prompt, .. } => prompt.panel(area),
+            Overlay::Picker(picker) => picker.panel(area),
         }
     }
 
     /// Which overlay is open, for a test and for a caller that wants to know.
+    ///
+    /// Borrowed rather than copied, because two of the variants carry a model.
     #[must_use]
-    pub const fn overlay(&self) -> Option<Overlay> {
-        self.overlay
+    pub const fn overlay(&self) -> Option<&Overlay> {
+        self.overlay.as_ref()
     }
 
     /// Whether the which-key panel is open, for a test and for a status row.
@@ -2182,6 +2769,37 @@ impl<D: Duplex> Attachment<D> {
     #[must_use]
     pub const fn event_log(&self) -> &crate::views::EventLog {
         &self.events
+    }
+
+    /// Whether a prompt or a picker has the keyboard, for a test.
+    #[must_use]
+    pub const fn overlay_has_keyboard(&self) -> bool {
+        match &self.overlay {
+            Some(o) => o.captures(),
+            None => false,
+        }
+    }
+
+    /// What a prompt currently holds, for a test.
+    ///
+    /// `None` when no prompt is open, which is a different thing from an open
+    /// prompt with an empty buffer — and a test that could not tell those apart
+    /// would pass on a client that never opened one.
+    #[must_use]
+    pub fn prompt_text(&self) -> Option<String> {
+        match &self.overlay {
+            Some(Overlay::Prompt { prompt, .. }) => Some(prompt.text()),
+            _ => None,
+        }
+    }
+
+    /// What a picker is offering, for a test.
+    #[must_use]
+    pub fn picker_rows(&self) -> Option<Vec<String>> {
+        match &self.overlay {
+            Some(Overlay::Picker(p)) => Some(p.rows().iter().map(|r| r.label.clone()).collect()),
+            _ => None,
+        }
     }
 
     /// Where the terminal's cursor goes.
@@ -2289,26 +2907,72 @@ impl<D: Duplex> Attachment<D> {
     }
 }
 
+/// How wide a picker's rows are rendered before the box clips them.
+///
+/// The roster draws its own lines to a width and a picker is wider than the
+/// sidebar, so this is the width the rows are *made* at;
+/// [`crate::picker::Picker::panel`] is what clips them to the box the screen
+/// turned out to allow.
+const PICKER_COLS: u16 = 60;
+
+/// The commands `:` takes, as a wrong command is answered with them.
+const COMMANDS: &str = "`:detach`, `:new [name]`, `:label <text>`, `:kill-session` and `:keys`";
+
+/// The line under the command prompt.
+///
+/// Short enough not to widen the box past a narrow terminal. The full spelling
+/// is what a wrong command is refused with, where there is a status row to put
+/// it on.
+const COMMAND_HINT: &str = ":detach :new :label :kill-session :keys · <Esc> abandons";
+
+/// Why `agent.broadcast` names itself instead of sending anything.
+///
+/// The binding promises one line of text to every agent and the protocol has no
+/// message for it: all a client can send is one [`ClientMsg::Input`] per pane.
+/// Two things make that the wrong shape rather than merely a loop to write.
+///
+/// **It cannot mean "every agent".** The daemon resolves a `PaneId` through the
+/// client's attachment and refuses anything else, so a client-side fan-out
+/// reaches the agents in *this* session and silently misses the ones the
+/// sidebar is drawing under every other project. A broadcast that quietly
+/// covers a quarter of the roster is worse than a key that says it cannot do
+/// it, because nothing on the screen says which agents were missed.
+///
+/// **It cannot be aimed.** An `Input` is bytes into whatever the pane's child is
+/// doing right now, and the only fact this client has about that is a
+/// `TaskState` with a `Confidence` — [`crate::status`]'s whole argument is that
+/// a maybe must not be acted on as a certainty. Typing into one agent on that
+/// basis is the user's decision, made a pane at a time with the pane in front of
+/// them; doing it to twenty at once is artm making it for them.
+///
+/// What is missing is a daemon-side broadcast that reports which agents it
+/// reached, or per-run evidence that an agent is at a prompt. Either is a
+/// protocol change, which is not this crate's to make.
+const BROADCAST_REFUSAL: &str = "agent.broadcast is refused: the protocol has no broadcast, and a client-side one would \
+     reach only this session's agents and type into whatever the rest are running";
+
 /// What to say about a mode this client has nothing behind.
 ///
-/// `:` switches to command mode and command mode has no line editor, so the
-/// only visible difference used to be three letters on the status row — and
-/// `<Esc>` was bound to nothing there, which made it look like artm had
-/// stopped responding. The keymap now has a way out of every mode
-/// ([`artm_config::Keymap::is_escapable`]) and this is the other half: the row
-/// says what happened and which key undoes it, for the same reason an
+/// `:` used to be the worst of these: it switched to command mode, command mode
+/// had no line editor and no `<Esc>` either, and the only visible difference was
+/// three letters on the status row — which is indistinguishable from a client
+/// that has stopped responding. The keymap now has a way out of every mode
+/// ([`artm_config::Keymap::is_escapable`]), and command mode now opens its
+/// prompt in the same breath as the mode switch, so it is off this list. What is
+/// left says what happened and which key undoes it, for the same reason an
 /// unimplemented *action* names itself rather than doing nothing.
 fn unserved_mode(mode: Mode) -> Option<String> {
     let what = match mode {
-        Mode::Command => "command mode has no line editor yet",
-        Mode::Search => "search needs a line editor and a matcher, neither of which is built",
-        Mode::Picker => "the picker is the sidebar; this mode draws nothing",
+        // The line editor exists now; what search is still missing is the half
+        // that looks through the rows.
+        Mode::Search => "search has a line editor now and no matcher to give it",
+        Mode::Picker => "a picker is a key rather than a mode; try <leader> a",
         Mode::Dashboard => "the dashboard is `artm dash`; this mode draws nothing",
         Mode::PaneResize => "resizing is `<C-w>` plus a direction in normal mode",
         Mode::Visual | Mode::VisualLine | Mode::VisualBlock => {
             "a keyboard selection needs copy mode's cursor; drag with the mouse instead"
         }
-        Mode::Insert | Mode::Normal | Mode::Copy => return None,
+        Mode::Insert | Mode::Normal | Mode::Copy | Mode::Command => return None,
     };
     Some(format!("{what} — <Esc> leaves {} mode", mode.name()))
 }
@@ -4077,31 +4741,46 @@ mod tests {
     // ------------------------------------------------ modes with nothing in them
 
     /// `:` used to be a one-way door: command mode bound nothing, every key in
-    /// it was swallowed, and the status row said `COMMAND` and no more. Both
-    /// halves of the fix are asserted here — the row says what happened, and
-    /// `<Esc>` undoes it.
+    /// it was swallowed, and the status row said `COMMAND` and no more. The
+    /// keymap's `<Esc>` was the first half of the fix and the line editor is the
+    /// second — the mode now has something in it — so what this asserts is that
+    /// the two agree: entering it puts a prompt up, and leaving it takes the
+    /// prompt and the mode together.
     #[test]
-    fn command_mode_says_what_it_is_and_escape_leaves_it() {
+    fn command_mode_opens_a_prompt_and_escape_leaves_both_at_once() {
         let (mut a, _p, _g) = plain_shell();
         let mut backend = NullBackend::new(SCREEN);
         // Two taps for normal mode, then `:`.
         let mut driver = Scripted::new(&[b"\x00\x00:"]);
         let _ = a.step(&mut driver, &mut backend).expect("step");
         assert_eq!(a.router.mode(), artm_config::Mode::Command);
+        assert!(a.overlay_has_keyboard(), "and the prompt has the keyboard");
         let status = a.status_line();
         assert!(status.contains("COMMAND"), "{status}");
         assert!(
-            status.contains("no line editor yet"),
-            "the row says why nothing happens: {status}"
+            !status.contains("no line editor"),
+            "the note that stood in for this is gone: {status}"
         );
-        assert!(status.contains("<Esc> leaves"), "and which key undoes it: {status}");
 
         // Two, because a lone `<Esc>` waits for the decoder to rule out an
         // escape sequence; the second resolves the first.
         let mut driver = Scripted::new(&[b"\x1b\x1b"]);
         let _ = a.step(&mut driver, &mut backend).expect("step");
-        assert_eq!(a.router.mode(), artm_config::Mode::Insert, "`<Esc>` got out");
-        assert!(!a.status_line().contains("no line editor"), "and the note went with it");
+        assert!(a.prompt_text().is_none(), "`<Esc>` took the prompt");
+        assert_eq!(
+            a.router.mode(),
+            artm_config::Mode::Normal,
+            "and the mode with it: `:` is a normal-mode key, so that is where it goes back to"
+        );
+    }
+
+    /// The modes this client still has nothing behind keep saying so.
+    #[test]
+    fn a_mode_with_nothing_behind_it_still_names_the_key_that_undoes_it() {
+        let note = unserved_mode(Mode::Search).expect("search is not served");
+        assert!(note.contains("matcher"), "what is missing is named: {note}");
+        assert!(note.contains("<Esc> leaves"), "{note}");
+        assert_eq!(unserved_mode(Mode::Command), None, "command mode is a prompt now");
     }
 
     /// The modes that *are* served say nothing extra, so the row is not a
@@ -4233,7 +4912,7 @@ mod tests {
         let mut driver = Scripted::new(&[b"\x00e"]);
         let _ = a.step(&mut driver, &mut backend).expect("step");
         assert_eq!(a.event_log().len(), 2, "both events were kept");
-        assert_eq!(a.overlay(), Some(Overlay::EventLog));
+        assert_eq!(a.overlay(), Some(&Overlay::EventLog));
         // A pass paints before it reads, so the frame carrying the panel is
         // the next one.
         let _ = a.step(&mut Scripted::empty(), &mut backend).expect("step");
@@ -4259,7 +4938,7 @@ mod tests {
         let mut backend = NullBackend::new(SCREEN);
         let mut driver = Scripted::new(&[b"\x00d"]);
         let _ = a.step(&mut driver, &mut backend).expect("step");
-        assert_eq!(a.overlay(), Some(Overlay::Dashboard));
+        assert_eq!(a.overlay(), Some(&Overlay::Dashboard));
         let _ = a.step(&mut Scripted::empty(), &mut backend).expect("step");
         let screen: String = (0..SCREEN.rows).map(|r| a.painter().row_text(r)).collect();
         assert!(screen.contains("dashboard"), "{screen}");
@@ -4288,7 +4967,7 @@ mod tests {
         ] {
             let mut driver = Scripted::new(&[keys]);
             let _ = a.step(&mut driver, &mut backend).expect("step");
-            assert_eq!(a.overlay(), expect, "after {keys:?}");
+            assert_eq!(a.overlay(), expect.as_ref(), "after {keys:?}");
         }
     }
 
@@ -4301,7 +4980,7 @@ mod tests {
         let mut backend = NullBackend::new(SCREEN);
         let mut driver = Scripted::new(&[b"\x00e"]);
         let _ = a.step(&mut driver, &mut backend).expect("step");
-        assert_eq!(a.overlay(), Some(Overlay::EventLog));
+        assert_eq!(a.overlay(), Some(&Overlay::EventLog));
         let _ = p.received().expect("drain what attaching sent");
 
         let mut driver = Scripted::new(&[b"x"]);
@@ -4832,5 +5511,423 @@ mod tests {
                 .any(|m| matches!(m, ClientMsg::SetLayout { .. })),
             "the sidebar's width is not the session's layout"
         );
+    }
+    /// `keymap.which_key_delay` was configured and read by nothing. Half a
+    /// chord, and the keys draw themselves without being asked.
+    #[test]
+    fn a_half_typed_chord_raises_the_panel_on_its_own_after_the_delay() {
+        let (mut a, _p, _g) = plain_shell();
+        let mut backend = NullBackend::new(SCREEN);
+        // The delay as a test can observe it. The chord's own timeout stays
+        // long, because the panel has to appear *before* the chord expires or
+        // it could never appear at all — which is why the defaults are 400 ms
+        // and 600 ms in that order.
+        a.chord_hint_after = Duration::ZERO;
+        let mut driver = Scripted::new(&[b"\x00"]);
+        let _ = a.step(&mut driver, &mut backend).expect("step");
+        assert!(a.help_is_open(), "nobody asked for the panel and it is up");
+        assert!(a.router.in_oneshot(), "and the chord is still waiting for its next key");
+
+        let _ = a.step(&mut Scripted::wire_only(), &mut backend).expect("step");
+        let screen: String = (0..SCREEN.rows).map(|r| a.painter().row_text(r)).collect();
+        assert!(
+            screen.contains("keys · <C-Space> …"),
+            "the panel names the chord it is answering: {screen}"
+        );
+        assert!(
+            screen.contains("agent focus next awaiting"),
+            "and shows what may follow it: {screen}"
+        );
+    }
+
+    /// A lone `<Esc>` leaves the decoder mid-sequence, which is "pending" to
+    /// the router and is not a half-typed chord. Without this distinction the
+    /// panel appeared after every press of `<Esc>` and vanished again.
+    #[test]
+    fn an_escape_waiting_on_the_decoder_does_not_raise_the_panel() {
+        let (mut a, _p, _g) = plain_shell();
+        let mut backend = NullBackend::new(SCREEN);
+        a.chord_hint_after = Duration::ZERO;
+        let mut driver = Scripted::new(&[b"\x1b"]);
+        let _ = a.step(&mut driver, &mut backend).expect("step");
+        assert!(a.router.is_pending(), "the decoder is holding it");
+        assert!(!a.help_is_open(), "but there is no chord to explain");
+    }
+
+    // ------------------------------------------------------- the line editor
+
+    /// A run in the roster, listed, with the cursor on it.
+    fn with_agent() -> (Attachment<Loopback>, Peer, RunId) {
+        let run = RunId::from_parts(7, 1);
+        let (mut a, mut peer) = attached(vec![pane(0, None), pane(1, Some(run))], &[]);
+        peer.say(&DaemonMsg::Events(waiting_events(1, run, pane_id(1)))).expect("say");
+        let mut backend = NullBackend::new(SCREEN);
+        let _ = a.step(&mut Scripted::wire_only(), &mut backend).expect("step");
+        assert_eq!(a.selected_run(), Some(run), "the agent that is waiting takes the cursor");
+        let _ = peer.received().expect("drain the attach");
+        (a, peer, run)
+    }
+
+    /// One pass of the loop with `keys` typed into it.
+    fn press(a: &mut Attachment<Loopback>, keys: &[u8]) {
+        let mut backend = NullBackend::new(SCREEN);
+        let mut driver = Scripted::new(&[keys]);
+        let _ = a.step(&mut driver, &mut backend).expect("the loop must not fail");
+    }
+
+    /// The whole of `run.set_label`: the key opens the prompt, the typing goes
+    /// into the buffer and **not** to the pane, and `<CR>` sends the rename.
+    #[test]
+    fn the_label_key_opens_a_prompt_that_takes_the_typing_and_sends_a_rename() {
+        let (mut a, mut peer, run) = with_agent();
+        press(&mut a, b"\x00l");
+        assert!(a.overlay_has_keyboard(), "the prompt has the keyboard");
+        assert_eq!(a.prompt_text().as_deref(), Some("fix"), "and starts from the label it renames");
+
+        press(&mut a, b"ed");
+        assert_eq!(a.prompt_text().as_deref(), Some("fixed"));
+        assert!(
+            !peer.received().expect("decode").iter().any(|m| matches!(m, ClientMsg::Input { .. })),
+            "nothing the user typed may reach the pane behind the box"
+        );
+
+        press(&mut a, b"\r");
+        assert_eq!(a.prompt_text(), None, "the prompt is gone");
+        assert!(!a.overlay_has_keyboard(), "and the keyboard is back");
+        let sent = peer.received().expect("decode");
+        assert!(
+            sent.iter().any(|m| matches!(m, ClientMsg::RunControl { run: r, action }
+                if *r == run && *action == RunAction::SetLabel { label: "fixed".to_owned() })),
+            "{sent:?}"
+        );
+    }
+
+    /// `<Esc>` abandons, and nothing at all goes out — not the rename, and not
+    /// the `<Esc>` that the passthrough list would otherwise have given the
+    /// pane.
+    #[test]
+    fn escape_abandons_a_prompt_and_sends_nothing() {
+        let (mut a, mut peer, _run) = with_agent();
+        press(&mut a, b"\x00l");
+        press(&mut a, b"whatever");
+        assert_eq!(a.prompt_text().as_deref(), Some("fixwhatever"));
+        let _ = peer.received().expect("decode");
+
+        // A lone `<Esc>` is held by the decoder until a sequence can be ruled
+        // out; the chord timeout is what releases it, here shortened so the
+        // test does not sleep.
+        a.chord_timeout = Duration::ZERO;
+        press(&mut a, b"\x1b");
+        assert_eq!(a.prompt_text(), None, "the prompt is gone");
+        assert!(!a.overlay_has_keyboard());
+        assert_eq!(
+            peer.received().expect("decode"),
+            Vec::new(),
+            "an abandoned prompt sends nothing of any kind"
+        );
+    }
+
+    /// Typing an answer to an agent, which is what `run.send_prompt` means
+    /// here: the agent is a process in a pty, so the prompt is an `Input` to
+    /// its pane with a `<CR>` after it.
+    #[test]
+    fn the_send_prompt_key_types_the_line_into_the_agents_own_pane() {
+        let (mut a, mut peer, _run) = with_agent();
+        press(&mut a, b"\x00p");
+        assert!(a.overlay_has_keyboard());
+        press(&mut a, b"yes");
+        press(&mut a, b"\r");
+        let sent = peer.received().expect("decode");
+        assert!(
+            sent.iter().any(|m| matches!(m, ClientMsg::Input { pane, bytes }
+                if *pane == pane_id(1) && bytes == b"yes\r")),
+            "the line and the key that submits it: {sent:?}"
+        );
+    }
+
+    /// The protocol has no broadcast, and a client-side one would be a quiet
+    /// partial. The key says so rather than sending a few of them.
+    #[test]
+    fn broadcast_is_refused_by_name_rather_than_half_done() {
+        let (mut a, mut peer, _run) = with_agent();
+        press(&mut a, b"\x00b");
+        assert!(a.prompt_text().is_none(), "no prompt: there is nothing to type it into");
+        assert!(a.note.contains("broadcast is refused"), "{}", a.note);
+        assert!(a.note.contains("this session"), "and names what is missing: {}", a.note);
+        assert_eq!(peer.received().expect("decode"), Vec::new(), "and nothing went out");
+    }
+
+    /// `session.new`: the prompt names it, the daemon makes it, and the client
+    /// follows the answer with an attach of its own — because `CreateSession`
+    /// is answered with the session it made and leaves the attachment alone.
+    #[test]
+    fn the_new_session_key_names_a_session_and_then_moves_this_client_to_it() {
+        let (mut a, mut peer, _g) = plain_shell();
+        let _ = peer.received().expect("drain the attach");
+        press(&mut a, b"\x00S");
+        assert_eq!(a.prompt_text().as_deref(), Some(""), "an empty field, waiting for a name");
+        press(&mut a, b"review");
+        press(&mut a, b"\r");
+        let sent = peer.received().expect("decode");
+        assert!(
+            sent.iter().any(|m| matches!(m, ClientMsg::CreateSession { name, branch, .. }
+                if name.as_deref() == Some("review") && branch.is_none())),
+            "{sent:?}"
+        );
+
+        let made = SessionId::from_parts(2, 1);
+        let mut snap = snapshot(vec![pane(4, None)]);
+        snap.summary.id = made;
+        snap.summary.name = "review".to_owned();
+        peer.say(&DaemonMsg::Attached { session: Box::new(snap), epoch: 1 }).expect("say");
+        let mut backend = NullBackend::new(SCREEN);
+        let _ = a.step(&mut Scripted::wire_only(), &mut backend).expect("step");
+        let sent = peer.received().expect("decode");
+        assert!(
+            sent.iter()
+                .any(|m| matches!(m, ClientMsg::Attach { session, .. } if *session == Some(made))),
+            "the reply alone does not move the frames: {sent:?}"
+        );
+    }
+
+    /// The two branch-taking keys. The daemon refuses a worktree today and says
+    /// so itself; what this asserts is that the client asks for the right
+    /// thing, which is the half this crate owns.
+    #[test]
+    fn the_worktree_keys_put_the_branch_they_were_given_on_the_wire() {
+        let (mut a, mut peer, _g) = plain_shell();
+        let _ = peer.received().expect("drain the attach");
+        press(&mut a, b"\x00F");
+        press(&mut a, b"fix/parser\r");
+        let sent = peer.received().expect("decode");
+        assert!(
+            sent.iter().any(|m| matches!(m, ClientMsg::CreateSession { branch, .. }
+                if branch.as_deref() == Some("fix/parser"))),
+            "{sent:?}"
+        );
+
+        a.harnesses = vec!["claude".to_owned()];
+        press(&mut a, b"\x00G");
+        press(&mut a, b"fix/lexer\r");
+        let sent = peer.received().expect("decode");
+        assert!(
+            sent.iter().any(|m| matches!(m, ClientMsg::SpawnHarness { harness, branch, .. }
+                if harness == "claude" && branch.as_deref() == Some("fix/lexer"))),
+            "{sent:?}"
+        );
+    }
+
+    /// An empty branch is refused here rather than sent: the daemon would
+    /// answer a blank branch with a git error, which names the wrong thing.
+    #[test]
+    fn a_worktree_prompt_with_nothing_in_it_sends_nothing() {
+        let (mut a, mut peer, _g) = plain_shell();
+        let _ = peer.received().expect("drain the attach");
+        press(&mut a, b"\x00F");
+        press(&mut a, b"\r");
+        assert!(a.note.contains("branch name"), "{}", a.note);
+        assert_eq!(peer.received().expect("decode"), Vec::new());
+    }
+
+    // ---------------------------------------------------------- command mode
+
+    /// The mode and its prompt are one event, so there is no window in which
+    /// `:` is a mode with nothing in it — which is what made it a one-way door.
+    #[test]
+    fn the_colon_key_opens_a_command_line_rather_than_an_empty_mode() {
+        let (mut a, _p, _g) = plain_shell();
+        press(&mut a, b"\x00\x00:");
+        assert_eq!(a.router.mode(), Mode::Command);
+        assert_eq!(a.prompt_text().as_deref(), Some(""));
+        assert!(a.overlay_has_keyboard());
+        let mut backend = NullBackend::new(SCREEN);
+        let _ = a.step(&mut Scripted::wire_only(), &mut backend).expect("step");
+        let screen: String = (0..SCREEN.rows).map(|r| a.painter().row_text(r)).collect();
+        assert!(screen.contains("command"), "the box names itself: {screen}");
+        assert!(screen.contains(":detach"), "and the commands it takes: {screen}");
+    }
+
+    /// A command runs the action it is named after, so there is one
+    /// implementation per thing artm does.
+    #[test]
+    fn a_command_runs_the_action_it_is_spelled_as() {
+        let (mut a, mut peer, _g) = plain_shell();
+        let _ = peer.received().expect("drain the attach");
+        press(&mut a, b"\x00\x00:");
+        press(&mut a, b"detach\r");
+        assert_eq!(a.exit, Some(Exit::Detached));
+        let sent = peer.received().expect("decode");
+        assert!(sent.iter().any(|m| matches!(m, ClientMsg::Detach)), "{sent:?}");
+    }
+
+    /// Anything not in the list is refused **by name**, with the list, and the
+    /// mode is left behind rather than stuck.
+    #[test]
+    fn an_unknown_command_is_refused_by_name_and_leaves_the_mode() {
+        let (mut a, mut peer, _g) = plain_shell();
+        let _ = peer.received().expect("drain the attach");
+        press(&mut a, b"\x00\x00:");
+        press(&mut a, b"wq\r");
+        assert!(a.note.contains(":wq"), "the command is named: {}", a.note);
+        assert!(a.note.contains(":detach"), "and so are the ones that exist: {}", a.note);
+        assert_eq!(a.router.mode(), Mode::Normal, "a command line is not a mode to be stuck in");
+        assert_eq!(peer.received().expect("decode"), Vec::new());
+    }
+
+    /// The one place this differs from vim on purpose: the runs are the
+    /// daemon's and must outlive the client.
+    #[test]
+    fn colon_q_detaches_rather_than_killing_anything() {
+        let (mut a, mut peer, _g) = plain_shell();
+        let _ = peer.received().expect("drain the attach");
+        press(&mut a, b"\x00\x00:");
+        press(&mut a, b"q\r");
+        let sent = peer.received().expect("decode");
+        assert!(sent.iter().any(|m| matches!(m, ClientMsg::Detach)), "{sent:?}");
+        assert!(
+            !sent.iter().any(|m| matches!(m, ClientMsg::KillSession { .. })),
+            "the most expensive typo in the product: {sent:?}"
+        );
+    }
+
+    // -------------------------------------------------------- the list picker
+
+    /// `<leader> a` offers the roster rather than focusing the sidebar, and
+    /// `<CR>` puts the cursor on the agent it was on.
+    #[test]
+    fn the_agent_picker_lists_the_roster_and_enter_selects_the_row() {
+        let (mut a, mut peer, run) = with_agent();
+        let second = RunId::from_parts(8, 1);
+        peer.say(&DaemonMsg::Events(waiting_events(5, second, pane_id(0)))).expect("say");
+        let mut backend = NullBackend::new(SCREEN);
+        let _ = a.step(&mut Scripted::wire_only(), &mut backend).expect("step");
+
+        press(&mut a, b"\x00a");
+        let rows = a.picker_rows().expect("a picker is open");
+        assert_eq!(rows.len(), 2, "every agent in the roster: {rows:?}");
+        assert!(a.overlay_has_keyboard());
+        let _ = a.step(&mut Scripted::wire_only(), &mut backend).expect("step");
+        let screen: String = (0..SCREEN.rows).map(|r| a.painter().row_text(r)).collect();
+        assert!(screen.contains("agents"), "the box is on the screen: {screen}");
+
+        // Down one and take it: whichever row that is, the cursor follows it
+        // and the picker is gone.
+        let before = a.selected_run().expect("a run was selected");
+        assert_eq!(before, run, "the picker opened on the agent the cursor was on");
+        press(&mut a, b"j");
+        press(&mut a, b"\r");
+        assert!(a.picker_rows().is_none(), "the picker is gone");
+        assert_ne!(a.selected_run(), Some(before), "and the cursor moved to the row taken");
+        assert_eq!(a.bench.focus(), PaneRole::View, "focus goes where the answer is typed");
+    }
+
+    /// Nothing to choose from is a sentence rather than an empty box, and
+    /// `<CR>` on it does nothing but close.
+    #[test]
+    fn an_agent_picker_with_no_agents_says_so_and_takes_nothing() {
+        let (mut a, mut peer, _g) = plain_shell();
+        let _ = peer.received().expect("drain the attach");
+        press(&mut a, b"\x00a");
+        assert_eq!(a.picker_rows().as_deref(), Some(&[][..]));
+        let mut backend = NullBackend::new(SCREEN);
+        let _ = a.step(&mut Scripted::wire_only(), &mut backend).expect("step");
+        let screen: String = (0..SCREEN.rows).map(|r| a.painter().row_text(r)).collect();
+        assert!(screen.contains("nothing to choose from"), "{screen}");
+        press(&mut a, b"\r");
+        assert!(a.picker_rows().is_none());
+        assert_eq!(peer.received().expect("decode"), Vec::new());
+    }
+
+    /// The session picker takes a row by attaching to it, which is the same
+    /// gesture `<CR>` on a project is — and the same one keystroke of cost.
+    #[test]
+    fn the_session_picker_attaches_to_the_row_it_takes() {
+        let (mut a, mut peer, _g) = plain_shell();
+        let other = SessionId::from_parts(2, 1);
+        a.set_spaces(&[
+            SessionSummary { name: "work".to_owned(), ..snapshot(Vec::new()).summary },
+            SessionSummary { id: other, name: "other".to_owned(), ..snapshot(Vec::new()).summary },
+        ]);
+        let _ = peer.received().expect("drain the attach");
+
+        press(&mut a, b"\x00s");
+        let rows = a.picker_rows().expect("a picker is open");
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        assert!(rows[0].contains("work"), "the attached session is first: {rows:?}");
+        press(&mut a, b"j");
+        press(&mut a, b"\r");
+        let sent = peer.received().expect("decode");
+        assert!(
+            sent.iter()
+                .any(|m| matches!(m, ClientMsg::Attach { session, .. } if *session == Some(other))),
+            "{sent:?}"
+        );
+    }
+
+    /// The two the client cannot serve keep the sidebar, and say which it is
+    /// and why rather than opening an empty box.
+    #[test]
+    fn the_two_pickers_with_no_rows_to_draw_still_point_at_the_sidebar() {
+        let (mut a, _p, _g) = plain_shell();
+        for (keys, expect) in [(&b"\x00w"[..], "workspace"), (&b"\x00f"[..], "worktree")] {
+            press(&mut a, keys);
+            assert!(a.picker_rows().is_none(), "no box for {expect}");
+            assert_eq!(a.bench.focus(), PaneRole::Tree, "the sidebar is the chooser");
+            assert!(a.note.contains("sidebar is the chooser"), "{}", a.note);
+        }
+    }
+
+    /// One overlay at a time, which is what makes it an `Option` of an enum
+    /// rather than a flag each: a prompt and the keymap must not both be up.
+    #[test]
+    fn opening_a_prompt_closes_the_which_key_panel() {
+        let (mut a, _p, run) = with_agent();
+        press(&mut a, b"\x00?");
+        assert!(a.help_is_open());
+        press(&mut a, b"\x00l");
+        assert!(!a.help_is_open(), "the panel went when the prompt arrived");
+        assert_eq!(a.prompt_text().as_deref(), Some("fix"));
+        assert_eq!(a.selected_run(), Some(run));
+
+        // And the other way round: a panel cannot open over a prompt, because
+        // the prompt has the keyboard and `?` is a character in a label.
+        press(&mut a, b"?");
+        assert!(!a.help_is_open());
+        assert_eq!(a.prompt_text().as_deref(), Some("fix?"));
+    }
+
+    /// The unified invariant, across both kinds of overlay: the five variants
+    /// are one field, so a prompt replaces a *view* exactly as it replaces the
+    /// keymap — and it arrives with the keyboard, which the view it replaced
+    /// never had.
+    ///
+    /// Two designs met here, one per kind of overlay, and this is the test that
+    /// would fail if they were ever pulled apart into a flag each: the event log
+    /// would still be drawn, under a prompt, with the painter showing whichever
+    /// of the two it was handed.
+    #[test]
+    fn a_prompt_replaces_a_view_and_arrives_with_the_keyboard() {
+        let (mut a, mut peer, _run) = with_agent();
+        press(&mut a, b"\x00e");
+        assert_eq!(a.overlay(), Some(&Overlay::EventLog));
+        assert!(!a.overlay_has_keyboard(), "a view is read, not typed into");
+        let _ = peer.received().expect("drain");
+
+        press(&mut a, b"\x00l");
+        assert!(matches!(a.overlay(), Some(Overlay::Prompt { .. })), "{:?}", a.overlay());
+        assert!(a.overlay_has_keyboard(), "and it took the keyboard with it");
+        // Which is the half a second flag would not have caught: with the log
+        // gone, what is drawn is the prompt, and what is typed goes into it.
+        press(&mut a, b"ed");
+        assert_eq!(a.prompt_text().as_deref(), Some("fixed"));
+        assert!(
+            !peer.received().expect("decode").iter().any(|m| matches!(m, ClientMsg::Input { .. })),
+            "nothing of it reached the pane"
+        );
+        let mut backend = NullBackend::new(SCREEN);
+        let _ = a.step(&mut Scripted::wire_only(), &mut backend).expect("step");
+        let screen: String = (0..SCREEN.rows).map(|r| a.painter().row_text(r)).collect();
+        assert!(screen.contains("> fixed"), "the prompt is what is on the screen: {screen}");
+        assert!(!screen.contains("events ·"), "and the log is not: {screen}");
     }
 }

@@ -26,9 +26,10 @@ mode_switch = "<C-Space>"
 prefix = "<C-Space>"
 timeout = "600ms"
 timeout_leader = "2s"
-# How long a half-typed chord waits before the panel appears on its own. The
-# panel itself is drawn by `<leader> ?` today; the delay that would pop it up
-# unasked is configured and not yet wired.
+# How long a half-typed chord waits before the panel appears on its own, showing
+# what may follow the keys you have pressed. `<leader> ?` asks for the same panel
+# outright. Keep this under `timeout`, or the chord expires before the panel that
+# was meant to explain it can appear.
 which_key_delay = "400ms"
 
 [keymap.passthrough]

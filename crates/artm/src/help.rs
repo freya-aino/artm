@@ -36,7 +36,7 @@
 
 use artm_config::keymap::Binding;
 use artm_config::{Chord, Key, Keymap, Mode};
-use artm_core::Rect;
+use artm_core::{Pos, Rect};
 
 /// One row: the keys still to press, and what they do.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -127,10 +127,34 @@ pub fn describe(binding: &Binding) -> String {
 ///
 /// The lines include the box itself, so the painter writes cells and makes no
 /// decisions. See [`Panel::place`].
+///
+/// It is this crate's only box. The which-key panel was the first thing drawn
+/// in one, and [`crate::prompt`] and [`crate::picker`] are drawn in the same
+/// one through [`Panel::boxed`] rather than in a second implementation of
+/// borders, centring and clipping — a box drawn two ways is two sets of
+/// off-by-ones, and `every_line_is_exactly_as_wide_as_the_rect` is the
+/// invariant [`crate::paint`] is written against for all three.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Panel {
     pub rect: Rect,
     pub lines: Vec<String>,
+    /// Where the terminal's cursor belongs inside the box, in the panel's own
+    /// coordinates.
+    ///
+    /// `None` for a panel that is only to be read, which hides the cursor
+    /// instead: a cursor under the which-key panel is a cursor in a pane the
+    /// user cannot see. A line editor is the other case — a prompt with no
+    /// cursor is a box you cannot tell is listening — so the panel says where
+    /// it goes and [`crate::paint`] puts it there.
+    pub cursor: Option<Pos>,
+    /// One region of the box to draw in reverse video, in the panel's own
+    /// coordinates: a picker's current row.
+    ///
+    /// Carried by the panel rather than decided by the painter for the same
+    /// reason the lines are: the model knows which row is current and the
+    /// painter knows how to invert cells, and a second opinion about which row
+    /// that is would be a second thing to keep in step.
+    pub highlight: Option<Rect>,
 }
 
 impl Panel {
@@ -213,10 +237,7 @@ impl Panel {
             .min(inner_max)
             .max(1);
 
-        let mut lines = Vec::with_capacity(body_rows + 4);
-        lines.push(format!("┌{}┐", "─".repeat(inner)));
-        lines.push(format!("│{}│", pad(title, inner)));
-        lines.push(format!("├{}┤", "─".repeat(inner)));
+        let mut body = Vec::with_capacity(body_rows);
         for r in 0..body_rows {
             let mut text = String::new();
             for c in 0..cols {
@@ -238,17 +259,84 @@ impl Panel {
                     text.push_str(&" ".repeat(want - used));
                 }
             }
-            lines.push(format!("│{}│", pad(&text, inner)));
+            // Every row out to the full menu width, including one whose last
+            // column had no row to draw, so that the width the box is sized to
+            // is the width the menu occupies rather than the width of whichever
+            // row happened to be longest.
+            let used = text.chars().count();
+            if used < inner {
+                text.push_str(&" ".repeat(inner - used));
+            }
+            body.push(text);
         }
-        lines.push(format!("│{}│", pad(&footer, inner)));
+        Self::boxed(title, &body, &footer, area)
+    }
+
+    /// Draw `body` in a centred box with `title` over it and `footer` under it.
+    ///
+    /// The box every overlay in this crate is drawn in. It owns the borders,
+    /// the width — the widest of the title, the footer and the body, so a long
+    /// title is never clipped by a short line — the centring and the clip, and
+    /// it is the only place that writes a `┌`.
+    ///
+    /// `None` on a screen too small to hold a box worth drawing, which is the
+    /// same refusal [`Self::place`] makes and for the same reason: a box that
+    /// overflowed its area would cover the sidebar's cursor and the status row,
+    /// the two things on the screen that say where you are.
+    ///
+    /// The body is clipped to what the height allows and never to nothing: at
+    /// the smallest size this module admits, the box gives up its margin
+    /// rather than its only row of content. A caller that has more rows than
+    /// fit is expected to say so on the footer, as both callers do — what is
+    /// silently dropped here is what the caller already decided not to pass.
+    #[must_use]
+    pub fn boxed(title: &str, body: &[String], footer: &str, area: Rect) -> Option<Self> {
+        if area.w < MIN_PANEL.0 || area.h < MIN_PANEL.1 {
+            return None;
+        }
+        let max_w = usize::from(area.w.saturating_sub(2));
+        let max_h = usize::from(area.h).saturating_sub(2);
+        let inner_max = max_w.saturating_sub(2);
+        let body_h = max_h.saturating_sub(5).max(1);
+        let body = &body[..body.len().min(body_h)];
+
+        let inner = body
+            .iter()
+            .map(|l| l.chars().count())
+            .max()
+            .unwrap_or(1)
+            .max(title.chars().count())
+            .max(footer.chars().count())
+            .min(inner_max)
+            .max(1);
+
+        let mut lines = Vec::with_capacity(body.len() + 5);
+        lines.push(format!("┌{}┐", "─".repeat(inner)));
+        lines.push(format!("│{}│", pad(title, inner)));
+        lines.push(format!("├{}┤", "─".repeat(inner)));
+        // One row at least, blank if the caller had nothing to put in it: a box
+        // of title and footer with no space between them reads as a broken box
+        // rather than as an empty one, and every caller here has something to
+        // say in that row — "no events yet", "nothing to choose from".
+        for i in 0..body.len().max(1) {
+            lines.push(format!("│{}│", pad(body.get(i).map_or("", String::as_str), inner)));
+        }
+        lines.push(format!("│{}│", pad(footer, inner)));
         lines.push(format!("└{}┘", "─".repeat(inner)));
 
         let w = u16::try_from(inner + 2).unwrap_or(u16::MAX).min(area.w);
         let h = u16::try_from(lines.len()).unwrap_or(u16::MAX).min(area.h);
         let x = area.x + (area.w - w) / 2;
         let y = area.y + (area.h - h) / 2;
-        Some(Self { rect: Rect::new(x, y, w, h), lines })
+        Some(Self { rect: Rect::new(x, y, w, h), lines, cursor: None, highlight: None })
     }
+
+    /// The row of the box its first body line is drawn on.
+    ///
+    /// Two borders and a title above it. A caller that wants to point at one of
+    /// its own rows — a cursor, a highlight — counts from here rather than
+    /// knowing how many lines of chrome [`Self::boxed`] drew.
+    pub const BODY_TOP: u16 = 3;
 }
 
 /// Clip or pad `s` to exactly `width` characters.

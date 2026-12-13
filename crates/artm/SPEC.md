@@ -635,7 +635,7 @@ discoverable via which-key". `src/help.rs` is that panel. Requirements:
 **No mode is a one-way door, and the mode switch is the floor.** Outside insert
 mode every unbound key is swallowed, so a mode with nothing bound to leave it
 could only be left by killing the client — which is what `:` did, because
-command mode has no line editor and had no `<Esc>` either. The keymap's half is
+command mode had no line editor and no `<Esc>` either. The keymap's half is
 [artm-config's invariant](../artm-config/SPEC.md#adr-0007--modal-not-prefix-bound);
 the client's half is two things. `InputRouter` treats `keymap.mode_switch` as
 "return to insert" in any mode where that key is bound to nothing and starts no
@@ -643,12 +643,104 @@ chord — so a user who unbinds `<Esc>` is still not stranded, while normal mode
 where the same key is the leader, keeps its chord. And a mode this client has
 nothing behind says so on the status row and names the key that undoes it, for
 the same reason an unimplemented action names itself: `COMMAND` and silence is
-indistinguishable from a client that has stopped responding.
+indistinguishable from a client that has stopped responding. Command mode is off
+that list now — the mode switch and its prompt are one event, so there is no
+window in which the user is in a mode with nothing in it — and a prompt's own
+claim on `<Esc>` is argued below rather than here, because it is the one place
+in the client where `<Esc>` is deliberately *not* the pane's.
 
-The **delay-driven** half of which-key — `keymap.which_key_delay`, a panel that
-appears on its own while a chord is half-typed — is configured and not wired.
-`Panel::place` takes an arbitrary prefix for exactly that reason, so it is a
-wiring rather than a rewrite.
+**A half-typed chord draws itself after `keymap.which_key_delay`.** The panel a
+user asks for with `<leader> ?` is no use to the user who does not yet know
+what is under the leader, which is what the delay is for: a chord left
+half-typed raises the same panel unasked, showing the menu **under the prefix**
+rather than the whole mode's, because the question somebody who has pressed the
+leader and stopped is asking is "what is under this key". Requirements:
+
+- It is keyed on a **chord**, not on the input layer being busy. A lone `<Esc>`
+  leaves the decoder holding the front of a possible escape sequence, which is
+  also "pending"; a panel raised by that would appear 400 ms after every press
+  of `<Esc>` and vanish when the chord timeout released it.
+- The delay must be **shorter than `keymap.timeout`**, or the chord expires
+  before the panel it was meant to explain can appear. The defaults are 400 ms
+  and 600 ms in that order.
+- It never replaces an overlay that is already up.
+
+## Asking for a line, and choosing from a list
+
+Twelve of the default bindings need one of two primitives the client did not
+have, and until it had them every one of them reported its own name on the
+status row. Both are **pure models**, like the which-key panel: text and
+arithmetic, no compositor and no socket, so what they render and what a
+keystroke does to them are testable without a terminal.
+
+**One overlay at a time, and two kinds of overlay.** A prompt and a picker are
+variants of the same `Option<Overlay>` [artm's own views](#artms-own-views) use,
+so "two of them are up" is not a state the client can be in whichever two they
+are. The difference between the kinds is one method on that enum,
+`Overlay::captures`, rather than a rule restated per handler: an overlay that
+**reads** is dismissed by the next keystroke, which still does its job, and an
+overlay that **asks** takes the keyboard until it is answered. Every one of them
+is drawn in the same box (`help::Panel::boxed`), because a box drawn two ways is
+two sets of off-by-ones for a painter that writes every cell of the rect a panel
+claims.
+
+### The line editor
+
+- **It owns the keyboard, `<Esc>` and `<C-c>` included.** The passthrough list
+  exists so artm never eats the `<C-c>` that would have stopped a runaway
+  command, and it is checked before the keymap for that reason. A prompt
+  overrides it: a `<C-c>` pressed to abandon a prompt must not arrive in an
+  agent's shell, and an `<Esc>` that reached vim would leave a box on the
+  screen with no way out. `InputRouter::set_capture` is the switch, and while
+  it is on the pane receives **nothing at all** — including the sequences artm
+  failed to decode, which would otherwise be the one exception.
+- **And it cannot strand anybody.** This is the question `:` cost a session to
+  learn: a mode swallows every key it has no binding for, so a mode with
+  nothing bound to leave it could only be left by killing the client. The
+  argument here is stronger than a binding, which is what it has to be, because
+  a binding is configurable: the two keys that end a prompt are answered by the
+  prompt *itself* rather than through the keymap, so no `keymap.toml` can
+  unbind them; the box is on the screen with both named on its footer; and the
+  capture lives and dies with the overlay, so the client cannot be capturing
+  without a box saying so.
+- **Editing is by character, not by byte.** A label is whatever a user types
+  and routinely is not ASCII.
+- **The field does not grow as the line does.** The box is centred, so a width
+  that followed the text would walk the prompt sideways across the screen on
+  every keystroke; the text scrolls under a fixed field instead.
+- **The cursor is in the field.** A prompt that hid it would be a box with no
+  sign that it is listening — which is the opposite of the which-key panel,
+  where a cursor would be blinking in a pane the panel is covering.
+
+### The list picker
+
+- **A row is taken by `<CR>` and abandoned by `<Esc>`**, and a choice is an
+  **id** rather than a row number: a roster that changed while the box was open
+  must not make the key act on a different agent from the one the user read.
+- **It pages rather than scrolls.** A scroll offset is state the model could
+  only keep correctly if it were told how tall the box turned out to be, which
+  is decided one call later on a screen that resizes. The row's place in the
+  box is `cursor % height` and nothing has to be kept in step.
+- **An empty list says so**, and the only key that can mean anything on it is
+  the one that puts it away.
+- **A picker exists only where the client has the rows.** The agents and the
+  sessions it already folds; a workspace it does not — `SessionSummary` carries
+  a `WorkspaceId` and nothing on the wire names one, so the rows would be
+  opaque numbers — and a worktree it could list and could do nothing with, the
+  only message taking a `WorktreeId` being a removal. Those two keep the
+  sidebar, and say which it is and why.
+
+### What the keys mean
+
+| Key | Means |
+|---|---|
+| `<leader> l` | the label prompt, starting from the label it is replacing, sent as `RunAction::SetLabel` |
+| `<leader> p` | a line typed into the selected agent's **own pane**, with a `<CR>` after it. Every agent is a child process in a pane's pty, so prompting one *is* typing into it, and `ClientMsg::Input` is the message |
+| `<leader> S` | `CreateSession` with the name, in the attached session's folder, followed by an `Attach` of this client's own — the daemon answers with the session it made and leaves the attachment where it was |
+| `<leader> F`, `<leader> G` | the branch for a worktree session or a worktree agent, as `CreateSession { branch }` and `SpawnHarness { branch }` |
+| `:` | a command line over a **small, closed** set of commands, each spelled as the action it runs so there is one implementation per thing artm does. Anything else is refused by name, with the list. `:q` detaches and does not kill, which is the one place this differs from vim on purpose |
+| `<leader> a`, `<leader> s` | the agent and session pickers |
+| `<leader> b` | **refused**, and the refusal names what is missing: there is no broadcast on the wire, and a client-side fan-out would reach only the attached session's agents — the daemon resolves a `PaneId` through the attachment — while typing into whatever the rest are running, on the strength of a `TaskState` the client is explicitly not allowed to treat as a certainty |
 
 ## artm's own views
 
@@ -683,16 +775,20 @@ first commit, and both reported their own name on the status row until
   the pane underneath for as long as it is up and nothing else, and it is not a
   second place the cursor can be — see *one cursor, one answer*.
 - **At most one overlay is open, structurally.** The which-key panel, the event
-  log and the dashboard share one `Option<Overlay>` in the attach loop. Two
-  bools would have made "both open" representable and left every handler to
-  remember not to reach it, while the painter draws one panel per frame — so
-  the second would have been invisible rather than visibly wrong. Opening one
-  is an assignment, which closes whatever was there; pressing a view's own
-  binding again closes it.
-- **The dismissal rule is which-key's, unchanged.** The next keystroke closes
-  whichever view is up and still does its job, an action closes it on its way
-  in so the binding is a toggle, and a half-typed chord leaves it up. One rule
-  because there is one field.
+  log, the dashboard, a prompt and a picker share one `Option<Overlay>` in the
+  attach loop. A flag apiece would have made "both open" representable and left
+  every handler to remember not to reach it, while the painter draws one panel
+  per frame — so the second would have been invisible rather than visibly
+  wrong. Opening one is an assignment, which closes whatever was there;
+  pressing a view's own binding again closes it. A prompt opened over a view
+  replaces it, like anything else.
+- **The dismissal rule is which-key's for every overlay that *reads*.** The
+  next keystroke closes whichever view is up and still does its job, an action
+  closes it on its way in so the binding is a toggle, and a half-typed chord
+  leaves it up. One rule because there is one field — and the one place the
+  field is asked which kind it holds is `Overlay::captures`, because a prompt
+  and a picker must take the keystroke instead of being dismissed by it. See
+  [below](#asking-for-a-line-and-choosing-from-a-list).
 - **No panel is cached.** Each is laid out from live state every frame — the
   keymap and the mode, the ring, the roster — so a log does not stop at the
   event it was opened on and a panel does not go on describing the mode you

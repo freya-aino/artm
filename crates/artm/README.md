@@ -24,9 +24,11 @@ own echo arrives as a delta and is composed onto the screen.
 | `spaces` | The sessions this daemon holds, from one listing and the session events after it, with the pane count a listing carries | Complete |
 | `tree` | The sidebar: projects, their agents, the attached project's terminals, and how many shells are in the projects you are not in | Complete |
 | `dash` | `artm dash`: the event stream folded into a roster and printed as lines | Complete |
-| `attach` | The loop: one poll over the terminal and the socket, and what each wake means | Complete; the session's layout, the run controls, the views and the panel among the actions served |
-| `help` | The which-key panel `<leader> ?` draws: the keymap's own bindings, laid out as a box | Complete |
+| `attach` | The loop: one poll over the terminal and the socket, and what each wake means | Complete; the session's layout, the run controls, the views, the prompts and the pickers among the actions served |
+| `help` | The which-key panel `<leader> ?` draws, and the box every overlay is drawn in | Complete |
 | `views` | The event log `<leader> e` draws and the dashboard `<leader> d` draws, as boxes over the panes | Complete |
+| `prompt` | The line editor: a caption, one editable line, `<CR>` and `<Esc>` | Complete |
+| `picker` | The list picker: rows, a cursor, `<CR>` takes one | Complete for the two lists the client holds |
 | `select` | A selection in the view: anchor, head, phase, the rects to highlight and the text under them | Complete |
 | `cli::render_provider` | `artm provider check`, which the daemon answers | Complete |
 | `out` | A duplicate of fd 1, so nothing here calls `println!` | Complete |
@@ -46,9 +48,9 @@ which draws the keys themselves (see [`help`](src/help.rs)), `<leader> e` and
 `<leader> d` which draw the event log and the dashboard (see
 [`views`](src/views.rs)), and copy mode's `y` (`copy.yank`), which copies
 whatever the mouse selected. Each leader chord is reachable from insert mode as
-`<C-Space> <key>`. Everything else — copy mode and its motions, tabs, the
-pickers, splits and the transcript view — names itself on the status row rather
-than doing nothing, because a key that silently does nothing is
+`<C-Space> <key>`. Everything else — copy mode and its motions, tabs, two of the
+four pickers, splits and the transcript view — names itself on the status row
+rather than doing nothing, because a key that silently does nothing is
 indistinguishable from a key artm never received. Copy mode's *scroll*
 bindings — `<C-u>`, `<C-d>`, `g g`, `G` — are served as of 2026-12-13, now that
 there is [a path for the rows](../../README.md#what-is-missing); its cursor and
@@ -75,6 +77,32 @@ which half did not happen. `r` enters `mode.pane_resize` and that mode is
 deliberately empty: `<C-w>` plus a direction already moves every divider there
 is from normal mode, and a sticky mode for one of them would be a second way to
 do one thing.
+
+**The two input primitives are built**, and with them the keys that were waiting
+on a line of text or a list. [`prompt`](src/prompt.rs) is the line editor and
+[`picker`](src/picker.rs) is the chooser; both are pure models drawn in
+[`help`](src/help.rs)'s box, and an open one owns the keyboard outright —
+`InputRouter::set_capture`, which overrides even the passthrough list, for the
+reasons [`prompt`](src/prompt.rs)'s module doc argues. Served now: `<leader> l`
+(`run.set_label`), `<leader> p` (`run.send_prompt`, which types the line into the
+agent's own pane and submits it), `<leader> S` (`session.new`), `<leader> F` and
+`<leader> G` (the branch for a worktree session or a worktree agent), `:`
+(a command line over `:detach`, `:new`, `:label`, `:kill-session` and `:keys`,
+with anything else refused by name), and the agent and session pickers
+(`<leader> a`, `<leader> s`). `keymap.which_key_delay` is read as well: a chord
+left half-typed raises the keys on its own, showing the menu under the prefix.
+
+Three of the twelve still name themselves, each for a stated reason.
+`agent.broadcast` is **refused**: there is no broadcast on the wire and a
+client-side fan-out would reach only the attached session's agents while typing
+into whatever the rest are running (see `BROADCAST_REFUSAL` in
+[`attach`](src/attach.rs)). `workspace.picker` and `worktree.picker` keep the
+sidebar redirect, because nothing on the wire names a workspace and nothing
+takes a `WorktreeId` but a removal. And `<leader> F`'s message goes out intact
+but **this daemon refuses it** — `CreateSession { branch }` is answered with
+"this daemon does not create worktrees yet", because artm-worktree's create path
+is not wired to session creation — so the key works as far as this crate's half
+goes and the refusal arrives on the status row.
 
 **A resize is noticed on a tick, not on a signal.** `SIGWINCH` is the obvious
 mechanism and `rustix`'s `sigaction` is `unsafe`, which this workspace forbids
@@ -144,9 +172,12 @@ deliberately.
 ## Where to start
 
 The keymap, in `attach::Attachment::action`. Every unserved action already has a
-name and a place to go, and the ones worth having next are the pickers and copy
-mode's cursor — which is now a job in this crate rather than a gap below it,
-since `mirror::ScrollView` holds the rows a cursor would move over.
+name and a place to go, and the one worth having next is copy mode's cursor —
+which is now a job in this crate rather than a gap below it, since
+`mirror::ScrollView` holds the rows a cursor would move over. The two primitives
+the keymap kept asking for are built, so a key that wants a line of text or a
+list is a few lines in `action` rather than a module: `tab.*` is the obvious
+next user of the prompt, and a harness picker the obvious next user of the list.
 `view.transcript` is the one that is blocked on the *protocol*, and
 [SPEC.md](SPEC.md#artms-own-views) says exactly which message would unblock it.
 `S`/`V` are what is left of the layout chords, and they are blocked below this

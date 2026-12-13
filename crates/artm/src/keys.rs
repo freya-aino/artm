@@ -79,6 +79,13 @@ pub enum Dispatch {
     /// Bound to nothing in this mode, and deliberately swallowed. Reported
     /// rather than silently dropped so `view.which_key` has something to say.
     Unbound(String),
+    /// A key for an overlay that has the keyboard: see
+    /// [`InputRouter::set_capture`].
+    ///
+    /// Decoded rather than raw, because what is on the other end is a line
+    /// editor or a list and both of them think in keys. It is the one
+    /// `Dispatch` that is *not* a decision about the keymap.
+    Typed(Key),
     /// A mouse report, for the caller to route by position.
     Mouse(MouseEvent),
     /// A bracketed paste's contents.
@@ -114,6 +121,9 @@ pub struct InputRouter {
     /// Whether the pane's child has cursor keys in application mode, which
     /// changes how a re-encoded arrow key must be spelled.
     app_cursor_keys: bool,
+    /// An overlay has the keyboard: every key is handed back as
+    /// [`Dispatch::Typed`]. See [`InputRouter::set_capture`].
+    capture: bool,
 }
 
 /// A count prefix above this is refused rather than honoured.
@@ -138,6 +148,7 @@ impl InputRouter {
             respect_reserve,
             count_enabled,
             app_cursor_keys: false,
+            capture: false,
         }
     }
 
@@ -198,10 +209,66 @@ impl InputRouter {
         Chord(self.pending.clone()).to_string()
     }
 
+    /// The chord so far as *keys*, which is what a menu of what may follow it
+    /// is looked up by.
+    ///
+    /// The lookup spelling rather than the typed one — a one-shot chord is the
+    /// leader and then the keys — because this is the prefix
+    /// [`crate::help::menu`] filters on, and the keymap has the leader's
+    /// bindings under the leader whichever mode the chord was started from.
+    /// Empty when nothing is half-typed, which is how a caller tells a chord in
+    /// progress from a decoder holding the front of an escape sequence.
+    #[must_use]
+    pub fn pending_keys(&self) -> Vec<Key> {
+        if self.oneshot {
+            let mut keys = vec![self.keymap.leader];
+            keys.extend(self.pending.iter().copied());
+            return keys;
+        }
+        self.pending.clone()
+    }
+
     /// Whether a one-shot prefix chord is open.
     #[must_use]
     pub const fn in_oneshot(&self) -> bool {
         self.oneshot
+    }
+
+    /// Hand every key to the caller until this is turned off.
+    ///
+    /// The strongest claim on the keyboard in this client, and the one an
+    /// overlay with a cursor in it needs. While it is on, every decoded key
+    /// comes back as [`Dispatch::Typed`]: the keymap is not consulted, the
+    /// mode is not consulted, and — the part that matters — **the passthrough
+    /// list is not consulted either**. That list exists so artm never eats the
+    /// `<C-c>` that would have stopped a runaway command, and it is checked
+    /// before the keymap for exactly that reason; a line editor has to
+    /// override it, because a `<C-c>` the user pressed to abandon a prompt must
+    /// not arrive in the agent's shell, and an `<Esc>` that reached vim would
+    /// leave the prompt on the screen with no way out.
+    ///
+    /// The mode is deliberately *not* changed. Capture is a claim on the
+    /// keyboard rather than a mode: the overlay that turned it on turns it off
+    /// again, and the mode the user was in is the mode they come back to.
+    /// Whatever was half-typed is abandoned — the chord that opened the overlay
+    /// has resolved, and a count or a pending prefix surviving behind a box
+    /// would fire on the first key after it closed.
+    ///
+    /// Nothing in this module can get out of capture on its own; see
+    /// [`crate::prompt`] for why that cannot strand the user.
+    pub fn set_capture(&mut self, on: bool) {
+        self.capture = on;
+        self.pending.clear();
+        self.count = None;
+        self.count_overflowed = false;
+        self.literal_armed = false;
+        self.oneshot = false;
+    }
+
+    /// Whether an overlay currently has the keyboard.
+    #[must_use]
+    pub const fn is_capturing(&self) -> bool {
+        self.capture
     }
 
     /// Resolve the keys typed after the prefix, which are the leader's chords.
@@ -319,7 +386,19 @@ impl InputRouter {
                         }
                     }
                 },
-                InputEvent::Raw(raw) => pass.extend_from_slice(raw),
+                InputEvent::Raw(raw) => {
+                    if self.capture {
+                        // An overlay has the keyboard, so a sequence artm's
+                        // decoder cannot name is swallowed rather than
+                        // forwarded. While a prompt is up the pane behind it
+                        // receives nothing at all, and "nothing at all" cannot
+                        // have an exception for the bytes artm failed to
+                        // understand.
+                        consumed_anything = true;
+                        continue;
+                    }
+                    pass.extend_from_slice(raw);
+                }
                 InputEvent::Paste(content) => {
                     consumed_anything = true;
                     if !pass.is_empty() {
@@ -387,6 +466,11 @@ impl InputRouter {
     }
 
     fn key(&mut self, key: Key) -> KeyOutcome {
+        // First, ahead of the passthrough list and of every mode: an overlay
+        // with the keyboard has it completely. See [`Self::set_capture`].
+        if self.capture {
+            return KeyOutcome::Consumed(Some(Dispatch::Typed(key)));
+        }
         if self.literal_armed {
             self.literal_armed = false;
             return KeyOutcome::Pass;
@@ -1143,6 +1227,89 @@ mod tests {
             d,
             vec![Dispatch::Action { action: "agent.focus_next_awaiting".to_owned(), count: 1 }]
         );
+    }
+
+    // ------------------------------------------- an overlay with the keyboard
+
+    /// The claim a line editor needs: every key, ahead of the passthrough list.
+    ///
+    /// If this regresses, the `<C-c>` somebody pressed to abandon a prompt
+    /// arrives in the agent's shell instead, and the `<Esc>` reaches vim.
+    #[test]
+    fn an_overlay_with_the_keyboard_gets_every_key_the_pane_would_have_had() {
+        let mut r = router();
+        r.set_capture(true);
+        assert!(r.is_capturing());
+        for (bytes, key) in [
+            (&b"a"[..], Key::char('a')),
+            (&b"\x03"[..], Key::ctrl('c')),
+            (&b"\x04"[..], Key::ctrl('d')),
+            (&b"\x00"[..], Key::plain(KeyCode::CtrlSpace)),
+            (&b"\x1b[A"[..], Key::plain(KeyCode::Up)),
+            (&b"\r"[..], Key::plain(KeyCode::Enter)),
+        ] {
+            let d = r.feed(bytes);
+            assert_eq!(d, vec![Dispatch::Typed(key)], "{bytes:?} must not reach the pane");
+        }
+        // Including the one key that is the mode switch, the leader and the
+        // prefix at once: an overlay is not a mode, and `<C-Space>` typed into
+        // one is a keystroke for the overlay to ignore.
+        assert_eq!(r.mode(), Mode::Insert, "capture changes no mode");
+    }
+
+    /// "Nothing reaches the pane" cannot have an exception for the bytes artm
+    /// failed to understand.
+    #[test]
+    fn a_sequence_the_decoder_cannot_name_is_swallowed_while_an_overlay_has_the_keyboard() {
+        let mut r = router();
+        r.set_capture(true);
+        let d = r.feed(b"\x1b[>4;2m");
+        assert!(
+            !d.iter().any(|x| matches!(x, Dispatch::ToPane(_))),
+            "an unrecognised sequence must not leak past the box: {d:?}"
+        );
+    }
+
+    /// The overlay gives the keyboard back, and the mode is where it was.
+    #[test]
+    fn turning_capture_off_leaves_the_mode_alone_and_abandons_what_was_half_typed() {
+        let mut r = normal();
+        let _ = r.feed(b"3g");
+        assert!(r.is_pending());
+        r.set_capture(true);
+        assert!(!r.is_pending(), "a chord behind a box would fire on the key after it closed");
+        r.set_capture(false);
+        assert_eq!(r.mode(), Mode::Normal, "capture is a claim on the keyboard, not a mode");
+        assert_eq!(
+            r.feed(b"j"),
+            vec![Dispatch::Action { action: "pane.focus_down".into(), count: 1 }],
+            "and the count went with the chord"
+        );
+    }
+
+    /// What the which-key panel is drawn from while a chord is half-typed: the
+    /// *lookup* spelling, which puts the leader in front of a one-shot chord.
+    #[test]
+    fn the_pending_keys_are_the_chord_as_the_keymap_resolves_it() {
+        let mut r = normal();
+        assert!(r.pending_keys().is_empty(), "nothing half-typed");
+        let _ = r.feed(b"g");
+        assert_eq!(r.pending_keys(), vec![Key::char('g')]);
+
+        let mut r = router();
+        let _ = r.feed(b"\x00");
+        assert_eq!(
+            r.pending_keys(),
+            vec![r.keymap().leader],
+            "a one-shot chord resolves against the leader's bindings, so that is its prefix"
+        );
+        assert_eq!(r.pending_chord(), "<C-Space>", "while the status row shows what was typed");
+
+        // An escape sequence the decoder is still holding is not a chord.
+        let mut r = router();
+        let _ = r.feed(b"\x1b");
+        assert!(r.is_pending(), "the decoder is holding it");
+        assert!(r.pending_keys().is_empty(), "but there is no chord to explain");
     }
 
     /// Copy mode binds the mode switch to nothing, so the floor applies there

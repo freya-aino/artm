@@ -267,7 +267,19 @@ impl Painter {
             Self::draw_panel(&mut self.compositor, panel);
         }
 
-        if let Some((role, pos, shape, visible)) = cursor
+        // A panel with a cursor of its own takes the cursor, and that is the
+        // whole difference between the which-key panel and a prompt: the first
+        // is to be read, so the cursor is hidden, and the second is where the
+        // typing is going, so the cursor has to be in it. A pane's own cursor
+        // is not an alternative here — it would be blinking in a pane the panel
+        // is covering.
+        if let Some((rect, pos)) = self.panel.as_ref().and_then(|p| p.cursor.map(|c| (p.rect, c))) {
+            let at = Pos::new(
+                rect.x.saturating_add(pos.col).min(self.size.cols.saturating_sub(1)),
+                rect.y.saturating_add(pos.row).min(status_row.saturating_sub(1)),
+            );
+            self.compositor.set_cursor(at, CursorShape::Bar, true);
+        } else if let Some((role, pos, shape, visible)) = cursor
             && let Some((_, rect)) = rects.iter().find(|(r, _)| *r == role)
         {
             let at = Pos::new(
@@ -315,6 +327,16 @@ impl Painter {
             }
         }
         compositor.patch(rect, &cells);
+        // After the patch, because `patch` writes whole cells and would undo a
+        // restyle applied before it. A picker's current row is the one thing in
+        // a panel that is not spelled with characters: a marker column would
+        // cost a column of every row to say what reverse video says about the
+        // whole row at once.
+        if let Some(local) = panel.highlight
+            && let Some(area) = clip_into(rect, local)
+        {
+            compositor.restyle(area, artm_term::Restyle::reverse());
+        }
     }
 
     /// Render a locally composed pane into its own grid.
@@ -501,6 +523,10 @@ mod tests {
 
     fn pane(n: u32) -> PaneId {
         PaneId::from_parts(n, 1)
+    }
+
+    fn run() -> artm_core::RunId {
+        artm_core::RunId::from_parts(1, 1)
     }
 
     /// What one row of a pane reads as, counted in columns.
@@ -1226,5 +1252,64 @@ mod tests {
             "nothing of the box survives a frame with no panel: {drawn:?}"
         );
         assert!(drawn.contains("xxxx"), "the pane is back under it: {drawn:?}");
+    }
+
+    /// A panel with a cursor of its own takes the cursor, and a panel with a
+    /// highlight gets it in reverse video over the box's own cells.
+    ///
+    /// The two things that tell a prompt and a picker apart from the which-key
+    /// panel on screen. If the first regresses, a line editor is a box with no
+    /// sign that it is listening; if the second does, a picker is a list with
+    /// nothing marked on it.
+    #[test]
+    fn a_panel_can_carry_its_own_cursor_and_its_own_highlighted_row() {
+        let mut bench = Workbench::new();
+        bench.bind_view(pane(1));
+        let mirror = Mirror::new();
+        let mut painter = Painter::new(SCREEN, caps());
+        let mut backend = NullBackend::with_caps(SCREEN, caps());
+        let panes = compose(&bench, &mirror, SCREEN);
+        let (area, _) = Workbench::split_status(SCREEN).unwrap();
+
+        let prompt = crate::prompt::Prompt::new("label").with_text("fix");
+        let panel = prompt.panel(area).expect("120x24 holds a prompt");
+        let at = panel.cursor.expect("a prompt carries a cursor");
+        painter.set_panel(Some(panel.clone()));
+        // The pane's own cursor is hidden and somewhere else entirely, so a
+        // visible one in the box can only have come from the panel.
+        let pane_cursor = Some((PaneRole::View, Pos::new(0, 0), CursorShape::Block, false));
+        let ops = painter.paint(&mut backend, &bench, &panes, "", pane_cursor, &[]).unwrap();
+        let want = Pos::new(panel.rect.x + at.col, panel.rect.y + at.row);
+        assert!(
+            ops.iter().any(|op| matches!(op, RenderOp::Cursor { pos, visible: true, .. }
+                if *pos == want)),
+            "the cursor belongs in the field: {ops:?}"
+        );
+
+        let picker = crate::picker::Picker::new(
+            "agents",
+            vec![
+                crate::picker::Row::new("one", crate::picker::Choice::Agent(run())),
+                crate::picker::Row::new("two", crate::picker::Choice::Agent(run())),
+            ],
+        );
+        let panel = picker.panel(area).expect("and a picker");
+        let hl = panel.highlight.expect("a row is current");
+        painter.set_panel(Some(panel.clone()));
+        painter.paint(&mut backend, &bench, &panes, "", None, &[]).unwrap();
+        let row = panel.rect.y + hl.y;
+        let cell =
+            painter.screen().get(panel.rect.x + hl.x, row).expect("a cell on the current row");
+        assert!(
+            cell.attrs.contains(artm_grid::Attrs::REVERSE),
+            "the current row is marked: {cell:?}"
+        );
+        let below = painter.screen().get(panel.rect.x + hl.x, row + 1).expect("the row under it");
+        assert!(!below.attrs.contains(artm_grid::Attrs::REVERSE), "and only that row: {below:?}");
+        assert_eq!(
+            painter.row_text(row).trim_end().chars().last(),
+            Some('\u{2502}'),
+            "the box is still a box"
+        );
     }
 }

@@ -66,12 +66,6 @@ use crate::status::Roster;
 /// consequence of time rather than of window size.
 pub const EVENT_LOG_CAP: usize = 256;
 
-/// The least a view panel can usefully be, which is [`crate::help`]'s floor for
-/// [`crate::help`]'s reason: below this there is no box worth drawing, and the
-/// screen the workbench refuses to draw on at all
-/// ([`crate::workbench::MIN_ROWS`]) leaves exactly this much.
-const MIN_PANEL: (u16, u16) = (24, 7);
-
 /// The box's own rows: two borders, the title, the rule under it, the footer.
 const CHROME_ROWS: usize = 5;
 
@@ -224,69 +218,27 @@ pub fn dashboard(roster: &Roster, area: Rect) -> Option<Panel> {
 
 /// Lay `body` out as a centred box inside `area`, titled and footed.
 ///
-/// One row per line, in the order given, clipped to what the area holds — the
-/// same shape [`crate::help::Panel::place`] produces, so the painter needs no
-/// second draw path, and the same refusal below the smallest box worth
-/// drawing. What does not fit is counted on the footer rather than scrolled
-/// to, and the box keeps a column of `area` on each side so it reads as
-/// floating over the panes.
+/// One row per line, in the order given, clipped to what the area holds. The
+/// box is [`Panel::boxed`]'s — the same one the which-key panel, the prompt and
+/// the picker are drawn in — because a box drawn two ways is two sets of
+/// off-by-ones for a painter that writes every cell of the rect a panel claims.
+/// The minimum below which there is no box worth drawing is `boxed`'s too, and
+/// so is the refusal.
+///
+/// What is left here is the one thing `boxed` cannot know: how many rows did
+/// not fit, which is a fact about the list the caller is holding. That costs
+/// repeating `boxed`'s own arithmetic for the body's height, and
+/// `what_does_not_fit_is_counted_on_the_footer` is what keeps the two in step.
 #[must_use]
 pub fn frame(title: &str, body: &[String], area: Rect) -> Option<Panel> {
-    if area.w < MIN_PANEL.0 || area.h < MIN_PANEL.1 {
-        return None;
-    }
-    let max_w = usize::from(area.w.saturating_sub(2));
-    let max_h = usize::from(area.h).saturating_sub(2);
-    // Never less than one row of content: at the smallest size `MIN_PANEL`
-    // admits, the box gives up its margin rather than its only line.
-    let body_h = max_h.saturating_sub(CHROME_ROWS).max(1);
-    let inner_max = max_w.saturating_sub(2);
-
-    let shown = body.len().min(body_h);
-    let hidden = body.len() - shown;
+    let body_h = usize::from(area.h).saturating_sub(2).saturating_sub(CHROME_ROWS).max(1);
+    let hidden = body.len().saturating_sub(body_h);
     let footer = if hidden == 0 {
         "any key closes".to_owned()
     } else {
         format!("{hidden} more · any key closes")
     };
-
-    let inner = body
-        .iter()
-        .take(shown)
-        .map(|l| l.chars().count())
-        .max()
-        .unwrap_or(1)
-        .max(title.chars().count())
-        .max(footer.chars().count())
-        .min(inner_max)
-        .max(1);
-
-    let rows = shown.max(1);
-    let mut lines = Vec::with_capacity(rows + CHROME_ROWS);
-    lines.push(format!("┌{}┐", "─".repeat(inner)));
-    lines.push(format!("│{}│", pad(title, inner)));
-    lines.push(format!("├{}┤", "─".repeat(inner)));
-    for i in 0..rows {
-        lines.push(format!("│{}│", pad(body.get(i).map_or("", String::as_str), inner)));
-    }
-    lines.push(format!("│{}│", pad(&footer, inner)));
-    lines.push(format!("└{}┘", "─".repeat(inner)));
-
-    let w = u16::try_from(inner + 2).unwrap_or(u16::MAX).min(area.w);
-    let h = u16::try_from(lines.len()).unwrap_or(u16::MAX).min(area.h);
-    let x = area.x + (area.w - w) / 2;
-    let y = area.y + (area.h - h) / 2;
-    Some(Panel { rect: Rect::new(x, y, w, h), lines })
-}
-
-/// Clip or pad `s` to exactly `width` characters.
-fn pad(s: &str, width: usize) -> String {
-    let mut out: String = s.chars().take(width).collect();
-    let have = out.chars().count();
-    if have < width {
-        out.push_str(&" ".repeat(width - have));
-    }
-    out
+    Panel::boxed(title, body, &footer, area)
 }
 
 #[cfg(test)]

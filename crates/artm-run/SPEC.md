@@ -61,6 +61,11 @@ below is a rule that probably belongs below.
 8. **A run's settings are converted once, at the start.** `RunSettings` is built
    and then immutable, so a configuration reload cannot change a budget under a
    turn already in flight — the same reason artm-config's reload is atomic.
+9. **A run that was given a transcript appends to it on every push.** Not "the
+   loop writes the conversation down": the `Run` holds the transcript and every
+   site that grows the conversation appends in the same breath, so there is no
+   code path that can add a turn and leave the file behind. See
+   [the transcript](#the-transcript-and-what-a-failed-write-costs).
 
 ## ADR-0027 — the floor is an admission queue, and fairness is round-robin
 
@@ -181,6 +186,38 @@ fact over a guess that runs through the rest of this crate.
 does not deliver. The honest fix is a schema change (`request_timeout` →
 `inactivity_timeout`), which is `artm-config`'s to make and is recorded in
 [README.md](README.md#rough-edges) rather than done quietly here.
+
+## The transcript, and what a failed write costs
+
+[ADR-0040](../../SPEC.md#adr-0040--a-run-is-recoverable-and-the-transcript-is-what-makes-it-so)
+gives this crate the conversation's **file** — where it lives, when it is
+opened, when the `run.retain` sweep may reclaim it — while the format is
+[artm-provider's](../artm-provider/SPEC.md#the-transcript). Two requirements
+follow that are this crate's alone.
+
+**The coupling is a field, not a discipline.** `Run` holds an optional
+`RunTranscript`, and `record_decision`, `finish_turn` and `answer` each append
+the message they just pushed. The alternative — a loop that writes the
+conversation down after driving it — is correct exactly as long as every future
+call site remembers, which is the kind of invariant this project moves into a
+type instead. It is the same instinct as requirement 3: the failure is one turn
+away from its cause, so make the cause unreachable.
+
+**A transcript must be paired with the conversation it is given.** Whatever is
+attached already holds every message the run holds: that is what
+`RunTranscript::begin` leaves behind for a fresh run, and what
+`RunTranscript::resume` opens for a recovered one. The wrong pairing writes the
+start of a conversation twice or not at all, which is why there are two
+constructors with two names rather than one with a flag.
+
+**A failed append does not fail the run, and is never silent.** The
+conversation in memory is intact, the turn has been paid for, and its thinking
+blocks are signed and unrepeatable; discarding a working run because a disk
+filled would turn a lost *capability* into a lost *run*. So the first error
+drops the transcript — one fault, not one per turn — and keeps its sentence for
+`Run::transcript_fault`, which artm-agent says once in the chat. The honesty
+rule is where the work is: a run that has stopped being recoverable may not
+present as one that will come back.
 
 ## Where the seams are
 

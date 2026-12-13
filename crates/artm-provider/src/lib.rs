@@ -72,6 +72,7 @@ pub mod provider;
 pub mod replay;
 pub mod retry;
 pub mod sse;
+pub mod transcript;
 
 pub use anthropic::{AnthropicConfig, AnthropicProvider, Credential};
 pub use conv::{Conversation, Message, OutputBrief, Role, SystemPrompt, ToolSet};
@@ -86,3 +87,4 @@ pub use provider::{Provider, TurnFuture, TurnPrompt};
 pub use replay::{Recording, ReplayProvider};
 pub use retry::{Attempt, RetryPolicy, WireFailure};
 pub use sse::{Assembler, MessagesResponse, SseDecoder, SseEvent};
+pub use transcript::{Header, Restored, TRANSCRIPT_VERSION, TranscriptError, Writer};

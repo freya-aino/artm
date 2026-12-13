@@ -34,7 +34,7 @@ use artm_agent::driver::{Control, Harness, Update};
 use artm_agent::report::Reporter;
 use artm_agent::screen::{Action, Ui};
 use artm_core::{Error, Result, Size, TaskState};
-use artm_provider::AnthropicProvider;
+use artm_provider::{AnthropicProvider, Provider as _};
 use artm_run::{RunSettings, Shape};
 use clap::Parser;
 use tokio::sync::mpsc;
@@ -235,6 +235,7 @@ fn run(cli: Cli) -> Result<()> {
                     spec: launched.spec,
                     ctl: Some(launched.ctl),
                     run_id,
+                    run_dir: run_dir.clone(),
                     size,
                 },
                 reporter,
@@ -309,6 +310,8 @@ struct Assembly {
     spec: artm_sandbox::LaunchSpec,
     ctl: Option<std::os::fd::OwnedFd>,
     run_id: artm_core::RunId,
+    /// This run's directory, which is where its transcript goes (ADR-0040).
+    run_dir: PathBuf,
     size: Size,
 }
 
@@ -465,6 +468,7 @@ fn start(assembly: &mut Assembly, reporter: &Reporter, task: &str) -> Result<Age
     let plan = assembly.plan.clone();
     let spec = assembly.spec.clone();
     let run_id = assembly.run_id;
+    let run_dir = assembly.run_dir.clone();
     let size = assembly.size;
 
     tokio::task::spawn_local(async move {
@@ -488,7 +492,28 @@ fn start(assembly: &mut Assembly, reporter: &Reporter, task: &str) -> Result<Age
 
             let shape = Shape::default();
             let provider = AnthropicProvider::new(anthropic, credential, run_id.raw())?;
-            let run = artm_agent::driver::run_for(run_id, settings, &task, shape);
+            let mut run = artm_agent::driver::run_for(run_id, settings, &task, shape);
+
+            // ADR-0040: the conversation is written down as it grows, in the
+            // run directory, and the run appends to it on every push. The
+            // model comes from the provider rather than from the configuration
+            // so that the header names what is actually about to be called.
+            //
+            // A transcript that cannot be created does not stop the agent. The
+            // run would work; what it would lose is the ability to come back
+            // after a restart, and that is a sentence in the chat rather than a
+            // reason to refuse a task the person just typed.
+            match artm_run::RunTranscript::begin(&run_dir, provider.model(), run.conversation()) {
+                Ok(transcript) => run.attach_transcript(transcript),
+                Err(e) => {
+                    let _ = updates.send(Update::Entry(Entry::Note {
+                        text: format!(
+                            "this run is not being written down, so it cannot be recovered: {e}"
+                        ),
+                    }));
+                }
+            }
+
             let harness = Harness { run, provider, shell: side, shape };
             harness.run(&reporter, control_rx, &updates).await;
             Ok::<(), Error>(())

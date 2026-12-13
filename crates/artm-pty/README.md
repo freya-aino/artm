@@ -12,10 +12,12 @@ The intended design is in [SPEC.md](SPEC.md).
 |---|---|---|
 | `supervisor` | The `PtySupervisor` trait, `PtyHandle`, `PtyConfig`, `ExitStatus`, `Signal` | 4 |
 | `spawn` | `open_pty`, `get_winsize`, `set_winsize`, and the `pre_exec` closure | 3 |
-| `linux` | `LinuxPtySupervisor` — the real one | 9 |
+| `linux` | `LinuxPtySupervisor` — the real one | 10 |
 | `mock` | `MockSupervisor`, `Script` — scripted, no forking | 7 |
 
-23 tests, all passing.
+24 tests, all passing, plus one `#[ignore]`d that writes into a real cgroup
+tree and runs through
+[artmd's container runner](../artmd/ci/cgroup-tests.sh).
 
 ## What the tests pin down
 
@@ -28,6 +30,13 @@ Against real children:
 - `controller_is_nonblocking_so_reads_do_not_stall_the_loop`.
 - `kill_tree_escalates_and_stops_an_ignoring_child`.
 - `a_stale_handle_is_rejected_rather_than_hitting_a_recycled_pane`.
+- `a_child_joins_the_cgroup_it_was_given_before_it_execs` — the exec'd shell
+  *and* a child of that shell are both members of a leaf neither of them joined,
+  which is the whole claim `artmd`'s run bounds rest on and the only test that
+  can make it, because only a real fork can. It is `#[ignore]`d and runs in a
+  container, because it writes into a real cgroup tree;
+  `a_cgroup_that_cannot_be_opened_fails_the_spawn` needs no cgroup at all and
+  covers the other side: no leaf, no child.
 - `resize_reaches_the_child` (via its `SIGWINCH` handler),
   `writing_to_the_child_is_echoed_back_through_the_line_discipline`,
   `reads_report_eof_once_the_child_is_gone`.
@@ -41,10 +50,13 @@ These tests fork real children and one of them spawns `sh`. They pass, but they
 belong in a redirected, detached run, never in a terminal an agent is using:
 
 ```sh
-setsid timeout 300 cargo test -p artm-pty >/tmp/artm-pty.log 2>&1 </dev/null
+./scripts/test.sh artm-pty                  # redirected, detached, bounded
+./scripts/test-in-container.sh artm-pty     # the same, in a container
 ```
 
-See [AGENT.md](../../AGENT.md) for why.
+The one `#[ignore]`d test writes into a real cgroup tree and has a runner of
+its own, [artmd's](../artmd/ci/cgroup-tests.sh), which runs it in a container
+and nowhere else. See [AGENT.md](../../AGENT.md) for why both of those exist.
 
 ## Known gaps
 

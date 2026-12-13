@@ -139,14 +139,19 @@ this crate under `setsid`.
 - **Lock state is not parsed.** `parse_status_v2` does not read it — rail 5
   depends on it, and it must be sampled separately and assembled by a caller
   that does not exist yet.
-- **`src/lib.rs:6` has an unresolved intra-doc link** to `Origin`; it wants
-  `worktree::Origin`. `cargo doc --workspace --no-deps` reports it, and the Docs
-  gate in CI is red partly because of it.
-- **Half of ADR-0009 has lost its subject.** The redirect-don't-link stance was
-  written for the deleted cache layer. It is kept, and kept numbered, because the
-  tracking half governs `Origin` and the redirection half is the right default
-  for anything `artm-sandbox` later does about sharing state between runs. See
-  [SPEC.md](SPEC.md#adr-0009--track-what-we-made-report-the-rest-redirect-dont-link).
+- ~~**`src/lib.rs:6` has an unresolved intra-doc link** to `Origin`.~~
+  **Closed.** `lib.rs` re-exports `Origin` from `worktree`, so the link resolves
+  and the Docs gate passes — no module path was needed in the end. Worth noting
+  that this bullet also claimed the gate was "red partly because of it", and the
+  gate has been green since the two links it named were fixed.
+- ~~**Half of ADR-0009 has lost its subject.**~~ **It has one again.** The
+  redirect-don't-link stance was written for the deleted cache layer, and
+  [the deferred ephemeral root](../../SPEC.md#considered-and-deferred-the-ephemeral-root) gave it back
+  its subject: an ephemeral root means an ephemeral `$HOME`, so something has to
+  point `CARGO_HOME` and its peers at a store that survives, and this is the
+  paragraph that says how. The ADR also carried a claim that expired — that
+  overlay mounts "need privileges" — which has not been true since Linux 5.11.
+  See [SPEC.md](SPEC.md#adr-0009--track-what-we-made-report-the-rest-redirect-dont-link).
 - **`examples/harnesses/` is gone, not empty.** The old README listed it as a
   specified-but-missing deliverable. Harness files no longer exist as a concept,
   so there is nothing owed. The committed configuration examples live in

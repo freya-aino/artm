@@ -47,9 +47,11 @@
 //! pane per tick that usually returns `EAGAIN`. See `README.md` for the measured
 //! shape of that trade and for what would change the answer.
 
+pub mod cgroup;
 pub mod clients;
 pub mod conn;
 pub mod daemon;
+pub mod eager;
 pub mod hooks;
 pub mod lock;
 pub mod persist;

@@ -50,6 +50,17 @@ struct Args {
     /// process with its own credential, and this daemon only ever spawns it.
     #[arg(long, alias = "no-runs")]
     no_provider: bool,
+
+    /// Start agents with no cgroup bound of their own.
+    ///
+    /// The lever this daemon holds over a run's memory, pids and cpu
+    /// ([ADR-0039](../../SPEC.md)), turned off. For a host where the subtree
+    /// artm would build in is shared with something it should not touch, and
+    /// for finding out whether a bound is what broke a build. A configuration
+    /// that asks for a bound is then refused at spawn rather than quietly
+    /// ignored, which is the same answer an undelegated host gives.
+    #[arg(long)]
+    no_cgroups: bool,
 }
 
 fn main() -> std::process::ExitCode {
@@ -101,8 +112,32 @@ fn run(args: &Args) -> Result<()> {
     } else {
         Box::new(artmd::RealProber::new(std::rc::Rc::clone(&shared), deferred_tx.clone()))
     };
+    // The run's cgroup subtree, discovered once rather than per run: a host
+    // fact asked per run is waste, and two runs disagreeing about the same host
+    // is a bug with no good failure mode (ADR-0039 rule 3). Reading only —
+    // nothing is created until a harness is spawned — and a host that
+    // delegates nothing gets `NoLeaves` and a sentence in the log rather than a
+    // daemon that will not start.
+    let cgroups: Box<dyn artmd::cgroup::RunCgroups> = if args.no_cgroups {
+        Box::new(artmd::cgroup::NoLeaves::new(
+            "--no-cgroups: this daemon bounds no run, and a configured bound is refused",
+        ))
+    } else {
+        match artmd::cgroup::HostLeaves::discover(
+            std::path::Path::new(artmd::cgroup::CGROUP_ROOT),
+            artmd::cgroup::Bounds::from_config(&shared.config.run),
+            // The session name, because the container directory carries it:
+            // two daemons mint the same run ids, so their leaves must not be
+            // able to name each other's.
+            &args.session,
+        ) {
+            Ok(host) => Box::new(host),
+            Err(unbounded) => Box::new(artmd::cgroup::NoLeaves::new(unbounded.reason)),
+        }
+    };
     let mut daemon = Daemon::new((*shared).clone(), supervisor, prober, now)
-        .with_remover(Box::new(artmd::RealRemover::new(deferred_tx, removed_tx)));
+        .with_remover(Box::new(artmd::RealRemover::new(deferred_tx, removed_tx)))
+        .with_cgroups(cgroups);
 
     let (state, warnings) = persist::load(&state_dir);
     for w in warnings {
@@ -111,6 +146,14 @@ fn run(args: &Args) -> Result<()> {
     let (_, lost) = daemon.restore(&state, now);
     for w in lost {
         tracing::warn!(warning = %w, "daemon state");
+    }
+    // After `restore`, never before: the sweep removes leaves that belong to no
+    // run this daemon knows about, and until the state file has been read it
+    // does not know about any. Run first, it would delete the leaf of every
+    // agent that survived the restart.
+    let swept = daemon.sweep_cgroups();
+    if swept > 0 {
+        tracing::info!(swept, "stale run cgroups removed at startup");
     }
 
     serve::block_on_serve(

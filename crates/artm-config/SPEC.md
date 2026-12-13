@@ -189,6 +189,24 @@ asked.
 choosing the directory every command runs in is close enough to choosing the
 commands.
 
+**The resource bounds are `Option`, and the `None`s carry meaning.**
+`memory_max`, `memory_swap_max`, `pids_max` and `cpu_percent` become the files
+artmd writes into a run's cgroup leaf
+([ADR-0039](../../SPEC.md#adr-0039--how-a-run-is-isolated-and-who-applies-what)).
+Unset is not "the default value": it is *nobody asked*, which is the only way
+the daemon can tell a number a person wrote down from the floor artm applies on
+its own — a bound the user asked for and the host cannot apply refuses the
+spawn and names the key, while artm's own `pids.max` degrades to a warning.
+`RunConfig::has_explicit_bounds` is that question, and a `0` sentinel for
+"unlimited" would have destroyed it.
+
+A zero bound is fatal (`pids_max = 0` refuses the run its own shell), and a
+swap bound with no memory bound above it is warned about rather than refused: it
+pushes the pressure onto the rest of the machine instead of bounding the run,
+which is strange rather than broken. None of the four is an exec key — a
+project layer can set its own run's bound exactly as it can set `max_tokens`,
+and for the same reason: it buys no code execution.
+
 ## Errors versus warnings
 
 The distinction is deliberate, because a daemon holding hours of agent state
@@ -200,12 +218,13 @@ describe a call (empty model, zero `max_tokens`, an `openai-compatible` kind
 with no `base_url`, an empty credential reference); a retired sampling key
 (`provider.temperature`, `top_p`, `top_k`), refused with a message naming
 `provider.effort` rather than serde's "unknown field"; a sandbox bind onto a
-credential path; a budget that keeps no output or a line cap too small to split; a run with a zero ceiling; `cwd = "fixed"`
+credential path; a budget that keeps no output or a line cap too small to split; a run with a zero ceiling or a zero resource bound; `cwd = "fixed"`
 with no `cwd_fixed`; a hook on a point artm never reaches.
 
 **Warned, load continues** — an untrusted project config; a stripped exec key; a
 model this build has not heard of; a sandbox turned off or opened to the
-network; `run.max_wall = "never"`; hooks configured while no executor exists.
+network; `run.max_wall = "never"`; a swap bound with no memory bound; hooks configured
+while no executor exists.
 Warnings are collected into `Loaded::warnings` and surfaced by the caller, never
 printed from this crate.
 
@@ -255,6 +274,8 @@ The gated set:
 | `notify.command` | an argv run on a state change |
 | `daemon` | the socket, and so which daemon a client talks to |
 | `trust` | the gate itself |
+| `defaults.shell` | the program a plain pane spawns |
+| `defaults.harness` | which of the user's approved harnesses an agent pane starts |
 
 `provider` and `sandbox` are gated as **whole tables**, not leaf by leaf. A key
 added to either later is then dangerous by default, and a gate that must be
@@ -264,6 +285,24 @@ false precision.
 
 Stripping must remove **every** gated key, must leave sibling keys in the same
 table alone, and must leave a clean config byte-identical.
+
+**The last two rows were added on 2026-12-12, and one of them was a hole.**
+`defaults.shell` is the program a plain pane spawns and had never been gated, so
+a cloned repository could choose what ran when you opened a pane in it — which
+is precisely what this section's second paragraph says must not happen. It is
+recorded rather than quietly fixed, because the shape of the mistake is the
+useful part: `shell.user_rc` was gated because a file sourced as code is
+obviously code, and `defaults.shell` was not because it reads like a preference.
+Both are a program name.
+
+So the test this list should have been applying all along, stated for the next
+key: **a key is an exec key when a project layer setting it changes what runs**,
+not when it looks like a command. `defaults.harness` was gated on that test
+rather than on appearance — it is only a name, and the thing it names is an argv
+the user already approved, but selecting *which* approved argv runs is still
+choosing what runs, and
+[ADR-0026](../artm/SPEC.md#adr-0026--two-keys-and-a-verb)'s eager spawn makes
+the selection happen without anybody acting on it.
 
 The content digest is FNV-1a, not a cryptographic hash, and that is a deliberate
 non-claim: it detects honest edits, which is all it is for. The boundary is not
@@ -368,6 +407,24 @@ Requirements:
   that could add one could run code by being cloned. A trusted-without-exec
   project config has its harnesses stripped and is told so, exactly as its hooks
   are.
+- **`defaults.harness` names which one a project's agent pane opens with**, and
+  is gated too. The reason is one step sharper than `[[harness]]`'s: a project
+  layer cannot *add* a harness, but an ungated name here would let it **select**
+  among the harnesses the user already approved — and because
+  [ADR-0026](../artm/SPEC.md#adr-0026--two-keys-and-a-verb) spawns an agent
+  eagerly on project open, cloning a repository would be enough to start the
+  harness a user keeps for work they watch closely. Selecting an argv from an
+  approved set is weaker than adding one and still crosses the line this gate
+  draws.
+
+  **`defaults.shell` was not gated and now is.** It is the program a plain pane
+  spawns, so the argument above applies to it verbatim and has since the key
+  existed. It is recorded here rather than quietly fixed because a gate that
+  gains a key was wrong about something, and the shape of the mistake is worth
+  keeping: `shell.user_rc` was gated because it is obviously code, and
+  `defaults.shell` was not because it reads like a preference. Both are a
+  program name. A key is an exec key when a project layer setting it changes
+  **what runs**, not when it looks like a command.
 
 What this table deliberately does **not** have is the list in ADR-0020 below:
 no state rules, no priority order, no debounce window, no exit classifier, no
@@ -550,13 +607,42 @@ oversight.
   `scrollback_bytes_max` are read there too. **`WorktreeConfig` is read where a
   worktree is created** — `artmd`'s `SpawnHarness` and `artm-agent`'s startup —
   and **`NotifyConfig` still has no consumer** anywhere: nothing notifies.
-- **The hook executor exists and nothing calls it.** Owned by `artm-run`
-  (`hooks.rs`, 15 tests), and no run fires a hook; see [Hooks](#hooks) for what
-  it owes.
-- **The CLI verbs the specs and tests refer to** (`artm trust`,
-  `artm trust --allow-exec`, `artm config dump --origin`, `artm keys check`) do
-  not exist. See [artm](../artm/SPEC.md).
+- **The hook executor is called now.** Owned by `artm-run` (`hooks.rs`), and
+  wired: `artm-agent` fires `run.pre_start`, `run.post_finish` and
+  `worktree.post_create`, `artmd` fires `session.post_create`,
+  `daemon.post_start` and its own `worktree.post_create`, and
+  `artm worktree rm` fires `worktree.pre_remove` between the decision and the
+  deletion. This entry said "nothing calls it" past the commit that wired them.
+  What is still open is narrower and belongs to `artm-run`: no user's own hook
+  has run on a real machine, because the tested paths do not fork and the two
+  that do are `#[ignore]`d. See [Hooks](#hooks).
+- **The CLI verbs the specs and tests refer to now exist** — `artm trust`,
+  `artm trust --allow-exec`, `artm config dump --origin`, `artm keys check` and
+  `artm keys list` are all parsed and dispatched in `artm/src/cli.rs`. This
+  entry said they did not. What is open is a defect rather than a decision, and
+  it is in the gate this crate owns: `trust_target` does not canonicalise and
+  `TrustStore` keys approvals on the raw path string, so `artm trust .` writes
+  an entry under a relative key that the loader — which starts from
+  `current_dir()` — will never read, and reports success. See
+  [artm](../artm/SPEC.md) and [the trust gate](#the-trust-gate).
 - **`provider.system_prompt`'s relative-path resolution** is specified ("against
   the config directory that set the key") and not implemented: `Loaded` carries
   the merged provenance table, so the information is present, but nothing joins
   the two yet. The consumer is `artm-run`.
+- **The isolation stack owes this schema keys, and one of them is a trust
+  question.** `[sandbox]` does not exist yet, and
+  [layered enforcement](../artm-sandbox/SPEC.md#layered-enforcement),
+  [the deferred ephemeral root](../../SPEC.md#considered-and-deferred-the-ephemeral-root) and
+  [the run's cgroup](../artmd/SPEC.md#the-runs-cgroup-and-the-host-probe)
+  enlarge what it must carry: the seccomp profile and any per-profile additions,
+  the Landlock floor ABI, the ephemeral-root policy, the per-mount tmpfs sizes
+  rule 14 requires, and the per-run memory and pid bounds.
+
+  The one that is not merely wiring: **the filter denies `ptrace` by default**, so
+  the schema is where "I need a debugger in this run" has to be sayable. A key
+  that re-permits a denied syscall is a key that widens the blast radius, which
+  puts it squarely in [`EXEC_KEYS`](#the-trust-gate) territory — a project layer
+  must not be able to set it without `allow_exec`, for the same reason it cannot
+  choose where a credential comes from. `sandbox` is already in `EXEC_KEYS`,
+  which is the right answer arrived at before the question; the follow-up is to
+  make sure the new keys live under that prefix rather than beside it.

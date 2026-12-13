@@ -90,8 +90,14 @@ print_stderr = "warn"
 [profile.release]
 lto = "thin"
 codegen-units = 1
-# Deliberate: artmd wraps per-client and per-pane work in catch_unwind so one
-# terminal-emulation bug cannot destroy hours of agent state.
+# Deliberate, and ahead of its consumer: artmd is *required* to wrap per-client
+# and per-pane work in catch_unwind, so that one terminal-emulation bug cannot
+# destroy hours of agent state, and `panic = "abort"` would make that
+# impossible to add. It is not wrapped yet -- grep finds no catch_unwind in the
+# tree -- because resuming after a panic in `Daemon::handle` means resuming on a
+# half-updated `Registry`, and deciding what that means is the work. See
+# crates/artmd/SPEC.md and its README. This comment stated the wrapping as a
+# present fact until 2026-12-12; the profile is the right one either way.
 panic = "unwind"
 strip = false
 

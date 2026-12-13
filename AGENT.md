@@ -15,8 +15,13 @@ naively will corrupt or kill the agent session that started it.
 
 **The hard rule that used to be here is lifted.** `cargo test -p artm-term`
 killed the controlling agent session twice on 2026-12-10. The cause was found,
-fixed and confirmed by experiment on 2026-12-11, and the suite now passes
-**68/68**.
+fixed and confirmed by experiment on 2026-12-11, and the suite passes
+**90/90** as measured by `scripts/test.sh` on 2026-12-12. It declared 68 when
+the fix landed, and this document said 68 in three places for longer than that
+was true — which matters here more than in a README, because an agent that
+trusts the 68 and measures 90 has no way to know which number is wrong. Treat
+any count in this file as a measurement with a date, and re-measure rather than
+reconcile.
 
 **It was never a terminal bug.** `Compositor::diff` had an infinite loop: it
 extended a changed span by walking a cursor forward and then subtracting the
@@ -36,7 +41,8 @@ never firing, and redirecting all three descriptors making no difference.
 Confirmed both ways, each run inside its own `systemd-run --user --scope` with
 `MemorySwapMax=0`: the pre-fix binary running the one affected test was
 `oom-kill`ed at exit 137 with a 512M peak in 1.4s and printed no summary, while
-the fixed binary ran the whole suite single-threaded to 68 passed in 0.01s.
+the fixed binary ran the whole suite single-threaded to 68 passed in 0.01s —
+68 being what the crate declared on 2026-12-11, the day of the experiment.
 
 **The `TtyGuard` raw-descriptor bug** described below was real and is fixed, but
 it was not the cause. The contradiction that should have redirected the search
@@ -102,7 +108,7 @@ descriptor number.
 Ordered by how badly they end.
 
 - **`artm-term`'s test binary.** Its session-killing bug is fixed and the suite
-  passes 68/68. `scripts/test.sh` runs it under a hard memory cap; that cap, not
+  passes 90/90. `scripts/test.sh` runs it under a hard memory cap; that cap, not
   the fix, is what bounds the next bug of this class. Do not run it uncapped
   from a session you care about.
 - **`crates/artm-shell/tests/real_bash.rs` forks an interactive bash onto a real
@@ -120,6 +126,31 @@ Ordered by how badly they end.
   they still fork: run them as
   `setsid timeout 120 cargo test -p artm-sandbox --test real_bwrap -- --ignored
   >/tmp/artm-bwrap.log 2>&1 </dev/null`.
+- **The cgroup tests, and the session they cost.** `artmd`'s
+  `a_leaf_is_created_bounded_read_and_removed_on_a_real_kernel` and `artm-pty`'s
+  `a_child_joins_the_cgroup_it_was_given_before_it_execs` write into a real
+  cgroup v2 tree. They are `#[ignore]`d and run **only** through
+  `crates/artmd/ci/cgroup-tests.sh`, which runs them in a container with a
+  cgroup namespace of its own.
+
+  This rule was bought on 2026-12-13. An `artmd` built from this tree was
+  started from a working session against the real cgroup tree, a harness was
+  spawned into a leaf under `…/app.slice` — the slice the terminal emulator's
+  own scope is in — and the session died. The daemon's log shows it receiving
+  `SIGTERM` as its scope was torn down, which is a symptom and not a diagnosis;
+  **the cause was never pinned down**, and that is the point. Three things came
+  out of it and all three are in the tree:
+
+  1. `artmd` now creates exactly one directory in a subtree it does not own —
+     `artm.<session>` — and every leaf, every `cgroup.kill` and every `rmdir`
+     is confined below it by `HostLeaves::owns`.
+  2. The tests that touch a real cgroup are `#[ignore]`d with a runner of their
+     own.
+  3. `scripts/test-in-container.sh` runs the **whole** suite in containers, for
+     when the thing you are changing is this class of code.
+
+  Do not run `artmd` itself from a session you care about, whatever
+  `--no-cgroups` says.
 - **`crates/artm-worktree/tests/git_cli.rs` spawns `git`** and creates and
   removes scratch directories under the temp dir. Harmless to the terminal, but
   it is real I/O against real repositories, so `scripts/test.sh` runs the crate
@@ -159,6 +190,15 @@ shells out to real `git`). It writes a log per crate into `$LOG_DIR` — a fresh
 `mktemp -d` unless you set it — and prints the path, so a run that dies leaves
 its evidence behind.
 
+**[`scripts/test-in-container.sh`](scripts/test-in-container.sh) runs the same
+suite in containers**, one per test binary, memory-capped, with a cgroup
+namespace of its own. It builds on the host and runs nothing there. Use it when
+what you are changing touches the host — cgroups, ptys, processes — rather than
+only deciding something, and read its header before trusting a failure: the
+container is root, and it does not run doc tests. Measured 2026-12-13 it
+reports the same figure `scripts/test.sh` does, because the workspace's only
+doc test is itself `#[ignore]`d.
+
 1. **Always redirect both streams to a file and detach stdin.** Never let the
    project's bytes reach the session's terminal:
 
@@ -188,8 +228,12 @@ its evidence behind.
    ```
 
    `artm-pty` and `artm-worktree` are safe this way under `setsid` + redirect.
-   `artm`, `artmd` and `artm-run` have no tests at all; `artm-provider` has 141.
    `artm-term` goes through the capped invocation above, not this loop.
+
+   The loop above omits five crates that do have tests, and the sentence here
+   used to say three of them had none at all. Measured on 2026-12-13 with
+   `scripts/test.sh`: `artm` 307, `artmd` 171, `artm-provider` 161, `artm-run`
+   105, `artm-agent` 41. Re-measure rather than trust the list.
 
    `artm-shell` declares 8 further tests behind `--features tokio` which a
    default run does not build; they use a pipe-backed supervisor and fork

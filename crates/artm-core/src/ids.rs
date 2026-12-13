@@ -1,8 +1,8 @@
 //! Typed ids.
 //!
 //! Each id packs a slot index and a generation into a single `u64`, so an id is
-//! both a [`crate::slotmap::Key`] and something cheap to put on the wire, in a
-//! JSON state file, or inside an `epoll_data` word.
+//! both a [`crate::slotmap::Key`] and something cheap to put on the wire or in a
+//! JSON state file.
 //!
 //! Layout: `generation << 32 | (slot + 1)`. The `+1` keeps the value non-zero,
 //! which lets `Option<Id>` be niche-optimised to 8 bytes.

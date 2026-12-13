@@ -154,16 +154,34 @@ visible to artm and acted on only when a user says so explicitly.
 environment variable: it keeps its own locking, nothing on the filesystem is
 tricked, and unsetting the variable undoes it. Symlink and hardlink strategies
 are **opt-in**, because a tool that writes in place will corrupt the donor.
-Overlayfs and bind mounts are **out of scope**: they need privileges, and a
-multiplexer should not be mounting filesystems.
+Overlay and bind mounts as a *sharing* mechanism are **out of scope**: a
+multiplexer should not be arranging for two runs to write the same files through
+different views of them.
 
-> **Half of this ADR has lost its subject.** The redirect-don't-link half was
-> written for the cache layer, which was deleted with `artm-agent` —
-> [ADR-0032](../../SPEC.md#adr-0032--drop-the-cache-layer). It is kept here, and
-> kept numbered, for two reasons: the tracking half is live and governs `Origin`,
-> and the redirection stance is the right default for anything `artm-sandbox`
-> later does about sharing state between runs. If the sandbox adopts it, it
-> should cite this number rather than re-argue it.
+> **The redirect half has its subject back, and one of its reasons was wrong.**
+>
+> This note used to say the redirect-don't-link half had lost its subject when
+> the cache layer was deleted with `artm-agent`
+> ([ADR-0032](../../SPEC.md#adr-0032--drop-the-cache-layer)). It has one again.
+> [the deferred ephemeral root](../../SPEC.md#considered-and-deferred-the-ephemeral-root) gives a run an
+> **ephemeral root**, which means an ephemeral `$HOME`, which means every run
+> re-downloads the cargo registry, the npm cache and the wheels unless something
+> points those tools at a store that survives. **This paragraph is that
+> something**: `CARGO_HOME` and its peers are redirected by environment
+> variable, the tool keeps its own locking, nothing is tricked, and unsetting the
+> variable undoes it. That is a redirection decision and not a cache subsystem,
+> which is exactly the distinction ADR-0032 drew when it deleted one and kept the
+> other.
+>
+> The out-of-scope sentence also carried a claim that expired: it said overlayfs
+> and bind mounts *"need privileges"*. Unprivileged overlay mounting inside a
+> user namespace landed in **Linux 5.11** and `bwrap` exposed it in **0.11.0**,
+> so an ephemeral root would use an overlay and needs no privilege artm does not have. What
+> survives of the sentence is the narrower claim above, which was always the real
+> argument: an overlay used to **isolate** a run is sound, and an overlay used to
+> **share** state between runs is two writers behind one view. Those are
+> different mechanisms wearing one word, and conflating them is how the original
+> sentence came to forbid something useful.
 
 ## Reconciliation
 
@@ -198,6 +216,6 @@ artm's own bookkeeping says.
 - **`parse_status_v2` does not read lock state.** It is sampled separately, and
   rule 5 depends on it, so the two must be assembled by a caller that does not
   exist yet.
-- **`crates/artm-worktree/src/lib.rs` has an unresolved intra-doc link** to
-  `Origin`, which `cargo doc --workspace --no-deps` reports as a warning. It
-  needs a module path.
+- ~~**`crates/artm-worktree/src/lib.rs` has an unresolved intra-doc link** to
+  `Origin`.~~ **Closed.** `lib.rs` re-exports `Origin` from `worktree`, so the
+  link resolves and the docs gate passes; no module path was needed in the end.

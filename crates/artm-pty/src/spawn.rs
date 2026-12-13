@@ -3,7 +3,8 @@
 //! This file contains the project's only substantive `unsafe`: the `pre_exec`
 //! closure. Everything else here is safe `rustix`, which on x86-64 and aarch64
 //! Linux issues syscalls directly from Rust (`linux_raw` backend) rather than
-//! going through libc — so artm links no C at all.
+//! through libc bindings artm would have to write and audit. The stronger claim
+//! this once made — that artm links no C at all — was retired with ADR-0034.
 //!
 //! `fork` is the one thing `rustix` deliberately does not expose, and
 //! hand-rolling `forkpty` would be a mistake. Instead `std::process::Command`
@@ -123,9 +124,25 @@ pub fn spawn_child(cfg: &PtyConfig, user: &OwnedFd) -> Result<Child> {
     cmd.env_remove("TMUX_PANE");
     cmd.env_remove("STY");
 
+    // The cgroup leaf, opened *before* the fork so the child has nothing to do
+    // but write to a descriptor it already has: opening a path in `pre_exec`
+    // would mean building a `CString` there, which allocates. `CLOEXEC` is
+    // right because the write happens before the exec, and an agent has no
+    // business holding a descriptor to its own `cgroup.procs`.
+    let cgroup_procs = match &cfg.cgroup {
+        None => None,
+        Some(dir) => Some(
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(dir.join("cgroup.procs"))
+                .map_err(Error::Io)?,
+        ),
+    };
+
     // SAFETY: `pre_exec` runs in the forked child between `fork` and `exec`, so
     // only async-signal-safe work is permitted: no allocation, no locks, no
-    // arbitrary Rust. The closure below makes exactly three syscalls.
+    // arbitrary Rust. The closure below makes three syscalls, or four when this
+    // child is joining a cgroup.
     //
     // `setsid` detaches from the daemon's session and creates a new process group,
     // which is what makes group signalling and job control work inside the pane.
@@ -134,13 +151,30 @@ pub fn spawn_child(cfg: &PtyConfig, user: &OwnedFd) -> Result<Child> {
     // with no existing controlling terminal.
     //
     // Deliberately absent: a signal-mask reset. `rustix` exposes `sigprocmask`
-    // only behind its unstable `runtime` feature, and `artmd` never blocks
-    // signals — it uses handlers that write to an eventfd — so the inherited mask
-    // is empty. If the daemon ever starts blocking signals, this is the place that
+    // only behind its unstable `runtime` feature, and nothing in artm blocks
+    // signals, so the mask this child inherits is empty. The mechanism behind
+    // that changed with ADR-0033 and the conclusion did not: `artmd` used to run
+    // a hand-written `epoll` loop with handlers that wrote to an eventfd, and now
+    // registers `tokio::signal::unix::signal` instead, which installs ordinary
+    // handlers and wakes the runtime through a self-pipe. Neither blocks, and a
+    // mask is what `fork` inherits. If anything in artm ever starts blocking
+    // signals — or if a future tokio signal driver does — this is the place that
     // must change, and `tests/pty.rs` is where it would be caught.
+    //
+    // The cgroup write is first, and the ordering is the point: cgroup
+    // membership is inherited, so joining before `exec` is what makes the bound
+    // cover everything the agent goes on to spawn. `0` is cgroup v2's word for
+    // *the writing process*, which is why no pid has to be formatted here. A
+    // failure is returned rather than ignored: a run that was meant to be
+    // bounded and silently is not is the failure mode this whole mechanism
+    // exists to prevent, and `artmd` is the one place that can decide what an
+    // unbounded run costs.
     unsafe {
         use std::os::unix::process::CommandExt;
         cmd.pre_exec(move || {
+            if let Some(procs) = &cgroup_procs {
+                rustix::io::write(procs, b"0")?;
+            }
             rustix::process::setsid()?;
             rustix::process::ioctl_tiocsctty(&ctty)?;
             Ok(())

@@ -176,7 +176,7 @@ impl OutputBrief {
 /// `static_part` is identical for every turn of every run that shares a
 /// harness. `volatile_part` is whatever is true only of this turn. Both are
 /// sent; only the first is marked cacheable.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SystemPrompt {
     /// The contract: what the agent is, what the tools mean, how a turn ends.
     pub static_part: String,
@@ -375,6 +375,33 @@ impl Conversation {
     #[must_use]
     pub fn new(system: SystemPrompt, task: impl Into<String>) -> Self {
         Self { system, messages: vec![Message::user_text(task)] }
+    }
+
+    /// Rebuild a conversation from a persisted transcript.
+    ///
+    /// This is the **only** way to construct a `Conversation` from data rather
+    /// than by appending, and it is a named constructor rather than a derived
+    /// `Deserialize` on purpose. A blanket `Deserialize` can build any shape,
+    /// including a truncated one, which is exactly the back door this type's
+    /// append-only design exists to not have: there is no `remove`, no
+    /// `truncate` and no `messages_mut`, and a deserialiser would be all three
+    /// at once.
+    ///
+    /// So the door is one function, it says what it does in its name, and it
+    /// [`validate`](Self::validate)s on the way in — because a transcript that
+    /// cannot be sent should fail here, where the caller can report a run as
+    /// unrecoverable, rather than as a 400 in the middle of the first turn
+    /// after a restart.
+    ///
+    /// See [`crate::transcript`] and
+    /// [ADR-0040](../../../SPEC.md).
+    pub fn restore(
+        system: SystemPrompt,
+        messages: Vec<Message>,
+    ) -> std::result::Result<Self, String> {
+        let conv = Self { system, messages };
+        conv.validate()?;
+        Ok(conv)
     }
 
     #[must_use]

@@ -78,6 +78,21 @@ The requirements, in order of what breaks if they are dropped:
    root SPEC calls `AwaitingInput` the state the whole product exists to
    surface, and a summary of it in a narrow column is that signal rendered as
    an afterthought. Whatever the cursor is on is shown at terminal width.
+
+   **Which states claim it, in priority order**, because with an agent per
+   project there will be more than one claimant and last-write-wins would make
+   the screen a function of arrival order:
+
+   | Priority | State | Why it claims |
+   |---|---|---|
+   | 1 | `AwaitingInput` | the model asked. The state the product exists for |
+   | 2 | `Unknown` | the shell's framing broke and artm lost the thread. Not a quiet state — `TaskState::default` is `Unknown` *"not a guess"*, and the one case it survives for should be rare enough that seeing it is worth investigating |
+   | 3 | `Stalled` | went quiet without asking, which arguably needs you more than a question does |
+   | 4 | `Finished` | done and **answerable** — not terminal; answering puts it back to work |
+   | 5 | `Failed`, `Killed` | terminal. They claim for visibility and the composer has nothing to do there, so the pane's affordance differs from the four above and must say so rather than offering a line to type into that goes nowhere |
+
+   `Working`, `Starting` and `Idle` never claim. A claim is always subject to
+   requirement 3: artm's own cursor yields, a cursor the user moved does not.
 2. **One cursor, one answer.** The sidebar's cursor decides what the view
    shows, so the two cannot disagree about which agent you are looking at.
    `<leader> n` moves the cursor to the next agent that wants you and focuses
@@ -179,6 +194,16 @@ you cannot see two agents at once. Both are splits this layout does not have
 yet; the layout algebra underneath it does, which is why the view is a leaf in a
 `LayoutTree` rather than a hard-coded rect.
 
+> **Revisited and upheld.**
+> [ADR-0026](#adr-0026--two-keys-and-a-verb) asked for exactly the capability
+> this paragraph books as a cost — reaching a project's shell and its agent —
+> and answered it with a swap key rather than a split. So the cost above is
+> still paid and the mechanism above is still unused. Worth recording that one
+> of this ADR's two reasons for deleting the shell pane has weakened in the
+> meantime: *"an agent whose interface is a chat has no `$SHELL` to show beside
+> it"* is false for `artm-agent`, whose shell artm framed itself. The decision
+> survives on its other reason and on the geometry, not on that one.
+
 > **One gap left, and it is not in this crate.** `artmd` creates every session
 > in one hard-coded workspace, so grouping projects by workspace has nothing to
 > group. The grouping is implemented in `crate::spaces` and shows itself only
@@ -188,6 +213,94 @@ yet; the layout algebra underneath it does, which is why the view is a leaf in a
 > **The turn pane is gone too**, and earlier. What it drew — the selected run's
 > name, its state with its confidence, its urgency and its exit code — is on the
 > status row, which is where four facts belong.
+
+## ADR-0026 — two keys and a verb
+
+**Status: accepted. Not yet implemented.**
+
+**Decision.** Inside a project there are three things to reach and they are not
+three of a kind. Two are **places**: the project's shell, and the agent that
+wants you. One is a **verb**: start another agent. So the interface is
+
+- **one key that swaps between places**, implemented as most-recently-used over
+  the sidebar cursor's history, per project;
+- **one key that performs the verb** — spawn the default harness in this
+  project, with no form, and move the cursor to it;
+- **the tree for everything else**, unchanged.
+
+**What this rejects, and why.** Tabs. A tab bar was the obvious shape — a shell
+tab, an agent-feedback tab, a spawn tab — and it is wrong for two reasons that
+only show up when written down. The first is a category error: a tab bar is a
+row of nouns, and "start a new agent" is a verb. Putting it there makes it look
+like a place you can be, which is the one thing it is not. The second is that a
+tab bar is a **second selector**, and
+[the panes](#the-panes) require the opposite:
+
+> **One cursor, one answer.** The sidebar's cursor decides what the view shows,
+> so the two cannot disagree about which agent you are looking at.
+
+A tab that could point somewhere the cursor is not is exactly that
+disagreement. Having rejected the bar, the spawn tab's capability becomes a
+keystroke and the other two become MRU, and nothing is left that needs a tab.
+
+**Why MRU rather than a two-way toggle.** Today a project has one shell and the
+agent you are looking at, so MRU and a toggle are indistinguishable — which is
+the argument for MRU, not against it. The moment a project has three agents, a
+toggle needs a second mechanism to answer "back to the one I was answering" and
+MRU already does. Same binding, same behaviour now, no successor decision.
+
+**Why the cursor history is per project.** The whole value of the swap key is
+that it remembers where *you* were. A single global history forgets it the
+moment you look at another project, which is precisely when you most want it
+back. So the history is scoped to the project, and the keys themselves are not:
+same bindings everywhere, acting on wherever the cursor is.
+
+**Why the spawn key takes no form.** `artm agent spawn` has `--label` and
+`--branch`, and the keystroke version uses neither. An agent with no task is
+already a supported state —
+[artm-agent](../artm-agent/SPEC.md#starting) makes the first message you type
+the task, *"because a run needs an objective, and this is how a chat that opens
+empty acquires one"*. So the thing that asks what you want is the thing that
+will do it, and a dialog in front of that would be artm collecting a field in
+order to pass it on. A branch per agent is configuration (`worktree = true` is
+already the harness default), not a prompt.
+
+**Where the cursor lands after a spawn, and why that is safe.** On the new
+agent — which makes it *a cursor artm chose*, so requirement 3 still applies and
+a later claim may move it. That is the desirable direction: you are not parked
+on a fresh empty agent while something else starts waiting on you.
+
+**What a project opens with.** Its shell, and its agent pane filled with the
+default harness. "Default" was a new thing and is now
+[`defaults.harness`](../artm-config/SPEC.md#harnesses), which sits beside
+`defaults.shell` because they are the same question asked of the two kinds of
+pane a project gives you: what does a plain pane open with, and what does an
+agent pane open with. Unset means artm's own `artm-agent`, so the common
+configuration is the empty one, and a name no harness defines is a warning and
+an empty agent pane rather than a refusal to start.
+
+**One** agent is spawned eagerly; the second and later ones are the verb's job,
+which is also what keeps
+[ADR-0040](../../SPEC.md#adr-0040--a-run-is-recoverable-and-the-transcript-is-what-makes-it-so)'s
+restore bounded.
+
+**What this costs.** You still cannot see an agent and its shell at the same
+time: this decision chooses *switching* over splitting, so
+[ADR-0037](#adr-0037--one-sidebar-tree-and-the-centre-is-not-a-shell) stands
+unamended and its booked cost stands with it. Two mirrored panes would have
+brought back the constraint ADR-0037 was glad to delete — one size per
+attachment, applied to the whole session, so two mirrored panes had to be
+exactly equal in width and `halve_main` existed to keep them so. A swap key
+costs a keystroke; a split costs that constraint or a wire change. The
+keystroke is the better trade until someone needs to *watch* an agent work while
+using the shell, which is a different requirement from reaching both.
+
+**And one thing it does not fix.** The swap key works within the **attached**
+project. Only panes of the attached session can be mirrored — requirement 4 —
+so reaching another project's agent is attach-then-swap. That makes the key
+which crosses projects to whatever is waiting anywhere, `<leader> n`, the most
+expensive keystroke in the interface rather than the cheapest, which is an
+awkward thing for the product whose whole premise is that signal.
 
 ## Nesting
 

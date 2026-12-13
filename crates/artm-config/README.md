@@ -19,14 +19,19 @@ yet, because `artm-run`, `artmd` and `artm` are empty. The rules are in
 
 | Module | Contents | Tests |
 |---|---|---|
-| `schema` | The whole typed config: `Config` and every section | 28 |
-| `layer` | `Document`, `Layer`, `Merged`, `Origin` — TOML-level merging | 9 |
+| `schema` | The whole typed config: `Config` and every section | 33 |
+| `layer` | `Document`, `Layer`, `Merged`, `Origin` — TOML-level merging | 13 |
 | `discover` | `Paths` — XDG roots with per-root env overrides | 3 |
-| `trust` | `TrustStore`, `Verdict`, `strip_exec_keys`, `EXEC_KEYS` | 13 |
-| `keymap` | `Keymap`, `Chord`, `Key`, `Mode`, `Mods`, `KeyProblem` | 19 |
-| `lib` | `Loader`, `Loaded`, `LAYER_FILES` — assembling the layers | 22 |
+| `trust` | `TrustStore`, `Verdict`, `strip_exec_keys`, `EXEC_KEYS` | 14 |
+| `keymap` | `Keymap`, `Chord`, `Key`, `Mode`, `Mods`, `KeyProblem` | 20 |
+| `lib` | `Loader`, `Loaded`, `LAYER_FILES` — assembling the layers | 31 |
 
-**106 tests, all passing** (was 63 before the rework).
+**118 tests, all passing** (was 63 before the rework). Every row above is from
+`scripts/test.sh artm-config` on 2026-12-12 and four of them were wrong before
+it: this table read 28/9/13/19/22 for a crate that measured 107, which is the
+failure mode the root SPEC's gate table exists to shame — a column nobody
+re-measured. The total was 106 against a measured 107, so it had been wrong for
+longer than any one pass.
 
 ## The configuration surface
 
@@ -44,7 +49,10 @@ What a run is built from, which is what `artm-run` will read:
 [shell.jobs]          max_detached, max_lifetime
 [shell.lease]         human_may_take, idle_release, report_interlude
 [run]                 cwd, max_concurrent, max_turns, max_wall, max_tokens,
-                      on_failure, retry_turns, env, retain*, transcript_max
+                      on_failure, retry_turns, env, retain*, transcript_max,
+                      memory_max, memory_swap_max, pids_max, cpu_percent
+                      — the last four are the run's cgroup leaf, and unset
+                      means "nobody asked" rather than a default
 
 [daemon] [ui] [defaults] [worktree] [notify] [keymap]  — unchanged by the pivot
 [[hook]]              validated and gated; see "Known gaps"

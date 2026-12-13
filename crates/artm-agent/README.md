@@ -82,6 +82,17 @@ choose one, because the alternative is a hook quietly receiving whatever `HEAD`
 happened to be. A `post_finish` hook runs after the terminal is given back, so
 a hook that takes its timeout is not holding a raw-mode terminal while it does.
 
+It also writes the conversation down. Before the first turn, `main.rs` creates
+`conversation.jsonl` in the run directory and hands it to the `Run`, which
+appends every message as the turn happens — the model's reply, the tool
+results, what you typed. That is
+[ADR-0040](../../SPEC.md#adr-0040--a-run-is-recoverable-and-the-transcript-is-what-makes-it-so)'s
+writing half, and the agent is the thing that pairs the file with the run.
+Nothing resumes from one yet. If the transcript cannot be created, or a later
+append fails, the agent says so in the chat once and carries on: what is lost
+is the ability to come back after a restart, which is not a reason to refuse a
+task somebody just typed.
+
 `report = "native"` means it speaks artm's agent vocabulary itself: it tells the
 daemon when it starts working, when it needs a person and when it is done, and
 the multiplexer floats a waiting agent to the top of its tree. A harness

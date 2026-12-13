@@ -87,10 +87,14 @@ failing gate since it was written. The last two were `artm-run` — neither
 document, and three ADRs cited from its source (0027, 0028, 0029) that existed
 nowhere, now written from what the code does rather than from what it was once
 meant to do — and `artm-tests`, whose SPEC is about what may be *put* in it,
-since it has no behaviour of its own. The sentence above about placeholder modules is stale in the
-same direction: `artm-provider` and `artm-run` are both implemented, and
-`artm-run`'s turn loop grew its first tests when `artm-agent` needed a turn to
-report what it had done.
+since it has no behaviour of its own.
+
+**Nothing in the table is a placeholder any more.** This document described
+`artm-provider` and `artm-run` as a single `//! placeholder` line each in three
+separate places, and went on saying it after they were built; the claim is
+retracted everywhere it appeared. Measured on 2026-12-12, `artm-provider`
+carries 151 tests and `artm-run` 90, and `artm-run`'s turn loop grew its first
+tests when `artm-agent` needed a turn to report what it had done.
 
 ## Cross-cutting rules
 
@@ -134,7 +138,10 @@ This was two exceptions until commit `6502acb`. artm-term relaxed the lint for
 its panic-hook tty restore; Group A's fix replaced the raw `i32` in the
 registration with a `Weak<OwnedFd>`, which removed the crate's last `unsafe`
 block, and the relaxation was taken back in the following commit. The workspace
-now contains **exactly one `unsafe` block**, at `crates/artm-pty/src/spawn.rs:145`.
+now contains **exactly one `unsafe` block**, in `crates/artm-pty/src/spawn.rs`.
+The line number this sentence used to carry went stale the first time the
+block's SAFETY comment was rewritten; `scripts/check-unsafe.sh` is what keeps
+the claim true, and it checks the file.
 An audited exception with nothing left to audit is a door left open, and that one
 opened onto the most dangerous code in the project.
 
@@ -151,11 +158,11 @@ not do itself. It is still why
 shells out to `git` rather than adopting a Rust git implementation — that
 argument was never about the count.
 
-The measured baseline, on **2026-12-11**: **16 direct third-party crates** in
+The measured baseline, on **2026-12-12**: **16 direct third-party crates** in
 `[workspace.dependencies]` (every crate in the workspace takes its dependencies
-from there — no member declares a version of its own), expanding to **175
-third-party packages** in `Cargo.lock` alongside the 15 artm packages, 190
-`[[package]]` entries in total. The jump from 59 to 175 is almost entirely
+from there — no member declares a version of its own), expanding to **174
+third-party packages** in `Cargo.lock` alongside artm's own 16, 190
+`[[package]]` entries in total. The jump from 59 to 174 is almost entirely
 `reqwest`/`hyper`/`rustls`/`tokio` and their transitive graphs. The direct count
 went *down* by one in commit `1d523b5`, which dropped `regex`: the config rework
 left it with no consumer, and a dependency with no consumer is the cheapest kind
@@ -234,6 +241,56 @@ reach, built to the same shape and argued in
 again, and the one that replaced the cache rails guards something that matters
 considerably more.
 
+**The product stays minimal, and that is a constraint on this document too.**
+Every section below describes something artm must do, and the count of those is
+the thing most likely to kill it. So a decision recorded here is not a thing to
+build next: it is a thing artm is *allowed* to build, and the order matters more
+than the list. For the isolation stack the order is explicit and it is three
+items long —
+
+1. **A cgroup leaf per run, in the daemon**, with `memory.oom.group` and
+   `cgroup.kill`. **Landed** (`artmd::cgroup`, 2026-12-13): a leaf per run, the
+   bounds written before anything is forked into it, the child joining it
+   between `fork` and `exec`, `memory.peak` and `pids.peak` read after, and
+   `cgroup.kill` to reclaim. It needed no dependency, as predicted, and it cost
+   one thing that was not predicted — a `cgroup` field on
+   `artm_pty::PtyConfig`, because the daemon cannot join a cgroup on another
+   process's behalf without a race. Of the two holes it was meant to close, it
+   closed one: a run now has a resource bound, and **run directories are still
+   never reclaimed** — the cgroup half of reclamation is done and the filesystem
+   half is not.
+2. **A seccomp denylist in the agent**, through `--add-seccomp-fd`, including
+   `io_uring_setup`. One lock package, measured, and no new `unsafe`.
+3. **Landlock self-restriction in the agent** at ABI 6, which closes the
+   signal-reach gap [ADR-0016](crates/artm-sandbox/SPEC.md#adr-0016--share-the-pid-namespace-do-not-unshare-it-by-default)
+   names as the price of refusing a uid mapping.
+
+The first was close to free and is done. The second should be too. The third is
+the only one that costs a dependency-gate argument. **Anything not on that list is deferred by default**,
+including [the deferred ephemeral root](SPEC.md#considered-and-deferred-the-ephemeral-root)'s
+ephemeral root — a decision that is accepted, argued, and deliberately not
+next. A spec that says what *not* to build yet is doing more work than one that
+says what to build.
+
+**Isolation is layered, and each layer is applied by the only process that
+can.** A command a model wrote is bounded by four mechanisms, not one:
+`bwrap`'s namespaces and mounts, a seccomp filter over syscalls, a Landlock
+domain over paths, ports and signalling, and a cgroup over memory and pids. Two
+of those are **self-applied** — `seccomp(2)` and `landlock_restrict_self(2)` act
+on the calling thread and its children, so no process can impose them on
+another — and that mechanical fact, not a preference, is what puts enforcement
+in the harness and reclamation in the daemon. The rule is
+[ADR-0039](#adr-0039--how-a-run-is-isolated-and-who-applies-what); the stack is
+[layered enforcement](crates/artm-sandbox/SPEC.md#layered-enforcement).
+
+Two corollaries that are easy to lose. **The daemon holds host levers, never
+policy about a model's command** — it may kill a run it knows nothing about, and
+may not decide what that run was allowed to attempt. And **a bound is a
+precondition, not a hardening pass**: an ephemeral root is a tmpfs, a tmpfs is
+RAM, so the memory bound is what makes
+[the deferred ephemeral root](SPEC.md#considered-and-deferred-the-ephemeral-root) safe rather
+than merely tidier.
+
 **Configuration a repository supplies is untrusted.** Cloning a repository must
 not grant it the ability to run commands. Trust is bound to file content, and
 execution is a separate grant. See the
@@ -262,30 +319,41 @@ key must bump it; adding a defaulted key must not.
 
 ## What CI must enforce
 
-**CI exists.** `.github/workflows/ci.yml` runs six jobs covering ten gates, and
+**CI exists.** `.github/workflows/ci.yml` runs six jobs covering eleven gates, and
 every one of them is either a `cargo` invocation or a script in `scripts/`, so a
 contributor can run the identical check locally. The workflow deliberately uses
 no third-party actions beyond checkout, the toolchain and the cache: this
 project's dependency discipline extends to its supply chain, and a gate nobody
 can read is a gate nobody trusts.
 
-The **Today** column was re-measured on 2026-12-11 on the tree this document
-describes, each by the command in the Check column, with a private
-`CARGO_TARGET_DIR` — a shared one can serve a sibling branch's test binary and
-quietly inflate a count.
+The **Today** column was re-measured on 2026-12-12 on the tree this document
+describes, each by the command in the Check column, in this repository's own
+`target/` with no sibling worktree present. The earlier measurement used a
+private `CARGO_TARGET_DIR`, which is the stricter way to do it and the one to
+use when a worktree exists: a shared directory can serve a sibling branch's test
+binary and quietly inflate a count.
+
+**All eleven pass.** That is new, and this section is the place it is least
+welcome: four of the rows below carried a failure of their own, and the paragraph
+after the table argued that a gate naming a real defect is worth more than one
+introduced green. The argument stands and the four defects were simply fixed, by
+the passes that added `rustfmt.toml`, cleared the clippy backlog, resolved two
+intra-doc links and brought `artm-term` into the test runner under a memory cap.
+What each row records in place of a failure is **what it was failing with**,
+because a gate's history is the only evidence that it ever caught anything.
 
 | Gate | Check | Today |
 |---|---|---|
 | Build | `cargo check --workspace --all-targets --locked` | **Passes**, zero warnings. It was failing when the gate was written — four `E0433`s over a `CellText` missing from an import in artm-term's test code — which is the case for `--all-targets`: a test that stopped compiling is a test that stopped running, and nothing else here would notice |
-| Lints | `cargo clippy --workspace --all-targets --locked -- -D warnings` | **Fails, 40 warnings** across 6 crates: artm-core 20 (all `cast_lossless`), artm-worktree 8, artm-grid 4, artm-pty 3, artm-session 3, artm-proto 2. **artm-term, artm-config, artm-shell and artm-sandbox are clean** — this was 50 across 8 crates when CI landed, and each crate's own pass has been clearing its own. Most of what is left is mechanical, but `cast_possible_truncation` fires three times and those are what the workspace lint set exists for |
-| Formatting | `cargo fmt --all --check` | **Fails, 766 diff sites across 67 files**, and the number grows with every crate that lands. There is no `rustfmt.toml`, and the tree is written throughout in a compact style default rustfmt rejects. Adding `use_small_heuristics = "Max"` — which is what that style actually asks for — was measured to cut it to roughly 152, so most of this is a missing config file and the rest is genuine drift. Resolving it is two commits, one adding the config and one running `cargo fmt --all`, and both touch every crate at once, which is why it waits for the code passes to finish |
-| Tests | `scripts/test.sh` — per-crate, redirected, stdin detached, timeout-bounded | **Passes: 1,419 tests** over all sixteen crates, plus 23 `#[ignore]`d. artm 307, artm-provider 151, artm-shell 141, artmd 129, artm-config 107, artm-run 90, artm-term 90, artm-proto 82, artm-grid 67, artm-sandbox 59, artm-worktree 51, artm-session 46, artm-agent 41, artm-core 30, artm-pty 23, artm-tests 5. No crate has none, which this row recorded as four until the client, the daemon, the provider and the run loop each got their own pass. artm-term is included rather than refused: the runner caps its memory, which is what made it safe to run at all |
-| Dependency ceiling | `scripts/check-deps.sh` — 20 direct, 190 third-party lock packages | **Passes**: 16 direct, 175 third-party of 190 `[[package]]` entries |
+| Lints | `cargo clippy --workspace --all-targets --locked -- -D warnings` | **Passes, zero warnings.** It was 50 across 8 crates when CI landed, then 40 across 6, and each crate's own pass cleared its own. The three `cast_possible_truncation` sites — the ones the workspace lint set exists for, in a project that is a pile of conversions between terminal coordinates, byte counts and syscall returns — were the last to go |
+| Formatting | `cargo fmt --all --check` | **Passes, zero diff sites.** It failed at 766 sites across 67 files, and the diagnosis held: `rustfmt.toml` now exists and sets `use_small_heuristics = "Max"`, which is what this tree's compact style was always asking for and which accounted for about four fifths of the count on its own. The rest was genuine drift and was formatted away in one commit |
+| Tests | `scripts/test.sh` — per-crate, redirected, stdin detached, timeout-bounded | **Passes: 1,452 tests** over all sixteen crates, plus 23 `#[ignore]`d. artm 307, artm-provider 161, artm-shell 141, artmd 139, artm-config 114, artm-run 101, artm-term 90, artm-proto 82, artm-grid 67, artm-sandbox 59, artm-worktree 51, artm-session 46, artm-agent 41, artm-core 25, artm-pty 23, artm-tests 5. No crate has none, which this row recorded as four until the client, the daemon, the provider and the run loop each got their own pass. The count went *down* by 5 when `artm-core::token` was deleted: tests of a type nothing used were the only thing keeping it alive. artm-term is included rather than refused: the runner caps its memory, which is what made it safe to run at all |
+| Dependency ceiling | `scripts/check-deps.sh` — 20 direct, 190 third-party lock packages | **Passes**: 16 direct, 174 third-party of 190 `[[package]]` entries |
 | Duplicate versions | `scripts/check-dup-lock.sh` — no crate is *compiled* at two versions for a supported target | **Passes**, with one self-expiring exception: `base64` 0.22.1 + 0.23.1, inside reqwest's own tree. `syn` was resolved by a dependency update; `embedded-io`, `getrandom` and `windows-sys` are in the lock but compiled by no target artm ships to |
-| Unsafe audit | `scripts/check-unsafe.sh` — exactly **one** crate relaxes `unsafe_code`, and only `artm-pty/src/spawn.rs` contains `unsafe` | **Passes.** One relaxation (`crates/artm-pty/Cargo.toml`), one block (`spawn.rs:145`). This document said "exactly two" of each, and is wrong in the *tighter* direction |
-| Docs | `RUSTDOCFLAGS=-D warnings cargo doc --workspace --no-deps --locked` | **Fails, 2** unresolved intra-doc links: `crates/artm-worktree/src/lib.rs:6` (`[`Origin`]`, wants `worktree::Origin`) and `crates/artm-shell/src/capture.rs:125` (`[`Self::feed`]`, no such method) |
-| Markdown links | `python3 scripts/check-md-links.py` — every relative link and anchor resolves | **Passes**: 322 relative links across 38 files, 174 of them anchored. It has been green since `artm-provider` and `artm-run` grew the SPECs the last broken links pointed at |
-| Licences | `scripts/check-licences.sh` | **Passes**: both texts present, all 15 manifests agree |
+| Unsafe audit | `scripts/check-unsafe.sh` — exactly **one** crate relaxes `unsafe_code`, and only `artm-pty/src/spawn.rs` contains `unsafe` | **Passes.** One relaxation (`crates/artm-pty/Cargo.toml`), one block (`spawn.rs`). This document said "exactly two" of each, and is wrong in the *tighter* direction |
+| Docs | `RUSTDOCFLAGS=-D warnings cargo doc --workspace --no-deps --locked` | **Passes.** Both unresolved intra-doc links are fixed: `artm-worktree/src/lib.rs` wanted `worktree::Origin` rather than `Origin`, and `artm-shell/src/capture.rs` cited a `Self::feed` that does not exist |
+| Markdown links | `python3 scripts/check-md-links.py` — every relative link and anchor resolves | **Passes**: 405 relative links across 38 files, 250 of them anchored. It has been green since `artm-provider` and `artm-run` grew the SPECs the last broken links pointed at, and it earned its keep again the day `artm-core`'s epoll-token section was retitled and two other specs were still pointing at the old anchor |
+| Licences | `scripts/check-licences.sh` | **Passes**: both texts present, all 16 manifests agree |
 | Component docs | `scripts/check-docs.sh` — every crate carries both a `SPEC.md` and a `README.md` | **Passes, all sixteen** — for the first time since this table was written, and enforced in CI as of the same commit. The gate deliberately checks only that the files exist and are not empty: judging a SPEC's contents is a review question, and a template would have made `artm-tests`' SPEC worse rather than better |
 
 **There is deliberately no `libc` gate**, and the row that used to assert one has
@@ -295,23 +363,30 @@ two routes, by design — see
 gate for a retired invariant is worse than no gate, because somebody eventually
 makes it pass.
 
-Four gates fail on the current tree, and none of them is marked
-`continue-on-error` or otherwise softened. That is the point: a gate introduced
-green and kept green is worth less than one that names a real defect on the day
-it lands — and the stale 16/59 ceiling two sections above is the argument's own
-best illustration, because a number nobody re-measured outlived its subject by
-three commits.
+**No gate fails on the current tree, and none is marked `continue-on-error` or
+otherwise softened.** This paragraph used to open "four gates fail", and the
+reason it is worth rewriting rather than deleting is that the argument it made
+is the one that got them fixed: a gate introduced green and kept green is worth
+less than one that names a real defect on the day it lands. Four did, four were
+fixed, and the rows above keep what each was failing with. The stale 16/59
+ceiling two sections above remains the argument's own best illustration, because
+a number nobody re-measured outlived its subject by three commits — and the
+staleness this very paragraph had acquired by 2026-12-12, asserting four
+failures over a table in which every row said *Passes*, is the second-best.
 
-**artm-term is excluded from the test gate** until its test binary stops killing
-its controlling session (see [AGENT.md](AGENT.md)). An excluded crate is a
-standing defect, not a settled arrangement, and the exclusion carries the
-measured facts with it: the crate declares **68** tests at this commit (62 before
-Group A's fix added 6); 53 of the original 62 were observed passing, and both
-killed runs died under `setsid` with every descriptor redirected away from the
-terminal. The recycled-descriptor mechanism behind the kills is now fixed, but
-the fix is a **partial and unconfirmed** explanation — neither killed run reported
-a panic, and the hook only fired on one. The evidence that would settle it is in
-[artm-term's README](crates/artm-term/README.md#does-the-fix-explain-the-kills).
+**artm-term is in the test gate**, and the exclusion this section used to
+require is withdrawn. It was excluded while its test binary was killing its
+controlling session; the cause was found and it was never a terminal bug.
+`Compositor::diff` had an infinite loop that allocated at roughly 370 MB/s, and
+`systemd-oomd` took the cgroup scope the terminal was in — which is why `setsid`
+and redirecting all three descriptors made no difference, and why neither killed
+run ever reported a panic. **A memory cap is the containment that matches that
+hazard**, and `scripts/test.sh` applies one, in a cgroup scope of its own where
+the machine provides one. The crate declares and passes **90** tests under it,
+up from the 68 it declared when the fix landed. [AGENT.md](AGENT.md) carries the
+full account, and it is the best piece of writing in this repository for a
+reason worth reading it for: the audit that asked "can this reach a file
+descriptor?" was done, was correct, and could not have found this.
 
 ## Testing strategy
 
@@ -363,7 +438,7 @@ copyright line filled in. This section previously recorded their absence as a
 packaging defect — a manifest promising a licence whose text is missing is
 something `cargo publish` rejects outright — and that defect is closed.
 `scripts/check-licences.sh` keeps it closed by checking that the texts are
-present, that their placeholders are filled, and that all 15 manifests agree
+present, that their placeholders are filled, and that all 16 manifests agree
 with them.
 
 ## Decision record
@@ -387,12 +462,14 @@ the code, and **0001–0003 and 0008 are permanently unassigned** (see
 | 0014 | ~~Declarative harnesses; the escape hatch is a wrapper script~~ | **Superseded by [ADR-0030](#adr-0030--artm-is-the-harness-not-a-driver-of-harnesses)** |
 | 0015 | ~~*Proposed*: handle signals without `signal-hook`~~ | **Superseded by [ADR-0034](#adr-0034--retire-the-zero-c-invariant-and-the-dependency-ceiling)** |
 | 0016 | Share the PID namespace; do not unshare it by default | [artm-sandbox](crates/artm-sandbox/SPEC.md#adr-0016--share-the-pid-namespace-do-not-unshare-it-by-default) |
-| 0017 | *free* | — |
+| 0017 | The decision composes with `TurnIntent` rather than restating it | [artm-provider](crates/artm-provider/SPEC.md#adr-0017--the-decision-composes-with-turnintent-rather-than-restating-it) |
+| 0017b | `Pin<Box<dyn Future>>`, not `async fn` in the trait | [artm-provider](crates/artm-provider/SPEC.md#adr-0017b--pinboxdyn-future-not-async-fn-in-the-trait) |
 | 0018 | The command text never crosses the PTY | [artm-shell](crates/artm-shell/SPEC.md#decision-1--adr-0018-the-command-text-never-crosses-the-pty) |
 | 0019 | Framing rides three channels, and reports disagreement rather than averaging it | [artm-shell](crates/artm-shell/SPEC.md) |
 | 0020 | The schema describes the harness artm is | [artm-config](crates/artm-config/SPEC.md#adr-0020--the-schema-describes-the-harness-artm-is) |
 | 0021 | A credential is a reference, never a value | [artm-config](crates/artm-config/SPEC.md#adr-0021--a-credential-is-a-reference-never-a-value) |
-| 0022–0023 | *reserved* for artm-proto | [artm-proto](crates/artm-proto/SPEC.md) |
+| 0022 | Prune the pre-pivot vocabulary now, while nothing speaks it | [artm-proto](crates/artm-proto/SPEC.md#adr-0022--prune-the-pre-pivot-vocabulary-now-while-nothing-speaks-it) |
+| 0023 | Reserve the turn protocol's bits without designing its messages | [artm-proto](crates/artm-proto/SPEC.md#adr-0023--reserve-the-turn-protocols-bits-without-designing-its-messages) |
 | 0030 | artm is the harness, not a driver of harnesses | [below](#adr-0030--artm-is-the-harness-not-a-driver-of-harnesses) |
 | 0031 | Drop MCP brokering | [below](#adr-0031--drop-mcp-brokering) |
 | 0032 | Drop the cache layer | [below](#adr-0032--drop-the-cache-layer) |
@@ -401,7 +478,15 @@ the code, and **0001–0003 and 0008 are permanently unassigned** (see
 | 0035 | Split `artm-agent` into five crates | [below](#adr-0035--split-artm-agent-into-five-crates) |
 | 0036 | A harness reports its own state; artm never infers one | [artm-proto](crates/artm-proto/SPEC.md#adr-0036--a-harness-reports-its-own-state-artm-never-infers-one) |
 | 0037 | One sidebar tree, and the centre is not a shell | [artm](crates/artm/SPEC.md#adr-0037--one-sidebar-tree-and-the-centre-is-not-a-shell) |
+| 0024 | ~~The ephemeral root~~ | **Deferred, and un-numbered: [ADR-0039 § Considered and deferred](#considered-and-deferred-the-ephemeral-root)** |
+| 0025 | ~~The daemon owns the cgroup and the host probe~~ | **Consolidated into [ADR-0039](#adr-0039--how-a-run-is-isolated-and-who-applies-what)** |
+| 0026 | Two keys and a verb | [artm](crates/artm/SPEC.md#adr-0026--two-keys-and-a-verb) |
+| 0027 | The floor is an admission queue, and fairness is round-robin | [artm-run](crates/artm-run/SPEC.md#adr-0027--the-floor-is-an-admission-queue-and-fairness-is-round-robin) |
+| 0028 | A ceiling stops a run as `Failed`, and names the key to raise | [artm-run](crates/artm-run/SPEC.md#adr-0028--a-ceiling-stops-a-run-as-failed-and-names-the-key-to-raise) |
+| 0029 | A total request deadline becomes an inactivity deadline | [artm-run](crates/artm-run/SPEC.md#adr-0029--a-total-request-deadline-becomes-an-inactivity-deadline) |
 | 0038 | The harness is a process, and its interface is a chat | [artm-agent](crates/artm-agent/SPEC.md#adr-0038--the-harness-is-a-process-and-its-interface-is-a-chat) |
+| 0039 | How a run is isolated, and who applies what | [below](#adr-0039--how-a-run-is-isolated-and-who-applies-what) |
+| 0040 | A run is recoverable, and the transcript is what makes it so | [below](#adr-0040--a-run-is-recoverable-and-the-transcript-is-what-makes-it-so) |
 
 The six decisions below were made in commits `3a0867a` and `e4b8176` and lived
 only in those commit messages and a `Cargo.toml` comment until this pass.
@@ -410,7 +495,38 @@ number is never guessed twice; 0016 and 0018–0021 were taken in that band by t
 sandbox, shell and config passes, 0027–0029 were cited from `artm-run`'s source
 long before they were written and are now
 [in its SPEC](crates/artm-run/SPEC.md#adr-0027--the-floor-is-an-admission-queue-and-fairness-is-round-robin),
-and 0017 and 0024–0026 are free.
+and the isolation pass took **0024** and **0025** — both **consolidated into
+[ADR-0039](#adr-0039--how-a-run-is-isolated-and-who-applies-what)** on the day
+they were written, because they were one subject drafted crate by crate. The
+interface pass took **0026**, so **the crate-local band 0016–0029 is full**, and
+consolidation did not give any of it back: a retired number is not a free one,
+by the rule that keeps 0001–0003 and 0008 permanently unassigned.
+
+**This table was wrong in four ways until 2026-12-12, and one of them caused a
+collision.** It said *0017 is free*. It was not: `artm-provider` has carried an
+ADR-0017 and an ADR-0017b since it was written, both **cited from its own
+source** — which is the rule this section opens with, *numbers are kept as they
+were first cited in the code*. The isolation pass read "free" and took 0017 for
+a second decision, so for part of one day two different ADR-0017s existed in one
+workspace. Consolidating that decision into 0039 resolved it by accident, and
+the number is restored to its real owner above.
+
+The other three were omissions of the same kind: 0022 and 0023 were listed as
+*reserved for artm-proto* after both had been written, and 0027–0029 were
+described in the prose below while appearing in no row at all. **The failure is
+one failure**: a crate could add an ADR without the index learning of it, so the
+index drifted from being the record to being a summary of the record, and a
+summary that is wrong about a free number is worse than no summary. A gate that
+compares headings to rows is the obvious fix and is not written; until it is,
+this table is checked by hand and should be distrusted on exactly the question
+it was wrong about.
+
+Every decision from here takes the next workspace-level number wherever it
+lives. That costs the band's one property — that a number told you roughly how
+local a decision was — and the property was always a convenience rather than an
+invariant. The consolidation is the better illustration of why: three of those
+numbers were spent on the *shape of a drafting session*, which is exactly what a
+numbering scheme should not be recording.
 
 Note that ADR-0016 is the only decision in the band that **narrows** artm's
 isolation rather than widening it, and it is worth reading from here: a private
@@ -577,13 +693,32 @@ explicit feature list, so the multi-threaded scheduler is not even compiled in.
 **What is given up.** CPU-bound work — terminal emulation on a very busy pane —
 cannot be moved off the loop without `spawn_blocking` and an explicit handoff, and
 one slow synchronous section blocks everything. That was already true under
-ADR-0011; the runtime does not make it worse, and `catch_unwind` around per-client
-and per-pane work still bounds the damage from a single bug.
+ADR-0011; the runtime does not make it worse. The containment that is *supposed*
+to bound the damage from a single bug — `catch_unwind` around per-client and
+per-pane work — is required by
+[artmd's spec](crates/artmd/SPEC.md#one-bug-must-not-cost-hours-of-agent-state)
+and **not yet written**, so a panic still takes the daemon down to its
+`state.json`. This sentence asserted it as present until 2026-12-12.
 
 **Cost.** `tokio` pulls `mio`, `socket2` and `signal-hook-registry`, and the last
 of those is what finally pulled `libc` into the graph by a route
 [ADR-0015](#decision-record) never considered — see
 [ADR-0034](#adr-0034--retire-the-zero-c-invariant-and-the-dependency-ceiling).
+
+**Residue, cleared 2026-12-12.** ADR-0011 left vocabulary behind, the way
+ADR-0032 did. `artm-core::token` — `EpollToken`, `TokenKind` and the bit packing
+for an `epoll_data` word — survived this decision with no consumer anywhere in
+the workspace, 134 lines and five tests whose only callers were each other, and
+is now **deleted** along with `SlotMap::get_raw`, the decode path from a word
+nobody packs. The same sweep took the `epoll` framing out of `artm-core`'s
+module docs, which were explaining a mechanism the daemon does not have to a
+reader trying to reconstruct the daemon's design.
+[artm-core § epoll token packing](crates/artm-core/SPEC.md#epoll-token-packing--deleted-2026-12-12)
+records what the requirement was, and
+[artmd](crates/artmd/SPEC.md#the-event-loop) keeps the six-kind table as the
+description of what the daemon waits on. The lesson is ADR-0032's, twice over: a
+decision is not finished when the code that implements it lands, but when the
+vocabulary that only the old decision needed is gone.
 
 ### ADR-0034 — retire the zero-C invariant and the dependency ceiling
 
@@ -686,16 +821,26 @@ matters:
   separate crate because the isolation boundary must be reviewable on its own
   terms, not read out of the loop that happens to call it.
 
-**Status, measured on 2026-12-11.** Three of the five crates are real.
-`artm-shell` carries 133 tests (plus 8 behind its `tokio` feature and 8
-`#[ignore]`d real-bash tests), `artm-sandbox` 59 (plus 9 `#[ignore]`d real-bwrap
-tests), and `artm-worktree` 51 (7 of them shelling out to real `git`), and each
-has a `SPEC.md` and a `README.md` beside it. `artm-provider` and `artm-run` are
-still a single `//! placeholder` line each with their dependency sets declared,
-so the crate that was supposed to contain the pivot — the turn loop — is the one
-that does not exist yet. The split is therefore a claim about structure that
-three of the five crates have now earned and two have not, and saying which is
-which is the honest version.
+**Status, measured on 2026-12-12. All five crates are real**, and the two that
+were not are the ones worth naming, because this paragraph spent several commits
+saying they were "a single `//! placeholder` line each with their dependency
+sets declared" — the crate that was supposed to contain the pivot being the one
+that did not exist. It exists. Measured with `scripts/test.sh`:
+
+| Crate | Tests | Also |
+|---|---|---|
+| `artm-provider` | 161 | plus 2 `#[ignore]`d |
+| `artm-shell` | 141 | includes the 8 behind its `tokio` feature; plus 9 `#[ignore]`d real-bash tests |
+| `artm-run` | 101 | plus 3 `#[ignore]`d |
+| `artm-sandbox` | 59 | plus 9 `#[ignore]`d real-bwrap tests |
+| `artm-worktree` | 51 | 7 of them shelling out to real `git` |
+
+Each has a `SPEC.md` and a `README.md` beside it. The split is therefore no
+longer a claim about structure that some of the crates have earned and others
+have not: each of the five dependency signatures argued for above is now a
+signature of code that runs. What remains unearned is a layer further out — none
+of it has been exercised against a real provider, which is the one gap
+[README.md](README.md) still leads with.
 
 **Also from commit `3a0867a`, in support.** `artm-core` gained
 `Error::Subprocess { program, status, stderr }`, because artm shells out to `git`
@@ -703,6 +848,312 @@ and `bwrap` by design and folding those into `Error::Io` throws away the stderr
 that says what broke. `artm-pty`'s `PtySupervisor` gained three methods the shell
 harness needs — see the note on
 [ADR-0012](#does-adr-0012-still-hold) below.
+
+### ADR-0039 — how a run is isolated, and who applies what
+
+**Status: accepted. Consolidates three ADRs that should never have been three.**
+
+This was four numbered decisions — layered enforcement, the ephemeral root, the
+daemon's cgroup and probe, and the allocation rules — written in one pass on
+2026-12-12 and folded into one on the same day. Three of them were numbered
+0017, 0024 and 0025, and **0017 was a collision**: `artm-provider` already had
+one, cited from source, which the index wrongly listed as free. Consolidation
+resolved that by accident; the index now says so.
+They were four because they were drafted crate by crate, which is a fact about
+how they were written rather than about what they decide: **one subject, four
+numbers, and a reader who had to assemble the actual decision from four
+documents.** For a product whose
+[minimality rule](#cross-cutting-rules) is that the count of things artm must do
+is the thing most likely to kill it, four ADRs for one subject is the same
+failure in the documentation.
+
+Consolidated now rather than later for ADR-0022's reason: **this is the cheap
+moment, because nothing speaks it.** Not one of the four is implemented, and the
+only source citing them is the handful of modules written in the same pass.
+
+Three numbers are retired, not freed. 0017, 0024 and 0025 are struck through in
+the index and will not be reused, the same rule that keeps 0001–0003 and 0008
+permanently unassigned: a number that once meant something must not come to mean
+something else. So consolidation buys one live decision instead of four and
+costs three integers, which is the right way round.
+
+**Decision — four rules.** They decide which of artm's three processes owns a
+responsibility:
+
+1. **Enforcement goes where the privilege is dropped.**
+2. **Reclamation goes where survival is guaranteed.**
+3. **Detection goes where it happens once.**
+4. **Reporting goes where the human is looking.**
+
+**Why these are not preferences.** Each follows from a mechanism, which is what
+makes this an ADR rather than a style guide.
+
+*Enforcement.* `seccomp(2)` and `landlock_restrict_self(2)` act on the **calling
+thread and its future children**. No process can impose either on another. So a
+sandbox must be built by an ancestor of the thing it sandboxes, and `artmd`
+could not sandbox an agent on its behalf however convenient that would be. This
+is the same fact that keeps the daemon credential-free, arriving from the
+opposite direction: there, the daemon must not hold something; here, it
+*cannot*.
+
+*Reclamation.* A process cannot clean up after being `SIGKILL`ed. The daemon
+outlives every agent by design — that is
+[ADR-0010](crates/artmd/SPEC.md#scope) and the reason sessions survive client
+exit — so it is the only process whose teardown can be relied on. An agent that
+tears down its own run directory works right up until the case the teardown
+exists for.
+
+*Detection.* A host fact is stable for the life of the machine. Asking it per
+run is waste, and two runs disagreeing about the same host is a bug whose
+failure modes are all bad: a profile refused in one run and accepted in the
+next, with nothing in either record explaining the difference.
+
+*Reporting.* The daemon holds run state and serves clients; the client owns the
+screen. A refusal, a peak, or an `AwaitingInput` that reaches neither is a fact
+artm observed and threw away, which the
+[facts-not-guesses rule](#cross-cutting-rules) forbids as surely as inventing
+one.
+
+**Decision — four layers.** A command a model wrote is bounded by four
+mechanisms, each applied at the only layer that *can* apply it:
+
+| Mechanism | Bounds | Applied by | Cost |
+|---|---|---|---|
+| `bwrap` flags | namespaces, mounts, what paths exist | `artm-agent`, as argv | none; already done |
+| **seccomp BPF** | which syscalls exist | `artm-agent`, built with `seccompiler`, handed to `bwrap` on an fd | +1 lock package, measured |
+| **Landlock** | paths, TCP ports, who may be signalled | `artm-agent`, **to itself**, before its first spawn | +4 lock packages and a `syn` duplicate the gate flags |
+| **cgroup v2** | memory, pids, and the kill lever | **`artmd`**, one leaf per run | none |
+
+The placements are forced, not chosen. `seccomp(2)` and
+`landlock_restrict_self(2)` are *self*-applied, so they must be built by an
+ancestor of the thing they bound — rule 1. A cgroup is the opposite: an agent
+cannot be relied on to clean up after itself, so the leaf belongs to the process
+that outlives it — rule 2. **Nothing here is a preference about where code should
+live.**
+
+The per-mechanism detail lives with the crate that owns it: the seccomp filter's
+shape and the Landlock placement mechanics in
+[artm-sandbox](crates/artm-sandbox/SPEC.md#layered-enforcement), the cgroup
+files and the probe in [artmd](crates/artmd/SPEC.md#the-runs-cgroup-and-the-host-probe).
+Those are requirements of a decision, not decisions.
+
+**The stack, in application order.** Five layers, and the order is forced by
+the rules above rather than chosen — each layer is applied by the only process
+that can, at the only moment it can be:
+
+```
+artmd        probe host once -> publish capabilities
+             create cgroup leaf: memory.max, pids.max, oom.group=1
+             move agent in
+  artm-agent load config -> open socket -> read credential
+             restrict_self (Landlock: ro store, rw worktree+run_dir,
+                            net provider, scope signal)
+             build seccomp filters -> fds
+    bwrap    --unshare-user/ipc/uts --die-with-parent
+             --add-seccomp-fd (catastrophic: KILL)
+             --add-seccomp-fd (soft: EPERM)
+             --tmpfs / --size   --ro-bind <store>   --bind <worktree>
+      bash   one long-lived framed shell, state accumulating across turns
+artmd        on exit: read memory.peak -> report
+             cgroup.kill -> reclaim; retention sweep
+```
+
+Two lines in that diagram are the whole of this ADR. `move agent in` is before
+the agent spawns anything, because cgroup membership is inherited and a bound
+written after the descendants exist is the failure that looks like it worked.
+And `restrict_self` is after the credential, because Landlock is evaluated at
+`open` time — which is why holding a credential for the run's life stops being a
+preference and becomes a requirement.
+
+**What that allocates.**
+
+| Responsibility | Owner | By rule |
+|---|---|---|
+| Profile construction, rails evaluation | `artm-agent` | 1 |
+| seccomp filters; `--add-seccomp-fd` | `artm-agent` | 1 (forced) |
+| Landlock domain | `artm-agent`, to itself | 1 (forced) |
+| `bwrap` argv and spawn | `artm-agent` | 1 |
+| Credential, model client, conversation, turn loop | `artm-agent` | pre-existing; ADR-0030, ADR-0038 |
+| cgroup leaf: bounds, peaks, `cgroup.kill` | `artmd` | 2 |
+| Run-directory retention sweep | `artmd` | 2 |
+| Host capability probe | `artmd`, once, published | 3 |
+| Run state, roster, refusals, resource peaks | `artmd` → `artm` | 4 |
+| Terminal, input, compositing, selection | `artm` | — |
+
+**The line this draws, and it is sharper than "daemon-side things".** The daemon
+holds **host levers**; it never holds **policy about a model's command**. A
+cgroup is a lever: it bounds a process without knowing what the process is for.
+A seccomp filter is policy: it encodes what this particular command may do. The
+daemon may kill a run it knows nothing about, and may not decide what that run
+was allowed to attempt.
+
+**The agent never writes a cgroup file and never decides retention.** Stated
+flatly because it is the rule's sharpest edge and the one a convenient
+refactor would cross: an agent knows more about its own run than the daemon
+does, so letting it write its own limits or clean up its own directory will look
+like the obvious simplification right up to the first `SIGKILL`.
+
+**One existing placement does not survive this.** `worktree.pre_remove` runs
+inside `artm worktree rm` — a destructive decision, with rails, in the client.
+By rule 2 that is the wrong process: if the client dies between the hook and the
+removal, nothing resumes and nothing reports. It is left as an open decision in
+[artmd's spec](crates/artmd/SPEC.md#open-decisions) rather than changed here,
+because a hook that exists to *refuse* has a real argument for being near the
+person who typed the command — but the current placement was never argued, it is
+where the verb happened to be built, and that is worth saying out loud.
+
+#### Considered and deferred: the ephemeral root
+
+A run could get an **ephemeral root** — writes outside the worktree and the run
+directory landing in a discarded overlay (`bwrap --tmp-overlay`, whose upper
+layer is an invisible tmpfs) instead of being refused. This was ADR-0024. It is
+kept here as prose, with no number, because the argument is worth not
+reconstructing and the decision is worth not scheduling.
+
+**Why it lost its place.** The three layers above each close a hole that is open
+*now*: no run has a resource bound, no run can be told which syscalls it may
+make, and a sandboxed command can signal the user's other processes. This closes
+a narrower one — writes outside the worktree are already **refused** by the
+sandbox's rule 2 rather than absorbed, so an ephemeral root buys a better story
+about what a run leaves behind, not a new boundary. It is also the only candidate
+that widens artm's surface into a kernel subsystem with a local-root CVE history
+(overlayfs in a user namespace, CVE-2021-3493 and CVE-2023-0386, roughly
+5.11–6.2), and the only one whose precondition is another item on the list: a
+tmpfs is RAM, so an ephemeral root is *easier* to OOM than a host root until the
+cgroup bound exists. Last on all three counts.
+
+**What it would require, if it is ever taken up.** Two rails in
+`artm-sandbox`, in the shape the twelve existing ones use: an ephemeral root
+names exactly one persistent writable mount and it is the worktree, and every
+tmpfs in it carries a size. The unit is the **run**, never the command — a
+command-scoped root would destroy the shell state that accumulates across turns,
+which is the thing artm exists to preserve. Teardown is the kernel's when the
+namespace dies, which `cgroup.kill` makes reliable without the PID namespace
+[ADR-0016](crates/artm-sandbox/SPEC.md#adr-0016--share-the-pid-namespace-do-not-unshare-it-by-default)
+refuses.
+
+**And one claim it retired on the way through**, which survives the deferral
+because it is about another document: ADR-0009 said overlay mounts "need
+privileges". Unprivileged overlay in a user namespace landed in Linux 5.11 and
+`bwrap` exposed it in 0.11.0, so that sentence was wrong rather than cautious.
+[artm-worktree](crates/artm-worktree/SPEC.md#adr-0009--track-what-we-made-report-the-rest-redirect-dont-link)
+records the correction.
+
+**What this ADR does not decide.** Whether an agent may run with no daemon. That
+question now has teeth: under rule 3 the probe lives in the daemon, and under
+rule 2 so does the bound, so a daemonless agent is one that probes for itself and
+bounds nothing. Named in
+[artmd's open decisions](crates/artmd/SPEC.md#open-decisions).
+
+### ADR-0040 — a run is recoverable, and the transcript is what makes it so
+
+**Status: accepted. The writing half is implemented; the recovering half is
+not.** A real `artm-agent` run creates `conversation.jsonl` in its run
+directory before the first turn and appends every message as the turn happens
+— `artm_run::state::Run` holds the transcript, so there is no code path that
+grows the conversation and leaves the file behind. What no code does yet is
+read one back into a live run: that is the daemon's eager spawn, which is
+blocked on separating `spawn_harness`'s spawning half from its reporting half,
+and the `run.retain` sweep, whose predicate exists and has no caller. So the
+file is evidence today and recovery tomorrow, and the honesty rule below is
+what keeps the difference visible.
+
+**Decision.** An agent survives the daemon that spawned it and the machine it
+ran on. Its conversation is **appended to a file in the run directory as it
+grows**, and a daemon that starts with prior state re-spawns the agents it finds
+and hands each one its transcript back.
+
+**This reverses a stated stance, and the stance was right when it was made.**
+`artmd`'s `persist.rs` says, in words worth keeping:
+
+> A pty is a file descriptor and a child is a process. Neither survives the
+> process that owned them… **loading is deliberately not re-attachment.** A run
+> that was live when the daemon stopped comes back as `RunEvent::Orphaned`…
+> The alternative — presenting a run as `Working` when nothing is working on it
+> — would be artm asserting something it did not observe.
+
+Every clause of that is still true. What changed is not the reasoning but the
+**premise it was reasoning about**: when it was written, a run's entire state was
+the daemon's own turn loop plus a pty, and there was nothing on disk to resume
+*from*. [ADR-0038](crates/artm-agent/SPEC.md#adr-0038--the-harness-is-a-process-and-its-interface-is-a-chat)
+made an agent a process holding a conversation, and a conversation is data. So
+the choice stopped being "resume a pty or admit it is gone" and became "write
+the conversation down or lose it".
+
+**The honesty rule is not weakened, it is where the work is.** A re-spawned
+agent must not come back as `Working`, because nothing is working on it yet. It
+comes back as what artm actually observed: a transcript on disk, a process it
+started, and no turn in flight. `RunEvent::Orphaned` keeps its meaning for the
+case it was built for — a run with no transcript, or one whose transcript cannot
+be replayed — and recovery is a *second* answer rather than a replacement for
+the first.
+
+**Why the transcript is append-only on disk, which is not a format preference.**
+`artm-provider`'s `Conversation` is append-only *by construction*: no `remove`,
+no `truncate`, no `messages_mut`, because an edit to an earlier turn invalidates
+every signed thinking block after it and the API reports that as a 400 mid-run.
+A file that is appended to one record at a time is the same invariant expressed
+in a second medium, which means the persistence layer cannot violate the
+in-memory one even by accident. The crate also already did the hard part: a
+`Message`'s content is `Vec<serde_json::Value>` — opaque blocks, kept that way
+on purpose, because *"a thinking block carries a signature bound to this
+conversation, and a round trip through a typed enum that dropped an unknown
+field would invalidate it."* **Byte-faithful persistence was a free consequence
+of a decision taken for a different reason**, which is the second time in this
+document that has happened and is worth noticing both times.
+
+The format and its rails are
+[artm-provider's](crates/artm-provider/SPEC.md#the-transcript); the file's
+location, naming and lifetime are `artm-run`'s and `artm-agent`'s.
+
+**Why the run directory and not `state.json`.** Three reasons, in order:
+
+1. `STATE_VERSION` is 1 and a mismatch is **treated as corruption** — no
+   migrations, by a decision whose argument is that daemon state's whole value
+   is that it is recent. A transcript's value is the opposite: it is the thing
+   that must survive. Putting the two in one file means an upgrade that discards
+   conversations.
+2. [the deferred ephemeral root](SPEC.md#considered-and-deferred-the-ephemeral-root) already
+   designates the run directory as the surface that is *reclaimed on a policy
+   rather than discarded on a namespace exit*, and gives the reason: a run whose
+   evidence vanished cannot report honestly. A transcript is that evidence.
+3. One file per run means a corrupt transcript costs one agent, not every
+   session the daemon was holding.
+
+**Which makes `run.retain` the conversation's retention policy, and creates the
+one interaction to get right.**
+[the run's cgroup](crates/artmd/SPEC.md#the-runs-cgroup-and-the-host-probe)
+has the daemon sweep run directories on `run.retain`/`run.retain_count`.
+Reclamation and recovery are now **the same mechanism pointed in opposite
+directions**: the sweep must not reclaim a directory whose agent is live or
+intended to resume. The rule is that a run is swept only when it is terminal
+*and* past the horizon, and `Finished` is **not terminal** — answering a
+finished run puts it back to work
+([artm-core](crates/artm-core/SPEC.md#task-state)). A sweep that treated
+`Finished` as done would delete the transcript of the agent the human was about
+to answer, which is the worst available bug in this design and is named here so
+that it is a test rather than an incident.
+
+**Eager spawn makes restore a thundering herd, so it is bounded.** The interface
+in [ADR-0026](crates/artm/SPEC.md#adr-0026--two-keys-and-a-verb) fills each
+project's agent pane on open, so a daemon restoring *N* projects re-spawns *N*
+agents, each resolving a credential, each wanting a worktree, each wanting a
+cgroup leaf. Three requirements follow:
+
+- **Restore is rate-limited**, not a loop over the state file.
+- **A spawn that fails does not retry immediately**; a daemon that dies during
+  restore must not crash-loop through every project on the machine.
+- **One agent per project is re-spawned**, never the second and subsequent ones.
+  They were explicit acts and they come back as records, not processes. Eager is
+  a statement about the pane a project opens with, not about everything that was
+  ever in it.
+
+**What is deliberately still lost.** The pty, the shell's accumulated state, the
+cwd a command had reached, and anything the run wrote outside the worktree and
+the run directory — the ephemeral root took that by design. A recovered agent
+has its conversation and a *new* shell. That is a real discontinuity and the
+transcript should say where it happened, because an agent that believes it is
+still in `/tmp/build` is worse than one that knows it was restarted.
 
 ### Does ADR-0012 still hold?
 
@@ -752,14 +1203,62 @@ as written; extending it to say so explicitly is the pty pass's job.
 Per-component gaps live in each crate's `SPEC.md`, under *Open decisions*. These
 span the workspace:
 
-- **`artm-provider` and `artm-run` do not exist.** Each is a single
-  `//! placeholder` line with its dependency set declared, and neither has a
-  `SPEC.md` or a `README.md`. That is not a documentation gap so much as the
-  centre of the pivot not being built yet: `artm-provider` is the call that
-  returns a turn decision, `artm-run` is the loop that joins it to the shell,
-  the sandbox and the worktree, and until they exist **nothing has ever
-  dispatched a turn outside a test**. `artm-tests` carries a `README.md` and no
-  `SPEC.md`, which is a smaller instance of the same convention breach.
+- **One module exists that nothing calls, and it was three.** This entry said
+  three — `artm_provider::transcript`, `artm_run::transcript` and
+  `artmd::eager` — and argued they were ahead of a named consumer rather than
+  behind a retired one, unlike `artm-core::token`, which was deleted on
+  2026-12-12 for being 134 lines and five tests nothing referenced. The
+  argument was load-bearing and is now half discharged: the two transcript
+  modules have a consumer, because `artm_run::state::Run` holds a transcript
+  and appends on every push, and `artm-agent` creates one before the first
+  turn. `artmd::eager` (10 tests) still has none.
+
+  **What would make it the same as `token`: the wiring not landing.** The
+  blocker is unchanged and narrow — `spawn_harness` reports every failure to a
+  `ClientId`, and an eager spawn has no client whose request should fail, so
+  the spawning half needs separating from the reporting half. That separation
+  is the only thing between `eager` and a caller. If it is not made, `eager` is
+  dead vocabulary with good tests and the honest action is to delete it rather
+  than to keep it on the strength of an ADR. A test suite is not a consumer.
+
+  Two smaller things in the same shape, now that the transcript has a writer:
+  `artm_run::transcript::read` has no caller (nothing resumes from a
+  transcript) and `is_sweepable` has no caller (nothing sweeps). Both are
+  halves of modules that are otherwise used, which is a weaker version of this
+  problem rather than a new one.
+
+- **The isolation stack is one layer built and two specified.** Layered
+  enforcement, the ephemeral root and the run's cgroup were written in one pass
+  on 2026-12-12, consolidated into ADR-0039 the same day, and had no code. The
+  cgroup leaf has code now, which changes what is open here rather than closing
+  it: three decisions recorded together, by one reading of the kernel's
+  facilities and one measurement of one host, have still had no contact with a
+  second machine, and the two self-applied layers — seccomp and Landlock — have
+  no code at all. The part most likely to be wrong is the one that was cheapest
+  to write: the Landlock floor, which decides which users artm turns away.
+
+  **One claim in that list stopped being unproven and is worth naming
+  precisely.** The argument that `cgroup.kill` refunds ADR-0016's cost — kill by
+  membership, so no PID namespace is needed and no pid can be reused out from
+  under the kill — is now implemented and tested against this kernel, including
+  a child of a child inheriting membership through `exec`. What is still
+  untested is the case it exists for: no detached job has ever outlived a real
+  agent's shell and been killed by it, because no model has ever run a command
+  here. The mechanism is proven; the scenario is not.
+
+  The dependency arithmetic is unchanged and was the reliable part:
+  `seccompiler` was measured at +1 lock package and `landlock` at +4 with a
+  `syn` duplicate, by adding both and reverting.
+- **Nothing here has ever dispatched a turn against a real provider.** This
+  bullet used to say `artm-provider` and `artm-run` do not exist. They do —
+  151 and 90 tests, a `SPEC.md` and a `README.md` each — so the entry is not
+  marked green but rewritten down to the part of it that is still open, which is
+  the part that always mattered: every turn artm has run has been run against a
+  fake. The 23 `#[ignore]`d tests are where the real counterparties wait — a
+  real `bwrap`, a real interactive `bash`, a real `git`, and
+  `artm-provider/tests/live_api.rs`, whose two tests talk to the real API and
+  are gated behind a credential because they spend money. The test exists; the
+  key does not. See [README.md](README.md) gap 1.
 - **Duplicate lock versions: one, not five**, and the correction is the
   interesting part. This document said two, the gate found five by grepping
   `Cargo.lock`, and the gate was measuring the wrong thing. `Cargo.lock` is the
@@ -786,37 +1285,42 @@ span the workspace:
   *stops* being duplicated, so the list cannot outlive the problems it
   describes. That property is what distinguishes it from switching the gate off,
   which is the failure mode a gate whose failures are all unfixable invites.
-- **One markdown link is broken**, down from 19. All 18 of the others pointed
-  into the deleted `crates/artm-agent/` and are fixed. The survivor is
-  `crates/artm-shell/SPEC.md:14`, which links to `../artm-provider/SPEC.md` — a
-  file that does not exist because the crate does not exist. It is not a stale
-  link so much as the gap in the architecture showing up in the link graph, and
-  it turns green the day `artm-provider` is specified.
-  `python3 scripts/check-md-links.py` checks 221 relative links across 29 files,
-  109 of them anchored.
-- **`cargo clippy --workspace --all-targets` is not clean** — 40 warnings under
-  the workspace lint set, 20 of them `cast_lossless` in artm-core alone, and none
-  in artm-term, artm-config, artm-shell or artm-sandbox. Most of the rest are
-  mechanical, but `cast_possible_truncation` fires three times and those are the
-  ones the workspace lint set exists for.
-- **`cargo fmt --all --check` is not clean** — 766 diff sites across 67 files,
-  and no `rustfmt.toml`. See the Formatting row above: most of it is a missing
-  config file rather than drift, and fixing it touches every crate at once.
-- **`cargo doc` has two unresolved intra-doc links**:
-  `crates/artm-worktree/src/lib.rs:6` wants `worktree::Origin` rather than
-  `Origin`, and `crates/artm-shell/src/capture.rs:125` cites a `Self::feed` that
-  does not exist.
-- **artm-term's suite is unverified**, and the fix for the mechanism that killed
-  two sessions is unconfirmed. A human must run it once in a throwaway terminal.
-  This is the oldest unresolved defect in the project and the only one whose cost
-  of being wrong is somebody's session.
-- **Three documents outside this pass's scope still assert retired rules.** The
-  root `Cargo.toml` lint comment says "artm-term is allowed unsafe for the
-  panic-hook tty restore path", which commit `6502acb` undid;
-  `crates/artm-pty/SPEC.md` has a *The zero-C rule* section asserting the
-  invariant as live and refers to "the two crates that relax `unsafe_code`"; and
-  `crates/artm-term/SPEC.md` says the crate relaxes the lint. Each is owned
-  elsewhere.
+- **Four gate failures this section used to list are closed**, and they are
+  recorded here in one line rather than four green bullets, because an open
+  decision whose subject is gone should stop taking up room: the last broken
+  markdown link turned green when `artm-provider` grew the SPEC it pointed at;
+  clippy's 40 warnings and `cargo fmt`'s 766 diff sites were cleared by the
+  passes that finished the crates and added `rustfmt.toml`; and the two
+  unresolved intra-doc links were fixed in `artm-worktree/src/lib.rs` and
+  `artm-shell/src/capture.rs`. The *What CI must enforce* table above is the
+  live record, and it keeps what each row was failing with.
+- **artm-term's suite is verified, and the explanation is confirmed.** This was
+  the oldest unresolved defect in the project and the only one whose cost of
+  being wrong was somebody's session, so it is retracted in place rather than
+  deleted. `Compositor::diff`'s infinite allocation was the cause, confirmed by
+  experiment both ways under `systemd-run` with `MemorySwapMax=0`; the
+  `TtyGuard` raw-descriptor bug was real, was fixed, and was **not** the cause.
+  The suite runs in the gate under a memory cap and passes 90. What is left is a
+  general lesson rather than a defect: a cap, not a descriptor audit, is the
+  containment that matches an unbounded allocation.
+- **Source comments asserting retired rules were cleaned out on 2026-12-12.**
+  This bullet used to name three *documents* — the root `Cargo.toml` lint
+  comment, `artm-pty/SPEC.md`'s zero-C section, `artm-term/SPEC.md`'s
+  unsafe relaxation — and every one of those is now current. The pass that
+  closed them did not cover source comments, where the same claims had outlived
+  the same two ADRs: the zero-C claim in `artm-pty/src/lib.rs` and
+  `spawn.rs` and in `artm-worktree/src/worktree.rs` (ADR-0034), and the
+  "epoll thread" and "hand-rolled epoll loop" framing in `artm-core`'s
+  `error.rs` and `slotmap.rs` (ADR-0033). The one that mattered most was the
+  `pre_exec` SAFETY comment in `spawn.rs`, which argued the absent
+  `sigprocmask` reset from "`artmd` uses handlers that write to an eventfd" —
+  machinery ADR-0033 removed. **The conclusion held and the reason did not**,
+  which is the worse of the two failures for a SAFETY comment to have: a reader
+  checking whether the argument still applies would have checked it against the
+  wrong mechanism. It now names tokio's signal driver, and says what would have
+  to change for the absence to become a bug. The lesson for this bullet's
+  successor: a retired-rules sweep that covers only documents leaves the
+  assertions in the places a reader reaches for first.
 - **ADR-0001–0003 and ADR-0008 are cited by no code in the tree.** The numbering
   implies they were planned; their subjects are not recoverable from what
   exists, so they are **unassigned** rather than lost. Do not reuse the numbers.

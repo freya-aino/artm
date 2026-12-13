@@ -2,12 +2,23 @@
 
 Client/daemon wire protocol: messages, framing, codecs and the event envelope.
 
-**Current state: implemented, pinned, post-pivot — and still spoken by nobody.**
-Every type, codec and state machine the protocol needs exists and is tested,
-including golden byte-level tests. No daemon or client uses them yet — see
-[artmd](../artmd/SPEC.md) and [artm](../artm/SPEC.md). That is also what made
-this a cheap moment to delete the pre-pivot vocabulary: see
-[ADR-0022](SPEC.md#adr-0022--prune-the-pre-pivot-vocabulary-now-while-nothing-speaks-it).
+**Current state: implemented, pinned, post-pivot — and spoken over a real
+socket.** Every type, codec and state machine the protocol needs exists and is
+tested, including golden byte-level tests. It is also **in use**: `artmd` binds
+the socket and serves it, `artm` speaks it, and
+[`crates/artmd/tests/socket.rs`](../artmd/tests/socket.rs) drives the real
+client against the real daemon over a real unix socket in 14 tests — one of
+which types into a real bash through the real keymap and asserts the echo
+arrives as a delta.
+
+This line said "still spoken by nobody" and "no daemon or client uses them yet",
+and kept saying it after both ends were built. The claim was load-bearing once:
+it is the reason
+[ADR-0022](SPEC.md#adr-0022--prune-the-pre-pivot-vocabulary-now-while-nothing-speaks-it)
+could delete the pre-pivot vocabulary cheaply. **That window has closed**, which
+is the more useful thing for this paragraph to say now — `PROTO_MAJOR` is still
+0, so nothing is frozen, but a variant removed today breaks two programs rather
+than none.
 The protocol's rules and reasoning are in [SPEC.md](SPEC.md).
 
 ## What is here

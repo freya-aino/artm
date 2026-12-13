@@ -127,6 +127,73 @@ byte at a time. The multiplexer's view of a pane is where live bytes are, and a
   ioctl for device" is true and useless.
 - **The first message is the task** when the command line gave none: a run needs
   an objective, and this is how a chat that opens empty acquires one.
+- **The conversation is written down before the first turn.** This process
+  creates `conversation.jsonl` in the run directory and hands it to the `Run`,
+  which appends every message as it is pushed
+  ([ADR-0040](../../SPEC.md#adr-0040--a-run-is-recoverable-and-the-transcript-is-what-makes-it-so)).
+  It is this process's job because the pairing needs both halves at once — the
+  run directory and the conversation the run starts with — and this is the only
+  place that holds both. The header names the model the provider will actually
+  call, not the one the configuration named, so a transcript cannot claim a
+  model that was overridden.
+- **A transcript that cannot be written is a sentence, not a refusal.** The run
+  works; what it loses is the ability to come back after a restart. So the
+  failure is said in the chat once — at creation, or on the turn an append
+  first failed — and the task somebody just typed is not refused over it. The
+  rule it must not break is the honesty one: a run that stopped being
+  recoverable may not present as one that will come back.
+
+### The isolation sequence, which is ordered and not negotiable
+
+**Status: specified, not yet implemented.** This process applies the isolation
+that [layered enforcement](../artm-sandbox/SPEC.md#layered-enforcement)
+specifies, because it is the only process that **can**: `seccomp(2)` and
+`landlock_restrict_self(2)` act on the calling thread and its future children,
+so no daemon can impose either on an agent from outside. That is rule 1 of
+[ADR-0039](../../SPEC.md#adr-0039--how-a-run-is-isolated-and-who-applies-what), and it is
+mechanical rather than architectural taste.
+
+The order is load-bearing in both directions — too early refuses this process its
+own inputs, too late means a command has already run unconstrained:
+
+1. **Load the configuration.** Needs the config directories readable.
+2. **Open the daemon socket**, if there is a daemon. Needs the runtime directory.
+3. **Resolve the credential and hold it.** See below; this is the step with a
+   consequence.
+4. **Be placed in a cgroup leaf** by the daemon, if there is one
+   ([the run's cgroup](../artmd/SPEC.md#the-runs-cgroup-and-the-host-probe)).
+   Membership is inherited, so it must precede any spawn; a bound written after
+   the descendants exist is the failure that looks like it worked.
+5. **Restrict self with Landlock** — read-only on the toolchain store,
+   read-write on the worktree and the run directory, TCP connect limited to the
+   provider endpoint, signalling scoped to this domain.
+6. **Build the seccomp filters** and keep their descriptors for
+   `--add-seccomp-fd`.
+7. **Spawn `bwrap`**, and from there the framed bash.
+
+**Step 3 becomes a requirement rather than a preference.** Landlock is evaluated
+at `open` time and already-open descriptors keep working, so after step 5 this
+process cannot re-read a credential from disk. The credential is therefore
+resolved **once** and held for the run's life. That agrees with
+[ADR-0021](../artm-config/SPEC.md#adr-0021--a-credential-is-a-reference-never-a-value)
+rather than straining it — a credential is a reference, the reference is resolved
+here, and what is kept is the value with a redacted `Debug` — but it closes a
+door: a long run cannot pick up a rotated key without restarting. Worth stating
+because the alternative is discovering it as a bug six months after a key
+rotation policy arrives.
+
+**This also restricts this process, and that is intended.** The domain in step 5
+binds the agent itself, not only its children. An agent holds one model, one
+conversation, one worktree and one sandbox and has no business touching anything
+else — so a domain that would be too tight for the agent is a domain that is
+wrong for its commands too, which makes the restriction a check on the profile
+rather than a cost of it.
+
+**It is already true that everything fallible happens before the terminal is
+claimed**, and this sequence belongs on that side of the line: a Landlock floor
+the host cannot meet, or a `bwrap` that will not accept a filter descriptor, is
+a refusal on an ordinary terminal with a named cause — not an alternate screen
+that dies in itself.
 
 ### The hook points this process owns
 
@@ -190,3 +257,18 @@ made the worktree. The rules, in the order they matter:
 - **No per-turn streaming.** `artm-provider` assembles a whole response before
   returning it, so prose appears a turn at a time rather than a word at a time.
   Changing that is a provider decision, not an interface one.
+- **A held credential cannot be rotated mid-run**, which the isolation sequence
+  above makes structural rather than incidental. For a run measured in minutes
+  this is nothing; for the long runs artm is built to make possible it is a
+  question with no answer here. The shapes available: re-exec the agent on a
+  rotation signal, keep an already-open descriptor to the credential source
+  across the Landlock boundary, or declare rotation out of scope for a run's
+  lifetime. The third is honest and is probably right, but it should be written
+  down rather than defaulted into.
+- **Where the host facts come from when there is no daemon.** Steps 4 and 5 of
+  the isolation sequence assume a published capability set and a delegated
+  cgroup leaf. Run in a bare terminal — which this crate insists must work —
+  there is neither. See
+  [artmd's open decisions](../artmd/SPEC.md#open-decisions); the answer decides
+  whether a daemonless agent is as isolated as a herded one, and if not, whether
+  it says so.

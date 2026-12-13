@@ -1,15 +1,16 @@
 # artmd — specification
 
 **Status: to-be, and largely built.** This document states what the daemon must
-be; [README.md](README.md) states what it is, and names the three places they
-disagree — the event loop's shape, PTY readiness, and `catch_unwind`.
+be; [README.md](README.md) states what it is, and names the places they
+disagree — the event loop's shape, PTY readiness, `catch_unwind`, and now
+[the run's cgroup](#the-runs-cgroup-and-the-host-probe), which is
+specified here and unbuilt there.
 
-Everything below is already constrained by code that exists: the token kinds in
-[artm-core](../artm-core/SPEC.md#epoll-token-packing), the protocol in
+Everything below is already constrained by code that exists: the ids and slot
+maps in [artm-core](../artm-core/SPEC.md), the protocol in
 [artm-proto](../artm-proto/SPEC.md), the session model in
 [artm-session](../artm-session/SPEC.md), and `DaemonConfig` in
-[artm-config](../artm-config/SPEC.md). The daemon is the missing consumer of all
-four.
+[artm-config](../artm-config/SPEC.md). The daemon is the consumer of all four.
 
 ## Scope
 
@@ -30,15 +31,19 @@ agent work to a daemon restart would be worse than leaving an orphan process.
 > all mutable state and there is still no locking**, which was always the
 > substance of this section.
 >
-> What that costs, concretely: `EpollToken` and `TokenKind` in `artm-core` have
-> no consumer, and the stale-generation rule below is enforced by the slot maps
-> rather than by token decoding. The table is kept because it is still the right
+> What that costs, concretely: `EpollToken` and `TokenKind` in `artm-core` were
+> left with no consumer, and the stale-generation rule below is enforced by the
+> slot maps rather than by token decoding. Those two types have since been
+> **deleted** —
+> [artm-core § epoll token packing](../artm-core/SPEC.md#epoll-token-packing--deleted-2026-12-12)
+> records what they required — so the table below is the only description of the
+> six fd kinds left in the tree. It is kept because it is still the right
 > description of *what the daemon waits on*, and because the day a pane needs
 > sub-frame latency it is the design to come back to.
 
 **Single-threaded `epoll`.** One thread owns all mutable state; there is no
-locking and no async runtime. Six fd kinds, distinguished by the packed
-`EpollToken` and nothing else — no side table keyed by raw fd:
+locking and no async runtime. Six fd kinds, distinguished by a packed token and
+nothing else — no side table keyed by raw fd:
 
 | Kind | Readable means |
 |---|---|
@@ -339,6 +344,293 @@ What the daemon owes a removal:
   sessions do not: a pty is a descriptor and a worktree is a directory. The id
   counter is restored with them, because the id is what a removal request names.
 
+## The run's cgroup, and the host probe
+
+**Status: required by
+[ADR-0039](../../SPEC.md#adr-0039--how-a-run-is-isolated-and-who-applies-what).
+The leaf is implemented; the probe and the directory sweep are not** — this
+section states what the daemon must do; [README.md](README.md) states what it
+does. It was briefly ADR-0025; the decision that these belong here is ADR-0039's
+rules 2 and 3, and what follows is the obligation rather than the argument.
+
+Of the three responsibilities below, responsibility 1 landed in `cgroup.rs`: a
+leaf per run, the bounds written before anything is forked into it, the peaks
+read after, `cgroup.kill` to reclaim, and a sweep for what a dead daemon left
+behind. Responsibility 2 is read-only and private — the daemon asks which
+controllers its own subtree delegates and tells no agent anything.
+Responsibility 3 has no implementation at all.
+
+Three responsibilities that look like they belong to a run belong to the daemon
+instead:
+
+1. **One cgroup v2 leaf per run.** The daemon creates it, writes the bounds,
+   moves the agent into it, reads the peaks afterwards, and kills it to reclaim.
+2. **The host capability probe**, once at startup, published to agents.
+3. **Reclamation** of run directories, on the `run.retain` policy that the
+   schema already configures.
+
+**Why these, and why here.** Not by preference —
+[ADR-0039](../../SPEC.md#adr-0039--how-a-run-is-isolated-and-who-applies-what) gives the two
+rules that decide it. *Reclamation goes where survival is guaranteed*: an agent
+cannot clean up after being `SIGKILL`ed, and this daemon outlives every agent by
+design, which is the whole reason it exists
+([ADR-0010](#scope)). *Detection goes where it happens once*: a host fact asked
+per run is waste, and two runs disagreeing about the same host is a bug with no
+good failure mode.
+
+This does **not** reopen [what this daemon no longer does](#what-this-daemon-no-longer-does).
+The daemon still holds no credential, no model client and no sandbox — and it
+holds no seccomp filter and no Landlock domain either, because
+[layered enforcement](../artm-sandbox/SPEC.md#layered-enforcement)
+shows those are self-applied and *cannot* be imposed from here. The line this
+ADR draws is sharper than "daemon-side things": **the daemon holds host levers,
+never policy about a model's command.** A cgroup is a lever. A filter is policy.
+
+### Where the leaves go, which cost a session to get right
+
+**Every leaf lives inside one directory artm created, and artm may touch
+nothing else.** The daemon resolves a *base* — its own cgroup when that
+delegates controllers, which is what a systemd user service with
+`Delegate=yes` gives it, otherwise the parent that does — and then creates
+`artm.<session>` in it. Leaves are children of that container, never siblings
+of what was already in the base, and `HostLeaves::owns` refuses every
+`cgroup.kill` and every `rmdir` for a path that is not one of those children.
+
+Three reasons, and the first was learned the expensive way:
+
+1. **A shell-launched daemon's base is the slice holding the user's own
+   applications.** On this development host it resolves to
+   `…/user@1000.service/app.slice`, which is where the terminal emulator's own
+   scope lives. On 2026-12-13 a daemon from this tree was started from a working
+   session, a harness was spawned into a leaf created directly in that slice,
+   and the session died. The cause was never established — the daemon's log
+   shows it receiving `SIGTERM` as its scope was torn down, which is as
+   consistent with the terminal dying first as with it dying because of
+   artm — and the response is not a better diagnosis. It is that a mechanism
+   whose worst failure is killing the user's login session may not be one path
+   bug away from doing so. Inside a container directory, the worst a path bug
+   can reach is a run.
+2. **Two daemons do not collide.** Run ids are minted per daemon, so `run:0`
+   served by one daemon is a different run from `run:0` served by another. The
+   container carries the session name, which is already the thing that makes two
+   daemons two daemons.
+3. **Reclamation has one place to look.** The sweep reads the container and
+   nothing else, so a cgroup that was in the base before artm arrived is never
+   even considered.
+
+**artm does not restructure a tree it shares.** Making the daemon's own cgroup
+usable would mean moving the daemon into a leaf and enabling controllers above
+it — the documented delegation recipe, and the kernel requires it, because a
+cgroup may have member processes *or* controllers enabled for its children and
+not both. Where the cgroup above is a session's slice, that would reorganise the
+tree the user's terminal is in, and artm refuses: it takes the base as it finds
+it, or it bounds nothing and says so. The one exception is a **cgroup namespace
+root**, which only exists inside a container and which nothing else is sharing;
+there the daemon does move itself into `artm.supervisor` first, which is what
+lets artm bound its runs when it is itself containerised.
+
+### What is written, and why `memory.oom.group` is the interesting one
+
+Measured on the development host: the user's cgroup subtree is delegated with
+`cpu io memory pids`, and an unprivileged leaf was created and removed with no
+root and no `systemd-run`. So this needs no privilege artm does not have and no
+dependency at all — it is `write` to `/sys/fs/cgroup`, which `std::fs` already
+does. That measurement is now a test
+(`a_leaf_is_created_bounded_read_and_removed_on_a_real_kernel`), which runs in
+a container and nowhere else.
+
+| File | Written | Why |
+|---|---|---|
+| `memory.max`, `memory.swap.max` | per run | the bound the deferred ephemeral root's rule 14(../../SPEC.md#considered-and-deferred-the-ephemeral-root) is a precondition for |
+| `pids.max` | per run | a fork bomb is a model-written command's cheapest accident |
+| `cpu.max` | per run | optional; a runaway build should not take the machine |
+| `memory.oom.group = 1` | per run | **see below** |
+
+`memory.oom.group` makes the kernel kill the cgroup **as a unit** when it hits
+the limit, rather than picking one process. That turns an OOM from "some of the
+run died and the rest is now reporting on a world that changed under it" into
+one unambiguous event. It is this project's recorded lesson expressed as a
+kernel setting: `AGENT.md` concluded that a process can be killed for what it
+allocates, not only for what it writes, and the reason that incident was hard to
+diagnose is that the kill left no coherent account of itself. A run that dies
+whole produces a fact; a run that dies in part produces a guess, and
+[`Confidence`](../artm-core/SPEC.md#task-state) says artm does not trade in
+those.
+
+### What is read: two new facts in the `Certain` class
+
+`memory.peak` and `pids.peak` after the run exits. These are observed
+out-of-band kernel counters, which puts them in the same evidence class as an
+exit status — not the command's opinion of itself. They belong on the run record
+and in whatever the roster shows about a finished run.
+
+They are on the run record (`RunRecord::peak_memory`, `peak_pids`) and in the
+log, and **not on the wire**: a client is told nothing about them yet, because
+an additive field rides a negotiated feature bit and no bit has been designed
+for this. Read at the moment the agent's *process* is gone rather than when the
+run reaches a terminal state, because `Finished` is not terminal — a run whose
+leaf was reclaimed when it finished would come back, on being answered, to a
+bound that no longer exists.
+
+Note for whoever implements the reporting: `memory.current` is **not** the same
+question. It includes reclaimable page cache and is a poor measure of pressure.
+`memory.peak` is the one worth keeping.
+
+### `cgroup.kill` resolves an interaction two ADRs could not
+
+[ADR-0016](../artm-sandbox/SPEC.md#adr-0016--share-the-pid-namespace-do-not-unshare-it-by-default)
+shares the PID namespace, because out-of-band supervision needs host pids.
+[the deferred ephemeral root](../../SPEC.md#considered-and-deferred-the-ephemeral-root) wants the
+kernel to reclaim an ephemeral root when the namespace dies. Those two meet
+badly: a **detached job** can outlive the run's shell and pin the mount open,
+and `--die-with-parent` covers the parent exiting rather than a child surviving.
+
+`cgroup.kill` kills every member of the leaf **by membership rather than by
+pid**. So it is immune to the thing ADR-0016 gave up (no PID namespace needed)
+and to the thing pids are bad at (reuse — the hazard
+[artm-core](../artm-core/SPEC.md#the-slot-map)'s generations exist for, in a
+place where artm does not control the numbering). The daemon therefore gets
+container-grade teardown **while ADR-0016 stands unchanged**, which is the rare
+case where a decision's cost is refunded by a mechanism neither ADR knew about.
+
+`cgroup.freeze` is in the same leaf and is not claimed here. Pausing an agent
+rather than killing it is a plausible roster action and a product decision, so it
+is named in *Open decisions* rather than specified.
+
+### Ordering, and the one thing that cannot be done late
+
+**How membership is actually joined, which is the one place this could be
+written wrong and look right.** The daemon does not write the child's pid into
+`cgroup.procs` after `Command::spawn` returns: between `exec` and that write is
+a window in which the agent can fork, and its descendants would then be outside
+the bound. Instead the daemon hands the leaf's path to `artm_pty::PtyConfig`,
+which opens `cgroup.procs` **before** the fork and writes `0` — cgroup v2's word
+for *the writing process* — from inside the `pre_exec` closure, at a moment when
+the writing process has no descendants at all. The ordering below is therefore
+enforced by the mechanism rather than by the daemon remembering it.
+
+Membership is inherited, so the leaf must contain the agent **before the agent
+spawns anything**:
+
+> create the leaf → write the bounds → move the agent in → the agent restricts
+> itself ([layered enforcement](../artm-sandbox/SPEC.md#layered-enforcement))
+> → the agent spawns `bwrap`
+
+Move it later and the already-running descendants are outside the bound, which
+is the failure mode that looks like it worked. This interleaves with the agent's
+startup sequence and neither owns the whole of it;
+[artm-agent](../artm-agent/SPEC.md) does.
+
+### Recovery, and the one way this sweep can destroy something
+
+[ADR-0040](../../SPEC.md#adr-0040--a-run-is-recoverable-and-the-transcript-is-what-makes-it-so)
+makes a run recoverable, which puts reclamation and recovery on **the same
+mechanism pointed in opposite directions**. The sweep below deletes run
+directories; a run directory now holds the transcript that is the only thing a
+re-spawned agent can be rebuilt from.
+
+So the rule: **a run directory is swept only when the run is terminal *and*
+past the horizon.** `Finished` is **not terminal** — answering a finished run
+puts it back to work, which
+[artm-core](../artm-core/SPEC.md#task-state) states and this daemon's own
+`RunTable` relies on. A sweep that treated `Finished` as done would delete the
+transcript of the agent the human was about to answer. That is the worst
+available failure in this design and it is one `matches!` away at all times.
+
+**The predicate is already written, so the sweep does not get to re-derive it.**
+`artm_run::is_sweepable(state, age_ms, retain_ms)` is the whole rule as a pure
+function, with `terminal_for_retention` beside it enumerating all eight states
+explicitly rather than matching a few and defaulting the rest. Its tests include
+`a_finished_run_is_never_sweepable_because_answering_it_resumes_it`. This
+section used to end "named here so that it is a test rather than an incident";
+it is a test now, and the sweep's job is to call it rather than to agree with
+it.
+
+Restore is also **bounded**, because the interface fills every project's agent
+pane: *N* projects restored means *N* agents re-spawned, each resolving a
+credential and each wanting a cgroup leaf. All three bounds are **implemented**
+in `eager.rs` as a pure function of counters and a clock — one agent per
+project, at most `MAX_CONCURRENT_EAGER` in flight, and a doubling per-project
+backoff from 2s to 5m on a spawn that fails. What is **not** wired is the caller:
+nothing asks `EagerPolicy::admit` yet, because that means spawning a harness
+from a path with no client to report to, which is the next paragraph's problem.
+
+`Admitted` is a value that must be handed back rather than a `bool`, so the
+in-flight count is only correct if every admission is resolved exactly once —
+the type is what makes forgetting to report an outcome a compile-time shape
+rather than a slow leak of spawn slots.
+
+**An eager spawn must not fail the thing that triggered it.** `spawn_harness` is
+client-driven: it gates on `HARNESS_SPAWN` negotiation and reports every failure
+to a `ClientId`. An eager spawn has no client whose request should fail — a
+project must open whether or not its agent does, for the same reason a dangling
+`defaults.harness` is a warning rather than a refusal to load. So the wiring
+needs the spawning half of `spawn_harness` separated from its reporting half,
+with eager failures becoming an event and a log line instead of an error on
+somebody's `CreateSession`. A multiplexer that will not multiplex because an
+agent is misconfigured has chosen the wrong thing to protect.
+
+And the honesty rule does not bend: a re-spawned agent is **not** `Working`,
+because nothing is working on it yet. `RunEvent::Orphaned` keeps its meaning for
+a run with no replayable transcript; recovery is a second answer, not a
+replacement for the first.
+
+### Reclamation, which is currently a configured policy with no implementation
+
+`run.retain` (14 days) and `run.retain_count` exist in the schema. Measured on
+2026-12-12: nothing sweeps them, and the only `remove_dir_all` of a run
+directory in the tree is a `#[cfg(test)]` guard. So every run leaves a scratch
+`$HOME` behind, keyed on a pid, and pids recycle — and, since
+[ADR-0040](../../SPEC.md#adr-0040--a-run-is-recoverable-and-the-transcript-is-what-makes-it-so)
+landed its writing half, a conversation too.
+
+**The cgroup half of this is done and it sets the pattern.** A leaf is
+reclaimed when its run's process ends, and a sweep at startup removes the leaves
+a dead daemon left behind. Two rules came out of writing it that the directory
+sweep should inherit: a sweep **never kills** — it removes only what is already
+empty, so a mistake in the live-run list cannot cost an agent — and it touches
+only what carries artm's own prefix, because a delegated subtree holds other
+people's cgroups too.
+
+The sweep belongs on the frame tick's deadline set, where
+[the one `timerfd`](#the-frame-tick) already drives `shell.turn_deadline` and
+`run.stalled_after` and where this document already lists "`run.retain` sweeps".
+Two obligations that are easy to get wrong:
+
+- **A run directory is reclaimed, not discarded.** It is the export surface
+  a deferred ephemeral root would rely on for post-mortem evidence, so the policy is retention with a
+  horizon, never deletion at run end.
+- **Reclaim the cgroup leaf too.** An empty leaf is cheap but not free, and a
+  daemon that accumulates thousands of them has turned a reclamation mechanism
+  into a leak.
+
+### The probe, and what it costs to publish
+
+The daemon probes the four facts
+[artm-sandbox names](../artm-sandbox/SPEC.md#probing-and-degrading-honestly) —
+`--add-seccomp-fd` acceptance, Landlock ABI, unprivileged overlay, cgroup
+delegation — and publishes them. On the wire that is additive, so by
+[artm-proto's rule](../artm-proto/SPEC.md#feature-negotiation) it rides a
+negotiated feature bit; `PROTO_MAJOR` is still 0, which is the cheap window for
+getting its shape right.
+
+There is a precedent and it is honest about itself: [the free provider
+probe](#the-one-thing-that-still-reaches-a-provider) is a wart because it asks
+an environment question from the wrong process. This probe is the same *shape*
+with the opposite justification — the daemon is the right process to ask a
+**host** question, because every agent it spawns runs on that host, and because
+asking once is what makes two runs agree.
+
+### Blocking I/O, named rather than discovered
+
+These are small synchronous `std::fs` writes on the current-thread runtime, the
+same trade [ADR-0033](../../SPEC.md#adr-0033--tokios-current-thread-scheduler-with-a-localset)
+makes explicit and `persist::save` already takes. They are bounded — a handful
+of files per run, not a function of how much the daemon holds — which is more
+than can be said for the state file. The retention sweep is **not** bounded that
+way: it walks a directory whose size grows with history, so it belongs on a
+blocking thread like the hooks, not inline on the tick.
+
 ## Hooks run off the daemon's thread
 
 Three of `artm-config`'s six hook points are this daemon's: `daemon.post_start`,
@@ -422,14 +714,14 @@ Writes are atomic (write-then-rename). A corrupt state file must degrade to
 
 | Needed | Status |
 |---|---|
-| Event-loop token packing | [artm-core](../artm-core/README.md) — done |
+| Ids, geometry, task state, slot maps | [artm-core](../artm-core/README.md) — done; the event-loop token packing this row used to name was [deleted with its mechanism](../artm-core/SPEC.md#epoll-token-packing--deleted-2026-12-12) |
 | Session, window, pane, layout | [artm-session](../artm-session/README.md) — done |
 | Terminal emulation and deltas | [artm-grid](../artm-grid/README.md) — done |
 | Pty spawning and supervision | [artm-pty](../artm-pty/README.md) — done |
 | Wire protocol and framing | [artm-proto](../artm-proto/README.md) — done |
 | Worktree lifecycle and removal rails | [artm-worktree](../artm-worktree/README.md) — done, including the real `git` backend |
 | The bash turn harness | [artm-shell](../artm-shell/README.md) — done, core and async driver both |
-| Sandbox profile, rails and argv | [artm-sandbox](../artm-sandbox/README.md) — done; no caller |
+| Sandbox profile, rails and argv | [artm-sandbox](../artm-sandbox/README.md) — done, and called by `artm-agent` and `artm-run`'s `lifecycle`, though **not by this daemon**, which holds no sandbox |
 | The model call | `artm-provider` — done |
 | The turn loop | `artm-agent` — a process of its own, not this daemon's |
 | Configuration and trust | [artm-config](../artm-config/README.md) — done |
@@ -437,35 +729,78 @@ Writes are atomic (write-then-rename). A corrupt state file must degrade to
 
 ## Open decisions
 
-- **Signal handling is no longer a decision, and the invariant behind it is
-  gone.** This entry argued for dropping `signal-hook` in favour of a `rustix`
-  `signalfd`, on the grounds that it was the sole reason `libc` was in artm's
-  dependency graph. It is not: `tokio` pulls `signal-hook-registry` regardless,
-  and the TLS stack pulls `libc` by a second route, so the zero-C invariant was
-  spent rather than defended —
-  [ADR-0034](../../SPEC.md#adr-0034--retire-the-zero-c-invariant-and-the-dependency-ceiling)
-  supersedes the ADR-0015 this entry pointed at. What is actually open here is
-  narrower: this crate now runs tokio's current-thread scheduler with a
-  `LocalSet`
-  ([ADR-0033](../../SPEC.md#adr-0033--tokios-current-thread-scheduler-with-a-localset)),
-  so the question is which of tokio's signal facilities the loop uses, not
-  whether to avoid one.
-- **Where the hook executor lives.** This spec places it here, because hooks
-  fire on daemon-side events and must not block the event loop. The alternative
-  — a helper process — buys isolation at the cost of a second binary to ship and
-  a protocol to define. Still unresolved, and still for the same reason: no hook
-  point is implemented. `artm-run`'s `HookExecutor` exists and the daemon does
-  not call it, so the decision has not had to be made.
-- **Which of tokio's signal facilities.** Decided: `tokio::signal::unix::signal`
-  for `SIGTERM`, `SIGINT` and `SIGHUP`, awaited as three branches of the loop's
-  `select!`. No `signalfd`, no handler, and nothing to be async-signal-safe
-  about, which was the whole point of the entry this replaces.
+- **Where the hook executor lives. Decided by use:** here, in-process, which is
+  what this spec argued for — hooks fire on daemon-side events and must not
+  block the event loop. The alternative, a helper process, would have bought
+  isolation at the cost of a second binary and a protocol. This entry said the
+  decision "has not had to be made" because nothing called the executor; the
+  daemon calls it now (`hooks.rs`), firing `session.post_create`,
+  `daemon.post_start` and `worktree.post_create` on blocking threads, which is
+  the concession the no-blocking rule extracts in exchange. What is unresolved
+  is only whether a hook that must *refuse* something can be served that way:
+  `worktree.pre_remove` is the one such point and it runs in `artm worktree rm`,
+  not here.
+- **Signal handling. Decided:** `tokio::signal::unix::signal` for `SIGTERM`,
+  `SIGINT` and `SIGHUP`, awaited as three branches of the loop's `select!`. No
+  `signalfd`, no handler, and nothing to be async-signal-safe about. This
+  replaces two superseded entries, and the one they argued over is worth keeping
+  in one sentence: the case for a `rustix` `signalfd` was that `signal-hook` was
+  the sole reason `libc` was in the graph, which was never true — `tokio` pulls
+  `signal-hook-registry` regardless and the TLS stack pulls `libc` by a second
+  route, so the zero-C invariant was spent rather than defended
+  ([ADR-0034](../../SPEC.md#adr-0034--retire-the-zero-c-invariant-and-the-dependency-ceiling)).
+  One consequence reaches the project's only `unsafe` block: the `pre_exec`
+  SAFETY comment in `artm-pty` argues that the absent `sigprocmask` reset is
+  safe because nothing blocks signals, and it is this choice that has to keep
+  being true for that to hold.
 - **Scrollback has no wire path.** Not a daemon decision but it surfaces here:
   `ScrollTarget` asks for rows above the viewport and `Grid::snapshot` is
   clamped to the viewport by design, so the daemon refuses a scroll and names
   what is missing. Whoever adds the explicit scrollback request decides its
   shape — a new message behind a feature bit is the obvious candidate, since
   growing `Snapshot` would change the bytes of a message that already exists.
+- **How a project's cwd is tracked.** A project is labelled by the folder its
+  session's shell is in, published through `ListSessionPaths`, and
+  [ADR-0026](../artm/SPEC.md#adr-0026--two-keys-and-a-verb) wants that label to
+  follow a `cd` the user types. Two mechanisms, and the decision is which cost
+  to pay. A **precmd hook** in the user's own `$SHELL` is precise and means artm
+  writing into zsh, fish or bash startup — this daemon owns an rc file for the
+  *framed* bash and nothing for an interactive shell, and injecting into one is
+  the kind of act `artm trust` exists to make deliberate. **Polling
+  `/proc/<pid>/cwd`** on the frame tick is a `readlink` per attached session per
+  tick, needs no shell-specific code, works for any `$SHELL`, and is one tick
+  late. The second looks right — artm stays out of the user's shell
+  configuration, which matters more here than the precision — but it is a
+  syscall per session per tick on the loop that serves every client, so it wants
+  measuring before it is specified rather than after.
+- **Can an agent run with no daemon to ask?**
+  [the run's cgroup](#the-runs-cgroup-and-the-host-probe) has the
+  daemon probe host capabilities once and publish them, and `artm-sandbox` keeps
+  its own `probe` as the implementation. Whether an agent may be launched
+  *without* a daemon — and so must fall back to probing for itself, and must
+  bound itself with no delegated cgroup leaf — decides whether that fallback is
+  a supported configuration or dead code. It also decides whether the resource
+  bounds are a guarantee or a best effort, which is not a detail:
+  rule 14 of
+  [the deferred ephemeral root](../../SPEC.md#considered-and-deferred-the-ephemeral-root) makes a
+  memory bound a *precondition* for the ephemeral root, and a precondition that
+  only sometimes holds is not one.
+- **`cgroup.freeze`: a roster action or nothing.** The leaf the daemon creates can
+  freeze a run without killing it, which would let a user pause an agent that is
+  spending money or thrashing a disk and resume it. That is a product decision
+  about what the roster offers, not a daemon mechanism question, and it also
+  needs an answer for what a frozen run's `TaskState` is — `Stalled` is a
+  statement about the model, not about artm having pressed pause, so this
+  probably wants a state of its own and that is a wire change.
+- **Where `worktree.pre_remove` runs.** It runs inside `artm worktree rm` — a
+  destructive decision, with rails, executing in the client, which is the least
+  durable of the three processes. If the client dies between the hook and the
+  removal, nothing resumes and nothing reports. By
+  [ADR-0039](../../SPEC.md#adr-0039--how-a-run-is-isolated-and-who-applies-what)'s second
+  rule that belongs here, with the client asking for it; the counter-argument is
+  that a hook which exists to *refuse* a removal wants to be near the person who
+  typed the command. Not decided. Noted because the current placement was never
+  argued — it is where the verb happened to be built.
 - **Reload granularity.** Decided as the conservative reading: a reload rebuilds
   the whole configuration atomically, and `daemon.socket` changing is reported
   in the `ConfigReloaded` event as requiring a restart rather than applied.

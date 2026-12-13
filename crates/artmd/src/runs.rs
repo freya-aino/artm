@@ -66,6 +66,16 @@ pub struct RunRecord {
     pub stop_reason: Option<String>,
     pub exit_code: Option<i32>,
     pub outcome: Option<OutcomeClass>,
+    /// `memory.peak` from the run's cgroup leaf, read after its process is
+    /// gone, and `pids.peak` beside it.
+    ///
+    /// Out-of-band kernel counters, which puts them in the same evidence class
+    /// as an exit status rather than in the class of things a command said
+    /// about itself — so they are `Certain` when present and absent when the
+    /// run had no leaf, never zero. `memory.current` is deliberately not read:
+    /// it counts reclaimable page cache and is a poor measure of pressure.
+    pub peak_memory: Option<u64>,
+    pub peak_pids: Option<u64>,
 }
 
 impl RunRecord {
@@ -266,6 +276,8 @@ mod tests {
             stop_reason: None,
             exit_code: None,
             outcome: None,
+            peak_memory: None,
+            peak_pids: None,
         });
         id
     }

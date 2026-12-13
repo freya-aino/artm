@@ -1,17 +1,21 @@
 //! Git worktrees.
 //!
 //! Mutations and reads both go through the `git` binary rather than a Rust git
-//! library. `libgit2` is out by the zero-C rule, and `gix` would roughly triple
-//! artm's dependency count to avoid a fork per status sample — a sample that is
-//! debounced to once every 15 seconds for a status bar. The CLI also honours user
-//! hooks, config, credential helpers, LFS and sparse-checkout for free, and
-//! `git worktree`'s registration and prune bookkeeping *is* the specification.
-//! See ADR-0006.
+//! library. `gix` would roughly triple artm's dependency count to avoid a fork
+//! per status sample — a sample that is debounced to once every 15 seconds for a
+//! status bar. The CLI also honours user hooks, config, credential helpers, LFS
+//! and sparse-checkout for free, and `git worktree`'s registration and prune
+//! bookkeeping *is* the specification. See ADR-0006, which also records the one
+//! argument it has lost: `libgit2` used to be ruled out "by the zero-C rule",
+//! and that invariant was retired with ADR-0034. None of the reasons above
+//! mentions C, which is why the decision stands without it.
 //!
 //! The removal safety rules in [`check_removable`] are the part that matters most
-//! here, so they are fully implemented and tested even though the git invocations
-//! are not yet wired up. They are pure functions of observed state, which is
-//! exactly what makes them testable.
+//! here. They are pure functions of observed state, which is exactly what makes
+//! them testable; they report *every* applicable refusal rather than the first;
+//! and there is no `--force` anywhere in this crate. The caller is what places
+//! the `worktree.pre_remove` hook between the decision and the deletion — see
+//! `artmd`'s `remove.rs` — so a hook that exists to save something still can.
 
 use std::path::{Path, PathBuf};
 

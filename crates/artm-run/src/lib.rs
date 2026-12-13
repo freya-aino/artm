@@ -88,6 +88,7 @@ pub mod lifecycle;
 pub mod limits;
 pub mod settings;
 pub mod state;
+pub mod transcript;
 pub mod turn;
 
 pub use credential::resolve as resolve_credential;
@@ -102,4 +103,5 @@ pub use lifecycle::{
 pub use limits::{LimitStop, Limits, Spent};
 pub use settings::{LeasePolicy, RunSettings, TurnPolicy};
 pub use state::{Run, ToolResult};
+pub use transcript::{RunTranscript, TRANSCRIPT_FILE, is_sweepable, transcript_path};
 pub use turn::{DispatchFuture, Shape, ShellSide, Step, TurnReport, drive, render_outcome, step};

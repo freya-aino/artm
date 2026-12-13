@@ -85,6 +85,8 @@ pub async fn drive<P: Provider, S: ShellSide>(
     updates: &mpsc::UnboundedSender<Update>,
 ) {
     let mut announced: Option<TaskState> = None;
+    // Whether the person has been told the transcript stopped being written.
+    let mut fault_told = false;
     for _ in 0..MAX_STEPS {
         // Waiting on a person: the one state where nothing is spent and the
         // loop blocks outright. A run that has finished is here too, because
@@ -170,6 +172,17 @@ pub async fn drive<P: Provider, S: ShellSide>(
         };
         for entry in entries_for(&step) {
             say(updates, Update::Entry(entry));
+        }
+        // A transcript that stopped being written is the one failure the loop
+        // can neither fix nor hide: the conversation is intact and the run will
+        // not come back after a restart. `Run` keeps the fault from the first
+        // failed append, so this is said once, on the turn it happened.
+        if !fault_told && let Some(fault) = run.transcript_fault() {
+            let text = format!(
+                "this run is no longer being written down, so it cannot be recovered: {fault}"
+            );
+            fault_told = true;
+            say(updates, Update::Entry(Entry::Note { text }));
         }
         say(updates, Update::Spent(provider.ledger().cost.nanodollars()));
         announce(updates, reporter, &mut announced, run.state(), question_of(&run));

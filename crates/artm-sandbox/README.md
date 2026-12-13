@@ -87,6 +87,24 @@ setsid timeout 180 cargo test -p artm-sandbox --test real_bwrap -- --ignored \
 
 ## Known gaps
 
+- **Two of the four isolation layers are specified and unbuilt, and both are
+  the self-applied ones.** What this crate contributes is `bwrap` flags:
+  namespaces, mounts, the allow-listed environment. The cgroup bound beside it
+  is built and lives in `artmd`, which is where it has to live — a process
+  cannot be relied on to clean up after itself. What is missing is everything
+  that acts on the calling thread, which is everything only `artm-agent` can
+  apply.
+
+  | Layer | Where | State |
+  |---|---|---|
+  | [the run's cgroup](../artmd/SPEC.md#the-runs-cgroup-and-the-host-probe) resource bound | `artmd` | **built** (2026-12-13) — no dependency, as measured |
+  | [seccomp denylist](SPEC.md#layered-enforcement) | `artm-agent` | **next** — `seccompiler`, +1 lock package, measured |
+  | [Landlock domain](SPEC.md#layered-enforcement) | `artm-agent` | after it — `landlock`, +4 and a `syn` duplicate the gate flags |
+  | [the deferred ephemeral root](SPEC.md#the-ephemeral-root-deferred) ephemeral root | here | **deferred** — see the ADR for why it lost its place |
+
+  Dependency cost was measured by adding both crates and reverting, not
+  estimated. The ordering is the workspace's
+  [minimality rule](../../SPEC.md#cross-cutting-rules).
 - **No sandbox has wrapped a real agent shell.** `artm-agent` detects the
   backend and `artm-run`'s `lifecycle` builds the profile, so the path is
   assembled rather than hypothetical; what has never happened is the turn that

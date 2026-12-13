@@ -29,6 +29,26 @@
 //! **`Finished` is resumable and `Failed` is not.** [`TaskState::is_terminal`]
 //! excludes `Finished` on purpose: answering a finished run puts it back to
 //! work, which is why `finish` is a decision and not an exit.
+//!
+//! ## Why the transcript is held here rather than written by the loop
+//!
+//! [ADR-0040] makes the conversation survive the process holding it, and the
+//! file is [`crate::transcript`]'s. What this module owns is the *coupling*: a
+//! `Run` holds an optional [`RunTranscript`] and every push to the conversation
+//! appends to it, in the same statement. The loop cannot forget to write a
+//! turn, because the loop is not what writes it — there is no code path that
+//! grows the conversation and leaves the file behind, which is the failure the
+//! alternative design has on every new call site.
+//!
+//! A failing append does **not** fail the run. The conversation in memory is
+//! intact, the turn was paid for and its thinking blocks are signed; throwing
+//! that away because a disk filled would turn a lost *capability* into a lost
+//! *run*. What a fault must not be is silent, so the transcript is dropped on
+//! the first error — one error, not one per turn — and the sentence is kept for
+//! [`Run::transcript_fault`], which is how a caller tells a person that this
+//! run stopped being recoverable and when.
+//!
+//! [ADR-0040]: ../../../SPEC.md
 
 use std::time::{Duration, Instant};
 
@@ -38,6 +58,7 @@ use artm_shell::{TurnIntent, TurnOutcome};
 
 use crate::limits::{LimitStop, Spent};
 use crate::settings::RunSettings;
+use crate::transcript::RunTranscript;
 
 /// One answer to one `tool_use` block.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -96,6 +117,15 @@ pub struct Run {
 
     /// `tool_use` ids from the last assistant turn that still need answering.
     pending: Vec<String>,
+
+    /// Where the conversation is written as it grows, if anywhere.
+    ///
+    /// `None` for a run nobody asked to persist — every test in this crate, and
+    /// any caller with no run directory — and `None` again after a write
+    /// failed, which is what `transcript_fault` then says.
+    transcript: Option<RunTranscript>,
+    /// Why this run stopped being recoverable, if it did.
+    transcript_fault: Option<String>,
 }
 
 impl Run {
@@ -119,7 +149,52 @@ impl Run {
             outcome: None,
             stop_reason: None,
             pending: Vec::new(),
+            transcript: None,
+            transcript_fault: None,
         }
+    }
+
+    /// Write this run's conversation to `transcript` from here on.
+    ///
+    /// `transcript` must already hold every message this run holds: that is
+    /// what [`RunTranscript::begin`] leaves behind for a fresh run and what
+    /// [`RunTranscript::resume`] opens for a recovered one. Nothing is written
+    /// now — the pairing is the constructor's job, and doing it again here
+    /// would duplicate the conversation a recovered run was restored from.
+    pub fn attach_transcript(&mut self, transcript: RunTranscript) {
+        tracing::debug!(run = %self.id, path = %transcript.path().display(), "transcript attached");
+        self.transcript = Some(transcript);
+        self.transcript_fault = None;
+    }
+
+    /// Why this run is no longer being written down, if it is not.
+    ///
+    /// `Some` only after a transcript that was attached failed a write. A run
+    /// that never had one is `None`, because nothing was lost: nobody asked.
+    #[must_use]
+    pub fn transcript_fault(&self) -> Option<&str> {
+        self.transcript_fault.as_deref()
+    }
+
+    /// Append the message just pushed, if this run is being written down.
+    ///
+    /// Called from every site that grows the conversation, immediately after
+    /// the push, so the two cannot drift. See the module doc for why a failure
+    /// here does not fail the run.
+    fn persist_last(&mut self) {
+        let Some(transcript) = self.transcript.as_mut() else { return };
+        let Some(message) = self.conversation.messages().last() else { return };
+        let fault = match transcript.append(message) {
+            Ok(()) => return,
+            Err(e) => format!("{}: {e}", transcript.path().display()),
+        };
+        tracing::error!(
+            run = %self.id,
+            %fault,
+            "the transcript could not be appended to; this run is no longer recoverable"
+        );
+        self.transcript = None;
+        self.transcript_fault = Some(fault);
     }
 
     #[must_use]
@@ -250,6 +325,7 @@ impl Run {
     /// to append what arrived.
     pub fn record_decision(&mut self, decision: &TurnDecision, now: Instant) {
         self.conversation.push_assistant(decision.reply.clone());
+        self.persist_last();
         self.pending = decision.tool_use_ids.clone();
         self.turns = self.turns.saturating_add(1);
         self.turn_started = Some(now);
@@ -359,6 +435,7 @@ impl Run {
             content.extend(Message::user_text(note).content);
         }
         self.conversation.push(Message { role: artm_provider::Role::User, content });
+        self.persist_last();
         self.pending.clear();
         self.turn_started = None;
         self.conversation.validate().map_err(artm_core::Error::Protocol)
@@ -400,6 +477,7 @@ impl Run {
             }
             self.conversation.push(Message { role: artm_provider::Role::User, content });
         }
+        self.persist_last();
         self.question = None;
         self.summary = None;
         self.outcome = None;
@@ -498,6 +576,8 @@ mod tests {
     use artm_shell::{Budget, TurnText};
     use serde_json::json;
 
+    use crate::transcript::{self, tests::Scratch};
+
     fn run() -> Run {
         run_with(RunSettings::default())
     }
@@ -546,6 +626,95 @@ mod tests {
 
     fn done(ids: &[&str]) -> TurnDecision {
         decision(Decision::Act(TurnIntent::Done { summary: "green".into() }), Vec::new(), ids)
+    }
+
+    // ---------------------------------------------------------- the transcript
+
+    /// The coupling [ADR-0040] asks for, as one assertion: everything the
+    /// conversation grew by is on disk, and nothing in the loop had to remember
+    /// to put it there.
+    ///
+    /// Every push site is exercised — the model's reply, the batched tool
+    /// results, and a person's answer — because the failure this prevents is a
+    /// *new* push site that forgets the file, and the test that would catch
+    /// that is one that covers all of them.
+    ///
+    /// [ADR-0040]: ../../../SPEC.md
+    #[test]
+    fn every_message_a_run_pushes_lands_in_its_transcript() {
+        let s = Scratch::new("run-writes");
+        let mut r = run();
+        let t = RunTranscript::begin(s.path(), artm_provider::Model::Opus55, r.conversation())
+            .expect("begin");
+        r.attach_transcript(t);
+
+        r.record_decision(&command(&["toolu_1"]), Instant::now());
+        r.finish_turn(&[ToolResult::ok("toolu_1", "tests pass")], None).expect("closed");
+        r.record_decision(&question(&["toolu_2"]), Instant::now());
+        r.answer("merge", Instant::now()).expect("a question is answerable");
+
+        let back = transcript::read(s.path()).expect("read").expect("a transcript exists");
+        assert_eq!(
+            back.conversation.messages(),
+            r.conversation().messages(),
+            "the file holds exactly the conversation, in order"
+        );
+        assert_eq!(back.conversation.system(), r.conversation().system());
+        assert!(!back.dropped_partial_tail);
+        assert!(r.transcript_fault().is_none(), "nothing went wrong, so nothing is reported");
+    }
+
+    /// The task message is written once: `begin` puts the conversation a run
+    /// starts with on disk, and attaching does not write it again.
+    #[test]
+    fn the_task_the_run_started_with_is_written_exactly_once() {
+        let s = Scratch::new("run-task-once");
+        let mut r = run();
+        let t = RunTranscript::begin(s.path(), artm_provider::Model::Opus55, r.conversation())
+            .expect("begin");
+        r.attach_transcript(t);
+
+        let back = transcript::read(s.path()).expect("read").expect("exists");
+        assert_eq!(back.conversation.len(), 1);
+        assert_eq!(back.conversation.messages(), r.conversation().messages());
+    }
+
+    /// A run with no transcript is the ordinary case for every other test in
+    /// this file, and it must stay silent: nothing was lost, because nobody
+    /// asked for anything to be kept.
+    #[test]
+    fn a_run_nobody_asked_to_persist_reports_no_fault() {
+        let mut r = run();
+        r.record_decision(&command(&["toolu_1"]), Instant::now());
+        r.finish_turn(&[ToolResult::ok("toolu_1", "ok")], None).expect("closed");
+        assert!(r.transcript_fault().is_none());
+    }
+
+    /// A disk that fills mid-run costs the run its recoverability and nothing
+    /// else. The conversation carries on, the fault is reported once, and the
+    /// transcript is dropped rather than retried every turn.
+    #[test]
+    fn a_failing_append_is_reported_once_and_does_not_fail_the_run() {
+        let Some(broken) = RunTranscript::to_dev_full() else {
+            // No /dev/full, so there is nothing here that can refuse a write.
+            return;
+        };
+        let mut r = run();
+        r.attach_transcript(broken);
+
+        r.record_decision(&command(&["toolu_1"]), Instant::now());
+        assert_eq!(r.state(), TaskState::Working, "the turn still happened");
+        let fault = r.transcript_fault().expect("a lost transcript is never silent").to_owned();
+        assert!(fault.contains("/dev/full"), "the fault names the file: {fault}");
+
+        r.finish_turn(&[ToolResult::ok("toolu_1", "ok")], None)
+            .expect("the run carries on without a transcript");
+        assert_eq!(r.conversation().len(), 3, "the conversation in memory is intact");
+        assert_eq!(
+            r.transcript_fault(),
+            Some(fault.as_str()),
+            "one fault, from the first failure, not one per turn"
+        );
     }
 
     /// The claim of the whole product, as one test.

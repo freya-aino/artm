@@ -230,6 +230,80 @@ service?**
 > workspace, and an unfinished path returns `Error::Unsupported` naming what is
 > missing.
 
+## The transcript
+
+**Status: implemented and in use; the format and its rails live here, the file
+does not.** `artm-run` puts it in a run directory and `artm-run`'s `Run`
+appends to it on every push, so a real agent's conversation goes through this
+reader and writer. Nothing restores from one yet — that is `artmd`'s eager
+spawn — which is why the rails this module has for a torn tail, a torn middle
+and an unknown version are tested here rather than proven in anger.
+
+[ADR-0040](../../SPEC.md#adr-0040--a-run-is-recoverable-and-the-transcript-is-what-makes-it-so)
+requires a conversation to survive the process holding it. This crate owns the
+**format**, because it owns the reason the format has to be what it is. It does
+**not** own the file: no paths, no `fs`, no clock. A reader and a writer over
+`io::Write` and `io::BufRead`, the way `artm-shell` keeps its decision logic
+synchronous over byte slices and leaves the driver thin — tested with no
+filesystem at all, for the same reason.
+
+**One JSON object per line, appended.** The in-memory `Conversation` is
+append-only by construction: no `remove`, no `truncate`, no `messages_mut`. A
+file that is appended to one record at a time is **the same invariant in a
+second medium**, so the persistence layer cannot violate the in-memory one even
+by accident. A format that rewrote the file each turn could; that is the whole
+argument, and it is an argument about invariants rather than about I/O cost.
+
+**Blocks stay opaque, and this is where that pays off twice.** A `Message`'s
+content is `Vec<serde_json::Value>` because *"a thinking block carries a
+signature bound to this conversation, and a round trip through a typed enum that
+dropped an unknown field would invalidate it."* That decision was taken so a
+turn could be **replayed to the API** unchanged. It makes a turn **writable to
+disk** unchanged for free. A transcript is therefore byte-faithful without this
+section asking for anything the crate was not already doing — and the rule it
+inherits is strict: a record is written as it arrived and read as it was
+written, and nothing in this crate may normalise, reorder or re-serialise a
+block on the way through.
+
+**The first line is a header, and it is not a message.** It carries the format
+version, the model, and the `SystemPrompt`'s two parts. The system prompt is not
+a message and must not be stored as one: `Conversation::new` puts the human's
+task first and *"the first message must be a user message"*, so a system prompt
+written into the message stream would deserialise into a conversation the API
+rejects.
+
+**Rails on the read path**, in the order they matter — a transcript is read
+after a crash, so every one of these is a case that will happen:
+
+1. **A trailing partial line is dropped, not an error.** The last append may
+   have been interrupted mid-write. One lost turn is recoverable; refusing to
+   load the run is not.
+2. **A partial line anywhere else is an error.** A truncated record in the
+   middle means the file was damaged rather than interrupted, and continuing
+   would silently skip a turn — which for a signed block is worse than stopping.
+3. **The restored conversation is validated before use.** `validate()` already
+   exists and already checks the two properties the API cares about: it ends on
+   a user message, and no two adjacent messages share a role. A transcript that
+   fails it is a transcript that cannot be sent, and the caller is told that
+   rather than discovering it as a 400 mid-turn.
+4. **A header version this build does not know is a refusal**, naming what it
+   found and what it understands — the same stance `schema_version` takes in
+   [artm-config](../artm-config/SPEC.md), and for the same reason: a
+   conversation half-understood is worse than one honestly unreadable.
+5. **A restored conversation is reconstructed through an explicit constructor**,
+   not a derived `Deserialize` on `Conversation`. A blanket `Deserialize` would
+   be a back door around append-only — it can build any shape, including a
+   truncated one — and the type's whole design is that no such path exists. The
+   constructor says what it is doing in its name and validates on the way in.
+
+**What the transcript records that the messages do not.** A recovered agent has
+its conversation and a **new shell**: the pty, the shell's accumulated state and
+the cwd a command had reached are gone by the ephemeral root's design, if it is ever taken up. The restart is
+therefore a fact about the run, and it belongs in the transcript rather than
+only in a log — an agent that believes it is still in the directory it `cd`ed to
+three turns ago is worse than one that knows it was restarted. How that is said
+to the model is `artm-run`'s to decide; that it must be said is this section's.
+
 ## The retry rails
 
 `classify` is a **pure function** of the failure, the attempt number and a seed

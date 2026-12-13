@@ -42,9 +42,18 @@ Nothing else in this crate may be `unsafe`. `undocumented_unsafe_blocks` is
 
 ## Exit is an fd, not a signal
 
-Every child gets a `pidfd`, which becomes readable when it exits. The daemon
-registers it with `epoll` like any other descriptor
-([`TokenKind::Exit`](../artm-core/SPEC.md#epoll-token-packing)).
+Every child gets a `pidfd`, which becomes readable when it exits, and this
+crate hands it out through `exit_fd` so a caller can register it for read
+readiness like any other descriptor. `artm-shell`'s driver does exactly that —
+an `AsyncFd` per backgrounded job — and `artmd` does not: it reaps on the frame
+tick, for the same reason it drains ptys there, which
+[artmd's README](../artmd/README.md) argues for and bounds. So the `pidfd` is
+the mechanism this crate provides and one of its two consumers currently uses.
+
+The hand-written loop that used to decode a packed `TokenKind::Exit` for this is
+gone with
+[ADR-0033](../../SPEC.md#adr-0033--tokios-current-thread-scheduler-with-a-localset),
+and the decision below never depended on how the fd was registered.
 
 The consequence is the point: **artm installs no `SIGCHLD` handler and inherits
 none of the async-signal-safety problems that come with one.** A reaper that
@@ -63,16 +72,31 @@ hang the loop.
 
 ## What `pre_exec` must do
 
-Three things, in order, between fork and exec:
+Between fork and exec, in order:
 
-1. **Create a new session** (`setsid`), so the child is a session leader.
-2. **Attach the pty as the controlling terminal**, so job control, `/dev/tty`
+1. **Join the cgroup leaf**, when the caller named one. Only the write: the
+   descriptor is opened before the fork, because opening a path here would mean
+   building a `CString`, and nothing in this closure may allocate.
+2. **Create a new session** (`setsid`), so the child is a session leader.
+3. **Attach the pty as the controlling terminal**, so job control, `/dev/tty`
    and `SIGWINCH` work for the child and everything it spawns.
-3. **Reset signal dispositions** inherited from the daemon, so a child does not
+4. **Reset signal dispositions** inherited from the daemon, so a child does not
    start life ignoring signals artm later sends it.
 
 A child that is not a session leader with the pty as its controlling terminal is
 a bug, not a degraded mode: interactive agent CLIs depend on it.
+
+**Why the cgroup write is here and not in the caller.** Membership is
+inherited, so a bound written after the child has forked does not cover what it
+already started — the failure that looks like it worked. A parent writing the
+child's pid into `cgroup.procs` after `spawn` returns leaves exactly that
+window open. `0` is cgroup v2's word for *the writing process*, so no pid has to
+be formatted in a closure that cannot allocate. Who decides what the leaf
+contains is [artmd](../artmd/SPEC.md#the-runs-cgroup-and-the-host-probe)'s;
+what this crate owes is the ordering, and a leaf that cannot be opened is a
+**failed spawn** rather than a child that quietly starts unbounded — the daemon
+is the only thing that can decide what an unbounded run costs, and it cannot
+decide it once the child is running.
 
 ## Handles and recycling
 

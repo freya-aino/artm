@@ -29,11 +29,24 @@ the user can read.
 a `TurnReport`, so a caller can say what the turn did rather than only where the
 run got to. That is what a chat window renders.
 
+## The conversation is written down
+
+A `Run` can hold a `RunTranscript`, and then every message it pushes is
+appended to `conversation.jsonl` in the run directory as the turn happens —
+the model's reply, the batched tool results, a person's answer. `artm-agent`
+creates it before the first turn, so a real run leaves its conversation on
+disk; a run whose transcript fails a write keeps working, drops the transcript,
+and says so once, because the thing lost is recoverability rather than the run
+([ADR-0040](../../SPEC.md#adr-0040--a-run-is-recoverable-and-the-transcript-is-what-makes-it-so),
+and [SPEC.md](SPEC.md#the-transcript-and-what-a-failed-write-costs) for the
+argument). **Reading one back into a live run is not wired up**: see
+[What has never run](#what-has-never-run).
+
 ## What is here
 
 | Module | What it owns | Tests |
 |---|---|---|
-| `state` | `Run`: the state machine, the conversation, the tool-result accounting | 18 |
+| `state` | `Run`: the state machine, the conversation, the transcript it appends to, the tool-result accounting | 22 |
 | `hooks` | The executor artm-config says this crate owes | 15 |
 | `floor` | `FloorQueue`: turn slots, fairness, the shared provider gate ([ADR-0027](SPEC.md#adr-0027--the-floor-is-an-admission-queue-and-fairness-is-round-robin)) | 14 |
 | `settings` | Configuration in, components out; `provider.effort` and the timeout conflict ([ADR-0029](SPEC.md#adr-0029--a-total-request-deadline-becomes-an-inactivity-deadline)) | 14 |
@@ -42,8 +55,9 @@ run got to. That is what a chat window renders.
 | `lifecycle` | Worktree → profile → sandbox → framed shell, and the teardown rails | 7 |
 | `turn` | The loop, `TurnReport`, and the `ShellSide` seam that makes it testable | 6 |
 | `driver` | `ShellSide` over artm-shell's async driver (feature `tokio`) | — |
+| `transcript` | The conversation's **file**: where it lives, append, recovery, and the `run.retain` sweep predicate ([ADR-0040](../../SPEC.md#adr-0040--a-run-is-recoverable-and-the-transcript-is-what-makes-it-so)) | 11 |
 
-90 tests pass with no network and no fork. Three more are `#[ignore]`d with a
+105 tests pass with no network and no fork. Three more are `#[ignore]`d with a
 reason — they spawn a process, and nothing in this crate's default run forks.
 
 ## What has never run
@@ -61,6 +75,18 @@ reason — they spawn a process, and nothing in this crate's default run forks.
   seam for it exists (`ShellSide`), and the loop's own tests use a stub shell
   instead. This crate's lib doc claimed that test existed for several passes; it
   did not, and the claim is gone.
+- **A recovered run.** The transcript is written and reads back — a run's
+  conversation round-trips through the file byte-identically, signed thinking
+  blocks included, and `transcript::read` has the rails for a torn tail, a torn
+  middle and a version from the future. What nothing does is take a `Restored`
+  and resume an agent from it: that is the daemon's eager-spawn path
+  (`artmd::eager`), which is still blocked on separating `spawn_harness`'s
+  spawning half from its reporting half. So what exists today is evidence after
+  the fact, not recovery.
+- **The `run.retain` sweep.** `is_sweepable` is the predicate the sweep needs
+  and no sweep calls it. The trap it exists for — `Finished` is answerable, so
+  reclaiming it would delete the conversation a person was about to continue —
+  is a test here rather than an incident there.
 - **The floor queue in anger.** `FloorQueue` is complete and tested, and nothing
   calls it: one `artm-agent` process is one run, so the thing that would own a
   floor is a multiplexer-wide scheduler nobody has needed yet. It is kept rather
@@ -72,8 +98,11 @@ reason — they spawn a process, and nothing in this crate's default run forks.
   `artm-agent` for the `run.*` points and `worktree.post_create`, `artmd` for
   `session.post_create` and `daemon.post_start` — but every test of it that
   would fork is `#[ignore]`d, so no user's own hook has run on a real machine.
-  `worktree.pre_remove` has no caller at all, because nothing removes a
-  worktree.
+  `worktree.pre_remove` has one too: `artm worktree rm` fires it between the
+  decision and the deletion. This bullet said it had "no caller at all, because
+  nothing removes a worktree", and both halves had stopped being true —
+  `artm-config`'s `UNREACHED_HOOK_POINTS` is empty, which is the authority on
+  the question.
 
 ## Rough edges
 
@@ -97,7 +126,8 @@ reason — they spawn a process, and nothing in this crate's default run forks.
 ## Testing it
 
 ```sh
-scripts/test.sh artm-run                 # 90, no network, no fork
+scripts/test.sh artm-run                 # 105, no network, no fork
+scripts/test-in-container.sh artm-run    # the same, in a container
 cargo test -p artm-run -- --ignored      # the three that spawn a process
 cargo test -p artm-run --features tokio  # plus the async driver
 ```

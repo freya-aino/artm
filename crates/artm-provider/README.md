@@ -2,8 +2,11 @@
 
 Model providers behind one trait, and the structured turn decision they return.
 
-**Current state: the decision is complete, the loop that uses it is not — but
-one request can now be made on purpose.** `probe` asks
+**Current state: the decision is complete, the loop that uses it exists, and no
+turn has ever left the machine.** This line said "the loop that uses it is not"
+complete; `artm-run` carries a turn loop with 90 tests and `artm-agent` drives
+it, so what is actually missing is narrower and sharper — **a credential**.
+One request can be made on purpose, though: `probe` asks
 `/v1/messages/count_tokens` whether a credential, an endpoint and a model id
 work, which is the question `artm provider check --probe` puts to a daemon. It
 is free, unmetered and unstreamed, so it is the one call this crate can make
@@ -12,9 +15,14 @@ because the four failures send a user to four different places.
 Everything that decides something — the request body, the SSE state machine, the
 response interpretation, the retry rails, the cost ledger — is implemented and
 tested with no network anywhere. One backend exists (Anthropic, over `reqwest`),
-plus a replay harness that drives the same code from a recorded fixture. Nothing
-calls any of it, because `artm-run` is still empty. The design and the decision
-records are in [SPEC.md](SPEC.md).
+plus a replay harness that drives the same code from a recorded fixture, and a
+transcript format so a conversation outlives the process holding it
+([ADR-0040](../../SPEC.md#adr-0040--a-run-is-recoverable-and-the-transcript-is-what-makes-it-so)),
+which `artm-run` now writes through on every turn of a real run.
+This paragraph used to end "nothing calls any of it, because `artm-run` is still
+empty"; `artm-run` carries 90 tests and a turn loop, so what is true now is
+narrower — **no call has left this machine**, because there is no credential on
+it. The design and the decision records are in [SPEC.md](SPEC.md).
 
 ## What is here
 
@@ -31,10 +39,11 @@ records are in [SPEC.md](SPEC.md).
 | `provider` | `Provider`, `TurnPrompt`, `TurnFuture` | 1 |
 | `probe` | `probe_body`, `classify`, `ProbeOutcome` — one free request that proves a configuration | 10 |
 | `replay` | `ReplayProvider`, `Recording` | 9 |
+| `transcript` | `Header`, `Writer`, `read`, `Restored`, `TranscriptError` — the on-disk conversation | 10 |
 | `tests/replay.rs` | A five-turn recorded run, end to end | 11 |
 | `tests/live_api.rs` | The real API — **ignored** | 2 ignored |
 
-151 tests, all passing. 2 ignored, both deliberately.
+161 tests, all passing. 2 ignored, both deliberately.
 
 ## The shape the run loop builds against
 

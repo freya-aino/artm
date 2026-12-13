@@ -15,7 +15,7 @@ called `ask_user`; when it says a command failed, it is because artm read the
 exit status out of band. There is no screen-scraping and no heuristic anywhere
 in the tree.
 
-Linux, Rust, 16 crates, 1,402 tests.
+Linux, Rust, 16 crates, 1,496 tests.
 
 > **Status: it runs, you can attach to it, and it has never called a model.**
 > `artmd` serves clients, owns PTYs and streams frames; `artm` talks to it; and
@@ -172,34 +172,41 @@ read-only and says so, while a pane with no run is yours. See
 
 ## How it is put together
 
-Fifteen crates. Counts are from a run of `scripts/test.sh` on 2026-12-11; none
+Sixteen crates. Counts are from a run of `scripts/test.sh` on 2026-12-12; none
 is a `grep -c '#[test]'`.
 
 | Crate | What it owns | Tests |
 |---|---|---|
-| [artm-core](crates/artm-core/README.md) | Ids, geometry, the task vocabulary, slot maps | 30 |
-| [artm-config](crates/artm-config/README.md) | Layered configuration, the trust gate, the keymap | 107 |
+| [artm-core](crates/artm-core/README.md) | Ids, geometry, the task vocabulary, slot maps | 25 |
+| [artm-config](crates/artm-config/README.md) | Layered configuration, the trust gate, the keymap | 118 |
 | [artm-grid](crates/artm-grid/README.md) | Terminal emulation, scrollback, grid deltas | 67 |
-| [artm-pty](crates/artm-pty/README.md) | Forking onto a PTY; child exit as a `pidfd` | 23 |
+| [artm-pty](crates/artm-pty/README.md) | Forking onto a PTY; child exit as a `pidfd`; the cgroup join | 24 |
 | [artm-proto](crates/artm-proto/README.md) | The wire protocol, framing, negotiation | 82 |
 | [artm-session](crates/artm-session/README.md) | Sessions, windows, panes, the layout tree | 46 |
 | [artm-worktree](crates/artm-worktree/README.md) | Worktree lifecycle and the removal rails | 51 |
 | [artm-shell](crates/artm-shell/README.md) | The framed bash: dispatch, capture, the lease | 141 |
 | [artm-sandbox](crates/artm-sandbox/README.md) | The bubblewrap profile, its rails and its argv | 59 |
 | [artm-term](crates/artm-term/README.md) | The local terminal: TTY, compositor, input, the clipboard | 90 |
-| [artm-provider](crates/artm-provider/README.md) | The model call, SSE, interpretation, cost, the probe | 151 |
-| [artm-run](crates/artm-run/README.md) | The turn loop, the floor queue, the ceilings | 90 |
+| [artm-provider](crates/artm-provider/README.md) | The model call, SSE, interpretation, cost, the probe, the transcript | 161 |
+| [artm-run](crates/artm-run/README.md) | The turn loop, the floor queue, the ceilings, the transcript it writes | 105 |
 | [artm-agent](crates/artm-agent/README.md) | The harness: one agent, one context, one chat | 41 |
-| [artm](crates/artm/README.md) | The client: CLI, protocol, the sidebar and the view, the attach loop, the selection | 305 |
-| [artmd](crates/artmd/README.md) | The daemon: sessions, panes, agents — and no turn loop of its own | 111 |
+| [artm](crates/artm/README.md) | The client: CLI, protocol, the sidebar and the view, the attach loop, the selection | 307 |
+| [artmd](crates/artmd/README.md) | The daemon: sessions, panes, agents, the run's cgroup — and no turn loop of its own | 174 |
 | [artm-tests](crates/artm-tests/README.md) | Cross-crate vocabulary tests | 5 |
 
-**1,398 tests pass and none fail**, with 23 more `#[ignore]`d because they fork
-a real `bash`, a real `bwrap`, or reach the real Anthropic API. The count went
-*down* by four when the daemon's turn loop was deleted: the tests that drove it
-were restated against the path reality uses — a harness reporting its own
-state — and three of them collapsed into one because the thing they
-distinguished no longer exists.
+**1,496 tests pass and none fail**, with 24 more `#[ignore]`d because they fork
+a real `bash`, a real `bwrap`, write into a real cgroup tree, or reach the real
+Anthropic API — measured on 2026-12-13 with
+[`scripts/test-in-container.sh`](scripts/test-in-container.sh), which runs every
+test binary in a container of its own. The count has
+gone *down* twice, which is the direction worth explaining. Four when the
+daemon's turn loop was deleted: the tests that drove it were restated against
+the path reality uses — a harness reporting its own state — and three of them
+collapsed into one because the thing they distinguished no longer exists. Five
+when `artm-core::token` was deleted: `EpollToken` was vocabulary for the
+hand-written `epoll` loop that ADR-0033 replaced, nothing in the workspace had
+referenced it since, and its five tests were the only thing still exercising
+it.
 
 Fourteen of `artmd`'s are **end to end over a real unix socket**, driving the
 real client against the real daemon: a handshake, a session, a shell forked
@@ -295,16 +302,22 @@ locking anywhere in `artmd`, and every crate below it owns its state behind
    `panic = "unwind"` so that per-client work can be wrapped in `catch_unwind`,
    and `artmd/SPEC.md` requires it. It is the one requirement there that was
    read and deliberately not done: resuming after a panic inside
-   `Daemon::handle` means resuming on a possibly half-updated `Registry`.
-6. **No hook has fired in anger, and one point has no caller at all.** Five of
-   the six points are wired: `artm-agent` runs `run.pre_start` and
-   `run.post_finish` inside the run's sandbox and `worktree.post_create` when it
-   made the worktree, and `artmd` runs `session.post_create`,
-   `daemon.post_start` and its own `worktree.post_create` on blocking threads.
-   `worktree.pre_remove` runs inside `artm worktree rm`, between the decision
-   and the deletion. What has never happened is a user's own hook running on a
-   real machine: the paths are tested without forking, and the two tests that
-   fork are `#[ignore]`d.
+   `Daemon::handle` means resuming on a possibly half-updated `Registry`. The
+   root manifest's comment stated the wrapping as a present fact until
+   2026-12-12, which made this the one gap in this list that the tree argued
+   against; the comment now says what the profile is for and that nothing uses
+   it yet.
+6. **No hook has fired in anger.** Every one of the six points is wired now:
+   `artm-agent` runs `run.pre_start` and `run.post_finish` inside the run's
+   sandbox and `worktree.post_create` when it made the worktree; `artmd` runs
+   `session.post_create`, `daemon.post_start` and its own
+   `worktree.post_create` on blocking threads; and `worktree.pre_remove` runs
+   inside `artm worktree rm`, between the decision and the deletion. This
+   entry's headline said "one point has no caller at all" over a body that
+   described all six as wired, which `artm-config`'s own
+   `UNREACHED_HOOK_POINTS` settles: it is **empty**. What has never happened is
+   a user's own hook running on a real machine — the paths are tested without
+   forking, and the two tests that fork are `#[ignore]`d.
 7. **No worktree is created for a *session*.** One is created for an agent —
    `SpawnHarness` makes it, or `artm-agent` makes its own — but
    `CreateSession`'s `branch` and `from_ref` are still refused, with a sentence
@@ -320,23 +333,85 @@ locking anywhere in `artmd`, and every crate below it owns its state behind
 9. **artm-term is not wired to the wire.** It declares `artm-proto` and uses
    nothing from it; the client mirrors and the daemon diffs. That is a question
    of which crate should own the job rather than a missing capability.
+10. **The isolation stack is two layers deep, and two more are specified.** A
+    sandboxed command is bounded by `bwrap`'s namespaces and mounts, and — since
+    2026-12-13 — by a cgroup v2 leaf the daemon creates per run: `pids.max`
+    against a fork bomb, `memory.oom.group` so an OOM kills the run as a unit
+    rather than picking one process, whatever `[run]` configures on top, and
+    `cgroup.kill` to reclaim by membership. What is still missing is both
+    *self-applied* layers: no seccomp filter, so a command may call any syscall
+    its uid allows, and no Landlock domain, so it may signal the user's other
+    processes
+    ([ADR-0016](crates/artm-sandbox/SPEC.md#adr-0016--share-the-pid-namespace-do-not-unshare-it-by-default)
+    accepted that knowingly).
+    [layered enforcement](crates/artm-sandbox/SPEC.md#layered-enforcement)
+    specifies those two and **neither has code**; they were ordered seccomp (+1
+    lock package) then Landlock (+4 and a gate argument), and that order still
+    holds. The hazard this project has already been bitten by — a process killed
+    for what it allocates — is now bounded for a *run*, and not for `artmd`
+    itself or for a plain pane, which are the user's own processes rather than a
+    model's.
+    [The deferred ephemeral root](SPEC.md#considered-and-deferred-the-ephemeral-root)
+    is still **deferred on purpose** — writes outside the worktree are already
+    refused rather than absorbed, so it buys a better story about what a run
+    leaves behind rather than a new boundary. What the memory bound bought it is
+    the precondition it was waiting for: a tmpfs is RAM.
+11. **`defaults.shell` was not trust-gated until 2026-12-12.** It is the
+    program a plain pane spawns, so a project's own `.artm/config.toml` could
+    choose what ran when you opened a pane in that project — running code by
+    being cloned, which is the one thing the trust gate exists to prevent. It
+    is gated now, alongside the new `defaults.harness`. Listed here rather than
+    only in the commit because a security gate that gains a key was wrong about
+    something, and this one was wrong on a key that reads like a preference and
+    is a program name.
+12. **A run directory is never reclaimed.** `run.retain` (14 days) and
+    `run.retain_count` are in the schema; nothing sweeps them, and the only
+    `remove_dir_all` of a run directory in the tree is a test guard. Every run
+    leaves a scratch `$HOME` behind, keyed on a pid, and pids recycle. This was
+    the smallest gap on this list, and it grew the day a run started writing
+    its conversation into that directory: the missing sweep is now the
+    retention policy for the transcript as well as for a scratch home, and the
+    predicate it must use is written and tested
+    (`artm_run::transcript::is_sweepable` — a `Finished` run is **not**
+    terminal, because answering one puts it back to work). A run's **cgroup
+    leaf** is reclaimed, which is the other half of the same policy and shows
+    what the directory sweep owes: never kill, never touch what artm did not
+    create, and run after the state file has been read rather than before.
+13. **No model's command has met a bound.** The cgroup leaf is created,
+    written, joined before `exec`, read and reclaimed, and every step is tested
+    against this kernel — but no run has been OOM-killed as a unit, nothing has
+    hit `pids.max`, and no `memory.peak` has come back from a real build,
+    because gap 1 means no model has ever run a command here. The mechanism is
+    proven and the scenario is not, which is the same sentence as gap 1 in a
+    different place.
+14. **A conversation is written down and never read back.** A real run appends
+    every message to `conversation.jsonl` in its run directory as the turn
+    happens, and the reader that restores one — torn tail dropped, torn middle
+    refused, unknown version refused — is implemented and tested. Nothing calls
+    it: resuming an agent from its transcript is the daemon's eager spawn, and
+    that is blocked on separating `spawn_harness`'s spawning half from its
+    reporting half
+    ([ADR-0040](SPEC.md#adr-0040--a-run-is-recoverable-and-the-transcript-is-what-makes-it-so)).
+    So the file is evidence of what a run did, and not yet a way to carry it
+    on.
 
 Smaller holes are in each crate's README, and two of those are worth reading in
 their own right rather than summarised:
 [artm-shell's *Limitations that are documented rather than asserted away*](crates/artm-shell/README.md#limitations-that-are-documented-rather-than-asserted-away)
 — where artm cannot see what happened — and
-[artm-sandbox's *Known gaps*](crates/artm-sandbox/README.md#known-gaps): no
-seccomp filter, no uid mapping.
+[artm-sandbox's *Known gaps*](crates/artm-sandbox/README.md#known-gaps): two
+isolation layers of four — and the two that are missing are the self-applied
+ones — plus no uid mapping.
 
 ## Gates
 
-CI is [`.github/workflows/ci.yml`](.github/workflows/ci.yml): six jobs over ten
-gates, no third-party actions beyond checkout and the toolchain, and every gate
-either a `cargo` invocation or a script in `scripts/` so that a contributor can
-run the identical check locally. All ten pass as of 2026-12-11; five of them
-landed red on purpose, and were fixed rather than softened — the project's
-position being that a gate introduced green is worth less than one that names a
-real defect on the day it lands.
+CI is [`.github/workflows/ci.yml`](.github/workflows/ci.yml): six jobs over
+eleven gates, no third-party actions beyond checkout and the toolchain, and
+every gate either a `cargo` invocation or a script in `scripts/` so that a
+contributor can run the identical check locally. All eleven pass as of
+2026-12-12; five of them landed red on purpose, and were fixed rather than
+softened — the project's position being that a gate introduced green is worth
+less than one that names a real defect on the day it lands.
 
 | Gate | State on 2026-12-11 |
 |---|---|

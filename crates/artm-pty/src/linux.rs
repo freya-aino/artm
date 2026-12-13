@@ -29,8 +29,9 @@ struct Kill {
 #[derive(Debug)]
 struct Entry {
     controller: OwnedFd,
-    /// `None` only if `pidfd_open` failed, in which case exit is detected by
-    /// polling `reap` on the frame tick instead of by an epoll wakeup.
+    /// `None` only if `pidfd_open` failed, in which case exit can only be
+    /// detected by polling `reap` — which is what `artmd` does on its frame
+    /// tick regardless, and what a caller watching this fd falls back to.
     pidfd: Option<OwnedFd>,
     child: Child,
     pid: i32,
@@ -325,6 +326,125 @@ mod tests {
             }
         }
         out
+    }
+
+    /// A cgroup v2 leaf of this test's own, removed when it goes out of scope.
+    ///
+    /// Built *below* whatever cgroup this process is in rather than beside it,
+    /// so it cannot collide with a leaf a running `artmd` owns — a test that
+    /// removed a live agent's cgroup would be a far worse bug than the one it
+    /// was checking for. `None` where the host delegates nothing, which is a
+    /// container or a cgroup v1 machine, and a skipped test rather than a
+    /// failed one.
+    struct TestLeaf {
+        subtree: std::path::PathBuf,
+        leaf: std::path::PathBuf,
+    }
+
+    impl TestLeaf {
+        fn new() -> Option<Self> {
+            let own = std::fs::read_to_string("/proc/self/cgroup")
+                .ok()?
+                .lines()
+                .find_map(|l| l.strip_prefix("0::").map(str::to_owned))?;
+            let dir = std::path::Path::new("/sys/fs/cgroup").join(own.trim_start_matches('/'));
+            // The parent is the one that delegates to its children: on a
+            // systemd user session this process's own scope delegates nothing
+            // and the slice above it delegates everything. In the container
+            // this test is meant to run in, `artmd` has already moved itself
+            // into a leaf of the namespace root, so the parent is that root.
+            let base = dir.parent()?.to_path_buf();
+            let delegated = std::fs::read_to_string(base.join("cgroup.subtree_control")).ok()?;
+            if !delegated.split_whitespace().any(|c| c == "pids") {
+                return None;
+            }
+            let subtree = base.join(format!("artm-pty-test-{}", std::process::id()));
+            std::fs::create_dir(&subtree).ok()?;
+            // A cgroup with no member processes may enable controllers for its
+            // children; one with members may not, which is why the test builds
+            // its own level rather than using `base` directly.
+            std::fs::write(subtree.join("cgroup.subtree_control"), b"+pids").ok()?;
+            let leaf = subtree.join("artm.run-test");
+            std::fs::create_dir(&leaf).ok()?;
+            Some(Self { subtree, leaf })
+        }
+    }
+
+    impl Drop for TestLeaf {
+        fn drop(&mut self) {
+            let _ = std::fs::write(self.leaf.join("cgroup.kill"), b"1");
+            // The kernel tears a killed cgroup down asynchronously, so the
+            // first `rmdir` can lose a race the test does not care about.
+            for _ in 0..50 {
+                if std::fs::remove_dir(&self.leaf).is_ok() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let _ = std::fs::remove_dir(&self.subtree);
+        }
+    }
+
+    /// The claim the whole cgroup mechanism rests on, and the only test that
+    /// can make it: a child is a member of the leaf **it never joined itself**,
+    /// because the `pre_exec` closure put it there before `execve`. Everything
+    /// the child goes on to spawn inherits that membership, which is why a
+    /// bound written here covers a build the model starts ten minutes later.
+    ///
+    /// A pid written from the parent after `spawn` returns would pass a weaker
+    /// version of this test and still be wrong: the window between `exec` and
+    /// the write is one in which a child's own children escape.
+    ///
+    /// **`#[ignore]`d, and run only through `crates/artmd/ci/cgroup-tests.sh`,
+    /// which runs it in a container.** It writes into the real cgroup tree, and
+    /// on a developer's machine that is the tree holding their terminal. The
+    /// test is careful — a nested subtree of its own, named after this process
+    /// — and care is not the standard this repository holds a test to when the
+    /// thing it touches is the session the suite was started from.
+    #[test]
+    #[ignore = "writes into the real cgroup tree; run crates/artmd/ci/cgroup-tests.sh"]
+    fn a_child_joins_the_cgroup_it_was_given_before_it_execs() {
+        let Some(leaf) = TestLeaf::new() else {
+            // No delegated subtree on this host: nothing to join.
+            return;
+        };
+        let mut sup = LinuxPtySupervisor::new();
+        let cfg = PtyConfig::new("/bin/sh", "/tmp", Size::new(80, 10))
+            .arg("-c")
+            // The shell's own cgroup, and a child of the shell's, so the test
+            // asserts inheritance rather than only membership.
+            .arg("cat /proc/self/cgroup; (cat /proc/self/cgroup)")
+            .cgroup(&leaf.leaf);
+        let h = sup.spawn(&cfg).expect("spawn with a cgroup");
+
+        let out = String::from_utf8_lossy(&drain(&mut sup, h, Duration::from_secs(5))).into_owned();
+        let name = leaf
+            .leaf
+            .file_name()
+            .and_then(std::ffi::OsStr::to_str)
+            .expect("the leaf has a name")
+            .to_owned();
+        assert_eq!(
+            out.matches(&name).count(),
+            2,
+            "the exec'd shell and its own child are both in {name}: {out:?}"
+        );
+        assert_eq!(wait_for_exit(&mut sup, h).code, Some(0));
+    }
+
+    /// A cgroup that does not exist is a spawn that fails, not a child that
+    /// starts unbounded. The daemon is the only thing that can decide what an
+    /// unbounded run costs, and it cannot decide it if the child is already
+    /// running.
+    #[test]
+    fn a_cgroup_that_cannot_be_opened_fails_the_spawn() {
+        let mut sup = LinuxPtySupervisor::new();
+        let cfg = PtyConfig::new("/bin/sh", "/tmp", Size::new(40, 10))
+            .arg("-c")
+            .arg("echo this must not run")
+            .cgroup("/sys/fs/cgroup/artm-no-such-leaf-exists");
+        let e = sup.spawn(&cfg).expect_err("no leaf, no child");
+        assert_eq!(sup.len(), 0, "and nothing was forked: {e}");
     }
 
     #[test]

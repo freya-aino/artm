@@ -69,6 +69,24 @@ pub const KILL_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
 /// degradation a dropped delta gets: the newest state, not a silent gap.
 pub const JOURNAL_CAPACITY: usize = 4096;
 
+/// What one pane's child is forked from.
+///
+/// A struct rather than eight arguments, which is the shape the compiler asked
+/// for the moment the cgroup leaf joined the list — and the better shape
+/// anyway: `cgroup: None` at a call site now says *this pane is not a run*
+/// rather than being the seventh `None` in a row.
+struct Spawn<'a> {
+    session: SessionId,
+    pane: PaneId,
+    size: Size,
+    cwd: &'a std::path::Path,
+    argv: &'a [std::ffi::OsString],
+    env: &'a [(String, String)],
+    /// The run's cgroup leaf, which a harness gets and a person's own shell
+    /// does not.
+    cgroup: Option<&'a std::path::Path>,
+}
+
 /// A client blocked in `artm wait`.
 #[derive(Debug, Clone)]
 struct Waiting {
@@ -97,6 +115,20 @@ pub struct Daemon {
     /// daemon does and therefore the one with a seam of its own. See
     /// [`crate::remove`].
     remover: Box<dyn crate::remove::Remover>,
+    /// The run's cgroup leaf: the host lever ADR-0039 puts in this daemon,
+    /// injected for the same reason the remover and the git backend are. See
+    /// [`crate::cgroup`].
+    cgroups: Box<dyn crate::cgroup::RunCgroups>,
+    /// Leaves to reclaim once their kill ladder has had its grace.
+    ///
+    /// `(run, not before this millisecond)`. Killing a session removes the
+    /// session record, so the panes in it are never drained again and
+    /// [`Self::close_cgroup`] never fires for them — their leaves would be left
+    /// for the next daemon's sweep, which is how a reclamation mechanism
+    /// becomes a leak. Waiting out [`KILL_GRACE`] rather than reclaiming at
+    /// once is the difference between an agent that gets its `SIGHUP` and one
+    /// that is `SIGKILL`ed by membership a moment after being asked politely.
+    cgroup_reclaim: Vec<(RunId, u64)>,
     /// Hook points reached and not yet run. See [`crate::hooks`].
     ///
     /// A queue rather than a call, because a hook is a subprocess with a
@@ -164,6 +196,12 @@ impl Daemon {
             // operation here that deletes something: a daemon that was never
             // given a remover removes nothing.
             remover: Box::new(crate::remove::RefusingRemover),
+            // Replaced by `with_cgroups` on a real host. The default bounds
+            // nothing, which is the right default for a mechanism whose
+            // failure mode is killing processes in somebody else's cgroup: a
+            // daemon that was never handed a subtree touches none.
+            cgroups: Box::new(crate::cgroup::NoLeaves::default()),
+            cgroup_reclaim: Vec::new(),
             pending_hooks: Vec::new(),
             git,
             epoch: 1,
@@ -608,6 +646,34 @@ impl Daemon {
         self
     }
 
+    /// Give this daemon a cgroup subtree to build run leaves in.
+    ///
+    /// Separate from `new` because discovering one reads `/proc` and
+    /// `/sys/fs/cgroup`, and [`Self::new`] does no I/O. `main` discovers it,
+    /// says in the log what it found, and hands it over; every test keeps
+    /// [`crate::cgroup::NoLeaves`].
+    #[must_use]
+    pub fn with_cgroups(mut self, cgroups: Box<dyn crate::cgroup::RunCgroups>) -> Self {
+        tracing::info!(cgroups = %cgroups.describe(), "run bounds");
+        self.cgroups = cgroups;
+        self
+    }
+
+    /// Remove run cgroups that belong to no run this daemon knows about.
+    ///
+    /// Called once at startup, after `restore`: a daemon that died without
+    /// reclaiming left leaves behind, and they are the one thing in this
+    /// mechanism that accumulates. Returns how many went, for the log.
+    pub fn sweep_cgroups(&mut self) -> usize {
+        // Every run that is not over, which after `restore` means every agent
+        // that might still be running. A run this daemon has concluded has no
+        // claim on a leaf — and the sweep refuses to remove an occupied one
+        // anyway, which is what makes passing a list assembled from a state
+        // file safe.
+        let live: Vec<RunId> = self.runs.iter().filter(|r| !r.is_over()).map(|r| r.id).collect();
+        self.cgroups.sweep(&live)
+    }
+
     // ---- worktrees ----
 
     /// Every worktree this daemon knows of, for `artm worktree ls`.
@@ -767,7 +833,18 @@ impl Daemon {
         cwd: &std::path::Path,
     ) -> Result<()> {
         let program = std::env::var_os("SHELL").unwrap_or_else(|| "/bin/sh".into());
-        self.spawn_program(session, pane, size, cwd, &[program], &[])
+        // No cgroup: a plain pane is the person's own shell, and a bound on it
+        // is a bound on them. The leaf is a run's, and the commands in it are a
+        // model's.
+        self.spawn_program(Spawn {
+            session,
+            pane,
+            size,
+            cwd,
+            argv: &[program],
+            env: &[],
+            cgroup: None,
+        })
     }
 
     /// Fork a program onto a pty for one pane.
@@ -776,15 +853,8 @@ impl Daemon {
     /// whatever the program is — a harness is told which session and which pane
     /// it is in exactly as a shell is, because the thing that reports an
     /// agent's state may be either.
-    fn spawn_program(
-        &mut self,
-        session: SessionId,
-        pane: PaneId,
-        size: Size,
-        cwd: &std::path::Path,
-        argv: &[std::ffi::OsString],
-        env: &[(String, String)],
-    ) -> Result<()> {
+    fn spawn_program(&mut self, s: Spawn<'_>) -> Result<()> {
+        let Spawn { session, pane, size, cwd, argv, env, cgroup } = s;
         let Some((program, rest)) = argv.split_first() else {
             return Err(artm_core::Error::Unsupported(
                 "a pane needs a program to run; this argv is empty".to_owned(),
@@ -811,6 +881,13 @@ impl Daemon {
         }
         for (k, v) in env {
             cfg = cfg.env_var(k.clone(), v.clone());
+        }
+        // The child joins the leaf itself, between `fork` and `exec`, because
+        // cgroup membership is inherited and a pid written from here after
+        // `spawn` returns is a race the kernel will not report. See
+        // `artm_pty::PtyConfig::cgroup`.
+        if let Some(dir) = cgroup {
+            cfg = cfg.cgroup(dir);
         }
         let handle = self.sup.spawn(&cfg)?;
         if let Some(s) = self.reg.get_mut(session)
@@ -935,6 +1012,11 @@ impl Daemon {
                 None,
                 OutcomeClass::UserAbort,
                 now_ms,
+            ));
+            // After the ladder, not now: see `cgroup_reclaim`.
+            self.cgroup_reclaim.push((
+                run,
+                now_ms.saturating_add(u64::try_from(KILL_GRACE.as_millis()).unwrap_or(u64::MAX)),
             ));
         }
         let detached: Vec<ClientId> = self.clients.attached_to(session).collect();
@@ -1425,9 +1507,53 @@ impl Daemon {
             session_cwd.clone()
         };
 
+        // The run's id, minted before the pane because the cgroup leaf is
+        // named after it and the leaf has to exist before anything is forked
+        // into it. The record itself is still made after the spawn, which is
+        // where it has an exit to record.
+        let run = self.runs.next_id();
+
+        // The leaf, before the pane, for the same reason the worktree is: it
+        // can fail for reasons outside artm, and a pane created first would
+        // have to be unwound.
+        //
+        // A failure here refuses the spawn **only** when the configuration
+        // asked for a bound of its own. artm's own floor — `memory.oom.group`
+        // and a `pids.max` ceiling — degrades to a warning, because a host
+        // that delegates no controller is a container or a v1 machine, and a
+        // multiplexer that refused to start agents there would be useless
+        // rather than safe. A number a person wrote in their configuration is
+        // a different thing: silently not applying it is the failure that
+        // looks like it worked.
+        let bounds = crate::cgroup::Bounds::from_config(&self.cfg.config.run);
+        let leaf = match self.cgroups.open(run, &bounds) {
+            Ok(dir) => Some(dir),
+            Err(unbounded) => {
+                if self.cfg.config.run.has_explicit_bounds() {
+                    return self.fail(
+                        client,
+                        ErrorCode::Refused,
+                        format!(
+                            "harness {harness:?} was not started because the resource bounds in \
+                             `[run]` cannot be applied on this host: {unbounded}. Unset \
+                             run.memory_max, run.memory_swap_max, run.pids_max and \
+                             run.cpu_percent to run agents unbounded here."
+                        ),
+                    );
+                }
+                tracing::warn!(
+                    run = %run,
+                    reason = %unbounded,
+                    "this run is not bounded by a cgroup"
+                );
+                None
+            }
+        };
+
         let limits = self.limits();
         let pane_cwd = cwd.clone();
         let Some(s) = self.reg.get_mut(session) else {
+            self.cgroups.reclaim(run);
             return self.fail(client, ErrorCode::NotFound, format!("no session {session}"));
         };
         // An ordinary pane with an extraordinary child: a harness writes real
@@ -1442,10 +1568,23 @@ impl Daemon {
             spec.command.iter().map(std::convert::Into::into).collect();
         let env: Vec<(String, String)> =
             spec.env.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
-        if let Err(e) = self.spawn_program(session, pane, size, &cwd, &argv, &env) {
+        let spawned = self.spawn_program(Spawn {
+            session,
+            pane,
+            size,
+            cwd: &cwd,
+            argv: &argv,
+            env: &env,
+            cgroup: leaf.as_deref(),
+        });
+        if let Err(e) = spawned {
             if let Some(s) = self.reg.get_mut(session) {
                 s.panes.remove(pane);
             }
+            // Nothing ever joined it, so it goes now rather than waiting for a
+            // sweep: a leaf per failed spawn is how a reclamation mechanism
+            // becomes a leak.
+            self.cgroups.reclaim(run);
             out.extend(self.fail(
                 client,
                 ErrorCode::Internal,
@@ -1457,7 +1596,6 @@ impl Daemon {
         // The run record now rather than on the harness's first report, so the
         // agent is in the inventory the moment it exists and carries the name
         // of the harness it came from — which an adopted pane cannot.
-        let run = self.runs.next_id();
         let worktree =
             if wants_worktree { None } else { self.reg.get(session).and_then(|s| s.worktree) };
         self.runs.insert(RunRecord {
@@ -1475,6 +1613,8 @@ impl Daemon {
             stop_reason: None,
             exit_code: None,
             outcome: None,
+            peak_memory: None,
+            peak_pids: None,
         });
         if let Some(s) = self.reg.get_mut(session)
             && let Some(p) = s.pane_mut(pane)
@@ -1700,6 +1840,8 @@ impl Daemon {
                     stop_reason: None,
                     exit_code: None,
                     outcome: None,
+                    peak_memory: None,
+                    peak_pids: None,
                 });
                 if let Some(s) = self.reg.get_mut(session)
                     && let Some(p) = s.pane_mut(pane)
@@ -2058,6 +2200,7 @@ impl Daemon {
     /// second here, not 100 MB/s, and that property belongs to `artm-grid` —
     /// the daemon's job is not to defeat it by queueing per write.
     pub fn tick(&mut self, now_ms: u64) -> Vec<Out> {
+        self.reclaim_due_cgroups(now_ms);
         let mut out = self.drain_ptys(now_ms);
         out.extend(self.frame(now_ms));
         out.extend(self.flush_events(now_ms));
@@ -2139,6 +2282,7 @@ impl Daemon {
         if let Err(e) = self.sup.close(handle) {
             tracing::debug!(error = %e, "closing a reaped pty");
         }
+        self.close_cgroup(pane);
         let mut out = Vec::new();
         for c in self.clients.attached_to(session).collect::<Vec<_>>() {
             out.push(Out {
@@ -2151,6 +2295,60 @@ impl Daemon {
             now_ms,
         ));
         out
+    }
+
+    /// Reclaim the leaves whose grace has run out.
+    ///
+    /// The one piece of I/O on the tick, and it is bounded by the number of
+    /// sessions somebody killed rather than by anything that grows: a leaf is
+    /// queued by `kill_session` and removed here, once. The peaks are read
+    /// first for the same reason `close_cgroup` reads them first — the
+    /// directory is about to stop existing.
+    fn reclaim_due_cgroups(&mut self, now_ms: u64) {
+        if self.cgroup_reclaim.is_empty() {
+            return;
+        }
+        let (due, waiting): (Vec<_>, Vec<_>) =
+            std::mem::take(&mut self.cgroup_reclaim).into_iter().partition(|(_, at)| *at <= now_ms);
+        self.cgroup_reclaim = waiting;
+        for (run, _) in due {
+            let peaks = self.cgroups.peaks(run);
+            if let Some(r) = self.runs.get_mut(run) {
+                r.peak_memory = peaks.memory;
+                r.peak_pids = peaks.pids;
+            }
+            self.cgroups.reclaim(run);
+        }
+    }
+
+    /// Read what a finished run's cgroup observed, then reclaim the leaf.
+    ///
+    /// In that order, and both at the moment the agent's **process** is gone
+    /// rather than when the run reaches a terminal state: `Finished` is not
+    /// terminal — answering a finished agent puts it back to work — so a run
+    /// whose leaf was reclaimed on `Finished` would come back to a bound that
+    /// no longer exists. A process that has exited is not coming back.
+    ///
+    /// `cgroup.kill` runs even for a clean exit, because what it catches is the
+    /// detached job that outlived the agent's shell: `--die-with-parent` covers
+    /// the parent exiting, not a child surviving, and this is the half of
+    /// ADR-0016's cost that `cgroup.kill` refunds.
+    fn close_cgroup(&mut self, pane: PaneId) {
+        let Some(run) = self.runs.by_pane(pane).map(|r| r.id) else { return };
+        let peaks = self.cgroups.peaks(run);
+        if !peaks.is_empty() {
+            tracing::info!(
+                run = %run,
+                peak_memory = ?peaks.memory,
+                peak_pids = ?peaks.pids,
+                "what the run's cgroup observed"
+            );
+            if let Some(r) = self.runs.get_mut(run) {
+                r.peak_memory = peaks.memory;
+                r.peak_pids = peaks.pids;
+            }
+        }
+        self.cgroups.reclaim(run);
     }
 
     /// One delta batch per session, fanned out to its attached clients.
@@ -2483,6 +2681,12 @@ impl Daemon {
                 },
                 exit_code: r.exit_code,
                 outcome: r.outcome,
+                // A restored run's process is gone, and the leaf it was
+                // bounded by belonged to the daemon that died: there is no
+                // counter left to read, and reporting the last daemon's number
+                // would be an assertion about a process this one never saw.
+                peak_memory: None,
+                peak_pids: None,
             });
             if was_live {
                 out.extend(self.publish(Payload::Run(RunEvent::Orphaned { run: r.id }), now_ms));
@@ -2709,6 +2913,310 @@ pub(crate) mod tests {
             sup.push_script(Script::say("$ "));
         }
         Daemon::with_git(cfg, Box::new(sup), Box::new(RefusingProber), Box::new(git), 0)
+    }
+
+    // ---- the run's cgroup leaf ----
+
+    /// A `RunCgroups` that writes down what it was asked, so a test can assert
+    /// the ordering the kernel cannot report: the leaf before the child.
+    #[derive(Debug, Default)]
+    struct ScriptedCgroups {
+        /// What `open` answers with when it refuses.
+        refusal: Option<String>,
+        /// What a leaf reports when it is read.
+        peaks: crate::cgroup::Peaks,
+        calls: std::rc::Rc<std::cell::RefCell<Vec<String>>>,
+    }
+
+    impl ScriptedCgroups {
+        fn refusing(why: &str) -> Self {
+            Self { refusal: Some(why.to_owned()), ..Self::default() }
+        }
+
+        fn reporting(memory: u64, pids: u64) -> Self {
+            Self {
+                peaks: crate::cgroup::Peaks { memory: Some(memory), pids: Some(pids) },
+                ..Self::default()
+            }
+        }
+
+        fn log(&self) -> std::rc::Rc<std::cell::RefCell<Vec<String>>> {
+            std::rc::Rc::clone(&self.calls)
+        }
+    }
+
+    impl crate::cgroup::RunCgroups for ScriptedCgroups {
+        fn open(
+            &mut self,
+            run: RunId,
+            bounds: &crate::cgroup::Bounds,
+        ) -> std::result::Result<std::path::PathBuf, crate::cgroup::Unbounded> {
+            if let Some(why) = &self.refusal {
+                self.calls.borrow_mut().push(format!("refused {run}"));
+                return Err(crate::cgroup::Unbounded { reason: why.clone() });
+            }
+            self.calls
+                .borrow_mut()
+                .push(format!("open {run} with {} file(s)", bounds.writes().len()));
+            Ok(std::path::PathBuf::from(format!(
+                "/sys/fs/cgroup/test/{}",
+                crate::cgroup::leaf_name(run)
+            )))
+        }
+
+        fn peaks(&mut self, run: RunId) -> crate::cgroup::Peaks {
+            self.calls.borrow_mut().push(format!("peaks {run}"));
+            self.peaks
+        }
+
+        fn reclaim(&mut self, run: RunId) {
+            self.calls.borrow_mut().push(format!("reclaim {run}"));
+        }
+
+        fn sweep(&mut self, live: &[RunId]) -> usize {
+            self.calls.borrow_mut().push(format!("sweep keeping {}", live.len()));
+            0
+        }
+
+        fn describe(&self) -> String {
+            "a scripted subtree".to_owned()
+        }
+    }
+
+    fn daemon_with_cgroups(cgroups: ScriptedCgroups, run_cfg: artm_config::RunConfig) -> Daemon {
+        daemon_with_cgroups_running(cgroups, run_cfg, harness_spec("claude", false))
+    }
+
+    fn daemon_with_cgroups_running(
+        cgroups: ScriptedCgroups,
+        run_cfg: artm_config::RunConfig,
+        spec: artm_config::HarnessSpec,
+    ) -> Daemon {
+        let mut cfg = config();
+        cfg.config.harness = vec![spec];
+        cfg.config.run = run_cfg;
+        let mut sup = MockSupervisor::new();
+        for _ in 0..8 {
+            sup.push_script(Script::say("$ "));
+        }
+        Daemon::with_git(
+            cfg,
+            Box::new(sup),
+            Box::new(RefusingProber),
+            Box::new(ScriptedGit::default()),
+            0,
+        )
+        .with_cgroups(Box::new(cgroups))
+    }
+
+    fn spawn_claude(d: &mut Daemon, c: ClientId, session: SessionId) -> Vec<Out> {
+        d.handle(
+            c,
+            &ClientMsg::SpawnHarness {
+                session,
+                harness: "claude".to_owned(),
+                label: None,
+                branch: None,
+            },
+            20,
+        )
+    }
+
+    /// One leaf per run, opened with the bounds written into it, and opened
+    /// before the run exists for anything else to use. That the child then
+    /// *joins* it before `exec` is `artm-pty`'s half — see
+    /// `a_child_joins_the_cgroup_it_was_given_before_it_execs` there, which is
+    /// the only test that can prove it, because only a real fork can.
+    #[test]
+    fn a_harness_gets_one_cgroup_leaf_with_its_bounds_written() {
+        let cgroups = ScriptedCgroups::default();
+        let log = cgroups.log();
+        let mut d = daemon_with_cgroups(cgroups, artm_config::RunConfig::default());
+        let c = join(&mut d);
+        let session = create(&mut d, c, "work");
+        let out = spawn_claude(&mut d, c, session);
+        assert!(!only(&out, c).iter().any(|m| matches!(m, DaemonMsg::Error { .. })));
+
+        let opened = log.borrow().clone();
+        assert_eq!(opened.len(), 1, "one leaf for one run: {opened:?}");
+        let run = d.runs.iter().next().expect("a run");
+        assert_eq!(
+            opened[0],
+            format!("open {} with 2 file(s)", run.id),
+            "the leaf is this run's, and it was given artm's floor to write"
+        );
+    }
+
+    /// artm's own floor is artm's opinion, so a host that cannot apply it is a
+    /// warning and an unbounded agent — refusing to start agents on a host with
+    /// no delegated controller would make artm useless there rather than safe.
+    #[test]
+    fn a_host_that_cannot_bound_a_run_still_starts_the_agent() {
+        let mut d = daemon_with_cgroups(
+            ScriptedCgroups::refusing("nothing here delegates a controller"),
+            artm_config::RunConfig::default(),
+        );
+        let c = join(&mut d);
+        let session = create(&mut d, c, "work");
+        let out = spawn_claude(&mut d, c, session);
+
+        assert!(
+            !only(&out, c).iter().any(|m| matches!(m, DaemonMsg::Error { .. })),
+            "{:?}",
+            only(&out, c)
+        );
+        assert_eq!(d.runs.len(), 1, "the agent runs, unbounded");
+        let run = d.runs.iter().next().expect("a run");
+        assert!(
+            d.reg.get(session).and_then(|s| s.pane(run.pane)).and_then(|p| p.pty).is_some(),
+            "a child on a pty, like any other pane's"
+        );
+    }
+
+    /// A bound somebody wrote down is a different thing from artm's floor:
+    /// applying it silently not-at-all is the failure that looks like it
+    /// worked, so the spawn is refused and the sentence names the keys.
+    #[test]
+    fn a_configured_bound_that_cannot_be_applied_refuses_the_spawn() {
+        let run_cfg = artm_config::RunConfig {
+            memory_max: Some(artm_config::schema::Bytes(2 * 1024 * 1024 * 1024)),
+            ..artm_config::RunConfig::default()
+        };
+        let mut d = daemon_with_cgroups(
+            ScriptedCgroups::refusing("this host delegates no memory controller"),
+            run_cfg,
+        );
+        let c = join(&mut d);
+        let session = create(&mut d, c, "work");
+        let out = spawn_claude(&mut d, c, session);
+
+        let text = only(&out, c)
+            .iter()
+            .find_map(|m| match m {
+                DaemonMsg::Error { text, code } => {
+                    assert_eq!(*code, ErrorCode::Refused);
+                    Some(text.clone())
+                }
+                _ => None,
+            })
+            .expect("a bound that cannot be applied is a refusal");
+        assert!(text.contains("run.memory_max"), "the sentence names the key: {text}");
+        assert!(text.contains("delegates no memory controller"), "and what the host said: {text}");
+        assert_eq!(d.runs.len(), 0, "and nothing was started");
+        assert_eq!(
+            d.reg.get(session).map(|s| s.panes.len()),
+            Some(1),
+            "the refusal came before the pane, so there is nothing to unwind"
+        );
+    }
+
+    /// Two kernel counters in the `Certain` class, read at the moment the
+    /// process is gone and the leaf still exists.
+    #[test]
+    fn what_the_cgroup_observed_lands_on_the_run_record_and_the_leaf_goes() {
+        let cgroups = ScriptedCgroups::reporting(512 * 1024 * 1024, 37);
+        let log = cgroups.log();
+        let mut d = daemon_with_cgroups(cgroups, artm_config::RunConfig::default());
+        let c = join(&mut d);
+        let session = create(&mut d, c, "work");
+        spawn_claude(&mut d, c, session);
+        let run = d.runs.iter().next().expect("a run").id;
+        let pane = d.runs.get(run).expect("a run").pane;
+        let pty =
+            d.reg.get(session).and_then(|s| s.pane(pane)).and_then(|p| p.pty).expect("a child");
+
+        // The agent's process ends. The mock script exits after its output is
+        // drained, which is what a tick does.
+        d.tick(30);
+        d.tick(40);
+
+        let record = d.runs.get(run).expect("the record survives its process");
+        assert_eq!(record.peak_memory, Some(512 * 1024 * 1024));
+        assert_eq!(record.peak_pids, Some(37));
+        let calls = log.borrow().clone();
+        let peaks_at = calls.iter().position(|c| c.starts_with("peaks")).expect("peaks were read");
+        let reclaim_at =
+            calls.iter().position(|c| c.starts_with("reclaim")).expect("the leaf was reclaimed");
+        assert!(peaks_at < reclaim_at, "read before the directory stops existing: {calls:?}");
+        let _ = pty;
+    }
+
+    /// Killing a session removes it, so its panes are never drained again and
+    /// the exit path never fires. The leaf is reclaimed on a later tick instead
+    /// — after the kill ladder's grace, so the agent gets its `SIGHUP` before
+    /// it is killed by membership.
+    #[test]
+    fn killing_a_session_reclaims_its_leaves_after_the_kill_ladder_has_had_its_grace() {
+        let cgroups = ScriptedCgroups::default();
+        let log = cgroups.log();
+        let mut d = daemon_with_cgroups(cgroups, artm_config::RunConfig::default());
+        let c = join(&mut d);
+        let session = create(&mut d, c, "work");
+        spawn_claude(&mut d, c, session);
+        let run = d.runs.iter().next().expect("a run").id;
+
+        d.handle(c, &ClientMsg::KillSession { session }, 100);
+        assert!(
+            !log.borrow().iter().any(|c| c.starts_with("reclaim")),
+            "not at once: the ladder has not had its grace yet"
+        );
+
+        d.tick(101);
+        assert!(!log.borrow().iter().any(|c| c.starts_with("reclaim")), "still inside the grace");
+
+        let after = 100 + u64::try_from(KILL_GRACE.as_millis()).expect("a small number");
+        d.tick(after);
+        assert!(
+            log.borrow().contains(&format!("reclaim {run}")),
+            "and then it goes: {:?}",
+            log.borrow()
+        );
+    }
+
+    /// A spawn that fails leaves no leaf behind: one per failed spawn is how a
+    /// reclamation mechanism becomes a leak.
+    #[test]
+    fn a_harness_that_does_not_start_takes_its_leaf_with_it() {
+        let cgroups = ScriptedCgroups::default();
+        let log = cgroups.log();
+        // A harness with no program at all: `spawn_program` refuses before it
+        // reaches the supervisor, which is a spawn failure a test can cause
+        // without reaching into a boxed mock.
+        let mut spec = harness_spec("claude", false);
+        spec.command = Vec::new();
+        let mut d = daemon_with_cgroups_running(cgroups, artm_config::RunConfig::default(), spec);
+        let c = join(&mut d);
+        let session = create(&mut d, c, "work");
+        let out = spawn_claude(&mut d, c, session);
+
+        assert!(only(&out, c).iter().any(|m| matches!(m, DaemonMsg::Error { .. })));
+        let calls = log.borrow().clone();
+        assert!(calls.iter().any(|c| c.starts_with("open")), "{calls:?}");
+        assert!(calls.iter().any(|c| c.starts_with("reclaim")), "{calls:?}");
+        assert_eq!(d.runs.len(), 0);
+    }
+
+    /// The sweep is handed the runs that might still be working, and never the
+    /// ones this daemon has concluded.
+    #[test]
+    fn the_startup_sweep_keeps_the_leaves_of_runs_that_are_not_over() {
+        let cgroups = ScriptedCgroups::default();
+        let log = cgroups.log();
+        let mut d = daemon_with_cgroups(cgroups, artm_config::RunConfig::default());
+        let c = join(&mut d);
+        let session = create(&mut d, c, "work");
+        spawn_claude(&mut d, c, session);
+        d.sweep_cgroups();
+        assert!(log.borrow().contains(&"sweep keeping 1".to_owned()), "{:?}", log.borrow());
+
+        let run = d.runs.iter().next().expect("a run").id;
+        d.conclude_run(run, TaskState::Failed, "it failed", Some(1), OutcomeClass::Failure, 50);
+        d.sweep_cgroups();
+        assert!(
+            log.borrow().contains(&"sweep keeping 0".to_owned()),
+            "a concluded run has no claim on a leaf: {:?}",
+            log.borrow()
+        );
     }
 
     /// What "spawns them into the background" means, stated as four facts.

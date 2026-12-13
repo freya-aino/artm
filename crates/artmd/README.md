@@ -4,9 +4,15 @@ The artm daemon: owns PTYs, sessions and agent state.
 
 **Current state: it runs.** `artmd` binds its socket, serves the client,
 spawns shells on real PTYs, streams grid deltas at frame rate, publishes events,
-persists state, reloads configuration and shuts down to policy. **115 tests**,
-fourteen of them end to end over a real unix socket against the real `artm`
-client — measured on 2026-12-12 with `scripts/test.sh artmd`. Five of those
+persists state, bounds each run in a cgroup leaf of its own, reloads
+configuration and shuts down to policy. **174 tests** — 160 in the library plus
+**14 end to end** over a real unix socket against the real `artm` client —
+measured on 2026-12-13 with `scripts/test-in-container.sh artmd`, plus one
+`#[ignore]`d test that writes into a real cgroup tree and runs through
+[`ci/cgroup-tests.sh`](ci/cgroup-tests.sh). This
+line said "115 tests, fourteen of them end to end", which was two numbers that
+could not both be true: the socket tests are their own binary, so they are
+alongside the 115 rather than among them. Five of those
 fourteen are recent: the real attach loop driven against this daemon, `artm
 provider check`, a pane asked through its own shell which session it is in —
 the fact the client's nesting refusal is built on — and `ListSessionPaths`,
@@ -42,6 +48,23 @@ is; a harness that asked for a worktree and cannot have one is refused rather
 than started in the directory you are working in. See
 [SPEC.md](SPEC.md#starting-a-harness).
 
+It also gets **a cgroup v2 leaf of its own**, created before the pane exists and
+joined by the child between `fork` and `exec` — `memory.oom.group` so an OOM
+kills the run as a unit, a `pids.max` floor, and whatever `[run]` asks for on
+top. When the agent's process is gone the daemon reads `memory.peak` and
+`pids.peak` onto the run record and then `cgroup.kill`s the leaf, which is what
+finally kills a detached job that outlived the agent's shell. A host that
+delegates no controller gets a warning and an unbounded agent; a bound somebody
+*configured* and the host cannot apply refuses the spawn and names the key.
+
+Every leaf lives inside **one** directory artm creates — `artm.<session>` — and
+`HostLeaves::owns` refuses any kill or removal outside it. That is not tidiness:
+a shell-launched daemon's delegated subtree is the slice the user's terminal is
+in, and on 2026-12-13 a daemon from this tree spawned a harness into a leaf
+created directly in that slice and the session died. The cause was never
+established; the containment is the response. See
+[SPEC.md](SPEC.md#where-the-leaves-go-which-cost-a-session-to-get-right).
+
 | Module | What it owns | State |
 |---|---|---|
 | `daemon` | All mutable state; `handle` and `tick`. No I/O at all | Serves every verb but `Scroll` |
@@ -55,6 +78,7 @@ than started in the directory you are working in. See
 | `remove` | The `Remover` seam: sample, rails, `pre_remove` hook, `git worktree remove` | Complete; never run against a real repository |
 | `lock` | Single-instance `flock`, stale-socket cleanup | Complete |
 | `persist` | `state.json`, written atomically | Complete |
+| `cgroup` | One cgroup v2 leaf per run, inside one directory artm owns: the bounds, the peaks, `cgroup.kill`, the sweep | Complete for the leaf; the host probe is not published |
 
 ## The split everything here is built around
 
@@ -118,6 +142,44 @@ reads `state.json`.
   `Daemon` level (a full queue drops the delta and owes a snapshot) and at the
   `Connection` level (a 4 MiB budget drops the queue and sets `needs_resync`).
   No real socket has ever filled.
+- **An eager spawn.** `eager.rs` decides *whether* to fill a project's agent
+  pane — one per project, a concurrency limit, a doubling backoff — and nothing
+  calls it. The gap is not the policy but the path: `spawn_harness` reports
+  every failure to a `ClientId`, and an eager spawn has no client whose request
+  should fail. Separating the spawning half from the reporting half is the next
+  step, and until then no project opens with an agent in it.
+- **A cgroup leaf with a real agent in it.** The leaf itself is no longer
+  future work: `cgroup.rs` creates it, writes the bounds, hands the directory to
+  the child to join before `exec`, reads the peaks and reclaims it, and the
+  whole lifecycle is exercised against a real kernel by
+  `a_leaf_is_created_bounded_read_and_removed_on_a_real_kernel`, which is
+  `#[ignore]`d and runs in a container through
+  [`ci/cgroup-tests.sh`](ci/cgroup-tests.sh). What has not happened is a
+  *model's* command hitting one of those bounds: no run has been OOM-killed as a
+  unit, no fork bomb has been stopped at `pids.max`, and no `memory.peak` has
+  come back from a real build. The test that comes closest forks a shell
+  (`artm-pty`, `a_child_joins_the_cgroup_it_was_given_before_it_execs`) and
+  reads the counters of a cgroup nothing ran in.
+- **A daemon spawning an agent on a real host.** It happened once, on
+  2026-12-13: the leaf was created with its bounds, the harness started in it,
+  and the terminal the daemon had been launched from died minutes later for
+  reasons that were never established. That run is where the container
+  directory, the `owns` guard and
+  [`scripts/test-in-container.sh`](../../scripts/test-in-container.sh) come
+  from, and it is the only time this daemon has bounded a real child. It has
+  not been repeated, and the next repetition belongs in a container.
+- **The host capability probe.** The daemon reads the one host fact it needs for
+  itself — which controllers its own subtree delegates — and publishes nothing:
+  `--add-seccomp-fd` acceptance, the Landlock ABI and unprivileged overlay are
+  still unasked, and no agent is told any of it. Publishing rides a negotiated
+  feature bit, which is the part that has not been designed. See
+  [SPEC.md](SPEC.md#the-probe-and-what-it-costs-to-publish).
+- **A run directory sweep.** `run.retain` and `run.retain_count` are still a
+  configured policy with no sweeper, so run directories — and now the
+  transcripts in them — accumulate. The cgroup half of reclamation is done and
+  the filesystem half is not, which is the asymmetry to close next:
+  `artm_run::transcript::is_sweepable` is the predicate it needs, written and
+  tested in the crate that owns the file.
 
 ## What this daemon refuses, and why
 

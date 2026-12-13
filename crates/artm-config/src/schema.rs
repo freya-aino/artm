@@ -182,6 +182,31 @@ pub struct Config {
     pub harness: Vec<HarnessSpec>,
 }
 
+impl Config {
+    /// The harness a project's agent pane opens with, resolved.
+    ///
+    /// `defaults.harness` by name, or [`DEFAULT_HARNESS_NAME`] when nothing
+    /// names one. `None` means no agent pane: either the name dangles, or there
+    /// are no harnesses configured at all. Both are honest answers and the
+    /// loader warns about the first — see `Loader::load`, which explains why a
+    /// dangling name must not be fatal.
+    #[must_use]
+    pub fn default_harness(&self) -> Option<&HarnessSpec> {
+        let wanted = self.defaults.harness.as_deref().unwrap_or(DEFAULT_HARNESS_NAME);
+        self.harness.iter().find(|h| h.name == wanted)
+    }
+
+    /// The name `defaults.harness` asked for and did not get, if any.
+    ///
+    /// Only reports an *explicit* name. An absent key falling back to a harness
+    /// nobody configured is not a mistake the user made.
+    #[must_use]
+    pub fn dangling_default_harness(&self) -> Option<&str> {
+        let named = self.defaults.harness.as_deref()?;
+        self.harness.iter().all(|h| h.name != named).then_some(named)
+    }
+}
+
 impl Default for Config {
     fn default() -> Self {
         Self {
@@ -297,14 +322,43 @@ impl Default for UiConfig {
 pub struct Defaults {
     /// The shell for a plain (non-run) pane. The *run's* shell is bash by
     /// construction — see `artm-shell` — and is not configurable here.
+    ///
+    /// In [`crate::trust::EXEC_KEYS`], because it is a program name: a project
+    /// layer that could set it could choose what runs when you open a pane in
+    /// that project, which is running code by being cloned.
     pub shell: Option<String>,
+    /// The `[[harness]]` a project's agent pane opens with, by name.
+    ///
+    /// `None` falls back to [`DEFAULT_HARNESS_NAME`] if a harness by that name
+    /// exists, and to no agent pane if none does. That is what makes this key
+    /// additive: a configuration written before it existed keeps working and
+    /// gets artm's own harness, which is the answer anybody would have wanted.
+    ///
+    /// It sits beside `shell` on purpose. `shell` is what a plain pane opens
+    /// with and this is what an agent pane opens with, which is the same
+    /// question asked of the two kinds of pane
+    /// [ADR-0026](../artm/SPEC.md#adr-0026--two-keys-and-a-verb) gives a
+    /// project.
+    ///
+    /// Also in [`crate::trust::EXEC_KEYS`], and for a sharper reason than
+    /// `shell`: a project layer cannot *add* a harness, because `[[harness]]`
+    /// is gated, but an ungated name here would let it **select** among the
+    /// harnesses you already approved — and with an agent spawned eagerly on
+    /// project open, cloning a repository would be enough to make the one you
+    /// keep for dangerous work start by itself.
+    pub harness: Option<String>,
     pub layout: Option<String>,
     pub session_name_template: String,
 }
 
+/// The harness a project's agent pane opens with when nothing names one.
+///
+/// artm's own, so that the common configuration is the empty one.
+pub const DEFAULT_HARNESS_NAME: &str = "artm-agent";
+
 impl Default for Defaults {
     fn default() -> Self {
-        Self { shell: None, layout: None, session_name_template: "${branch}".into() }
+        Self { shell: None, harness: None, layout: None, session_name_template: "${branch}".into() }
     }
 }
 
@@ -1051,7 +1105,51 @@ pub struct RunConfig {
     pub retain_count: u32,
     /// Ceiling on one run's stored transcript.
     pub transcript_max: Bytes,
+
+    // ---- the run's cgroup leaf, written by artmd (ADR-0039 rule 2) ----
+    //
+    // Four keys, all `Option`, and the `None`s are not a missing default: they
+    // are the difference between "artm chose nothing" and "the user chose a
+    // number". A bound the user asked for and the host cannot apply is a
+    // refusal naming the key; artm's own floor degrades to a warning. The
+    // daemon cannot tell those apart unless absence is representable, which is
+    // why there is no `0 means unlimited` sentinel here.
+    //
+    // None of these is an exec key. A project layer can lower or raise its own
+    // run's bound exactly as it can raise `max_tokens`, and for the same
+    // reason: it buys no code execution. The ceiling that matters is the
+    // user's, and `artm config dump` names the layer each value came from.
+    /// `memory.max` for the run's leaf. Unset writes `max`, because artm does
+    /// not know how much memory this machine has or what a build on it needs,
+    /// and a bound guessed wrong kills a build that would have finished.
+    pub memory_max: Option<Bytes>,
+    /// `memory.swap.max`. Unset writes `0` **when `memory_max` is set** and
+    /// nothing otherwise: swap under a memory bound is how an OOM becomes an
+    /// hour of thrashing instead of an event, which is this project's own
+    /// recorded incident (`AGENT.md`) and why `scripts/test.sh` runs its caps
+    /// with `MemorySwapMax=0`. With no memory bound there is nothing to
+    /// thrash against, and forbidding swap would only push the pressure onto
+    /// the rest of the machine.
+    pub memory_swap_max: Option<Bytes>,
+    /// `pids.max`. Unset writes artm's own floor
+    /// ([`DEFAULT_PIDS_MAX`]), because a fork bomb is a
+    /// model-written command's cheapest accident and no bound at all is the
+    /// one case with no good failure mode.
+    pub pids_max: Option<u32>,
+    /// `cpu.max`, as a percentage of one core: `100` is one core, `400` is
+    /// four. Unset writes `max`. A runaway build should not take the machine,
+    /// but it should also not be throttled to a crawl by a default nobody
+    /// chose.
+    pub cpu_percent: Option<u32>,
 }
+
+/// What `run.pids_max` is when nobody chose a number.
+///
+/// Generous for a build — `make -j` on a large machine does not come close —
+/// and far below what a fork bomb needs to matter. The number is artm's, not
+/// the user's, which is why a host that cannot apply it is a warning rather
+/// than a refusal.
+pub const DEFAULT_PIDS_MAX: u32 = 2048;
 
 impl Default for RunConfig {
     fn default() -> Self {
@@ -1069,6 +1167,10 @@ impl Default for RunConfig {
             retain: Millis(14 * 86_400_000),
             retain_count: 200,
             transcript_max: Bytes(16 * 1024 * 1024),
+            memory_max: None,
+            memory_swap_max: None,
+            pids_max: None,
+            cpu_percent: None,
         }
     }
 }
@@ -1087,7 +1189,34 @@ impl RunConfig {
         if self.cwd == CwdPolicy::Fixed && self.cwd_fixed.is_none() {
             return Err("run.cwd = \"fixed\" needs run.cwd_fixed".into());
         }
+        if self.pids_max == Some(0) {
+            return Err("run.pids_max = 0 would refuse the run its own shell".into());
+        }
+        if self.cpu_percent == Some(0) {
+            return Err("run.cpu_percent = 0 would stop every command in the run".into());
+        }
+        if self.memory_max == Some(Bytes(0)) {
+            return Err(
+                "run.memory_max = 0 would kill the run's first allocation; leave it unset for no \
+                 bound"
+                    .into(),
+            );
+        }
         Ok(())
+    }
+
+    /// Whether the configuration asked for a resource bound of its own.
+    ///
+    /// The daemon needs this to tell artm's floor from a user's decision: a
+    /// bound somebody wrote down and a host that cannot apply it is a refusal
+    /// naming the key, while artm's own `pids.max` degrades to a warning. See
+    /// [`crate::schema::DEFAULT_PIDS_MAX`].
+    #[must_use]
+    pub const fn has_explicit_bounds(&self) -> bool {
+        self.memory_max.is_some()
+            || self.memory_swap_max.is_some()
+            || self.pids_max.is_some()
+            || self.cpu_percent.is_some()
     }
 
     #[must_use]
@@ -1096,6 +1225,14 @@ impl RunConfig {
         if self.max_wall.is_never() {
             out.push(
                 "run.max_wall is \"never\": nothing will stop a run that cannot finish".into(),
+            );
+        }
+        if self.memory_swap_max.is_some() && self.memory_max.is_none() {
+            out.push(
+                "run.memory_swap_max is set and run.memory_max is not: a swap bound with no \
+                 memory bound pushes the pressure onto the rest of the machine rather than \
+                 bounding the run"
+                    .into(),
             );
         }
         out
@@ -1469,6 +1606,118 @@ impl Default for KeymapConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn harness(name: &str) -> HarnessSpec {
+        HarnessSpec {
+            name: name.to_owned(),
+            command: vec![name.to_owned()],
+            ..HarnessSpec::default()
+        }
+    }
+
+    /// The common configuration is the empty one: nothing names a harness and
+    /// artm's own is found, which is what makes the key additive.
+    #[test]
+    fn an_unnamed_default_harness_resolves_to_artms_own() {
+        let config = Config { harness: vec![harness(DEFAULT_HARNESS_NAME)], ..Config::default() };
+        assert_eq!(config.default_harness().map(|h| h.name.as_str()), Some(DEFAULT_HARNESS_NAME));
+        assert_eq!(config.dangling_default_harness(), None, "an absent key is not a mistake");
+    }
+
+    #[test]
+    fn a_named_default_harness_wins_over_artms_own() {
+        let config = Config {
+            defaults: Defaults { harness: Some("mine".to_owned()), ..Defaults::default() },
+            harness: vec![harness(DEFAULT_HARNESS_NAME), harness("mine")],
+            ..Config::default()
+        };
+        assert_eq!(config.default_harness().map(|h| h.name.as_str()), Some("mine"));
+        assert_eq!(config.dangling_default_harness(), None);
+    }
+
+    /// No agent pane is an honest answer. A configuration with no harnesses at
+    /// all is the state every configuration starts in.
+    #[test]
+    fn no_harness_configured_is_no_agent_pane_rather_than_an_error() {
+        let config = Config::default();
+        assert!(config.default_harness().is_none());
+        assert_eq!(
+            config.dangling_default_harness(),
+            None,
+            "falling back to a harness nobody configured is not a name the user got wrong"
+        );
+    }
+
+    /// Reported, so the loader can warn — and reported *only* when the user
+    /// named something, which is the distinction that keeps the warning
+    /// meaningful.
+    #[test]
+    fn a_default_harness_naming_nothing_is_reported_as_dangling() {
+        let config = Config {
+            defaults: Defaults { harness: Some("typo".to_owned()), ..Defaults::default() },
+            harness: vec![harness(DEFAULT_HARNESS_NAME)],
+            ..Config::default()
+        };
+        assert!(config.default_harness().is_none(), "a dangling name does not fall back");
+        assert_eq!(config.dangling_default_harness(), Some("typo"));
+    }
+
+    // ---- the run's resource bounds ----
+
+    /// Absent is a value here, not a missing default: artmd tells a bound
+    /// somebody asked for from the floor artm applies on its own, and it can
+    /// only do that if "nobody asked" is representable.
+    #[test]
+    fn no_resource_bound_is_configured_by_default_and_that_is_detectable() {
+        let c = RunConfig::default();
+        assert_eq!(
+            (c.memory_max, c.memory_swap_max, c.pids_max, c.cpu_percent),
+            (None, None, None, None)
+        );
+        assert!(!c.has_explicit_bounds(), "nobody asked for anything");
+    }
+
+    #[test]
+    fn a_configured_bound_parses_in_the_units_the_rest_of_the_schema_uses() {
+        let c: Config =
+            toml::from_str("[run]\nmemory_max = \"4GiB\"\npids_max = 512\ncpu_percent = 400\n")
+                .expect("the keys must parse");
+        assert_eq!(c.run.memory_max, Some(Bytes(4 * 1024 * 1024 * 1024)));
+        assert_eq!(c.run.pids_max, Some(512));
+        assert_eq!(c.run.cpu_percent, Some(400));
+        assert!(c.run.has_explicit_bounds());
+        c.run.validate().expect("a sane bound is valid");
+    }
+
+    /// Each of these would stop the run it was meant to bound, which is a
+    /// configuration mistake rather than a policy.
+    #[test]
+    fn a_bound_that_would_stop_every_run_is_refused_with_the_key_named() {
+        for (toml_src, key) in [
+            ("[run]\npids_max = 0\n", "run.pids_max"),
+            ("[run]\ncpu_percent = 0\n", "run.cpu_percent"),
+            ("[run]\nmemory_max = 0\n", "run.memory_max"),
+        ] {
+            let c: Config = toml::from_str(toml_src).expect("it parses");
+            let e = c.run.validate().expect_err(key);
+            assert!(e.contains(key), "{e}");
+        }
+    }
+
+    /// A swap bound with nothing to thrash against pushes the pressure onto the
+    /// rest of the machine, which is a warning rather than a refusal: it is a
+    /// strange thing to ask for and not a broken one.
+    #[test]
+    fn a_swap_bound_with_no_memory_bound_is_warned_about() {
+        let c = RunConfig { memory_swap_max: Some(Bytes(0)), ..RunConfig::default() };
+        let warnings = c.warnings();
+        assert!(warnings.iter().any(|w| w.contains("run.memory_swap_max")), "{warnings:?}");
+        let both = RunConfig { memory_max: Some(Bytes(1 << 30)), ..c };
+        assert!(
+            !both.warnings().iter().any(|w| w.contains("run.memory_swap_max")),
+            "with a memory bound it is the ordinary case"
+        );
+    }
 
     #[test]
     fn durations_accept_units_and_bare_milliseconds() {

@@ -19,8 +19,8 @@ pub enum Error {
     #[error("not found: {0}")]
     NotFound(String),
 
-    /// The operation would block. Callers on the epoll thread treat this as
-    /// "re-arm and move on", never as an error worth logging.
+    /// The operation would block. Callers on the daemon's loop thread treat this
+    /// as "re-arm and move on", never as an error worth logging.
     #[error("would block")]
     WouldBlock,
 

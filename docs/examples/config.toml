@@ -33,6 +33,17 @@ mouse = "passthrough"
 
 [defaults]
 session_name_template = "${branch}"
+# What a pane opens with. `shell` is the plain pane, `harness` is the agent
+# pane, and they are the same question asked of the two kinds of pane a project
+# gives you.
+#
+# Both are exec keys: each names a program, so a project's own `.artm/config.toml`
+# cannot set either without `artm trust --allow-exec`. Leaving `harness` unset
+# means artm's own `artm-agent`, if a `[[harness]]` by that name exists -- see
+# harness.toml. A name no harness defines is a warning and an agent pane that
+# stays empty, never a refusal to start: the multiplexer still multiplexes.
+# shell = "fish"
+# harness = "artm-agent"
 
 # ---------------------------------------------------------------- the run loop
 
@@ -49,6 +60,20 @@ on_failure = "continue"
 retry_turns = 1
 retain = "30d"
 retain_count = 300
+
+# The run's cgroup leaf, which artmd creates, writes and reclaims. Unset is not
+# a default: it means nobody asked, and artm applies its own floor instead —
+# `memory.oom.group = 1` so an OOM kills the run as a unit rather than picking
+# one process, and a `pids.max` ceiling so a fork bomb cannot take the machine.
+# A bound written here is a decision, so a host that cannot apply it refuses the
+# spawn and names the key rather than starting an agent that is not bounded.
+#
+# A memory bound brings `memory.swap.max = 0` with it unless you say otherwise:
+# swapping under a memory bound turns an OOM into an hour of thrashing, which is
+# this project's own recorded incident — see AGENT.md.
+# memory_max = "8GiB"
+# pids_max = 1024
+# cpu_percent = 400    # 100 is one core
 
 [shell]
 turn_deadline = "10m"

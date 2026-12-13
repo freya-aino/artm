@@ -65,6 +65,19 @@ pub struct PtyConfig {
     /// more than `xterm-256color` makes children emit sequences we do not yet
     /// implement.
     pub term: String,
+    /// A cgroup v2 directory this child joins **before** it execs anything.
+    ///
+    /// Membership is inherited, so a bound written after the child has forked
+    /// does not cover what it already started — the failure that looks like it
+    /// worked. Writing the pid from the parent, after `spawn` returns, has
+    /// exactly that race. So the child joins itself: `spawn_child` opens
+    /// `<dir>/cgroup.procs` before the fork and the `pre_exec` closure writes
+    /// `0` to it, which cgroup v2 reads as *the writing process*, at a moment
+    /// when the writing process has no descendants at all.
+    ///
+    /// Who decides what goes in it is `artmd`'s
+    /// ([ADR-0039](../../../SPEC.md)); what this crate owes is the ordering.
+    pub cgroup: Option<PathBuf>,
 }
 
 impl PtyConfig {
@@ -78,6 +91,7 @@ impl PtyConfig {
             env_clear: false,
             size,
             term: "xterm-256color".to_owned(),
+            cgroup: None,
         }
     }
 
@@ -90,6 +104,13 @@ impl PtyConfig {
     #[must_use]
     pub fn env_var(mut self, k: impl Into<OsString>, v: impl Into<OsString>) -> Self {
         self.env.push((k.into(), v.into()));
+        self
+    }
+
+    /// Join this cgroup v2 leaf before exec. See [`Self::cgroup`].
+    #[must_use]
+    pub fn cgroup(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.cgroup = Some(dir.into());
         self
     }
 
@@ -166,10 +187,10 @@ pub trait PtySupervisor: std::fmt::Debug {
     /// Tell the child its window changed. Also delivers `SIGWINCH`.
     fn resize(&mut self, h: PtyHandle, size: Size) -> Result<()>;
 
-    /// The PTY controller fd, for registering with epoll.
+    /// The PTY controller fd, for registering for read readiness.
     fn master_fd(&self, h: PtyHandle) -> Option<std::os::fd::BorrowedFd<'_>>;
 
-    /// The child's pidfd, for registering with epoll.
+    /// The child's pidfd, for registering for read readiness.
     ///
     /// This is why artm needs no `SIGCHLD` handler: child exit becomes an ordinary
     /// readable fd, which removes the whole async-signal-safety problem.

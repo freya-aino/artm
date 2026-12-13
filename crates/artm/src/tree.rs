@@ -330,6 +330,16 @@ impl AgentTree {
             line.push(' ');
             line.push_str(&counts);
         }
+        // Only for a project you are not in. The one you are in lists its
+        // shells as rows below this line, and a count beside a list of the
+        // things it counts is the kind of duplication that goes out of step.
+        if !here {
+            let shells = space.shells();
+            if !shells.is_empty() {
+                line.push(' ');
+                line.push_str(&shells);
+            }
+        }
         clip(&line, width)
     }
 
@@ -725,5 +735,80 @@ mod tests {
             bare.wants_inventory(),
             "an agent heard of through an event alone has not been described yet"
         );
+    }
+
+    /// What a project you are not in now says about itself.
+    ///
+    /// The sidebar can only list shells for the project this client is
+    /// attached to — the daemon sends pane summaries for that one and no other
+    /// — so every other project was a bare folder name whatever was inside it,
+    /// and the count the listing carries was being dropped on the floor.
+    #[test]
+    fn a_project_you_are_not_in_shows_how_many_shells_it_has() {
+        let mut spaces = Spaces::new();
+        let mut here = summary(1, "artm");
+        here.panes = 4;
+        let mut there = summary(2, "koki");
+        there.panes = 2;
+        spaces.adopt(&[here, there]);
+        spaces.set_current(session(1));
+        let roster = Roster::new();
+        let tree = AgentTree::new();
+        let lines = tree.render(&view(&spaces, &roster, &[]), 40, 10);
+
+        let theirs = lines.iter().find(|l| l.contains("koki")).expect("the other project");
+        assert!(theirs.contains("▫2"), "a project you are not in says what is in it: {theirs:?}");
+        let mine = lines.iter().find(|l| l.contains("artm")).expect("the attached project");
+        assert!(
+            !mine.contains("▫4"),
+            "the project you are in lists its shells as rows instead: {mine:?}"
+        );
+    }
+
+    /// An empty project and one whose count has not arrived both stay quiet,
+    /// for the reason the state counts already leave their zeros out.
+    #[test]
+    fn a_project_with_no_shells_or_no_count_yet_says_nothing() {
+        let mut spaces = Spaces::new();
+        let mut empty = summary(2, "empty");
+        empty.panes = 0;
+        spaces.adopt(&[summary(1, "artm"), empty]);
+        spaces.set_current(session(1));
+        // A session learned about from an event, which carries no count.
+        spaces.apply(&Event {
+            seq: 9,
+            ts_ms: 0,
+            payload: Payload::SessionCreated {
+                session: session(3),
+                name: "fresh".to_owned(),
+                workspace: artm_core::WorkspaceId::from_parts(1, 1),
+            },
+        });
+        let roster = Roster::new();
+        let lines = AgentTree::new().render(&view(&spaces, &roster, &[]), 40, 10);
+        for name in ["empty", "fresh"] {
+            let line = lines.iter().find(|l| l.contains(name)).expect(name);
+            assert!(!line.contains('▫'), "{name} has nothing to count: {line:?}");
+        }
+    }
+
+    /// Both facts fit on one row, and the agents come first: a project with an
+    /// agent waiting is the thing the sidebar exists to surface, and the shell
+    /// count is orientation behind it.
+    #[test]
+    fn agents_and_shells_sit_on_the_same_row_in_that_order() {
+        let (mut spaces, roster) = populated();
+        spaces.set_states(session(2), roster.state_counts());
+        let mut there = summary(2, "koki");
+        there.panes = 3;
+        spaces.merge(&[summary(1, "artm"), there]);
+        let line = AgentTree::new()
+            .render(&view(&spaces, &roster, &[]), 60, 10)
+            .into_iter()
+            .find(|l| l.contains("koki"))
+            .expect("the other project");
+        let glyph = line.find('◐').or_else(|| line.find('●')).expect("a state glyph: {line:?}");
+        let shells = line.find('▫').expect("the shell count");
+        assert!(glyph < shells, "states lead, shells follow: {line:?}");
     }
 }

@@ -639,6 +639,9 @@ impl<D: Duplex> Attachment<D> {
     /// this side, not something to discover from the peer — and the spaces
     /// pane falls back to session names.
     fn request_baselines(&mut self) -> Result<()> {
+        if self.spaces.wants_counts() {
+            self.client.request(&ClientMsg::ListSessions)?;
+        }
         if self.agreed(artm_proto::Features::SESSION_PATHS) {
             self.client.request(&ClientMsg::ListSessionPaths)?;
         }
@@ -781,6 +784,12 @@ impl<D: Duplex> Attachment<D> {
         }
         match msg {
             DaemonMsg::Attached { session, .. } => self.adopt(session),
+            // A listing asked for mid-loop, to fill in what an event could not
+            // carry. Merged rather than adopted: see `Spaces::merge`.
+            DaemonMsg::SessionList(list) => {
+                self.spaces.merge(list);
+                self.needs_paint = true;
+            }
             DaemonMsg::SessionPaths(paths) => {
                 self.spaces.adopt_paths(paths);
                 self.needs_paint = true;
@@ -799,7 +808,10 @@ impl<D: Duplex> Attachment<D> {
                 // bare tag on the wire and an answer the loop absorbs whenever
                 // it turns up, so there is nothing to block on.
                 self.attribute_local_runs();
-                if self.spaces.wants_paths() || self.roster.wants_inventory() {
+                if self.spaces.wants_paths()
+                    || self.spaces.wants_counts()
+                    || self.roster.wants_inventory()
+                {
                     self.request_baselines()?;
                 }
                 // The session this client is in is the one session whose run
@@ -1748,15 +1760,35 @@ mod tests {
         size: Option<Size>,
         /// Fails the test rather than spinning forever if nothing ends the loop.
         waits: usize,
+        /// Whether the terminal is reported ready to read.
+        ///
+        /// True for a script, because that is the hostile default this fixture
+        /// was built for. A test about what arrives on the **wire** turns it
+        /// off: an exhausted script reads zero bytes, a zero-byte read is a
+        /// terminal that has gone away, and the loop detaches — so a
+        /// wire-driven test that stepped twice with an empty script would find
+        /// its second step had already exited. See [`Scripted::wire_only`].
+        input_ready: bool,
     }
 
     impl Scripted {
         fn new(keys: &[&[u8]]) -> Self {
-            Self { input: keys.iter().map(|k| k.to_vec()).collect(), size: Some(SCREEN), waits: 0 }
+            Self {
+                input: keys.iter().map(|k| k.to_vec()).collect(),
+                size: Some(SCREEN),
+                waits: 0,
+                input_ready: true,
+            }
         }
 
         fn empty() -> Self {
             Self::new(&[])
+        }
+
+        /// A driver whose terminal never has anything to say, so the loop can
+        /// be stepped as many times as the wire needs.
+        fn wire_only() -> Self {
+            Self { input_ready: false, ..Self::new(&[]) }
         }
     }
 
@@ -1764,7 +1796,7 @@ mod tests {
         fn wait(&mut self, _timeout: Duration) -> Result<Wake> {
             self.waits += 1;
             assert!(self.waits < 64, "the attach loop did not stop when it should have");
-            Ok(Wake { input: true, wire: true })
+            Ok(Wake { input: self.input_ready, wire: true })
         }
 
         fn read_input(&mut self, buf: &mut [u8]) -> Result<usize> {
@@ -3260,6 +3292,72 @@ mod tests {
             Some(*runs.last().expect("three runs")),
             "a first step backwards lands on the far end rather than where forwards would"
         );
+    }
+
+    // ------------------------------------------------ what another project says
+
+    /// A session that turns up while attached arrives as an event, which
+    /// carries no pane count — so the client asks for a listing, and the
+    /// project's row says what is in it once the answer lands.
+    #[test]
+    fn a_project_learned_about_from_an_event_gets_its_shell_count_from_a_listing() {
+        let (mut a, mut p, _g) = plain_shell();
+        let mut backend = NullBackend::new(SCREEN);
+        let mut driver = Scripted::wire_only();
+        let _ = p.received().expect("drain the attach");
+
+        p.say(&DaemonMsg::Events(vec![Event {
+            seq: 1,
+            ts_ms: 0,
+            payload: Payload::SessionCreated {
+                session: SessionId::from_parts(2, 1),
+                name: "koki".to_owned(),
+                workspace: WorkspaceId::from_parts(1, 1),
+            },
+        }]))
+        .expect("the peer must say so");
+        let _ = a.step(&mut driver, &mut backend).expect("step");
+
+        assert!(
+            p.received()
+                .expect("the peer must read")
+                .iter()
+                .any(|m| matches!(m, ClientMsg::ListSessions)),
+            "a project with no count asks for a listing"
+        );
+
+        let koki = SessionSummary {
+            id: SessionId::from_parts(2, 1),
+            name: "koki".to_owned(),
+            workspace: WorkspaceId::from_parts(1, 1),
+            worktree: None,
+            panes: 3,
+            windows: 1,
+            attached: 0,
+            run_states: Vec::new(),
+            created_ms: 0,
+            last_activity_ms: 0,
+            memory_bytes: 0,
+        };
+        // The attached session is in the listing too, named as it was: a merge
+        // adopts the listing's name, and renaming the project under the cursor
+        // would be a different bug.
+        let here = SessionSummary {
+            id: SessionId::from_parts(1, 1),
+            name: "work".to_owned(),
+            panes: 1,
+            ..koki.clone()
+        };
+        p.say(&DaemonMsg::SessionList(vec![here, koki])).expect("the peer answers");
+        // One step to absorb the listing, one to paint the row it changed.
+        let _ = a.step(&mut driver, &mut backend).expect("step");
+        let _ = a.step(&mut driver, &mut backend).expect("step");
+
+        let sidebar: Vec<String> = (0..SCREEN.rows).map(|r| a.painter().row_text(r)).collect();
+        let row = sidebar.iter().find(|l| l.contains("koki")).unwrap_or_else(|| {
+            panic!("the other project must be in the sidebar:\n{}", sidebar.join("\n"))
+        });
+        assert!(row.contains("▫3"), "and say how many shells are in it: {row:?}");
     }
 
     // ------------------------------------------------ modes with nothing in them

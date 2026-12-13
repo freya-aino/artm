@@ -64,6 +64,14 @@ pub struct Space {
     pub run_states: Vec<(TaskState, u32)>,
     /// The session's working directory, once the daemon has sent it.
     pub cwd: Option<String>,
+    /// How many panes the session has, as of the last listing.
+    ///
+    /// `None` until a listing says, which is not the same as zero: a session
+    /// learned about from a `SessionCreated` event carries a name and nothing
+    /// else, and a project drawn as having no shells when it has one would be
+    /// worse than a project drawn with nothing. The same shape and the same
+    /// reason as [`Self::cwd`].
+    pub panes: Option<u32>,
 }
 
 impl Space {
@@ -77,6 +85,7 @@ impl Space {
             attached: s.attached,
             run_states: s.run_states.clone(),
             cwd: None,
+            panes: Some(s.panes),
         }
     }
 
@@ -101,6 +110,26 @@ impl Space {
                     .filter(|n| !n.is_empty())
             })
             .unwrap_or(&self.name)
+    }
+
+    /// What a project you are **not** in says about itself: `▫2`.
+    ///
+    /// The sidebar lists a project's shells as rows, but only for the project
+    /// this client is attached to — the daemon sends pane summaries for that
+    /// one and for no other — so every other project used to be a bare folder
+    /// name whatever was inside it. The listing has carried
+    /// [`SessionSummary::panes`] all along and this crate dropped it.
+    ///
+    /// Empty when the count is not known yet or is zero: an empty project is
+    /// about to be closed or has just lost its last shell, and `▫0` is a thing
+    /// the eye has to subtract, which is the argument [`Self::counts`] already
+    /// makes about zeros.
+    #[must_use]
+    pub fn shells(&self) -> String {
+        match self.panes {
+            Some(n) if n > 0 => format!("{SHELL}{n}"),
+            _ => String::new(),
+        }
     }
 
     /// The counts, as `◐1 ●2`, with the zeros left out.
@@ -130,6 +159,11 @@ pub struct Spaces {
     /// empty vector and read very differently in a pane.
     listed: bool,
 }
+
+/// The glyph a pane count is drawn with, the same one the sidebar's own
+/// terminal rows use — so `▫2` and two `▫ shell` rows are visibly the same
+/// fact, counted in one place and listed in the other.
+pub const SHELL: char = '▫';
 
 /// The marker for the session this client is attached to.
 const HERE: char = '▸';
@@ -178,6 +212,48 @@ impl Spaces {
     #[must_use]
     pub fn wants_paths(&self) -> bool {
         self.spaces.iter().any(|s| s.cwd.is_none())
+    }
+
+    /// Whether any space is missing its pane count, so the client knows to ask
+    /// for a listing again.
+    ///
+    /// The same contract as [`Self::wants_paths`]: a session learned about
+    /// from an event has no counts until something lists it, and the client
+    /// asks rather than guessing or leaving the row half-drawn forever.
+    #[must_use]
+    pub fn wants_counts(&self) -> bool {
+        self.spaces.iter().any(|s| s.panes.is_none())
+    }
+
+    /// Fold a fresh listing into the spaces already held.
+    ///
+    /// Merged rather than adopted, which [`Self::adopt`] cannot be once the
+    /// client is attached: a listing carries no `cwd`, so replacing the vector
+    /// would throw away every folder name the sidebar is currently drawing and
+    /// make the pane flicker back to session names. A session the listing does
+    /// not mention has been closed and is dropped, because a project that no
+    /// longer exists is not orientation.
+    pub fn merge(&mut self, list: &[SessionSummary]) {
+        self.spaces.retain(|s| list.iter().any(|l| l.id == s.session));
+        for summary in list {
+            match self.spaces.iter_mut().find(|s| s.session == summary.id) {
+                Some(space) => {
+                    space.name = summary.name.clone();
+                    space.worktree = summary.worktree;
+                    space.attached = summary.attached;
+                    space.panes = Some(summary.panes);
+                    // Deliberately not `run_states`: for the attached session
+                    // those are live, set from the roster by
+                    // `Spaces::set_states`, and a listing's copy is older than
+                    // what the client has already folded in.
+                    if space.run_states.is_empty() {
+                        space.run_states = summary.run_states.clone();
+                    }
+                }
+                None => self.spaces.push(Space::from_summary(summary)),
+            }
+        }
+        self.listed = true;
     }
 
     /// Mark the session this client is attached to.
@@ -232,8 +308,10 @@ impl Spaces {
                     worktree: None,
                     attached: 0,
                     run_states: Vec::new(),
-                    // The event carries no path; the client asks for one.
+                    // The event carries no path and no counts; the client asks
+                    // for both. See `wants_paths` and `wants_counts`.
                     cwd: None,
+                    panes: None,
                 });
                 self.listed = true;
             }
@@ -577,5 +655,68 @@ mod tests {
         spaces.adopt(&list);
         assert_eq!(spaces.render(24, 3).len(), 3);
         assert!(spaces.render(24, 0).is_empty());
+    }
+
+    /// The count the listing has always carried and this crate used to drop.
+    #[test]
+    fn a_listing_carries_the_pane_count_and_an_event_does_not() {
+        let mut spaces = Spaces::new();
+        let mut s1 = summary(1, "artm", 1);
+        s1.panes = 3;
+        spaces.adopt(&[s1]);
+        assert_eq!(spaces.sorted()[0].shells(), "▫3");
+        assert!(!spaces.wants_counts(), "a listed session needs nothing");
+
+        spaces.apply(&ev(
+            1,
+            Payload::SessionCreated {
+                session: session(2),
+                name: "fresh".to_owned(),
+                workspace: workspace(1),
+            },
+        ));
+        let fresh = spaces.entries().find(|s| s.session == session(2)).expect("the new session");
+        assert_eq!(fresh.panes, None, "an event says nothing about panes");
+        assert_eq!(fresh.shells(), "", "and an unknown count draws nothing rather than zero");
+        assert!(spaces.wants_counts(), "so the client knows to ask for a listing");
+    }
+
+    /// A listing arriving mid-session fills the gap in without undoing the
+    /// folder names, which it does not carry.
+    #[test]
+    fn merging_a_listing_keeps_what_the_listing_does_not_carry() {
+        let mut spaces = Spaces::new();
+        spaces.adopt(&[summary(1, "artm", 1)]);
+        spaces
+            .adopt_paths(&[SessionPath { session: session(1), cwd: "/home/fey/artm".to_owned() }]);
+        spaces.set_states(session(1), vec![(TaskState::AwaitingInput, 2)]);
+        assert_eq!(spaces.sorted()[0].label(), "artm");
+
+        let mut again = summary(1, "artm", 1);
+        again.panes = 5;
+        again.attached = 2;
+        spaces.merge(&[again, summary(2, "koki", 1)]);
+
+        let first = spaces.entries().find(|s| s.session == session(1)).expect("still there");
+        assert_eq!(first.panes, Some(5), "the count the merge came for");
+        assert_eq!(first.attached, 2);
+        assert_eq!(first.cwd.as_deref(), Some("/home/fey/artm"), "the folder survives a merge");
+        assert_eq!(
+            first.counts(),
+            "◐2",
+            "and so do the live run counts, which are newer than any listing"
+        );
+        assert!(spaces.entries().any(|s| s.session == session(2)), "a new one is taken on");
+        assert!(!spaces.wants_counts());
+    }
+
+    /// A session the listing no longer mentions has been closed.
+    #[test]
+    fn merging_drops_a_session_the_daemon_no_longer_holds() {
+        let mut spaces = Spaces::new();
+        spaces.adopt(&[summary(1, "artm", 1), summary(2, "koki", 1)]);
+        spaces.merge(&[summary(1, "artm", 1)]);
+        assert_eq!(spaces.entries().count(), 1);
+        assert!(spaces.entries().all(|s| s.session == session(1)));
     }
 }

@@ -4,7 +4,7 @@ The artm client: the CLI, the client half of the wire protocol, and the
 terminal workbench.
 
 **Current state: every verb served, including `attach`.** Sixteen modules,
-**332 tests, all passing** — 324 unit tests and eight source-scanning safety
+**339 tests, all passing** — 331 unit tests and eight source-scanning safety
 tests — observed on 2026-12-13 in a run of `scripts/test.sh`. The daemon verbs
 are additionally driven against the real `artmd` over a real socket by
 `crates/artmd/tests/socket.rs`, and so, now, is the attach loop: one test there
@@ -21,8 +21,8 @@ own echo arrives as a delta and is composed onto the screen.
 | `workbench` | The layout: a sidebar, a view, a status row, focus and the lease | Complete |
 | `keys` | artm-config's keymap joined to artm-term's decoder, with the mode switch as the floor under any mode a config strands you in | Complete |
 | `status` | The roster and the status line, from `RunEvent`s | Complete |
-| `spaces` | The sessions this daemon holds, from one listing and the session events after it | Complete |
-| `tree` | The sidebar: projects, their agents and the attached project's terminals, projected from the two folds above | Complete |
+| `spaces` | The sessions this daemon holds, from one listing and the session events after it, with the pane count a listing carries | Complete |
+| `tree` | The sidebar: projects, their agents, the attached project's terminals, and how many shells are in the projects you are not in | Complete |
 | `dash` | `artm dash`: the event stream folded into a roster and printed as lines | Complete |
 | `attach` | The loop: one poll over the terminal and the socket, and what each wake means | Complete; a dozen of the keymap's actions served |
 | `help` | The which-key panel `<leader> ?` draws: the keymap's own bindings, laid out as a box | Complete |

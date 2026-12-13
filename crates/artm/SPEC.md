@@ -133,7 +133,22 @@ The requirements, in order of what breaks if they are dropped:
     default names one after a branch. The path comes from `ListSessionPaths`,
     and a project whose path has not arrived — or whose daemon is too old to
     send one — is drawn under its name.
-11. **Whether a keystroke can reach an agent is a fact, never a guess** — and
+11. **A project you are not in says what is in it.** Only the attached
+    project's panes are listed as rows — the daemon sends pane summaries for
+    that session and no other — so every other project was a bare folder name
+    however much was inside it, while `SessionSummary::panes` had carried the
+    count all along and `Space::from_summary` dropped it. The row now reads
+    `koki ○1 ◐1 ▫3`: the agent states first, because an agent waiting is what
+    the sidebar exists to surface, then the shells. The count is **not** drawn
+    for the project you are in, which lists those shells as rows underneath,
+    and it is left out entirely when it is zero or not yet known — `▫0` is a
+    thing the eye has to subtract, and a session learned about from a
+    `SessionCreated` event has no count until a listing arrives, which is why
+    `Space::panes` is an `Option` and why `Spaces::wants_counts` asks for a
+    listing the same way `wants_paths` asks for a folder. A listing arriving
+    mid-session is **merged**, never adopted: it carries no `cwd`, so adopting
+    it would throw away every folder name the pane is drawing.
+12. **Whether a keystroke can reach an agent is a fact, never a guess** — and
     the fact is now short, because every agent is a child process in a pane's
     pty. A live pane takes typing; a pane whose child has exited, or one this
     client cannot see, is a refusal that names which. Nothing is inferred from

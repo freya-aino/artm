@@ -12,7 +12,7 @@ reasoning are in [SPEC.md](SPEC.md).
 |---|---|---|
 | `cell` | `Cell` (16 bytes), `CellText`, `Attrs`, `Color`, `Underline`, `GraphemeArena` | 6 |
 | `row` | `Row`, `Run`, `RowDamage` | 9 |
-| `grid` | `Grid`, `Reflow` — emulation state, deltas, snapshots | 31 |
+| `grid` | `Grid`, `Reflow`, `MAX_WINDOW_ROWS` — emulation state, deltas, snapshots and windows | 31 |
 | `perform` | `vte::Perform`: escape sequences to grid mutations, `Unhandled` | 5 |
 | `damage` | `Damage`, `ScrollDelta` — grid-level accumulation | 5 |
 | `delta` | `GridDelta`, `GridOp`, `Snapshot`, `Cursor`, `ModeFlags` | 4 |
@@ -43,6 +43,14 @@ And the emulation corners that are easy to get wrong:
 `scroll_region_confines_line_feeds`,
 `escape_sequence_split_across_feeds_is_still_parsed`,
 `cell_is_sixteen_bytes`.
+
+Reading history is bounded, and that is what the window tests are about:
+`a_window_above_the_viewport_serves_the_rows_the_grid_retains`,
+`every_row_a_window_serves_is_the_line_that_index_names`,
+`a_window_larger_than_the_cap_is_cut_back_to_it_from_the_anchor`,
+`a_window_never_exceeds_its_bounds_whatever_it_is_asked_for`, and
+`the_viewport_clamp_on_the_old_snapshot_path_is_unchanged` — which is the one
+that keeps every pre-existing caller paying one screen for an attach.
 
 Deliberate non-features are tested as such:
 `rewrap_is_refused_rather_than_approximated`,

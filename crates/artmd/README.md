@@ -78,7 +78,7 @@ established; the containment is the response. See
 
 | Module | What it owns | State |
 |---|---|---|
-| `daemon` | All mutable state; `handle` and `tick`. No I/O at all | Serves every verb but `Scroll` |
+| `daemon` | All mutable state; `handle` and `tick`. No I/O at all | Serves every verb |
 | `serve` | The tokio loop: listener, connections, clock, signals | Complete |
 | `conn` | Framing, the codec, `SO_PEERCRED` | Complete |
 | `clients` | Per-client negotiation, subscription, queue depth | Complete |
@@ -203,14 +203,19 @@ did not start is told it has no `[[harness]]` entry and pointed at
 `artm agent spawn`; a harness since edited out of the configuration is answered
 with what *is* configured. The happy path is in
 [SPEC.md](SPEC.md#restarting-a-run).
+Each refusal names what is missing rather than failing quietly.
 
-**`Scroll`, except `ScrollTarget::Bottom`.** `Snapshot` is the only message that
-carries rows, and `artm_grid::Grid::snapshot` is **clamped to the viewport** by
-design — "scrollback is fetched with explicit requests, not smuggled into a
-snapshot" — and the explicit request was never added. So there is no wire type
-that can carry the answer to a page-up. Answering with the viewport would draw
-the present as the past; `RequestSnapshot` with a negative `region.top` is
-refused for the same reason.
+**A `Scroll` into scrollback while the alternate screen is up.** The one that
+is left of the two scrolling refusals. `Grid::scroll_up` archives nothing while
+a full-screen program is drawing, so the rows "above" such a pane are whatever
+ran *before* it: serving them would hand the user another program's screen and
+call it this one's history. The refusal says so and says that
+`ScrollTarget::Bottom` still works. Every other target — `Lines`, `Pages`,
+`Top`, `Row` — is served, bounded by the pane's height, by what it retains and
+by `artm_grid::MAX_WINDOW_ROWS`, and clamped rather than refused when it reaches
+past the oldest retained line. `RequestSnapshot` with a negative `region.top` is
+served the same way, and refused only when the pane retains nothing there at
+all: a snapshot of zero rows is indistinguishable from a pane that went blank.
 
 **`CreateSession` with `branch` or `from_ref`.** Creating a git worktree per
 session is specified and `artm-worktree` is complete, but nothing wires the two

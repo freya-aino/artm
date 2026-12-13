@@ -286,19 +286,45 @@ locking anywhere in `artmd`, and every crate below it owns its state behind
    untried.
 2. **`artm attach` serves twelve chords and no signal.** The loop is built and
    tested; what is thin is what it does with the keymap, which binds over a
-   hundred chords. Copy mode is blocked on gap 3 below. And a resize is noticed
-   by re-measuring on a 100 ms tick rather than by `SIGWINCH`, because
+   hundred chords. Copy mode scrolls and has no cursor; see gap 3. And a resize
+   is noticed by re-measuring on a 100 ms tick rather than by `SIGWINCH`, because
    `rustix`'s `sigaction` is `unsafe` and this tree forbids `unsafe` outside
    `artm-pty` — so a resize reaches the daemon within a tick instead of at once.
    The lease a client shows is also still local: nothing on the wire carries
    artm-shell's holder, so attaching to a *run's* pane is read-only by
    construction rather than by choice.
-3. **Scrollback has no path to a client.** `ScrollTarget` asks for rows above
-   the viewport, `Snapshot` is the only message that carries rows, and
-   `Grid::snapshot` is clamped to the viewport *by design* so that attach cost
-   stays bounded. The explicit scrollback request that design assumed was never
-   added, so the daemon refuses a page-up and names what is missing rather than
-   answering with the live viewport.
+3. **Scrollback has a path to a client, and copy mode has no cursor.** Closed
+   as of 2026-12-13, and what remains is a different gap in the same place.
+   `Grid::snapshot_window` is the explicit scrollback request that
+   `Grid::snapshot`'s viewport clamp was documented as assuming: a bounded
+   window ending at an anchor, clamped to what the pane retains and capped again
+   at `MAX_WINDOW_ROWS`, with the region it answers with being **what was
+   served** rather than what was asked for. The daemon serves every
+   `ScrollTarget` — `Lines`, `Pages`, `Top`, `Row`, `Bottom` — and the client
+   holds the rows in `mirror::ScrollView` and draws them; `[` then `<C-u>`,
+   `<C-d>`, `g g`, `G` are the keys, which were already in the keymap with
+   nothing behind them, and `q` returns to the live viewport.
+
+   **What it cost.** No new message and no new feature bit: a `Snapshot` whose
+   `region.top` is negative is a window of history, `Features::SCROLLBACK`
+   already gated both the requests and the reply, and `PROTO_MINOR` did not
+   move. The scroll position is the **client's**, kept per `(client, pane)` on
+   the daemon as an anchor into the history rather than as an offset from the
+   live bottom — so two clients on one session scroll independently and a pane
+   printing under a scrolled client does not slide what that client is reading
+   off the top of the screen. The client keeps no history of its own: one
+   window per scrolled pane, re-asked for with `Lines(0)` when a delta says the
+   pane moved, which is one request per scrolled pane per frame. One refusal is
+   left and it is not plumbing — a scroll into scrollback while the **alternate
+   screen** is up, because nothing is archived while a full-screen program
+   draws, so those rows belong to whatever ran before it.
+
+   **What is still missing** is copy mode's own cursor, its motions, its visual
+   modes and search: a keyboard way to *select* rather than to look. Those now
+   sit on top of a view that moves, rather than behind a gap in the protocol.
+   The client's selection is also still anchored to screen cells rather than to
+   lines of the transcript, which is why it is dropped when a pane's content
+   moves.
 4. **A `PaneId` is only unique within its session.** Each session gets its own
    slot map, so the first pane of every session is `pane:0@1` — and
    `Registry::find_pane`, offered for exactly that lookup, searches an ambiguous

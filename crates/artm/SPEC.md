@@ -505,11 +505,14 @@ select, release to copy. Requirements, in the order they bite:
 - **An empty or whitespace-only selection copies nothing and clears nothing.** A
   single click is a focus gesture, and a clipboard emptied by one loses what
   the user copied a minute ago.
-- **A selection does not survive the pane's content moving.** There is no
-  scrollback in a client ([gap 3](../../README.md#what-is-missing)), so there is
-  nothing to anchor a selection to as output scrolls under it, and a highlight
-  left in place would mark cells that no longer hold the text it was made of.
-  The same answer covers a resize. What was already copied stays copied.
+- **A selection does not survive the pane's content moving.** A selection is
+  anchored to screen cells rather than to lines of the transcript, so a
+  highlight left in place as output scrolls under it would mark cells that no
+  longer hold the text it was made of. The same answer covers a resize. What was
+  already copied stays copied. A client can now hold a window of history
+  ([`mirror::ScrollView`](src/mirror.rs)), so anchoring a selection to lines
+  rather than to cells has somewhere to live — it is a change to the selection
+  model and is not made here.
 - **The copy is an OSC 52, and the status row says what artm *sent*.** Nothing
   replies, so a terminal without the feature is indistinguishable from one that
   obliged, and artm must not claim otherwise. Too much text is refused rather
@@ -524,8 +527,46 @@ select, release to copy. Requirements, in the order they bite:
 
 `copy.yank` is served and copies the mouse's selection; it is bound in copy
 mode, which is the only place the default keymap puts it. Copy mode **proper**
-— a keyboard way to make a selection, with motions — needs scrollback and is
-not here.
+— a keyboard way to make a selection, with motions — is still not here, but it
+is no longer blocked: the rows it would move a cursor over arrive and are drawn.
+
+## Scrolling back
+
+The client holds **no scrollback.** The daemon holds it and serves a bounded
+window per request ([artmd](../artmd/SPEC.md#scrolling-whose-position-it-is)),
+and the mirror keeps one window per scrolled pane in a grid of its own. Four
+decisions, each of which could have gone the other way:
+
+- **The window is a second grid, not a write over the live one.** The live grid
+  has to go on accepting deltas while the user reads the past — otherwise
+  leaving the window costs a resync — and overwriting it would mean the next
+  delta applied to history.
+- **A viewport snapshot never ends a scroll.** It is also what a *resync*
+  carries, so a client that read "back at the bottom" off the wire would lose
+  the user's place every time a delta was dropped. Returning to the bottom is a
+  local decision taken where the key is pressed, and the mirror is told before
+  the request goes out so the screen is live by the time the next keystroke
+  reaches the pane.
+- **A delta stales the window rather than editing it.** A window may straddle
+  the viewport boundary — a half-page scroll does — so some of its rows were
+  live when it was served. The loop asks for the window again with
+  `ScrollTarget::Lines(0)`, which names no row: the daemon holds the position,
+  so only the daemon can be right about it.
+- **Leaving copy mode returns to the live viewport.** Insert mode types into
+  the pane, and a client left scrolled back would be typing into a screen it is
+  not showing. Every scrolled pane is returned, not just the shown one, because
+  the view can be re-bound while another pane is still scrolled.
+- **A pane going to the alternate screen ends the scroll, on both sides.**
+  Nothing is archived while a full-screen program draws, so the daemon refuses
+  to serve history for such a pane; a client that kept its window would draw
+  the shell's old output over a running editor forever, with a refusal on the
+  status row for company. Checked for every scrolled pane rather than only the
+  staled ones, because a dropped delta is resynced with a viewport snapshot and
+  would not have staled the window.
+
+The terminal cursor is withheld while a pane is scrolled — the live cursor is
+not on that screen — and the status row says how far back the view is, read
+from the region the daemon served rather than from the one that was asked for.
 
 ## The keys, on screen
 

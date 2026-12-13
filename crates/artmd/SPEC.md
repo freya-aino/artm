@@ -138,6 +138,43 @@ with the client and not a convenience: a daemon that exported the id, another
 variable, or nothing at all would silently turn the nesting refusal off, and the
 symptom would not be an error but a terminal nobody can type into.
 
+## Scrolling: whose position it is
+
+A session has one size and one grid per pane, and the daemon owns both. A
+**scroll position is not part of either.** It is kept per `(client, pane)` on
+`ClientState`, and the pane's grid never moves.
+
+The alternative — a position on the pane — fails the same test session geometry
+passes: two clients are attached to one session, and one of them pressing
+page-up would drag the other's screen backwards through the transcript with
+nothing on that screen to explain it. Geometry is the daemon's because a grid
+has to have *one* size; a view is the viewer's because a read of a grid costs
+nothing and can be two different reads at once.
+
+What that buys, and what it costs:
+
+- A client scrolls, and no other client is sent anything at all. The pane keeps
+  printing for everyone.
+- The position is stored as an **anchor into the history** — the absolute count
+  of lines that have ever left the viewport, minus the offset — and not as an
+  offset from the live bottom. An offset would be a lie the moment the pane
+  printed: the window would slide down the transcript and the user would watch
+  what they were reading walk off the top while the daemon reported the same
+  position. Anchored, the window holds still and the offset is what grows.
+- The daemon does not push a refreshed window. A client whose scrolled view the
+  pane has printed underneath sends `ScrollTarget::Lines(0)`, which is "serve
+  the window where I already am": the daemon holds the position, so only the
+  daemon can be right about it. One request per scrolled pane per frame, and
+  only while something is scrolled.
+- Every target is clamped to what the pane retains, and the reply's region is
+  **what was served**. A scroll that hit the oldest retained line is an answer
+  and not an error, because a page-up at the top of the history does nothing in
+  every terminal there has ever been.
+- A view belongs to an attachment: `Attach` and `Detach` both clear it. The
+  snapshots that follow an attach are the live viewport, and a remembered
+  position would have the daemon serving the past to a client painting the
+  present.
+
 ## The frame tick
 
 At most one frame per client per tick, 60 Hz-ish. Per tick:
@@ -805,12 +842,15 @@ Writes are atomic (write-then-rename). A corrupt state file must degrade to
   SAFETY comment in `artm-pty` argues that the absent `sigprocmask` reset is
   safe because nothing blocks signals, and it is this choice that has to keep
   being true for that to hold.
-- **Scrollback has no wire path.** Not a daemon decision but it surfaces here:
-  `ScrollTarget` asks for rows above the viewport and `Grid::snapshot` is
-  clamped to the viewport by design, so the daemon refuses a scroll and names
-  what is missing. Whoever adds the explicit scrollback request decides its
-  shape — a new message behind a feature bit is the obvious candidate, since
-  growing `Snapshot` would change the bytes of a message that already exists.
+- **Whether the scroll position should ever be the pane's.** Settled for now as
+  the client's — see [below](#scrolling-whose-position-it-is) — and the case for
+  the other answer is not nothing: `tmux` puts copy mode on the *pane*, so two
+  people pairing in one window see the same thing scroll. artm's panes are
+  routinely one agent each and its clients are routinely one person each, so the
+  cost of the pane answer (one user's page-up moving another's screen with
+  nothing on it to explain why) is worse here than the cost of the client answer
+  (two people pairing cannot point at the same line). If artm ever grows a
+  deliberate "follow that client" mode, this is the decision it reopens.
 - **How a project's cwd is tracked.** A project is labelled by the folder its
   session's shell is in, published through `ListSessionPaths`, and
   [ADR-0026](../artm/SPEC.md#adr-0026--two-keys-and-a-verb) wants that label to

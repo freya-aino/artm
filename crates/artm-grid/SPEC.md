@@ -82,6 +82,29 @@ trailing-blank-trimmed and run-length encoded.
   history.
 - Truncation inserts a **marker row**, so a gap in history is never silent.
 
+### Reading it: a bounded window, never the whole thing
+
+`Grid::snapshot` is clamped to the viewport by design, so that an attach costs
+one screen and not the transcript. That clamp was always written as assuming an
+explicit request for history, and `Grid::snapshot_window` is it.
+
+- A caller names a region whose `bot` anchors the window and passes a
+  `max_rows`; the answer is at most that many rows **ending at the anchor**.
+- The answer is clamped to what the grid retains and capped again at
+  `MAX_WINDOW_ROWS`, which is this crate's bound and not the caller's. A request
+  for fifty thousand rows is not a way to pay for fifty thousand rows.
+- `Snapshot::region` is **what was served, never what was asked for**. That is
+  how a caller learns there was less history than it hoped: the region it gets
+  back starts later than the one it sent. `Snapshot::dropped` says how much was
+  evicted below it.
+- One window may straddle row zero, serving history above and live rows below,
+  because a half-page scroll is exactly that shape.
+- A row the grid cannot produce encodes as an **empty row rather than being
+  skipped**: a window's rows are positional, and dropping one would shift
+  everything after it with nothing to say so.
+- `snapshot` itself is unchanged, and a test holds it to that. Every existing
+  caller still gets the viewport whatever region it names.
+
 ## Deltas and snapshots
 
 - **Deltas are lossy by design.** Under backpressure the daemon drops queued

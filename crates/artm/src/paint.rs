@@ -467,6 +467,12 @@ fn mirrored<'a>(
 ) -> PaneContent<'a> {
     match pane.and_then(|p| mirror.get(p)) {
         None => PaneContent::Waiting(unbound()),
+        // A scrolled view is drawn before the live checks, and ahead of
+        // staleness: it is a snapshot in its own right, and it was true when it
+        // was served. A dropped delta is a fact about the *live* rows, so
+        // blanking a page of history over it would hide the thing the user
+        // scrolled back to read for a reason that does not apply to it.
+        Some(m) if m.is_scrolled() => PaneContent::Grid(m.visible_grid()),
         Some(m) if !m.is_primed() => {
             PaneContent::Waiting("waiting for the first snapshot".to_owned())
         }

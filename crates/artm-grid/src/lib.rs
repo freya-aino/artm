@@ -17,7 +17,7 @@ pub mod scrollback;
 pub use cell::{Attrs, Cell, CellText, Color, GraphemeArena, Underline};
 pub use damage::{Damage, ScrollDelta};
 pub use delta::{Cursor, CursorShape, GridDelta, GridOp, ModeFlags, Snapshot, SnapshotRow};
-pub use grid::{Grid, Reflow};
+pub use grid::{Grid, MAX_WINDOW_ROWS, Reflow};
 pub use perform::Unhandled;
 pub use row::{Row, RowDamage, Run};
 pub use scrollback::{Limits, ScrollRow, Scrollback, truncation_marker};

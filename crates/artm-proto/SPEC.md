@@ -489,6 +489,36 @@ memory or throttle an agent.**
 Deltas are therefore lossy and snapshots authoritative — a client can always be
 made correct again cheaply, which is what makes dropping safe.
 
+## Scrollback rides `Snapshot`, and spends nothing
+
+A window of a pane's history is a `DaemonMsg::Snapshot` and nothing else. No new
+variant, no new bit, and the reasoning is worth keeping because the obvious
+alternative was a new message behind a new bit:
+
+- `Snapshot::region` is an `artm_core::Region`, whose `top` is an `i64` and has
+  been documented as indexing scrollback when negative since the first commit.
+  The sign is the discriminator: below zero is history, zero or above is the
+  live viewport. A new message would have been a second encoding of the same
+  rows.
+- `Features::SCROLLBACK` already gates `ClientMsg::Scroll`,
+  `ClientMsg::RequestSnapshot` **and** `DaemonMsg::Snapshot`. A peer that
+  withholds the bit therefore could never ask for history and can never be sent
+  any, which is exactly what a new bit would have bought. Spending bit 21 on it
+  would have been a bit nobody could plausibly withhold on its own.
+- Nothing was added to the struct either. Under postcard a new field is as
+  breaking as an inserted variant (`tests/golden.rs` says so), and the two
+  facts a window needs to report — how far back it is, and how much there turned
+  out to be — are `region` and `dropped`, both already there.
+- The region on the wire is always **what was served**, never what was asked
+  for. `a_snapshot_of_scrollback_is_an_ordinary_snapshot_on_the_wire` pins the
+  negative region through the codec, because the day it clamps is the day
+  somebody reaches for a new variant.
+
+The bound is `artm_grid::MAX_WINDOW_ROWS` and it is the producer's, not the
+requester's: a client asking for fifty thousand rows is not a way to pay for
+fifty thousand rows. See
+[artm-grid](../artm-grid/SPEC.md#reading-it-a-bounded-window-never-the-whole-thing).
+
 ## The event stream
 
 Subscribers receive a **monotonically numbered** stream they can resume from,

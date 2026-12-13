@@ -61,6 +61,14 @@
 //!   a split makes is only named in the *next* snapshot — which is why a split
 //!   sets a flag and the snapshot moves the cursor, and why `S`/`V` cannot
 //!   start a harness in the pane they would have made.
+//! - **A scrolled pane is the view's state, and leaving copy mode ends it.**
+//!   The rows above a pane's viewport come from the daemon on request and live
+//!   in [`crate::mirror`]; this loop decides *when* to ask. `<C-u>`, `<C-d>`,
+//!   `g g` and `G` in copy mode move the view, a delta under a scrolled pane
+//!   makes the loop ask for its window again, and leaving the modes that read
+//!   history puts every scrolled pane back on the live viewport — because the
+//!   next keystroke in insert mode goes to the pane, and typing into a screen
+//!   artm is not showing is the one thing a scrolled terminal must not allow.
 //! - **An unimplemented action says so on the status row.** The default keymap
 //!   binds well over a hundred chords and this loop serves a couple of dozen.
 //!   The rest report their own name rather than doing nothing, because a key
@@ -70,7 +78,9 @@
 use std::time::{Duration, Instant};
 
 use artm_core::{Dir, Error, Pos, Result, RunId, SessionId, Size, WindowId};
-use artm_proto::{ClientMsg, DaemonMsg, LayoutOp, PaneSummary, RunAction, SessionSnapshot};
+use artm_proto::{
+    ClientMsg, DaemonMsg, LayoutOp, PaneSummary, RunAction, ScrollTarget, SessionSnapshot,
+};
 use artm_term::{RenderBackend, TermCaps};
 
 use artm_config::Mode;
@@ -841,9 +851,10 @@ impl<D: Duplex> Attachment<D> {
                 self.needs_paint = true;
             }
             // A selection is of what is on the screen, and the screen under it
-            // just moved. There is no scrollback in a client, so there is
-            // nothing to anchor the selection to as the content scrolls out
-            // from under it — and a highlight left in place would mark cells
+            // just moved. A selection is anchored to screen cells rather than
+            // to lines of the transcript, so there is nothing to hold it still
+            // as the content scrolls out from under it — and a highlight left
+            // in place would mark cells
             // that no longer hold the text it was made of, which is worse than
             // losing it. Whatever was already sent to the clipboard stays
             // there; this drops the highlight, not the copy.
@@ -861,6 +872,7 @@ impl<D: Duplex> Attachment<D> {
                     self.client.request(&req)?;
                 }
             }
+            self.refresh_scrolled()?;
         }
         match msg {
             DaemonMsg::Attached { session, .. } => self.adopt(session),
@@ -1145,6 +1157,14 @@ impl<D: Duplex> Attachment<D> {
             Dispatch::ModeChanged(mode) => {
                 self.pending.clear();
                 self.note = unserved_mode(mode).unwrap_or_default();
+                // Leaving the modes that read history puts the view back on the
+                // live pane. A client left scrolled back with every key going
+                // to the shell again would be typing into a screen it is not
+                // showing, which is the one thing a scrolled terminal must not
+                // let you do.
+                if !reads_history(mode) {
+                    self.scroll_to_bottom()?;
+                }
                 self.needs_paint = true;
             }
             Dispatch::Pending(chord) => {
@@ -1177,11 +1197,13 @@ impl<D: Duplex> Attachment<D> {
     /// different feature with a different answer (the run's id, probably) and
     /// no demand behind it.
     ///
-    /// A **wheel** report is ignored, and that is a decision rather than an
-    /// omission: the obvious thing for it to do is scroll the shell pane, which
-    /// needs scrollback, which has no path to a client. Acting on it as a
-    /// *click* is what the decoder used to make it look like, and it would have
-    /// had a scroll silently replace the user's selection.
+    /// A **wheel** report is still ignored, and the reason has narrowed rather
+    /// than gone. The rows it would scroll to now arrive — `[` plus `<C-u>` is
+    /// the keyboard way — but a wheel notch is not a mode change, so scrolling
+    /// on it would put the pane in the past while insert mode went on typing
+    /// into it, and it would silently replace whatever the user had selected.
+    /// Acting on it as a *click* is what the decoder used to make it look like,
+    /// which was worse than both. Binding it wants copy mode's cursor first.
     fn mouse(&mut self, m: artm_term::MouseEvent) {
         if m.wheel.is_some() {
             return;
@@ -1442,6 +1464,22 @@ impl<D: Duplex> Attachment<D> {
             // keyboard way to *make* a selection is copy mode, which needs
             // scrollback and is deliberately not started here.
             "copy.yank" => self.yank(),
+            // The scroll bindings copy mode has had since the first commit,
+            // served now that there is a path for the rows. They are *view*
+            // movements: copy mode's cursor and its motions are not built, so
+            // these move what the pane shows and nothing else. Nothing new is
+            // bound — `<C-u>`, `<C-d>`, `g g` and `G` were already in the
+            // keymap with nothing behind them, and `q`/`<Esc>` out of copy mode
+            // is what returns to the live viewport.
+            "copy.half_page_up" | "copy.half_page_down" => {
+                let half = i32::from(self.view_rows().div_ceil(2));
+                let times = i32::try_from(count.clamp(1, 1_000)).unwrap_or(1);
+                let lines = half.saturating_mul(times);
+                let lines = if action.ends_with("_up") { -lines } else { lines };
+                self.scroll(ScrollTarget::Lines(lines))?;
+            }
+            "copy.top" => self.scroll(ScrollTarget::Top)?,
+            "copy.bottom" => self.scroll(ScrollTarget::Bottom)?,
             "run.interrupt" => self.control(RunAction::Interrupt)?,
             "run.kill" => self.control(RunAction::Kill)?,
             "run.restart" => self.control(RunAction::Restart)?,
@@ -1468,6 +1506,103 @@ impl<D: Duplex> Attachment<D> {
             "view.event_log" => self.toggle_overlay(was_open, Overlay::EventLog),
             "view.dashboard" => self.toggle_overlay(was_open, Overlay::Dashboard),
             other => self.note = format!("{other} is not wired into the attach loop yet"),
+        }
+        Ok(())
+    }
+
+    /// Bring every scrolled view back up to date, or end it.
+    ///
+    /// Two cases, and the second is the one that is easy to miss. A pane that
+    /// **printed** underneath a window staled it: the rows above the viewport
+    /// did not change, but the ones that were still live when the window was
+    /// served have, so the window is asked for again rather than drawn on.
+    /// That is at most one request per scrolled pane per frame, and nothing at
+    /// all when nobody is scrolled.
+    ///
+    /// A pane that has gone to the **alternate screen** ends the scroll
+    /// outright, on both sides. `Grid::scroll_up` archives nothing while a
+    /// full-screen program draws, so the daemon refuses to serve history for
+    /// such a pane — and a client that kept drawing its window would be showing
+    /// the shell's old output over a running editor, forever, with an error on
+    /// the status row for company. Checked for every scrolled pane rather than
+    /// only the staled ones, because a dropped delta is resynced with a
+    /// viewport snapshot and would not have staled the window.
+    fn refresh_scrolled(&mut self) -> Result<()> {
+        let stale = self.mirror.needing_scroll_refresh();
+        let scrolled: Vec<(artm_core::PaneId, bool)> = self
+            .mirror
+            .iter()
+            .filter(|(_, m)| m.is_scrolled())
+            .map(|(id, m)| (id, m.grid().modes().contains(artm_grid::ModeFlags::ALT_SCREEN)))
+            .collect();
+        for (pane, alt) in scrolled {
+            if alt {
+                self.mirror.to_bottom(pane);
+                self.note =
+                    "a full-screen program started here, so the view is live again".to_owned();
+                self.needs_paint = true;
+            } else if !stale.contains(&pane) {
+                continue;
+            }
+            let to = if alt { ScrollTarget::Bottom } else { ScrollTarget::Lines(0) };
+            self.client.request(&ClientMsg::Scroll { pane, to })?;
+        }
+        Ok(())
+    }
+
+    /// How many rows the view pane has, for a scroll measured in pages.
+    ///
+    /// The mirror's own geometry rather than the workbench's arithmetic,
+    /// because the daemon laid the pane out and the mirror holds what the
+    /// daemon said. Twenty-four is the fallback for a pane nothing has sized
+    /// yet, which is the same number every other unsized terminal uses.
+    fn view_rows(&self) -> u16 {
+        self.bench
+            .view_pane()
+            .and_then(|p| self.mirror.get(p))
+            .map_or(24, |m| m.grid().size().rows)
+            .max(1)
+    }
+
+    /// Ask the daemon to move this client's view of the shown pane.
+    ///
+    /// The position is the daemon's, per client and per pane, so this sends a
+    /// target and not a row: two clients on one session scroll independently
+    /// and neither of them can move the other's screen. The answer is a
+    /// snapshot the mirror routes by the sign of its region.
+    ///
+    /// Returning to the bottom is special only in that the mirror is told
+    /// locally as well — the reply is a viewport snapshot, which is also what a
+    /// resync carries, so the decision cannot be read back off the wire.
+    fn scroll(&mut self, to: ScrollTarget) -> Result<()> {
+        let Some(pane) = self.bench.view_pane() else {
+            self.note = "there is no pane here to scroll".to_owned();
+            return Ok(());
+        };
+        if !self.agreed(artm_proto::Features::SCROLLBACK) {
+            self.note = "this daemon does not serve scrollback".to_owned();
+            return Ok(());
+        }
+        if matches!(to, ScrollTarget::Bottom) {
+            self.mirror.to_bottom(pane);
+        }
+        self.client.request(&ClientMsg::Scroll { pane, to })
+    }
+
+    /// Put every scrolled pane back on the live viewport.
+    ///
+    /// Every pane and not just the shown one: the view can be re-bound to
+    /// another pane while this one is scrolled, and a pane left scrolled back
+    /// would be showing the past the next time the user looked at it with no
+    /// mode on the status row to explain why.
+    fn scroll_to_bottom(&mut self) -> Result<()> {
+        let scrolled: Vec<_> =
+            self.mirror.iter().filter(|(_, m)| m.is_scrolled()).map(|(id, _)| id).collect();
+        for pane in scrolled {
+            self.mirror.to_bottom(pane);
+            if self.agreed(artm_proto::Features::SCROLLBACK) {
+                self.client.request(&ClientMsg::Scroll { pane, to: ScrollTarget::Bottom })?;
+            }
         }
         Ok(())
     }
@@ -2000,8 +2135,25 @@ impl<D: Duplex> Attachment<D> {
         if !m.is_primed() || m.is_stale() {
             return None;
         }
+        if m.is_scrolled() {
+            // The cursor is at the live position, and the live position is not
+            // on this screen: a block sitting in the middle of a page of
+            // history would be pointing at a cell that is not where it is.
+            return None;
+        }
         let c = m.grid().cursor();
         Some((role, c.pos, c.shape, c.visible))
+    }
+
+    /// How far back the shown pane's view is, or `None` if it is live.
+    ///
+    /// Read from the window the daemon served rather than from what was asked
+    /// for, so a scroll that hit the oldest retained line reports where it
+    /// actually stopped.
+    #[must_use]
+    pub fn scrolled_back(&self) -> Option<i64> {
+        let m = self.bench.view_pane().and_then(|p| self.mirror.get(p))?;
+        m.scroll_view().map(crate::mirror::ScrollView::offset)
     }
 
     /// The status row: the mode, the counts, and what just happened.
@@ -2027,6 +2179,12 @@ impl<D: Duplex> Attachment<D> {
         s.push_str(self.bench.focus().title());
         s.push_str(": ");
         s.push_str(self.bench.lease_of(self.bench.focus()).describe());
+        if let Some(back) = self.scrolled_back() {
+            // A screen showing the past must say so. Without this the only
+            // difference between a scrolled pane and a hung one is that the
+            // hung one eventually prints something.
+            s.push_str(&format!(" · {back} lines back"));
+        }
         if self.roster.is_lagged() {
             s.push_str(" · events were dropped");
         }
@@ -2080,16 +2238,26 @@ impl<D: Duplex> Attachment<D> {
 fn unserved_mode(mode: Mode) -> Option<String> {
     let what = match mode {
         Mode::Command => "command mode has no line editor yet",
-        Mode::Search => "search needs scrollback, which no client has yet",
+        Mode::Search => "search needs a line editor and a matcher, neither of which is built",
         Mode::Picker => "the picker is the sidebar; this mode draws nothing",
         Mode::Dashboard => "the dashboard is `artm dash`; this mode draws nothing",
         Mode::PaneResize => "resizing is `<C-w>` plus a direction in normal mode",
         Mode::Visual | Mode::VisualLine | Mode::VisualBlock => {
-            "a keyboard selection needs scrollback; drag with the mouse instead"
+            "a keyboard selection needs copy mode's cursor; drag with the mouse instead"
         }
         Mode::Insert | Mode::Normal | Mode::Copy => return None,
     };
     Some(format!("{what} — <Esc> leaves {} mode", mode.name()))
+}
+
+/// Whether this mode is one in which a pane may stay scrolled back.
+///
+/// Copy mode and the three visual modes read what the pane has already printed;
+/// every other mode is about the live screen, and insert mode *types* into it.
+/// Leaving the first group for the second is what puts the view back on the
+/// bottom, so there is no way to be typing into a screen artm is not showing.
+const fn reads_history(mode: Mode) -> bool {
+    matches!(mode, Mode::Copy | Mode::Visual | Mode::VisualLine | Mode::VisualBlock)
 }
 
 /// The direction a `pane.focus_*` action means.
@@ -3586,10 +3754,11 @@ mod tests {
         );
     }
 
-    /// The scroll-underneath question, answered. There is no scrollback in a
-    /// client, so there is nothing to anchor a selection to as the content
-    /// moves; a highlight left in place would mark cells that no longer hold
-    /// the text it was made of. The copy already on the clipboard stays.
+    /// The scroll-underneath question, answered. A selection is anchored to
+    /// screen cells rather than to lines of the transcript, so there is nothing
+    /// to hold it still as the content moves; a highlight left in place would
+    /// mark cells that no longer hold the text it was made of. The copy already
+    /// on the clipboard stays.
     #[test]
     fn a_selection_is_dropped_when_the_panes_content_changes_under_it() {
         let mut g = grid_with("first line", Size::new(60, 39));
@@ -4095,6 +4264,189 @@ mod tests {
         let _ = a.step(&mut driver, &mut backend).expect("step");
         assert_eq!(a.overlay(), None, "nothing is drawn for it");
         assert!(a.status_line().contains("view.transcript"), "{}", a.status_line());
+    }
+
+    // ------------------------------------------------------- scrolling back
+
+    /// A daemon-side grid that has printed sixty lines, so there is history
+    /// behind it to serve.
+    fn shell_with_history() -> Grid {
+        let mut g = Grid::new(Size::new(60, 39), Limits::default());
+        for i in 0..60 {
+            g.feed(format!("line {i}\r\n").as_bytes());
+        }
+        g
+    }
+
+    /// Two taps of `<C-Space>` reach normal mode — one tap is the one-shot
+    /// leader chord — and `[` is copy mode, where the scroll bindings live.
+    fn into_copy_mode(a: &mut Attachment<Loopback>, backend: &mut NullBackend) {
+        let mut driver = Scripted::new(&[b"\x00", b"\x00", b"["]);
+        for _ in 0..3 {
+            a.step(&mut driver, backend).expect("step");
+        }
+        assert_eq!(a.router.mode(), Mode::Copy);
+    }
+
+    /// The client half of gap 3, end to end: a key that was bound to nothing
+    /// now asks for rows above the viewport, and the daemon's answer is drawn.
+    #[test]
+    fn paging_up_in_copy_mode_asks_for_history_and_draws_what_comes_back() {
+        let g = shell_with_history();
+        let (mut a, mut peer) = attached(vec![pane(0, None)], &[(pane_id(0), &g)]);
+        let mut backend = NullBackend::new(SCREEN);
+        into_copy_mode(&mut a, &mut backend);
+        let _ = peer.received();
+
+        // `<C-u>`, which has been in the keymap since the first commit.
+        let mut driver = Scripted::new(&[b"\x15"]);
+        a.step(&mut driver, &mut backend).expect("step");
+        let sent = peer.received().expect("decode");
+        assert!(
+            sent.iter().any(|m| matches!(
+                m,
+                ClientMsg::Scroll { pane, to: ScrollTarget::Lines(-20) } if *pane == pane_id(0)
+            )),
+            "a half page of a 39-row pane is 20 lines: {sent:?}"
+        );
+
+        // The daemon answers with the window, and it is what gets drawn.
+        let rows = i64::from(g.size().rows);
+        let window = g.snapshot_window(
+            artm_core::Region { top: -20, bot: rows - 20, left: 0, right: g.size().cols },
+            g.size().rows,
+        );
+        peer.say(&DaemonMsg::Snapshot { pane: pane_id(0), grid: Box::new(window) }).unwrap();
+        // A key this mode binds to nothing, so the pass absorbs the snapshot and
+        // changes nothing else. An exhausted `Scripted` reads as a terminal that
+        // vanished, which ends the attachment, so a pass that has to stay live
+        // needs a key in it.
+        let mut driver = Scripted::new(&[b"z"]);
+        a.step(&mut driver, &mut backend).expect("step");
+
+        assert_eq!(a.scrolled_back(), Some(20));
+        let first = g.line_text(-20).unwrap_or_default().trim_end().to_owned();
+        assert!(!first.is_empty(), "the fixture must have history");
+        let drawn = (0..SCREEN.rows).any(|r| a.painter().row_text(r).contains(&first));
+        assert!(drawn, "the window's first line must appear on the composed screen");
+        assert!(a.status_line().contains("20 lines back"), "{}", a.status_line());
+        assert!(a.cursor().is_none(), "the live cursor is not on this screen");
+    }
+
+    /// Leaving copy mode is how you get back, and it must not need a round trip
+    /// to take effect: the next key goes to the shell, so the screen has to be
+    /// the shell's again before it does.
+    #[test]
+    fn leaving_copy_mode_returns_to_the_live_viewport_at_once() {
+        let g = shell_with_history();
+        let (mut a, mut peer) = attached(vec![pane(0, None)], &[(pane_id(0), &g)]);
+        let mut backend = NullBackend::new(SCREEN);
+        into_copy_mode(&mut a, &mut backend);
+
+        let rows = i64::from(g.size().rows);
+        let window = g.snapshot_window(
+            artm_core::Region { top: -20, bot: rows - 20, left: 0, right: g.size().cols },
+            g.size().rows,
+        );
+        peer.say(&DaemonMsg::Snapshot { pane: pane_id(0), grid: Box::new(window) }).unwrap();
+        let _ = peer.received();
+
+        // The window and the key arrive in one pass: the wire is absorbed
+        // first, so the view is scrolled back by the time `q` is dispatched.
+        let mut driver = Scripted::new(&[b"q"]);
+        a.step(&mut driver, &mut backend).expect("step");
+        assert_eq!(a.router.mode(), Mode::Insert);
+        assert_eq!(a.scrolled_back(), None, "the view is live before the reply arrives");
+        let sent = peer.received().expect("decode");
+        assert!(
+            sent.iter().any(|m| matches!(m, ClientMsg::Scroll { to: ScrollTarget::Bottom, .. })),
+            "and the daemon is told, so its idea of this client's view matches: {sent:?}"
+        );
+    }
+
+    /// `g g` and `G` were bound to nothing too. They are view movements, not
+    /// copy mode's cursor: the cursor and its motions are the next thing to
+    /// build on this, and nothing here pretends to be them.
+    #[test]
+    fn the_top_and_bottom_bindings_ask_for_the_ends_of_the_history() {
+        let g = shell_with_history();
+        let (mut a, mut peer) = attached(vec![pane(0, None)], &[(pane_id(0), &g)]);
+        let mut backend = NullBackend::new(SCREEN);
+        into_copy_mode(&mut a, &mut backend);
+        let _ = peer.received();
+
+        let mut driver = Scripted::new(&[b"g", b"g", b"G"]);
+        for _ in 0..3 {
+            a.step(&mut driver, &mut backend).expect("step");
+        }
+        let sent = peer.received().expect("decode");
+        assert!(
+            sent.iter().any(|m| matches!(m, ClientMsg::Scroll { to: ScrollTarget::Top, .. })),
+            "{sent:?}"
+        );
+        assert!(
+            sent.iter().any(|m| matches!(m, ClientMsg::Scroll { to: ScrollTarget::Bottom, .. })),
+            "{sent:?}"
+        );
+    }
+
+    /// A full-screen program starting under a scrolled view ends the scroll on
+    /// both sides. Nothing is archived while the alternate screen is up, so a
+    /// client that kept its window would draw the shell's old output over a
+    /// running editor forever, with the daemon refusing every refresh.
+    #[test]
+    fn a_pane_going_to_the_alternate_screen_ends_a_scroll_rather_than_freezing_it() {
+        let mut g = shell_with_history();
+        let (mut a, mut peer) = attached(vec![pane(0, None)], &[(pane_id(0), &g)]);
+        let mut backend = NullBackend::new(SCREEN);
+        into_copy_mode(&mut a, &mut backend);
+
+        let rows = i64::from(g.size().rows);
+        let window = g.snapshot_window(
+            artm_core::Region { top: -20, bot: rows - 20, left: 0, right: g.size().cols },
+            g.size().rows,
+        );
+        peer.say(&DaemonMsg::Snapshot { pane: pane_id(0), grid: Box::new(window) }).unwrap();
+        let mut driver = Scripted::new(&[b"z"]);
+        a.step(&mut driver, &mut backend).expect("step");
+        assert_eq!(a.scrolled_back(), Some(20));
+        let _ = peer.received();
+
+        // What an editor writes when it takes the screen, arriving as a delta.
+        g.feed(b"\x1b[?1049h\x1b[2J\x1b[Hediting");
+        peer.say(&DaemonMsg::FrameDelta {
+            epoch: 1,
+            panes: vec![(pane_id(0), g.take_delta())],
+            focus: pane_id(0),
+        })
+        .unwrap();
+        let mut driver = Scripted::new(&[b"z"]);
+        a.step(&mut driver, &mut backend).expect("step");
+
+        assert_eq!(a.scrolled_back(), None, "the window is gone, not merely stale");
+        let sent = peer.received().expect("decode");
+        assert!(
+            sent.iter().any(|m| matches!(m, ClientMsg::Scroll { to: ScrollTarget::Bottom, .. })),
+            "and the daemon is told, so the two agree about where this client is: {sent:?}"
+        );
+    }
+
+    /// A refusal from the daemon — the alternate screen is the one left — is a
+    /// sentence on the status row and not the end of the attachment.
+    #[test]
+    fn a_refused_scroll_is_reported_and_the_session_survives_it() {
+        let g = shell_with_history();
+        let (mut a, mut peer) = attached(vec![pane(0, None)], &[(pane_id(0), &g)]);
+        let mut backend = NullBackend::new(SCREEN);
+        peer.say(&DaemonMsg::Error {
+            code: artm_proto::ErrorCode::InvalidRequest,
+            text: "pane is on the alternate screen".into(),
+        })
+        .unwrap();
+        let mut driver = Scripted::empty();
+        a.step(&mut driver, &mut backend).expect("step");
+        assert!(a.status_line().contains("alternate screen"), "{}", a.status_line());
+        assert_eq!(a.scrolled_back(), None);
     }
 
     /// A terminal too small for a box is left alone rather than drawn into,

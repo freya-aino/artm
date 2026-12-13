@@ -116,6 +116,11 @@ in `Cell`-adjacent structures. Required properties:
 - Empty rects never intersect anything, including themselves.
 - `Region` indexes rows with `i64`, where row 0 is the top of the viewport and
   `-1` is the most recently scrolled-out line. `top` inclusive, `bot` exclusive.
+  The signed row is **load-bearing on the wire**: a `DaemonMsg::Snapshot` whose
+  `region.top` is negative is a window of a pane's history, and the sign is the
+  only thing that distinguishes it from live state. Scrollback therefore needed
+  no message of its own — see
+  [artm-proto](../artm-proto/SPEC.md#scrollback-rides-snapshot-and-spends-nothing).
 
 ## The error type
 

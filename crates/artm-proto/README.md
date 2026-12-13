@@ -54,6 +54,16 @@ lives in the agent's own process, and the only thing a daemon can say to a
 process is a signal — which is `Interrupt` already.
 
 The minor was at 5 because of the **agent vocabulary**: `ReportAgentState`,
+**Scrollback did not move the minor at all**, which is the point worth noting
+about it: a window of a pane's history is an ordinary `DaemonMsg::Snapshot`
+whose `region.top` is negative, gated by the `SCROLLBACK` bit that already
+existed, with no variant appended and no field added. The daemon serves it and
+the client draws it as of 2026-12-13. See
+[SPEC.md](SPEC.md#scrollback-rides-snapshot-and-spends-nothing) for why a new
+message behind a new bit — the obvious shape, and what this crate's own notes
+predicted — was the wrong one.
+
+The minor is at 5 because of the **agent vocabulary**: `ReportAgentState`,
 `ListAgents`, `AgentList` and `SpawnHarness`, on `Features::AGENT_STATE` (bit
 18) and `Features::HARNESS_SPAWN` (bit 19), plus `Reason::HarnessReported`
 appended beside `ModelAsked`. It is what lets a harness artm did not write say

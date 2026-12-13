@@ -244,17 +244,27 @@ impl ClientCaps {
 }
 
 /// How far to scroll a pane's view.
+///
+/// Every variant is relative to **this client's** position in that pane, which
+/// the daemon keeps per client: two clients attached to one session scroll
+/// independently and neither moves the pane. The answer is a
+/// [`DaemonMsg::Snapshot`] whose region says where the view actually landed,
+/// because every target is clamped to the history the pane still retains.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ScrollTarget {
-    /// Negative is into scrollback.
+    /// Negative is into scrollback. `Lines(0)` is a re-read of the window
+    /// where the view already is, which is how a client refreshes a scrolled
+    /// view after the pane printed something underneath it.
     Lines(i32),
+    /// Pages of this pane's own height. Negative is into scrollback.
     Pages(i32),
     /// Back to the live viewport.
     Bottom,
     /// The oldest retained line.
     Top,
-    /// An absolute row, negative indexing scrollback.
+    /// An absolute row, negative indexing scrollback. The row named becomes
+    /// the **top** row of the view.
     Row(i64),
 }
 
@@ -511,10 +521,24 @@ pub enum ClientMsg {
         window: WindowId,
         op: LayoutOp,
     },
+    /// Move this client's view of a pane, and be sent what it now shows.
+    ///
+    /// Answered with [`DaemonMsg::Snapshot`]. The position is per client and
+    /// per pane and lives on the daemon, so the pane itself never moves and a
+    /// second client attached to the same session is unaffected.
     Scroll {
         pane: PaneId,
         to: ScrollTarget,
     },
+    /// Ask for one region of a pane outright, without moving this client's
+    /// view.
+    ///
+    /// A region whose `top` is zero or more is the live viewport and is what a
+    /// resync asks for. A region whose `top` is negative is a window of
+    /// scrollback, bounded by
+    /// [`artm_grid::MAX_WINDOW_ROWS`] and by what
+    /// the pane retains; the reply's own region says what that turned out to
+    /// be.
     RequestSnapshot {
         pane: PaneId,
         region: Region,
@@ -726,7 +750,24 @@ pub enum DaemonMsg {
         panes: Vec<(PaneId, GridDelta)>,
         focus: PaneId,
     },
-    /// Authoritative state, sent on attach and after any delta loss.
+    /// Authoritative state, sent on attach, after any delta loss, and in
+    /// answer to a [`ClientMsg::Scroll`] or [`ClientMsg::RequestSnapshot`].
+    ///
+    /// **This is also the message that carries scrollback**, and it needed no
+    /// new variant to do it: `Snapshot::region` is an
+    /// [`artm_core::Region`], whose `top` has been able to name a row above the
+    /// viewport since the first commit. A region whose `top` is negative is a
+    /// window of history; a region whose `top` is zero or more is the live
+    /// viewport. The receiving client tells them apart by the sign, which is
+    /// why no [`Features`] bit was spent on it either — [`Features::SCROLLBACK`]
+    /// already gates both requests and this reply, and a daemon that withholds
+    /// the bit still answers nothing it used to answer differently.
+    ///
+    /// The region is always **what was served**, never what was asked for: the
+    /// daemon bounds a window by
+    /// [`artm_grid::MAX_WINDOW_ROWS`] and by what
+    /// the pane still retains, so a client learns how much history there was by
+    /// reading the region it got back.
     Snapshot {
         pane: PaneId,
         grid: Box<Snapshot>,
@@ -983,6 +1024,33 @@ mod tests {
             passthrough: false,
         };
         assert_eq!(m.required_feature(), None);
+    }
+
+    /// The claim that scrollback needed no new message, held to the wire.
+    ///
+    /// `Snapshot`'s region has carried a signed `top` since the first commit,
+    /// so a window of history is an existing message with an existing shape and
+    /// an existing feature bit. If this regresses — a codec that clamps, a
+    /// region that goes unsigned — the next person reaches for a new variant,
+    /// and under postcard every variant after it renumbers.
+    #[test]
+    fn a_snapshot_of_scrollback_is_an_ordinary_snapshot_on_the_wire() {
+        let size = Size::new(8, 4);
+        let mut grid = artm_grid::Grid::new(size, artm_grid::Limits::default());
+        for i in 0..20 {
+            grid.feed(format!("l{i}\r\n").as_bytes());
+        }
+        let region = Region { top: -4, bot: 0, left: 0, right: 8 };
+        let msg = DaemonMsg::Snapshot {
+            pane: PaneId::from_parts(1, 1),
+            grid: Box::new(grid.snapshot_window(region, 4)),
+        };
+        assert_eq!(msg.required_feature(), Some(Features::SCROLLBACK), "the bit already exists");
+        let bytes = postcard::to_allocvec(&msg).unwrap();
+        let back: DaemonMsg = postcard::from_bytes(&bytes).unwrap();
+        let DaemonMsg::Snapshot { grid: back, .. } = back else { panic!("not a snapshot") };
+        assert_eq!(back.region, region, "a negative region must survive the round trip");
+        assert_eq!(back.rows.len(), 4);
     }
 
     #[test]

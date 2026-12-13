@@ -33,7 +33,7 @@ use artm_proto::{
 use artm_pty::{PtyConfig, PtySupervisor, Signal};
 use artm_session::{Axis, NewSession, Pane, PaneKind, Registry};
 
-use crate::clients::{ClientState, ClientTable};
+use crate::clients::{ClientState, ClientTable, ScrollAnchor};
 use crate::provider::Prober;
 use crate::runs::{RunRecord, RunTable};
 
@@ -182,6 +182,41 @@ pub struct Daemon {
     shutting_down: bool,
     /// When the daemon last had a session, for `daemon.idle_shutdown`.
     idle_since_ms: Option<u64>,
+}
+
+/// Where a [`ScrollTarget`] lands, in rows above the live bottom.
+///
+/// Pure arithmetic over four numbers, kept out of [`Daemon::scroll`] so the
+/// cases that matter — the top, the bottom, a pane with no history, a count
+/// that would overflow — are testable without a pane, a client or a grid.
+///
+/// Clamped to `[0, retained]` at the end, once, which is the invariant every
+/// caller depends on: a target can name any row it likes and the answer is
+/// always a row this pane still holds. Negative counts reach into scrollback,
+/// which is [`ScrollTarget`]'s own convention.
+#[must_use]
+const fn scroll_offset(to: ScrollTarget, current: u64, rows: u16, retained: u64) -> u64 {
+    let here = current as i64;
+    let want = match to {
+        ScrollTarget::Bottom => 0,
+        ScrollTarget::Top => retained as i64,
+        // Saturating rather than wrapping: a client is free to send
+        // `Lines(i32::MIN)` and the honest reading of it is "as far as you go".
+        ScrollTarget::Lines(n) => here.saturating_sub(n as i64),
+        ScrollTarget::Pages(n) => {
+            let page = if rows == 0 { 1 } else { rows as i64 };
+            here.saturating_sub((n as i64).saturating_mul(page))
+        }
+        ScrollTarget::Row(r) => r.saturating_neg(),
+    };
+    let max = retained as i64;
+    if want < 0 {
+        0
+    } else if want > max {
+        retained
+    } else {
+        want.unsigned_abs()
+    }
 }
 
 impl std::fmt::Debug for Daemon {
@@ -961,6 +996,12 @@ impl Daemon {
             s.last_activity_ms = now_ms;
         }
         if let Some(c) = self.clients.get_mut(client) {
+            // An attach draws a fresh screen from the snapshots that follow it,
+            // and those are the live viewport. Any view into history from a
+            // previous attachment is gone with it; keeping one would have the
+            // daemon believe this client is reading the past while it paints
+            // the present.
+            c.scroll.clear();
             c.attached = Some(target);
             c.caps = Some(caps);
             // Only if it was negotiated: the bit is the licence, the field is
@@ -1007,7 +1048,14 @@ impl Daemon {
     }
 
     fn detach(&mut self, client: ClientId, now_ms: u64) -> Vec<Out> {
-        let was = self.clients.get_mut(client).and_then(|c| c.attached.take());
+        let was = self.clients.get_mut(client).and_then(|c| {
+            // A view into a pane's history belongs to an attachment: the next
+            // `Attach` is a fresh screen, and a client that reattached onto a
+            // scroll position it had forgotten about would be shown the past
+            // and told nothing.
+            c.scroll.clear();
+            c.attached.take()
+        });
         let mut out = self.reply(client, DaemonMsg::Detached);
         if let Some(session) = was {
             self.reg.detach_client(client);
@@ -1299,50 +1347,98 @@ impl Daemon {
         out
     }
 
-    /// Scrolling, which this daemon cannot serve and says so.
+    /// Move one client's view of a pane, and send it what that view shows.
     ///
-    /// Not an unfinished path: there is no wire type that can carry the answer.
-    /// `ScrollTarget` asks for rows above the viewport, and `Snapshot` is the
-    /// only message that carries rows — but `Grid::snapshot` is documented as
-    /// **clamped to the viewport**, deliberately, so that attach cost stays
-    /// bounded and "scrollback is fetched with explicit requests, not smuggled
-    /// into a snapshot". The explicit request was never added.
+    /// Every target is served: `Lines`, `Pages`, `Top` and `Row` land somewhere
+    /// in the retained history, `Bottom` returns to the live viewport, and the
+    /// answer is always a [`DaemonMsg::Snapshot`] whose region says where the
+    /// view *actually* landed. No new message and no new feature bit: a
+    /// `Snapshot`'s region has always been able to name rows above the
+    /// viewport, and [`artm_grid::Grid::snapshot_window`] is the bounded read
+    /// that `Grid::snapshot`'s viewport clamp was documented as assuming.
     ///
-    /// So the two honest options were to answer with the viewport, which a
-    /// client would draw as though it were scrollback, or to refuse and name
-    /// what is missing. A terminal that silently ignores a page-up is worse
-    /// than one that says it cannot page up.
+    /// **Three bounds, because a page-up must not cost the history.** The
+    /// window is the pane's own height; it is clamped to the oldest line the
+    /// pane still retains; and `artm-grid` caps it again at
+    /// [`artm_grid::MAX_WINDOW_ROWS`] whatever anybody asks for. A target that
+    /// reaches past the oldest retained line is clamped rather than refused,
+    /// and the client is told by the region it gets back — refusing would mean
+    /// a page-up at the top of the history did nothing, which is the behaviour
+    /// a terminal has.
+    ///
+    /// **The one refusal left** is the alternate screen. `Grid::scroll_up`
+    /// archives nothing while a full-screen program is drawing, so the
+    /// scrollback behind an editor is the shell's output from before the editor
+    /// started. Serving that as "the rows above this pane" would hand the user
+    /// a different program's screen and call it history, so a scroll into
+    /// scrollback is refused while the alternate screen is up and the refusal
+    /// says which program's history it would have been.
     fn scroll(&mut self, client: ClientId, pane: PaneId, to: ScrollTarget) -> Vec<Out> {
-        if self.pane_of(client, pane).is_none() {
+        let Some(p) = self.pane_of(client, pane) else {
             return self.fail(
                 client,
                 ErrorCode::NotFound,
                 format!("pane {pane} is not in the session this client is attached to"),
             );
-        }
-        if matches!(to, ScrollTarget::Bottom) {
-            // The one target that is already true: the viewport *is* the
-            // bottom, so a client returning to it needs nothing but the
-            // snapshot it can already ask for.
-            let Some(p) = self.pane_of(client, pane) else { return Vec::new() };
-            return self.reply(
+        };
+        let size = p.grid.size();
+        let retained = u64::try_from(p.grid.scrollback().len()).unwrap_or(u64::MAX);
+        let scrolled_out = retained.saturating_add(p.grid.scrollback().dropped());
+        let alt = p.grid.modes().contains(artm_grid::ModeFlags::ALT_SCREEN);
+        let current = self
+            .clients
+            .get(client)
+            .and_then(|c| c.scroll.get(&pane))
+            .map_or(0, |a| a.offset(scrolled_out))
+            .min(retained);
+        let want = scroll_offset(to, current, size.rows, retained);
+        if want > 0 && alt {
+            return self.fail(
                 client,
-                DaemonMsg::Snapshot {
-                    pane,
-                    grid: Box::new(p.grid.snapshot(Region::viewport(p.grid.size()))),
-                },
+                ErrorCode::InvalidRequest,
+                format!(
+                    "pane {pane} is on the alternate screen, so the {retained} retained lines \
+                     behind it belong to whatever ran before this program, not to this one: \
+                     artm keeps one grid per pane and archives nothing while the alternate \
+                     screen is up. Scroll with the program's own keys, or leave it and scroll \
+                     then. `ScrollTarget::Bottom` still works."
+                ),
             );
         }
-        self.fail(
-            client,
-            ErrorCode::InvalidRequest,
-            "this daemon cannot serve a scroll into scrollback: `Snapshot` is the only message \
-             that carries rows and `artm_grid::Grid::snapshot` is clamped to the viewport by \
-             design, so there is no wire type that can carry the answer. `ScrollTarget::Bottom` \
-             works. See crates/artmd/README.md.",
-        )
+        // The window is the pane's own height and moves as one: both ends shift
+        // together, so what the user sees is a viewport-sized slice of the
+        // transcript rather than a shrinking strip of it.
+        let region = Region {
+            top: -i64::try_from(want).unwrap_or(i64::MAX),
+            bot: i64::from(size.rows) - i64::try_from(want).unwrap_or(i64::MAX),
+            left: 0,
+            right: size.cols,
+        };
+        let grid = if want == 0 {
+            p.grid.snapshot(Region::viewport(size))
+        } else {
+            p.grid.snapshot_window(region, size.rows)
+        };
+        // Record where the view ended up, from the region that was served
+        // rather than from the one that was asked for: a clamped scroll must
+        // not leave the daemon believing the client is somewhere it is not.
+        let served = u64::try_from(-grid.region.top.min(0)).unwrap_or(0);
+        if let Some(c) = self.clients.get_mut(client) {
+            if served == 0 {
+                c.scroll.remove(&pane);
+            } else {
+                c.scroll.insert(pane, ScrollAnchor::from_offset(scrolled_out, served));
+            }
+        }
+        self.reply(client, DaemonMsg::Snapshot { pane, grid: Box::new(grid) })
     }
 
+    /// One region of a pane, without moving this client's view.
+    ///
+    /// A region at or above row zero is the live viewport and is what a resync
+    /// asks for. A region reaching above it is a window of history, served
+    /// through the same bounded path a scroll takes — it used to be refused
+    /// because nothing could carry the answer.
     fn snapshot(&mut self, client: ClientId, pane: PaneId, region: Region) -> Vec<Out> {
         let Some(p) = self.pane_of(client, pane) else {
             return self.fail(
@@ -1358,22 +1454,33 @@ impl Daemon {
                 format!("{region:?} is empty, so there is nothing to snapshot"),
             );
         }
-        if region.top < 0 {
-            // Refused rather than clamped. `Grid::snapshot` would silently
-            // return the viewport, and a client that asked for scrollback and
-            // got the viewport would draw the present as the past.
+        if region.top >= 0 {
+            return self.reply(
+                client,
+                DaemonMsg::Snapshot { pane, grid: Box::new(p.grid.snapshot(region)) },
+            );
+        }
+        // A window, capped by artm-grid rather than by the request: a client
+        // asking for fifty thousand rows is answered with the newest
+        // `MAX_WINDOW_ROWS` of what it asked for, and the reply's region says
+        // so.
+        let grid = p.grid.snapshot_window(region, artm_grid::MAX_WINDOW_ROWS);
+        if grid.region.is_empty() {
+            // Clamping emptied it, which means there is no history there at
+            // all. Refused rather than answered with zero rows, because a
+            // snapshot of nothing is indistinguishable from a pane that went
+            // blank.
             return self.fail(
                 client,
                 ErrorCode::InvalidRequest,
                 format!(
-                    "a region starting at row {} asks for scrollback, and `artm_grid`'s \
-                     snapshot is clamped to the viewport by design: it would answer with the \
-                     live rows instead. Nothing in the protocol can carry scrollback rows yet.",
-                    region.top
+                    "pane {pane} retains {} rows above its viewport, so {region:?} names no \
+                     line it still holds",
+                    p.grid.scrollback().len()
                 ),
             );
         }
-        self.reply(client, DaemonMsg::Snapshot { pane, grid: Box::new(p.grid.snapshot(region)) })
+        self.reply(client, DaemonMsg::Snapshot { pane, grid: Box::new(grid) })
     }
 
     // ---- events ----
@@ -4810,22 +4917,23 @@ pub(crate) mod tests {
 
     // ---- scrollback ----
 
-    /// The gap this names is real and is not in this crate: `Snapshot` is the
-    /// only message that carries rows, and `Grid::snapshot` is clamped to the
-    /// viewport on purpose. Answering a page-up with the live viewport would
-    /// be drawing the present as the past.
-    #[test]
-    fn scrolling_into_scrollback_is_refused_with_what_is_missing() {
-        let mut d = daemon();
-        let c = join(&mut d);
-        let session = create(&mut d, c, "work");
+    /// Attach `c` and print `lines` numbered lines into the session's focused
+    /// pane, so some of them are in scrollback and the rest are on screen.
+    fn with_history(d: &mut Daemon, c: ClientId, lines: usize) -> (SessionId, PaneId) {
+        let session = create(d, c, "work");
         d.handle(
             c,
             &ClientMsg::Attach { session: Some(session), caps: caps(), passthrough: false },
             0,
         );
         let pane = d.reg.get(session).and_then(artm_session::Session::focus).unwrap();
-        for i in 0..60 {
+        feed(d, session, pane, lines, 0);
+        (session, pane)
+    }
+
+    /// Print `lines` numbered lines starting at `from` into one pane.
+    fn feed(d: &mut Daemon, session: SessionId, pane: PaneId, lines: usize, from: usize) {
+        for i in from..from + lines {
             d.reg
                 .get_mut(session)
                 .unwrap()
@@ -4833,52 +4941,331 @@ pub(crate) mod tests {
                 .unwrap()
                 .feed(format!("line {i}\r\n").as_bytes());
         }
-        assert!(
-            !d.reg.get(session).unwrap().pane(pane).unwrap().grid.scrollback().is_empty(),
-            "the rows are there; it is the wire that cannot carry them"
-        );
-        let out = d.handle(c, &ClientMsg::Scroll { pane, to: ScrollTarget::Pages(-1) }, 0);
-        match &out[0].msg {
-            DaemonMsg::Error { code, text } => {
-                assert_eq!(*code, ErrorCode::InvalidRequest);
-                assert!(text.contains("clamped to the viewport"), "{text}");
-            }
-            other => panic!("expected a refusal naming what is missing, got {other:?}"),
-        }
+    }
 
-        // Returning to the bottom is the one target that can be answered.
-        let out = d.handle(c, &ClientMsg::Scroll { pane, to: ScrollTarget::Bottom }, 0);
-        match &out[0].msg {
-            DaemonMsg::Snapshot { grid, .. } => assert_eq!(grid.region.top, 0),
-            other => panic!("{other:?}"),
+    /// How many rows this pane retains above its viewport.
+    fn retained(d: &Daemon, session: SessionId, pane: PaneId) -> usize {
+        d.reg.get(session).unwrap().pane(pane).unwrap().grid.scrollback().len()
+    }
+
+    /// The one snapshot a reply carries, or a panic naming what came instead.
+    fn snapshot_of(out: &[Out]) -> &artm_grid::Snapshot {
+        out.iter()
+            .find_map(|o| match &o.msg {
+                DaemonMsg::Snapshot { grid, .. } => Some(&**grid),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("expected a snapshot, got {out:?}"))
+    }
+
+    /// The text of every row a snapshot carries, in order.
+    fn snapshot_text(snap: &artm_grid::Snapshot) -> Vec<String> {
+        snap.rows
+            .iter()
+            .map(|sr| {
+                let mut row = artm_grid::Row::new(snap.size.cols);
+                row.apply_runs(0, &sr.runs);
+                row.text(|_| None)
+            })
+            .collect()
+    }
+
+    /// The path gap 3 was about: a page-up is answered with the rows above the
+    /// viewport, and each of them is the line its index names in the daemon's
+    /// own grid. If this regresses, a client draws the present as the past.
+    #[test]
+    fn a_page_up_is_served_with_the_rows_above_the_viewport() {
+        let mut d = daemon();
+        let c = join(&mut d);
+        let (session, pane) = with_history(&mut d, c, 60);
+        assert!(retained(&d, session, pane) > 24, "there is history to ask for");
+
+        let out = d.handle(c, &ClientMsg::Scroll { pane, to: ScrollTarget::Pages(-1) }, 0);
+        let snap = snapshot_of(&out);
+        assert_eq!(snap.region.top, -24, "one page of a 24-row pane");
+        assert_eq!(snap.region.bot, 0);
+        assert_eq!(snap.rows.len(), 24, "the window is the pane's own height");
+
+        let grid = &d.reg.get(session).unwrap().pane(pane).unwrap().grid;
+        let text = snapshot_text(snap);
+        for (n, idx) in (snap.region.top..snap.region.bot).enumerate() {
+            assert_eq!(text[n], grid.line_text(idx).unwrap_or_default(), "row {n} is line {idx}");
         }
     }
 
+    /// Every target, not just `Bottom`. Each one lands inside the history and
+    /// the reply says where, which is the contract a client draws from.
     #[test]
-    fn a_snapshot_of_a_negative_region_is_refused_rather_than_answered_with_the_viewport() {
+    fn every_scroll_target_is_served_and_the_reply_says_where_it_landed() {
         let mut d = daemon();
         let c = join(&mut d);
-        let session = create(&mut d, c, "work");
-        d.handle(
-            c,
-            &ClientMsg::Attach { session: Some(session), caps: caps(), passthrough: false },
-            0,
+        let (session, pane) = with_history(&mut d, c, 60);
+        let held = i64::try_from(retained(&d, session, pane)).unwrap();
+
+        let cases: &[(ScrollTarget, i64)] = &[
+            (ScrollTarget::Lines(-5), -5),
+            (ScrollTarget::Lines(2), -3),
+            (ScrollTarget::Pages(-1), -27),
+            (ScrollTarget::Top, -held),
+            (ScrollTarget::Row(-9), -9),
+            (ScrollTarget::Bottom, 0),
+        ];
+        for (to, expect) in cases {
+            let out = d.handle(c, &ClientMsg::Scroll { pane, to: *to }, 0);
+            let snap = snapshot_of(&out);
+            assert_eq!(snap.region.top, *expect, "{to:?} landed at {:?}", snap.region);
+            assert_eq!(
+                snap.region.bot,
+                24 + expect,
+                "both ends of the window move together: {to:?}"
+            );
+        }
+    }
+
+    /// A scroll past the oldest retained line is clamped, not refused: a
+    /// page-up at the top of the history does nothing in every terminal, and
+    /// an error there would be a client telling the user artm is broken.
+    #[test]
+    fn a_scroll_past_the_oldest_retained_line_stops_at_it() {
+        let mut d = daemon();
+        let c = join(&mut d);
+        let (session, pane) = with_history(&mut d, c, 60);
+        let held = i64::try_from(retained(&d, session, pane)).unwrap();
+
+        for _ in 0..4 {
+            let out = d.handle(c, &ClientMsg::Scroll { pane, to: ScrollTarget::Pages(-10) }, 0);
+            assert_eq!(snapshot_of(&out).region.top, -held, "clamped to the oldest line retained");
+        }
+        // And `Row` naming a line that was never printed is the same answer.
+        let out = d.handle(c, &ClientMsg::Scroll { pane, to: ScrollTarget::Row(-999_999) }, 0);
+        assert_eq!(snapshot_of(&out).region.top, -held);
+    }
+
+    /// A pane with no history at all answers a page-up with the live viewport,
+    /// because that is where the view is and the region says so. An empty
+    /// window would be a blank screen; a refusal would be a key reporting a
+    /// fault for doing the only thing it could.
+    #[test]
+    fn a_page_up_in_a_pane_with_no_scrollback_answers_with_the_live_viewport() {
+        let mut d = daemon();
+        let c = join(&mut d);
+        let (session, pane) = with_history(&mut d, c, 0);
+        assert_eq!(retained(&d, session, pane), 0);
+
+        let out = d.handle(c, &ClientMsg::Scroll { pane, to: ScrollTarget::Pages(-3) }, 0);
+        let snap = snapshot_of(&out);
+        assert_eq!(snap.region, Region { top: 0, bot: 24, left: 0, right: 80 });
+        assert!(
+            d.clients.get(c).unwrap().scroll.is_empty(),
+            "a view that never moved is not a view the daemon must remember"
         );
-        let pane = d.reg.get(session).and_then(artm_session::Session::focus).unwrap();
+    }
+
+    /// The cap is artm-grid's and a client cannot raise it. If this regresses,
+    /// one `RequestSnapshot` costs the whole retained history on the socket —
+    /// the cost the viewport clamp exists to bound.
+    #[test]
+    fn a_request_for_more_rows_than_the_cap_is_cut_back_to_it() {
+        let mut d = daemon();
+        let c = join(&mut d);
+        let (_, pane) = with_history(&mut d, c, 3_000);
         let out = d.handle(
             c,
             &ClientMsg::RequestSnapshot {
                 pane,
-                region: Region { top: -10, bot: 14, left: 0, right: 80 },
+                region: Region { top: -50_000, bot: 0, left: 0, right: 80 },
+            },
+            0,
+        );
+        let snap = snapshot_of(&out);
+        assert_eq!(snap.rows.len(), usize::from(artm_grid::MAX_WINDOW_ROWS));
+        assert_eq!(snap.region.top, -i64::from(artm_grid::MAX_WINDOW_ROWS));
+        assert_eq!(snap.region.bot, 0, "the anchor is kept; the top is raised");
+    }
+
+    /// The lie this change could most easily have shipped. A client scrolled
+    /// back is reading something; the pane printing underneath it must not
+    /// slide that something off the top of the screen while artm goes on
+    /// calling it the same position.
+    #[test]
+    fn a_pane_printing_under_a_scrolled_client_does_not_move_what_that_client_sees() {
+        let mut d = daemon();
+        let c = join(&mut d);
+        let (session, pane) = with_history(&mut d, c, 60);
+
+        let out = d.handle(c, &ClientMsg::Scroll { pane, to: ScrollTarget::Pages(-1) }, 0);
+        let before = snapshot_text(snapshot_of(&out));
+        assert_eq!(snapshot_of(&out).region.top, -24);
+
+        feed(&mut d, session, pane, 10, 60);
+
+        // `Lines(0)` is "re-read where I am", which is what a client sends when
+        // a delta told it the pane moved.
+        let out = d.handle(c, &ClientMsg::Scroll { pane, to: ScrollTarget::Lines(0) }, 0);
+        let snap = snapshot_of(&out);
+        assert_eq!(snapshot_text(snap), before, "the same lines, still");
+        assert_eq!(snap.region.top, -34, "ten lines further back, because ten lines arrived");
+    }
+
+    /// Two clients, one session, one grid. A scroll is the scroller's: the
+    /// other client's view stays live and the pane itself never moves, which
+    /// is the whole reason the position is the client's state.
+    #[test]
+    fn two_clients_attached_to_one_session_scroll_independently() {
+        let mut d = daemon();
+        let a = join(&mut d);
+        let (session, pane) = with_history(&mut d, a, 60);
+        let b = join(&mut d);
+        d.handle(
+            b,
+            &ClientMsg::Attach { session: Some(session), caps: caps(), passthrough: false },
+            0,
+        );
+
+        let out = d.handle(a, &ClientMsg::Scroll { pane, to: ScrollTarget::Pages(-1) }, 0);
+        assert_eq!(snapshot_of(&out).region.top, -24);
+        assert!(out.iter().all(|o| o.to == a), "nobody else is told where a client is looking");
+
+        let out = d.handle(b, &ClientMsg::Scroll { pane, to: ScrollTarget::Lines(0) }, 0);
+        assert_eq!(snapshot_of(&out).region.top, 0, "b never scrolled, so b is at the bottom");
+
+        let out = d.handle(a, &ClientMsg::Scroll { pane, to: ScrollTarget::Lines(0) }, 0);
+        assert_eq!(snapshot_of(&out).region.top, -24, "and a is where a left itself");
+        assert!(d.clients.get(b).unwrap().scroll.is_empty());
+    }
+
+    /// The one refusal left, and it is not about plumbing: while a full-screen
+    /// program is drawing, nothing is archived, so the rows "above" the pane
+    /// are the shell's from before the program started. Serving them would
+    /// hand the user another program's screen and call it this one's history.
+    #[test]
+    fn a_scroll_while_the_alternate_screen_is_up_is_refused_and_says_whose_history_it_would_be() {
+        let mut d = daemon();
+        let c = join(&mut d);
+        let (session, pane) = with_history(&mut d, c, 60);
+        d.reg.get_mut(session).unwrap().pane_mut(pane).unwrap().feed(b"\x1b[?1049h");
+
+        let out = d.handle(c, &ClientMsg::Scroll { pane, to: ScrollTarget::Pages(-1) }, 0);
+        match &out[0].msg {
+            DaemonMsg::Error { code, text } => {
+                assert_eq!(*code, ErrorCode::InvalidRequest);
+                assert!(text.contains("alternate screen"), "{text}");
+                assert!(text.contains("before this program"), "{text}");
+            }
+            other => panic!("expected the alternate screen to be named, got {other:?}"),
+        }
+        // Returning to the bottom is never refused: it is where the view is.
+        let out = d.handle(c, &ClientMsg::Scroll { pane, to: ScrollTarget::Bottom }, 0);
+        assert_eq!(snapshot_of(&out).region.top, 0);
+    }
+
+    #[test]
+    fn returning_to_the_bottom_forgets_where_the_client_was_looking() {
+        let mut d = daemon();
+        let c = join(&mut d);
+        let (_, pane) = with_history(&mut d, c, 60);
+        d.handle(c, &ClientMsg::Scroll { pane, to: ScrollTarget::Top }, 0);
+        assert_eq!(d.clients.get(c).unwrap().scroll.len(), 1);
+        let out = d.handle(c, &ClientMsg::Scroll { pane, to: ScrollTarget::Bottom }, 0);
+        assert_eq!(snapshot_of(&out).region.top, 0);
+        assert!(d.clients.get(c).unwrap().scroll.is_empty());
+    }
+
+    /// A view belongs to an attachment. Reattaching paints the live viewport,
+    /// so a remembered position would have the daemon serving the past to a
+    /// client drawing the present.
+    #[test]
+    fn detaching_forgets_where_a_client_was_looking() {
+        let mut d = daemon();
+        let c = join(&mut d);
+        let (_, pane) = with_history(&mut d, c, 60);
+        d.handle(c, &ClientMsg::Scroll { pane, to: ScrollTarget::Pages(-1) }, 0);
+        d.handle(c, &ClientMsg::Detach, 0);
+        assert!(d.clients.get(c).unwrap().scroll.is_empty());
+    }
+
+    /// `RequestSnapshot` reaching above the viewport used to be refused
+    /// because nothing could carry the answer. It is a bounded window now, and
+    /// it does *not* move the client's own view: the two requests are
+    /// different questions.
+    #[test]
+    fn a_snapshot_of_a_negative_region_is_served_as_a_bounded_window() {
+        let mut d = daemon();
+        let c = join(&mut d);
+        let (_, pane) = with_history(&mut d, c, 60);
+        let out = d.handle(
+            c,
+            &ClientMsg::RequestSnapshot {
+                pane,
+                region: Region { top: -10, bot: -2, left: 0, right: 80 },
+            },
+            0,
+        );
+        let snap = snapshot_of(&out);
+        assert_eq!(snap.region, Region { top: -10, bot: -2, left: 0, right: 80 });
+        assert_eq!(snap.rows.len(), 8);
+        assert!(
+            d.clients.get(c).unwrap().scroll.is_empty(),
+            "asking for a region is not scrolling to it"
+        );
+    }
+
+    /// The window a clamp emptied is refused rather than answered with no
+    /// rows: a snapshot of nothing is indistinguishable from a pane that went
+    /// blank, and the client would draw the blank.
+    #[test]
+    fn a_snapshot_of_history_a_pane_does_not_have_is_refused_with_what_it_does_have() {
+        let mut d = daemon();
+        let c = join(&mut d);
+        let (_, pane) = with_history(&mut d, c, 0);
+        let out = d.handle(
+            c,
+            &ClientMsg::RequestSnapshot {
+                pane,
+                region: Region { top: -10, bot: -2, left: 0, right: 80 },
             },
             0,
         );
         match &out[0].msg {
-            DaemonMsg::Error { text, .. } => {
-                assert!(text.contains("scrollback"), "{text}");
+            DaemonMsg::Error { code, text } => {
+                assert_eq!(*code, ErrorCode::InvalidRequest);
+                assert!(text.contains("retains 0 rows"), "{text}");
             }
-            other => panic!("a clamped answer would draw the present as the past: {other:?}"),
+            other => panic!("{other:?}"),
         }
+    }
+
+    /// The arithmetic on its own, over every target and every starting point:
+    /// whatever is asked for, the answer is a row this pane still holds.
+    #[test]
+    fn every_scroll_target_lands_inside_the_history_the_pane_retains() {
+        for retained in [0u64, 1, 24, 1_000] {
+            for current in [0u64, 1, retained / 2, retained] {
+                for to in [
+                    ScrollTarget::Bottom,
+                    ScrollTarget::Top,
+                    ScrollTarget::Lines(i32::MIN),
+                    ScrollTarget::Lines(-7),
+                    ScrollTarget::Lines(0),
+                    ScrollTarget::Lines(i32::MAX),
+                    ScrollTarget::Pages(i32::MIN),
+                    ScrollTarget::Pages(-1),
+                    ScrollTarget::Pages(1),
+                    ScrollTarget::Row(i64::MIN),
+                    ScrollTarget::Row(-3),
+                    ScrollTarget::Row(i64::MAX),
+                ] {
+                    let got = scroll_offset(to, current, 24, retained);
+                    assert!(got <= retained, "{to:?} from {current} of {retained} gave {got}");
+                }
+            }
+        }
+        // And the directions are the ones `ScrollTarget` documents.
+        assert_eq!(scroll_offset(ScrollTarget::Lines(-3), 0, 24, 100), 3, "negative goes back");
+        assert_eq!(scroll_offset(ScrollTarget::Lines(3), 10, 24, 100), 7, "positive comes forward");
+        assert_eq!(scroll_offset(ScrollTarget::Pages(-2), 0, 24, 100), 48);
+        assert_eq!(scroll_offset(ScrollTarget::Lines(0), 17, 24, 100), 17, "zero is a re-read");
+        assert_eq!(scroll_offset(ScrollTarget::Row(-5), 99, 24, 100), 5, "a row is absolute");
     }
 
     #[test]

@@ -49,9 +49,11 @@ whatever the mouse selected. Each leader chord is reachable from insert mode as
 `<C-Space> <key>`. Everything else — copy mode and its motions, tabs, the
 pickers, splits and the transcript view — names itself on the status row rather
 than doing nothing, because a key that silently does nothing is
-indistinguishable from a key artm never received. Copy mode's *motions* in
-particular need scrollback, and
-[scrollback has no path to a client](../../README.md#what-is-missing).
+indistinguishable from a key artm never received. Copy mode's *scroll*
+bindings — `<C-u>`, `<C-d>`, `g g`, `G` — are served as of 2026-12-13, now that
+there is [a path for the rows](../../README.md#what-is-missing); its cursor and
+its motions are not, and the scroll bindings move what the pane shows rather
+than pretending to be them.
 
 **The transcript view, and it is a protocol gap rather than a client one.**
 `<leader> t` still names itself. A run's transcript is `conversation.jsonl` in
@@ -97,16 +99,25 @@ the same selection from the keyboard. [`select`](src/select.rs) is the model,
 blocker, now in artm-term — and `clipboard::Copied` is why the status row says
 what artm *sent* rather than claiming the clipboard was set: nothing replies to
 an OSC 52. A selection is dropped when the pane's content moves under it or the
-terminal is resized, because there is no scrollback in a client to anchor it
-to; what was already copied stays copied.
+terminal is resized, because a selection is still anchored to screen cells and
+not to lines of the transcript; what was already copied stays copied.
 
 What is still missing is a *keyboard* way to make a selection: copy mode's
-motions, its visual modes, and search. That is the same gap —
-[scrollback has no path to a client](../../README.md#what-is-missing) — and a
-copy mode that could only ever select what is already on screen would be the
-wrong shape to grow into one that can.
+cursor, its motions, its visual modes, and search. The gap that used to block
+them is closed — a client can now hold and draw a window of a pane's history —
+so what is left is the cursor and the motions themselves, over a view that can
+already move.
 
-**No worktree, no hooks, no scrollback, no `Passthrough` rendering.** `--passthrough`
+**Scrolling back is served, and what it holds is one window.** `[` enters copy
+mode, `<C-u>` and `<C-d>` move half a page, `g g` and `G` go to the ends of the
+retained history, and `q` or `<Esc>` returns to the live viewport. The client
+keeps **no** scrollback of its own: the daemon holds it and serves a bounded
+window per request, so the mirror holds exactly one snapshot's worth of rows
+per scrolled pane and the live grid goes on taking deltas underneath. The
+status row says how far back the view is, because a screen showing the past has
+to say so.
+
+**No worktree, no hooks, no `Passthrough` rendering.** `--passthrough`
 is forwarded to the daemon and negotiated, and the `Passthrough` messages that
 come back are dropped: the differential harness they exist for is not built.
 
@@ -134,7 +145,8 @@ deliberately.
 
 The keymap, in `attach::Attachment::action`. Every unserved action already has a
 name and a place to go, and the ones worth having next are the pickers and copy
-mode — the second of which is blocked on scrollback rather than on this crate.
+mode's cursor — which is now a job in this crate rather than a gap below it,
+since `mirror::ScrollView` holds the rows a cursor would move over.
 `view.transcript` is the one that is blocked on the *protocol*, and
 [SPEC.md](SPEC.md#artms-own-views) says exactly which message would unblock it.
 The three layout chords that report themselves are blocked on the daemon

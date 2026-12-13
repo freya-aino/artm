@@ -487,6 +487,7 @@ the code, and **0001–0003 and 0008 are permanently unassigned** (see
 | 0038 | The harness is a process, and its interface is a chat | [artm-agent](crates/artm-agent/SPEC.md#adr-0038--the-harness-is-a-process-and-its-interface-is-a-chat) |
 | 0039 | How a run is isolated, and who applies what | [below](#adr-0039--how-a-run-is-isolated-and-who-applies-what) |
 | 0040 | A run is recoverable, and the transcript is what makes it so | [below](#adr-0040--a-run-is-recoverable-and-the-transcript-is-what-makes-it-so) |
+| 0041 | A view is the client's; a window of history rides `Snapshot` | [below](#adr-0041--a-view-is-the-clients-a-window-of-history-rides-snapshot) |
 
 The six decisions below were made in commits `3a0867a` and `e4b8176` and lived
 only in those commit messages and a `Cargo.toml` comment until this pass.
@@ -1154,6 +1155,74 @@ the run directory — the ephemeral root took that by design. A recovered agent
 has its conversation and a *new* shell. That is a real discontinuity and the
 transcript should say where it happened, because an agent that believes it is
 still in `/tmp/build` is worse than one that knows it was restarted.
+
+### ADR-0041 — a view is the client's; a window of history rides `Snapshot`
+
+**Status: accepted** (2026-12-13). Closes
+[gap 3](README.md#what-is-missing) and spans four crates, which is why it is
+here rather than in one of them.
+
+**The problem.** `ScrollTarget` asked for rows above the viewport,
+`DaemonMsg::Snapshot` was the only message carrying rows, and `Grid::snapshot`
+was clamped to the viewport *by design* — "scrollback is fetched with explicit
+requests, not smuggled into a snapshot", which is what bounds the cost of an
+attach. The explicit request was never written, so the daemon refused a page-up
+and named what was missing. Two decisions had to be made to write it.
+
+**Decision 1: the rows ride the existing `Snapshot`.** `Snapshot::region` is an
+`artm_core::Region`, whose `top` is an `i64` documented since the first commit as
+indexing scrollback when negative. The sign is the discriminator; the receiving
+mirror routes on it. `Features::SCROLLBACK` already gated `Scroll`,
+`RequestSnapshot` and `Snapshot`, so a peer withholding the bit could already
+neither ask for history nor be sent any. `PROTO_MINOR` therefore did not move.
+
+The alternative, which `artmd`'s own notes had predicted — a new message behind a
+new bit — was rejected on three counts: it would have been a second encoding of
+the same rows; the bit would have been one no deployment could plausibly
+withhold on its own, which is the test a bit has to pass here
+([ADR-0023](crates/artm-proto/SPEC.md#adr-0023--reserve-the-turn-protocols-bits-without-designing-its-messages)
+and the `HARNESS_SPAWN`/`WORKTREE_ADMIN` precedent); and growing `Snapshot` with
+a field was never the option it was described as, since under postcard a new
+field is as breaking as an inserted variant. **Nothing was added to the struct.**
+The two facts a window has to report — how far back it is and how much there
+turned out to be — are `region` and `dropped`, which were already there, and the
+region on the wire is always what was *served*.
+
+**Decision 2: the scroll position is the client's, anchored into the history.**
+A session has one size and one grid per pane because a grid must have one size.
+A *view* is a read, reads cost nothing, and two reads can differ — so the
+position is kept per `(client, pane)` on the daemon and the pane never moves.
+Putting it on the pane would mean one user's page-up dragging another user's
+screen backwards through the transcript with nothing on that screen to explain
+it. `tmux` makes the other choice and is right to: its panes are shared by
+people pairing. artm's panes are routinely one agent each.
+
+It is stored as an anchor — the absolute count of lines that have ever left the
+viewport, minus the offset — rather than as an offset from the live bottom.
+With an offset, a pane printing under a scrolled client would slide the window
+down the transcript while the daemon went on reporting the same position: the
+user would watch what they were reading walk off the top of the pane. Anchored,
+the window holds still and the offset is what grows, which is what every
+terminal does and what a user means.
+
+**What it costs.** Three bounds, because the clamp this replaces existed to
+bound a cost: the window is the pane's own height, it is clamped to what the
+pane retains, and `artm_grid::MAX_WINDOW_ROWS` caps it again on the producer's
+side where no request can raise it. A client holds **no** history — one window
+per scrolled pane, in a grid of its own so the live grid keeps taking deltas —
+and re-asks for it with `ScrollTarget::Lines(0)` when a delta says the pane
+moved, which is one request per scrolled pane per frame and nothing at all when
+nobody is scrolled. The two-stage diff of
+[ADR-0013](#decision-record) is untouched: a window is a snapshot, so it takes
+the same path a resync does.
+
+**The one refusal left** is a scroll into scrollback while the **alternate
+screen** is up. `Grid::scroll_up` archives nothing while a full-screen program
+draws, so the rows above such a pane belong to whatever ran before it, and
+serving them would hand the user another program's screen and call it this
+one's history. Keeping artm's one grid per pane and refusing is cheaper than a
+second grid per pane, and the refusal names which program's history it would
+have been.
 
 ### Does ADR-0012 still hold?
 

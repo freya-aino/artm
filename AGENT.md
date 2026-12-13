@@ -283,6 +283,62 @@ doc test is itself `#[ignore]`d.
    chasing errors that are not in your tree. If a figure looks wrong, re-measure
    into a target directory nobody else is writing.
 
+13. **Never allocate from a shared number space by reading the tree.** See the
+   section below. Ask for the value, or state in your report which one you took
+   so whoever merges can see the collision.
+
+## Working in parallel: files merge, number spaces do not
+
+Nine passes landed on 2026-12-13, each in its own worktree off one base. Every
+textual conflict was cheap — git names them and the author resolves them. The
+expensive ones were the three where two agents allocated the same value out of a
+space neither could see the other reading:
+
+- `Features::RUN_RESTART` and `Features::TABS` both took bit 21, and
+  `WORKTREE_CHANGES` took it a third time.
+- `PROTO_MINOR` was bumped to 9 by two different branches.
+
+Each of them read the tree, took the next free value, and was correct **locally
+and in isolation**. That is the whole difficulty: there is no version of "check
+first" that works, because the value is free in the tree you have and taken in
+the tree you will be merged into. The rule that comes out of it:
+
+> **A value from a shared number space is assigned centrally, in merge order,
+> and never derived from what looks free in the tree you happen to have.**
+
+The spaces this applies to, as of 2026-12-13:
+
+| Space | Where | Why reading the tree does not help |
+|---|---|---|
+| `Features` bits | `artm-proto/src/msg.rs` | two names for one bit is a silent mis-negotiation, not a build error |
+| `PROTO_MAJOR` / `PROTO_MINOR` | `artm-proto/src/msg.rs` | a minor records *which* capability arrived; two branches claiming one number lose that |
+| postcard variant order | every `ClientMsg`, `DaemonMsg`, `LayoutOp`, `RunAction` | **appending** is compatible, inserting or reordering silently re-tags every variant after it |
+| struct field order in a wire type | `WorktreeSummary`, `SessionSummary`, … | fields are positional and untagged: a new one is decoded by an old peer as the next field |
+
+**What catches a bit collision**, and nothing else did:
+`feature_bits_keep_their_values` in
+[`crates/artm-proto/tests/golden.rs`](crates/artm-proto/tests/golden.rs) walks
+every named bit, asserts that none intersects another, and asserts their union
+is `Features::all()`. Pinning each bit's *value* cannot catch this — `bitflags`
+happily defines two names for one value and every such assertion still passes,
+because each name reads back the value it was given. Only disjointness catches
+it. If you add a bit, add it to that walk.
+
+The variant orders and the field orders are pinned by the golden bytes beside
+it, so those collisions are build failures too. **`PROTO_MINOR` has no gate**,
+and that is the one hole left: nothing in the tree records which capability
+arrived at which minor, so two branches can still claim one number and only a
+reader of both commit messages would know. Writing that mapping down — a table
+of minor to capability, asserted against the features that exist — is what it
+would take, and it has not been done.
+
+**The numbers in documents are the other shared space**, and the answer there is
+the opposite one: do not touch them at all. The test-count and module-count
+lines live in `README.md`, `SPEC.md`, this file and every crate's README, and
+nine branches editing those four lines would have conflicted on every merge. A
+parallel pass leaves them stale on purpose and whoever merges measures once, at
+the end, with `scripts/test-in-container.sh`.
+
 ## If the terminal does break
 
 Recovery, in order:

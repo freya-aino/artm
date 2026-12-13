@@ -405,6 +405,36 @@ which crosses projects to whatever is waiting anywhere, `<leader> n`, the most
 expensive keystroke in the interface rather than the cheapest, which is an
 awkward thing for the product whose whole premise is that signal.
 
+## Controlling a run
+
+Every run-control key resolves "which run" the same way: the agent the sidebar's
+cursor is on, else the first in the roster. One cursor, one answer — and "the one
+agent there is" is what a user means when there is one. A key pressed with no
+agent anywhere says so and sends nothing.
+
+`<leader> i` and `<leader> K` send `Interrupt` and `Kill`. `<leader> r` sends
+`Restart`, which ends the run and starts the same harness again in the same pane
+with the same label; what that means precisely is the daemon's to define, and it
+is defined in [artmd's SPEC](../artmd/SPEC.md#restarting-a-run).
+
+Two requirements come out of `Restart` being newer than the message that carries
+it:
+
+- **A daemon that did not negotiate `Features::RUN_RESTART` is never sent one.**
+  postcard cannot skip an unknown tag in a field any more than in a message, so
+  sending one would corrupt the stream rather than be ignored.
+- **That refusal must not end the attachment.** A daemon older than its client is
+  a sentence in the status bar naming the bit, not a reason to drop the user back
+  to a shell. This is the one place where the client checks a feature bit itself
+  rather than letting `Client::request` return the error, and the reason is the
+  *shape* of the failure, not the fact of it.
+
+`<leader> c` is bound to `run.cancel`, and **must not** become a wire verb while
+the turn loop lives in the agent's own process: cancelling a turn would be
+`Interrupt` under a second name. The key must say that, naming `run.interrupt`,
+rather than doing nothing or sending something indistinguishable. See
+[artm-proto's SPEC](../artm-proto/SPEC.md#runrestart-and-runcancel).
+
 ## Nesting
 
 A client **must not** attach a terminal to the session that terminal is a pane

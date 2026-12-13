@@ -53,7 +53,15 @@ pub const PROTO_MAJOR: u16 = 0;
 /// [`Features::WORKTREE_ADMIN`] (bit 20). Removal is explicit by design, which
 /// is why there is a message for it at all: artm removes a worktree because
 /// somebody asked, never as a side effect of killing a session.
-pub const PROTO_MINOR: u16 = 7;
+///
+/// Bumped to 8 by appending [`RunAction::Restart`], gated on
+/// [`Features::RUN_RESTART`] (bit 21). It is the first variant gated by the
+/// *value of a field* rather than by the identity of a message: a `RunAction`
+/// rides [`ClientMsg::RunControl`], which is ungated, so the bit is required
+/// exactly when the action is a restart — the mechanism `Attach { passthrough }`
+/// has used since bit 5. There is deliberately **no** `Cancel` beside it; this
+/// crate's `SPEC.md` records why a second name for `Interrupt` was refused.
+pub const PROTO_MINOR: u16 = 8;
 
 pub const MAGIC: [u8; 4] = *b"ARTM";
 
@@ -130,6 +138,26 @@ bitflags::bitflags! {
         /// is deliberate — there is no separate bit for listing, because a
         /// client that may not remove is still entitled to be told what exists.
         const WORKTREE_ADMIN = 1 << 20;
+        /// The peer understands [`RunAction::Restart`].
+        ///
+        /// Bit 21, and the first bit that gates a **field's value** rather than
+        /// a message: a `RunAction` rides [`ClientMsg::RunControl`], which is
+        /// ungated and must stay so — interrupting a run has to work against a
+        /// peer that offers nothing. So the bit is required exactly when the
+        /// action is a restart, which is how [`Self::PASSTHROUGH`] has always
+        /// worked for `Attach { passthrough: true }`.
+        ///
+        /// Its own bit, and specifically **not** [`Self::HARNESS_SPAWN`]'s,
+        /// because the two questions are different: `HARNESS_SPAWN` asks
+        /// whether this daemon starts configured commands, and this one asks
+        /// whether the peer can decode the tag at all. A daemon built before
+        /// the tag existed advertises `HARNESS_SPAWN` and would mis-decode a
+        /// restart, which is the one failure the negotiation exists to prevent.
+        /// A daemon that starts nothing withholds both, and `artmd` refuses a
+        /// restart that arrives without `HARNESS_SPAWN` even when this bit was
+        /// negotiated — re-running a `[[harness]]` argv is `HARNESS_SPAWN`'s
+        /// licence whatever message asked for it.
+        const RUN_RESTART    = 1 << 21;
     }
 }
 
@@ -172,6 +200,7 @@ impl Features {
             .union(Self::AGENT_STATE)
             .union(Self::HARNESS_SPAWN)
             .union(Self::WORKTREE_ADMIN)
+            .union(Self::RUN_RESTART)
     }
 
     /// What this build of the daemon supports.
@@ -190,6 +219,7 @@ impl Features {
             .union(Self::AGENT_STATE)
             .union(Self::HARNESS_SPAWN)
             .union(Self::WORKTREE_ADMIN)
+            .union(Self::RUN_RESTART)
     }
 }
 
@@ -261,6 +291,27 @@ pub enum RunAction {
     /// Rename a run in the roster. The only one of the three that is not an
     /// interrupt.
     SetLabel { label: String },
+    /// End this run and start the same harness again in the same pane, with
+    /// the same label and the same worktree.
+    ///
+    /// **Appended**, and gated on [`Features::RUN_RESTART`] — the first action
+    /// whose *value* carries a feature bit, because [`ClientMsg::RunControl`]
+    /// itself is ungated and must stay so. An older daemon cannot skip tag 3
+    /// any more than it could skip an unknown message, so the bit is what keeps
+    /// it from ever seeing one.
+    ///
+    /// Three things are deliberately *not* new: the pane, the worktree and the
+    /// command. The pane is reused because a restart is meant to replace what
+    /// you are looking at rather than add to it; the worktree is reused because
+    /// the work is in it and artm removes a worktree only when asked
+    /// ([`ClientMsg::RemoveWorktree`]); and the command comes from the
+    /// `[[harness]]` entry the run was started from, so a client still cannot
+    /// hand a daemon an argv. An agent artm did not start has no such entry,
+    /// and a restart of one is refused rather than guessed at.
+    ///
+    /// The new run gets a **new** [`artm_core::RunId`]: this is a second run,
+    /// not the first one resumed, and a run id is never reused.
+    Restart,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -807,6 +858,15 @@ impl ClientMsg {
             Self::SpawnHarness { .. } => Some(Features::HARNESS_SPAWN),
             Self::ListWorktrees | Self::RemoveWorktree { .. } => Some(Features::WORKTREE_ADMIN),
             Self::Scroll { .. } | Self::RequestSnapshot { .. } => Some(Features::SCROLLBACK),
+            // A run control is ungated — interrupting a run must work against
+            // a peer that offers nothing — but one of its actions is newer than
+            // the message, and an old peer mis-decodes an unknown tag in a
+            // field exactly as it would an unknown message. So the bit follows
+            // the *value*, the way `Attach`'s does below.
+            Self::RunControl { action, .. } => match action {
+                RunAction::Restart => Some(Features::RUN_RESTART),
+                RunAction::Interrupt | RunAction::Kill | RunAction::SetLabel { .. } => None,
+            },
             // Passthrough is a field rather than its own message, so the bit is
             // required only when the field is set. Attaching without it must
             // work against a peer that offers nothing.
@@ -828,7 +888,6 @@ impl ClientMsg {
             | Self::Resize { .. }
             | Self::SetLayout { .. }
             | Self::SpawnRun { .. }
-            | Self::RunControl { .. }
             | Self::Wait { .. } => None,
         }
     }

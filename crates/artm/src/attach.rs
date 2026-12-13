@@ -1444,6 +1444,26 @@ impl<D: Duplex> Attachment<D> {
             "copy.yank" => self.yank(),
             "run.interrupt" => self.control(RunAction::Interrupt)?,
             "run.kill" => self.control(RunAction::Kill)?,
+            "run.restart" => self.control(RunAction::Restart)?,
+            // Bound, and deliberately without a verb behind it.
+            //
+            // Cancelling a *turn* means telling a turn loop to abandon the
+            // decision it is executing. Since
+            // [ADR-0038](../../artm-agent/SPEC.md) that loop runs inside the
+            // agent's own process, and the only thing the daemon can say to
+            // that process is a signal — which is `run.interrupt`, to the
+            // byte. A `RunAction::Cancel` would therefore be a second name for
+            // the first rung of the ladder, and a wire variant that means
+            // nothing is permanent at 1.0 whether or not anything ever sends
+            // it. A key that says why is the cheaper honesty. See
+            // artm-proto's SPEC.
+            "run.cancel" => {
+                self.note = "there is no cancel rung: an agent's turn loop runs in its own \
+                             process and a signal is all the daemon can send it, so cancelling a \
+                             turn is <leader> i (run.interrupt). <leader> K (run.kill) ends the \
+                             run instead."
+                    .to_owned();
+            }
             "view.which_key" => self.toggle_overlay(was_open, Overlay::WhichKey),
             "view.event_log" => self.toggle_overlay(was_open, Overlay::EventLog),
             "view.dashboard" => self.toggle_overlay(was_open, Overlay::Dashboard),
@@ -1753,12 +1773,36 @@ impl<D: Duplex> Attachment<D> {
     }
 
     /// Send a run control for the selected run.
+    ///
+    /// Which run is a question this answers the same way for every action: the
+    /// selected one, else the first in the roster. A key pressed with the
+    /// cursor somewhere else should still reach the agent the user means, and
+    /// "the one agent there is" is what they mean when there is one.
+    ///
+    /// One action can be refused before it is sent. `RunAction::Restart` rides
+    /// `Features::RUN_RESTART`, and against a daemon built before that bit
+    /// existed [`crate::client::Client::request`] would refuse it anyway —
+    /// correctly, because the peer would mis-decode the tag rather than ignore
+    /// it. The check is repeated here only to choose the *shape* of the
+    /// refusal: an `Err` out of this function ends the attachment, and a daemon
+    /// being older than its client is a sentence in the status bar, not a
+    /// reason to drop the user back to a shell.
     fn control(&mut self, action: RunAction) -> Result<()> {
         let target = self.selected_run().or_else(|| self.roster.sorted().first().map(|e| e.run));
         match target {
             Some(run) => {
+                let msg = ClientMsg::RunControl { run, action };
+                if let Some(required) = msg.required_feature()
+                    && !self.client.negotiated().is_some_and(|n| n.allows(required))
+                {
+                    self.note = format!(
+                        "this daemon did not negotiate {required:?}, so it cannot be asked for \
+                         that: it predates the verb. Interrupt and kill still work."
+                    );
+                    return Ok(());
+                }
                 self.last_run = Some(run);
-                self.client.request(&ClientMsg::RunControl { run, action })
+                self.client.request(&msg)
             }
             None => {
                 self.note = "there is no agent to control".to_owned();
@@ -3237,6 +3281,98 @@ mod tests {
         let line = a.status_line();
         assert!(line.contains("view.transcript"), "the action must name itself: {line}");
         assert!(line.contains("not wired"), "{line}");
+    }
+
+    // ------------------------------------------------ restart and cancel
+
+    /// `<leader> r` was in the default keymap with nothing behind it, so the
+    /// client answered a key the product advertises by naming the action at the
+    /// user. This is the wire reaching the daemon instead.
+    #[test]
+    fn leader_r_asks_the_daemon_to_restart_the_selected_run() {
+        let run = artm_core::RunId::from_parts(7, 1);
+        let g = grid_with("$ ", Size::new(48, 39));
+        let (mut a, mut peer) =
+            attached(vec![pane(0, None), pane(1, Some(run))], &[(pane_id(0), &g)]);
+        peer.say(&DaemonMsg::Events(waiting_events(1, run, pane_id(1)))).expect("say");
+        let (_exit, _b) = drive(&mut a, &[b"\x00", b"r"]);
+
+        let controls: Vec<ClientMsg> = peer
+            .received()
+            .expect("decode")
+            .into_iter()
+            .filter(|m| matches!(m, ClientMsg::RunControl { .. }))
+            .collect();
+        assert_eq!(
+            controls,
+            vec![ClientMsg::RunControl { run, action: RunAction::Restart }],
+            "one restart, for the run the cursor is on"
+        );
+        assert!(!a.status_line().contains("not wired"), "{}", a.status_line());
+    }
+
+    /// The compatibility rule, from the side that has to obey it. A daemon
+    /// built before the restart rung existed cannot *skip* an unknown tag — it
+    /// mis-decodes the rest of the stream — so the client must not send one.
+    /// It must also not tear down the attachment over it: being older than its
+    /// client is news, not a fault.
+    #[test]
+    fn a_daemon_that_never_heard_of_the_restart_rung_is_told_nothing_and_the_user_is() {
+        let run = artm_core::RunId::from_parts(7, 1);
+        let (end, mut peer) = loopback();
+        let mut client = Client::new(end, AnyCodec::default());
+        client.offer(Features::client_default()).expect("offer");
+        let hello = peer.expect_one().expect("hello");
+        peer.answer_hello(
+            &hello,
+            Features::daemon_default() & !artm_proto::Features::RUN_RESTART,
+            true,
+            false,
+        )
+        .expect("answer");
+        client.settle().expect("settle");
+        peer.say(&DaemonMsg::Attached {
+            session: Box::new(snapshot(vec![pane(0, None), pane(1, Some(run))])),
+            epoch: 1,
+        })
+        .expect("attached");
+        let cfg = config();
+        let mut a = Attachment::new(client, &cfg, SCREEN, TermCaps::minimal());
+        a.attach(None, false).expect("attach");
+        peer.say(&DaemonMsg::Events(waiting_events(1, run, pane_id(1)))).expect("say");
+
+        let (exit, _b) = drive(&mut a, &[b"\x00", b"r"]);
+        assert_eq!(exit, Exit::Detached, "the refusal must not end the attachment");
+        let line = a.status_line();
+        assert!(line.contains("RUN_RESTART"), "the bit must be named: {line}");
+        assert!(
+            peer.received()
+                .expect("decode")
+                .iter()
+                .all(|m| !matches!(m, ClientMsg::RunControl { .. })),
+            "and not one byte of it went out"
+        );
+    }
+
+    /// Bound, and deliberately answered with a sentence rather than a verb: a
+    /// turn runs inside the agent's own process, so there is nothing between
+    /// the daemon and it but a signal, and a signal is `run.interrupt`. If this
+    /// ever becomes a `RunAction::Cancel`, this test is the record of what was
+    /// argued first.
+    #[test]
+    fn leader_c_says_why_there_is_no_cancel_rather_than_inventing_one() {
+        let (mut a, mut peer, _g) = plain_shell();
+        let (_exit, _b) = drive(&mut a, &[b"\x00", b"c"]);
+        let line = a.status_line();
+        assert!(line.contains("no cancel rung"), "{line}");
+        assert!(line.contains("run.interrupt"), "and where to go instead: {line}");
+        assert!(
+            peer.received()
+                .expect("decode")
+                .iter()
+                .all(|m| !matches!(m, ClientMsg::RunControl { .. })),
+            "and nothing was sent, because there is nothing to send"
+        );
     }
 
     /// Three unusable columns are worse than a sentence.

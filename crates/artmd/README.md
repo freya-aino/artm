@@ -48,6 +48,17 @@ is; a harness that asked for a worktree and cannot have one is refused rather
 than started in the directory you are working in. See
 [SPEC.md](SPEC.md#starting-a-harness).
 
+`RunControl` carries four rungs now. `Interrupt` and `Kill` signal the pane's
+child, `SetLabel` renames it in the roster, and **`Restart`** ends the run and
+starts the same `[[harness]]` entry again in the same pane, with the same label
+and the same worktree, under a new `RunId`. Because a pane holds one pty, the
+replacement is queued and forked by `pane_exited` once the old child has been
+reaped — unless it is already gone, which is the common case. It refuses, by
+name, a connection missing either `RUN_RESTART` or `HARNESS_SPAWN`, an agent
+artm did not start (no `[[harness]]` entry, so no command to run again), and a
+harness the configuration no longer has. There is deliberately no `Cancel`
+beside it: see [SPEC.md](SPEC.md#restarting-a-run).
+
 It also gets **a cgroup v2 leaf of its own**, created before the pane exists and
 joined by the child between `fork` and `exec` — `memory.oom.group` so an OOM
 kills the run as a unit, a `pids.max` floor, and whatever `[run]` asks for on
@@ -183,7 +194,15 @@ reads `state.json`.
 
 ## What this daemon refuses, and why
 
-Both refusals name what is missing rather than failing quietly.
+Every refusal here names what is missing rather than failing quietly.
+
+**`RunAction::Restart`, in four cases.** A connection that negotiated neither
+`RUN_RESTART` (the peer cannot decode the tag) nor `HARNESS_SPAWN` (this daemon
+starts no configured commands) is told which bit it is short of; an agent artm
+did not start is told it has no `[[harness]]` entry and pointed at
+`artm agent spawn`; a harness since edited out of the configuration is answered
+with what *is* configured. The happy path is in
+[SPEC.md](SPEC.md#restarting-a-run).
 
 **`Scroll`, except `ScrollTarget::Bottom`.** `Snapshot` is the only message that
 carries rows, and `artm_grid::Grid::snapshot` is **clamped to the viewport** by

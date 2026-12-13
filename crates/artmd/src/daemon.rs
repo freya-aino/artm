@@ -87,6 +87,35 @@ struct Spawn<'a> {
     cgroup: Option<&'a std::path::Path>,
 }
 
+/// A restart that is waiting for the old child to die.
+///
+/// A pane holds one pty, so a restart cannot fork the replacement until the
+/// thing it is replacing is reaped — and reaping happens on a later tick, in
+/// [`Daemon::drain_pane`], not inside the `RunControl` that asked. So the
+/// request is recorded here and applied by [`Daemon::pane_exited`]. The
+/// alternative was to spawn into a *new* pane, which would leave the old one
+/// sitting there with a dead agent in it and quietly make "restart" mean "spawn
+/// another"; this way the pane, and therefore the window the user is looking
+/// at, is the one that comes back.
+///
+/// What it carries is a *name*, not a command: the argv is read out of
+/// `[[harness]]` again at respawn time, so a configuration reloaded by `SIGHUP`
+/// between the kill and the exit is honoured rather than shadowed by a copy
+/// taken earlier.
+#[derive(Debug, Clone)]
+struct PendingRestart {
+    session: SessionId,
+    pane: PaneId,
+    /// The `[[harness]]` entry to run again.
+    harness: String,
+    label: Option<String>,
+    /// The worktree the old run had, reused rather than remade: the work is in
+    /// it, and artm makes a worktree because somebody asked for one.
+    worktree: Option<artm_core::WorktreeId>,
+    /// The run being replaced, for the log and for the event a client reads.
+    previous: RunId,
+}
+
 /// A client blocked in `artm wait`.
 #[derive(Debug, Clone)]
 struct Waiting {
@@ -135,6 +164,10 @@ pub struct Daemon {
     /// timeout and this struct does no I/O: `serve` drains it and runs each one
     /// on a blocking thread.
     pending_hooks: Vec<crate::hooks::Dispatch>,
+    /// Restarts whose old child has not been reaped yet. See
+    /// [`PendingRestart`]. At most one per pane, because a second restart of a
+    /// pane that is already restarting is the same request said twice.
+    pending_restarts: Vec<PendingRestart>,
     /// How a worktree gets made, injected for the same reason the launcher is:
     /// it is the one thing in here that reaches for another program, and a test
     /// must be able to drive both answers without a repository.
@@ -203,6 +236,7 @@ impl Daemon {
             cgroups: Box::new(crate::cgroup::NoLeaves::default()),
             cgroup_reclaim: Vec::new(),
             pending_hooks: Vec::new(),
+            pending_restarts: Vec::new(),
             git,
             epoch: 1,
             seq: 0,
@@ -1942,7 +1976,252 @@ impl Daemon {
                 let (session, pane) = (record.session, record.pane);
                 self.signal_pane(client, run, session, pane, action, now_ms)
             }
+            RunAction::Restart => self.restart_run(client, run, now_ms),
         }
+    }
+
+    /// End a run and start the same harness again in the same pane.
+    ///
+    /// Three refusals before anything is signalled, each naming the thing that
+    /// is missing rather than the thing that failed:
+    ///
+    /// 1. **The licence.** `RUN_RESTART` is what keeps a peer that cannot
+    ///    decode the tag from ever receiving one, and `HARNESS_SPAWN` is what
+    ///    licenses running a command out of this daemon's own configuration. A
+    ///    restart needs both, because it is both — and a deployment that
+    ///    withheld `HARNESS_SPAWN` to start nothing must not be made to start
+    ///    something by a different message asking.
+    /// 2. **The command.** An agent artm did not start carries no `[[harness]]`
+    ///    name ([`RunRecord::harness`] is `None`), so there is no argv to run
+    ///    again. Inventing one — re-running the pane's shell, say — would be
+    ///    the kind of guess this tree deleted a classifier to be rid of.
+    /// 3. **The entry.** The named harness may have been edited out of the
+    ///    configuration since the run started, and the refusal lists what is
+    ///    configured now, the way [`Self::spawn_harness`]'s does.
+    ///
+    /// What is *not* new on the way back: the pane, the label and the worktree.
+    /// What is new: the [`RunId`], because this is a second run and a run id is
+    /// never reused.
+    fn restart_run(&mut self, client: ClientId, run: RunId, now_ms: u64) -> Vec<Out> {
+        if !self.allows(client, artm_proto::Features::RUN_RESTART) {
+            return self.fail(
+                client,
+                ErrorCode::FeatureNotNegotiated,
+                "this connection did not negotiate RUN_RESTART, so it cannot ask for one: the \
+                 restart rung is newer than the RunControl message that carries it",
+            );
+        }
+        if !self.allows(client, artm_proto::Features::HARNESS_SPAWN) {
+            return self.fail(
+                client,
+                ErrorCode::FeatureNotNegotiated,
+                "this connection did not negotiate HARNESS_SPAWN, so the daemon will not start a \
+                 harness for it — and a restart starts one, out of this daemon's own \
+                 `[[harness]]` configuration, exactly as a spawn does",
+            );
+        }
+        let Some(record) = self.runs.get(run) else {
+            return self.fail(client, ErrorCode::NotFound, format!("no run {run}"));
+        };
+        let (session, pane, label, worktree) =
+            (record.session, record.pane, record.label.clone(), record.worktree);
+        let Some(harness) = record.harness.clone() else {
+            return self.fail(
+                client,
+                ErrorCode::Refused,
+                format!(
+                    "run {run} cannot be restarted: artm did not start it — it reported itself \
+                     into a pane somebody else filled — so there is no `[[harness]]` entry naming \
+                     the command to run again. Start it with `artm agent spawn <harness>` and \
+                     that run restarts."
+                ),
+            );
+        };
+        if !self.cfg.config.harness.iter().any(|h| h.name == harness) {
+            let known: Vec<&str> =
+                self.cfg.config.harness.iter().map(|h| h.name.as_str()).collect();
+            return self.fail(
+                client,
+                ErrorCode::NotFound,
+                if known.is_empty() {
+                    format!(
+                        "run {run} came from harness {harness:?}, which this daemon no longer has \
+                         configured — it has none at all. See `[[harness]]` in artm-config's SPEC."
+                    )
+                } else {
+                    format!(
+                        "run {run} came from harness {harness:?}, which this daemon no longer has \
+                         configured; it has {}",
+                        known.join(", ")
+                    )
+                },
+            );
+        }
+        if self.reg.get(session).and_then(|s| s.panes.get(pane)).is_none() {
+            return self.fail(
+                client,
+                ErrorCode::NotFound,
+                format!("run {run} was in pane {pane}, which no longer exists to restart into"),
+            );
+        }
+
+        // One per pane: asking twice while the first kill is still in flight is
+        // the same request, not two.
+        self.pending_restarts.retain(|r| r.pane != pane);
+        self.pending_restarts.push(PendingRestart {
+            session,
+            pane,
+            harness,
+            label,
+            worktree,
+            previous: run,
+        });
+
+        let alive = self.reg.get(session).and_then(|s| s.panes.get(pane)).and_then(|p| p.pty);
+        let Some(handle) = alive else {
+            // Nothing to wait for: the agent is already gone, so the
+            // replacement starts on this message rather than on an exit that
+            // has already happened. This is also the path a restart of a failed
+            // run takes, which is the common one — a restart is usually what
+            // you press *because* the agent died.
+            let mut out = self.conclude_restarted(run, now_ms);
+            out.extend(self.apply_pending_restart(pane, now_ms));
+            return out;
+        };
+        if let Err(e) = self.sup.signal(handle, Signal::Term) {
+            self.pending_restarts.retain(|r| r.pane != pane);
+            return self.fail(client, ErrorCode::Internal, e.to_string());
+        }
+        // Concluded now rather than on the exit, for the reason `signal_pane`
+        // concludes a `Kill` now: the decision was taken here, and a client
+        // watching the roster should see the old run end when it was ended.
+        self.conclude_restarted(run, now_ms)
+    }
+
+    /// End the run a restart is replacing, if it has not ended already.
+    fn conclude_restarted(&mut self, run: RunId, now_ms: u64) -> Vec<Out> {
+        if self.runs.get(run).is_some_and(RunRecord::is_over) {
+            return Vec::new();
+        }
+        self.conclude_run(
+            run,
+            TaskState::Killed,
+            "the run was restarted",
+            None,
+            OutcomeClass::UserAbort,
+            now_ms,
+        )
+    }
+
+    /// Fork the replacement into the pane the old agent has just left.
+    ///
+    /// Everything here is deliberately [`Self::spawn_harness`]'s tail and not
+    /// its head: no worktree is made, no pane is created and the session's
+    /// focus does not move. The one thing that *is* repeated is the cgroup
+    /// leaf, because a leaf is named after a run and this is a new run — the
+    /// old leaf was reclaimed when its process died.
+    ///
+    /// A failure to fork leaves the pane empty with its exit intact, which is
+    /// what the user already had, and says so on the event stream rather than
+    /// to the client that asked: by the time this runs, the `RunControl` has
+    /// long since been answered.
+    fn apply_pending_restart(&mut self, pane: PaneId, now_ms: u64) -> Vec<Out> {
+        let Some(i) = self.pending_restarts.iter().position(|r| r.pane == pane) else {
+            return Vec::new();
+        };
+        let pending = self.pending_restarts.remove(i);
+        let Some(spec) =
+            self.cfg.config.harness.iter().find(|h| h.name == pending.harness).cloned()
+        else {
+            tracing::warn!(
+                harness = %pending.harness,
+                previous = %pending.previous,
+                "the harness was removed from the configuration before the restart could run"
+            );
+            return Vec::new();
+        };
+        let Some(s) = self.reg.get(pending.session) else { return Vec::new() };
+        let Some(p) = s.panes.get(pane) else { return Vec::new() };
+        let (cwd, size) = (p.cwd.clone(), p.grid.size());
+
+        let run = self.runs.next_id();
+        let bounds = crate::cgroup::Bounds::from_config(&self.cfg.config.run);
+        let leaf = match self.cgroups.open(run, &bounds) {
+            Ok(dir) => Some(dir),
+            Err(unbounded) => {
+                if self.cfg.config.run.has_explicit_bounds() {
+                    tracing::warn!(
+                        run = %run,
+                        reason = %unbounded,
+                        "the restart was abandoned: the bounds in `[run]` cannot be applied here"
+                    );
+                    return Vec::new();
+                }
+                tracing::warn!(run = %run, reason = %unbounded, "this run is not bounded by a cgroup");
+                None
+            }
+        };
+
+        let argv: Vec<std::ffi::OsString> =
+            spec.command.iter().map(std::convert::Into::into).collect();
+        let env: Vec<(String, String)> =
+            spec.env.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+        let spawned = self.spawn_program(Spawn {
+            session: pending.session,
+            pane,
+            size,
+            cwd: &cwd,
+            argv: &argv,
+            env: &env,
+            cgroup: leaf.as_deref(),
+        });
+        if let Err(e) = spawned {
+            self.cgroups.reclaim(run);
+            tracing::warn!(harness = %spec.name, error = %e, "the restarted harness did not start");
+            return Vec::new();
+        }
+        // The pane is live again, so the exit that brought us here is no longer
+        // the truth about it. A stale `exited` is what a client draws a dead
+        // agent from.
+        if let Some(s) = self.reg.get_mut(pending.session)
+            && let Some(p) = s.pane_mut(pane)
+        {
+            p.exit = None;
+            p.run = Some(run);
+            p.dirty = true;
+        }
+        self.runs.insert(RunRecord {
+            id: run,
+            session: pending.session,
+            pane,
+            label: pending.label.clone(),
+            harness: Some(spec.name.clone()),
+            worktree: pending.worktree,
+            state: TaskState::Starting,
+            started_ms: now_ms,
+            state_since_ms: now_ms,
+            question: None,
+            summary: None,
+            stop_reason: None,
+            exit_code: None,
+            outcome: None,
+            peak_memory: None,
+            peak_pids: None,
+        });
+        tracing::info!(%run, previous = %pending.previous, harness = %spec.name, "a run was restarted");
+        let mut out = self.publish(
+            Payload::Run(RunEvent::Started {
+                run,
+                pane,
+                label: pending.label,
+                worktree: pending.worktree,
+            }),
+            now_ms,
+        );
+        // The pane stopped being an exited one, which is geometry a client draws
+        // differently; focus is deliberately left where it was.
+        out.extend(self.rebuilt(pending.session, now_ms));
+        out
     }
 
     /// Report what a run would use, and optionally prove it works.
@@ -2294,6 +2573,11 @@ impl Daemon {
             Payload::PaneExited { pane, code: Some(status.shell_code()), signal: None },
             now_ms,
         ));
+        // Last, and after the exit has been told to everybody: a restart is a
+        // new agent in a pane that has genuinely just lost one, and a client
+        // that was not told about the death would be shown a replacement for
+        // something it still thinks is alive.
+        out.extend(self.apply_pending_restart(pane, now_ms));
         out
     }
 
@@ -3854,6 +4138,205 @@ pub(crate) mod tests {
             "a hosted agent has something to interrupt: {:?}",
             only(&out, c)
         );
+    }
+
+    // ---- restarting ----
+
+    /// The whole of what a restart promises: the same window comes back with a
+    /// fresh agent in it. If this regresses the likely shape is a replacement
+    /// spawned into a *new* pane, which looks fine in a roster and leaves the
+    /// user staring at the dead one.
+    #[test]
+    fn a_restart_puts_a_new_agent_in_the_pane_the_old_one_died_in() {
+        let mut d = daemon_with_harness(harness_spec("claude", false), ScriptedGit::default());
+        let c = join(&mut d);
+        let session = create(&mut d, c, "work");
+        d.handle(
+            c,
+            &ClientMsg::SpawnHarness {
+                session,
+                harness: "claude".to_owned(),
+                label: Some("review".to_owned()),
+                branch: None,
+            },
+            20,
+        );
+        let first = d.runs.iter().next().expect("a run").id;
+        let pane = d.runs.get(first).expect("a run").pane;
+        let before = d.reg.get(session).and_then(|s| s.pane(pane)).and_then(|p| p.pty);
+        assert!(before.is_some(), "the fixture must start a child to replace");
+        watch_runs(&mut d, c);
+
+        let out =
+            d.handle(c, &ClientMsg::RunControl { run: first, action: RunAction::Restart }, 30);
+        assert!(!only(&out, c).iter().any(|m| matches!(m, DaemonMsg::Error { .. })), "{out:?}");
+        assert_eq!(
+            d.runs.get(first).expect("the record outlives the run").state,
+            TaskState::Killed,
+            "the old run ends when the restart is asked for, not when the child is reaped"
+        );
+        assert_eq!(d.runs.len(), 1, "and the replacement waits for the old child to die");
+
+        // The child exits and is reaped, which is what a tick does.
+        d.tick(40);
+
+        let runs: Vec<RunId> = d.runs.iter().map(|r| r.id).collect();
+        assert_eq!(runs.len(), 2, "a restart is a second run: {runs:?}");
+        let second = *runs.last().expect("two runs");
+        assert_ne!(second, first, "a run id is never reused");
+        let new = d.runs.get(second).expect("the replacement");
+        assert_eq!(new.pane, pane, "the same pane");
+        assert_eq!(new.label.as_deref(), Some("review"), "the same label");
+        assert_eq!(new.harness.as_deref(), Some("claude"), "the same harness");
+        assert_eq!(new.state, TaskState::Starting);
+
+        let p = d.reg.get(session).and_then(|s| s.pane(pane)).expect("the pane is still there");
+        assert!(p.pty.is_some(), "with a child in it again");
+        assert_ne!(p.pty, before, "a new one");
+        assert!(p.exit.is_none(), "and nothing that still says the pane is dead");
+        assert_eq!(p.run, Some(second), "the pane points at the run that is in it");
+        assert_eq!(
+            d.runs.by_pane(pane).map(|r| r.id),
+            Some(second),
+            "and so does the lookup, which must prefer the live run over the one it replaced"
+        );
+    }
+
+    /// Restarting an agent that is already gone is the common case — it is
+    /// usually what you press *because* it died — so it must not wait for an
+    /// exit that has already happened.
+    #[test]
+    fn a_restart_of_an_agent_whose_child_is_already_gone_starts_at_once() {
+        let mut d = daemon_with_harness(harness_spec("claude", false), ScriptedGit::default());
+        let c = join(&mut d);
+        let session = create(&mut d, c, "work");
+        spawn_claude(&mut d, c, session);
+        let first = d.runs.iter().next().expect("a run").id;
+        let pane = d.runs.get(first).expect("a run").pane;
+        d.tick(30);
+        assert!(
+            d.reg.get(session).and_then(|s| s.pane(pane)).and_then(|p| p.pty).is_none(),
+            "the fixture's child must be gone before the restart is asked for"
+        );
+
+        d.handle(c, &ClientMsg::RunControl { run: first, action: RunAction::Restart }, 40);
+        assert_eq!(d.runs.len(), 2, "no tick needed: there was nothing left to wait for");
+        assert!(d.reg.get(session).and_then(|s| s.pane(pane)).and_then(|p| p.pty).is_some());
+    }
+
+    /// An agent artm did not start carries no `[[harness]]` name, so there is
+    /// no command to run again. Guessing one — the pane's shell, say — is the
+    /// class of inference this tree deleted a classifier to be rid of.
+    #[test]
+    fn a_restart_of_an_adopted_agent_is_refused_with_what_is_missing() {
+        let mut d = daemon();
+        let c = join(&mut d);
+        let session = create(&mut d, c, "work");
+        d.handle(
+            c,
+            &ClientMsg::ReportAgentState {
+                token: token_for(&d, session),
+                report: report(TaskState::Working, Confidence::Certain),
+            },
+            10,
+        );
+        let run = d.runs.by_pane(first_pane(&d, session)).expect("adopted").id;
+        let out = d.handle(c, &ClientMsg::RunControl { run, action: RunAction::Restart }, 20);
+        match only(&out, c).as_slice() {
+            [DaemonMsg::Error { code, text }] => {
+                assert_eq!(*code, ErrorCode::Refused);
+                assert!(text.contains("[[harness]]"), "name the thing that is missing: {text}");
+                assert!(text.contains("artm agent spawn"), "and what to do instead: {text}");
+            }
+            other => panic!("expected a refusal naming what is missing, got {other:?}"),
+        }
+        assert_eq!(d.runs.len(), 1, "and nothing was started");
+    }
+
+    /// A harness edited out of the configuration since the run started. The
+    /// refusal lists what there is now, the way a spawn's does, because the
+    /// user's next move is to pick one of them.
+    #[test]
+    fn a_restart_of_a_harness_the_configuration_no_longer_has_lists_what_it_does() {
+        let mut d = daemon_with_harness(harness_spec("claude", false), ScriptedGit::default());
+        let c = join(&mut d);
+        let session = create(&mut d, c, "work");
+        spawn_claude(&mut d, c, session);
+        let run = d.runs.iter().next().expect("a run").id;
+        d.cfg.config.harness = vec![harness_spec("codex", false)];
+
+        let out = d.handle(c, &ClientMsg::RunControl { run, action: RunAction::Restart }, 30);
+        match only(&out, c).as_slice() {
+            [DaemonMsg::Error { code, text }] => {
+                assert_eq!(*code, ErrorCode::NotFound);
+                assert!(text.contains("claude"), "{text}");
+                assert!(text.contains("codex"), "what there is instead: {text}");
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(d.runs.len(), 1, "a refusal starts nothing");
+    }
+
+    /// Two bits, two sentences, and neither is the other's. `RUN_RESTART` says
+    /// the peer can decode the tag; `HARNESS_SPAWN` says this daemon starts
+    /// configured commands at all, and a deployment that withheld it to start
+    /// nothing must not be talked into starting something by a different
+    /// message asking.
+    #[test]
+    fn a_restart_names_whichever_bit_the_connection_is_missing() {
+        let mut d = daemon_with_harness(harness_spec("claude", false), ScriptedGit::default());
+        let full = join(&mut d);
+        let session = create(&mut d, full, "work");
+        spawn_claude(&mut d, full, session);
+        let run = d.runs.iter().next().expect("a run").id;
+
+        let old = d.admit(
+            negotiated(Features::daemon_default() & !Features::RUN_RESTART),
+            "old".into(),
+            0,
+        );
+        match only(
+            &d.handle(old, &ClientMsg::RunControl { run, action: RunAction::Restart }, 30),
+            old,
+        )
+        .as_slice()
+        {
+            [DaemonMsg::Error { code, text }] => {
+                assert_eq!(*code, ErrorCode::FeatureNotNegotiated);
+                assert!(text.contains("RUN_RESTART"), "{text}");
+            }
+            other => panic!("{other:?}"),
+        }
+
+        let watcher = d.admit(
+            negotiated(Features::daemon_default() & !Features::HARNESS_SPAWN),
+            "watcher".into(),
+            0,
+        );
+        match only(
+            &d.handle(watcher, &ClientMsg::RunControl { run, action: RunAction::Restart }, 31),
+            watcher,
+        )
+        .as_slice()
+        {
+            [DaemonMsg::Error { code, text }] => {
+                assert_eq!(*code, ErrorCode::FeatureNotNegotiated);
+                assert!(text.contains("HARNESS_SPAWN"), "{text}");
+            }
+            other => panic!("{other:?}"),
+        }
+
+        // Interrupting is ungated and stays that way whichever bit is missing.
+        assert!(
+            !only(
+                &d.handle(old, &ClientMsg::RunControl { run, action: RunAction::Interrupt }, 32),
+                old
+            )
+            .iter()
+            .any(|m| matches!(m, DaemonMsg::Error { .. })),
+            "the other rungs are as old as the message that carries them"
+        );
+        assert_eq!(d.runs.len(), 1, "nothing was restarted by any of that");
     }
 
     // ---- the basics ----

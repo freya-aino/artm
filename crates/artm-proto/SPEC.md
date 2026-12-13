@@ -11,7 +11,13 @@ into a writer, so the framing state machine cannot be caught halfway through a
 syscall. That is what makes it correct under non-blocking sockets and trivially
 unit-testable.
 
-Current version: `PROTO_MAJOR = 0`, `PROTO_MINOR = 4`.
+Current version: `PROTO_MAJOR = 0`, `PROTO_MINOR = 8`.
+
+The bump to 8 appends `RunAction::Restart` behind `Features::RUN_RESTART`
+(bit 21) and declines to append a `Cancel` beside it — see
+[`run.restart` and `run.cancel`](#runrestart-and-runcancel), which is also where
+the one new thing in the mechanism is argued: a variant on a *field* of an
+ungated message, gated by the field's value the way `Attach { passthrough }` is.
 
 The bump to 4 appends `ClientMsg::ListSessionPaths` and
 `DaemonMsg::SessionPaths` behind `Features::SESSION_PATHS` (bit 17), so a
@@ -299,6 +305,85 @@ made it a machine for guessing. Naming the new table something else would hide t
 lineage and invite somebody to re-add the knobs beside it; naming it the same, with this
 list, makes the difference the first thing a reader meets.
 
+## `run.restart` and `run.cancel`
+
+Two keys in the default keymap named two actions that existed nowhere. One of
+them now has a wire verb and the other, on examination, must not have one. Both
+halves of that are normative.
+
+### `RunAction::Restart` — appended, and gated by a field's value
+
+**Decision.** `Restart` is appended to `RunAction` as tag 3, gated on
+`Features::RUN_RESTART` (bit 21). It ends the run and starts the same
+`[[harness]]` entry again **in the same pane**, with the same label and the same
+worktree, under a new `RunId`.
+
+**Why a bit at all, when `RunControl` has never needed one.** Because the rule
+in [ADR-0004](#adr-0004--postcard-not-a-self-describing-format) is about tags,
+not about messages: a peer cannot skip an unknown variant tag in a *field* any
+more than it can skip one in a message. `RunControl` itself must stay ungated —
+interrupting a run has to work against a peer that offers nothing — so the bit
+follows the **action's value**, which is exactly the mechanism
+`Attach { passthrough: true }` has used for `PASSTHROUGH` since the handshake
+was written. `ClientMsg::required_feature` matches on the action with no
+wildcard, so a fourth rung cannot be added without deciding this question, and
+`only_the_restart_rung_of_a_run_control_rides_a_feature_bit` fails in both
+directions: over-gate and a baseline client loses `^C`, under-gate and a daemon
+that never heard of tag 3 decodes a restart as whatever it thinks tag 3 is.
+
+**Why its own bit and not `HARNESS_SPAWN`'s.** The two bits answer different
+questions. `HARNESS_SPAWN` asks whether this daemon starts configured commands;
+`RUN_RESTART` asks whether the peer can decode the tag. A daemon built before
+the tag existed advertises `HARNESS_SPAWN` quite correctly and would mis-decode
+a restart, so reusing that bit would break the one guarantee negotiation exists
+to provide. They are nevertheless **both** required at the daemon: a restart
+runs a `[[harness]]` argv, which is `HARNESS_SPAWN`'s licence whatever message
+asked for it, and a deployment that withheld that bit to start nothing must not
+be talked into starting something by a different message. `artmd` refuses with a
+sentence naming whichever bit is missing.
+
+**What a restart deliberately does not do.** It makes no worktree (the work is
+in the one that is there, and artm makes a worktree because somebody asked), it
+creates no pane (a replacement in a new pane would leave the user looking at the
+dead one and would quietly mean "spawn another"), it moves no focus, and it
+accepts no argv — the command is read out of the daemon's configuration again at
+respawn time, so a `SIGHUP` between the kill and the exit is honoured. An agent
+artm did not start has no `[[harness]]` entry and its restart is **refused**,
+naming what is missing, rather than guessed at from the pane's contents.
+
+### `RunAction::Cancel` — refused, and this is the record of why
+
+**Decision.** There is no `Cancel` variant, and there should not be one until a
+turn protocol exists.
+
+**What `Cancel` would have to mean to be worth a tag.** Abandoning the *turn* in
+flight while the run carries on — a rung between `Interrupt`, which stops
+whatever the agent's shell is running, and `Kill`, which ends everything. That is
+only a distinct rung if somebody on this side of the wire knows what a turn is.
+
+**Nobody does.** `artm-run`'s turn loop — prompt, decision, dispatch,
+`tool_result`, repeat — runs inside the agent's own process, because
+[ADR-0038](../artm-agent/SPEC.md#adr-0038--the-harness-is-a-process-and-its-interface-is-a-chat)
+made the harness a process. The daemon holds a pty and a pid and nothing else:
+`artmd`'s own `run_control` says so out loud ("there is no channel to a turn
+loop any more"). `artm-shell`'s `InterruptLevel` ladder is `Int → Quit → Term →
+Kill`, every rung of which is a signal or a control byte, and the loop's own use
+of it (`shell.turn_deadline`) interrupts the **command**, not the decision. So
+the strongest thing a daemon can say to an agent mid-turn is `SIGINT`, and
+`SIGINT` is `Interrupt`.
+
+**Therefore a synonym, and therefore refused.** Every variant tag becomes
+permanent at 1.0 whether or not anything ever sends it, so a second name for the
+first rung would be a wire value this crate is obliged to carry forever in
+exchange for nothing. The client answers `<leader> c` with a sentence naming
+`run.interrupt` instead, which costs a line of prose and no bytes.
+
+**What would change the answer.** A gated turn message from the reserved range
+8..=15 ([ADR-0023](#adr-0023--reserve-the-turn-protocols-bits-without-designing-its-messages)),
+at which point a turn is a thing the protocol can name and "abandon this turn,
+keep the run" becomes a request with a referent. `Cancel` belongs in that
+design, not ahead of it.
+
 ## The major version lives in the socket path
 
 `socket_path()` embeds `PROTO_MAJOR`. A client built against an incompatible
@@ -362,7 +447,11 @@ Two halves make the mechanism work, and both are tested:
 
 Baseline messages need no feature bit: attaching without passthrough works on a
 peer that offers nothing. `passthrough` is a *field* rather than a message, so
-its bit is required only when the field is set.
+its bit is required only when the field is set — and `RunAction::Restart` is
+gated the same way, for the same reason, on an action rather than a boolean.
+Whatever the shape, the question `required_feature` answers is "may these bytes
+go to this peer?", and a tag the peer has never seen is as unskippable in a
+field as it is in a message.
 
 `TopicSet` is the same kind of object — an integer exchanged inside
 `Subscription` — and is governed by the same rules. A client may ask for any

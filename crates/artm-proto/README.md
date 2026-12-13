@@ -33,9 +33,27 @@ The protocol's rules and reasoning are in [SPEC.md](SPEC.md).
 | `tests/golden.rs` | Byte-level encoding pins | 34 |
 
 **82 tests, all passing** (was 52 before the pruning pass: 43 unit + 9 golden).
-`PROTO_MAJOR = 0`, `PROTO_MINOR = 5`.
+`PROTO_MAJOR = 0`, `PROTO_MINOR = 8`.
 
-The minor is at 5 because of the **agent vocabulary**: `ReportAgentState`,
+The minor is at 8 because of **`RunAction::Restart`**, on `Features::RUN_RESTART`
+(bit 21). It is the first thing in this protocol gated by the *value of a field*
+rather than by the identity of a message: a `RunAction` rides `RunControl`, which
+is ungated and must stay so — interrupting a run has to work against a peer that
+offers nothing — so `ClientMsg::required_feature` returns the bit for
+`RunControl { action: Restart }` and `None` for the other three rungs. That is
+not a new mechanism; it is `Attach { passthrough: true }`'s, which has required
+bit 5 by field value since the handshake was written.
+`only_the_restart_rung_of_a_run_control_rides_a_feature_bit` pins both halves,
+because over-gating breaks a baseline client's `^C` and under-gating hands an
+old daemon a tag it reads as something else.
+
+There is deliberately **no `Cancel` beside it**, and the argument is in
+[SPEC.md](SPEC.md#runrestart-and-runcancel). The short version: cancelling a
+turn means telling a turn loop to drop the decision it is executing, that loop
+lives in the agent's own process, and the only thing a daemon can say to a
+process is a signal — which is `Interrupt` already.
+
+The minor was at 5 because of the **agent vocabulary**: `ReportAgentState`,
 `ListAgents`, `AgentList` and `SpawnHarness`, on `Features::AGENT_STATE` (bit
 18) and `Features::HARNESS_SPAWN` (bit 19), plus `Reason::HarnessReported`
 appended beside `ModelAsked`. It is what lets a harness artm did not write say
@@ -84,7 +102,10 @@ not an addition. See ADR-0022.
 The pivot (`e4b8176`) stopped artm driving other agents' CLIs and made artm the
 harness. `artm-proto` was not touched by it, so until this pass it still carried
 `RunControl::ReloadRules` for deleted classifier rules, `Restart` for a process
-artm no longer launches, `harness: String` on four messages, a
+artm no longer launches (**that one is back**, with a referent: a harness is a
+process again, the daemon starts it from `[[harness]]`, and a restart re-runs
+that entry rather than an argv a client handed over), `harness: String` on four
+messages, a
 `Reason::Rule { name, priority, matched }` describing a regex match,
 `StateFlapping` reporting contradictory rules, and whole `Harness*`, `McpServer*`
 and `Cache*` event families whose owners the pivot deleted and whose config

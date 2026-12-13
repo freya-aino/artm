@@ -227,6 +227,58 @@ below are now the only rules. What this daemon owes that decision:
   process group — the same thing typing `^C` into its view does. There is no
   channel to a turn loop to prefer, because there is no turn loop here.
 
+  That last sentence is also why **there is no `RunAction::Cancel`**. Abandoning
+  a turn while the run lives is a different rung from `Interrupt` only if
+  something on this side knows what a turn is, and nothing here does: the loop
+  is the agent's own process and a signal is all this daemon can send it. A
+  verb that decoded to "send `SIGINT`, again" would be a wire value with no
+  referent, which is the thing ADR-0022 spent a renumbering to be rid of. See
+  [artm-proto's SPEC](../artm-proto/SPEC.md#runrestart-and-runcancel).
+
+### Restarting a run
+
+`RunAction::Restart` ends the run and starts the same `[[harness]]` entry again
+**in the pane the old agent was in**, with the same label and the same worktree,
+under a new `RunId`. What it owes:
+
+- **Both bits, and a sentence for whichever is missing.**
+  `Features::RUN_RESTART` is what keeps a peer that cannot decode the tag from
+  ever receiving one; `Features::HARNESS_SPAWN` is what licenses starting a
+  command out of this daemon's configuration at all. A restart is both, so it
+  needs both, and a deployment that withheld `HARNESS_SPAWN` to start nothing
+  must not be talked into starting something by a different message asking.
+- **An agent artm did not start cannot be restarted.** Its `RunRecord` carries
+  no harness name, so there is no argv to run again, and the refusal says so and
+  names `artm agent spawn`. Deriving one from the pane — re-running its shell,
+  say — is the class of guess ADR-0030 deleted 874 lines of regular expressions
+  to be rid of, and it would be no better for being short.
+- **A harness edited out of the configuration since the run started is a
+  refusal**, listing what is configured now, because the user's next move is to
+  pick one of them. The argv is read from `[[harness]]` again at respawn time
+  rather than copied when the restart was asked for, so a `SIGHUP` in between is
+  honoured.
+- **The replacement waits for the old child to be reaped.** A pane holds one
+  pty, and reaping happens on a later tick in `drain_ptys`, not inside the
+  `RunControl` that asked — so the request is recorded and `pane_exited` applies
+  it, after the exit has been published. A client must not be shown a
+  replacement for something it still believes is alive. When the old child is
+  *already* gone, which is the common case because a restart is usually what you
+  press after an agent died, nothing is waited for.
+- **The old run is concluded when the restart is asked for**, `Killed` with
+  `OutcomeClass::UserAbort` and a stop reason, for the reason a `Kill` concludes
+  then: the decision was taken there, and a roster should show a run ending when
+  it was ended. A run already over is not concluded twice.
+- **No worktree is made and no pane is created.** The worktree is reused because
+  the work is in it and artm makes one because somebody asked; the pane is
+  reused because a replacement in a new pane would leave the user looking at the
+  dead one, which is "spawn another" wearing the word "restart". Focus does not
+  move, exactly as a spawn's does not.
+- **A new `RunId`, never the old one.** This is a second run, and a run id is
+  never reused. Two runs therefore name one pane over its life, which is why
+  `RunTable::by_pane` resolves to the live one and only falls back to the most
+  recent — the caller reading a dead run's cgroup peaks wants the fallback, and
+  the live agent must not lose its leaf to it.
+
 ### Starting a harness
 
 `ClientMsg::SpawnHarness` starts a program this daemon's configuration names, in

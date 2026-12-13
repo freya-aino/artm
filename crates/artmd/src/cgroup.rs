@@ -304,7 +304,8 @@ pub fn is_litter(name: &str, occupied: bool, live: &[String]) -> bool {
 /// The name of the cgroup this daemon moves *itself* into inside a container.
 ///
 /// Only ever created at the root of a cgroup namespace. See
-/// [`adopt_namespace_root`].
+/// `adopt_namespace_root`, which is private, so this is a name rather than a
+/// link: `cargo doc` refuses a public item linking into a private one.
 pub const SUPERVISOR_LEAF: &str = "artm.supervisor";
 
 /// Make a container's cgroup namespace root usable, by stepping out of it.

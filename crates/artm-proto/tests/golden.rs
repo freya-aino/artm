@@ -389,11 +389,18 @@ fn every_probe_verdict() -> Vec<artm_proto::ProbeVerdict> {
 }
 
 fn every_run_action() -> Vec<RunAction> {
-    let all =
-        vec![RunAction::Interrupt, RunAction::Kill, RunAction::SetLabel { label: "l".to_owned() }];
+    let all = vec![
+        RunAction::Interrupt,
+        RunAction::Kill,
+        RunAction::SetLabel { label: "l".to_owned() },
+        RunAction::Restart,
+    ];
     for a in &all {
         match a {
-            RunAction::Interrupt | RunAction::Kill | RunAction::SetLabel { .. } => {}
+            RunAction::Interrupt
+            | RunAction::Kill
+            | RunAction::SetLabel { .. }
+            | RunAction::Restart => {}
         }
     }
     all
@@ -824,7 +831,11 @@ fn every_probe_verdict_keeps_its_tag() {
 #[test]
 fn every_run_action_variant_keeps_its_tag() {
     pin_tags("RunAction", &every_run_action());
-    assert_eq!(every_run_action().len(), 3);
+    assert_eq!(every_run_action().len(), 4);
+    // Tag 3 and nothing earlier: `Restart` was appended, which is the only way
+    // a `RunAction` may grow, because the action is a *field* and an old peer
+    // reads a renumbered field without erroring.
+    pin(&RunAction::Restart, "03");
 }
 
 #[test]
@@ -942,15 +953,20 @@ fn feature_bits_keep_their_values() {
     // deletes a directory, and a deployment that hands out no removals
     // withholds exactly this.
     assert_eq!(Features::WORKTREE_ADMIN.bits(), 1 << 20);
+    // Bit 21: the restart rung. A bit of its own and not `HARNESS_SPAWN`'s,
+    // because what it gates is whether the peer can decode `RunAction`'s tag 3
+    // at all — a daemon built before the tag existed advertises
+    // `HARNESS_SPAWN` and would mis-decode a restart.
+    assert_eq!(Features::RUN_RESTART.bits(), 1 << 21);
     assert_eq!(
         Features::all().bits(),
-        0x1f_00ff,
-        "thirteen bits are allocated; a fourteenth means a bit was taken without \
+        0x3f_00ff,
+        "fourteen bits are allocated; a fifteenth means a bit was taken without \
          a golden, or taken out of the range reserved for the turn protocol"
     );
     // The set is exchanged as a transparent u32, so the width is wire too.
     pin(&Features::SCROLLBACK, "40");
-    pin(&Features::all(), "ff817c");
+    pin(&Features::all(), "ff81fc01");
 }
 
 #[test]
@@ -1092,6 +1108,44 @@ fn a_peer_that_did_not_negotiate_a_bit_is_never_sent_a_message_that_rides_it() {
          WorktreeList are the gated daemon messages"
     );
     assert!(bare.allows(DaemonMsg::Detached.required_feature()));
+}
+
+/// `RunControl` is ungated so that interrupting a run works against a peer that
+/// offers nothing, which means the restart rung's bit has to follow the
+/// *action* rather than the message. Get this wrong in either direction and
+/// something breaks quietly: over-gate, and a baseline client can no longer
+/// send `^C`; under-gate, and a daemon that never heard of tag 3 reads a
+/// restart as whatever it thinks tag 3 is.
+#[test]
+fn only_the_restart_rung_of_a_run_control_rides_a_feature_bit() {
+    for action in every_run_action() {
+        let wants = ClientMsg::RunControl { run: run(), action: action.clone() }.required_feature();
+        match action {
+            RunAction::Restart => assert_eq!(wants, Some(Features::RUN_RESTART), "{action:?}"),
+            other => assert_eq!(wants, None, "{other:?} is as old as the message carrying it"),
+        }
+    }
+
+    // And the consequence, stated as a peer would see it: a daemon that
+    // withheld the bit licenses every other action and no restart.
+    let old_peer = Negotiated {
+        features: Features::all() & !Features::RUN_RESTART,
+        codec: Codec::Postcard,
+        proto_minor: 7,
+    };
+    assert!(!old_peer.allows(
+        ClientMsg::RunControl { run: run(), action: RunAction::Restart }.required_feature()
+    ));
+    assert!(old_peer.allows(
+        ClientMsg::RunControl { run: run(), action: RunAction::Interrupt }.required_feature()
+    ));
+    let bare = Negotiated { features: Features::empty(), codec: Codec::Postcard, proto_minor: 0 };
+    assert!(
+        bare.allows(
+            ClientMsg::RunControl { run: run(), action: RunAction::Kill }.required_feature()
+        ),
+        "killing a run must not need a negotiated feature"
+    );
 }
 
 /// A subscription is the one message whose *payload* carries a topic bitfield,

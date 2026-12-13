@@ -40,7 +40,8 @@ one-shot prefix (which [`keys`](src/keys.rs) handles on its own),
 `h`/`j`/`k`/`l` focus, `w`/`W` to move the cursor, `=` and `<C-w>`-flavoured
 resize, `s`/`v` split, `x` close, `o` close-others, `z` zoom, `d` detach, `Q`
 session kill, `<leader> n`/`<leader> N` to jump to whatever is waiting,
-`<leader> i`/`<leader> K` to interrupt or kill the selected run, `<leader> ?`
+`<leader> i`/`<leader> K` to interrupt or kill the selected run, `<leader> r`
+to restart it — same pane, same harness, same label — `<leader> ?`
 which draws the keys themselves (see [`help`](src/help.rs)), `<leader> e` and
 `<leader> d` which draw the event log and the dashboard (see
 [`views`](src/views.rs)), and copy mode's `y` (`copy.yank`), which copies

@@ -176,9 +176,20 @@ impl RunTable {
     }
 
     /// The run drawn in one pane.
+    ///
+    /// A pane can hold more than one run over its life, because
+    /// `RunAction::Restart` replaces the agent in the pane rather than opening
+    /// a new one. So "the run in this pane" means the newest one that is still
+    /// going, and only when none is does it mean the newest one there was —
+    /// which is what the one caller wants, since it reads a dead run's cgroup
+    /// peaks. Scanning in reverse makes both answers the most recent by id.
     #[must_use]
     pub fn by_pane(&self, pane: PaneId) -> Option<&RunRecord> {
-        self.runs.values().find(|r| r.pane == pane)
+        self.runs
+            .values()
+            .rev()
+            .find(|r| r.pane == pane && !r.is_over())
+            .or_else(|| self.runs.values().rev().find(|r| r.pane == pane))
     }
 
     /// The most recent run carrying this label.
@@ -344,6 +355,26 @@ mod tests {
         assert_eq!(t.by_label("review").map(|r| r.id), Some(second));
         assert_ne!(t.by_label("review").map(|r| r.id), Some(first));
         assert!(t.by_label("nothing").is_none());
+    }
+
+    /// A restart leaves two runs pointing at one pane, and the one that is
+    /// still going is the one anything asking "what is in this pane?" means. If
+    /// this regresses, a restarted agent's cgroup leaf is read and reclaimed
+    /// under the *dead* run's id, and the live agent loses its bound.
+    #[test]
+    fn a_pane_that_was_restarted_resolves_to_the_run_that_is_still_going() {
+        let mut t = RunTable::new();
+        let first = record(&mut t, session(0), None);
+        t.change_state(first, TaskState::Killed, Confidence::Certain, Reason::Starting, 1);
+        let second = record(&mut t, session(0), None);
+        assert_eq!(t.get(second).unwrap().pane, t.get(first).unwrap().pane, "the same pane");
+        let pane = t.get(second).unwrap().pane;
+        assert_eq!(t.by_pane(pane).map(|r| r.id), Some(second));
+
+        // And when none is going, the most recent one there was — which is
+        // what the caller reading a finished run's peaks wants.
+        t.change_state(second, TaskState::Killed, Confidence::Certain, Reason::Starting, 2);
+        assert_eq!(t.by_pane(pane).map(|r| r.id), Some(second));
     }
 
     #[test]

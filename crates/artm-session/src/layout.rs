@@ -45,6 +45,69 @@ const MIN_WEIGHT: u16 = 1;
 /// Total weight a fresh split hands out, giving resize useful granularity.
 const UNIT_WEIGHT: u16 = 1000;
 
+/// The smallest extent a resize may leave a pane, in cells.
+///
+/// One cell, and the floor is in cells rather than in weight because weight is
+/// the wrong unit for this promise: [`MIN_WEIGHT`] already keeps a child's
+/// weight non-zero and a pane with weight 1 out of 1000 still computes to zero
+/// columns in anything narrower than a thousand. Zero is the size that breaks
+/// things downstream — `Grid::resize` refuses an empty size and
+/// [`Session::apply_size`](crate::Session::apply_size) skips a pane whose rect
+/// is empty, so such a pane keeps the winsize it had and its shell wraps at a
+/// column nobody can see.
+///
+/// Not a more comfortable floor, such as the handful of columns a prompt wants,
+/// because this crate must still tile an area smaller than
+/// `panes * floor` — a terminal can be 7 columns wide and a layout can have
+/// four panes in it. A floor that large would hold only on big screens, and a
+/// rule that quietly stops holding is worse than a small one that always does.
+/// A resize cannot take a pane to zero; nothing promises it can keep one
+/// readable.
+const MIN_CELLS: u64 = 1;
+
+/// Each child's rect, in order, by cumulative division.
+///
+/// The one place the split arithmetic lives: [`LayoutTree::compute`] lays out
+/// with it and [`LayoutTree::resize_cells`] inverts it, and a resize computed
+/// against arithmetic that differs from the layout's by one cell would move a
+/// divider somewhere other than where the user watched it go.
+///
+/// Sizes come from *cumulative* weights rather than per-child rounding, which is
+/// what guarantees the children end exactly on the parent's edge instead of
+/// drifting by a cell per split. `u64` throughout: `extent * acc` exceeds `u32`
+/// once a handful of children carry large weights, and a tiling that panics on
+/// a wide terminal is not a tiling.
+fn child_areas(axis: Axis, children: &[Child], area: Rect) -> SmallVec<[Rect; 8]> {
+    let mut out = SmallVec::new();
+    let total = total_weight(children);
+    if total == 0 {
+        return out;
+    }
+    let extent = u64::from(match axis {
+        Axis::Cols => area.w,
+        Axis::Rows => area.h,
+    });
+    let (mut acc, mut used) = (0u64, 0u64);
+    for child in children {
+        acc += u64::from(child.weight.max(MIN_WEIGHT));
+        let end = extent * acc / total;
+        // `used` and `end` are bounded by `extent`, itself a u16.
+        #[allow(clippy::cast_possible_truncation)]
+        let (off, len) = (used as u16, (end - used) as u16);
+        out.push(match axis {
+            Axis::Cols => Rect::new(area.x.saturating_add(off), area.y, len, area.h),
+            Axis::Rows => Rect::new(area.x, area.y.saturating_add(off), area.w, len),
+        });
+        used = end;
+    }
+    out
+}
+
+/// A split's total weight, floored per child exactly as the layout floors it.
+fn total_weight(children: &[Child]) -> u64 {
+    children.iter().map(|c| u64::from(c.weight.max(MIN_WEIGHT))).sum()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Child {
     pub tree: LayoutTree,
@@ -113,31 +176,8 @@ impl LayoutTree {
         match self {
             Self::Leaf(p) => out.push((*p, area)),
             Self::Split { axis, children } => {
-                if children.is_empty() {
-                    return;
-                }
-                let total: u32 = children.iter().map(|c| u32::from(c.weight.max(MIN_WEIGHT))).sum();
-                let extent = u32::from(match axis {
-                    Axis::Cols => area.w,
-                    Axis::Rows => area.h,
-                });
-                let mut acc = 0u32;
-                let mut used = 0u32;
-                for child in children {
-                    acc += u32::from(child.weight.max(MIN_WEIGHT));
-                    // Cumulative division: the final child's end is exactly
-                    // `extent`, so the tiling closes.
-                    let end = extent * acc / total;
-                    let size = end - used;
-                    // `used` and `size` are bounded by `extent`, itself a u16.
-                    #[allow(clippy::cast_possible_truncation)]
-                    let (off, len) = (used as u16, size as u16);
-                    let sub = match axis {
-                        Axis::Cols => Rect::new(area.x.saturating_add(off), area.y, len, area.h),
-                        Axis::Rows => Rect::new(area.x, area.y.saturating_add(off), area.w, len),
-                    };
+                for (child, sub) in children.iter().zip(child_areas(*axis, children, area)) {
                     child.tree.compute(sub, out);
-                    used = end;
                 }
             }
         }
@@ -363,6 +403,110 @@ impl LayoutTree {
             }
         }
         false
+    }
+
+    /// Move the divider beside `pane` by `delta` **cells** in `dir`.
+    ///
+    /// The unit is the difference between this and [`Self::resize`]. Weight is
+    /// the tree's own currency and means nothing to a user or to a keymap: a
+    /// count of one is one column, and only the area the tree is laid out in can
+    /// say how much weight a column is worth. So this takes the area, finds the
+    /// divider by the same cumulative arithmetic [`Self::compute`] lays out
+    /// with, moves it, and converts back — which is what makes `delta` cells
+    /// actually `delta` cells wherever the split is nested.
+    ///
+    /// The sign convention is [`Self::resize`]'s: a positive delta towards
+    /// `dir`'s edge grows `pane`, a negative one shrinks it. The innermost
+    /// enclosing split whose axis matches wins, so a nested pane moves its own
+    /// divider rather than the outer one.
+    ///
+    /// Bounds: neither side of the divider may be left narrower than one cell
+    /// (`MIN_CELLS`, whose own comment argues the floor) — the pane itself when it is a leaf, and the whole subtree
+    /// on the other side, which is the only promise the one divider being moved
+    /// can make. (A subtree given one cell and holding four panes still has
+    /// three panes computing to zero; that is an area smaller than its pane
+    /// count, which no resize can fix and this one did not cause.) A request
+    /// past the floor is clamped to it
+    /// rather than refused — a user holding a key down means "as far as it
+    /// goes" — but a request that cannot move the divider at all returns
+    /// `false`: a zero delta, an area with no room for the floor on both sides,
+    /// a pane that is the only one in the tree, and an axis this split does not
+    /// divide.
+    pub fn resize_cells(&mut self, area: Rect, pane: PaneId, dir: Dir, delta: i16) -> bool {
+        if delta == 0 {
+            return false;
+        }
+        let axis = Axis::of(dir);
+        let grow = matches!(dir, Dir::Right | Dir::Down) == (delta > 0);
+        self.resize_cells_inner(area, pane, axis, grow, u64::from(delta.unsigned_abs()))
+    }
+
+    fn resize_cells_inner(
+        &mut self,
+        area: Rect,
+        pane: PaneId,
+        axis: Axis,
+        grow: bool,
+        cells: u64,
+    ) -> bool {
+        let Self::Split { axis: my_axis, children } = self else { return false };
+        let my_axis = *my_axis;
+        // Deeper first, so the innermost matching split serves the move.
+        let subs = child_areas(my_axis, children, area);
+        for (c, sub) in children.iter_mut().zip(subs) {
+            if c.tree.contains(pane) && c.tree.resize_cells_inner(sub, pane, axis, grow, cells) {
+                return true;
+            }
+        }
+        if my_axis != axis || children.len() < 2 {
+            return false;
+        }
+        let Some(i) = children.iter().position(|c| c.tree.contains(pane)) else {
+            return false;
+        };
+        // Trade with the next sibling, or the previous one at the end.
+        let j = if i + 1 < children.len() { i + 1 } else { i - 1 };
+        // One divider moves: the one between children `b` and `b + 1`. Every
+        // other cumulative sum is untouched, which is why a resize cannot
+        // disturb a pane it was not aimed at.
+        let b = i.min(j);
+        let extent = u64::from(match axis {
+            Axis::Cols => area.w,
+            Axis::Rows => area.h,
+        });
+        let total = total_weight(children);
+        if extent == 0 || total == 0 {
+            return false;
+        }
+        let weight_upto = |n: usize| -> u64 { total_weight(&children[..n]) };
+        let (before, at, after) = (weight_upto(b), weight_upto(b + 1), weight_upto(b + 2));
+        // The two panes' outer edges, which the move may not cross, and the
+        // divider's own position — all in cells from the node's origin.
+        let (start, divider, end) =
+            (extent * before / total, extent * at / total, extent * after / total);
+        if end < start + 2 * MIN_CELLS {
+            // Not enough cells for both panes to keep the floor; this is the
+            // area being too small rather than the request being wrong.
+            return false;
+        }
+        let (lo, hi) = (start + MIN_CELLS, end - MIN_CELLS);
+        let want = if (i == b) == grow { divider + cells } else { divider.saturating_sub(cells) };
+        let target = want.clamp(lo, hi);
+        // Back to weight: the cumulative weights whose floor lands on each end
+        // of the permitted range, so the floor is enforced in the unit the
+        // layout is actually computed in and not only in the one asked for.
+        let acc_lo = (lo * total).div_ceil(extent).max(before + u64::from(MIN_WEIGHT));
+        let acc_hi = (((hi + 1) * total - 1) / extent).min(after - u64::from(MIN_WEIGHT));
+        if acc_lo > acc_hi {
+            return false;
+        }
+        let new_at = (target * total).div_ceil(extent).clamp(acc_lo, acc_hi);
+        if new_at == at {
+            return false;
+        }
+        children[b].weight = u16::try_from(new_at - before).unwrap_or(u16::MAX);
+        children[b + 1].weight = u16::try_from(after - new_at).unwrap_or(u16::MAX);
+        true
     }
 
     /// Give every child of every split an equal share.
@@ -626,6 +770,126 @@ mod tests {
         assert_eq!(widths, vec![30, 30, 30]);
     }
 
+    /// The unit is the point of `resize_cells`: a count of one from a keymap
+    /// must be one column, whatever the weights happen to be.
+    #[test]
+    fn resizing_in_cells_moves_the_divider_by_that_many_cells() {
+        let a = Rect::new(0, 0, 100, 40);
+        for delta in [1i16, 2, 7, 13] {
+            let mut t = LayoutTree::leaf(pane(1));
+            t.split(pane(1), Axis::Cols, pane(2));
+            let before = t.rect_of(a, pane(1)).unwrap().w;
+            assert!(t.resize_cells(a, pane(1), Dir::Right, delta));
+            assert_eq!(
+                t.rect_of(a, pane(1)).unwrap().w,
+                before + u16::try_from(delta).unwrap(),
+                "growing right by {delta} must widen the pane by {delta}"
+            );
+            assert!(t.resize_cells(a, pane(1), Dir::Right, -delta), "and back again");
+            assert_eq!(t.rect_of(a, pane(1)).unwrap().w, before);
+            assert_tiles(&t, a);
+        }
+    }
+
+    /// The sign convention, which is the part a client gets wrong. It is
+    /// [`LayoutTree::resize`]'s, unchanged: `dir` picks the axis, and whether
+    /// the *named pane* grows is `(dir is Right or Down) == (delta > 0)`. So
+    /// `Left, +1` narrows the pane and `Left, -1` widens it, whichever side of
+    /// its divider the pane happens to be on.
+    #[test]
+    fn resizing_in_cells_keeps_the_sign_convention_resize_already_had() {
+        let a = Rect::new(0, 0, 100, 40);
+        let mut t = LayoutTree::leaf(pane(1));
+        t.split(pane(1), Axis::Cols, pane(2));
+        let w = |t: &LayoutTree| t.rect_of(a, pane(1)).unwrap().w;
+        let start = w(&t);
+        for (dir, delta, want) in
+            [(Dir::Right, 5i16, 5i16), (Dir::Right, -5, -5), (Dir::Left, 5, -5), (Dir::Left, -5, 5)]
+        {
+            let mut t = t.clone();
+            assert!(t.resize_cells(a, pane(1), dir, delta));
+            assert_eq!(
+                i32::from(w(&t)) - i32::from(start),
+                i32::from(want),
+                "{dir:?} by {delta} should change the pane's width by {want}"
+            );
+            assert_tiles(&t, a);
+        }
+        // The same convention for the last child of a split, where the only
+        // divider is the one before it: the pane still grows or shrinks by the
+        // flag, not by which way the divider moves.
+        assert!(t.resize_cells(a, pane(2), Dir::Right, 5));
+        assert_eq!(w(&t), start - 5, "pane 2 grew, so the divider went left");
+        assert!(t.resize_cells(a, pane(2), Dir::Right, -5));
+        assert_eq!(w(&t), start);
+    }
+
+    /// The floor. A pane that computes to zero cells gets no winsize and no
+    /// cursor position, so a resize clamps at one cell instead of arriving
+    /// there.
+    #[test]
+    fn resizing_in_cells_clamps_at_the_floor_rather_than_emptying_a_pane() {
+        for a in [Rect::new(0, 0, 100, 40), Rect::new(0, 0, 7, 3)] {
+            let mut t = LayoutTree::leaf(pane(1));
+            t.split(pane(1), Axis::Cols, pane(2));
+            t.split(pane(2), Axis::Cols, pane(3));
+            for _ in 0..40 {
+                t.resize_cells(a, pane(1), Dir::Right, i16::MAX);
+                assert_tiles(&t, a);
+                for p in [pane(1), pane(2), pane(3)] {
+                    assert!(
+                        t.rect_of(a, p).unwrap().w >= 1,
+                        "pane {p} vanished in {a:?}: {:?}",
+                        t.rects(a)
+                    );
+                }
+            }
+            assert!(
+                !t.resize_cells(a, pane(1), Dir::Right, 1),
+                "at the floor the request stops applying rather than looking applied"
+            );
+        }
+    }
+
+    /// An area with no room for a floor on both sides is the area being too
+    /// small, not the request being wrong — and it must not be served by
+    /// breaking the tiling.
+    #[test]
+    fn resizing_in_cells_in_an_area_too_small_for_two_panes_is_refused() {
+        let a = Rect::new(0, 0, 1, 1);
+        let mut t = LayoutTree::leaf(pane(1));
+        t.split(pane(1), Axis::Cols, pane(2));
+        assert!(!t.resize_cells(a, pane(1), Dir::Right, 1));
+        assert_tiles(&t, a);
+    }
+
+    #[test]
+    fn resizing_in_cells_refuses_what_it_cannot_move() {
+        let a = area();
+        let mut lone = LayoutTree::leaf(pane(1));
+        assert!(!lone.resize_cells(a, pane(1), Dir::Right, 5), "the only pane has no divider");
+        let mut t = LayoutTree::leaf(pane(1));
+        t.split(pane(1), Axis::Cols, pane(2));
+        assert!(!t.resize_cells(a, pane(1), Dir::Down, 5), "a column split divides no rows");
+        assert!(!t.resize_cells(a, pane(1), Dir::Right, 0), "a zero delta is a no-op");
+        assert!(!t.resize_cells(a, pane(99), Dir::Right, 5), "an absent pane names no divider");
+    }
+
+    /// The innermost matching split wins, so a nested pane moves the divider it
+    /// is actually beside rather than the outer column boundary.
+    #[test]
+    fn resizing_in_cells_moves_the_innermost_divider() {
+        let a = Rect::new(0, 0, 100, 40);
+        let mut t = LayoutTree::leaf(pane(1));
+        t.split(pane(1), Axis::Cols, pane(2));
+        t.split(pane(2), Axis::Rows, pane(3));
+        let left = t.rect_of(a, pane(1)).unwrap();
+        assert!(t.resize_cells(a, pane(2), Dir::Down, 4));
+        assert_eq!(t.rect_of(a, pane(1)).unwrap(), left, "the column boundary must not have moved");
+        assert_eq!(t.rect_of(a, pane(2)).unwrap().h, 20 + 4);
+        assert_tiles(&t, a);
+    }
+
     #[test]
     fn swap_exchanges_positions() {
         let mut t = LayoutTree::leaf(pane(1));
@@ -660,8 +924,16 @@ mod tests {
         assert_tiles(&t, area());
     }
 
-    /// The property test. Random split, close, resize and swap sequences must
-    /// never break the tiling invariant.
+    /// The property test. Random split, close, resize, cell-resize, swap and
+    /// equalize sequences must never break the tiling invariant, lose a pane,
+    /// duplicate one, or leave the focused pane naming something absent.
+    ///
+    /// This is the crate where an arithmetic invariant belongs under a property
+    /// test rather than three examples: every one of these operations is
+    /// integer division with a remainder to place, and the cases that go wrong
+    /// are the ones nobody would write down — an area narrower than the pane
+    /// count, a split whose weights have drifted over forty operations, a
+    /// divider already at its floor.
     #[test]
     fn random_operation_sequences_always_tile_exactly() {
         // A small deterministic PRNG, so any failure is reproducible from the seed
@@ -678,22 +950,38 @@ mod tests {
             let mut tree = LayoutTree::leaf(pane(0));
             let mut live = vec![pane(0)];
             let mut counter = 1u32;
+            // Focus is the client's and not the tree's, but every operation
+            // here can move or remove the pane it names, so the tree is where
+            // the invariant is cheapest to check.
+            let mut focus = pane(0);
+            // Several awkward geometries, including ones smaller than the pane
+            // count. The first is the one a cell resize is computed against.
+            let areas = [
+                Rect::new(0, 0, 120, 40),
+                Rect::new(3, 5, 81, 23),
+                Rect::new(0, 0, 7, 3),
+                Rect::new(0, 0, 1, 1),
+            ];
 
             for step in 0..40 {
                 let r = next();
                 let target = live[(r as usize) % live.len()];
-                match r % 10 {
+                match r % 12 {
                     0..=4 => {
                         let axis = if r % 2 == 0 { Axis::Cols } else { Axis::Rows };
                         let fresh = pane(counter);
                         counter += 1;
                         if tree.split(target, axis, fresh) {
                             live.push(fresh);
+                            focus = fresh;
                         }
                     }
                     5..=6 => {
                         if live.len() > 1 && tree.close(target) {
                             live.retain(|p| *p != target);
+                            if focus == target {
+                                focus = live[0];
+                            }
                         }
                     }
                     7 => {
@@ -709,8 +997,31 @@ mod tests {
                     }
                     8 => {
                         let other = live[(next() as usize) % live.len()];
-                        tree.swap(target, other);
+                        // A swap keeps every rect and only moves the panes
+                        // between them, so the rects as a set are untouched.
+                        let before: Vec<Rect> =
+                            tree.rects(areas[0]).into_iter().map(|(_, r)| r).collect();
+                        if tree.swap(target, other) {
+                            let after: Vec<Rect> =
+                                tree.rects(areas[0]).into_iter().map(|(_, r)| r).collect();
+                            assert_eq!(
+                                before, after,
+                                "seed {seed} step {step}: a swap moved a rect"
+                            );
+                        }
                     }
+                    9 => {
+                        let dir = match r % 4 {
+                            0 => Dir::Left,
+                            1 => Dir::Right,
+                            2 => Dir::Up,
+                            _ => Dir::Down,
+                        };
+                        #[allow(clippy::cast_possible_truncation)]
+                        let delta = (r % 80) as i16 - 40;
+                        tree.resize_cells(areas[0], target, dir, delta);
+                    }
+                    10 => tree.equalize(),
                     _ => tree.normalize(),
                 }
 
@@ -721,14 +1032,19 @@ mod tests {
                     tree.len(),
                     live.len()
                 );
-                // Several awkward geometries, including ones smaller than the
-                // pane count.
-                for a in [
-                    Rect::new(0, 0, 120, 40),
-                    Rect::new(3, 5, 81, 23),
-                    Rect::new(0, 0, 7, 3),
-                    Rect::new(0, 0, 1, 1),
-                ] {
+                let mut found = tree.panes();
+                found.sort_unstable();
+                let mut want = live.clone();
+                want.sort_unstable();
+                assert_eq!(
+                    found, want,
+                    "seed {seed} step {step}: the panes in the tree are not the live ones"
+                );
+                assert!(
+                    tree.contains(focus),
+                    "seed {seed} step {step}: focus {focus} names a pane that is not there"
+                );
+                for a in areas {
                     assert_tiles(&tree, a);
                 }
             }

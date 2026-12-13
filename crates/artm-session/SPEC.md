@@ -21,9 +21,15 @@ Everything else here rests on one property:
 > overlaps, no gaps, no pane outside the area.
 
 This is enforced by a property test over random sequences of splits, closes,
-resizes and normalisations — not by inspection. A layout bug does not produce an
-error; it produces a corrupted screen, which is why the invariant is checked
-rather than argued.
+resizes, swaps, equalisations and normalisations — not by inspection. A layout
+bug does not produce an error; it produces a corrupted screen, which is why the
+invariant is checked rather than argued. The same test holds the three
+invariants that travel with it: **no pane is lost, none is duplicated, and
+focus never names a pane that is not in the layout.** Every one of these
+operations is integer division with a remainder to place, and the cases that go
+wrong are the ones nobody would write down as an example — an area narrower than
+the pane count, weights that have drifted over forty operations, a divider
+already at its floor.
 
 Geometry is integer and clamped
 ([artm-core](../artm-core/SPEC.md#geometry)). Odd sizes must still tile
@@ -43,6 +49,30 @@ exactly: the remainder goes somewhere deterministic rather than being lost.
   [`Refused`](../artm-core/SPEC.md#the-error-type) naming the rule.
 - **Resize moves weight** between siblings and may not **starve** a pane to
   nothing; resizing along the wrong axis does nothing rather than guessing.
+- **A resize in cells is the one a user asked for.** Weight is this crate's own
+  currency and means nothing to a keymap, so `resize_cells` takes the area,
+  finds the divider by the same cumulative arithmetic the layout is computed
+  with, moves it by that many cells, and converts back — `delta` cells is
+  `delta` cells however deeply the split is nested. `dir` picks the axis and
+  whether the *named pane* grows is `(dir is Right or Down) == (delta > 0)`,
+  which is `resize`'s convention: one sign convention in the crate, not two.
+- **The floor is one cell, and it is in cells.** `MIN_WEIGHT` keeps a weight
+  non-zero and that is not the same promise: a pane with weight 1 in 1000 still
+  computes to zero columns in anything narrower than a thousand, and zero is the
+  size that breaks things downstream — a grid refuses an empty size, so such a
+  pane keeps the winsize it had and its shell wraps where nobody can see. A more
+  comfortable floor would have to be abandoned on an area smaller than
+  `panes * floor`, which this crate must still tile, and a rule that stops
+  holding on a small terminal is worse than a small rule that always holds. A
+  request past the floor **clamps** to it rather than being refused — a held key
+  means "as far as it goes" — but a request that cannot move the divider at all
+  says so.
+- **Swap exchanges two panes and no rects.** Every rect stays exactly where it
+  was and only the pane in it changes, which is also why focus is left alone:
+  focus names a pane, so it follows the pane rather than the position.
+- **Equalize is idempotent and always applies.** A window that is already even,
+  or holds one pane, is even afterwards; refusing would make a user press `=`
+  twice to find out nothing was wrong.
 - `equalize`, `swap`, `normalize` and pane cycling must all preserve the tiling.
   Cycling wraps in both directions. `normalize` flattens nesting without
   breaking the tiling.
@@ -86,6 +116,11 @@ that artm renders itself.
 - Closing moves focus to a **surviving neighbour**, chosen by geometry.
 - Resizing a session resizes **every visible grid**, so a reattach at a new size
   cannot leave a stale pane.
+- A window serves swap, resize and equalize over **its own** layout: both panes
+  of a swap must be in that window, because the tree is per window and moving a
+  pane between trees is a different operation with different consequences for
+  focus and for which window a pane reports itself in. A pane the window does
+  not hold is a refusal, not a silent no-op, so the daemon can say so.
 - Memory accounting sums the panes, so "what is this session costing" is
   answerable without sampling the allocator.
 

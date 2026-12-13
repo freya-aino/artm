@@ -3,7 +3,10 @@
 Session, window and pane model with the layout tree algebra.
 
 **Current state: complete.** Pure logic with nothing to stub, including the
-property test that the whole layout model rests on. The design is in
+property test that the whole layout model rests on. `swap`, `equalize` and both
+resizes — in weight and in cells — are reachable from a `Window`, which is what
+[artmd](../artmd/README.md) serves `LayoutOp::Swap`, `Resize` and `Equalize`
+with. The design is in
 [SPEC.md](SPEC.md).
 
 ## What is here
@@ -20,8 +23,13 @@ property test that the whole layout model rests on. The design is in
 ## What the tests pin down
 
 `random_operation_sequences_always_tile_exactly` is the one that matters: a
-property test over random splits, closes, resizes and normalisations, asserting
-the tiling invariant each time. Around it:
+property test over random splits, closes, resizes, cell resizes, swaps,
+equalisations and normalisations, asserting the tiling invariant each time —
+plus, at every step, that the panes in the tree are exactly the live ones (so
+nothing is lost and nothing is duplicated by a swap) and that the focused pane
+is still in the layout. `random_window_operations_leave_focus_on_a_pane_that_exists`
+is the same idea one level up, where focus and the pane registry live. Around
+them:
 
 - `a_two_way_split_divides_the_area_exactly`, `odd_sizes_still_tile_exactly`,
   `same_axis_splits_become_siblings_not_nested`, `a_cross_axis_split_nests`,
@@ -30,6 +38,17 @@ the tiling invariant each time. Around it:
   `normalize_flattens_nesting_without_breaking_the_tiling`.
 - `resize_cannot_starve_a_pane_to_nothing`,
   `resize_along_the_wrong_axis_does_nothing`.
+- The cell-based resize, which is the one a keymap can use:
+  `resizing_in_cells_moves_the_divider_by_that_many_cells`,
+  `resizing_in_cells_keeps_the_sign_convention_resize_already_had`,
+  `resizing_in_cells_moves_the_innermost_divider`, and the two bounds —
+  `resizing_in_cells_clamps_at_the_floor_rather_than_emptying_a_pane` and
+  `resizing_in_cells_in_an_area_too_small_for_two_panes_is_refused`.
+- The window-level three, where focus is:
+  `swapping_two_panes_exchanges_them_and_leaves_focus_on_the_pane_that_moved`,
+  `swapping_a_pane_with_itself_or_with_an_absent_one_is_refused`,
+  `resizing_a_pane_moves_the_divider_and_refuses_the_only_pane`,
+  `equalizing_is_applied_even_to_a_window_that_is_already_even`.
 - `neighbors_follow_geometry_in_each_direction` — neighbours are spatial, not
   tree-structural.
 - Refusals: `closing_the_last_pane_is_refused`,

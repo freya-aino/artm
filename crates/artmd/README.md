@@ -76,6 +76,28 @@ created directly in that slice and the session died. The cause was never
 established; the containment is the response. See
 [SPEC.md](SPEC.md#where-the-leaves-go-which-cost-a-session-to-get-right).
 
+**Every layout operation the wire can carry is served.** `Swap`, `Resize` and
+`Equalize` used to be refused with the news that `artm-session` did not expose
+the tree operations behind them. It did expose two of them, in weight; what was
+missing was the unit and the window. `Resize`'s `delta` is **cells** now —
+`LayoutTree::resize_cells` inverts the same cumulative arithmetic the layout is
+computed with, so a count of one from a keymap moves the divider one column,
+wherever the split is nested — and a pane may not be left narrower than one
+cell, because a pane that computes to zero gets no winsize and its shell wraps
+at a column nobody can see. `Swap` exchanges two panes and leaves every rect
+where it was, focus included, so focus follows the pane. `Equalize` is applied
+even to a window that is already even. Each of them then does what a split does:
+recompute the geometry, resize every pane's grid *and* its pty, bump the epoch,
+and send `Attached` with fresh snapshots. See
+[SPEC.md](SPEC.md#layout-operations).
+
+Serving them turned up the geometry itself: the area a session was laid out in
+was read back out of the first pane's grid, which is the whole terminal only
+until something splits. Two splits in a row therefore laid the session out in a
+quarter of the screen. The daemon now records the size it was last given and
+lays out in that, keeping the old inference only for a session no client has
+sized yet.
+
 | Module | What it owns | State |
 |---|---|---|
 | `daemon` | All mutable state; `handle` and `tick`. No I/O at all | Serves every verb |
@@ -220,10 +242,6 @@ all: a snapshot of zero rows is indistinguishable from a pane that went blank.
 **`CreateSession` with `branch` or `from_ref`.** Creating a git worktree per
 session is specified and `artm-worktree` is complete, but nothing wires the two
 together. The refusal says to create the worktree and pass its path as `cwd`.
-
-**`LayoutOp::Resize`, `Swap` and `Equalize`.** `artm-session`'s `LayoutTree`
-exposes split, close, focus and zoom. The other three need tree operations that
-do not exist there.
 
 ## Two findings worth carrying out of this crate
 

@@ -132,6 +132,44 @@ are easy to meet and hard to guess at:
   refusal lives in the client, keyed on the `ARTM_SESSION` the daemon exports.
   See [artm's SPEC](../artm/SPEC.md#nesting).
 
+The size is a **record**, not an inference. It used to be read back out of the
+first pane's grid, which is the whole area only until something splits — after
+one split that grid is half the screen, so the next layout operation laid the
+session out in half a terminal and the one after that in a quarter. The daemon
+remembers what it was last given and lays out in that; a session no client has
+sized yet falls back to the old inference, because a restored session's grids
+are the only record of a size anything was ever shown at.
+
+### Layout operations
+
+Every `LayoutOp` the wire can carry is served: `Split`, `Close`, `Focus`,
+`FocusDir` and `Zoom` change which panes there are or which one is looked at,
+and `Swap`, `Resize` and `Equalize` change where they are.
+
+- **`Swap`** exchanges two panes of one window, leaving every rect exactly where
+  it is. Focus is not moved, so it follows the pane rather than the position: a
+  user swapping the focused pane is moving the thing they are working in.
+- **`Resize`'s `delta` is in cells**, not in the layout tree's weight. A count
+  from a keymap means columns or rows, and only the area the session is laid out
+  in can say what a column is worth in weight. `dir` picks the axis; whether the
+  named pane grows is `(dir is Right or Down) == (delta > 0)`, which is
+  [artm-session](../artm-session/SPEC.md#layout-algebra)'s existing convention
+  and not a second one.
+- **`Equalize`** is always applied, including to a window that is already even
+  or holds one pane: `=` asks for an even layout, which is then true either way,
+  and a refusal would make a user press it twice to learn that nothing was
+  wrong.
+- Every one of them is followed by the same work a split is: geometry
+  recomputed, **every pane's grid and pty resized**, the epoch bumped, and
+  `Attached` plus fresh snapshots sent to every attached client. A pane whose
+  rect grew and whose child was not told its winsize is a shell wrapping at a
+  column the user cannot see.
+- A pane the attached session's window does not hold — including one named by an
+  id that exists in *another* session, since pane ids are per session — does not
+  apply, and the refusal names the op. There is no separate access check
+  because there is no path by which a client reaches a layout other than the one
+  it is attached to.
+
 Every pane is told the session it belongs to through `ARTM_SESSION`
 (`artm_proto::SESSION_ENV`), carrying the session's **name**. That is a contract
 with the client and not a convenience: a daemon that exported the id, another

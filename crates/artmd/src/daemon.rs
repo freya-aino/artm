@@ -19,7 +19,7 @@
 //! message is not ignorable by the peer — it mis-decodes — so this is a
 //! correctness filter, not a politeness.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 
 use artm_core::{
     ClientId, Confidence, Key, OutcomeClass, PaneId, Region, Result, RunId, SessionId, Size,
@@ -176,6 +176,11 @@ pub struct Daemon {
     /// delta computed against the old layout is discarded rather than applied
     /// to the new one.
     epoch: u64,
+    /// The area each session is laid out in, by the last size a client set.
+    ///
+    /// A record rather than an inference: see [`Self::area_of`] for what
+    /// inferring it from a pane's grid cost.
+    areas: BTreeMap<SessionId, Size>,
     seq: u64,
     journal: VecDeque<Event>,
     waits: Vec<Waiting>,
@@ -274,6 +279,7 @@ impl Daemon {
             pending_restarts: Vec::new(),
             git,
             epoch: 1,
+            areas: BTreeMap::new(),
             seq: 0,
             journal: VecDeque::new(),
             waits: Vec::new(),
@@ -596,13 +602,25 @@ impl Daemon {
 
     /// The area a session's layout is laid out in.
     ///
-    /// The size of the *first* pane, which is the size the attaching client's
-    /// terminal set. The daemon decides geometry — a client applies what it is
-    /// sent rather than its own arithmetic — so this is the authoritative
-    /// answer and a client that disagrees is wrong.
+    /// The last size [`Self::apply_size`] was given, which is the size the
+    /// attaching client's terminal set. The daemon decides geometry — a client
+    /// applies what it is sent rather than its own arithmetic — so this is the
+    /// authoritative answer and a client that disagrees is wrong.
+    ///
+    /// It used to be inferred from the *first* pane's grid, which is the whole
+    /// area only until something splits: after one split that pane's grid is
+    /// half the screen, so the next operation laid the session out in half the
+    /// terminal and the one after that in a quarter. The size is now recorded
+    /// where it arrives instead of being read back out of a consequence of
+    /// itself. The old inference survives as the fallback for a session no
+    /// client has sized yet — a restored one, whose panes' grids are the only
+    /// record of the size anything was ever shown at.
     fn area_of(&self, id: SessionId) -> Option<artm_core::Rect> {
         let s = self.reg.get(id)?;
-        let size = s.panes.values().next().map(|p| p.grid.size())?;
+        let size = match self.areas.get(&id) {
+            Some(size) => *size,
+            None => s.panes.values().next().map(|p| p.grid.size())?,
+        };
         Some(artm_core::Rect::new(0, 0, size.cols, size.rows))
     }
 
@@ -1111,6 +1129,7 @@ impl Daemon {
             }
         }
         self.reg.remove(session);
+        self.areas.remove(&session);
         if self.reg.is_empty() {
             self.idle_since_ms = Some(now_ms);
         }
@@ -1186,6 +1205,12 @@ impl Daemon {
         if size.cols == 0 || size.rows == 0 {
             return Vec::new();
         }
+        if self.reg.get(session).is_none() {
+            return Vec::new();
+        }
+        // The session's area, recorded where it arrives: every later layout
+        // operation is computed in it. See `area_of`.
+        self.areas.insert(session, size);
         let Some(s) = self.reg.get_mut(session) else { return Vec::new() };
         // `apply_size` resizes the grids itself and returns only the panes it
         // changed, so this is the change list and not a list to compare
@@ -1315,13 +1340,25 @@ impl Daemon {
                     false
                 }
             }
-            LayoutOp::Resize { .. } | LayoutOp::Swap { .. } | LayoutOp::Equalize => {
-                return self.fail(
-                    client,
-                    ErrorCode::InvalidRequest,
-                    "this daemon serves split, close, focus and zoom; resize, swap and \
-                     equalize need layout-tree operations artm-session does not expose",
-                );
+            // The three that move a divider rather than the set of panes. Each
+            // one is the window's own layout tree answering, so a pane the
+            // window does not hold — one from another session included — is a
+            // `false` and ends up in the refusal below, naming the op. There is
+            // no separate access check because there is no path by which a
+            // client reaches a layout other than the one it is attached to.
+            LayoutOp::Swap { a, b } => {
+                s.find_window_mut(window).is_some_and(|w| w.swap_panes(*a, *b))
+            }
+            LayoutOp::Resize { pane, dir, delta } => {
+                s.find_window_mut(window).is_some_and(|w| w.resize_pane(area, *pane, *dir, *delta))
+            }
+            LayoutOp::Equalize => {
+                // Not conditional: a window that is already even is even
+                // afterwards, which is what `=` asked for.
+                if let Some(w) = s.find_window_mut(window) {
+                    w.equalize();
+                }
+                true
             }
         };
         if !applied {
@@ -3158,6 +3195,69 @@ pub(crate) mod tests {
         }
     }
 
+    /// A supervisor that records the winsizes it is handed.
+    ///
+    /// `MockSupervisor` already remembers each pty's size, but a `Daemon` owns
+    /// its supervisor as a `Box<dyn PtySupervisor>` and the trait has no way to
+    /// ask. The alternative was to assert only on the grids, which are the
+    /// daemon's own bookkeeping — and a test that checks the daemon agrees with
+    /// itself would pass with the `sup.resize` call deleted, which is exactly
+    /// the bug worth catching.
+    #[derive(Debug)]
+    struct ResizeSpy {
+        inner: MockSupervisor,
+        seen: std::rc::Rc<std::cell::RefCell<Vec<Size>>>,
+    }
+
+    impl PtySupervisor for ResizeSpy {
+        fn spawn(&mut self, cfg: &PtyConfig) -> Result<artm_pty::PtyHandle> {
+            self.inner.spawn(cfg)
+        }
+        fn read(&mut self, h: artm_pty::PtyHandle, buf: &mut [u8]) -> Result<usize> {
+            self.inner.read(h, buf)
+        }
+        fn write(&mut self, h: artm_pty::PtyHandle, buf: &[u8]) -> Result<usize> {
+            self.inner.write(h, buf)
+        }
+        fn resize(&mut self, h: artm_pty::PtyHandle, size: Size) -> Result<()> {
+            self.seen.borrow_mut().push(size);
+            self.inner.resize(h, size)
+        }
+        fn master_fd(&self, h: artm_pty::PtyHandle) -> Option<std::os::fd::BorrowedFd<'_>> {
+            self.inner.master_fd(h)
+        }
+        fn exit_fd(&self, h: artm_pty::PtyHandle) -> Option<std::os::fd::BorrowedFd<'_>> {
+            self.inner.exit_fd(h)
+        }
+        fn reap(&mut self, h: artm_pty::PtyHandle) -> Result<Option<artm_pty::ExitStatus>> {
+            self.inner.reap(h)
+        }
+        fn signal(&mut self, h: artm_pty::PtyHandle, sig: Signal) -> Result<()> {
+            self.inner.signal(h, sig)
+        }
+        fn kill_tree(&mut self, h: artm_pty::PtyHandle, grace: std::time::Duration) -> Result<()> {
+            self.inner.kill_tree(h, grace)
+        }
+        fn pid(&self, h: artm_pty::PtyHandle) -> Option<i32> {
+            self.inner.pid(h)
+        }
+        fn close(&mut self, h: artm_pty::PtyHandle) -> Result<()> {
+            self.inner.close(h)
+        }
+        fn foreground_pgrp(&self, h: artm_pty::PtyHandle) -> Result<i32> {
+            self.inner.foreground_pgrp(h)
+        }
+        fn signal_pgrp(&mut self, h: artm_pty::PtyHandle, pgid: i32, sig: Signal) -> Result<()> {
+            self.inner.signal_pgrp(h, pgid, sig)
+        }
+        fn watch_pid(&self, pid: i32) -> Result<std::os::fd::OwnedFd> {
+            self.inner.watch_pid(pid)
+        }
+        fn len(&self) -> usize {
+            self.inner.len()
+        }
+    }
+
     fn config() -> artm_config::Loaded {
         artm_config::Loader::new(artm_config::Paths::rooted(std::path::Path::new(
             "/nonexistent-artmd-config-root",
@@ -4894,8 +4994,213 @@ pub(crate) mod tests {
         }
     }
 
+    /// A session with two panes side by side, attached, plus both pane ids in
+    /// layout order and the window they are in.
+    fn two_panes(d: &mut Daemon, c: ClientId, name: &str) -> (SessionId, WindowId, PaneId, PaneId) {
+        let session = create(d, c, name);
+        d.handle(
+            c,
+            &ClientMsg::Attach { session: Some(session), caps: caps(), passthrough: false },
+            0,
+        );
+        let pane = d.reg.get(session).and_then(artm_session::Session::focus).unwrap();
+        let window = d.reg.get(session).unwrap().window().unwrap().id;
+        d.handle(
+            c,
+            &ClientMsg::SetLayout {
+                window,
+                op: LayoutOp::Split { pane, dir: artm_core::Dir::Right },
+            },
+            0,
+        );
+        let order = d.reg.get(session).unwrap().window().unwrap().layout.panes();
+        (session, window, order[0], order[1])
+    }
+
+    fn pane_size(d: &Daemon, session: SessionId, pane: PaneId) -> Size {
+        d.reg.get(session).unwrap().pane(pane).unwrap().grid.size()
+    }
+
+    fn layout_error(out: &[Out], to: ClientId) -> &str {
+        match only(out, to).first() {
+            Some(DaemonMsg::Error { code, text }) => {
+                assert_eq!(*code, ErrorCode::InvalidRequest, "{text}");
+                text
+            }
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+    }
+
+    /// Every op the wire can carry is served now, so the refusal that named
+    /// three of them is gone. The exhaustive match is the point: a variant
+    /// added to `LayoutOp` fails this test to compile rather than quietly
+    /// becoming an op nothing here ever sends.
     #[test]
-    fn a_layout_operation_this_daemon_does_not_serve_says_which_ones_it_does() {
+    fn every_layout_operation_the_wire_can_carry_is_served() {
+        let mut d = daemon();
+        let c = join(&mut d);
+        let (_session, window, a, b) = two_panes(&mut d, c, "work");
+        let ops = [
+            LayoutOp::Split { pane: a, dir: artm_core::Dir::Down },
+            LayoutOp::Close { pane: b },
+            LayoutOp::Focus { pane: a },
+            LayoutOp::FocusDir { dir: artm_core::Dir::Right },
+            LayoutOp::Resize { pane: a, dir: artm_core::Dir::Right, delta: 2 },
+            LayoutOp::Swap { a, b },
+            LayoutOp::Zoom { pane: a, on: true },
+            LayoutOp::Equalize,
+        ];
+        for op in &ops {
+            match op {
+                LayoutOp::Split { .. }
+                | LayoutOp::Close { .. }
+                | LayoutOp::Focus { .. }
+                | LayoutOp::FocusDir { .. }
+                | LayoutOp::Resize { .. }
+                | LayoutOp::Swap { .. }
+                | LayoutOp::Zoom { .. }
+                | LayoutOp::Equalize => {}
+            }
+            let out = d.handle(c, &ClientMsg::SetLayout { window, op: *op }, 0);
+            for m in only(&out, c) {
+                if let DaemonMsg::Error { text, .. } = m {
+                    assert!(
+                        !text.contains("artm-session does not expose"),
+                        "{op:?} is still refused for not existing: {text}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// A swap exchanges which pane is where and nothing else: the rects stay
+    /// put, both panes survive, and every attached client is told.
+    #[test]
+    fn swapping_two_panes_exchanges_them_and_tells_every_attached_client() {
+        let mut d = daemon();
+        let first = join(&mut d);
+        let second = join(&mut d);
+        let (session, window, a, b) = two_panes(&mut d, first, "work");
+        d.handle(
+            second,
+            &ClientMsg::Attach { session: Some(session), caps: caps(), passthrough: false },
+            0,
+        );
+        // Sorted, because a snapshot lists panes in slot order and the whole
+        // point of a swap is that a pane's own rect changes: it is the set of
+        // rects that must not.
+        let rects = |d: &Daemon| -> Vec<artm_core::Rect> {
+            let mut v: Vec<artm_core::Rect> =
+                d.snapshot_of(session).unwrap().panes.iter().map(|p| p.rect).collect();
+            v.sort_unstable_by_key(|r| (r.x, r.y));
+            v
+        };
+        let before = rects(&d);
+        let out = d.handle(first, &ClientMsg::SetLayout { window, op: LayoutOp::Swap { a, b } }, 0);
+        assert_eq!(
+            d.reg.get(session).unwrap().window().unwrap().layout.panes(),
+            vec![b, a],
+            "the two panes exchanged places"
+        );
+        assert_eq!(rects(&d), before, "a swap must not move a rect");
+        for client in [first, second] {
+            assert!(
+                only(&out, client).iter().any(|m| matches!(m, DaemonMsg::Attached { .. })),
+                "{client:?} was not told the layout changed"
+            );
+        }
+    }
+
+    #[test]
+    fn swapping_a_pane_with_itself_is_refused() {
+        let mut d = daemon();
+        let c = join(&mut d);
+        let (_session, window, a, _b) = two_panes(&mut d, c, "work");
+        let out = d.handle(c, &ClientMsg::SetLayout { window, op: LayoutOp::Swap { a, b: a } }, 0);
+        assert!(layout_error(&out, c).contains("Swap"), "the refusal names the op");
+    }
+
+    /// The access check, which is structural: a layout op is resolved against
+    /// the layout of the session the client is attached to and against nothing
+    /// else, so a pane it does not hold cannot be reached however it is named.
+    ///
+    /// Pane ids are allocated per session, so the *same* id names a pane in
+    /// every session that has one — which is the reason this is checked by
+    /// giving the other session a pane id this one has not got, rather than by
+    /// borrowing its first pane's id and proving nothing.
+    #[test]
+    fn a_layout_op_naming_a_pane_this_session_does_not_hold_is_refused() {
+        let mut d = daemon();
+        let mine = join(&mut d);
+        let theirs = join(&mut d);
+        let session = create(&mut d, mine, "work");
+        d.handle(
+            mine,
+            &ClientMsg::Attach { session: Some(session), caps: caps(), passthrough: false },
+            0,
+        );
+        let a = d.reg.get(session).and_then(artm_session::Session::focus).unwrap();
+        let window = d.reg.get(session).unwrap().window().unwrap().id;
+        let (other, _, _, stranger) = two_panes(&mut d, theirs, "other");
+        assert!(
+            !d.reg.get(session).unwrap().window().unwrap().layout.contains(stranger),
+            "the id must be one this session has not got"
+        );
+        let before = d.reg.get(other).unwrap().window().unwrap().layout.panes();
+        for op in [
+            LayoutOp::Swap { a, b: stranger },
+            LayoutOp::Resize { pane: stranger, dir: artm_core::Dir::Right, delta: 4 },
+        ] {
+            let out = d.handle(mine, &ClientMsg::SetLayout { window, op }, 0);
+            layout_error(&out, mine);
+            assert_eq!(
+                d.reg.get(other).unwrap().window().unwrap().layout.panes(),
+                before,
+                "the other session's layout must not have been touched"
+            );
+            assert_eq!(pane_size(&d, session, a), SIZE, "nor this one's geometry");
+        }
+    }
+
+    /// The pty half, which is the half that corrupts a screen when it is wrong:
+    /// a pane whose rect grew must have its child told, or the shell wraps at a
+    /// column the user cannot see.
+    #[test]
+    fn resizing_a_pane_moves_the_divider_and_tells_both_ptys_their_new_size() {
+        let mut sup = MockSupervisor::new();
+        for _ in 0..8 {
+            sup.push_script(Script::say("$ "));
+        }
+        let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let spy = ResizeSpy { inner: sup, seen: std::rc::Rc::clone(&seen) };
+        let mut d = Daemon::new(config(), Box::new(spy), Box::new(RefusingProber), 0);
+        let c = join(&mut d);
+        let (session, window, a, b) = two_panes(&mut d, c, "work");
+        assert_eq!(pane_size(&d, session, a), Size::new(40, 24));
+        assert_eq!(pane_size(&d, session, b), Size::new(40, 24));
+        seen.borrow_mut().clear();
+        let out = d.handle(
+            c,
+            &ClientMsg::SetLayout {
+                window,
+                op: LayoutOp::Resize { pane: a, dir: artm_core::Dir::Right, delta: 5 },
+            },
+            0,
+        );
+        assert_eq!(pane_size(&d, session, a), Size::new(45, 24), "the delta is in columns");
+        assert_eq!(pane_size(&d, session, b), Size::new(35, 24), "and the neighbour gave them up");
+        let told = seen.borrow().clone();
+        assert_eq!(
+            told.len(),
+            2,
+            "both children must be told their new winsize, not only the grids: {told:?}"
+        );
+        assert!(told.contains(&Size::new(45, 24)) && told.contains(&Size::new(35, 24)), "{told:?}");
+        assert!(only(&out, c).iter().any(|m| matches!(m, DaemonMsg::Attached { .. })));
+    }
+
+    #[test]
+    fn resizing_the_only_pane_in_a_window_is_refused() {
         let mut d = daemon();
         let c = join(&mut d);
         let session = create(&mut d, c, "work");
@@ -4904,15 +5209,97 @@ pub(crate) mod tests {
             &ClientMsg::Attach { session: Some(session), caps: caps(), passthrough: false },
             0,
         );
+        let pane = d.reg.get(session).and_then(artm_session::Session::focus).unwrap();
         let window = d.reg.get(session).unwrap().window().unwrap().id;
-        let out = d.handle(c, &ClientMsg::SetLayout { window, op: LayoutOp::Equalize }, 0);
-        match &out[0].msg {
-            DaemonMsg::Error { code, text } => {
-                assert_eq!(*code, ErrorCode::InvalidRequest);
-                assert!(text.contains("equalize"), "{text}");
-            }
-            other => panic!("{other:?}"),
+        let out = d.handle(
+            c,
+            &ClientMsg::SetLayout {
+                window,
+                op: LayoutOp::Resize { pane, dir: artm_core::Dir::Right, delta: 3 },
+            },
+            0,
+        );
+        assert!(layout_error(&out, c).contains("Resize"));
+        assert_eq!(pane_size(&d, session, pane), SIZE, "a refused resize changes no geometry");
+    }
+
+    /// Held against the floor, the op stops applying rather than looking
+    /// applied: the user gets one refusal instead of a key that silently does
+    /// nothing forever.
+    #[test]
+    fn resizing_past_the_floor_stops_at_one_column_and_then_refuses() {
+        let mut d = daemon();
+        let c = join(&mut d);
+        let (session, window, a, b) = two_panes(&mut d, c, "work");
+        let op = |delta| LayoutOp::Resize { pane: a, dir: artm_core::Dir::Right, delta };
+        let mut last = Vec::new();
+        for _ in 0..10 {
+            last = d.handle(c, &ClientMsg::SetLayout { window, op: op(i16::MAX) }, 0);
         }
+        assert_eq!(pane_size(&d, session, b), Size::new(1, 24), "the neighbour keeps one column");
+        assert_eq!(pane_size(&d, session, a), Size::new(79, 24), "and the width still tiles");
+        assert!(layout_error(&last, c).contains("Resize"), "the last one had nowhere to go");
+    }
+
+    #[test]
+    fn equalizing_puts_the_shares_back_and_is_applied_to_a_window_already_even() {
+        let mut d = daemon();
+        let c = join(&mut d);
+        let (session, window, a, b) = two_panes(&mut d, c, "work");
+        d.handle(
+            c,
+            &ClientMsg::SetLayout {
+                window,
+                op: LayoutOp::Resize { pane: a, dir: artm_core::Dir::Right, delta: 12 },
+            },
+            0,
+        );
+        assert_eq!(pane_size(&d, session, a), Size::new(52, 24));
+        for round in 0..2 {
+            let out = d.handle(c, &ClientMsg::SetLayout { window, op: LayoutOp::Equalize }, 0);
+            assert!(
+                only(&out, c).iter().all(|m| !matches!(m, DaemonMsg::Error { .. })),
+                "round {round}: equalizing an even window is still applied: {out:?}"
+            );
+            assert_eq!(pane_size(&d, session, a), Size::new(40, 24));
+            assert_eq!(pane_size(&d, session, b), Size::new(40, 24));
+        }
+    }
+
+    /// The geometry the layout is computed in used to be read back out of the
+    /// first pane's grid, which is the whole terminal only until something
+    /// splits. Two splits in a row is where that showed: the session was laid
+    /// out in half a terminal and then in a quarter of one.
+    #[test]
+    fn splitting_twice_still_lays_the_session_out_in_the_whole_terminal() {
+        let mut d = daemon();
+        let c = join(&mut d);
+        let (session, window, a, _b) = two_panes(&mut d, c, "work");
+        d.handle(
+            c,
+            &ClientMsg::SetLayout {
+                window,
+                op: LayoutOp::Split { pane: a, dir: artm_core::Dir::Down },
+            },
+            0,
+        );
+        let panes = d.reg.get(session).unwrap().window().unwrap().layout.panes();
+        assert_eq!(panes.len(), 3);
+        let widths: Vec<Size> = panes.iter().map(|p| pane_size(&d, session, *p)).collect();
+        assert!(
+            widths.iter().all(|s| s.cols == 40 || s.cols == 80),
+            "the columns must still add up to the terminal's 80: {widths:?}"
+        );
+        assert_eq!(
+            d.snapshot_of(session)
+                .unwrap()
+                .panes
+                .iter()
+                .map(|p| u32::from(p.rect.w) * u32::from(p.rect.h))
+                .sum::<u32>(),
+            80 * 24,
+            "the rects must tile the terminal the client actually has"
+        );
     }
 
     // ---- scrollback ----

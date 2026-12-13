@@ -1288,10 +1288,27 @@ impl Daemon {
                 "a layout change needs an attachment",
             );
         };
+        // Said out loud rather than left to the decoder. A client that sends a
+        // window op without the bit has ignored its own negotiation, and the
+        // only thing worse than refusing it is applying it and answering with
+        // an `Attached` whose `active_window` the client cannot account for.
+        if op.is_window_op() && !self.allows(client, artm_proto::Features::TABS) {
+            return self.fail(
+                client,
+                ErrorCode::FeatureNotNegotiated,
+                "this connection did not negotiate TABS, so this daemon will not create, \
+                 select, cycle or close a window for it",
+            );
+        }
         let Some(area) = self.area_of(session) else {
             return self.fail(client, ErrorCode::Internal, "the session has no geometry");
         };
         let limits = self.limits();
+        // Allocated before the session is borrowed, because the allocator is the
+        // registry's: a window id is unique across every session this daemon
+        // holds. Taking one for an op that then fails costs a number out of a
+        // 32-bit slot space and buys a borrow that is not split in two.
+        let fresh_window = matches!(op, LayoutOp::NewWindow).then(|| self.reg.new_window_id());
         let Some(s) = self.reg.get_mut(session) else {
             return self.fail(client, ErrorCode::NotFound, "the session vanished");
         };
@@ -1299,6 +1316,7 @@ impl Daemon {
             return self.fail(client, ErrorCode::NotFound, format!("no window {window}"));
         }
         let mut new_pane = None;
+        let mut closed: Vec<(PaneId, Option<artm_pty::PtyHandle>)> = Vec::new();
         let applied = match op {
             LayoutOp::Split { pane, dir } => {
                 let cwd = s.pane(*pane).map_or_else(|| s.cwd.clone(), |p| p.cwd.clone());
@@ -1360,6 +1378,53 @@ impl Daemon {
                 }
                 true
             }
+            LayoutOp::NewWindow => {
+                // The session's own directory, not the focused pane's: a new
+                // tab is a new piece of work, and inheriting whatever directory
+                // the last shell happened to have `cd`-ed into is a surprise
+                // that is invisible until you run something. A split inherits,
+                // because a split is a second view of the same work.
+                let cwd = s.cwd.clone();
+                let size = Size::new(area.w, area.h);
+                let id = fresh_window.expect("allocated for exactly this op");
+                let name = (s.windows.len() + 1).to_string();
+                let pane = s.new_window(id, name, |p, win| {
+                    Pane::new(p, win, PaneKind::Shell, size, cwd.clone(), limits)
+                });
+                new_pane = Some((pane, size, cwd));
+                true
+            }
+            LayoutOp::SelectWindow => s.select_window(window),
+            LayoutOp::CycleWindow { delta } => s.cycle_window(i32::from(*delta)).is_some(),
+            LayoutOp::CloseWindow => {
+                // The handles are read before the panes stop existing: a
+                // `Pane` owns the only record of its child, and `close_window`
+                // hands back ids rather than panes precisely because ending a
+                // child is the daemon's job and not artm-session's.
+                let doomed: Vec<(PaneId, Option<artm_pty::PtyHandle>)> = s
+                    .find_window(window)
+                    .map(|w| w.layout.panes())
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|p| (p, s.pane(p).and_then(|pane| pane.pty)))
+                    .collect();
+                match s.close_window(window) {
+                    Some(_) => {
+                        closed = doomed;
+                        true
+                    }
+                    None => {
+                        return self.fail(
+                            client,
+                            ErrorCode::Refused,
+                            "a session's last window is not closable: a session with nothing in \
+                             it is not a state artm has a screen for, which is the same rule \
+                             that refuses the last pane of the last window. `artm kill` ends a \
+                             session, and it says so.",
+                        );
+                    }
+                }
+            }
         };
         if !applied {
             return self.fail(
@@ -1371,9 +1436,24 @@ impl Daemon {
         let mut out = Vec::new();
         if let Some((pane, size, cwd)) = new_pane {
             if let Err(e) = self.spawn_shell(session, pane, size, &cwd) {
-                tracing::error!(error = %e, "a split pane's shell did not start");
+                tracing::error!(error = %e, "a new pane's shell did not start");
             }
             out.extend(self.publish(Payload::PaneCreated { pane, session }, now_ms));
+        }
+        // A closed window's children are ended here, the way `kill_session`
+        // ends a killed session's: the pane records are gone from the registry,
+        // so this is the last moment anything knows the handles existed. The
+        // ladder is the supervisor's and the grace is the same one.
+        for (pane, handle) in closed {
+            if let Some(h) = handle
+                && let Err(e) = self.sup.kill_tree(h, KILL_GRACE)
+            {
+                tracing::warn!(error = %e, "a closed window's child could not be killed");
+            }
+            self.close_cgroup(pane);
+            out.extend(
+                self.publish(Payload::PaneExited { pane, code: None, signal: None }, now_ms),
+            );
         }
         self.epoch = self.epoch.saturating_add(1);
         // Geometry is the daemon's, so a split is followed by the sizes it
@@ -5031,6 +5111,192 @@ pub(crate) mod tests {
         }
     }
 
+    // ---- windows ----
+
+    /// Attach a client and hand back the window its session is showing.
+    fn attach_to(d: &mut Daemon, c: ClientId, session: SessionId) -> WindowId {
+        d.handle(
+            c,
+            &ClientMsg::Attach { session: Some(session), caps: caps(), passthrough: false },
+            0,
+        );
+        d.reg.get(session).unwrap().window().unwrap().id
+    }
+
+    fn active_window(d: &Daemon, session: SessionId) -> WindowId {
+        d.reg.get(session).unwrap().window().unwrap().id
+    }
+
+    /// A tab with no shell in it is a blank screen the user cannot type into,
+    /// and a tab nobody is told about is one the other client draws as missing.
+    #[test]
+    fn a_new_window_arrives_active_with_a_shell_in_it_and_every_client_is_told() {
+        let mut d = daemon();
+        let a = join(&mut d);
+        let b = join(&mut d);
+        let session = create(&mut d, a, "work");
+        let window = attach_to(&mut d, a, session);
+        attach_to(&mut d, b, session);
+        let out = d.handle(a, &ClientMsg::SetLayout { window, op: LayoutOp::NewWindow }, 10);
+
+        let s = d.reg.get(session).unwrap();
+        assert_eq!(s.windows.len(), 2);
+        assert_eq!(s.panes.len(), 2, "a window of its own, with a pane of its own");
+        assert_ne!(active_window(&d, session), window, "the new tab is the active one");
+        assert!(
+            s.panes.values().all(|p| p.pty.is_some()),
+            "a tab with no child is a tab that can never show anything"
+        );
+        for c in [a, b] {
+            let snaps: Vec<&DaemonMsg> = only(&out, c);
+            let shown = snaps.iter().find_map(|m| match m {
+                DaemonMsg::Attached { session, .. } => Some(session.active_window),
+                _ => None,
+            });
+            assert_eq!(
+                shown,
+                Some(active_window(&d, session)),
+                "{c:?} was not told which window is active now: {snaps:?}"
+            );
+        }
+    }
+
+    /// `g t` on the last tab must land on the first. A daemon that clamped
+    /// would make the key do nothing exactly where a user expects it to wrap.
+    #[test]
+    fn cycling_past_the_last_window_wraps_to_the_first() {
+        let mut d = daemon();
+        let c = join(&mut d);
+        let session = create(&mut d, c, "work");
+        let first = attach_to(&mut d, c, session);
+        d.handle(c, &ClientMsg::SetLayout { window: first, op: LayoutOp::NewWindow }, 10);
+        let second = active_window(&d, session);
+        assert_ne!(first, second);
+
+        let op = LayoutOp::CycleWindow { delta: 1 };
+        d.handle(c, &ClientMsg::SetLayout { window: second, op }, 20);
+        assert_eq!(active_window(&d, session), first, "the last tab wraps round to the first");
+        d.handle(
+            c,
+            &ClientMsg::SetLayout { window: first, op: LayoutOp::CycleWindow { delta: -1 } },
+            30,
+        );
+        assert_eq!(active_window(&d, session), second, "and backwards from the first");
+
+        // The op the client sends for `g T`, and the one that proves the
+        // daemon does the arithmetic: the client never names the target.
+        d.handle(
+            c,
+            &ClientMsg::SetLayout { window: second, op: LayoutOp::CycleWindow { delta: 3 } },
+            40,
+        );
+        assert_eq!(active_window(&d, session), first, "three tabs round a ring of two is one");
+    }
+
+    /// The last window is the session, and a layout op never ends a session.
+    /// This has to agree with `close_pane`'s refusal of the last pane of the
+    /// last window — one rule, stated once.
+    #[test]
+    fn closing_the_last_window_is_refused_rather_than_ending_the_session() {
+        let mut d = daemon();
+        let c = join(&mut d);
+        let session = create(&mut d, c, "work");
+        let only_window = attach_to(&mut d, c, session);
+        let out = d.handle(
+            c,
+            &ClientMsg::SetLayout { window: only_window, op: LayoutOp::CloseWindow },
+            10,
+        );
+        match only(&out, c).first() {
+            Some(DaemonMsg::Error { code, text }) => {
+                assert_eq!(*code, ErrorCode::Refused);
+                assert!(text.contains("last window"), "{text}");
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(d.reg.get(session).is_some(), "the session must survive a refused close");
+        assert_eq!(d.reg.get(session).unwrap().windows.len(), 1);
+    }
+
+    /// Closing a tab takes its panes and ends their children: the pane records
+    /// are gone from the registry, so nothing after this knows the handles
+    /// existed.
+    #[test]
+    fn closing_a_window_takes_its_panes_and_kills_their_children() {
+        let mut d = daemon();
+        let c = join(&mut d);
+        let session = create(&mut d, c, "work");
+        let first = attach_to(&mut d, c, session);
+        d.handle(c, &ClientMsg::SetLayout { window: first, op: LayoutOp::NewWindow }, 10);
+        let second = active_window(&d, session);
+        d.handle(c, &ClientMsg::SetLayout { window: second, op: LayoutOp::CloseWindow }, 20);
+        let s = d.reg.get(session).unwrap();
+        assert_eq!(s.windows.len(), 1);
+        assert_eq!(s.panes.len(), 1, "the closed window's pane is gone with it");
+        assert_eq!(active_window(&d, session), first, "and the surviving tab is active");
+    }
+
+    /// The access check. A `WindowId` is unique across this daemon, so naming
+    /// another session's window is not ambiguous — it is a client asking for a
+    /// session it is not attached to, and the answer is the same `NotFound`
+    /// every other cross-session lookup gets.
+    #[test]
+    fn a_window_from_another_session_is_refused_rather_than_resolved() {
+        let mut d = daemon();
+        let c = join(&mut d);
+        let mine = create(&mut d, c, "mine");
+        let theirs = create(&mut d, c, "theirs");
+        let elsewhere = active_window(&d, theirs);
+        attach_to(&mut d, c, mine);
+        let out = d.handle(
+            c,
+            &ClientMsg::SetLayout { window: elsewhere, op: LayoutOp::SelectWindow },
+            10,
+        );
+        match only(&out, c).first() {
+            Some(DaemonMsg::Error { code, text }) => {
+                assert_eq!(*code, ErrorCode::NotFound);
+                assert!(text.contains("no window"), "{text}");
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(d.reg.get(theirs).unwrap().active_window, 0, "and nothing moved over there");
+    }
+
+    /// A client that did not negotiate `TABS` is told so, rather than having a
+    /// window op applied and being answered with an `active_window` it has no
+    /// vocabulary for.
+    #[test]
+    fn a_window_op_without_the_tabs_bit_is_refused_out_loud() {
+        let mut d = daemon();
+        let c = d.admit(negotiated(Features::daemon_default() - Features::TABS), "old".into(), 0);
+        let session = create(&mut d, c, "work");
+        let window = attach_to(&mut d, c, session);
+        let out = d.handle(c, &ClientMsg::SetLayout { window, op: LayoutOp::NewWindow }, 10);
+        match only(&out, c).first() {
+            Some(DaemonMsg::Error { code, text }) => {
+                assert_eq!(*code, ErrorCode::FeatureNotNegotiated);
+                assert!(text.contains("TABS"), "{text}");
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(d.reg.get(session).unwrap().windows.len(), 1);
+        // And the ops that predate the bit still work for it.
+        let pane = d.reg.get(session).and_then(artm_session::Session::focus).unwrap();
+        let out = d.handle(
+            c,
+            &ClientMsg::SetLayout {
+                window,
+                op: LayoutOp::Split { pane, dir: artm_core::Dir::Right },
+            },
+            20,
+        );
+        assert!(
+            only(&out, c).iter().any(|m| matches!(m, DaemonMsg::Attached { .. })),
+            "a split must not start needing a bit nobody advertises"
+        );
+    }
+
     /// Every op the wire can carry is served now, so the refusal that named
     /// three of them is gone. The exhaustive match is the point: a variant
     /// added to `LayoutOp` fails this test to compile rather than quietly
@@ -5039,7 +5305,7 @@ pub(crate) mod tests {
     fn every_layout_operation_the_wire_can_carry_is_served() {
         let mut d = daemon();
         let c = join(&mut d);
-        let (_session, window, a, b) = two_panes(&mut d, c, "work");
+        let (_session, _window, a, b) = two_panes(&mut d, c, "work");
         let ops = [
             LayoutOp::Split { pane: a, dir: artm_core::Dir::Down },
             LayoutOp::Close { pane: b },
@@ -5049,6 +5315,14 @@ pub(crate) mod tests {
             LayoutOp::Swap { a, b },
             LayoutOp::Zoom { pane: a, on: true },
             LayoutOp::Equalize,
+            // The window half. `NewWindow` comes before `CloseWindow` on
+            // purpose: the last window is not closable, so a `CloseWindow`
+            // first would be refused for the rule rather than served, and this
+            // test is about what is served.
+            LayoutOp::NewWindow,
+            LayoutOp::SelectWindow,
+            LayoutOp::CycleWindow { delta: 1 },
+            LayoutOp::CloseWindow,
         ];
         for op in &ops {
             match op {
@@ -5059,8 +5333,17 @@ pub(crate) mod tests {
                 | LayoutOp::Resize { .. }
                 | LayoutOp::Swap { .. }
                 | LayoutOp::Zoom { .. }
-                | LayoutOp::Equalize => {}
+                | LayoutOp::Equalize
+                | LayoutOp::NewWindow
+                | LayoutOp::SelectWindow
+                | LayoutOp::CycleWindow { .. }
+                | LayoutOp::CloseWindow => {}
             }
+            // The window the op is addressed to is the active one, which
+            // `NewWindow` changes: a `SetLayout` naming the window that was
+            // active two ops ago is a `NotFound` about addressing rather than
+            // anything about what is served.
+            let window = active_window(&d, _session);
             let out = d.handle(c, &ClientMsg::SetLayout { window, op: *op }, 0);
             for m in only(&out, c) {
                 if let DaemonMsg::Error { text, .. } = m {

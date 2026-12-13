@@ -61,7 +61,16 @@ pub const PROTO_MAJOR: u16 = 0;
 /// exactly when the action is a restart — the mechanism `Attach { passthrough }`
 /// has used since bit 5. There is deliberately **no** `Cancel` beside it; this
 /// crate's `SPEC.md` records why a second name for `Interrupt` was refused.
-pub const PROTO_MINOR: u16 = 8;
+///
+/// Bumped to 9 by the window vocabulary: [`LayoutOp::NewWindow`],
+/// [`LayoutOp::SelectWindow`], [`LayoutOp::CycleWindow`] and
+/// [`LayoutOp::CloseWindow`], gated on [`Features::TABS`] (bit 22). Four
+/// **appended variants of an existing field's type** rather than four new
+/// messages, which makes it the *second* use of the mechanism the bump to 8
+/// introduced: see [`LayoutOp`] for the argument, and
+/// [`ClientMsg::required_feature`], where the restart's gate and this one now
+/// sit side by side.
+pub const PROTO_MINOR: u16 = 9;
 
 pub const MAGIC: [u8; 4] = *b"ARTM";
 
@@ -158,6 +167,27 @@ bitflags::bitflags! {
         /// negotiated — re-running a `[[harness]]` argv is `HARNESS_SPAWN`'s
         /// licence whatever message asked for it.
         const RUN_RESTART    = 1 << 21;
+        /// The peer understands the window half of [`LayoutOp`]:
+        /// [`LayoutOp::NewWindow`], [`LayoutOp::SelectWindow`],
+        /// [`LayoutOp::CycleWindow`] and [`LayoutOp::CloseWindow`].
+        ///
+        /// Bit 22, because [`Self::RUN_RESTART`] took 21. A bit at all
+        /// because the thing it gates is a *variant tag*,
+        /// and the rule in ADR-0004 does not care which enum the tag belongs
+        /// to: a daemon built before these four existed decodes
+        /// `SetLayout { op: CycleWindow { delta: 1 } }` as an error — postcard
+        /// cannot skip a tag it does not know — and the client would learn that
+        /// its tab key "broke the connection" rather than that this daemon has
+        /// no tabs. With the bit, the client knows before it sends, and says
+        /// so on the status row.
+        ///
+        /// Like [`Self::RUN_RESTART`] and [`Self::PASSTHROUGH`] it gates a
+        /// field's *value* rather than a message: `SetLayout` itself stays
+        /// ungated, because the eight pane ops that were already served must
+        /// keep working against a peer that offers nothing. The difference
+        /// between the three is only what the field is — a flag, an action, an
+        /// op — and the rule is the same one.
+        const TABS           = 1 << 22;
     }
 }
 
@@ -201,6 +231,7 @@ impl Features {
             .union(Self::HARNESS_SPAWN)
             .union(Self::WORKTREE_ADMIN)
             .union(Self::RUN_RESTART)
+            .union(Self::TABS)
     }
 
     /// What this build of the daemon supports.
@@ -220,6 +251,7 @@ impl Features {
             .union(Self::HARNESS_SPAWN)
             .union(Self::WORKTREE_ADMIN)
             .union(Self::RUN_RESTART)
+            .union(Self::TABS)
     }
 }
 
@@ -268,18 +300,121 @@ pub enum ScrollTarget {
     Row(i64),
 }
 
-/// A layout change.
+/// A layout change, to the window [`ClientMsg::SetLayout`] names.
+///
+/// ## Why the tabs live here and not in a message family of their own
+///
+/// A window *is* the unit this enum has always been addressed to:
+/// `SetLayout { window, op }` names a window and then says what to do inside
+/// it, and every one of the first eight ops is an operation on that window's
+/// layout tree. Creating a window, selecting one and closing one are
+/// operations on the same object at the same granularity — they are what the
+/// `window` field is *for* — so a parallel `WindowOp`/`SetWindow` family would
+/// have been a second message with the same addressing, the same access check
+/// (the window must be in the session this client is attached to), the same
+/// rebuild-and-resize tail in the daemon, and one more place for the two to
+/// disagree about what "the window does not exist" means. The last four
+/// variants below cost four tags; a second family would have cost a message
+/// pair, a second feature bit and a second code path.
+///
+/// Three of them take their target from `SetLayout`'s own `window` field
+/// rather than carrying one: `SelectWindow` and `CloseWindow` act on the
+/// window named there, and `NewWindow` only needs it to prove the asker knows
+/// a window of this session. A `window` inside the op as well would be a
+/// second answer to a question the message has already answered, and the
+/// daemon would have to decide which one wins.
+///
+/// **Appending here is as much a wire change as appending to `ClientMsg`** —
+/// a tag is a tag — so the four are gated on [`Features::TABS`]. See
+/// [`ClientMsg::required_feature`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LayoutOp {
-    Split { pane: PaneId, dir: artm_core::Dir },
-    Close { pane: PaneId },
-    Focus { pane: PaneId },
-    FocusDir { dir: artm_core::Dir },
-    Resize { pane: PaneId, dir: artm_core::Dir, delta: i16 },
-    Swap { a: PaneId, b: PaneId },
-    Zoom { pane: PaneId, on: bool },
+    Split {
+        pane: PaneId,
+        dir: artm_core::Dir,
+    },
+    Close {
+        pane: PaneId,
+    },
+    Focus {
+        pane: PaneId,
+    },
+    FocusDir {
+        dir: artm_core::Dir,
+    },
+    Resize {
+        pane: PaneId,
+        dir: artm_core::Dir,
+        delta: i16,
+    },
+    Swap {
+        a: PaneId,
+        b: PaneId,
+    },
+    Zoom {
+        pane: PaneId,
+        on: bool,
+    },
     Equalize,
+    /// Add a window to this session, with one pane and a shell in it, and make
+    /// it the active one.
+    ///
+    /// The new window becomes active because a tab you cannot see is
+    /// indistinguishable from a tab that was not created; `SelectWindow` is
+    /// there for the other intent.
+    NewWindow,
+    /// Make the window `SetLayout` names the session's active one.
+    SelectWindow,
+    /// Move the active window along the session's tab order, wrapping.
+    ///
+    /// `delta` is signed and counted in tabs: `1` is the next one, `-1` the
+    /// previous, `3` is `3 g t`. The daemon does the arithmetic because the
+    /// daemon owns the order — "next" is a position in a list the client only
+    /// infers from the window ids in its snapshot, and a client that computed
+    /// the target itself would send a stale id the moment another client added
+    /// a tab.
+    CycleWindow {
+        delta: i16,
+    },
+    /// Close the window `SetLayout` names, and every pane in it.
+    ///
+    /// Refused for a session's **last** window, which is the same rule, and the
+    /// same refusal, as closing the last pane of the last window: a session
+    /// with nothing in it is not a state artm has a screen for, and a layout op
+    /// never destroys a session. `KillSession` does that, and says so.
+    CloseWindow,
+}
+
+impl LayoutOp {
+    /// The feature bit this op requires, if any.
+    ///
+    /// Exhaustive and wildcard-free for the reason
+    /// [`ClientMsg::required_feature`] is: a `_ => None` arm would class the
+    /// next appended op as ungated, and the failure would be a decode error at
+    /// an old daemon rather than anything a reader could act on.
+    #[must_use]
+    pub const fn required_feature(&self) -> Option<Features> {
+        match self {
+            Self::NewWindow | Self::SelectWindow | Self::CycleWindow { .. } | Self::CloseWindow => {
+                Some(Features::TABS)
+            }
+            Self::Split { .. }
+            | Self::Close { .. }
+            | Self::Focus { .. }
+            | Self::FocusDir { .. }
+            | Self::Resize { .. }
+            | Self::Swap { .. }
+            | Self::Zoom { .. }
+            | Self::Equalize => None,
+        }
+    }
+
+    /// Whether this op is about windows rather than about the panes in one.
+    #[must_use]
+    pub const fn is_window_op(&self) -> bool {
+        self.required_feature().is_some()
+    }
 }
 
 /// What to do to a run.
@@ -908,6 +1043,12 @@ impl ClientMsg {
                 RunAction::Restart => Some(Features::RUN_RESTART),
                 RunAction::Interrupt | RunAction::Kill | RunAction::SetLabel { .. } => None,
             },
+            // The third of the same shape, and the one where the field is an
+            // enum of *operations*: the window ops are newer than the message
+            // that carries them, so the bit is required only when the `op` is
+            // one of them. The pane ops this message has always carried must
+            // keep working against a peer that offers nothing.
+            Self::SetLayout { op, .. } => op.required_feature(),
             // Passthrough is a field rather than its own message, so the bit is
             // required only when the field is set. Attaching without it must
             // work against a peer that offers nothing.
@@ -927,7 +1068,6 @@ impl ClientMsg {
             | Self::KillServer
             | Self::Input { .. }
             | Self::Resize { .. }
-            | Self::SetLayout { .. }
             | Self::SpawnRun { .. }
             | Self::Wait { .. } => None,
         }
@@ -1014,6 +1154,25 @@ mod tests {
                 .required_feature(),
             Some(Features::PASSTHROUGH)
         );
+    }
+
+    /// A layout message carries its bit according to the op in it, so a client
+    /// talking to a daemon with no tabs is refused locally for the four window
+    /// ops and served for the eight it has always had. Without this, a split
+    /// would start needing a bit nobody advertises.
+    #[test]
+    fn only_the_window_half_of_a_layout_message_needs_the_tabs_bit() {
+        let window = WindowId::from_parts(1, 1);
+        let tabbed = ClientMsg::SetLayout { window, op: LayoutOp::CycleWindow { delta: 1 } };
+        assert_eq!(tabbed.required_feature(), Some(Features::TABS));
+        assert_eq!(
+            ClientMsg::SetLayout { window, op: LayoutOp::NewWindow }.required_feature(),
+            Some(Features::TABS)
+        );
+        let paned = ClientMsg::SetLayout { window, op: LayoutOp::Equalize };
+        assert_eq!(paned.required_feature(), None, "the ops that predate the bit must stay free");
+        assert!(LayoutOp::CloseWindow.is_window_op());
+        assert!(!LayoutOp::Close { pane: PaneId::from_parts(1, 1) }.is_window_op());
     }
 
     #[test]

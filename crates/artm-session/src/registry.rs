@@ -112,6 +112,19 @@ impl Registry {
         }))
     }
 
+    /// Allocate a window id for a session that is adding a tab.
+    ///
+    /// The allocator is the registry's rather than the session's because window
+    /// ids are unique across the daemon: a `WindowId` travels on the wire in
+    /// `SessionSnapshot::active_window` and on every `PaneSummary`, and an id
+    /// that meant tab 2 in one session and tab 1 in another is an id a client
+    /// cannot use to tell two tabs apart. Nothing is ever removed from it, so
+    /// ids increase with creation order and therefore with tab position — the
+    /// invariant [`Session::new_window`] depends on.
+    pub fn new_window_id(&mut self) -> WindowId {
+        self.next_window.insert(())
+    }
+
     #[must_use]
     pub fn get(&self, id: SessionId) -> Option<&Session> {
         self.sessions.get(id)

@@ -99,7 +99,7 @@ use crate::picker::{Choice, Picked, Picker};
 use crate::prompt::Prompt;
 use crate::select::{Phase, Selection};
 use crate::spaces::Spaces;
-use crate::status::{Roster, StateGlyph};
+use crate::status::{Roster, StateGlyph, tabs};
 use crate::transport::Duplex;
 use crate::tree::AgentTree;
 use crate::workbench::{LeaseView, PaneRole, Workbench};
@@ -550,6 +550,12 @@ pub struct Attachment<D: Duplex> {
     /// pane's summary would be right only for as long as the client's pane set
     /// happened to be current. `active_window` arrives with every `Attached`,
     /// which is the only authoritative answer there is.
+    ///
+    /// It is the **session's** window and not this client's — the decision, not
+    /// an implementation detail, argued in [`Attachment::action`]'s `tab.*`
+    /// arms — which is the other reason the previous value is kept: a change to
+    /// it has to be *noticed*, because the client's cursor must move with it or
+    /// the sidebar and the daemon disagree about what you are looking at.
     active_window: Option<WindowId>,
     /// The pane the session itself considers focused, from the same snapshot.
     ///
@@ -1166,6 +1172,7 @@ impl<D: Duplex> Attachment<D> {
         self.session_name = snap.summary.name.clone();
         self.spaces.set_current(snap.summary.id);
         self.panes = snap.panes.clone();
+        let moved = self.active_window.is_some_and(|w| w != snap.active_window);
         self.active_window = Some(snap.active_window);
         self.session_focus = Some(snap.focus);
         self.attribute_local_runs();
@@ -1178,12 +1185,26 @@ impl<D: Duplex> Attachment<D> {
         // an agent that starts waiting a second later must not take the screen
         // off the pane they just made.
         if std::mem::take(&mut self.follow_new_pane) {
-            self.cursor_chosen = true;
-            match self.roster.entries().find(|e| e.pane == snap.focus).map(|e| e.run) {
-                Some(run) => self.tree.select_agent(run),
-                None => self.tree.select(crate::tree::Node::Terminal(snap.focus)),
-            }
+            self.select_pane(snap.focus);
             self.bench.focus_role(PaneRole::View);
+        } else if moved {
+            // The tab changed, so the cursor goes to the new window's focused
+            // pane whatever it was on before. The same follow as a split's, for
+            // a reason of its own, and it is not a preference: the sidebar's
+            // cursor decides what the view shows, the daemon sizes only the
+            // active window's panes, and a cursor left on a pane in the window
+            // we have just left would leave the client drawing a grid at a
+            // geometry the daemon is no longer maintaining — the two would
+            // disagree about what you are looking at. It fires for a tab
+            // *this* client did not switch, too, which is the cost of the
+            // active window being the session's and is the same cost the
+            // session's focus and zoom already carry.
+            //
+            // After the reconcile, not before: the pane comes from the snapshot
+            // being adopted, so it is current by construction, and a cursor set
+            // first would be dropped by a reconcile against a sidebar whose
+            // project list has not arrived yet.
+            self.select_pane(snap.focus);
         }
         self.follow_selection();
         self.needs_paint = true;
@@ -1208,6 +1229,21 @@ impl<D: Duplex> Attachment<D> {
         let Some(session) = self.session else { return };
         let ours: Vec<artm_core::PaneId> = self.panes.iter().map(|p| p.id).collect();
         self.roster.attribute(session, &ours);
+    }
+
+    /// Put the cursor on one pane of this session, by whichever row it is.
+    ///
+    /// A pane holding an agent is an `Agent` row and a plain one a `Terminal`
+    /// row, and selecting the wrong kind would leave the cursor on a row that
+    /// is not drawn. The cursor counts as chosen afterwards: artm moved it to
+    /// follow a window change, and a waiting agent dragging it straight off
+    /// again would undo the move the user just made.
+    fn select_pane(&mut self, pane: artm_core::PaneId) {
+        self.cursor_chosen = true;
+        match self.roster.entries().find(|e| e.pane == pane).map(|e| e.run) {
+            Some(run) => self.tree.select_agent(run),
+            None => self.tree.select(crate::tree::Node::Terminal(pane)),
+        }
     }
 
     fn follow_selection(&mut self) {
@@ -2057,6 +2093,30 @@ impl<D: Duplex> Attachment<D> {
             // client's focus rather than the session's: see `move_cursor`.
             "pane.next" => self.move_cursor(i32::try_from(count.max(1)).unwrap_or(1)),
             "pane.prev" => self.move_cursor(-i32::try_from(count.max(1)).unwrap_or(1)),
+            // `t`, `g t`, `g T`. All three are requests, not local changes:
+            // **the active window is the session's**, so the daemon applies
+            // them and every attached client is told in the same `Attached`.
+            //
+            // The same stance as the splits above, and it is the expensive
+            // half of the decision. Two clients on one session share a tab, so
+            // one of them pressing `g t` moves the other's screen — where a
+            // **scroll** position, decided the other way in root ADR-0041, is
+            // this client's alone. The difference is what the state costs: a
+            // scroll position is an offset into a pane's own history and
+            // keeping one per client costs a `u32` and no geometry at all,
+            // while the daemon lays **one** window out into the area the
+            // attachment sent and resizes only that window's grids. A
+            // per-client active window is per-client geometry over one shared
+            // set of grids — a second session model, not a field moved. The
+            // session's focused pane and its zoom are already shared for the
+            // same reason, and a tab that was private while the focus inside it
+            // was not would be the inconsistent answer.
+            "tab.new" => self.window_op(LayoutOp::NewWindow)?,
+            "tab.next" | "tab.prev" => {
+                let step = i16::try_from(count.max(1)).unwrap_or(i16::MAX);
+                let delta = if action.ends_with("prev") { -step } else { step };
+                self.window_op(LayoutOp::CycleWindow { delta })?;
+            }
             "agent.focus_next_awaiting" => self.jump_awaiting(false),
             "agent.focus_prev_awaiting" => self.jump_awaiting(true),
             // The cursor, explicitly, for a user who would rather not change
@@ -2599,6 +2659,42 @@ impl<D: Duplex> Attachment<D> {
             }
         }
         Ok(())
+    }
+
+    /// This session's windows in tab order, as the client can infer it.
+    ///
+    /// Inferred, and the inference is worth stating: a snapshot carries a
+    /// `window` per pane and the id of the active one, and nothing else about
+    /// windows. Ids come from one monotonic allocator and a window is appended
+    /// to its session, so id order **is** tab order — the invariant
+    /// [`artm_session::Session::new_window`] documents and
+    /// `Registry::new_window_id` exists to keep. A session whose tabs drew in
+    /// the wrong order would be this assumption breaking, which is why it is
+    /// named here rather than left in a sort call.
+    fn window_order(&self) -> Vec<WindowId> {
+        let mut out: Vec<WindowId> = Vec::new();
+        for p in &self.panes {
+            if !out.contains(&p.window) {
+                out.push(p.window);
+            }
+        }
+        out.sort_by_key(|w| artm_core::Key::slot(*w));
+        out
+    }
+
+    /// Ask the daemon for a window change, if this connection has the bit.
+    ///
+    /// [`Self::layout_target`] answers with the window *and* a pane, because
+    /// every other layout op acts on one; a window op needs only the window,
+    /// and the pane is dropped here rather than a second target function being
+    /// written to avoid naming it.
+    fn window_op(&mut self, op: LayoutOp) -> Result<()> {
+        if !self.agreed(artm_proto::Features::TABS) {
+            self.note = "this daemon does not serve tabs".to_owned();
+            return Ok(());
+        }
+        let Some((window, _)) = self.layout_target() else { return Ok(()) };
+        self.client.request(&ClientMsg::SetLayout { window, op })
     }
 
     /// Put the cursor on the next agent that wants you, and focus the view.
@@ -3376,6 +3472,17 @@ impl<D: Duplex> Attachment<D> {
         if !self.session_name.is_empty() {
             s.push_str(" · ");
             s.push_str(&self.session_name);
+        }
+        // Beside the session whose tabs they are, and ahead of every segment
+        // that comes and goes — the selected run, the lease, how far back a
+        // scrolled pane is, the half-typed chord, the note. Those are the ones
+        // worth losing to a clip; the tabs are a fact about the session that is
+        // true all the time, and a tab list that disappeared at narrow widths
+        // would be a ring the user cannot see themselves moving around. See
+        // [`crate::status::tabs`] for why they are not a row of their own.
+        if self.session.is_some() {
+            s.push(' ');
+            s.push_str(&tabs(&self.window_order(), self.active_window));
         }
         if let Some(turn) = self.turn_summary() {
             s.push_str(" · ");
@@ -4807,6 +4914,138 @@ mod tests {
                 .all(|m| !matches!(m, ClientMsg::RunControl { .. })),
             "and nothing was sent, because there is nothing to send"
         );
+    }
+
+    // ------------------------------------------------------------- the tabs
+
+    fn pane_in(n: u32, window: u32) -> artm_proto::PaneSummary {
+        artm_proto::PaneSummary { window: WindowId::from_parts(window, 1), ..pane(n, None) }
+    }
+
+    /// A snapshot of a session with two tabs, the second one active.
+    fn two_tabs() -> SessionSnapshot {
+        let mut snap = snapshot(vec![pane_in(0, 0), pane_in(1, 1)]);
+        snap.summary.windows = 2;
+        snap.active_window = WindowId::from_parts(1, 1);
+        snap.focus = pane_id(1);
+        snap
+    }
+
+    /// Every layout message this client sends.
+    fn layout_ops(peer: &mut Peer) -> Vec<(WindowId, LayoutOp)> {
+        peer.received()
+            .expect("decode")
+            .into_iter()
+            .filter_map(|m| match m {
+                ClientMsg::SetLayout { window, op } => Some((window, op)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// `t` is a request, not a local change: the window is the session's, so
+    /// the daemon makes the tab and tells every attached client.
+    #[test]
+    fn t_asks_the_daemon_for_a_tab_in_the_window_the_client_is_in() {
+        let (mut a, mut peer, _g) = plain_shell();
+        let (_exit, _b) = drive(&mut a, &[b"\x00\x00", b"t"]);
+        assert_eq!(
+            layout_ops(&mut peer),
+            vec![(WindowId::from_parts(0, 1), LayoutOp::NewWindow)],
+            "the active window from the snapshot is the one the op is addressed to"
+        );
+    }
+
+    /// The client never names the tab it wants next: the daemon owns the order,
+    /// and a client that did its own arithmetic would send a stale id the
+    /// moment another client added a tab.
+    #[test]
+    fn g_t_cycles_through_the_daemon_and_a_count_rides_the_op() {
+        let (mut a, mut peer, _g) = plain_shell();
+        let (_exit, _b) = drive(&mut a, &[b"\x00\x00", b"g", b"t", b"g", b"T", b"3", b"g", b"t"]);
+        let window = WindowId::from_parts(0, 1);
+        assert_eq!(
+            layout_ops(&mut peer),
+            vec![
+                (window, LayoutOp::CycleWindow { delta: 1 }),
+                (window, LayoutOp::CycleWindow { delta: -1 }),
+                (window, LayoutOp::CycleWindow { delta: 3 }),
+            ]
+        );
+    }
+
+    /// The agreement that matters: the sidebar's cursor decides what the view
+    /// shows and the daemon sizes only the active window's panes, so a tab
+    /// change has to take the cursor with it — including a tab change another
+    /// client made, which arrives as exactly the same `Attached`.
+    #[test]
+    fn a_window_change_moves_the_cursor_onto_the_new_windows_focused_pane() {
+        let g = grid_with("$ ", Size::new(60, 39));
+        let (mut a, mut peer) = attached(vec![pane_in(0, 0)], &[(pane_id(0), &g)]);
+        assert_eq!(a.workbench().view_pane(), Some(pane_id(0)));
+        // Stepped rather than run to exit: the cursor has to be the *user's*
+        // before the window changes, and an exhausted script is a detach.
+        let mut backend = NullBackend::new(SCREEN);
+        let mut driver = Scripted::new(&[b"\x00\x00", b"j"]);
+        for _ in 0..2 {
+            assert_eq!(a.step(&mut driver, &mut backend).expect("a pass must not fail"), None);
+        }
+        peer.say(&DaemonMsg::Attached { session: Box::new(two_tabs()), epoch: 2 })
+            .expect("the peer must say Attached");
+        let mut quiet = Scripted::empty();
+        a.run(&mut quiet, &mut backend).expect("the loop must not fail");
+        assert_eq!(
+            a.workbench().view_pane(),
+            Some(pane_id(1)),
+            "the view must follow the active window, or the client and the daemon disagree \
+             about what is on the screen"
+        );
+        assert_eq!(a.tree().cursor(), Some(crate::tree::Node::Terminal(pane_id(1))));
+    }
+
+    /// A tab you cannot see is a tab that does not exist.
+    #[test]
+    fn the_status_row_draws_every_tab_and_marks_the_active_one() {
+        let g = grid_with("$ ", Size::new(60, 39));
+        let (mut a, mut peer) = attached(vec![pane_in(0, 0)], &[(pane_id(0), &g)]);
+        assert!(
+            a.status_line().contains("tabs [1]"),
+            "one tab is still drawn: {}",
+            a.status_line()
+        );
+        peer.say(&DaemonMsg::Attached { session: Box::new(two_tabs()), epoch: 2 })
+            .expect("the peer must say Attached");
+        let mut driver = Scripted::empty();
+        let mut backend = NullBackend::new(SCREEN);
+        a.run(&mut driver, &mut backend).expect("the loop must not fail");
+        let line = a.status_line();
+        assert!(line.contains("tabs 1 [2]"), "the second tab must be the marked one: {line}");
+    }
+
+    /// A daemon with no tabs is told nothing and the row says why, rather than
+    /// the client sending a variant that peer cannot decode and reporting the
+    /// decode failure as the tab key's effect.
+    #[test]
+    fn a_daemon_without_the_tabs_bit_is_sent_no_window_op_at_all() {
+        let (end, mut peer) = loopback();
+        let mut client = Client::new(end, AnyCodec::default());
+        client.offer(Features::client_default()).expect("the offer must go out");
+        let hello = peer.expect_one().expect("a Hello must arrive");
+        peer.answer_hello(&hello, Features::daemon_default() - Features::TABS, true, false)
+            .expect("the peer must answer");
+        client.settle().expect("the handshake must settle");
+        peer.say(&DaemonMsg::Attached {
+            session: Box::new(snapshot(vec![pane(0, None)])),
+            epoch: 1,
+        })
+        .expect("the peer must say Attached");
+        let cfg = config();
+        let mut a = Attachment::new(client, &cfg, SCREEN, TermCaps::minimal());
+        a.attach(None, false).expect("attach must succeed");
+
+        let (_exit, _b) = drive(&mut a, &[b"\x00\x00", b"t", b"g", b"t"]);
+        assert!(layout_ops(&mut peer).is_empty(), "an unnegotiated op must not go on the wire");
+        assert!(a.status_line().contains("does not serve tabs"), "{}", a.status_line());
     }
 
     /// Three unusable columns are worse than a sentence.

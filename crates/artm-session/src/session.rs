@@ -195,6 +195,100 @@ impl Session {
         Some(id)
     }
 
+    /// Add a window with one pane in it, and make it the active one.
+    ///
+    /// The id comes from the caller because window ids are allocated by the
+    /// [`Registry`](crate::Registry), which owns the one allocator every
+    /// session's windows are drawn from; the pane is built by a closure for the
+    /// reason [`Self::split`]'s is.
+    ///
+    /// **Appended, never inserted.** The tab order *is* this vector's order, so
+    /// a window added anywhere but the end would renumber the tabs the user can
+    /// see. Ids come from a monotonic allocator, so position and id order agree
+    /// — which is what lets a client infer the tab order from a snapshot's pane
+    /// set without a wire type for it.
+    pub fn new_window(
+        &mut self,
+        id: WindowId,
+        name: String,
+        build: impl FnOnce(PaneId, WindowId) -> Pane,
+    ) -> PaneId {
+        let pane = self.panes.insert_with(|p| build(p, id));
+        self.windows.push(Window::new(id, name, pane));
+        self.active_window = self.windows.len() - 1;
+        // Zoom is a property of the window you were in, and the pane it names
+        // is not in this one. Leaving it set would hide every pane of the new
+        // window behind a pane that is not in it — the same argument `split`
+        // makes, one level up.
+        self.zoomed = None;
+        pane
+    }
+
+    /// Make `id` the active window. False when this session has no such window.
+    pub fn select_window(&mut self, id: WindowId) -> bool {
+        let Some(at) = self.windows.iter().position(|w| w.id == id) else {
+            return false;
+        };
+        if at != self.active_window {
+            self.active_window = at;
+            // Same argument as `new_window`: a zoom names a pane of the window
+            // it was made in.
+            self.zoomed = None;
+        }
+        true
+    }
+
+    /// Move the active window along the tab order, wrapping, and return it.
+    ///
+    /// Wrapping rather than stopping, because `g t` is how you get round a
+    /// session and a last tab that swallowed the key would be indistinguishable
+    /// from a key that is not bound. `None` only for a session with no windows,
+    /// which no other method in this crate can produce.
+    pub fn cycle_window(&mut self, delta: i32) -> Option<WindowId> {
+        let len = i64::try_from(self.windows.len()).ok()?;
+        if len == 0 {
+            return None;
+        }
+        let from = i64::try_from(self.active_window).unwrap_or(0);
+        let to = (from + i64::from(delta)).rem_euclid(len);
+        let at = usize::try_from(to).ok()?;
+        let id = self.windows.get(at)?.id;
+        self.select_window(id);
+        Some(id)
+    }
+
+    /// Close a window and every pane in it, returning the panes it took.
+    ///
+    /// `None` for the **last** window, which is the same refusal as closing the
+    /// last pane of the last window and is the same rule: a session with nothing
+    /// in it is not a state artm has a screen for. A layout operation never
+    /// destroys a session; `KillSession` does, and the user has to say so.
+    ///
+    /// The panes come back rather than being silently dropped because their
+    /// children are not this crate's to end — a `Pane` holds a
+    /// [`PtyHandle`](artm_pty::PtyHandle) and never calls through it — so the
+    /// caller is handed the list it needs to reap them.
+    pub fn close_window(&mut self, id: WindowId) -> Option<Vec<PaneId>> {
+        if self.windows.len() <= 1 {
+            return None;
+        }
+        let at = self.windows.iter().position(|w| w.id == id)?;
+        let window = self.windows.remove(at);
+        let taken: Vec<PaneId> = window.layout.panes();
+        for pane in &taken {
+            self.panes.remove(*pane);
+            if self.zoomed == Some(*pane) {
+                self.zoomed = None;
+            }
+        }
+        // The tab to the left of the gap, which is where every tabbed thing
+        // leaves you, and never past the end.
+        if self.active_window >= at {
+            self.active_window = self.active_window.saturating_sub(1).min(self.windows.len() - 1);
+        }
+        Some(taken)
+    }
+
     /// Close a pane, moving focus to a neighbour. Refuses the last pane of the
     /// last window.
     pub fn close_pane(&mut self, id: PaneId, area: Rect) -> bool {
@@ -481,6 +575,193 @@ mod tests {
                 live.iter().all(|p| s.pane(*p).is_some()),
                 "step {step}: a live pane left the registry"
             );
+        }
+    }
+
+    /// A tab arrives with something in it. A window with no pane has no focus,
+    /// and `Session::focus` returning `None` is what a client draws as an
+    /// empty screen.
+    #[test]
+    fn a_new_window_arrives_active_with_one_pane_in_it() {
+        let (mut s, a) = session();
+        let two = WindowId::from_parts(1, 1);
+        let pane = s.new_window(two, "2".into(), shell);
+        assert_eq!(s.windows.len(), 2);
+        assert_eq!(s.active_window, 1, "a tab you cannot see is a tab that was not created");
+        assert_eq!(s.window().unwrap().id, two);
+        assert_eq!(s.focus(), Some(pane));
+        assert_ne!(pane, a, "the new window has a pane of its own");
+    }
+
+    /// Zoom names a pane of the window it was made in, so carrying it into
+    /// another window would hide every pane of the window you just moved to.
+    #[test]
+    fn changing_window_cancels_a_zoom_from_the_window_you_left() {
+        let (mut s, a) = session();
+        s.zoomed = Some(a);
+        let two = WindowId::from_parts(1, 1);
+        s.new_window(two, "2".into(), shell);
+        assert_eq!(s.zoomed, None);
+        s.zoomed = Some(a);
+        assert!(s.select_window(two), "already here, and the zoom is not this window's");
+        s.zoomed = Some(a);
+        s.cycle_window(1);
+        assert_eq!(s.zoomed, None);
+    }
+
+    /// `g t` past the last tab must land on the first, not stop: a key that
+    /// does nothing at the end is indistinguishable from a key that is not
+    /// bound.
+    #[test]
+    fn cycling_wraps_in_both_directions_and_counts() {
+        let (mut s, _) = session();
+        let ids: Vec<WindowId> = (1..3)
+            .map(|n| {
+                let id = WindowId::from_parts(n, 1);
+                s.new_window(id, n.to_string(), shell);
+                id
+            })
+            .collect();
+        let first = s.windows[0].id;
+        assert_eq!(s.window().unwrap().id, ids[1]);
+        assert_eq!(s.cycle_window(1), Some(first), "the last tab wraps to the first");
+        assert_eq!(s.cycle_window(-1), Some(ids[1]), "and back again");
+        assert_eq!(s.cycle_window(2), Some(ids[0]), "a count moves that many tabs");
+        assert_eq!(s.cycle_window(-5), Some(ids[1]), "a count larger than the ring still wraps");
+    }
+
+    #[test]
+    fn selecting_a_window_of_another_session_changes_nothing() {
+        let (mut s, _) = session();
+        s.new_window(WindowId::from_parts(1, 1), "2".into(), shell);
+        let before = s.active_window;
+        assert!(!s.select_window(WindowId::from_parts(77, 1)));
+        assert_eq!(s.active_window, before);
+    }
+
+    /// The rule `close_pane` already enforces one level down, and it has to be
+    /// the same rule: a session with no windows has no panes, and nothing in
+    /// this crate may produce one.
+    #[test]
+    fn closing_the_last_window_is_refused_like_the_last_pane() {
+        let (mut s, a) = session();
+        let only = s.window().unwrap().id;
+        assert_eq!(s.close_window(only), None);
+        assert_eq!(s.windows.len(), 1);
+        assert_eq!(s.panes.len(), 1);
+        assert!(!s.close_pane(a, AREA), "and the pane rule agrees with it");
+    }
+
+    #[test]
+    fn closing_a_window_takes_its_panes_and_leaves_the_tab_to_its_left() {
+        let (mut s, a) = session();
+        let two = WindowId::from_parts(1, 1);
+        let b = s.new_window(two, "2".into(), shell);
+        let c = s.split(b, Axis::Rows, shell).unwrap();
+        assert_eq!(s.panes.len(), 3);
+        let mut taken = s.close_window(two).expect("not the last window");
+        taken.sort_by_key(|p| p.slot());
+        assert_eq!(taken, vec![b, c], "every pane of the window comes back to be reaped");
+        assert_eq!(s.panes.len(), 1, "and none of them is still registered");
+        assert_eq!(s.active_window, 0);
+        assert_eq!(s.focus(), Some(a), "the surviving tab keeps its own focus");
+    }
+
+    /// The arithmetic invariant, over random tab and pane operations: a pane
+    /// belongs to exactly one window, every window's panes tile its area, and
+    /// the session never reaches a state with nothing in it. A failure here is
+    /// a corrupted screen rather than an error, which is why it is checked and
+    /// not argued.
+    #[test]
+    fn random_window_and_pane_sequences_keep_one_window_per_pane() {
+        for seed in 0..40u32 {
+            let mut state = seed.wrapping_mul(2_654_435_761).wrapping_add(1);
+            let mut next = move || {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                state
+            };
+            let (mut s, _) = session();
+            let mut window_ids = 1u32;
+
+            for step in 0..50 {
+                let r = next();
+                let panes: Vec<PaneId> = s.panes.iter().map(|(id, _)| id).collect();
+                let target = panes[(r as usize) % panes.len()];
+                let windows: Vec<WindowId> = s.windows.iter().map(|w| w.id).collect();
+                let window = windows[(next() as usize) % windows.len()];
+                match r % 10 {
+                    0..=2 => {
+                        let axis = if r % 2 == 0 { Axis::Cols } else { Axis::Rows };
+                        s.split(target, axis, shell);
+                    }
+                    3..=4 => {
+                        s.new_window(WindowId::from_parts(window_ids, 1), "w".into(), shell);
+                        window_ids += 1;
+                    }
+                    5..=6 => {
+                        s.close_pane(target, AREA);
+                    }
+                    7 => {
+                        s.close_window(window);
+                    }
+                    8 => {
+                        s.select_window(window);
+                    }
+                    #[allow(clippy::cast_possible_wrap)]
+                    _ => {
+                        s.cycle_window((r % 7) as i32 - 3);
+                    }
+                }
+
+                let where_ = format!("seed {seed} step {step}");
+                assert!(!s.windows.is_empty(), "{where_}: a session with no windows");
+                assert!(
+                    s.active_window < s.windows.len(),
+                    "{where_}: the active window is past the end"
+                );
+                let mut seen: Vec<PaneId> = Vec::new();
+                for w in &s.windows {
+                    let in_window = w.layout.panes();
+                    assert!(!in_window.is_empty(), "{where_}: a window with no panes");
+                    assert!(
+                        in_window.contains(&w.focus),
+                        "{where_}: a window focused on a pane it does not hold"
+                    );
+                    for p in &in_window {
+                        assert!(
+                            !seen.contains(p),
+                            "{where_}: pane {p} belongs to two windows at once"
+                        );
+                        assert!(
+                            s.pane(*p).is_some(),
+                            "{where_}: window {} holds unregistered pane {p}",
+                            w.id
+                        );
+                        seen.push(*p);
+                    }
+                    // Every window tiles its own area, not just the active one:
+                    // a tab is laid out the moment it is selected, and an
+                    // inactive window with a broken layout is a screen that
+                    // breaks when you switch to it.
+                    let rects = w.rects(AREA, None);
+                    assert_eq!(rects.len(), in_window.len(), "{where_}: a pane with no rect");
+                    let covered: u32 =
+                        rects.iter().map(|(_, r)| u32::from(r.w) * u32::from(r.h)).sum();
+                    assert_eq!(
+                        covered,
+                        u32::from(AREA.w) * u32::from(AREA.h),
+                        "{where_}: window {} does not tile its area",
+                        w.id
+                    );
+                }
+                assert_eq!(
+                    seen.len(),
+                    s.panes.len(),
+                    "{where_}: a registered pane belongs to no window"
+                );
+            }
         }
     }
 

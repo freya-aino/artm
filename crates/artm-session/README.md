@@ -52,8 +52,21 @@ them:
 - `neighbors_follow_geometry_in_each_direction` — neighbours are spatial, not
   tree-structural.
 - Refusals: `closing_the_last_pane_is_refused`,
-  `closing_the_last_pane_of_the_last_window_is_refused`.
+  `closing_the_last_pane_of_the_last_window_is_refused`,
+  `closing_the_last_window_is_refused_like_the_last_pane` — which asserts both
+  halves in one test, because they are one rule.
 - `splitting_cancels_zoom_so_the_new_pane_is_visible`.
+
+Tabs, which `artmd` drives now that `SetLayout` has window ops:
+`random_window_and_pane_sequences_keep_one_window_per_pane` is the arithmetic
+one — random tab and pane sequences, asserting that every window's panes tile
+its area, that no pane belongs to two windows and that a session never reaches a
+state with nothing in it. Around it,
+`a_new_window_arrives_active_with_one_pane_in_it`,
+`cycling_wraps_in_both_directions_and_counts`,
+`changing_window_cancels_a_zoom_from_the_window_you_left`,
+`selecting_a_window_of_another_session_changes_nothing` and
+`closing_a_window_takes_its_panes_and_leaves_the_tab_to_its_left`.
 
 Naming and lookup, which is user-facing surface:
 `duplicate_names_are_refused`, `unnamed_sessions_get_typeable_numbers`,
@@ -74,8 +87,9 @@ And the queries the agentic layer depends on:
 
 ## Known gaps
 
-- Nothing outside this crate uses `Registry`, `Session` or `Window`: there is no
-  daemon to own them. See [artmd](../artmd/SPEC.md).
+- A window's `name` is set when the window is created and read by nothing: no
+  wire type carries it, so `artm` draws tabs by position. See
+  [SPEC.md](SPEC.md#tabs).
 - `tracing` is declared in `Cargo.toml` and unused: this crate makes no I/O
   calls, so it has nothing to log that its caller does not already know.
   (`smallvec` *is* used — `LayoutTree`'s children are a `SmallVec`.)

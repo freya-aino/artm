@@ -213,6 +213,71 @@ What that buys, and what it costs:
   position would have the daemon serving the past to a client painting the
   present.
 
+## Tabs: whose window is active
+
+**The active window is the *session's*, not the client's.** One client pressing
+`g t` moves every attached client's screen, and that is the decision rather than
+a limitation of where the field happens to live.
+
+The argument is [Session geometry](#session-geometry). A session has **one** size and the daemon
+owns it; the layout is rebuilt at that size and only the **active window's**
+grids and ptys are resized to match. A per-client active window would therefore
+mean per-client geometry over one shared set of grids — two clients looking at
+two windows, each of which the daemon would have to maintain at a different
+size, over `Pane` objects there is exactly one of. That is not a field move; it
+is a second session model.
+
+**And the section directly above decided the other way, for state that costs
+nothing.** A scroll position is the *client's*: it is an offset into a pane's
+own history, two clients can read one grid at two anchors at once, and keeping
+one per `(client, pane)` costs a couple of integers on `ClientState`. An active
+window is not a read of anything — it decides which panes get the attachment's
+size and which ptys are sent a `SIGWINCH` — so a per-client one is a per-client
+*geometry*, which is the thing geometry's own section says a session has exactly
+one of. The two answers differ because the two pieces of state differ in what
+they cost to duplicate, and that is the test to apply to the next one: a view of
+a grid is the viewer's, and anything that changes the grid is the session's.
+
+It also has to agree with what is already shared. A session's **focused pane**
+and its **zoom** are the session's today: `LayoutOp::Focus` from one client
+moves the other's cursor, and nobody has argued that is wrong. A tab that was
+private while the focus *inside* that tab was shared would be the inconsistent
+answer — switching tabs would be invisible to the other client and then every
+subsequent focus change would arrive for a window it is not looking at.
+
+The cost, stated so it is not discovered: **two people on one session cannot
+read two tabs at once.** The way to do that is two sessions, which is what the
+sidebar is for. The consequence for a client is a rule rather than a
+preference — a client must move its own cursor to the new window's focused pane
+whenever an `Attached` reports a window it was not showing, including one
+another client switched to. See
+[artm's SPEC](../artm/SPEC.md#tabs-and-the-cursor).
+
+What the daemon serves, and the refusals:
+
+- `LayoutOp::NewWindow` appends a window with one pane and a shell in it, makes
+  it active, and starts the shell in the **session's** directory rather than the
+  focused pane's: a new tab is new work, while a split is a second view of the
+  same work.
+- `LayoutOp::SelectWindow` makes the window the message names active;
+  `LayoutOp::CycleWindow { delta }` moves along the tab order, **wrapping**, and
+  the arithmetic is the daemon's because the order is.
+- `LayoutOp::CloseWindow` closes the window and every pane in it, and **ends
+  their children** with the same ladder and grace `KillSession` uses — the pane
+  records are gone from the registry afterwards, so that is the last moment
+  anything knows the handles existed.
+- A session's **last window is not closable**: `ErrorCode::Refused`, naming the
+  rule. This is the same rule as artm-session's refusal of the last pane of the
+  last window, and it must stay the same rule — a layout operation never
+  destroys a session, `KillSession` does, and a user has to say so.
+- A window of another session is a `NotFound`, resolved through the attachment
+  like every pane is. A `WindowId` is unique across this daemon, so the lookup
+  is not ambiguous; refusing it is an access check and not a disambiguation.
+- A window op from a connection that did not negotiate `Features::TABS` is
+  refused **out loud** with `FeatureNotNegotiated`, like `ListAgents` is.
+  Applying it and answering with an `active_window` the client has no vocabulary
+  for would be worse than refusing.
+
 ## The frame tick
 
 At most one frame per client per tick, 60 Hz-ish. Per tick:

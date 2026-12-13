@@ -678,6 +678,54 @@ A keyboard cursor over a pane's history, the selections it makes, and a search.
     link knows it is a link because the program said so with an OSC 8
     hyperlink, which artm-grid also does not retain. `Y` yanks the line.
 
+## Tabs, and the cursor
+
+`t` makes a tab, `g t` goes to the next one and `g T` to the previous one. All
+three are **requests**: the active window is the session's, the daemon applies
+them, and every attached client is told in the same `Attached`. The argument for
+that, and what it costs, is
+[artmd's](../artmd/SPEC.md#tabs-whose-window-is-active) — one client's `g t`
+moves the other's screen, because a window is laid out into the attachment's own
+area and the grids are shared.
+
+**[Scrolling back](#scrolling-back) went the other way and that is not an
+inconsistency.** A scroll position is this client's
+([ADR-0041](../../SPEC.md#adr-0041--a-view-is-the-clients-a-window-of-history-rides-snapshot))
+because it is a *read* of a pane's history: two clients can hold two anchors into
+one grid for the cost of two integers, and neither read changes what the other
+sees. An active window is not a read — it decides which panes are sized to the
+attachment and which ptys get a `SIGWINCH` — so a per-client one would be a
+per-client geometry. The rule that falls out, and the one to apply to the next
+piece of state: **a view of a grid is the viewer's; anything that changes a grid
+is the session's.**
+
+- **The tabs are drawn on the status row**, beside the session whose tabs they
+  are. A row of their own is the alternative and it is the wrong trade here: the
+  workbench carves exactly one row off the bottom and refuses a terminal under
+  `MIN_ROWS` outright, so a second reserved row would come out of the view — the
+  pane that holds the agent's own screen — at every height. The sidebar already
+  earns its width; a tab list is a handful of digits and earns a few cells.
+- **A tab is numbered by its position**, not by its window id, and **one tab is
+  still drawn**: a user who cannot see that there is one tab cannot tell whether
+  `t` did anything. A window's *name* is not on the wire at all — nothing but
+  the active window's id and a window per pane is — so a number is the honest
+  label until a message carries more.
+- **The cursor follows the active window.** Requirement 3 above says a cursor
+  the user moved is theirs; this is one of the two places artm moves it anyway
+  — the other is the pane a split just made — and it is not a preference. The sidebar's cursor decides what the view shows and the daemon
+  sizes only the active window's panes, so a cursor left in the window you just
+  left would have the client drawing a grid at a geometry the daemon is no
+  longer maintaining — the two would disagree about what is on the screen. It
+  moves for a tab **another client** switched to as well, which is the cost of
+  the window being the session's.
+- **The client sends no window op it did not negotiate.** Without
+  `Features::TABS` the keys say this daemon does not serve tabs rather than
+  putting a variant on the wire that the daemon can only fail to decode.
+- **The client never computes which tab is next.** `CycleWindow` carries a
+  signed count and the daemon does the arithmetic, because the daemon owns the
+  tab order; a client that resolved it would send a stale id the moment another
+  client added a tab.
+
 ## The keys, on screen
 
 `<leader> ?` draws the keymap. The binding is

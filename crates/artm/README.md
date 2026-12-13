@@ -20,11 +20,11 @@ own echo arrives as a delta and is composed onto the screen.
 | `paint` | Those grids composed into the two panes and diffed by `artm_term::Compositor` | Complete |
 | `workbench` | The layout: a sidebar, a view, a status row, focus and the lease | Complete |
 | `keys` | artm-config's keymap joined to artm-term's decoder, with the mode switch as the floor under any mode a config strands you in | Complete |
-| `status` | The roster and the status line, from `RunEvent`s | Complete |
+| `status` | The roster, the status line and the tab bar, from `RunEvent`s and the session snapshot | Complete |
 | `spaces` | The sessions this daemon holds, from one listing and the session events after it, with the pane count a listing carries | Complete |
 | `tree` | The sidebar: projects, their agents, the attached project's terminals, and how many shells are in the projects you are not in | Complete |
 | `dash` | `artm dash`: the event stream folded into a roster and printed as lines | Complete |
-| `attach` | The loop: one poll over the terminal and the socket, and what each wake means | Complete; the session's layout, the run controls, the views, the prompts and the pickers among the actions served |
+| `attach` | The loop: one poll over the terminal and the socket, and what each wake means | Complete; the session's layout, the run controls, the views, the prompts, the pickers and the tabs among the actions served |
 | `help` | The which-key panel `<leader> ?` draws, and the box every overlay is drawn in | Complete |
 | `views` | The event log `<leader> e` draws and the dashboard `<leader> d` draws, as boxes over the panes | Complete |
 | `prompt` | The line editor: a caption, one editable line, `<CR>` and `<Esc>` | Complete |
@@ -50,8 +50,9 @@ which draws the keys themselves (see [`help`](src/help.rs)), `<leader> e` and
 [`views`](src/views.rs)), and the whole of copy mode — its cursor, every
 motion, the three visual modes, `y`, `Y`, and `/`, `?`, `n`, `N` (see
 [`copy`](src/copy.rs)). Each leader chord is reachable from insert mode as
-`<C-Space> <key>`. Everything else — tabs, two of the four pickers and the
-transcript view — names itself on the status row rather than doing nothing,
+`<C-Space> <key>`, and `t`/`g t`/`g T` make and cycle tabs. Everything else —
+two of the four pickers and the transcript view — names itself on the status row
+rather than doing nothing,
 because a key that silently does nothing is indistinguishable from a key artm
 never received.
 
@@ -101,6 +102,18 @@ but **this daemon refuses it** — `CreateSession { branch }` is answered with
 "this daemon does not create worktrees yet", because artm-worktree's create path
 is not wired to session creation — so the key works as far as this crate's half
 goes and the refusal arrives on the status row.
+
+**Tabs exist and tab *names* do not.** `t`, `g t` and `g T` send
+`LayoutOp::NewWindow` and `LayoutOp::CycleWindow` to the daemon — the active
+window is the session's, so a tab change is a request and not a local move — and
+the tabs are drawn on the status row as `tabs 1 [2] 3`, numbered by position
+with the active one bracketed. They are numbers because no wire type carries a
+window's name, and they are on the status row rather than on a row of their own
+because the view is the pane this product exists to show; both arguments are in
+[SPEC.md](SPEC.md#tabs-and-the-cursor). There is no key for closing a tab:
+`LayoutOp::CloseWindow` is served by the daemon and bound by nothing, because
+`DEFAULT_BINDINGS` has `t`, `g t` and `g T` and no `tab.close` — closing the
+last pane of a window already takes the window with it.
 
 **A resize is noticed on a tick, not on a signal.** `SIGWINCH` is the obvious
 mechanism and `rustix`'s `sigaction` is `unsafe`, which this workspace forbids

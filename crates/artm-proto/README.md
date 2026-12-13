@@ -25,7 +25,7 @@ The protocol's rules and reasoning are in [SPEC.md](SPEC.md).
 
 | Module | Contents | Tests |
 |---|---|---|
-| `msg` | `ClientMsg`, `DaemonMsg`, `Features`, `LayoutOp`, `RunAction`, summaries, `ErrorCode`, `TURN_PROTOCOL_RESERVED` | 4 |
+| `msg` | `ClientMsg`, `DaemonMsg`, `Features`, `LayoutOp` and its `required_feature`, `RunAction`, summaries, `ErrorCode`, `TURN_PROTOCOL_RESERVED` | 4 |
 | `frame` | `FrameHeader`, `FrameReader`, `FrameWriter`, `FrameFlags`, `FlushState` | 12 |
 | `codec` | `PostcardCodec`, `JsonCodec`, `AnyCodec` | 6 |
 | `handshake` | Negotiation, `socket_path`, `lock_path`, `SESSION_ENV` | 12 |
@@ -33,9 +33,22 @@ The protocol's rules and reasoning are in [SPEC.md](SPEC.md).
 | `tests/golden.rs` | Byte-level encoding pins | 34 |
 
 **82 tests, all passing** (was 52 before the pruning pass: 43 unit + 9 golden).
-`PROTO_MAJOR = 0`, `PROTO_MINOR = 8`.
+`PROTO_MAJOR = 0`, `PROTO_MINOR = 9`.
 
-The minor is at 8 because of **`RunAction::Restart`**, on `Features::RUN_RESTART`
+The minor is at 9 because of the **window vocabulary**: `LayoutOp::NewWindow`,
+`SelectWindow`, `CycleWindow { delta }` and `CloseWindow`, on `Features::TABS`
+(**bit 22**). They are appended variants of an existing field's type rather than
+a message family, argued in
+[SPEC.md](SPEC.md#windows-extend-layoutop-rather-than-a-new-message-family);
+`ClientMsg::SetLayout` stays ungated and declares the bit from the *value* of
+its `op`, which is the mechanism the restart below introduced and the third
+field to use it — a flag, an action and now an op. So the eight pane ops still
+work against a peer that offers nothing. The bit is **22 and not 21** because
+the restart took 21 first: `bitflags` will happily define two names for one
+value and every other assertion in `feature_bits_keep_their_values` passes when
+it does, so that test now also asserts that no two named bits intersect.
+
+The minor was at 8 because of **`RunAction::Restart`**, on `Features::RUN_RESTART`
 (bit 21). It is the first thing in this protocol gated by the *value of a field*
 rather than by the identity of a message: a `RunAction` rides `RunControl`, which
 is ungated and must stay so — interrupting a run has to work against a peer that
@@ -63,7 +76,10 @@ the client draws it as of 2026-12-13. See
 message behind a new bit — the obvious shape, and what this crate's own notes
 predicted — was the wrong one.
 
-The minor is at 5 because of the **agent vocabulary**: `ReportAgentState`,
+The minor was at 7 for the worktree vocabulary and at 6 for a removal — both
+recorded on `PROTO_MINOR`'s own documentation.
+
+The minor was at 5 because of the **agent vocabulary**: `ReportAgentState`,
 `ListAgents`, `AgentList` and `SpawnHarness`, on `Features::AGENT_STATE` (bit
 18) and `Features::HARNESS_SPAWN` (bit 19), plus `Reason::HarnessReported`
 appended beside `ModelAsked`. It is what lets a harness artm did not write say

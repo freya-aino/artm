@@ -124,6 +124,39 @@ that artm renders itself.
 - Memory accounting sums the panes, so "what is this session costing" is
   answerable without sampling the allocator.
 
+### Tabs
+
+A window is a tab, and the tab order **is** `windows`' order:
+
+- A new window is **appended**, never inserted, and arrives **active** with one
+  pane in it. A window with no pane has no focus, and a tab the user cannot see
+  is indistinguishable from a tab that was not created.
+- Window ids come from one allocator in the [registry](#the-registry) and
+  nothing is ever returned to it, so ids increase with creation order and
+  therefore with tab position. That is an invariant other components depend on,
+  not an implementation detail: no wire type carries a window's *name* or its
+  *position*, so a client infers tab order from the ids in a snapshot. Appending
+  a window anywhere but the end would renumber the tabs a user can see.
+- Cycling **wraps** in both directions and takes a signed count, because `g t`
+  is how you get round a session and a last tab that swallowed the key would be
+  indistinguishable from a key that is not bound.
+- Changing which window is active **cancels zoom**, for the reason splitting
+  does: a zoom names a pane of the window it was made in, and carrying it across
+  would hide every pane of the window you just moved to.
+- Closing a window closes **every pane in it** and hands the pane ids back,
+  because their children are not this crate's to end — a `Pane` holds a
+  `PtyHandle` and never calls through it. The tab to the left of the gap becomes
+  active, which is where every tabbed thing leaves you.
+- Closing a session's **last window is refused**. This is the same rule as
+  closing the last pane of the last window and must stay the same rule: a
+  session with nothing in it is not a state artm has a screen for, and nothing
+  in this crate may produce one.
+- **Every window tiles its own area**, not only the active one. A tab is laid
+  out the moment it is selected, so an inactive window with a broken layout is a
+  screen that breaks when you switch to it. A pane belongs to **exactly one**
+  window, and no window holds a pane the session has not registered: that is
+  arithmetic, so it is property-tested rather than argued.
+
 ## The registry
 
 Naming is a user-facing surface and is specified tightly:
@@ -151,8 +184,12 @@ windows the client happened to be viewing.
 - `Registry`, `Session` and `Window` are owned by
   [artmd](../artmd/SPEC.md) now: every session, pane and layout the daemon
   serves is one of these, and the client sees them only as `artm-proto`
-  summaries. What is still unexercised is the *window* half — nothing creates a
-  second window in a session, so the layout algebra is tested here and never
-  driven there.
+  summaries. The *window* half is exercised now: `artmd` serves
+  `LayoutOp::NewWindow`, `SelectWindow`, `CycleWindow` and `CloseWindow`, so a
+  session's second window is something a keystroke produces. What a window still
+  has that nothing reads is its **name** — `artm` draws tabs by position,
+  because no wire type carries the name and a field for one would be a breaking
+  change under postcard. Naming a tab is a message of its own when somebody
+  wants it.
 - `tracing` is a declared dependency and unused; `smallvec` is used by
   `layout.rs`.

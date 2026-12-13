@@ -98,6 +98,16 @@ quarter of the screen. The daemon now records the size it was last given and
 lays out in that, keeping the old inference only for a session no client has
 sized yet.
 
+**Tabs are real too.** `SetLayout` grew four more ops — `NewWindow`, `SelectWindow`,
+`CycleWindow` and `CloseWindow` — so a session's second window is something that
+can exist rather than a field nothing writes. A new window arrives active with a
+pane and a shell in it, started in the session's own directory; cycling wraps and
+the arithmetic is the daemon's, because the tab order is; closing a window ends
+its panes' children with the same ladder a kill uses. The active window is the
+**session's**, so one client's `g t` moves every attached client's screen — the
+argument, and what it costs, are in
+[SPEC.md](SPEC.md#tabs-whose-window-is-active).
+
 | Module | What it owns | State |
 |---|---|---|
 | `daemon` | All mutable state; `handle` and `tick`. No I/O at all | Serves every verb |
@@ -242,6 +252,12 @@ all: a snapshot of zero rows is indistinguishable from a pane that went blank.
 **`CreateSession` with `branch` or `from_ref`.** Creating a git worktree per
 session is specified and `artm-worktree` is complete, but nothing wires the two
 together. The refusal says to create the worktree and pass its path as `cwd`.
+
+**`LayoutOp::CloseWindow` on a session's last window.** `Refused`, naming the
+rule, because it is the rule that already refuses the last pane of the last
+window: a session with nothing in it is not a state artm has a screen for. A
+layout op never destroys a session — `artm kill` does, and the user has to say
+so.
 
 ## Two findings worth carrying out of this crate
 

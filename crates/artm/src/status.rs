@@ -232,6 +232,47 @@ pub(crate) fn clip(s: &str, width: u16) -> String {
     out
 }
 
+/// The session's tabs, for the status row.
+///
+/// ## Why the tabs are a segment and not a row of their own
+///
+/// A row of its own is what every other multiplexer draws, and it is the wrong
+/// trade at this screen size. The workbench carves **one** row off the bottom
+/// for the status line and refuses a terminal under
+/// [`MIN_ROWS`](crate::workbench::MIN_ROWS) outright; a second reserved row
+/// would come out of the view — the pane that holds the agent's own screen,
+/// which is the thing the product exists to show — and it would come out of it
+/// at every height, including the ones where there was barely a pane to begin
+/// with. The tab list is a handful of digits. It fits beside the session name
+/// it belongs to, next to the other session-scoped facts already on that row,
+/// and it costs no rows at all.
+///
+/// ## Why the tabs are numbers
+///
+/// A window has a `name` in artm-session and **no wire type carries it**:
+/// `SessionSnapshot` names the active window and every `PaneSummary` names the
+/// window its pane is in, and that is the whole of what a client is told. A
+/// field for the name would be as breaking as an inserted variant under
+/// postcard (artm-proto's ADR-0004), so it is a message of its own when
+/// somebody wants it, and until then a number is the honest label. The number
+/// is the tab's **position**, which is what `g t` moves through, and not the
+/// window id — an id is a slot and a generation, and "window 7 of 3" is not a
+/// thing a user can act on.
+pub(crate) fn tabs(windows: &[artm_core::WindowId], active: Option<artm_core::WindowId>) -> String {
+    let mut s = String::from("tabs");
+    for (i, w) in windows.iter().enumerate() {
+        let n = i + 1;
+        if Some(*w) == active {
+            // Brackets rather than colour: a status row is drawn in one style,
+            // and a user in a light terminal cannot see a dimmer digit.
+            let _ = write!(&mut s, " [{n}]");
+        } else {
+            let _ = write!(&mut s, " {n}");
+        }
+    }
+    s
+}
+
 /// Every run the client knows about, built from the event stream.
 ///
 /// From events and nothing else: the roster never asks for a cell of terminal
@@ -925,6 +966,25 @@ mod tests {
         for l in &lines {
             assert!(l.chars().count() <= 30, "{l:?}");
         }
+    }
+
+    /// A tab you cannot see is a tab that does not exist, and the one you are
+    /// on has to be the one that is marked — a tab bar that marked the wrong
+    /// one would be worse than none, because `g t` would then look broken.
+    #[test]
+    fn the_tab_bar_numbers_by_position_and_marks_the_one_you_are_on() {
+        let ids: Vec<artm_core::WindowId> =
+            (0..3).map(|n| artm_core::WindowId::from_parts(n, 1)).collect();
+        assert_eq!(tabs(&ids, Some(ids[1])), "tabs 1 [2] 3");
+        assert_eq!(tabs(&ids, Some(ids[0])), "tabs [1] 2 3");
+        // One window still draws a tab bar: a user who cannot see that there is
+        // one tab cannot tell whether `t` did anything.
+        assert_eq!(tabs(&ids[..1], Some(ids[0])), "tabs [1]");
+        // An active window that is not in the list marks nothing rather than
+        // marking the first: the two facts come from one snapshot, so they
+        // cannot disagree, and guessing here would hide it if they ever did.
+        assert_eq!(tabs(&ids, None), "tabs 1 2 3");
+        assert_eq!(tabs(&[], None), "tabs");
     }
 
     #[test]

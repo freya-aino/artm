@@ -11,13 +11,25 @@ into a writer, so the framing state machine cannot be caught halfway through a
 syscall. That is what makes it correct under non-blocking sockets and trivially
 unit-testable.
 
-Current version: `PROTO_MAJOR = 0`, `PROTO_MINOR = 8`.
+Current version: `PROTO_MAJOR = 0`, `PROTO_MINOR = 9`.
+
+The bump to 9 appends four window operations to `LayoutOp` — `NewWindow`,
+`SelectWindow`, `CycleWindow { delta }` and `CloseWindow` — behind
+`Features::TABS` (**bit 22**), so a session's tabs are something a client can
+create, cycle and close. See [below](#windows-extend-layoutop-rather-than-a-new-message-family)
+for why they are variants of an existing field's type rather than a message
+family of their own, and why that still needs a bit. They wanted bit 21 and the
+restart had already taken it; two features on one bit is a mis-negotiation
+neither peer can detect, so the allocation is checked by a golden and not by
+whoever edits the file next.
 
 The bump to 8 appends `RunAction::Restart` behind `Features::RUN_RESTART`
 (bit 21) and declines to append a `Cancel` beside it — see
 [`run.restart` and `run.cancel`](#runrestart-and-runcancel), which is also where
 the one new thing in the mechanism is argued: a variant on a *field* of an
 ungated message, gated by the field's value the way `Attach { passthrough }` is.
+The bumps to 5, 6 and 7 are recorded on `PROTO_MINOR` itself: the agent
+vocabulary, a removal, and the worktree vocabulary.
 
 The bump to 4 appends `ClientMsg::ListSessionPaths` and
 `DaemonMsg::SessionPaths` behind `Features::SESSION_PATHS` (bit 17), so a
@@ -451,7 +463,43 @@ its bit is required only when the field is set — and `RunAction::Restart` is
 gated the same way, for the same reason, on an action rather than a boolean.
 Whatever the shape, the question `required_feature` answers is "may these bytes
 go to this peer?", and a tag the peer has never seen is as unskippable in a
-field as it is in a message.
+field as it is in a message. `SetLayout` is the third of that shape: the message
+is ungated and `Features::TABS` is required only when the `op` it carries is one
+of the four window variants, so the eight pane ops that predate the bit keep
+working against a peer that offers nothing. Three cases make it a mechanism
+rather than an exception, and the three fields are a flag, an action and an op.
+
+### Windows extend `LayoutOp` rather than a new message family
+
+**Decision.** Creating, selecting, cycling and closing a window are appended
+variants of `LayoutOp`, carried by the `SetLayout` that already exists, and
+three of the four take their target from that message's own `window` field.
+
+**Why.** A window *is* the unit `SetLayout` has always addressed:
+`SetLayout { window, op }` names a window and then says what to do inside it. A
+parallel `SetWindow`/`WindowOp` pair would have had the same addressing, the
+same access check — the window must belong to the session this client is
+attached to — the same rebuild-and-resize tail in the daemon, and one more place
+for the two to disagree about what "no such window" means. Four tags cost less
+than a message pair, a second feature bit and a second code path.
+
+**Cost, accepted.** `LayoutOp` is now two kinds of thing in one enum: operations
+on the panes of a window, and operations on the windows themselves. That is why
+`LayoutOp::is_window_op` exists and why `required_feature` is defined on the op
+rather than only on the message — a reader has to be able to ask which half a
+variant is in, and the daemon has to be able to refuse one half to a connection
+that did not negotiate it.
+
+**A bit, even though no message was added.** The normative rule in ADR-0004 is
+about *tags*, and it does not care which enum a tag belongs to: a daemon built
+before these four existed cannot skip `CycleWindow`'s tag, it errors on it. The
+failure would reach the user as "the tab key broke the connection" rather than
+"this daemon has no tabs". With the bit, the client knows before it sends.
+`Reason::ModelAsked` was appended without a bit for the opposite reason and the
+distinction is worth keeping straight: a `Reason` rides an *event* the daemon
+pushes, where the worst case is one event failing to decode at a client that
+asked for nothing; a `LayoutOp` is a *request*, where the sender can check
+first.
 
 `TopicSet` is the same kind of object — an integer exchanged inside
 `Subscription` — and is governed by the same rules. A client may ask for any

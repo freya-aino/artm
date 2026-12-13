@@ -416,6 +416,10 @@ fn every_layout_op() -> Vec<LayoutOp> {
         LayoutOp::Swap { a: pane(), b: pane() },
         LayoutOp::Zoom { pane: pane(), on: true },
         LayoutOp::Equalize,
+        LayoutOp::NewWindow,
+        LayoutOp::SelectWindow,
+        LayoutOp::CycleWindow { delta: 1 },
+        LayoutOp::CloseWindow,
     ];
     for o in &all {
         match o {
@@ -426,7 +430,11 @@ fn every_layout_op() -> Vec<LayoutOp> {
             | LayoutOp::Resize { .. }
             | LayoutOp::Swap { .. }
             | LayoutOp::Zoom { .. }
-            | LayoutOp::Equalize => {}
+            | LayoutOp::Equalize
+            | LayoutOp::NewWindow
+            | LayoutOp::SelectWindow
+            | LayoutOp::CycleWindow { .. }
+            | LayoutOp::CloseWindow => {}
         }
     }
     all
@@ -841,7 +849,19 @@ fn every_run_action_variant_keeps_its_tag() {
 #[test]
 fn every_layout_op_variant_keeps_its_tag() {
     pin_tags("LayoutOp", &every_layout_op());
-    assert_eq!(every_layout_op().len(), 8);
+    assert_eq!(every_layout_op().len(), 12);
+    // The window half rides a field's value, so the gate is on the op and not
+    // on the message that carries it: pinning the split here is what stops a
+    // later edit from gating `Split` or ungating `CycleWindow`.
+    for op in every_layout_op() {
+        let expected = if op.is_window_op() { Some(Features::TABS) } else { None };
+        assert_eq!(op.required_feature(), expected, "{op:?}");
+        assert_eq!(
+            ClientMsg::SetLayout { window: window(), op }.required_feature(),
+            expected,
+            "a layout message must require exactly what its op does: {op:?}"
+        );
+    }
 }
 
 #[test]
@@ -958,15 +978,45 @@ fn feature_bits_keep_their_values() {
     // at all — a daemon built before the tag existed advertises
     // `HARNESS_SPAWN` and would mis-decode a restart.
     assert_eq!(Features::RUN_RESTART.bits(), 1 << 21);
+    // Bit 22: the window half of `LayoutOp`, which wanted 21 and could not have
+    // it. Two features on one bit is a silent mis-negotiation — each peer reads
+    // the other as offering the capability it has itself — and this assertion
+    // is the only place that could have caught it.
+    assert_eq!(Features::TABS.bits(), 1 << 22);
     assert_eq!(
         Features::all().bits(),
-        0x3f_00ff,
-        "fourteen bits are allocated; a fifteenth means a bit was taken without \
+        0x7f_00ff,
+        "fifteen bits are allocated; a sixteenth means a bit was taken without \
          a golden, or taken out of the range reserved for the turn protocol"
     );
     // The set is exchanged as a transparent u32, so the width is wire too.
     pin(&Features::SCROLLBACK, "40");
-    pin(&Features::all(), "ff81fc01");
+    pin(&Features::all(), "ff81fc03");
+    // No bit is allocated twice. `bitflags` is happy to define two names for
+    // one value, and every other assertion in this test passes when it does.
+    let named = [
+        Features::TRUECOLOR,
+        Features::MOUSE_SGR,
+        Features::KITTY_KBD,
+        Features::SYNC_OUTPUT,
+        Features::EVENTS,
+        Features::PASSTHROUGH,
+        Features::SCROLLBACK,
+        Features::JSON_CODEC,
+        Features::PROVIDER_CHECK,
+        Features::SESSION_PATHS,
+        Features::AGENT_STATE,
+        Features::HARNESS_SPAWN,
+        Features::WORKTREE_ADMIN,
+        Features::RUN_RESTART,
+        Features::TABS,
+    ];
+    let mut union = Features::empty();
+    for f in named {
+        assert!(!union.intersects(f), "{f:?} shares a bit with a feature before it");
+        union |= f;
+    }
+    assert_eq!(union, Features::all(), "a named bit is missing from this list, or all() grew one");
 }
 
 #[test]

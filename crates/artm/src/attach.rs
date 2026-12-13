@@ -52,16 +52,25 @@
 //!   state this loop can be in, and no handler has to remember to close the
 //!   other. The panel itself is laid out from live state every frame and never
 //!   stored. [`crate::views`] explains why an overlay rather than a pane.
+//! - **The session's layout is the daemon's, and a window is never guessed.**
+//!   `s`, `v`, `x`, `o` and `z` are [`ClientMsg::SetLayout`] and nothing else:
+//!   the client holds no layout tree for the session, so it names a window out
+//!   of the last `Attached` (`Attachment::layout_target`) and lets the
+//!   daemon's reply be the truth. Two things do not fit that shape and say so
+//!   instead of pretending: the daemon refuses [`LayoutOp::Swap`], and the pane
+//!   a split makes is only named in the *next* snapshot — which is why a split
+//!   sets a flag and the snapshot moves the cursor, and why `S`/`V` cannot
+//!   start a harness in the pane they would have made.
 //! - **An unimplemented action says so on the status row.** The default keymap
-//!   binds well over a hundred chords and this loop serves a dozen of them. The
-//!   rest report their own name rather than doing nothing, because a key that
-//!   silently does nothing is indistinguishable from a key artm failed to
+//!   binds well over a hundred chords and this loop serves a couple of dozen.
+//!   The rest report their own name rather than doing nothing, because a key
+//!   that silently does nothing is indistinguishable from a key artm failed to
 //!   receive.
 
 use std::time::{Duration, Instant};
 
-use artm_core::{Dir, Error, Pos, Result, RunId, SessionId, Size};
-use artm_proto::{ClientMsg, DaemonMsg, PaneSummary, RunAction, SessionSnapshot};
+use artm_core::{Dir, Error, Pos, Result, RunId, SessionId, Size, WindowId};
+use artm_proto::{ClientMsg, DaemonMsg, LayoutOp, PaneSummary, RunAction, SessionSnapshot};
 use artm_term::{RenderBackend, TermCaps};
 
 use artm_config::Mode;
@@ -425,6 +434,15 @@ pub struct Attachment<D: Duplex> {
     session_name: String,
     /// The pane set from the last `Attached`, which is where a lease comes from.
     panes: Vec<PaneSummary>,
+    /// The window the session itself considers active, from the same snapshot.
+    ///
+    /// Kept because a layout change has to name one and this client must not
+    /// invent it: [`ClientMsg::SetLayout`] carries a [`WindowId`], the daemon
+    /// looks it up before it applies anything, and a window id guessed from a
+    /// pane's summary would be right only for as long as the client's pane set
+    /// happened to be current. `active_window` arrives with every `Attached`,
+    /// which is the only authoritative answer there is.
+    active_window: Option<WindowId>,
     /// The pane the session itself considers focused, from the same snapshot.
     ///
     /// Where the cursor starts when nothing is waiting: attaching to a session
@@ -446,6 +464,27 @@ pub struct Attachment<D: Duplex> {
     /// This is the fallback `run.interrupt` uses when the cursor has moved to a
     /// project and the user plainly means "the agent I was just looking at".
     last_run: Option<RunId>,
+    /// Which pane this client believes the session has zoomed.
+    ///
+    /// A *belief* and not a fact, and the field exists because the wire has no
+    /// way to make it one: `pane.zoom_toggle` is a toggle, [`LayoutOp::Zoom`]
+    /// carries `on`, and no message from the daemon says whether a session is
+    /// zoomed — not `SessionSnapshot`, not `SessionSummary`. So the toggle is
+    /// taken against what this client last asked for. It is cleared whenever
+    /// this client splits or closes a pane, because `Session::split` and
+    /// `close_pane` clear the daemon's zoom too; what it cannot track is a
+    /// *second* client zooming, which leaves this one a toggle out of step
+    /// until it is pressed twice.
+    zoomed: Option<artm_core::PaneId>,
+    /// Whether the next `Attached` should move the cursor onto its focus.
+    ///
+    /// The sequencing problem a split has: the pane it creates is named in the
+    /// *reply*, several messages later, so a client that wanted to show it had
+    /// either to remember that it asked or to leave the user splitting panes
+    /// they never see. `Session::split` focuses the pane it made, so the next
+    /// snapshot's `focus` **is** the new pane, and one bool is enough to adopt
+    /// it. It is deliberately not a pane id: there is none to hold yet.
+    follow_new_pane: bool,
     /// The chord in progress, shown so a half-typed binding is visible.
     pending: String,
     /// Which overlay is open, if any.
@@ -527,7 +566,10 @@ impl<D: Duplex> Attachment<D> {
             session: None,
             session_name: String::new(),
             panes: Vec::new(),
+            active_window: None,
             session_focus: None,
+            zoomed: None,
+            follow_new_pane: false,
             cursor_chosen: false,
             last_run: None,
             pending: String::new(),
@@ -918,11 +960,25 @@ impl<D: Duplex> Attachment<D> {
         self.session_name = snap.summary.name.clone();
         self.spaces.set_current(snap.summary.id);
         self.panes = snap.panes.clone();
+        self.active_window = Some(snap.active_window);
         self.session_focus = Some(snap.focus);
         self.attribute_local_runs();
         let mut tree = std::mem::take(&mut self.tree);
         tree.reconcile(&self.tree_view());
         self.tree = tree;
+        // A split this client asked for: the daemon focuses the pane it made,
+        // so this snapshot's focus is that pane and the cursor follows it.
+        // Marked as the user's choice, because it is — they pressed `s` — and
+        // an agent that starts waiting a second later must not take the screen
+        // off the pane they just made.
+        if std::mem::take(&mut self.follow_new_pane) {
+            self.cursor_chosen = true;
+            match self.roster.entries().find(|e| e.pane == snap.focus).map(|e| e.run) {
+                Some(run) => self.tree.select_agent(run),
+                None => self.tree.select(crate::tree::Node::Terminal(snap.focus)),
+            }
+            self.bench.focus_role(PaneRole::View);
+        }
         self.follow_selection();
         self.needs_paint = true;
     }
@@ -1284,7 +1340,7 @@ impl<D: Duplex> Attachment<D> {
 
     /// One keymap action.
     ///
-    /// The dozen that are served are the ones that need nothing this client
+    /// The ones that are served are the ones that need nothing this client
     /// does not have. Everything else names itself on the status row: see the
     /// module doc for why that beats doing nothing.
     fn action(&mut self, action: &str, count: u32) -> Result<()> {
@@ -1339,6 +1395,23 @@ impl<D: Duplex> Attachment<D> {
                     }
                 }
             }
+            // The session's own layout, which is the daemon's and not this
+            // client's: see [`Self::layout_target`].
+            "pane.split_rows" => self.split(Dir::Down)?,
+            "pane.split_cols" => self.split(Dir::Right)?,
+            "pane.split_rows_agent" | "pane.split_cols_agent" => self.split_agent()?,
+            "pane.close" => self.close_pane()?,
+            "pane.close_others" => self.close_others()?,
+            "pane.zoom_toggle" => self.zoom_toggle()?,
+            "pane.swap_left" | "pane.swap_right" | "pane.swap_up" | "pane.swap_down" => {
+                self.note = "swapping two panes needs a layout-tree operation artm-session does \
+                             not expose; the daemon refuses LayoutOp::Swap"
+                    .to_owned();
+            }
+            // The *cursor*, for the same reason `pane.focus_*` moves this
+            // client's focus rather than the session's: see `move_cursor`.
+            "pane.next" => self.move_cursor(i32::try_from(count.max(1)).unwrap_or(1)),
+            "pane.prev" => self.move_cursor(-i32::try_from(count.max(1)).unwrap_or(1)),
             "agent.focus_next_awaiting" => self.jump_awaiting(false),
             "agent.focus_prev_awaiting" => self.jump_awaiting(true),
             // The cursor, explicitly, for a user who would rather not change
@@ -1355,7 +1428,9 @@ impl<D: Duplex> Attachment<D> {
                 }
             }
             "session.attach_selected" => self.attach_selected()?,
-            "agent.spawn" => self.spawn_harness(None)?,
+            "agent.spawn" => {
+                self.spawn_harness(None)?;
+            }
             "agent.spawn_in_new_worktree" => {
                 self.note = "`artm agent spawn <harness> --branch <branch>` names the branch; \
                              a prompt for one here needs a line editor this client does not have"
@@ -1416,6 +1491,195 @@ impl<D: Duplex> Attachment<D> {
         self.follow_selection();
     }
 
+    /// The window and the pane a layout change applies to.
+    ///
+    /// Two facts and no guesses, which is the stance the lease takes for the
+    /// same reason. The **window** is `SessionSnapshot::active_window`, kept
+    /// by [`Self::adopt`] out of the last `Attached`: `set_layout` looks the id
+    /// up and refuses one it does not hold, and nothing else on the wire says
+    /// which window a session is showing. The **pane** is the one the view is
+    /// on, because that is the pane the user is looking at and the one the
+    /// sidebar's cursor names; the session's own focused pane is the fallback
+    /// for a cursor parked on a project, and the window's first pane is the
+    /// fallback under that.
+    ///
+    /// A candidate survives only if this client's own pane set agrees that it
+    /// is in the active window — splitting a pane of some other window would be
+    /// a layout change nobody is looking at — and the daemon's answer is still
+    /// authoritative, because the pane set here is as old as the last snapshot.
+    ///
+    /// `None` leaves a sentence on the status row rather than sending
+    /// something addressed to nothing, which is what the rest of this loop does
+    /// with a key it cannot serve.
+    fn layout_target(&mut self) -> Option<(WindowId, artm_core::PaneId)> {
+        let Some(window) = self.active_window else {
+            self.note = "this client is not attached to a session".to_owned();
+            return None;
+        };
+        let here = |id: artm_core::PaneId, panes: &[PaneSummary]| {
+            panes.iter().any(|p| p.id == id && p.window == window)
+        };
+        let candidate = self
+            .bench
+            .view_pane()
+            .filter(|id| here(*id, &self.panes))
+            .or_else(|| self.session_focus.filter(|id| here(*id, &self.panes)))
+            .or_else(|| self.panes.iter().find(|p| p.window == window).map(|p| p.id));
+        match candidate {
+            Some(pane) => Some((window, pane)),
+            None => {
+                self.note = format!("window {window} has no pane to act on");
+                None
+            }
+        }
+    }
+
+    /// Split the pane the view is on, and follow the pane that comes back.
+    ///
+    /// `s` divides rows and `v` divides columns, which is the vim spelling and
+    /// the opposite of the word a direction would suggest: the daemon takes an
+    /// edge and turns it into an axis, so "split into rows" is a pane below
+    /// ([`Dir::Down`]) and "split into columns" is a pane to the right.
+    ///
+    /// **A pane whose shell has exited is split like any other**, and that is
+    /// the case this was wanted for. A session whose only shell exited had no
+    /// key at all that produced another one: the daemon still holds the dead
+    /// pane in its layout, so a split off it applies, and `spawn_shell` starts
+    /// a shell in the pane it made. The way out of a dead session is `s`.
+    fn split(&mut self, dir: Dir) -> Result<()> {
+        let Some((window, pane)) = self.layout_target() else { return Ok(()) };
+        // `Session::split` clears the session's zoom, so this client's belief
+        // about it goes the same way: a `z` left over from before the split
+        // would be one press out of step for the rest of the attachment.
+        self.zoomed = None;
+        self.follow_new_pane = true;
+        self.note = format!("splitting pane {pane}");
+        self.client.request(&ClientMsg::SetLayout { window, op: LayoutOp::Split { pane, dir } })
+    }
+
+    /// `S` and `V`: the agent half of a split, which is the half that exists.
+    ///
+    /// The action means *split, then start a harness in the new pane*, and the
+    /// second half cannot be addressed to a pane at all.
+    /// [`ClientMsg::SpawnHarness`] names a **session**, and the daemon
+    /// allocates a pane for the harness itself — there is no message, and no
+    /// `LayoutOp`, that starts a program in a pane that already exists. So
+    /// performing the split first would leave an empty shell beside the agent
+    /// and a layout the user did not ask for, which is worse than not
+    /// splitting.
+    ///
+    /// What is served is therefore the harness, in the pane the daemon makes
+    /// for it, with the status row saying which half did not happen. The
+    /// missing piece is a `pane` on `SpawnHarness` (or a `LayoutOp::Spawn`),
+    /// and until the protocol has one these two chords are `agent.spawn` with
+    /// a footnote.
+    fn split_agent(&mut self) -> Result<()> {
+        if self.spawn_harness(None)? {
+            self.note.push_str(
+                " — in a pane of its own rather than beside this one: nothing on the wire starts \
+                 a harness in an existing pane",
+            );
+        }
+        Ok(())
+    }
+
+    /// Close the pane the view is on.
+    ///
+    /// The session's last pane is refused here rather than at the daemon, for
+    /// the reason `forward_to_pane` refuses a dead pane: `close_pane` answers
+    /// "`Close { .. }` did not apply to this layout", which is true and names
+    /// neither the reason nor the key that does what was meant. The check is
+    /// deliberately the unambiguous one — a session with exactly one pane —
+    /// and every other refusal is still the daemon's, because only it knows
+    /// how many windows there are to move a last pane out of.
+    fn close_pane(&mut self) -> Result<()> {
+        let Some((window, pane)) = self.layout_target() else { return Ok(()) };
+        if self.panes.len() == 1 {
+            self.note = format!(
+                "pane {pane} is this session's only one, and a session with no panes is not a \
+                 thing the daemon will make; Q kills the session"
+            );
+            return Ok(());
+        }
+        self.zoomed = None;
+        self.note = format!("closing pane {pane}");
+        self.client.request(&ClientMsg::SetLayout { window, op: LayoutOp::Close { pane } })
+    }
+
+    /// `o`: close the other panes of this window, one `Close` each.
+    ///
+    /// **A sequence rather than an operation**, because there is no
+    /// `LayoutOp::CloseOthers` and inventing one would be protocol work for a
+    /// keystroke. What the sequence costs is written down rather than
+    /// discovered: it is not atomic, the daemon applies and rebuilds per op —
+    /// so this is one `Attached` and one snapshot set per pane closed — and a
+    /// refusal part way through leaves the panes before it closed. For the
+    /// handful of panes a window holds that is affordable; for a window of
+    /// forty it would not be.
+    ///
+    /// **A pane with a run in it is left alone**, which is the one piece of
+    /// policy here. Closing a pane kills its child, `o` is one keystroke next
+    /// to `x` on the home row, and this client has no confirmation prompt to
+    /// put in front of it — so an `o` that killed three agents mid-turn would
+    /// be unrecoverable in a way that losing three idle shells is not. The row
+    /// says how many were spared and names the key that does end one, because
+    /// a key that quietly did less than it said would be the worse failure.
+    fn close_others(&mut self) -> Result<()> {
+        let Some((window, keep)) = self.layout_target() else { return Ok(()) };
+        let others = || self.panes.iter().filter(|p| p.window == window && p.id != keep);
+        let doomed: Vec<artm_core::PaneId> =
+            others().filter(|p| p.run.is_none()).map(|p| p.id).collect();
+        let spared = others().filter(|p| p.run.is_some()).count();
+        if doomed.is_empty() {
+            self.note = if spared == 0 {
+                format!("pane {keep} is the only pane in this window")
+            } else {
+                format!(
+                    "the other {spared} pane(s) in this window have agents in them and were left \
+                     alone; <leader> K kills a run"
+                )
+            };
+            return Ok(());
+        }
+        self.zoomed = None;
+        for pane in &doomed {
+            self.client
+                .request(&ClientMsg::SetLayout { window, op: LayoutOp::Close { pane: *pane } })?;
+        }
+        self.note = match spared {
+            0 => format!("closing {} pane(s)", doomed.len()),
+            n => format!(
+                "closing {} pane(s); {n} with agents in them were left alone (<leader> K kills a \
+                 run)",
+                doomed.len()
+            ),
+        };
+        Ok(())
+    }
+
+    /// `z`: zoom the view's pane, or un-zoom it.
+    ///
+    /// The toggle is taken against [`Self::zoomed`], which is a belief for want
+    /// of anything on the wire that carries the fact.
+    ///
+    /// What it changes is the **daemon's** geometry and not this client's: the
+    /// client draws one mirrored pane whatever the session's layout is, so the
+    /// visible effect here is the zoomed pane's grid growing to the session's
+    /// whole area — which is exactly what makes the pane worth reading in
+    /// another client, or in this one after the sidebar's own split lands. The
+    /// note says so rather than letting a key look like it did nothing.
+    fn zoom_toggle(&mut self) -> Result<()> {
+        let Some((window, pane)) = self.layout_target() else { return Ok(()) };
+        let on = self.zoomed != Some(pane);
+        self.zoomed = if on { Some(pane) } else { None };
+        self.note = if on {
+            format!("pane {pane} fills the session; this client shows one pane either way")
+        } else {
+            format!("pane {pane} is no longer zoomed")
+        };
+        self.client.request(&ClientMsg::SetLayout { window, op: LayoutOp::Zoom { pane, on } })
+    }
+
     /// Attach to the project the cursor is in.
     ///
     /// The deliberate half of selection. Moving the cursor across projects is
@@ -1447,14 +1711,19 @@ impl<D: Duplex> Attachment<D> {
     /// nothing to ask, and with several, naming one needs a picker this client
     /// does not draw yet. `artm agent spawn <name>` is the way in meanwhile,
     /// and the note says so rather than leaving the key dead.
-    fn spawn_harness(&mut self, harness: Option<String>) -> Result<()> {
+    ///
+    /// `Ok(true)` when the request went out, which is what
+    /// [`Self::split_agent`] needs to know before adding its footnote to the
+    /// note: appending "in a pane of its own" to a refusal would describe a
+    /// pane nobody made.
+    fn spawn_harness(&mut self, harness: Option<String>) -> Result<bool> {
         let Some(session) = self.session else {
             self.note = "this client is not attached to a session".to_owned();
-            return Ok(());
+            return Ok(false);
         };
         if !self.agreed(artm_proto::Features::HARNESS_SPAWN) {
             self.note = "this daemon does not serve harness spawning".to_owned();
-            return Ok(());
+            return Ok(false);
         }
         let name = match harness.or_else(|| self.harnesses.first().cloned()) {
             Some(name) if self.harnesses.len() <= 1 => name,
@@ -1465,12 +1734,12 @@ impl<D: Duplex> Attachment<D> {
                     self.harnesses.len(),
                     self.harnesses.join(", ")
                 );
-                return Ok(());
+                return Ok(false);
             }
             None => {
                 self.note =
                     "no harness is configured; see `[[harness]]` in artm-config's SPEC".to_owned();
-                return Ok(());
+                return Ok(false);
             }
         };
         self.note = format!("starting {name}");
@@ -1479,7 +1748,8 @@ impl<D: Duplex> Attachment<D> {
             harness: name,
             label: None,
             branch: None,
-        })
+        })?;
+        Ok(true)
     }
 
     /// Send a run control for the selected run.
@@ -3707,5 +3977,236 @@ mod tests {
         assert!(a.panel().is_some(), "the smallest layout artm draws still explains itself");
         a.screen = Size::new(20, 6);
         assert!(a.panel().is_none(), "below the layout's own minimum there is nothing to draw on");
+    }
+
+    // -------------------------------------------- the session's own layout
+
+    /// A split has to name a window, and the only authoritative answer is the
+    /// one the snapshot carried. If `adopt` stops keeping `active_window` this
+    /// goes back to being a guess, and the daemon answers a guess with
+    /// `no window …` rather than with a pane.
+    #[test]
+    fn a_split_asks_the_daemon_for_one_and_names_the_window() {
+        let (mut a, mut peer, _g) = plain_shell();
+        let _ = peer.received();
+        // Two taps of `<C-Space>` are the sticky switch to normal mode, where
+        // `s` is `pane.split_rows`; one tap would open a leader chord instead.
+        let (_exit, _b) = drive(&mut a, &[b"\x00\x00", b"s"]);
+        let sent = peer.received().expect("decode");
+        let op = sent
+            .iter()
+            .find_map(|m| match m {
+                ClientMsg::SetLayout { window, op } => Some((*window, *op)),
+                _ => None,
+            })
+            .expect("a split must reach the daemon");
+        assert_eq!(op.0, WindowId::from_parts(0, 1), "the window the snapshot named");
+        assert_eq!(op.1, LayoutOp::Split { pane: pane_id(0), dir: Dir::Down });
+    }
+
+    /// `s` and `v` are the vim spellings and name an *axis*, which is the
+    /// opposite of the direction word: "split into columns" is a pane to the
+    /// right. Swap the two and every `v` puts the pane where `s` should have.
+    #[test]
+    fn splitting_columns_asks_for_a_pane_to_the_right_rather_than_below() {
+        let (mut a, mut peer, _g) = plain_shell();
+        let _ = peer.received();
+        let (_exit, _b) = drive(&mut a, &[b"\x00\x00", b"v"]);
+        let sent = peer.received().expect("decode");
+        assert!(
+            sent.iter().any(|m| matches!(
+                m,
+                ClientMsg::SetLayout { op: LayoutOp::Split { dir: Dir::Right, .. }, .. }
+            )),
+            "v divides columns: {sent:?}"
+        );
+    }
+
+    /// The sequencing a split has no way around: the pane it made is named in
+    /// the *next* snapshot. Without this the user splits a pane and the screen
+    /// goes on showing the one they split, which looks like a key that failed.
+    #[test]
+    fn a_split_shows_the_pane_the_daemon_made_once_the_snapshot_names_it() {
+        let (mut a, mut peer, _g) = plain_shell();
+        let _ = peer.received();
+        let mut backend = NullBackend::new(SCREEN);
+        let mut driver = Scripted::new(&[b"\x00\x00", b"s"]);
+        let _ = a.step(&mut driver, &mut backend).expect("step");
+        let _ = a.step(&mut driver, &mut backend).expect("step");
+        assert_eq!(a.workbench().view_pane(), Some(pane_id(0)), "still the pane that was split");
+
+        let mut snap = snapshot(vec![pane(0, None), pane(1, None)]);
+        snap.focus = pane_id(1);
+        peer.say(&DaemonMsg::Attached { session: Box::new(snap), epoch: 2 }).expect("say");
+        let mut wire = Scripted::wire_only();
+        let _ = a.step(&mut wire, &mut backend).expect("step");
+        assert_eq!(
+            a.workbench().view_pane(),
+            Some(pane_id(1)),
+            "the pane the split made is the one to look at"
+        );
+    }
+
+    /// The motivating case. A session whose only shell exited had no key at
+    /// all that produced another one: typing is refused, and every layout
+    /// action reported itself. `s` is the way out, and it works because the
+    /// daemon's layout still holds the dead pane.
+    #[test]
+    fn a_split_is_the_way_out_of_a_session_whose_only_shell_exited() {
+        let g = grid_with("the shell was here", Size::new(60, 39));
+        let (mut a, mut peer) = attached(vec![pane(0, None)], &[(pane_id(0), &g)]);
+        peer.say(&DaemonMsg::PaneExit { pane: pane_id(0), code: Some(0), signal: None })
+            .expect("the daemon reports a pane that exited");
+        let _ = peer.received();
+        let (_exit, _b) = drive(&mut a, &[b"\x00\x00", b"s"]);
+        let sent = peer.received().expect("decode");
+        assert!(
+            sent.iter().any(|m| matches!(
+                m,
+                ClientMsg::SetLayout { op: LayoutOp::Split { pane, .. }, .. }
+                    if *pane == pane_id(0)
+            )),
+            "a dead pane is still a pane the daemon can split: {sent:?}"
+        );
+    }
+
+    /// `close_pane` refuses the last pane of the last window with "`Close { ..
+    /// }` did not apply to this layout", which names neither the reason nor the
+    /// key that does what was meant. The client knows the same fact.
+    #[test]
+    fn closing_a_sessions_only_pane_is_refused_here_and_names_the_key_that_kills_it() {
+        let (mut a, mut peer, _g) = plain_shell();
+        let _ = peer.received();
+        let (_exit, _b) = drive(&mut a, &[b"\x00\x00", b"x"]);
+        let sent = peer.received().expect("decode");
+        assert!(
+            !sent.iter().any(|m| matches!(m, ClientMsg::SetLayout { .. })),
+            "nothing is sent for a close the daemon is certain to refuse: {sent:?}"
+        );
+        let status = a.status_line();
+        assert!(status.contains("only one"), "the reason must be named: {status}");
+        assert!(status.contains("Q kills the session"), "and the way out: {status}");
+    }
+
+    /// With more than one pane the close is the daemon's to apply, and it is
+    /// the pane the user is looking at that goes.
+    #[test]
+    fn closing_a_pane_of_several_names_the_one_in_the_view() {
+        let g = grid_with("shell", Size::new(60, 39));
+        let (mut a, mut peer) = attached(vec![pane(0, None), pane(1, None)], &[(pane_id(0), &g)]);
+        let _ = peer.received();
+        let (_exit, _b) = drive(&mut a, &[b"\x00\x00", b"x"]);
+        let sent = peer.received().expect("decode");
+        assert!(
+            sent.iter().any(|m| matches!(
+                m,
+                ClientMsg::SetLayout { op: LayoutOp::Close { pane }, .. } if *pane == pane_id(0)
+            )),
+            "the pane in view is the one closed: {sent:?}"
+        );
+    }
+
+    /// `o` is a sequence because there is no `LayoutOp::CloseOthers`, and it
+    /// spares a pane with a run in it because one keystroke next to `x` must
+    /// not kill three agents with no prompt in front of it.
+    #[test]
+    fn close_others_is_one_close_per_pane_and_leaves_the_agents_alone() {
+        let run = artm_core::RunId::from_parts(3, 1);
+        let g = grid_with("shell", Size::new(60, 39));
+        let (mut a, mut peer) = attached(
+            vec![pane(0, None), pane(1, None), pane(2, Some(run)), pane(3, None)],
+            &[(pane_id(0), &g)],
+        );
+        let _ = peer.received();
+        let (_exit, _b) = drive(&mut a, &[b"\x00\x00", b"o"]);
+        let sent = peer.received().expect("decode");
+        let closed: Vec<PaneId> = sent
+            .iter()
+            .filter_map(|m| match m {
+                ClientMsg::SetLayout { op: LayoutOp::Close { pane }, .. } => Some(*pane),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(closed, vec![pane_id(1), pane_id(3)], "the agent's pane and the view's stay");
+        let status = a.status_line();
+        assert!(status.contains("left alone"), "the row must say what it spared: {status}");
+    }
+
+    /// Nothing on the wire says whether a session is zoomed, so the toggle is
+    /// taken against what this client last asked for. If that belief stops
+    /// being kept, `z` sends `on: true` for ever and never un-zooms.
+    #[test]
+    fn zoom_toggles_against_what_this_client_last_asked_for() {
+        let (mut a, mut peer, _g) = plain_shell();
+        let _ = peer.received();
+        let (_exit, _b) = drive(&mut a, &[b"\x00\x00", b"z", b"z"]);
+        let sent = peer.received().expect("decode");
+        let zooms: Vec<bool> = sent
+            .iter()
+            .filter_map(|m| match m {
+                ClientMsg::SetLayout { op: LayoutOp::Zoom { on, .. }, .. } => Some(*on),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(zooms, vec![true, false], "on, then off: {sent:?}");
+    }
+
+    /// `artmd::Daemon::set_layout` refuses `Swap` outright. Sending it anyway
+    /// would trade a sentence the client can write for a round trip that ends
+    /// in a sentence about a protocol the user did not ask about.
+    #[test]
+    fn swapping_panes_names_the_operation_the_daemon_does_not_serve() {
+        let (mut a, mut peer, _g) = plain_shell();
+        let _ = peer.received();
+        let (_exit, _b) = drive(&mut a, &[b"\x00\x00", b"H"]);
+        let sent = peer.received().expect("decode");
+        assert!(
+            !sent.iter().any(|m| matches!(m, ClientMsg::SetLayout { .. })),
+            "nothing is sent for an operation that is refused: {sent:?}"
+        );
+        let status = a.status_line();
+        assert!(status.contains("Swap"), "the operation must be named: {status}");
+    }
+
+    /// `S` cannot do what it says: `SpawnHarness` names a session and the
+    /// daemon allocates the pane. It does the half that exists and says which
+    /// half did not happen — a split performed first would leave an empty
+    /// shell beside the agent.
+    #[test]
+    fn the_agent_split_starts_a_harness_and_says_which_half_is_missing() {
+        let (mut a, mut peer, _g) = plain_shell();
+        a.harnesses = vec!["claude".to_owned()];
+        let _ = peer.received();
+        let (_exit, _b) = drive(&mut a, &[b"\x00\x00", b"S"]);
+        let sent = peer.received().expect("decode");
+        assert!(
+            sent.iter().any(|m| matches!(m, ClientMsg::SpawnHarness { .. })),
+            "the agent half is served: {sent:?}"
+        );
+        assert!(
+            !sent.iter().any(|m| matches!(m, ClientMsg::SetLayout { .. })),
+            "and the split half is not performed blind: {sent:?}"
+        );
+        let status = a.status_line();
+        assert!(status.contains("pane of its own"), "the row must say so: {status}");
+    }
+
+    /// `w` and `W` move the sidebar's cursor, for the same reason
+    /// `pane.focus_*` moves this client's focus: the client draws one pane at a
+    /// time and the cursor is what chooses it. A `LayoutOp::Focus` here would
+    /// move a focus nothing on this screen follows.
+    #[test]
+    fn pane_next_moves_the_cursor_rather_than_the_sessions_focus() {
+        let g = grid_with("shell", Size::new(60, 39));
+        let (mut a, mut peer) = attached(vec![pane(0, None), pane(1, None)], &[(pane_id(0), &g)]);
+        let _ = peer.received();
+        let before = a.workbench().view_pane();
+        let (_exit, _b) = drive(&mut a, &[b"\x00\x00", b"w"]);
+        let sent = peer.received().expect("decode");
+        assert!(
+            !sent.iter().any(|m| matches!(m, ClientMsg::SetLayout { .. })),
+            "the session's own focus is not this client's to move: {sent:?}"
+        );
+        assert_ne!(a.workbench().view_pane(), before, "but the cursor moved");
     }
 }

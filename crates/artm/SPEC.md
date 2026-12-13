@@ -159,6 +159,94 @@ The requirements, in order of what breaks if they are dropped:
     agent the daemon drove into a pane with no pty, and that kind of agent no
     longer exists.
 
+## The session's layout
+
+The two panes above are the **client's** workbench. The panes they draw from
+are the **session's**, and that layout belongs to the daemon: there is no
+layout tree for a session anywhere in this crate, and every change to one is a
+`ClientMsg::SetLayout { window, op }` whose reply is the truth. The keymap has
+bound twelve chords to it since the first commit (`s` `v` `S` `V` `x` `o` `z`
+`H` `J` `K` `L` `w` `W`), and the requirements are what they now do:
+
+1. **A layout change names a window, and the window is never guessed.** It is
+   `SessionSnapshot::active_window`, kept out of the last `Attached` — the
+   daemon looks the id up and refuses one it does not hold, and nothing else on
+   the wire says which window a session is showing. The **pane** is the one the
+   view is on, because that is the pane the user is looking at; the session's
+   own focused pane is the fallback for a cursor parked on a project, and the
+   active window's first pane is the fallback under that. A candidate survives
+   only if the client's own pane set agrees it is in the active window.
+2. **`s` and `v` split, and `s` works in a session whose only shell exited.**
+   That case is why this section exists: a user whose shell died could not type
+   (the pane has no child), could not split, and had no key at all that
+   produced another shell — the only way on was to kill the session from another
+   terminal. The daemon's layout still holds a dead pane, so a split off it
+   applies and `spawn_shell` starts a shell in the pane it makes. `s` divides
+   rows (a pane below, `Dir::Down`) and `v` divides columns (a pane to the
+   right), which is the vim spelling and the opposite of what the direction word
+   suggests.
+3. **A split shows the pane it made, one snapshot later.** The new pane's id
+   exists only in the daemon until the next `Attached`, and `Session::split`
+   focuses it — so the client remembers that it asked and the next snapshot's
+   focus moves the sidebar's cursor. The cursor then counts as the *user's*
+   (requirement 3 of [the panes](#the-panes)): they pressed `s`, and an agent
+   that starts waiting a second later must not take the screen off the pane they
+   just made.
+4. **`x` closes the pane in view, and refuses the session's only one by name.**
+   The daemon's own refusal — "`Close { .. }` did not apply to this layout" —
+   names neither the reason nor the way out, so the unambiguous case (a session
+   with exactly one pane) is answered here, naming `Q`. Every other refusal is
+   still the daemon's, because only it knows how many windows there are to move
+   a last pane out of.
+5. **`o` is a sequence of `Close` ops, and it spares a pane with a run in it.**
+   There is no `LayoutOp::CloseOthers` and inventing one would be protocol work
+   for a keystroke, so `o` sends one `Close` per pane. What that costs is
+   written down rather than discovered: it is not atomic, the daemon applies and
+   rebuilds per op (one `Attached` and one snapshot set per pane closed), and a
+   refusal part way through leaves the panes before it closed. Panes with a run
+   in them are **left alone**, because closing a pane kills its child, `o` sits
+   next to `x` on the home row, and this client has no confirmation prompt to
+   put in front of it; the status row says how many were spared and names
+   `<leader> K`.
+6. **`z` is a toggle against what this client last asked for.** No message
+   carries a session's zoom — not `SessionSnapshot`, not `SessionSummary` — and
+   `LayoutOp::Zoom` carries `on`, so the toggle is taken against a belief. It is
+   cleared whenever this client splits or closes a pane, because the daemon
+   clears its own zoom there too. What it cannot track is a second client
+   zooming, which leaves this one a press out of step. Zoom changes the
+   *daemon's* geometry; this client draws one mirrored pane either way, and the
+   status row says so rather than letting the key look dead.
+7. **`w` and `W` move the sidebar's cursor, not the session's focus.** The same
+   choice `pane.focus_*` makes, for the same reason: this client draws one pane
+   at a time and the cursor is what chooses it, so a `LayoutOp::Focus` here
+   would move a focus nothing on this screen follows. One cursor, one answer
+   (requirement 2 of [the panes](#the-panes)) — and the pane a layout op applies
+   to is the cursor's, so the two cannot disagree.
+8. **`H`/`J`/`K`/`L` say what is missing rather than asking for it.**
+   `artmd::Daemon::set_layout` refuses `LayoutOp::Swap`, `Resize` and
+   `Equalize` outright: artm-session exposes no way to exchange two panes in a
+   layout tree. The client would also have to name the second pane, which means
+   neighbour-finding arithmetic over the snapshot's rects — written for a
+   request certain to be refused. So the row names the operation instead, and
+   the day artm-session grows it this is a two-line change.
+9. **`S` and `V` do the half of "split, then start an agent in it" that
+   exists.** `ClientMsg::SpawnHarness` names a *session* and the daemon
+   allocates the pane itself; nothing on the wire starts a program in a pane
+   that already exists. Splitting first would leave an empty shell beside the
+   agent and a layout nobody asked for, so these two chords are `agent.spawn`
+   with a footnote on the status row. The missing piece is a `pane` field on
+   `SpawnHarness`, or a `LayoutOp` that spawns.
+10. **`r` enters `mode.pane_resize` and that mode stays empty on purpose.** The
+    `pane.resize_*` actions this client serves move the *sidebar's* boundary —
+    the daemon refuses `LayoutOp::Resize` — and that boundary has one degree of
+    freedom, which `<C-w>` plus a direction already covers from normal mode. A
+    whole mode is worth its keys when there are several panes and two axes to
+    move between them; for one divider it would be a second way to do one thing,
+    and a sticky one. The mode is not silent about it: entering it says what it
+    is and names the key that undoes it, like every other mode this client has
+    nothing behind. When `LayoutOp::Resize` is served, this mode is where it
+    goes.
+
 ## ADR-0037 — one sidebar tree, and the centre is not a shell
 
 **Status: accepted.** Supersedes the four-pane layout this section used to

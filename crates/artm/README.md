@@ -24,7 +24,7 @@ own echo arrives as a delta and is composed onto the screen.
 | `spaces` | The sessions this daemon holds, from one listing and the session events after it, with the pane count a listing carries | Complete |
 | `tree` | The sidebar: projects, their agents, the attached project's terminals, and how many shells are in the projects you are not in | Complete |
 | `dash` | `artm dash`: the event stream folded into a roster and printed as lines | Complete |
-| `attach` | The loop: one poll over the terminal and the socket, and what each wake means | Complete; sixteen of the keymap's actions served |
+| `attach` | The loop: one poll over the terminal and the socket, and what each wake means | Complete; the session's layout, the run controls, the views and the panel among the actions served |
 | `help` | The which-key panel `<leader> ?` draws: the keymap's own bindings, laid out as a box | Complete |
 | `views` | The event log `<leader> e` draws and the dashboard `<leader> d` draws, as boxes over the panes | Complete |
 | `select` | A selection in the view: anchor, head, phase, the rects to highlight and the text under them | Complete |
@@ -35,9 +35,10 @@ own echo arrives as a delta and is composed onto the screen.
 ## What is missing
 
 **Most of the keymap.** `DEFAULT_BINDINGS` is 120-odd chords and
-[`attach`](src/attach.rs) serves sixteen of them: the mode switches and the
+[`attach`](src/attach.rs) serves two dozen of them: the mode switches and the
 one-shot prefix (which [`keys`](src/keys.rs) handles on its own),
-`h`/`j`/`k`/`l` focus, `=` and `<C-w>`-flavoured resize, `d` detach, `Q`
+`h`/`j`/`k`/`l` focus, `w`/`W` to move the cursor, `=` and `<C-w>`-flavoured
+resize, `s`/`v` split, `x` close, `o` close-others, `z` zoom, `d` detach, `Q`
 session kill, `<leader> n`/`<leader> N` to jump to whatever is waiting,
 `<leader> i`/`<leader> K` to interrupt or kill the selected run, `<leader> ?`
 which draws the keys themselves (see [`help`](src/help.rs)), `<leader> e` and
@@ -57,6 +58,20 @@ its directory on the *daemon's* host and no message carries a line of it, so
 serving it means either reading a path the client may not share a filesystem
 with — artm is routinely attached over ssh — or inventing a wire format here.
 [SPEC.md](SPEC.md#artms-own-views) names the message that is missing.
+
+**Three of the layout chords, and the mode behind `r`.** The session's layout
+is the daemon's and [`attach`](src/attach.rs) now drives it (see
+[SPEC.md](SPEC.md#the-sessions-layout)), but three of the twelve bound chords
+cannot do what they say and report what is missing instead.
+`H`/`J`/`K`/`L` would be `LayoutOp::Swap`, which `artmd::Daemon::set_layout`
+refuses along with `Resize` and `Equalize`: artm-session exposes no way to
+exchange two panes in a layout tree. `S`/`V` mean *split, then start an agent in
+the new pane*, and `ClientMsg::SpawnHarness` names a session rather than a pane
+— the daemon allocates one itself — so they start the agent, in a pane of its
+own, and say which half did not happen. `r` enters `mode.pane_resize` and that
+mode is deliberately empty: the only divider this client can move is the
+sidebar's, `<C-w>` plus a direction already moves it from normal mode, and the
+daemon-side resize the mode is shaped for is the one it refuses.
 
 **A resize is noticed on a tick, not on a signal.** `SIGWINCH` is the obvious
 mechanism and `rustix`'s `sigaction` is `unsafe`, which this workspace forbids
@@ -121,6 +136,9 @@ name and a place to go, and the ones worth having next are the pickers and copy
 mode — the second of which is blocked on scrollback rather than on this crate.
 `view.transcript` is the one that is blocked on the *protocol*, and
 [SPEC.md](SPEC.md#artms-own-views) says exactly which message would unblock it.
+The three layout chords that report themselves are blocked on the daemon
+instead: `LayoutOp::Swap` and a `SpawnHarness` that can name a pane would turn
+`H`/`J`/`K`/`L` and `S`/`V` into a few lines each here.
 
 The seam that would simplify this crate **now exists and is only half used**:
 `Compositor::patch` writes a caller's own cells into a rect and

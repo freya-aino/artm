@@ -3,7 +3,7 @@
 The artm client: the CLI, the client half of the wire protocol, and the
 terminal workbench.
 
-**Current state: every verb served, including `attach`.** Seventeen modules,
+**Current state: every verb served, including `attach`.** Eighteen modules,
 **339 tests, all passing** — 331 unit tests and eight source-scanning safety
 tests — observed on 2026-12-13 in a run of `scripts/test.sh`. The daemon verbs
 are additionally driven against the real `artmd` over a real socket by
@@ -30,6 +30,7 @@ own echo arrives as a delta and is composed onto the screen.
 | `prompt` | The line editor: a caption, one editable line, `<CR>` and `<Esc>` | Complete |
 | `picker` | The list picker: rows, a cursor, `<CR>` takes one | Complete for the two lists the client holds |
 | `select` | A selection in the view: anchor, head, phase, the rects to highlight and the text under them | Complete |
+| `copy` | Copy mode's cursor as an absolute line, its motions, the three visual shapes and a search that walks the history a window at a time | Complete; `g p`/`g n`/`g o` are refusals by design |
 | `cli::render_provider` | `artm provider check`, which the daemon answers | Complete |
 | `out` | A duplicate of fd 1, so nothing here calls `println!` | Complete |
 | `main.rs` | The binary. The only place the real terminal is claimed, and the only place a process is spawned | Complete |
@@ -46,16 +47,13 @@ session kill, `<leader> n`/`<leader> N` to jump to whatever is waiting,
 to restart it — same pane, same harness, same label — `<leader> ?`
 which draws the keys themselves (see [`help`](src/help.rs)), `<leader> e` and
 `<leader> d` which draw the event log and the dashboard (see
-[`views`](src/views.rs)), and copy mode's `y` (`copy.yank`), which copies
-whatever the mouse selected. Each leader chord is reachable from insert mode as
-`<C-Space> <key>`. Everything else — copy mode and its motions, tabs, two of the
-four pickers, splits and the transcript view — names itself on the status row
-rather than doing nothing, because a key that silently does nothing is
-indistinguishable from a key artm never received. Copy mode's *scroll*
-bindings — `<C-u>`, `<C-d>`, `g g`, `G` — are served as of 2026-12-13, now that
-there is [a path for the rows](../../README.md#what-is-missing); its cursor and
-its motions are not, and the scroll bindings move what the pane shows rather
-than pretending to be them.
+[`views`](src/views.rs)), and the whole of copy mode — its cursor, every
+motion, the three visual modes, `y`, `Y`, and `/`, `?`, `n`, `N` (see
+[`copy`](src/copy.rs)). Each leader chord is reachable from insert mode as
+`<C-Space> <key>`. Everything else — tabs, two of the four pickers and the
+transcript view — names itself on the status row rather than doing nothing,
+because a key that silently does nothing is indistinguishable from a key artm
+never received.
 
 **The transcript view, and it is a protocol gap rather than a client one.**
 `<leader> t` still names itself. A run's transcript is `conversation.jsonl` in
@@ -119,31 +117,55 @@ what the protocol says today, and it is the one place where attaching to a
 *run's* pane is read-only. It becomes a decoding problem the day
 `DaemonMsg` carries the holder; see [`workbench`](src/workbench.rs).
 
-**Copy mode proper.** Selecting with the mouse is built: under
-`ui.mouse = "artm"` a drag in the shell pane highlights what it covers,
-releasing puts the text on the clipboard with an OSC 52, and `copy.yank` copies
-the same selection from the keyboard. [`select`](src/select.rs) is the model,
-`Compositor::restyle` is the highlight — the seam this file used to name as the
-blocker, now in artm-term — and `clipboard::Copied` is why the status row says
-what artm *sent* rather than claiming the clipboard was set: nothing replies to
-an OSC 52. A selection is dropped when the pane's content moves under it or the
-terminal is resized, because a selection is still anchored to screen cells and
-not to lines of the transcript; what was already copied stays copied.
+**Selecting, with either hand.** Under `ui.mouse = "artm"` a drag in the shell
+pane highlights what it covers and releasing puts the text on the clipboard
+with an OSC 52. [`select`](src/select.rs) is that model,
+`Compositor::restyle` is the highlight, and `clipboard::Copied` is why the
+status row says what artm *sent* rather than claiming the clipboard was set:
+nothing replies to an OSC 52. A mouse selection is dropped when the pane's
+content moves under it or the terminal is resized, because its ends are screen
+cells; what was already copied stays copied.
 
-What is still missing is a *keyboard* way to make a selection: copy mode's
-cursor, its motions, its visual modes, and search. The gap that used to block
-them is closed — a client can now hold and draw a window of a pane's history —
-so what is left is the cursor and the motions themselves, over a view that can
-already move.
+**Copy mode is built.** `[` enters it and the cursor is placed where the shell
+left one; `h`/`j`/`k`/`l`, `w`/`b`/`e`, `0`/`^`/`$`, `g g`, `G`, `<C-u>` and
+`<C-d>` move it; `v`, `V` and `<C-v>` anchor a selection the motions extend;
+`y` copies it, `Y` copies the cursor's line, and `q`/`<Esc>` leaves. The cursor
+is an **absolute line** rather than a row index — [`mirror`](src/mirror.rs)
+counts the rows that leave the live viewport and `copy::Window` is the one
+place the two frames are translated — so it stays on its text while the pane
+prints underneath it, and a cursor that falls below the served window is
+reported as having fallen off the history rather than quietly moved. A keyboard
+selection and a mouse selection cannot both be live: one field holds whichever
+gesture was last made.
 
-**Scrolling back is served, and what it holds is one window.** `[` enters copy
-mode, `<C-u>` and `<C-d>` move half a page, `g g` and `G` go to the ends of the
-retained history, and `q` or `<Esc>` returns to the live viewport. The client
-keeps **no** scrollback of its own: the daemon holds it and serves a bounded
-window per request, so the mirror holds exactly one snapshot's worth of rows
-per scrolled pane and the live grid goes on taking deltas underneath. The
-status row says how far back the view is, because a screen showing the past has
-to say so.
+Character-wise and line-wise selections are lowered into pane rows and handed
+to [`select`](src/select.rs), which already gets a run of text right; a **block**
+is the one shape that type declines, so [`copy`](src/copy.rs) implements it —
+one rect, and a column of fragments.
+
+**Search is whole.** `/` and `?` open [`prompt`](src/prompt.rs) — the one line
+editor in this client — carrying the direction as the prompt's `Intent`, and
+`<CR>` hands the line to `copy::Scan`, which walks the history a bounded window
+at a time; `n`/`N` repeat it and `<Esc>` abandons without searching. The two
+halves were built on either side of a seam, `Attachment::submit_search`, and
+joined without either learning anything about the other: the prompt knows what a
+line is and nothing about rows, the scan knows what a match is and nothing about
+keys.
+
+**Two copy-mode bindings are refusals, on purpose.** `g p`/`g n` would be
+previous and next shell prompt: artm-shell marks prompts with nonce-signed
+OSC 133, but artm-grid counts OSC 133 as unhandled and no snapshot carries a
+per-row mark, so a client's rows say nothing about which of them is a prompt —
+and matching `$` against the rendered screen is the screen-scraping ADR-0030
+removed. `g o` would open what is under the cursor: this client starts no
+processes, and nothing says what is under the cursor either, since OSC 8
+hyperlinks are not retained. Both keys say what it would take.
+
+**Scrolling back holds one window.** The client keeps **no** scrollback of its
+own: the daemon holds it and serves a bounded window per request, so the mirror
+holds exactly one snapshot's worth of rows per scrolled pane and the live grid
+goes on taking deltas underneath. The status row says how far back the view is,
+because a screen showing the past has to say so.
 
 **No worktree, no hooks, no `Passthrough` rendering.** `--passthrough`
 is forwarded to the daemon and negotiated, and the `Passthrough` messages that
@@ -172,12 +194,10 @@ deliberately.
 ## Where to start
 
 The keymap, in `attach::Attachment::action`. Every unserved action already has a
-name and a place to go, and the one worth having next is copy mode's cursor —
-which is now a job in this crate rather than a gap below it, since
-`mirror::ScrollView` holds the rows a cursor would move over. The two primitives
-the keymap kept asking for are built, so a key that wants a line of text or a
-list is a few lines in `action` rather than a module: `tab.*` is the obvious
-next user of the prompt, and a harness picker the obvious next user of the list.
+name and a place to go. The two primitives the keymap kept asking for are
+built, so a key that wants a line of text or a list is a few lines in `action`
+rather than a module: `tab.*` is the obvious next user of the prompt, and a
+harness picker the obvious next user of the list.
 `view.transcript` is the one that is blocked on the *protocol*, and
 [SPEC.md](SPEC.md#artms-own-views) says exactly which message would unblock it.
 `S`/`V` are what is left of the layout chords, and they are blocked below this

@@ -502,6 +502,15 @@ Requirements on the keymap itself:
   a way out. The client keeps a floor under all of this —
   [`artm/SPEC.md`](../artm/SPEC.md#the-keys-on-screen) — because a config can
   always unbind what a default provides.
+- **A mode that selects must bind the motions that extend a selection.** The
+  same swallowing rule is why: `v`, `V` and `<C-v>` were bound from the first
+  commit and the three modes they enter bound nothing but their own way out, so
+  a selection could be started and then not extended — `v` then `w` was a key
+  that vanished. The three visual modes now carry copy mode's motion set, `y`
+  and the search keys, listed per mode rather than inherited, because a keymap
+  with inheritance is one where `artm keys list` stops being the answer to what
+  a mode does. `motions_are_bound_in_every_mode_that_selects` holds the three
+  lists in step with copy mode's.
 - Actions are validated against a **namespace list**; an unknown action in a
   user binding fails the load. Every default action must be in a known
   namespace.

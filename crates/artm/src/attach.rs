@@ -91,6 +91,7 @@ use artm_term::{RenderBackend, TermCaps};
 use artm_config::Mode;
 
 use crate::client::Client;
+use crate::copy::{self, Motion, Shape, Toward, Visual};
 use crate::keys::{Dispatch, InputRouter};
 use crate::mirror::Mirror;
 use crate::paint::Painter;
@@ -197,6 +198,28 @@ impl Overlay {
     pub const fn captures(&self) -> bool {
         matches!(self, Self::Prompt { .. } | Self::Picker(_))
     }
+}
+
+/// What is selected in the view, and which hand made it.
+///
+/// **One field, because a keyboard selection and a mouse selection must never
+/// both be live.** They disagree by construction — the mouse's ends are screen
+/// cells in the pane and the keyboard's are absolute lines of the transcript,
+/// so two live selections would highlight one region and yank another — and the
+/// cheapest way to keep that from happening is to make it unrepresentable. The
+/// *last gesture wins*: pressing `v` replaces whatever the mouse had marked and
+/// a mouse press replaces whatever the keyboard had, each by assigning this
+/// field. That is the same rule as [`Attachment::overlay`]'s, for the same
+/// reason: a field that cannot hold two things cannot be left holding two
+/// things by a handler that forgot.
+#[derive(Debug, Clone, Copy)]
+enum Marked {
+    /// A drag in the view. Dropped when the pane's content moves, because
+    /// screen cells are all it is anchored to.
+    Mouse(Selection),
+    /// A visual mode's selection, anchored to absolute lines and so unmoved by
+    /// the pane printing underneath it.
+    Keys(Visual),
 }
 
 /// What a [`Driver::wait`] woke up for.
@@ -473,6 +496,14 @@ pub enum Intent {
     SpawnOnBranch,
     /// A command line (`:`).
     Command,
+    /// A pattern to look for in a pane's history, and which way to walk
+    /// (`search.forward`, `search.backward`).
+    ///
+    /// The pair that closes copy mode: the matcher is
+    /// [`copy::Scan`] and the line is this prompt's, which
+    /// is the whole reason the capture design was worth having — a search that
+    /// came with a line editor of its own would be a second one.
+    Search(Toward),
 }
 
 /// What an overlay asked for as it closed.
@@ -598,11 +629,22 @@ pub struct Attachment<D: Duplex> {
     note: String,
     /// What `ui.mouse` says the mouse is for. See [`Attachment::follow_modes`].
     mouse: artm_config::schema::MouseMode,
-    /// The selection in the shell pane, in that pane's own coordinates.
+    /// What is selected in the shell pane, by either hand. See [`Marked`].
+    marked: Option<Marked>,
+    /// Copy mode's cursor, as an absolute line of the pane's transcript.
     ///
-    /// One at a time: a second press replaces the first, which is what a
-    /// terminal does. See [`Attachment::select`].
-    selection: Option<Selection>,
+    /// `Some` for exactly as long as a mode that reads history is up: it is
+    /// placed when copy mode is entered and dropped when it is left, so
+    /// "copy mode has a cursor" and "there is a cursor" are one fact rather
+    /// than two that can disagree. The *anchor* is the whole design — see
+    /// [`crate::mirror`] for the frame it is counted in and [`crate::copy`] for
+    /// why a row index would not do.
+    copy_cursor: Option<copy::Cursor>,
+    /// The last pattern searched for and which way, so `n` and `N` repeat
+    /// something rather than naming themselves.
+    pattern: Option<(String, Toward)>,
+    /// A search walking the history a window at a time. See [`copy::Scan`].
+    scan: Option<copy::Scan>,
     /// Text waiting to go on the clipboard.
     ///
     /// A deliberate hop rather than a copy made where the gesture finishes.
@@ -668,7 +710,10 @@ impl<D: Duplex> Attachment<D> {
             follow_new_session: false,
             note: String::new(),
             mouse: loaded.config.ui.mouse,
-            selection: None,
+            marked: None,
+            copy_cursor: None,
+            pattern: None,
+            scan: None,
             copy_request: None,
             needs_paint: true,
             exit: None,
@@ -962,18 +1007,24 @@ impl<D: Duplex> Attachment<D> {
             if !verdicts.is_empty() {
                 self.needs_paint = true;
             }
-            // A selection is of what is on the screen, and the screen under it
-            // just moved. A selection is anchored to screen cells rather than
-            // to lines of the transcript, so there is nothing to hold it still
-            // as the content scrolls out from under it — and a highlight left
-            // in place would mark cells
-            // that no longer hold the text it was made of, which is worse than
-            // losing it. Whatever was already sent to the clipboard stays
-            // there; this drops the highlight, not the copy.
+            // A **mouse** selection is of what is on the screen, and the screen
+            // under it just moved. It is anchored to screen cells, so there is
+            // nothing to hold it still as the content scrolls out from under
+            // it, and a highlight left in place would mark cells that no
+            // longer hold the text it was made of — which is worse than losing
+            // it. Whatever was already sent to the clipboard stays there; this
+            // drops the highlight, not the copy.
+            //
+            // A **keyboard** selection is not dropped, and that difference is
+            // the point of copy mode: its ends are absolute lines, so the pane
+            // printing underneath moves the rows and not the selection. The
+            // two cases are told apart here rather than at the gesture because
+            // this is the only place that knows the content moved.
             if let Some(shown) = self.bench.view_pane()
                 && verdicts.iter().any(|(pane, _)| *pane == shown)
-                && self.selection.take().is_some()
+                && matches!(self.marked, Some(Marked::Mouse(_)))
             {
+                self.marked = None;
                 self.needs_paint = true;
             }
             if verdicts.iter().any(|(_, a)| a.needs_resync()) {
@@ -985,6 +1036,20 @@ impl<D: Duplex> Attachment<D> {
                 }
             }
             self.refresh_scrolled()?;
+            // A window arrived, so a search in flight has something new to
+            // look at. Driven from here because a scan is one bounded request
+            // per answer: the rows it wants next are not knowable until the
+            // rows it asked for are in.
+            if matches!(msg, DaemonMsg::Snapshot { .. }) {
+                if self.scan.is_some() {
+                    self.advance_scan()?;
+                } else {
+                    // Not while a scan is walking: those windows are being read
+                    // rather than looked at, and a cursor dragged into each one
+                    // would end the search somewhere nobody asked to be.
+                    self.pin_cursor();
+                }
+            }
         }
         match msg {
             DaemonMsg::Attached { session, .. } => {
@@ -1302,8 +1367,27 @@ impl<D: Duplex> Attachment<D> {
                 // to the shell again would be typing into a screen it is not
                 // showing, which is the one thing a scrolled terminal must not
                 // let you do.
-                if !reads_history(mode) {
-                    self.scroll_to_bottom()?;
+                if reads_history(mode) {
+                    self.enter_copy();
+                } else {
+                    self.leave_copy()?;
+                }
+                // A visual mode anchors a selection where the cursor is; `<Esc>`
+                // back to copy mode drops it, the way `vim` does, because the
+                // alternative is a highlight nothing is extending any more.
+                match Shape::from_mode(mode) {
+                    Some(shape) => {
+                        if let Some(at) = self.copy_cursor {
+                            self.marked = Some(Marked::Keys(Visual::begin(shape, at)));
+                            self.note =
+                                format!("{} — motions extend it, y copies it", shape.name());
+                        }
+                    }
+                    None => {
+                        if matches!(self.marked, Some(Marked::Keys(_))) {
+                            self.marked = None;
+                        }
+                    }
                 }
                 // Command mode *is* the command line: the mode switch and the
                 // prompt are the same event, so there is no window in which the
@@ -1469,6 +1553,7 @@ impl<D: Duplex> Attachment<D> {
                 Ok(())
             }
             Intent::Command => self.command(text),
+            Intent::Search(toward) => self.submit_search(text, *toward),
         }
     }
 
@@ -1700,21 +1785,23 @@ impl<D: Duplex> Attachment<D> {
             }
             // A press replaces whatever was selected, wherever it lands: a
             // click outside the shell pane is still the end of a selection in
-            // it, which is what the user means by clicking somewhere else.
-            self.selection = self.view_pos(m).map(Selection::begin);
+            // it, which is what the user means by clicking somewhere else. It
+            // replaces a *keyboard* selection too, which is how "never both"
+            // is enforced from this side; see [`Marked`].
+            self.marked = self.view_pos(m).map(Selection::begin).map(Marked::Mouse);
             self.needs_paint = true;
             return;
         }
         let Some(pos) = self.view_pos(m) else { return };
         if m.is_drag() {
-            if let Some(sel) = self.selection.as_mut() {
+            if let Some(Marked::Mouse(sel)) = self.marked.as_mut() {
                 sel.extend(pos);
                 self.needs_paint = true;
             }
             return;
         }
         if m.is_release()
-            && let Some(sel) = self.selection.as_mut()
+            && let Some(Marked::Mouse(sel)) = self.marked.as_mut()
             && sel.phase() == Phase::Dragging
         {
             sel.extend(pos);
@@ -1745,7 +1832,14 @@ impl<D: Duplex> Attachment<D> {
         Some(Pos::new(col - rect.x, row - rect.y))
     }
 
-    /// Queue the current selection's text for the clipboard.
+    /// Queue what is selected for the clipboard.
+    ///
+    /// **The keyboard's selection when there is one, the mouse's otherwise** —
+    /// which is not a priority rule so much as a consequence of there being one
+    /// field: see [`Marked`]. A keyboard selection is read out of whatever is
+    /// being *drawn*, window or live viewport, because that is the grid its
+    /// absolute lines were resolved against; the mouse's is read out of the
+    /// live grid, because screen cells are the only thing it has.
     ///
     /// An empty selection queues nothing *and clears nothing*. A single click
     /// is a focus gesture, and a clipboard emptied by one would lose whatever
@@ -1755,14 +1849,35 @@ impl<D: Duplex> Attachment<D> {
     /// there is nothing selected, because a key that silently does nothing is
     /// indistinguishable from a key artm never received.
     fn yank(&mut self) {
-        let text = self
-            .selection
-            .filter(|s| !s.is_empty())
-            .and_then(|s| {
-                let m = self.bench.view_pane().and_then(|p| self.mirror.get(p))?;
-                Some(s.text(m.grid()))
-            })
-            .unwrap_or_default();
+        let text = match self.marked {
+            Some(Marked::Keys(v)) => self.copy_window().map(|w| v.text(w)).unwrap_or_default(),
+            Some(Marked::Mouse(s)) if !s.is_empty() => self
+                .bench
+                .view_pane()
+                .and_then(|p| self.mirror.get(p))
+                .map(|m| s.text(m.grid()))
+                .unwrap_or_default(),
+            Some(Marked::Mouse(_)) | None => String::new(),
+        };
+        self.copy_text(text);
+    }
+
+    /// Queue the cursor's whole line: `Y`.
+    ///
+    /// Not a one-line visual selection, though the text is the same: building
+    /// one would mean entering and leaving a mode to serve a key that is not a
+    /// mode, and `Y` with nothing selected is exactly the case `y` cannot
+    /// serve.
+    fn yank_line(&mut self) {
+        let text = match (self.copy_cursor, self.copy_window()) {
+            (Some(cur), Some(w)) => w.text(cur.line),
+            _ => String::new(),
+        };
+        self.copy_text(text);
+    }
+
+    /// Hand text to the clipboard hop, or say there was none.
+    fn copy_text(&mut self, text: String) {
         if text.is_empty() {
             self.note = artm_term::Copied::Nothing.describe();
             self.needs_paint = true;
@@ -1789,11 +1904,19 @@ impl<D: Duplex> Attachment<D> {
     /// The selection's highlight, as rects in the view's coordinates.
     #[must_use]
     fn highlight(&self) -> Vec<(PaneRole, artm_core::Rect)> {
-        let Some(sel) = self.selection else { return Vec::new() };
         let Ok(rect) = self.bench.content_rect(self.screen, PaneRole::View) else {
             return Vec::new();
         };
-        sel.rects(rect.size()).into_iter().map(|r| (PaneRole::View, r)).collect()
+        let rects = match self.marked {
+            Some(Marked::Mouse(sel)) => sel.rects(rect.size()),
+            // Resolved against the window being drawn, so a selection whose
+            // ends are off it is highlighted for the part that is on it.
+            Some(Marked::Keys(v)) => {
+                self.copy_window().map(|w| v.rects(w, rect.size())).unwrap_or_default()
+            }
+            None => Vec::new(),
+        };
+        rects.into_iter().map(|r| (PaneRole::View, r)).collect()
     }
 
     /// Forward bytes to the view's child, or say why not.
@@ -1859,6 +1982,12 @@ impl<D: Duplex> Attachment<D> {
         // those have the keyboard.
         let was_open = self.overlay.take();
         let area = Workbench::split_status(self.screen).map(|(a, _)| a).ok();
+        // Copy mode's motions, resolved by name in `copy::Motion` rather than
+        // listed again here, so a motion added to `DEFAULT_BINDINGS` and not
+        // served fails a test instead of naming itself on the status row.
+        if let Some(m) = Motion::from_action(action) {
+            return self.motion(m, count);
+        }
         match action {
             "client.detach" => {
                 self.client.request(&ClientMsg::Detach)?;
@@ -1995,28 +2124,86 @@ impl<D: Duplex> Attachment<D> {
                 Prompt::new("branch for a new session's worktree"),
                 Intent::NewWorktreeSession,
             ),
-            // The keyboard half, taken because it fell out of the model: the
-            // mouse was the request, and `copy.yank` was already in the keymap
-            // with nothing behind it. It copies whatever the mouse selected. A
-            // keyboard way to *make* a selection is copy mode, which needs
-            // scrollback and is deliberately not started here.
-            "copy.yank" => self.yank(),
-            // The scroll bindings copy mode has had since the first commit,
-            // served now that there is a path for the rows. They are *view*
-            // movements: copy mode's cursor and its motions are not built, so
-            // these move what the pane shows and nothing else. Nothing new is
-            // bound — `<C-u>`, `<C-d>`, `g g` and `G` were already in the
-            // keymap with nothing behind them, and `q`/`<Esc>` out of copy mode
-            // is what returns to the live viewport.
-            "copy.half_page_up" | "copy.half_page_down" => {
-                let half = i32::from(self.view_rows().div_ceil(2));
-                let times = i32::try_from(count.clamp(1, 1_000)).unwrap_or(1);
-                let lines = half.saturating_mul(times);
-                let lines = if action.ends_with("_up") { -lines } else { lines };
-                self.scroll(ScrollTarget::Lines(lines))?;
+            // Whatever is selected, by either hand: see `yank` and [`Marked`].
+            "copy.yank" => {
+                self.yank();
+                // `y` in a visual mode ends it, the way `vim` does: the
+                // selection has been taken, so leaving the highlight up would
+                // leave a region on the screen that the next motion would go
+                // on extending. Done here rather than through a `mode.*`
+                // binding because the keymap cannot make one key both act and
+                // switch, and `ModeChanged` is not dispatched for a mode this
+                // loop sets itself — so the selection is dropped in the same
+                // breath rather than relying on one.
+                if Shape::from_mode(self.router.mode()).is_some() {
+                    self.router.set_mode(Mode::Copy);
+                    self.marked = None;
+                }
             }
-            "copy.top" => self.scroll(ScrollTarget::Top)?,
-            "copy.bottom" => self.scroll(ScrollTarget::Bottom)?,
+            "copy.yank_line" => self.yank_line(),
+            // The two ends of the *retained* history, which is the one pair
+            // whose answer the client cannot compute: how far back there is to
+            // go is the daemon's, so these ask and then take their cursor from
+            // the window that comes back. `g g` is also the way to re-pin a
+            // cursor whose frame slipped behind a dropped delta.
+            "copy.top" => {
+                self.pin_cursor_to(Toward::Older);
+                if !self.scroll(ScrollTarget::Top)? {
+                    self.pin_cursor();
+                }
+            }
+            "copy.bottom" => {
+                self.pin_cursor_to(Toward::Newer);
+                // `Bottom` is the one target that takes effect locally before
+                // it is sent — see [`Self::scroll`] — so the rows the cursor
+                // belongs on are already here and it is pinned either way.
+                self.scroll(ScrollTarget::Bottom)?;
+                self.pin_cursor();
+            }
+            // Bound, and refused by name rather than guessed at.
+            //
+            // A shell prompt *is* marked in this tree — artm-shell frames the
+            // agent's bash with nonce-signed OSC 133, which is how a turn knows
+            // where a command began — but nothing carries that mark to a
+            // client. `artm-grid` counts OSC 133 as unhandled and keeps no
+            // per-row attribute for it, `SnapshotRow` is runs and a wrapped
+            // flag, and so the rows this client holds say nothing about which
+            // of them is a prompt. The other way to answer `g p` is to match
+            // `$` or `❯` against the rendered text, and that is exactly the
+            // screen-scraping ADR-0030 took out of this project: what artm
+            // reports, it did or observed. So this says what it would take —
+            // a prompt mark retained per row and carried in the snapshot —
+            // rather than being right about bash and wrong about everything
+            // else.
+            "copy.prev_prompt" | "copy.next_prompt" => {
+                self.note = "nothing in a client's rows says which of them is a prompt: \
+                             artm-shell marks prompts with OSC 133, artm-grid keeps no per-row \
+                             mark for it and the snapshot carries none, and matching $ against \
+                             the screen would be the screen-scraping ADR-0030 removed"
+                    .to_owned();
+            }
+            // Bound, and the refusal is the decision.
+            //
+            // "Open" means handing something to a program, and this client
+            // spawns no programs: `main.rs` is the only place in the crate that
+            // starts a process, and a key that shelled out to `xdg-open` would
+            // be running a program chosen by text on a screen an agent's own
+            // output controls. The other half is that artm cannot tell what is
+            // under the cursor: a terminal that can open a link knows it is a
+            // link because the program *said* so with an OSC 8 hyperlink, which
+            // `artm-grid` also counts as unhandled, and matching text against a
+            // URL shape would be the same guess by another name. Yanking the
+            // line (`Y`) is what there is, and it says so.
+            "copy.open_under_cursor" => {
+                self.note = "artm never spawns a program a key chose from text on a screen, and \
+                             nothing marks what is under the cursor: OSC 8 hyperlinks are not \
+                             retained per cell. Y yanks the line and your own tools open it"
+                    .to_owned();
+            }
+            "search.forward" => self.begin_search(Toward::Newer),
+            "search.backward" => self.begin_search(Toward::Older),
+            "search.next" => self.repeat_search(false)?,
+            "search.prev" => self.repeat_search(true)?,
             "run.interrupt" => self.control(RunAction::Interrupt)?,
             "run.kill" => self.control(RunAction::Kill)?,
             "run.restart" => self.control(RunAction::Restart)?,
@@ -2045,6 +2232,268 @@ impl<D: Duplex> Attachment<D> {
             other => self.note = format!("{other} is not wired into the attach loop yet"),
         }
         Ok(())
+    }
+
+    /// The rows copy mode's cursor moves over: whatever the view pane is
+    /// drawing, tied to the absolute line its first row is.
+    ///
+    /// One accessor, so the window the cursor is resolved against, the window
+    /// the highlight is drawn in and the window a search reads are the same
+    /// window by construction. `None` when there is no view pane or nothing
+    /// has been sent for it.
+    fn copy_window(&self) -> Option<copy::Window<'_>> {
+        let m = self.bench.view_pane().and_then(|p| self.mirror.get(p))?;
+        if !m.is_primed() {
+            return None;
+        }
+        Some(copy::Window::new(m.visible_grid(), m.visible_top_line(), m.visible_rows()))
+    }
+
+    /// Put copy mode's cursor where the user is looking.
+    ///
+    /// Idempotent, because every mode change into the group that reads history
+    /// passes through here and `v` must not move the cursor it is anchoring a
+    /// selection at. On the live viewport it starts at the shell's own cursor,
+    /// which is where the eye already is; on a window it starts at the top row,
+    /// because the shell's cursor is not on the screen at all.
+    fn enter_copy(&mut self) {
+        if self.copy_cursor.is_some() {
+            return;
+        }
+        let Some(m) = self.bench.view_pane().and_then(|p| self.mirror.get(p)) else { return };
+        let at = if m.is_scrolled() {
+            copy::Cursor::new(m.visible_top_line(), 0)
+        } else {
+            let c = m.grid().cursor();
+            copy::Cursor::new(m.visible_top_line() + i64::from(c.pos.row), c.pos.col)
+        };
+        self.copy_cursor = Some(at);
+    }
+
+    /// Leave copy mode: the cursor, the selection and any search go with it.
+    ///
+    /// All four in one place because they are one state. A cursor without a
+    /// mode would be a block sitting in a live pane that nothing moves, a
+    /// highlight without a cursor would be a selection nothing extends, and a
+    /// scan without a mode would go on spending round trips on a search the
+    /// user has walked away from.
+    fn leave_copy(&mut self) -> Result<()> {
+        self.copy_cursor = None;
+        self.scan = None;
+        if matches!(self.marked, Some(Marked::Keys(_))) {
+            self.marked = None;
+        }
+        self.scroll_to_bottom()
+    }
+
+    /// One motion: move the cursor, extend what it is selecting, and bring the
+    /// rows it landed on onto the screen.
+    ///
+    /// The order matters. The cursor moves first and absolutely, so the
+    /// request that follows is for the window containing a line the cursor is
+    /// *already* on — which is why a motion off the top of the window is an
+    /// ordinary page-back rather than a refusal, and why the cursor is right
+    /// the moment the rows arrive rather than being fixed up afterwards.
+    fn motion(&mut self, m: Motion, count: u32) -> Result<()> {
+        let Some(at) = ({
+            self.enter_copy();
+            self.copy_cursor
+        }) else {
+            self.note = "copy mode has nothing to put a cursor in".to_owned();
+            return Ok(());
+        };
+        let Some(next) = self.copy_window().map(|w| m.apply(at, w, count)) else {
+            self.note = "nothing has been sent for this pane yet".to_owned();
+            return Ok(());
+        };
+        self.copy_cursor = Some(next);
+        if let Some(Marked::Keys(v)) = self.marked.as_mut() {
+            v.extend(next);
+        }
+        if m.is_page() {
+            // The half-page keys keep moving the **view** by exactly half a
+            // page, which is what they did before there was a cursor to move:
+            // the cursor now comes along, but a cursor in the middle of the
+            // window must not turn `<C-u>` into a key that sometimes scrolls
+            // and sometimes does not.
+            let half = i32::from(self.view_rows().div_ceil(2));
+            let times = i32::try_from(count.clamp(1, 1_000)).unwrap_or(1);
+            let lines = half.saturating_mul(times);
+            let lines = if matches!(m, Motion::HalfPageUp) { -lines } else { lines };
+            if !self.scroll(ScrollTarget::Lines(lines))? {
+                self.pin_cursor();
+            }
+            return Ok(());
+        }
+        self.show_cursor_rows()
+    }
+
+    /// Ask for the window the cursor is in, if it is not in the one on hand.
+    ///
+    /// At most one request, and none at all for a motion inside the window —
+    /// which is every motion but the one that walked off its edge. A request
+    /// that could not be sent is answered by pulling the cursor back, because a
+    /// cursor outside the window is a cursor waiting for rows and nothing would
+    /// be coming.
+    fn show_cursor_rows(&mut self) -> Result<()> {
+        let Some(cur) = self.copy_cursor else { return Ok(()) };
+        let Some((top, bottom, scrolled)) = self.copy_window().map(|w| {
+            (
+                w.top_line(),
+                w.bottom_line(),
+                self.bench.view_pane().is_some_and(|p| {
+                    self.mirror.get(p).is_some_and(crate::mirror::PaneMirror::is_scrolled)
+                }),
+            )
+        }) else {
+            return Ok(());
+        };
+        // Below the window only means something while a window is up: on the
+        // live viewport there is nothing below, so a `j` at the bottom would
+        // otherwise cost a round trip per keystroke.
+        let want = if cur.line < top {
+            Some(-i32::try_from(top - cur.line).unwrap_or(i32::MAX))
+        } else if cur.line > bottom && scrolled {
+            Some(i32::try_from(cur.line - bottom).unwrap_or(i32::MAX))
+        } else {
+            None
+        };
+        let Some(by) = want else { return Ok(()) };
+        if !self.scroll(ScrollTarget::Lines(by))? {
+            self.pin_cursor();
+        }
+        Ok(())
+    }
+
+    /// Mark the cursor for re-pinning to whichever end of the window arrives.
+    ///
+    /// `g g` and `G` ask the daemon how far back there is to go, so the line
+    /// they land on is not knowable here. The cursor is pointed at the far end
+    /// of the history in the direction asked for and [`Self::pin_cursor`] pulls
+    /// it onto the rows that come back — which also makes `g g` the way out of
+    /// a frame that slipped behind a dropped delta.
+    fn pin_cursor_to(&mut self, toward: Toward) {
+        self.enter_copy();
+        if let Some(cur) = self.copy_cursor.as_mut() {
+            cur.line = match toward {
+                Toward::Older => i64::MIN / 2,
+                Toward::Newer => i64::MAX / 2,
+            };
+            cur.col = 0;
+        }
+    }
+
+    /// Pull the cursor onto the rows that are actually on hand.
+    ///
+    /// Called after a window lands. Clamping here rather than in the motion is
+    /// what lets a motion name a line the client has not got: the request is
+    /// the answer, and this is where the answer arrives.
+    fn pin_cursor(&mut self) {
+        let Some(cur) = self.copy_cursor else { return };
+        if let Some(next) = self.copy_window().map(|w| w.clamp(cur))
+            && next != cur
+        {
+            self.copy_cursor = Some(next);
+            if let Some(Marked::Keys(v)) = self.marked.as_mut() {
+                v.extend(next);
+            }
+            self.needs_paint = true;
+        }
+    }
+
+    /// `/` and `?`: ask for a pattern, in the one line editor there is.
+    ///
+    /// The prompt carries the direction as its [`Intent`], so the key that
+    /// opened the box is still known when the line comes back — which is what
+    /// makes this one call rather than a direction remembered in a field
+    /// beside an overlay that already has somewhere to put it. `<Esc>` on the
+    /// prompt abandons it and searches for nothing, because the prompt answers
+    /// `<Esc>` itself; see [`crate::prompt`].
+    fn begin_search(&mut self, toward: Toward) {
+        let caption = match toward {
+            Toward::Older => "search back through this pane's history",
+            Toward::Newer => "search forward towards the live screen",
+        };
+        self.open_prompt(
+            Prompt::new(caption).with_hint("<CR> searches · n and N repeat it · <Esc> abandons"),
+            Intent::Search(toward),
+        );
+    }
+
+    /// Start a search for `pattern`. **The seam the prompt feeds.**
+    ///
+    /// Public because it is the whole of the wiring between a finished line and
+    /// a search: everything after it — the first window, the walk back through
+    /// the history, the cursor landing on the match — needs no further
+    /// decisions from the thing that read the line.
+    pub fn submit_search(&mut self, pattern: &str, toward: Toward) -> Result<()> {
+        if pattern.is_empty() {
+            self.note = "an empty pattern matches nothing".to_owned();
+            return Ok(());
+        }
+        self.pattern = Some((pattern.to_owned(), toward));
+        self.start_scan(toward)
+    }
+
+    /// `n` and `N`: the last pattern again, the same way or the other way.
+    fn repeat_search(&mut self, flip: bool) -> Result<()> {
+        let Some((pattern, toward)) = self.pattern.clone() else {
+            self.note =
+                "there is no pattern to repeat; / and ? are waiting on a prompt overlay".to_owned();
+            return Ok(());
+        };
+        let toward = if flip { toward.flip() } else { toward };
+        self.pattern = Some((pattern, toward));
+        self.start_scan(toward)
+    }
+
+    /// Look in the window on hand, and ask for the next one if it is not there.
+    fn start_scan(&mut self, toward: Toward) -> Result<()> {
+        let Some((pattern, _)) = self.pattern.clone() else { return Ok(()) };
+        self.enter_copy();
+        let from = self.copy_cursor.unwrap_or(copy::Cursor::new(0, 0));
+        self.scan = Some(copy::Scan::new(pattern, toward, from));
+        self.advance_scan()
+    }
+
+    /// Feed the window on hand to the search in flight.
+    ///
+    /// One window per call and one request per window: the cap on what a
+    /// snapshot may carry is the thing that keeps a page-up from costing the
+    /// history, so a search respects it by asking many times rather than by
+    /// asking for more.
+    fn advance_scan(&mut self) -> Result<()> {
+        let Some(mut scan) = self.scan.take() else { return Ok(()) };
+        let Some(step) = self.copy_window().map(|w| scan.feed(w)) else { return Ok(()) };
+        self.needs_paint = true;
+        match step {
+            copy::Step::Found(at) => {
+                self.copy_cursor = Some(at);
+                if let Some(Marked::Keys(v)) = self.marked.as_mut() {
+                    v.extend(at);
+                }
+                self.note = format!("{} — line {}", scan.pattern(), at.line);
+                self.show_cursor_rows()
+            }
+            copy::Step::Continue { top } => {
+                self.scan = Some(scan);
+                if self.scroll(ScrollTarget::Row(top))? {
+                    return Ok(());
+                }
+                // Nothing went out, so no window is coming and the scan would
+                // wait for one forever.
+                self.scan = None;
+                Ok(())
+            }
+            copy::Step::Exhausted { windows } => {
+                self.note = format!(
+                    "{} not found in {windows} window{} of history",
+                    scan.pattern(),
+                    if windows == 1 { "" } else { "s" }
+                );
+                Ok(())
+            }
+        }
     }
 
     /// Bring every scrolled view back up to date, or end it.
@@ -2111,19 +2560,27 @@ impl<D: Duplex> Attachment<D> {
     /// Returning to the bottom is special only in that the mirror is told
     /// locally as well — the reply is a viewport snapshot, which is also what a
     /// resync carries, so the decision cannot be read back off the wire.
-    fn scroll(&mut self, to: ScrollTarget) -> Result<()> {
+    ///
+    /// **The bool says whether anything went out**, which copy mode needs and
+    /// the view alone did not: a cursor is allowed to be outside the window
+    /// only while it waits for the rows it asked for, so a request that was
+    /// never sent has to be answered locally by pulling the cursor back onto
+    /// the rows there are. Without it a `k` at the top of a daemon that serves
+    /// no scrollback would strand the cursor above every window forever.
+    fn scroll(&mut self, to: ScrollTarget) -> Result<bool> {
         let Some(pane) = self.bench.view_pane() else {
             self.note = "there is no pane here to scroll".to_owned();
-            return Ok(());
+            return Ok(false);
         };
         if !self.agreed(artm_proto::Features::SCROLLBACK) {
             self.note = "this daemon does not serve scrollback".to_owned();
-            return Ok(());
+            return Ok(false);
         }
         if matches!(to, ScrollTarget::Bottom) {
             self.mirror.to_bottom(pane);
         }
-        self.client.request(&ClientMsg::Scroll { pane, to })
+        self.client.request(&ClientMsg::Scroll { pane, to })?;
+        Ok(true)
     }
 
     /// Put every scrolled pane back on the live viewport.
@@ -2645,10 +3102,16 @@ impl<D: Duplex> Attachment<D> {
             return Ok(());
         }
         self.screen = size;
-        // The panes moved, so the cells a selection named are not the cells it
-        // was made of any more. Dropping it is the same decision as dropping it
-        // when the content scrolls, for the same reason.
-        self.selection = None;
+        // The panes moved, so the cells a *mouse* selection named are not the
+        // cells it was made of any more. Dropping it is the same decision as
+        // dropping it when the content scrolls, for the same reason — and a
+        // keyboard selection survives a resize for the same reason it survives
+        // the pane printing: its ends are lines, and a line is still that line
+        // at another width. The rows it covers are re-served at the new height
+        // by the refresh `resize_local` asks for.
+        if matches!(self.marked, Some(Marked::Mouse(_))) {
+            self.marked = None;
+        }
         self.painter.resize(size);
         self.painter.invalidate();
         backend.resize(size);
@@ -2807,6 +3270,16 @@ impl<D: Duplex> Attachment<D> {
     /// Only for the focused pane, and only when the shell's grid is actually
     /// authoritative: parking a cursor inside a pane that is waiting for a
     /// snapshot would point at a cell nobody has sent yet.
+    ///
+    /// **Copy mode's cursor wins over the shell's**, and that is the answer to
+    /// a question this used to resolve by showing nothing: while a window of
+    /// history is drawn, the shell's cursor is at a live position that is not
+    /// on this screen, so a block in the middle of a page of history would
+    /// point at a cell that is not where it is. Copy mode's own cursor *is* on
+    /// this screen — that is what it is for — so it is drawn there, resolved
+    /// through the same window everything else in copy mode is resolved
+    /// through. Without a copy cursor and with a window up there is still
+    /// nothing honest to draw.
     fn cursor(&self) -> Option<(PaneRole, Pos, artm_grid::CursorShape, bool)> {
         let role = self.bench.focus();
         if !role.is_mirrored() {
@@ -2816,14 +3289,66 @@ impl<D: Duplex> Attachment<D> {
         if !m.is_primed() || m.is_stale() {
             return None;
         }
+        if let Some(cur) = self.copy_cursor
+            && role == PaneRole::View
+            && let Some(w) = self.copy_window()
+        {
+            let at = w.clamp(cur);
+            if let Some(row) = w.row_of(at.line) {
+                return Some((role, Pos::new(at.col, row), artm_grid::CursorShape::Block, true));
+            }
+        }
         if m.is_scrolled() {
-            // The cursor is at the live position, and the live position is not
-            // on this screen: a block sitting in the middle of a page of
-            // history would be pointing at a cell that is not where it is.
             return None;
         }
         let c = m.grid().cursor();
         Some((role, c.pos, c.shape, c.visible))
+    }
+
+    /// The mouse's selection, if the mouse is what made the one there is.
+    ///
+    /// For a test, and it reads as the invariant it is: asking for the mouse's
+    /// selection and getting `None` while a keyboard selection is up is the
+    /// whole of "never both".
+    #[cfg(test)]
+    const fn mouse_selection(&self) -> Option<Selection> {
+        match self.marked {
+            Some(Marked::Mouse(s)) => Some(s),
+            Some(Marked::Keys(_)) | None => None,
+        }
+    }
+
+    /// Copy mode's cursor, for a test and for a caller that wants to know.
+    #[must_use]
+    pub const fn copy_cursor(&self) -> Option<copy::Cursor> {
+        self.copy_cursor
+    }
+
+    /// The pattern `n` would repeat, for a test.
+    ///
+    /// `None` and `Some("")` are different answers and a test has to be able to
+    /// tell them apart: a prompt that was abandoned must leave the first, and a
+    /// prompt accepted empty must not become the second.
+    #[must_use]
+    pub fn last_pattern(&self) -> Option<&str> {
+        self.pattern.as_ref().map(|(p, _)| p.as_str())
+    }
+
+    /// What is selected right now, as text, whichever hand made it.
+    ///
+    /// For a test: the yank path goes through the backend, and asserting on a
+    /// selection by asserting on a clipboard write would be asserting on two
+    /// things.
+    #[must_use]
+    pub fn marked_text(&self) -> Option<String> {
+        match self.marked {
+            Some(Marked::Keys(v)) => self.copy_window().map(|w| v.text(w)),
+            Some(Marked::Mouse(s)) => {
+                let m = self.bench.view_pane().and_then(|p| self.mirror.get(p))?;
+                Some(s.text(m.grid()))
+            }
+            None => None,
+        }
     }
 
     /// How far back the shown pane's view is, or `None` if it is live.
@@ -2963,16 +3488,20 @@ const BROADCAST_REFUSAL: &str = "agent.broadcast is refused: the protocol has no
 /// unimplemented *action* names itself rather than doing nothing.
 fn unserved_mode(mode: Mode) -> Option<String> {
     let what = match mode {
-        // The line editor exists now; what search is still missing is the half
-        // that looks through the rows.
-        Mode::Search => "search has a line editor now and no matcher to give it",
+        // Search has both halves now — the prompt reads the line and
+        // `copy::Scan` looks through the rows — so what is left to say about
+        // the *mode* is that it is not where search lives.
+        Mode::Search => "search is a key rather than a mode; / and ? open its prompt in copy mode",
         Mode::Picker => "a picker is a key rather than a mode; try <leader> a",
         Mode::Dashboard => "the dashboard is `artm dash`; this mode draws nothing",
         Mode::PaneResize => "resizing is `<C-w>` plus a direction in normal mode",
-        Mode::Visual | Mode::VisualLine | Mode::VisualBlock => {
-            "a keyboard selection needs copy mode's cursor; drag with the mouse instead"
-        }
-        Mode::Insert | Mode::Normal | Mode::Copy | Mode::Command => return None,
+        Mode::Insert
+        | Mode::Normal
+        | Mode::Copy
+        | Mode::Command
+        | Mode::Visual
+        | Mode::VisualLine
+        | Mode::VisualBlock => return None,
     };
     Some(format!("{what} — <Esc> leaves {} mode", mode.name()))
 }
@@ -3258,6 +3787,16 @@ mod tests {
     fn sgr(button: u16, col: u16, row: u16, press: bool) -> Vec<u8> {
         format!("\x1b[<{button};{};{}{}", col + 1, row + 1, if press { 'M' } else { 'm' })
             .into_bytes()
+    }
+
+    /// The absolute rows a batch of client messages asked for a window at.
+    fn rows_asked_for(sent: &[ClientMsg]) -> Vec<i64> {
+        sent.iter()
+            .filter_map(|m| match m {
+                ClientMsg::Scroll { to: ScrollTarget::Row(top), .. } => Some(*top),
+                _ => None,
+            })
+            .collect()
     }
 
     fn drive(a: &mut Attachment<Loopback>, keys: &[&[u8]]) -> (Exit, NullBackend) {
@@ -4359,6 +4898,305 @@ mod tests {
         assert_eq!(a.router.mode(), artm_config::Mode::Insert, "and typing resumes");
     }
 
+    // ------------------------------------------- copy mode, from the keyboard
+
+    /// Tap keys one step at a time and leave the attachment live.
+    ///
+    /// Not [`drive`], which runs the loop to its exit: an exhausted script is a
+    /// terminal that went away, so a `drive` is a whole attachment and copy
+    /// mode's tests are sequences of keys with assertions between them.
+    fn tap(a: &mut Attachment<Loopback>, backend: &mut NullBackend, keys: &[&[u8]]) {
+        let mut driver = Scripted::new(keys);
+        for _ in 0..keys.len() {
+            a.step(&mut driver, backend).expect("step");
+        }
+    }
+
+    /// Absorb whatever the peer has said, without pressing anything.
+    fn pump(a: &mut Attachment<Loopback>, backend: &mut NullBackend) {
+        let mut driver = Scripted::wire_only();
+        a.step(&mut driver, backend).expect("step");
+    }
+
+    /// A cursor exists for exactly as long as a mode that reads history does.
+    /// If this regresses, a block is left sitting in a live pane that no key
+    /// moves — or copy mode has no cursor and every motion refuses.
+    #[test]
+    fn entering_copy_mode_puts_a_cursor_where_the_shell_left_one() {
+        let g = shell_with_history();
+        let (mut a, _peer) = attached(vec![pane(0, None)], &[(pane_id(0), &g)]);
+        let mut backend = NullBackend::new(SCREEN);
+        assert!(a.copy_cursor().is_none(), "insert mode has no copy cursor");
+        into_copy_mode(&mut a, &mut backend);
+        let at = a.copy_cursor().expect("copy mode has a cursor");
+        assert_eq!(
+            at.line,
+            i64::from(g.cursor().pos.row),
+            "it starts where the eye already is, not at the top of the pane"
+        );
+    }
+
+    /// The request this whole module exists for: select with the keyboard and
+    /// copy what was selected. If it regresses, `v` highlights and `y` copies
+    /// something else, or nothing.
+    #[test]
+    fn a_selection_extended_by_a_motion_is_what_y_copies() {
+        let g = grid_with("cargo test -p artm", Size::new(60, 39));
+        let (mut a, _peer) = attached(vec![pane(0, None)], &[(pane_id(0), &g)]);
+        let mut backend = NullBackend::new(SCREEN);
+        into_copy_mode(&mut a, &mut backend);
+
+        // To the start of the line the shell left the cursor on, then one word.
+        tap(&mut a, &mut backend, &[b"0", b"v", b"e", b"y"]);
+        assert_eq!(
+            backend.clipboard,
+            vec!["cargo".to_owned()],
+            "v then e then y copies the word the cursor was on"
+        );
+    }
+
+    /// `Y` is not a selection, which is the point of it: a key that yanks a
+    /// line must work with nothing selected.
+    #[test]
+    fn yank_line_copies_the_cursors_whole_line_with_nothing_selected() {
+        let g = grid_with("cargo test -p artm", Size::new(60, 39));
+        let (mut a, _peer) = attached(vec![pane(0, None)], &[(pane_id(0), &g)]);
+        let mut backend = NullBackend::new(SCREEN);
+        into_copy_mode(&mut a, &mut backend);
+        tap(&mut a, &mut backend, &[b"Y"]);
+        assert_eq!(backend.clipboard, vec!["cargo test -p artm".to_owned()]);
+    }
+
+    /// The invariant `Marked` exists for: a keyboard selection and a mouse
+    /// selection can never both be live, so a press replaces one and `v`
+    /// replaces the other. Two live selections would highlight one region and
+    /// yank another.
+    #[test]
+    fn a_mouse_press_replaces_a_keyboard_selection_rather_than_joining_it() {
+        let g = grid_with("cargo test -p artm", Size::new(60, 39));
+        let (mut a, _peer) = attached_for_the_mouse(&g);
+        let mut backend = NullBackend::new(SCREEN);
+        into_copy_mode(&mut a, &mut backend);
+        tap(&mut a, &mut backend, &[b"0", b"v", b"e"]);
+        assert_eq!(a.marked_text().as_deref(), Some("cargo"));
+        assert!(a.mouse_selection().is_none(), "the keyboard made this one");
+
+        let rect = a.bench.rect_of(SCREEN, PaneRole::View).expect("the layout fits");
+        let click = sgr(0, rect.x + 6, rect.y, true);
+        tap(&mut a, &mut backend, &[&click]);
+        assert!(a.mouse_selection().is_some(), "the press is now the selection");
+        assert_eq!(a.marked_text().as_deref(), Some(""), "and the keyboard's is gone");
+    }
+
+    /// Leaving copy mode with a selection up: the highlight goes, the cursor
+    /// goes, and the view goes back to the live pane — because the next key
+    /// types into it.
+    #[test]
+    fn leaving_copy_mode_with_a_selection_up_drops_all_of_it() {
+        let g = shell_with_history();
+        let (mut a, mut peer) = attached(vec![pane(0, None)], &[(pane_id(0), &g)]);
+        let mut backend = NullBackend::new(SCREEN);
+        into_copy_mode(&mut a, &mut backend);
+
+        let rows = i64::from(g.size().rows);
+        let window = g.snapshot_window(
+            artm_core::Region { top: -20, bot: rows - 20, left: 0, right: g.size().cols },
+            g.size().rows,
+        );
+        peer.say(&DaemonMsg::Snapshot { pane: pane_id(0), grid: Box::new(window) }).unwrap();
+        pump(&mut a, &mut backend);
+        assert_eq!(a.scrolled_back(), Some(20), "a window is up");
+        let _ = peer.received();
+
+        // `k` rather than `j`: the window's last row is where the cursor was
+        // pinned, so `j` is a request for rows this peer is not going to send.
+        tap(&mut a, &mut backend, &[b"V", b"k"]);
+        assert_eq!(a.router.mode(), Mode::VisualLine);
+        let selected = a.marked_text().expect("two lines are selected");
+        assert!(selected.contains('\n'), "a line-wise selection of two rows: {selected:?}");
+        assert!(!a.highlight().is_empty(), "and they are highlighted");
+
+        tap(&mut a, &mut backend, &[b"q"]);
+        assert_eq!(a.router.mode(), Mode::Insert);
+        assert!(a.marked_text().is_none(), "a selection nothing can extend is not a selection");
+        assert!(a.copy_cursor().is_none(), "and the cursor goes with the mode");
+        assert!(a.highlight().is_empty());
+        assert_eq!(a.scrolled_back(), None, "the view is live before the next key types into it");
+    }
+
+    /// `<Esc>` from a visual mode is one step back, so the selection goes and
+    /// the cursor stays: the user is still reading.
+    #[test]
+    fn escaping_a_visual_mode_drops_the_selection_and_keeps_the_cursor() {
+        let g = grid_with("cargo test -p artm", Size::new(60, 39));
+        let (mut a, _peer) = attached(vec![pane(0, None)], &[(pane_id(0), &g)]);
+        let mut backend = NullBackend::new(SCREEN);
+        into_copy_mode(&mut a, &mut backend);
+        tap(&mut a, &mut backend, &[b"0", b"v", b"l"]);
+        assert_eq!(a.marked_text().as_deref(), Some("ca"), "the motion extended it");
+        // Two, because a lone `<Esc>` waits for the decoder to rule out an
+        // escape sequence; the second resolves the first.
+        tap(&mut a, &mut backend, &[b"\x1b\x1b"]);
+        assert_eq!(a.router.mode(), Mode::Copy);
+        assert!(a.marked_text().is_none());
+        assert!(a.copy_cursor().is_some(), "copy mode is still up, so its cursor is too");
+    }
+
+    /// `g g` is the one motion whose answer the client cannot compute: how far
+    /// back there is to go is the daemon's, so the key asks.
+    #[test]
+    fn going_to_the_top_of_the_history_asks_the_daemon_how_far_that_is() {
+        let g = shell_with_history();
+        let (mut a, mut peer) = attached(vec![pane(0, None)], &[(pane_id(0), &g)]);
+        let mut backend = NullBackend::new(SCREEN);
+        into_copy_mode(&mut a, &mut backend);
+        let _ = peer.received();
+
+        tap(&mut a, &mut backend, &[b"g", b"g"]);
+        let sent = peer.received().expect("decode");
+        assert!(
+            sent.iter().any(|m| matches!(m, ClientMsg::Scroll { to: ScrollTarget::Top, .. })),
+            "g g asks the daemon how far back there is to go: {sent:?}"
+        );
+    }
+
+    /// The two halves joined: `/` opens the one line editor there is, the
+    /// typing goes into it rather than to the pane, and `<CR>` hands the line
+    /// to the matcher. If this regresses, copy mode has a key that opens a box
+    /// nothing comes out of — or, worse, a `/` that types a slash into a shell.
+    #[test]
+    fn slash_opens_a_prompt_whose_line_moves_the_cursor_to_the_match() {
+        let g = grid_with("cargo test -p artm", Size::new(60, 39));
+        let (mut a, _peer) = attached(vec![pane(0, None)], &[(pane_id(0), &g)]);
+        let mut backend = NullBackend::new(SCREEN);
+        into_copy_mode(&mut a, &mut backend);
+        tap(&mut a, &mut backend, &[b"0"]);
+        let from = a.copy_cursor().expect("copy mode has a cursor");
+
+        tap(&mut a, &mut backend, &[b"/"]);
+        assert!(a.overlay_has_keyboard(), "the prompt has the keyboard");
+        assert_eq!(a.prompt_text().as_deref(), Some(""), "and it is empty");
+
+        tap(&mut a, &mut backend, &[b"artm"]);
+        assert_eq!(a.prompt_text().as_deref(), Some("artm"), "the typing went into the box");
+
+        tap(&mut a, &mut backend, &[b"\r"]);
+        assert!(!a.overlay_has_keyboard(), "<CR> closes it");
+        let at = a.copy_cursor().expect("a cursor");
+        assert_eq!(at.line, from.line, "the match is on this line");
+        assert_eq!(at.col, 14, "and `artm` starts at column 14 of `cargo test -p artm`");
+        assert_eq!(a.router.mode(), Mode::Copy, "searching does not leave copy mode");
+    }
+
+    /// `<Esc>` on the prompt abandons it, and abandoning means no search at
+    /// all: not an empty pattern, not a scan, and nothing for `n` to repeat.
+    #[test]
+    fn escaping_the_search_prompt_searches_for_nothing() {
+        let g = grid_with("cargo test -p artm", Size::new(60, 39));
+        let (mut a, mut peer) = attached(vec![pane(0, None)], &[(pane_id(0), &g)]);
+        let mut backend = NullBackend::new(SCREEN);
+        into_copy_mode(&mut a, &mut backend);
+        tap(&mut a, &mut backend, &[b"0"]);
+        let from = a.copy_cursor().expect("a cursor");
+        let _ = peer.received();
+
+        // Two `<Esc>`s, because a lone one waits for the decoder to rule out an
+        // escape sequence; the second resolves the first.
+        tap(&mut a, &mut backend, &[b"?", b"artm", b"\x1b\x1b"]);
+        assert!(!a.overlay_has_keyboard(), "<Esc> closes the prompt");
+        assert!(a.prompt_text().is_none());
+        assert_eq!(a.copy_cursor(), Some(from), "and the cursor did not move");
+        assert!(
+            rows_asked_for(&peer.received().unwrap_or_default()).is_empty(),
+            "an abandoned prompt must not have asked for a window"
+        );
+        assert_eq!(
+            a.last_pattern(),
+            None,
+            "an abandoned prompt leaves nothing for n to repeat, not even an empty pattern"
+        );
+    }
+
+    /// A pattern that is not in the window on hand walks back a window at a
+    /// time rather than asking for the history at once.
+    #[test]
+    fn a_search_for_something_outside_the_first_window_walks_back_through_history() {
+        // A pane whose history holds the needle well above the viewport.
+        let mut g = Grid::new(Size::new(60, 39), Limits::default());
+        g.feed(b"the needle is here\r\n");
+        for i in 0..200 {
+            g.feed(format!("line {i}\r\n").as_bytes());
+        }
+        let (mut a, mut peer) = attached(vec![pane(0, None)], &[(pane_id(0), &g)]);
+        let mut backend = NullBackend::new(SCREEN);
+        into_copy_mode(&mut a, &mut backend);
+        let _ = peer.received();
+
+        a.submit_search("needle", Toward::Older).expect("the search starts");
+        let asked = rows_asked_for(&peer.received().expect("decode"));
+        assert_eq!(asked.len(), 1, "one bounded request, not the whole transcript: {asked:?}");
+        let mut next = asked[0];
+        assert!(next < 0, "a window of history is above the viewport: {next}");
+
+        // The daemon answers with that window, the scan asks for the next one,
+        // and so on until the needle turns up.
+        let mut windows = 1;
+        loop {
+            windows += 1;
+            assert!(windows < copy::SEARCH_WINDOWS, "the scan must terminate");
+            let rows = i64::from(g.size().rows);
+            let window = g.snapshot_window(
+                artm_core::Region { top: next, bot: next + rows, left: 0, right: g.size().cols },
+                g.size().rows,
+            );
+            peer.say(&DaemonMsg::Snapshot { pane: pane_id(0), grid: Box::new(window) }).unwrap();
+            pump(&mut a, &mut backend);
+            let more = rows_asked_for(&peer.received().expect("decode"));
+            assert!(more.len() <= 1, "a scan asks for one window per answer: {more:?}");
+            match more.first() {
+                Some(top) => next = *top,
+                None => break,
+            }
+        }
+        assert!(windows > 2, "the needle was in the first window, so this proves nothing");
+        assert!(
+            a.status_line().contains("needle"),
+            "the match is reported on the status row: {}",
+            a.status_line()
+        );
+        let at = a.copy_cursor().expect("a cursor");
+        assert!(at.line < 0, "the match is in the history, not on the live screen: {at:?}");
+    }
+
+    #[test]
+    fn n_with_no_pattern_says_so_rather_than_doing_nothing() {
+        let g = shell_with_history();
+        let (mut a, _peer) = attached(vec![pane(0, None)], &[(pane_id(0), &g)]);
+        let mut backend = NullBackend::new(SCREEN);
+        into_copy_mode(&mut a, &mut backend);
+        tap(&mut a, &mut backend, &[b"n"]);
+        assert!(a.status_line().contains("no pattern"), "{}", a.status_line());
+    }
+
+    /// The two refusals, which are decisions rather than gaps: a client's rows
+    /// carry no prompt mark and this client spawns nothing. If either silently
+    /// started guessing, this is what would notice.
+    #[test]
+    fn the_prompt_and_open_bindings_refuse_by_name_rather_than_guessing() {
+        let g = shell_with_history();
+        let (mut a, _peer) = attached(vec![pane(0, None)], &[(pane_id(0), &g)]);
+        let mut backend = NullBackend::new(SCREEN);
+        into_copy_mode(&mut a, &mut backend);
+
+        tap(&mut a, &mut backend, &[b"g", b"p"]);
+        let said = a.status_line();
+        assert!(said.contains("OSC 133"), "it must name what is missing: {said}");
+        assert!(said.contains("screen-scraping"), "and why it will not guess: {said}");
+
+        tap(&mut a, &mut backend, &[b"g", b"o"]);
+        let said = a.status_line();
+        assert!(said.contains("never spawns"), "{said}");
+    }
     // ------------------------------------------- selecting with the mouse
 
     /// The request, end to end: drag over text in the shell pane, and let go.
@@ -4412,7 +5250,7 @@ mod tests {
         for _ in 0..3 {
             a.step(&mut driver, &mut backend).expect("step");
         }
-        assert_eq!(a.selection.map(Selection::phase), Some(Phase::Dragging));
+        assert_eq!(a.mouse_selection().map(Selection::phase), Some(Phase::Dragging));
         assert!(
             a.painter()
                 .screen()
@@ -4455,7 +5293,7 @@ mod tests {
         let (_exit, _b) = drive(&mut a, &[&in_shell, &drag, &in_roster]);
         assert_eq!(a.bench.focus(), PaneRole::Tree);
         assert!(
-            a.selection.is_none_or(Selection::is_empty),
+            a.mouse_selection().is_none_or(Selection::is_empty),
             "clicking somewhere else is how a user clears a selection"
         );
     }
@@ -4475,7 +5313,7 @@ mod tests {
         let (_exit, backend) = drive(&mut a, &[&press, &drag, &release, &wheel_up]);
         assert_eq!(backend.clipboard, vec!["precious".to_owned()]);
         assert_eq!(
-            a.selection.map(Selection::span),
+            a.mouse_selection().map(Selection::span),
             Some((Pos::new(0, 0), Pos::new(7, 0))),
             "a wheel notch is not a press and must not re-anchor anything"
         );
@@ -4505,7 +5343,7 @@ mod tests {
             a.step(&mut driver, &mut backend).expect("step");
         }
         assert_eq!(backend.clipboard, vec!["first".to_owned()], "copied before anything moved");
-        assert!(a.selection.is_some());
+        assert!(a.mouse_selection().is_some());
 
         // The shell says something, which is what a shell does.
         g.feed(b"\r\nsecond line");
@@ -4516,7 +5354,7 @@ mod tests {
         })
         .expect("say");
         a.step(&mut driver, &mut backend).expect("step");
-        assert!(a.selection.is_none(), "the screen under the highlight moved");
+        assert!(a.mouse_selection().is_none(), "the screen under the highlight moved");
         assert_eq!(
             backend.clipboard,
             vec!["first".to_owned()],
@@ -4591,7 +5429,7 @@ mod tests {
         let rect = a.bench.rect_of(SCREEN, PaneRole::View).expect("fits");
         let press = sgr(0, rect.x, rect.y, true);
         let (_exit, backend) = drive(&mut a, &[&press]);
-        assert!(a.selection.is_none(), "passthrough means artm does not act on the mouse");
+        assert!(a.mouse_selection().is_none(), "passthrough means artm does not act on the mouse");
         assert!(backend.clipboard.is_empty());
         let sent = peer.received().expect("decode");
         assert!(
@@ -4616,7 +5454,7 @@ mod tests {
         let drag = sgr(32, SCREEN.cols - 1, view.y, true);
         let (_exit, _b) = drive(&mut a, &[&press, &drag]);
         assert_eq!(
-            a.selection.map(Selection::head),
+            a.mouse_selection().map(Selection::head),
             Some(Pos::new(view.w - 1, 0)),
             "the head stops at the last column the view's own content has"
         );
@@ -4777,10 +5615,17 @@ mod tests {
     /// The modes this client still has nothing behind keep saying so.
     #[test]
     fn a_mode_with_nothing_behind_it_still_names_the_key_that_undoes_it() {
-        let note = unserved_mode(Mode::Search).expect("search is not served");
-        assert!(note.contains("matcher"), "what is missing is named: {note}");
+        // Search is *served* now — a prompt reads the line and `copy::Scan`
+        // looks through the rows — so what is left to say about the mode is
+        // that it is not where search lives. A user keymap can still bind
+        // `mode.search`, so the sentence has to keep naming the way out.
+        let note = unserved_mode(Mode::Search).expect("search mode itself binds nothing");
+        assert!(note.contains("/ and ?"), "the keys that do it are named: {note}");
         assert!(note.contains("<Esc> leaves"), "{note}");
         assert_eq!(unserved_mode(Mode::Command), None, "command mode is a prompt now");
+        for mode in [Mode::Visual, Mode::VisualLine, Mode::VisualBlock] {
+            assert_eq!(unserved_mode(mode), None, "{} selects for real now", mode.name());
+        }
     }
 
     /// The modes that *are* served say nothing extra, so the row is not a
@@ -5072,7 +5917,15 @@ mod tests {
         let drawn = (0..SCREEN.rows).any(|r| a.painter().row_text(r).contains(&first));
         assert!(drawn, "the window's first line must appear on the composed screen");
         assert!(a.status_line().contains("20 lines back"), "{}", a.status_line());
-        assert!(a.cursor().is_none(), "the live cursor is not on this screen");
+        // The live cursor is not on this screen, and copy mode's is: it moved
+        // by the same half page the view did, so it is on the same row of the
+        // terminal it was on before the key — which is what makes `<C-u>` read
+        // as paging rather than as the cursor and the screen sliding apart.
+        let (role, pos, shape, visible) = a.cursor().expect("copy mode has a cursor of its own");
+        assert_eq!(role, PaneRole::View);
+        assert_eq!(shape, artm_grid::CursorShape::Block);
+        assert!(visible);
+        assert_eq!(pos.row, SCREEN.rows.min(g.size().rows) - 1, "the row it was already on");
     }
 
     /// Leaving copy mode is how you get back, and it must not need a round trip

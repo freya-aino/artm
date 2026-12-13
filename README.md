@@ -162,9 +162,17 @@ Under `artm` it now has a selection of its own: drag in the view and what
 you cover is highlighted as you go, and letting go copies it with an OSC 52, so
 the text lands on the clipboard of the machine in front of you even across ssh.
 Nothing replies to an OSC 52, so the status row says what artm sent rather than
-claiming your terminal took it. A selection goes away when the pane's output
-scrolls under it, because there is no scrollback in a client to anchor it to —
-what was already copied stays copied.
+claiming your terminal took it. A *mouse* selection goes away when the pane's
+output scrolls under it, because screen cells are all it is anchored to — what
+was already copied stays copied.
+
+**Or select with the keyboard.** `[` enters copy mode, where `h`/`j`/`k`/`l`,
+`w`/`b`/`e`, `0`/`^`/`$`, `g g` and `G` move a cursor over the pane's history,
+`v`/`V`/`<C-v>` anchor a selection the motions extend, and `y` copies it. That
+cursor is anchored to a *line* of the transcript rather than to a cell of the
+screen, so it stays where you put it while the shell goes on printing. `/` and
+`?` open a line editor, type a pattern and artm walks the history a window at a
+time until it finds it; `n` and `N` repeat it.
 
 Two more things are worth knowing before you attach. **It serves thirteen of
 the keymap's chords** and every other binding names itself on the status row
@@ -286,16 +294,16 @@ locking anywhere in `artmd`, and every crate below it owns its state behind
    untried.
 2. **`artm attach` serves twelve chords and no signal.** The loop is built and
    tested; what is thin is what it does with the keymap, which binds over a
-   hundred chords. Copy mode scrolls and has no cursor; see gap 3. And a resize
+   hundred chords. Copy mode is served, search included; see gap 3. And a resize
    is noticed by re-measuring on a 100 ms tick rather than by `SIGWINCH`, because
    `rustix`'s `sigaction` is `unsafe` and this tree forbids `unsafe` outside
    `artm-pty` — so a resize reaches the daemon within a tick instead of at once.
    The lease a client shows is also still local: nothing on the wire carries
    artm-shell's holder, so attaching to a *run's* pane is read-only by
    construction rather than by choice.
-3. **Scrollback has a path to a client, and copy mode has no cursor.** Closed
-   as of 2026-12-13, and what remains is a different gap in the same place.
-   `Grid::snapshot_window` is the explicit scrollback request that
+3. **Scrollback has a path to a client, and copy mode has a cursor.** Closed as
+   of 2026-12-13, both halves, and what remains is a prompt rather than a
+   cursor. `Grid::snapshot_window` is the explicit scrollback request that
    `Grid::snapshot`'s viewport clamp was documented as assuming: a bounded
    window ending at an anchor, clamped to what the pane retains and capped again
    at `MAX_WINDOW_ROWS`, with the region it answers with being **what was
@@ -319,12 +327,24 @@ locking anywhere in `artmd`, and every crate below it owns its state behind
    screen** is up, because nothing is archived while a full-screen program
    draws, so those rows belong to whatever ran before it.
 
-   **What is still missing** is copy mode's own cursor, its motions, its visual
-   modes and search: a keyboard way to *select* rather than to look. Those now
-   sit on top of a view that moves, rather than behind a gap in the protocol.
-   The client's selection is also still anchored to screen cells rather than to
-   lines of the transcript, which is why it is dropped when a pane's content
-   moves.
+   **Copy mode now sits on top of that.** Its cursor is an *absolute line* of
+   the transcript rather than a row of the screen — the window's own
+   coordinates shift down by one every time the shell prints, so a row index
+   would slide onto different text while standing still — and the motions, the
+   three visual modes, `y`/`Y` and a search that walks the history a bounded
+   window at a time are all served. A keyboard selection survives the pane
+   printing underneath it, which the mouse's cannot, because lines are what it
+   is anchored to; the mouse's is still screen cells and is still dropped when
+   the content moves, and the two can never both be live.
+
+   **Search is whole**, and the way it got there is the point: the matcher was
+   built to a seam while there was no line editor in the client, and `/` and `?`
+   were wired to the prompt the day one landed, without either half learning
+   anything about the other. Two copy-mode bindings are refusals rather than
+   gaps: `g p`/`g n` because nothing carries a prompt mark to a client and
+   matching `$` against the screen is the screen-scraping
+   [ADR-0030](SPEC.md) removed, and `g o` because this client starts no
+   processes and nothing says what is under the cursor.
 4. **A `PaneId` is only unique within its session.** Each session gets its own
    slot map, so the first pane of every session is `pane:0@1` — and
    `Registry::find_pane`, offered for exactly that lookup, searches an ambiguous

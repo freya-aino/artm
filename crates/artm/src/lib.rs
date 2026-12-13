@@ -34,6 +34,21 @@
 //!   which is the only clipboard mechanism that works over ssh with no display
 //!   at either end. Nothing replies to an OSC 52, so artm reports what it
 //!   sent rather than that the clipboard was set.
+//! - **Copy mode's cursor is an absolute line, not a row.** [`copy`] is that
+//!   model — a cursor, the motions over it, three selection shapes and a search
+//!   — and the reason it is absolute is that the window a client reads shifts
+//!   under it: `region.top` and `region.bot` both move down by one every time
+//!   the shell prints a line, so a cursor stored as a row index would slide
+//!   onto different text while standing still. [`mirror`] counts the rows that
+//!   leave the live viewport and the translation between the two frames lives
+//!   in one place, which is what makes "the cursor survives a refresh"
+//!   structural rather than hopeful. A keyboard selection and a mouse
+//!   selection are one field for the same kind of reason: they measure in
+//!   different units, so both being live is a state worth making
+//!   unrepresentable. The search in there reads no keys — [`prompt`] is the
+//!   only line editor in this crate and `/` hands it an `Intent` — which is
+//!   what let the matcher be finished and tested before anything could type a
+//!   pattern into it.
 //! - **Nothing here writes to `stdout()`.** Plain text goes through
 //!   [`out::Output`], which owns a duplicate of fd 1; composed frames go
 //!   through artm-term's backend. A test uses `Output::buffer()` and asserts on
@@ -45,6 +60,7 @@
 pub mod attach;
 pub mod cli;
 pub mod client;
+pub mod copy;
 pub mod dash;
 pub mod help;
 pub mod keys;
@@ -68,6 +84,7 @@ pub use attach::{Attachment, Driver, Exit, Overlay, Terminal, Wake};
 // without a terminal anywhere near it.
 pub use artm_term::{NullBackend, RenderBackend, TermCaps};
 pub use client::{Client, Handshake};
+pub use copy::{Cursor, Motion, Shape, Visual};
 pub use dash::Watcher;
 pub use keys::{Dispatch, InputRouter};
 pub use mirror::{Applied, Mirror, PaneMirror};

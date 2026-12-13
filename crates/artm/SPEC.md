@@ -525,14 +525,20 @@ select, release to copy. Requirements, in the order they bite:
 - **An empty or whitespace-only selection copies nothing and clears nothing.** A
   single click is a focus gesture, and a clipboard emptied by one loses what
   the user copied a minute ago.
-- **A selection does not survive the pane's content moving.** A selection is
+- **A *mouse* selection does not survive the pane's content moving.** It is
   anchored to screen cells rather than to lines of the transcript, so a
   highlight left in place as output scrolls under it would mark cells that no
   longer hold the text it was made of. The same answer covers a resize. What was
-  already copied stays copied. A client can now hold a window of history
-  ([`mirror::ScrollView`](src/mirror.rs)), so anchoring a selection to lines
-  rather than to cells has somewhere to live — it is a change to the selection
-  model and is not made here.
+  already copied stays copied. The **keyboard's** selection is the other
+  decision: its ends are absolute lines, so it survives both, and the two are
+  told apart where the content is known to have moved rather than at the
+  gesture. See *Copy mode* below.
+- **A keyboard selection and a mouse selection are never both live.** They
+  disagree by construction — one is screen cells, the other is lines of the
+  transcript — so a client holding both would highlight one region and yank
+  another. One field holds whichever gesture was last made, which makes the
+  state unrepresentable rather than merely avoided; it is the same mechanism
+  `Attachment::overlay` uses to keep two panels from being open.
 - **The copy is an OSC 52, and the status row says what artm *sent*.** Nothing
   replies, so a terminal without the feature is indistinguishable from one that
   obliged, and artm must not claim otherwise. Too much text is refused rather
@@ -545,10 +551,8 @@ select, release to copy. Requirements, in the order they bite:
   to the terminal — which is where its own copy-on-select lives, and taking
   that away to offer a worse copy of it would be a bad trade.
 
-`copy.yank` is served and copies the mouse's selection; it is bound in copy
-mode, which is the only place the default keymap puts it. Copy mode **proper**
-— a keyboard way to make a selection, with motions — is still not here, but it
-is no longer blocked: the rows it would move a cursor over arrive and are drawn.
+`copy.yank` copies whichever selection there is, which is the mouse's unless
+copy mode made one.
 
 ## Scrolling back
 
@@ -584,9 +588,95 @@ decisions, each of which could have gone the other way:
   staled ones, because a dropped delta is resynced with a viewport snapshot and
   would not have staled the window.
 
-The terminal cursor is withheld while a pane is scrolled — the live cursor is
-not on that screen — and the status row says how far back the view is, read
-from the region the daemon served rather than from the one that was asked for.
+The status row says how far back the view is, read from the region the daemon
+served rather than from the one that was asked for. The terminal cursor is
+withheld while a pane is scrolled and copy mode is not up — the live cursor is
+not on that screen — and is copy mode's own when it is.
+
+## Copy mode
+
+A keyboard cursor over a pane's history, the selections it makes, and a search.
+`src/copy.rs` is the model and the attach loop is its driver, the way
+`src/select.rs` is the mouse's. Requirements:
+
+- **The cursor is an absolute line, and that is structural rather than
+  careful.** The window a client reads is `region.top .. region.bot` in the
+  pane's own coordinates and *both ends shift down by one every time the shell
+  prints a line*, so a cursor stored as a row index would slide onto different
+  text while standing still. `PaneMirror::scrolled_lines` counts the rows that
+  have left the live viewport and `scrolled + r` is the absolute line at pane
+  row `r`; a served window records the absolute line of its first row once,
+  when it arrives, and every translation between the two frames goes through
+  `copy::Window`. A cursor whose line is above the served window has **fallen
+  off the history**, which is reported rather than clamped silently.
+- **The count is the client's own and has one hole, which is named.** The
+  daemon keeps the same number per client and never sends it, so the client
+  counts the rows its own live grid archives. Message order makes that sound: a
+  window snapshot is processed after every delta the daemon produced before
+  serving it. A **dropped** delta is the hole — the rows that scrolled away
+  during a resync gap were never counted — so the frame can slip by that many
+  lines, and `g g`, `G` or re-entering copy mode re-pin it from a served
+  window. Counted and bounded beats guessed.
+- **A motion may name a line the client has not got.** `k` at the top of the
+  window is the ordinary way to page backwards: the cursor moves first and
+  absolutely, the loop then asks for the window containing it, and the cursor
+  is already right when the rows arrive. A motion that **reads** text — the
+  word and line motions — stops at the window's edge instead, because there is
+  nothing there to read. A request that could not be sent pulls the cursor back
+  onto the rows there are, so a daemon without `SCROLLBACK` cannot strand it.
+- **`g g` and `G` ask.** How far back the retained history goes is the
+  daemon's, so these are the two motions whose answer cannot be computed here.
+- **`<C-u>` and `<C-d>` move the view by exactly half a page, as before.** The
+  cursor comes along, but the *view* movement is not derived from where the
+  cursor ended up: a cursor in the middle of the window must not make the key
+  scroll sometimes and not others.
+- **Three selection shapes, two of which are `select::Selection`.** A
+  character-wise and a line-wise selection *are* a run of text, so their ends
+  are lowered into pane rows and handed to the model that already gets rects
+  and trailing-blank trimming right. A **block** is not a run of text — that
+  type's own specification says a column block is a different gesture — so it
+  is the one shape `copy::Visual` implements itself: one rect, and a column of
+  fragments joined with newlines.
+- **A visual mode is copy mode with a selection, and binds copy mode's
+  motions.** They were missing rather than withheld: `v`, `V` and `<C-v>` were
+  bound from the first commit and the modes they enter bound only their own way
+  out, and a mode swallows every key it has no binding for. `y` takes the
+  selection and ends the visual mode; `<Esc>` drops the selection and stays in
+  copy mode; leaving copy mode drops the cursor, the selection and any search
+  in flight, and returns the view to the live pane.
+- **A selection is clipped to the rows the client holds, for the highlight and
+  for the yank alike.** The client holds one window, so a `y` that copied rows
+  nobody sent would be inventing them, and one that copied less than was
+  highlighted would be the worse half of the same compromise.
+- **A search is several bounded requests, never one big one.**
+  `MAX_WINDOW_ROWS` caps a window whatever is asked for, and that cap is what
+  keeps a page-up from costing the history, so `copy::Scan` matches in the
+  window on hand and names the next one. One request per answer, bounded by
+  `SEARCH_WINDOWS`, and a window the daemon served twice is the end of the
+  history rather than a loop. The match is a plain substring: a regex is a
+  dependency, a second syntax and a way to spend unbounded time on one row.
+- **The line of a search comes from the one line editor there is.** `/` and `?`
+  open [the line editor](#the-line-editor) carrying their direction as its `Intent`,
+  and `<CR>` hands the finished line to the matcher; `<Esc>` abandons without
+  searching, leaving not even an empty pattern for `n` to repeat. The two
+  halves were specified on either side of one seam and joined across it, which
+  is the whole argument for the capture design: a search that shipped a line
+  editor of its own would have been the second one in this client.
+- **Two bindings are refusals, and the refusals are the decisions.**
+  - `g p` / `g n`, previous and next prompt. A prompt *is* marked in this tree
+    — artm-shell frames the agent's bash with nonce-signed OSC 133 — but
+    nothing carries the mark to a client: artm-grid counts OSC 133 as
+    unhandled, `SnapshotRow` is runs and a wrapped flag, and so the rows a
+    client holds say nothing about which of them is a prompt. Matching `$` or
+    `❯` against the rendered text is the
+    [screen-scraping ADR-0030 removed](../../SPEC.md). The key says what it
+    would take — a prompt mark retained per row and carried in the snapshot.
+  - `g o`, open under cursor. "Open" means handing something to a program, and
+    this client starts no processes; a key that shelled out to `xdg-open` would
+    run a program chosen by text on a screen an agent's own output controls.
+    Nor does artm know what is under the cursor: a terminal that can open a
+    link knows it is a link because the program said so with an OSC 8
+    hyperlink, which artm-grid also does not retain. `Y` yanks the line.
 
 ## The keys, on screen
 
@@ -667,9 +757,11 @@ leader and stopped is asking is "what is under this key". Requirements:
 
 ## Asking for a line, and choosing from a list
 
-Twelve of the default bindings need one of two primitives the client did not
-have, and until it had them every one of them reported its own name on the
-status row. Both are **pure models**, like the which-key panel: text and
+A dozen-odd of the default bindings need one of two primitives the client did
+not have, and until it had them every one of them reported its own name on the
+status row — `/` and `?` among them, which is why copy mode's search was built
+to a seam and wired to this the day it existed rather than growing a second
+editor. Both are **pure models**, like the which-key panel: text and
 arithmetic, no compositor and no socket, so what they render and what a
 keystroke does to them are testable without a terminal.
 
@@ -739,6 +831,7 @@ claims.
 | `<leader> S` | `CreateSession` with the name, in the attached session's folder, followed by an `Attach` of this client's own — the daemon answers with the session it made and leaves the attachment where it was |
 | `<leader> F`, `<leader> G` | the branch for a worktree session or a worktree agent, as `CreateSession { branch }` and `SpawnHarness { branch }` |
 | `:` | a command line over a **small, closed** set of commands, each spelled as the action it runs so there is one implementation per thing artm does. Anything else is refused by name, with the list. `:q` detaches and does not kill, which is the one place this differs from vim on purpose |
+| `/`, `?` | a pattern to look for in the pane's history, with the direction carried as the prompt's own `Intent` so the key that opened the box is still known when the line comes back. `<CR>` hands it to [copy mode's](#copy-mode) matcher; `<Esc>` abandons without searching |
 | `<leader> a`, `<leader> s` | the agent and session pickers |
 | `<leader> b` | **refused**, and the refusal names what is missing: there is no broadcast on the wire, and a client-side fan-out would reach only the attached session's agents — the daemon resolves a `PaneId` through the attachment — while typing into whatever the rest are running, on the strength of a `TaskState` the client is explicitly not allowed to treat as a certainty |
 

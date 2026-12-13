@@ -139,7 +139,10 @@ assertion — plus `the_default_keymap_resolves_and_is_free_of_unintended_ambigu
 keymap shipped with: `:` entered command mode, command mode bound nothing, and
 nothing bound is nothing to press to get out. `Keymap::is_escapable` is the
 invariant and `KeyProblem::StrandedMode` is what `artm keys check` says when a
-user's own keymap breaks it.
+user's own keymap breaks it. `motions_are_bound_in_every_mode_that_selects` is
+the sibling of that bug, found the same way: the three visual modes bound their
+way out and nothing else, so a selection could be started and never extended,
+and they now carry copy mode's motions, `y` and the search keys.
 
 ## Known gaps
 

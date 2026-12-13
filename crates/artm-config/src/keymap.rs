@@ -781,6 +781,76 @@ pub const DEFAULT_BINDINGS: &[(&str, &str, &str)] = &[
     ("copy", "g p", "copy.prev_prompt"),
     ("copy", "g n", "copy.next_prompt"),
     ("copy", "g o", "copy.open_under_cursor"),
+    // --- the visual modes, which are copy mode with a selection ---
+    //
+    // The same motions again, in each of the three. They were *missing* rather
+    // than deliberately absent: `v`, `V` and `<C-v>` were bound from the first
+    // commit and the modes they enter bound nothing but their own way out, so a
+    // selection could be started and then not extended — and a mode swallows
+    // every key it has no binding for, so `v` then `w` was a key that vanished.
+    //
+    // Listed per mode rather than inherited, because a keymap with inheritance
+    // is a keymap where `artm keys list` no longer tells you what a mode does,
+    // and this file is the one place that answer comes from. The cost is three
+    // copies of one list, which `motions_are_bound_in_every_mode_that_selects`
+    // holds in step.
+    ("visual", "h", "copy.left"),
+    ("visual", "j", "copy.down"),
+    ("visual", "k", "copy.up"),
+    ("visual", "l", "copy.right"),
+    ("visual", "w", "copy.word_forward"),
+    ("visual", "b", "copy.word_back"),
+    ("visual", "e", "copy.word_end"),
+    ("visual", "0", "copy.line_start"),
+    ("visual", "^", "copy.line_first_nonblank"),
+    ("visual", "$", "copy.line_end"),
+    ("visual", "g g", "copy.top"),
+    ("visual", "G", "copy.bottom"),
+    ("visual", "<C-u>", "copy.half_page_up"),
+    ("visual", "<C-d>", "copy.half_page_down"),
+    ("visual", "y", "copy.yank"),
+    ("visual", "/", "search.forward"),
+    ("visual", "?", "search.backward"),
+    ("visual", "n", "search.next"),
+    ("visual", "N", "search.prev"),
+    ("visual-line", "h", "copy.left"),
+    ("visual-line", "j", "copy.down"),
+    ("visual-line", "k", "copy.up"),
+    ("visual-line", "l", "copy.right"),
+    ("visual-line", "w", "copy.word_forward"),
+    ("visual-line", "b", "copy.word_back"),
+    ("visual-line", "e", "copy.word_end"),
+    ("visual-line", "0", "copy.line_start"),
+    ("visual-line", "^", "copy.line_first_nonblank"),
+    ("visual-line", "$", "copy.line_end"),
+    ("visual-line", "g g", "copy.top"),
+    ("visual-line", "G", "copy.bottom"),
+    ("visual-line", "<C-u>", "copy.half_page_up"),
+    ("visual-line", "<C-d>", "copy.half_page_down"),
+    ("visual-line", "y", "copy.yank"),
+    ("visual-line", "/", "search.forward"),
+    ("visual-line", "?", "search.backward"),
+    ("visual-line", "n", "search.next"),
+    ("visual-line", "N", "search.prev"),
+    ("visual-block", "h", "copy.left"),
+    ("visual-block", "j", "copy.down"),
+    ("visual-block", "k", "copy.up"),
+    ("visual-block", "l", "copy.right"),
+    ("visual-block", "w", "copy.word_forward"),
+    ("visual-block", "b", "copy.word_back"),
+    ("visual-block", "e", "copy.word_end"),
+    ("visual-block", "0", "copy.line_start"),
+    ("visual-block", "^", "copy.line_first_nonblank"),
+    ("visual-block", "$", "copy.line_end"),
+    ("visual-block", "g g", "copy.top"),
+    ("visual-block", "G", "copy.bottom"),
+    ("visual-block", "<C-u>", "copy.half_page_up"),
+    ("visual-block", "<C-d>", "copy.half_page_down"),
+    ("visual-block", "y", "copy.yank"),
+    ("visual-block", "/", "search.forward"),
+    ("visual-block", "?", "search.backward"),
+    ("visual-block", "n", "search.next"),
+    ("visual-block", "N", "search.prev"),
     // --- the agentic bindings, which are the point of the product ---
     ("normal", "<leader> a", "agent.picker"),
     ("normal", "<leader> d", "view.dashboard"),
@@ -1071,6 +1141,48 @@ mod tests {
             insert.is_empty(),
             "insert mode must pass everything to the pane, found {insert:?}"
         );
+    }
+
+    /// A visual mode with no motions is a selection that cannot be extended,
+    /// and a mode swallows every key it has no binding for — so `v` then `w`
+    /// used to be a keystroke that vanished. If this regresses, one of the
+    /// three visual modes quietly stops being able to select anything.
+    #[test]
+    fn motions_are_bound_in_every_mode_that_selects() {
+        let map = Keymap::resolve(&KeymapConfig::default()).unwrap();
+        let in_copy: Vec<String> = map
+            .iter()
+            .filter(|(m, _, _)| *m == Mode::Copy)
+            .map(|(_, _, b)| b.action.clone())
+            .filter(|a| {
+                // The prompt motions and `g o` are refusals rather than
+                // motions, and `Y` needs no selection; everything else copy
+                // mode can do to a cursor, a visual mode must be able to do.
+                a.starts_with("copy.")
+                    && !matches!(
+                        a.as_str(),
+                        "copy.prev_prompt"
+                            | "copy.next_prompt"
+                            | "copy.open_under_cursor"
+                            | "copy.yank_line"
+                    )
+            })
+            .collect();
+        assert!(in_copy.len() > 10, "copy mode's own motions: {in_copy:?}");
+        for mode in [Mode::Visual, Mode::VisualLine, Mode::VisualBlock] {
+            let here: Vec<String> = map
+                .iter()
+                .filter(|(m, _, _)| *m == mode)
+                .map(|(_, _, b)| b.action.clone())
+                .collect();
+            for action in &in_copy {
+                assert!(
+                    here.contains(action),
+                    "{} does not bind {action}, so a selection cannot be extended by it",
+                    mode.name()
+                );
+            }
+        }
     }
 
     #[test]

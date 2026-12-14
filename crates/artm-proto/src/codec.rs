@@ -36,8 +36,32 @@ impl MessageCodec for PostcardCodec {
         Ok(())
     }
 
+    /// Decode, and **refuse a frame the decoder did not consume**.
+    ///
+    /// `postcard::from_bytes` stops when the value is complete and ignores
+    /// whatever follows, which is the wrong answer for a framed protocol: the
+    /// length prefix already said how long this message is, so bytes left over
+    /// mean the frame and the value disagree. That happens when a length
+    /// prefix is corrupted, when two payloads are concatenated, and — the case
+    /// that matters here — when a peer encoded a *newer, longer* form of a
+    /// message whose prefix this build still recognises. Ignoring the tail
+    /// decodes a truncated value and calls it a success.
+    ///
+    /// So this takes the value and checks the remainder. `artm-grid`'s delta
+    /// and snapshot types are the reason this is not paranoia: they are the
+    /// biggest things on this wire and the ones most likely to grow a field.
     fn decode<T: DeserializeOwned>(&self, bytes: &[u8]) -> Result<T> {
-        postcard::from_bytes(bytes).map_err(|e| Error::protocol(format!("postcard decode: {e}")))
+        let (value, rest) = postcard::take_from_bytes(bytes)
+            .map_err(|e| Error::protocol(format!("postcard decode: {e}")))?;
+        if !rest.is_empty() {
+            return Err(Error::protocol(format!(
+                "postcard decode: {} byte(s) of {} left over; the frame and the message disagree \
+                 about this message's length",
+                rest.len(),
+                bytes.len()
+            )));
+        }
+        Ok(value)
     }
 }
 
@@ -199,5 +223,33 @@ mod tests {
             c.encode(&sample(), &mut buf).unwrap();
             assert_eq!(c.decode::<Sample>(&buf).unwrap(), sample(), "{id:?}");
         }
+    }
+
+    /// A frame the decoder did not finish reading is an error, not a success.
+    ///
+    /// `postcard::from_bytes` ignores a tail. For a protocol whose frames carry
+    /// their own length that is a silent truncation: the commonest way to get
+    /// here is a peer encoding a longer form of a message this build still
+    /// recognises the start of, and decoding the prefix and discarding the rest
+    /// produces a value that is *wrong rather than refused*.
+    #[test]
+    fn a_frame_with_bytes_left_over_is_refused_rather_than_truncated() {
+        let codec = PostcardCodec;
+        let mut bytes = Vec::new();
+        codec.encode(&sample(), &mut bytes).expect("encode");
+        let clean: Sample = codec.decode(&bytes).expect("the exact frame decodes");
+        assert_eq!(clean, sample());
+
+        let mut extended = bytes.clone();
+        extended.extend_from_slice(&[0xff, 0x00, 0x7f]);
+        let err = codec.decode::<Sample>(&extended).expect_err("a tail must be refused");
+        let text = err.to_string();
+        assert!(text.contains("left over"), "the error says what was wrong: {text}");
+        assert!(text.contains('3'), "and how much was left: {text}");
+
+        // Two payloads in one frame is the same fault from the other direction.
+        let mut doubled = bytes.clone();
+        doubled.extend_from_slice(&bytes);
+        assert!(codec.decode::<Sample>(&doubled).is_err(), "two messages are not one message");
     }
 }

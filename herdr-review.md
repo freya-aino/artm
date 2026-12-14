@@ -153,12 +153,28 @@ id safe to hand to an agent, and it is ~30 lines.
 
 - **Assert each enum variant's integer tag by name**
   (`src/protocol/wire.rs:1957-2010`): `TerminalHello == 0`, `Input == 1`,
-  `ClientShellHello == 11`. artm's goldens pin payloads, which catches an
-  *inserted* variant only if a golden covers that enum, and reports a hex diff
-  instead of naming the variant.
+  `ClientShellHello == 11`.
+
+  **Correction, on reading artm's own tests: artm already has this, and a
+  stronger form of it.** `pin_tags` in `crates/artm-proto/tests/golden.rs:79`
+  asserts the tag of every variant of `ClientMsg`, `DaemonMsg`, `LayoutOp`,
+  `ScrollTarget` and `HelloError` by position, with the failure message naming
+  the variant and telling the reader to append instead — and each list is
+  **backed by an exhaustive match**, so adding a variant is a *compile error in
+  the test file* rather than a test that keeps passing while covering less than
+  it claims. herdr's version is a flat list of assertions and has no such guard.
+  Nothing to implement; the finding stands as a check that was already made.
 - **Reject trailing bytes** (`src/protocol/wire.rs:1698-1710`): assert the
   decoder consumed exactly the claimed frame length. Postcard will happily stop
   early, so a corrupted prefix or two concatenated payloads decodes quietly.
+
+  **Implemented** — *"Refuse a frame the decoder did not finish reading"*.
+  `PostcardCodec::decode` now takes the value and checks the remainder, because
+  the length prefix has already said how long the message is: bytes left over
+  mean the frame and the value disagree. The case that motivated it is not
+  corruption but a peer encoding a **newer, longer** form of a message whose
+  prefix this build still recognises — ignoring the tail decodes a truncated
+  value and calls it a success.
 
 Their own golden comment is the right rule and artm should adopt the wording:
 *"A mismatch requires a new named codec; do not update a v1 digest to bless a

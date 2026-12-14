@@ -539,6 +539,18 @@ Requirements on the keymap itself:
 - A binding that is a **prefix** of another is reported as ambiguous, and both
   must remain reachable. Partial chords are recognised so input waits for more
   rather than firing early.
+- **A half-typed chord waits for the user, not for a clock.** It ends when a key
+  completes it, when a key cannot continue it, or when `<Esc>` abandons it —
+  and `<Esc>` is reported as a *cancellation* rather than as a key bound to
+  nothing, because changing your mind is not a mistake. `keymap.timeout` used
+  to discard a chord after 600 ms, which took the leader back from under
+  anyone who paused to read the which-key panel that the leader had just
+  raised, and `keymap.timeout_leader` was a second deadline that nothing ever
+  read; it is **removed**, on the precedent of
+  [removing `temperature`](#why-removing-temperature-did-not-bump-schema_version).
+  `keymap.timeout` survives with the one job it was always doing underneath: a
+  lone `<Esc>` **byte** cannot be told from the front of an escape sequence
+  without waiting, which is a fact about bytes rather than about intent.
 - **Every mode a binding can enter must have a binding that leaves it.** A mode
   other than insert swallows every key it has no binding for, and the mode
   switch is only the mode switch *in* insert mode, so a mode with no `mode.*`

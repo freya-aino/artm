@@ -1676,8 +1676,17 @@ pub struct KeymapConfig {
     /// owns it twice — rather than about prefixes, and `<C-Space>` is owned by
     /// nothing. Empty disables it and leaves artm purely modal.
     pub prefix: String,
+    /// How long the input **decoder** may hold a byte that could still be the
+    /// front of an escape sequence.
+    ///
+    /// Not a chord's deadline, and it used to be both. A half-typed chord was
+    /// discarded after this long, so pressing the leader and then thinking —
+    /// or reading the which-key panel the leader had just raised — threw the
+    /// chord away underneath the reader. **A chord now waits indefinitely**: it
+    /// ends when a key completes it, when a key cannot continue it, or when
+    /// `<Esc>` abandons it. What still needs a clock is telling a lone `<Esc>`
+    /// *byte* from the front of a sequence, which is what this is.
     pub timeout: Millis,
-    pub timeout_leader: Millis,
     pub which_key_delay: Millis,
     pub count_enabled: bool,
     pub passthrough: PassthroughConfig,
@@ -1693,7 +1702,6 @@ impl Default for KeymapConfig {
             mode_switch: "<C-Space>".into(),
             prefix: "<C-Space>".into(),
             timeout: Millis(600),
-            timeout_leader: Millis(2000),
             which_key_delay: Millis(400),
             count_enabled: true,
             passthrough: PassthroughConfig::default(),

@@ -740,7 +740,10 @@ pub struct Attachment<D: Duplex> {
     copy_request: Option<String>,
     needs_paint: bool,
     exit: Option<Exit>,
-    chord_timeout: Duration,
+    /// How long the **decoder** may hold a byte that could still be the front
+    /// of an escape sequence. Never a chord's deadline: see
+    /// [`Self::flush_held_bytes`].
+    decoder_timeout: Duration,
     /// When the chord in progress started, so the timeout is measured rather
     /// than approximated by a poll's own deadline. Those are different numbers:
     /// the poll wakes on a tick to re-measure the terminal, and a tick that
@@ -808,7 +811,7 @@ impl<D: Duplex> Attachment<D> {
             wake: Timer::default(),
             needs_paint: true,
             exit: None,
-            chord_timeout: Duration::from_millis(loaded.config.keymap.timeout.0),
+            decoder_timeout: Duration::from_millis(loaded.config.keymap.timeout.0),
             pending_since: None,
         }
     }
@@ -1045,7 +1048,7 @@ impl<D: Duplex> Attachment<D> {
         if wake.input && self.exit.is_none() {
             self.absorb_input(driver)?;
         }
-        self.expire_chord()?;
+        self.flush_held_bytes()?;
         self.raise_chord_hint();
         // After absorbing and before the next paint: a held transition becomes
         // the roster's own state here, and the row is then composed from the
@@ -1076,7 +1079,7 @@ impl<D: Duplex> Attachment<D> {
     /// however busy the socket is.
     fn tick(&self) -> Duration {
         let ceiling = if self.router.is_pending() {
-            IDLE_TICK.min(self.chord_timeout.max(Duration::from_millis(1)))
+            IDLE_TICK.min(self.decoder_timeout.max(Duration::from_millis(1)))
         } else {
             IDLE_TICK
         };
@@ -1104,21 +1107,32 @@ impl<D: Duplex> Attachment<D> {
         }
     }
 
-    /// Resolve a chord nobody finished typing.
+    /// Release a byte the decoder is holding, and **never** a chord.
     ///
-    /// A chord that never completed resolves to nothing rather than firing its
-    /// prefix, which is what `keymap.timeout` is for, and a lone `Esc` reaches
-    /// the pane here rather than waiting forever to become something else.
-    fn expire_chord(&mut self) -> Result<()> {
+    /// Two things used to share one clock and only one of them should have had
+    /// it. A lone `<Esc>` *byte* cannot be told from the front of an escape
+    /// sequence without waiting, so the decoder waits: that is a fact about
+    /// bytes and it keeps `keymap.timeout`. A half-typed **chord** is a fact
+    /// about intent, and discarding one on a timer meant that pressing the
+    /// leader and then thinking — or reading the which-key panel that the
+    /// leader had just raised — threw the chord away underneath the reader.
+    ///
+    /// So a chord now waits indefinitely. It ends when a key completes it,
+    /// when a key cannot continue it, or when `<Esc>` abandons it, and
+    /// [`InputRouter::flush_timeout`] no longer touches `pending`.
+    ///
+    /// `pending_since` survives because [`Self::raise_chord_hint`] still wants
+    /// to know how long the chord has been waiting — it raises the panel and
+    /// then leaves it up, which is the behaviour this change was needed for.
+    fn flush_held_bytes(&mut self) -> Result<()> {
         if !self.router.is_pending() {
             self.pending_since = None;
             return Ok(());
         }
         let started = *self.pending_since.get_or_insert_with(Instant::now);
-        if started.elapsed() < self.chord_timeout {
+        if started.elapsed() < self.decoder_timeout {
             return Ok(());
         }
-        self.pending_since = None;
         for d in self.router.flush_timeout() {
             self.dispatch(d)?;
         }
@@ -1621,6 +1635,22 @@ impl<D: Duplex> Attachment<D> {
             Dispatch::Typed(_) => {}
             Dispatch::Pending(chord) => {
                 self.pending = chord;
+                self.needs_paint = true;
+            }
+            // The user changed their mind, which is not the same fact as a key
+            // that means nothing — so the row does not say the same thing. The
+            // panel the chord may have raised goes with it: it was drawn to
+            // answer a question that has just been withdrawn.
+            Dispatch::Cancelled(chord) => {
+                self.pending.clear();
+                if self.overlay == Some(Overlay::WhichKey) {
+                    self.overlay = None;
+                }
+                self.note = if chord.is_empty() {
+                    "cancelled".to_owned()
+                } else {
+                    format!("{chord} cancelled")
+                };
                 self.needs_paint = true;
             }
             Dispatch::Unbound(chord) => {
@@ -5694,7 +5724,7 @@ mod tests {
     /// deadline, and a test that slept for the real 500 ms would be measuring
     /// the clock rather than the code.
     #[test]
-    fn a_chord_nobody_finished_resolves_to_nothing_once_its_deadline_passes() {
+    fn a_chord_nobody_finished_waits_until_escape_rather_than_a_deadline() {
         #[derive(Debug)]
         struct Quiet(std::collections::VecDeque<Vec<u8>>);
         impl Driver for Quiet {
@@ -5718,7 +5748,7 @@ mod tests {
 
         let g = grid_with("shell", Size::new(60, 39));
         let (mut a, _peer) = attached(vec![pane(0, None)], &[(pane_id(0), &g)]);
-        a.chord_timeout = Duration::ZERO;
+        a.decoder_timeout = Duration::ZERO;
         let mut backend = NullBackend::new(SCREEN);
         // The one-shot prefix, pressed and then abandoned. It must not strand
         // the client in another mode or leave the chord armed.
@@ -5726,10 +5756,23 @@ mod tests {
         for _ in 0..3 {
             assert!(a.step(&mut driver, &mut backend).expect("step").is_none());
         }
-        assert!(!a.router.is_pending(), "the chord must have been resolved, not left armed");
+        // **It stays armed**, which is what this test now exists to prove. It
+        // asserted the opposite until 2026-12-14: a chord was discarded once
+        // `keymap.timeout` passed, so a leader pressed while reading the
+        // which-key panel it had just raised was taken back underneath the
+        // reader. Only `<Esc>` ends it now.
+        assert!(a.router.is_pending(), "a chord waits for the user, not for a clock");
+        assert_eq!(a.router.pending_chord(), "<C-Space>");
+        assert_eq!(a.router.mode(), artm_config::Mode::Insert, "and the mode is untouched");
+
+        let mut driver = Quiet([b"\x1b".to_vec()].into_iter().collect());
+        for _ in 0..3 {
+            assert!(a.step(&mut driver, &mut backend).expect("step").is_none());
+        }
+        assert!(!a.router.is_pending(), "`<Esc>` is what resolves it");
         assert!(
-            a.status_line().contains("<C-Space> is bound to nothing"),
-            "and resolving it must say what happened: {}",
+            a.status_line().contains("cancelled"),
+            "and it says the user changed their mind rather than that a key meant nothing: {}",
             a.status_line()
         );
         assert_eq!(a.router.mode(), artm_config::Mode::Insert, "and typing resumes");
@@ -7306,7 +7349,7 @@ mod tests {
         // A lone `<Esc>` is held by the decoder until a sequence can be ruled
         // out; the chord timeout is what releases it, here shortened so the
         // test does not sleep.
-        a.chord_timeout = Duration::ZERO;
+        a.decoder_timeout = Duration::ZERO;
         press(&mut a, b"\x1b");
         assert_eq!(a.prompt_text(), None, "the prompt is gone");
         assert!(!a.overlay_has_keyboard());

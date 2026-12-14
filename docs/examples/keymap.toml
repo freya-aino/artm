@@ -24,8 +24,12 @@ mode_switch = "<C-Space>"
 # loop existed to need it, and the reason was <C-b> -- readline owns it, nested
 # tmux owns it twice -- rather than prefixes. <C-Space> is owned by nothing.
 prefix = "<C-Space>"
+# How long the decoder may hold a byte that could still be the front of an
+# escape sequence. It is NOT a chord's deadline: a half-typed chord waits
+# indefinitely and ends when a key completes it, when a key cannot continue it,
+# or when <Esc> abandons it. `timeout_leader` used to sit here, was read by
+# nothing, and is gone.
 timeout = "600ms"
-timeout_leader = "2s"
 # How long a half-typed chord waits before the panel appears on its own, showing
 # what may follow the keys you have pressed. `<leader> ?` asks for the same panel
 # outright. Keep this under `timeout`, or the chord expires before the panel that

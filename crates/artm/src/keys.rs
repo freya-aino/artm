@@ -76,6 +76,15 @@ pub enum Dispatch {
     ModeChanged(Mode),
     /// A chord prefix: more keys may follow, and nothing should happen yet.
     Pending(String),
+    /// A half-typed chord the user abandoned with `<Esc>`.
+    ///
+    /// Distinct from [`Self::Unbound`] because the two are different facts and
+    /// the status row should not say the same thing about them: one is "that
+    /// key combination means nothing here", the other is "you changed your
+    /// mind". A chord is **never** abandoned by a clock — `InputRouter::key`
+    /// is where that is decided, named rather than linked because it is
+    /// private and `cargo doc` refuses a public item linking into one.
+    Cancelled(String),
     /// Bound to nothing in this mode, and deliberately swallowed. Reported
     /// rather than silently dropped so `view.which_key` has something to say.
     Unbound(String),
@@ -302,6 +311,17 @@ impl InputRouter {
 
     /// Resolve the keys typed after the prefix, which are the leader's chords.
     fn oneshot_key(&mut self, key: Key) -> KeyOutcome {
+        // `<Esc>` abandons it, the same as any other chord, and leaves insert
+        // mode as it found it. This lives here as well as in `key` because a
+        // one-shot chord is resolved in its own function and never reaches the
+        // other check — the way the old timeout had to be handled twice too.
+        if key == Key::plain(KeyCode::Esc) {
+            let chord = self.pending_chord();
+            self.oneshot = false;
+            self.pending.clear();
+            self.count = None;
+            return KeyOutcome::Consumed(Some(Dispatch::Cancelled(chord)));
+        }
         // The prefix again (which is the mode switch by default) is the sticky
         // switch: one tap is a chord, two is normal mode. No timeout decides
         // it, because a mode that depends on how fast you type is a mode you
@@ -490,16 +510,15 @@ impl InputRouter {
                 }
             }
         }
-        // A chord that never completed resolves to nothing rather than firing
-        // its prefix, which is what `keymap.timeout` is for. A one-shot chord
-        // resolves the same way, and leaves insert mode as it found it: a
-        // prefix pressed by accident must not strand the user in another mode.
-        if !self.pending.is_empty() || self.oneshot {
-            let chord = self.pending_chord();
-            self.pending.clear();
-            self.oneshot = false;
-            out.push(Dispatch::Unbound(chord));
-        }
+        // **A chord is not resolved here, and that is the point of this
+        // method's name.** What it flushes is the *decoder*: a lone `<Esc>`
+        // byte that has to be told apart from the front of an escape sequence,
+        // which is a fact about bytes and needs a clock. A half-typed *chord*
+        // is a fact about intent and does not: it waits for a key that
+        // completes it, a key that cannot continue it, or the `<Esc>` that
+        // abandons it. This used to clear `pending` after `keymap.timeout`,
+        // which threw a leader away under a user who was reading the which-key
+        // panel that leader had raised.
         out
     }
 
@@ -599,6 +618,26 @@ impl InputRouter {
         }
         // Any other key ends the run of digits, refused or not.
         self.count_overflowed = false;
+
+        // `<Esc>` abandons a chord in progress, and it is the only thing that
+        // does. A half-typed chord used to be discarded by `keymap.timeout`
+        // after 600 ms — so a leader pressed while reading the which-key panel
+        // it raised was thrown away underneath the reader. It now waits
+        // indefinitely: a chord ends when a key completes it, when a key
+        // cannot continue it, or when the user says so here.
+        //
+        // Checked before the key joins the chord, because `<Esc>` is otherwise
+        // an ordinary chord key: pushed, found to be bound to nothing, and
+        // reported as unbound, which says the wrong thing about a deliberate
+        // cancellation.
+        if (!self.pending.is_empty() || self.oneshot) && key == Key::plain(KeyCode::Esc) {
+            let chord = self.pending_chord();
+            self.pending.clear();
+            self.oneshot = false;
+            self.count = None;
+            self.count_overflowed = false;
+            return KeyOutcome::Consumed(Some(Dispatch::Cancelled(chord)));
+        }
 
         self.pending.push(key);
         let chord = Chord(self.pending.clone());
@@ -782,15 +821,24 @@ mod tests {
         assert_eq!(r.mode(), Mode::Insert);
     }
 
-    /// A prefix pressed by accident must not strand the user in another mode.
+    /// A prefix pressed by accident must not strand the user in another mode —
+    /// and it no longer un-presses itself after two seconds, so the way out is
+    /// `<Esc>`. This test was `a_prefix_nobody_completed_expires_back_into_insert_mode`
+    /// and asserted the clock; it now asserts the key, which is the thing a
+    /// user can actually reach for.
     #[test]
-    fn a_prefix_nobody_completed_expires_back_into_insert_mode() {
+    fn a_prefix_pressed_by_accident_is_escaped_rather_than_waited_out() {
         let mut r = router();
         let _ = r.feed(b"\x00");
+        assert!(r.in_oneshot());
+        assert_eq!(r.flush_timeout(), vec![], "no clock takes it back");
+        assert!(r.in_oneshot(), "it is still open, however long nothing is typed");
+
+        let _ = r.feed(b"\x1b");
         let out = r.flush_timeout();
-        assert!(matches!(out.as_slice(), [Dispatch::Unbound(c)] if c == "<C-Space>"), "{out:?}");
+        assert!(matches!(out.as_slice(), [Dispatch::Cancelled(c)] if c == "<C-Space>"), "{out:?}");
         assert_eq!(r.mode(), Mode::Insert);
-        assert!(!r.is_pending());
+        assert!(!r.in_oneshot());
         // And the next keystroke is ordinary typing again.
         assert_eq!(r.feed(b"ls"), vec![Dispatch::ToPane(b"ls".to_vec())]);
     }
@@ -1034,13 +1082,19 @@ mod tests {
         assert_eq!(r.feed(b"t"), vec![Dispatch::Action { action: "tab.next".into(), count: 1 }]);
     }
 
+    /// This used to be `a_chord_that_times_out_fires_nothing`, and it asserted
+    /// that a flush turned a half-typed `g` into nothing. There is no longer a
+    /// clock to time out: a chord's **prefix must still never fire** — `g`
+    /// alone is not `tab.next` — but the way that is guaranteed is that `g`
+    /// keeps waiting rather than that it is discarded.
     #[test]
-    fn a_chord_that_times_out_fires_nothing() {
+    fn a_chord_prefix_never_fires_on_its_own_and_is_not_discarded() {
         let mut r = normal();
         r.feed(b"g");
         let d = r.flush_timeout();
-        assert_eq!(d, vec![Dispatch::Unbound("g".into())], "a timed-out chord must not fire");
-        assert!(!r.is_pending());
+        assert_eq!(d, vec![], "a flush resolves no chord, so it fires no prefix");
+        assert_eq!(r.pending_chord(), "g", "and the chord is still waiting");
+        assert_eq!(r.feed(b"t"), vec![Dispatch::Action { action: "tab.next".into(), count: 1 }]);
     }
 
     #[test]
@@ -1391,5 +1445,103 @@ mod tests {
         assert!(matches!(d.as_slice(), [Dispatch::Unbound(_)]), "mid-chord it resolves: {d:?}");
         let d = r.feed(b"\x00");
         assert_eq!(d, vec![Dispatch::ModeChanged(Mode::Insert)], "and then it escapes");
+    }
+
+    // --------------------------------------- a chord waits for the user
+
+    /// The leader stays pressed. A chord used to be discarded after
+    /// `keymap.timeout`, so pressing it and then thinking lost it — and worse,
+    /// reading the which-key panel that the leader had just raised took longer
+    /// than the deadline that threw the chord away.
+    #[test]
+    fn a_half_typed_chord_waits_indefinitely() {
+        let mut r = normal();
+        assert!(matches!(r.feed(b"\x00").as_slice(), [Dispatch::Pending(_)]));
+
+        // Whatever the loop does while nothing is typed, the chord survives it.
+        for _ in 0..50 {
+            assert_eq!(r.flush_timeout(), vec![], "a flush must not resolve a chord");
+            assert!(!r.pending_keys().is_empty(), "the chord is still waiting");
+        }
+
+        // And it still completes, minutes later, as the same chord.
+        assert_eq!(
+            r.feed(b"n"),
+            vec![Dispatch::Action { action: "agent.focus_next_awaiting".to_owned(), count: 1 }]
+        );
+    }
+
+    /// `<Esc>` is the way out, and it is reported as a decision rather than as
+    /// a key that meant nothing — the status row says different things about
+    /// the two and a user who changed their mind did not make a mistake.
+    #[test]
+    fn escape_abandons_a_chord_and_says_it_was_abandoned() {
+        let mut r = normal();
+        let _ = r.feed(b"\x00");
+        // A lone `<Esc>` is held by the decoder until it can be told from the
+        // front of a sequence; the loop's own flush is what releases it, and
+        // that flush is the only clock left in this path.
+        assert_eq!(r.feed(b"\x1b"), vec![], "held while the decoder waits");
+        let d = r.flush_timeout();
+        assert!(
+            d.iter().any(|x| matches!(x, Dispatch::Cancelled(_))),
+            "`<Esc>` abandons the chord: {d:?}"
+        );
+        assert!(r.pending_keys().is_empty(), "and nothing is left pending");
+
+        // The next key starts a fresh chord rather than continuing the old one.
+        let d = r.feed(b"\x00");
+        assert!(d.iter().any(|x| matches!(x, Dispatch::Pending(_))), "{d:?}");
+    }
+
+    /// The one-shot prefix is abandoned the same way, and leaves insert mode as
+    /// it found it: a prefix pressed by accident must not strand the user.
+    #[test]
+    fn escape_abandons_a_one_shot_chord_without_changing_mode() {
+        let mut r = router();
+        let _ = r.feed(b"\x00");
+        assert!(r.in_oneshot());
+        assert_eq!(r.feed(b"\x1b"), vec![], "the decoder holds a lone `<Esc>`");
+        let d = r.flush_timeout();
+        assert!(d.iter().any(|x| matches!(x, Dispatch::Cancelled(_))), "{d:?}");
+        assert!(!r.in_oneshot());
+        assert_eq!(r.mode(), Mode::Insert, "insert mode is where it started");
+        // Typing goes to the pane again, which is the proof the prefix is gone.
+        assert_eq!(only_pane(&r.feed(b"x")), b"x".to_vec());
+    }
+
+    /// A key that cannot continue the chord still ends it, and that path is
+    /// unchanged — removing the clock must not have made an unbound chord wait
+    /// for ever as well.
+    #[test]
+    fn a_key_that_cannot_continue_a_chord_still_ends_it() {
+        let mut r = normal();
+        let _ = r.feed(b"\x00");
+        let d = r.feed(b"\x7f");
+        assert!(
+            d.iter().any(|x| matches!(x, Dispatch::Unbound(_))),
+            "a chord nothing extends is reported, not held: {d:?}"
+        );
+        assert!(r.pending_keys().is_empty());
+    }
+
+    /// `<Esc>` with nothing pending is not artm's: insert mode owes it to the
+    /// pane, and copy mode has it bound.
+    #[test]
+    fn escape_with_no_chord_pending_is_left_alone() {
+        let mut r = router();
+        let _ = r.feed(b"\x1b");
+        let d = r.flush_timeout();
+        assert!(
+            d.iter().any(|x| matches!(x, Dispatch::ToPane(_))),
+            "insert mode owes a bare `<Esc>` to the pane: {d:?}"
+        );
+        assert_eq!(r.mode(), Mode::Insert);
+        let mut r = normal();
+        let _ = r.feed(b"[");
+        assert_eq!(r.mode(), Mode::Copy);
+        let _ = r.feed(b"\x1b");
+        let _ = r.flush_timeout();
+        assert_eq!(r.mode(), Mode::Insert, "copy mode's own `<Esc>` still fires");
     }
 }

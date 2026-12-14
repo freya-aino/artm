@@ -1204,6 +1204,24 @@ per-client. See
 
 ## The keys, on screen
 
+
+**A chord waits for the user.** Pressing the leader leaves it pressed: the chord
+ends when a key completes it, when a key cannot continue it, or when `<Esc>`
+abandons it — never on a timer. The panel below is the reason this matters,
+because `keymap.which_key_delay` raises it *while a chord is pending*, and a
+clock that discarded the chord after 600 ms took the leader back from under the
+person reading the answer it had just drawn. `<Esc>` is reported as a
+cancellation and closes the panel with it; the status row says the chord was
+cancelled rather than that it was bound to nothing, because those are different
+facts about different mistakes, and one of them is not a mistake.
+
+What still has a deadline is the **decoder**: a lone `<Esc>` byte cannot be told
+from the front of an escape sequence without waiting, so `keymap.timeout` holds
+it for that and nothing else. The consequence is worth stating plainly — an
+`<Esc>` that cancels a chord takes effect within one tick rather than instantly,
+and the alternative is making every `<Esc>` in `vim` laggy, which
+[ADR-0007](../artm-config/SPEC.md#adr-0007--modal-not-prefix-bound) already
+refused.
 `<leader> ?` draws the keymap. The binding is
 [artm-config's](../artm-config/src/keymap.rs), it has been in
 `DEFAULT_BINDINGS` since the first commit, and the default keymap's own comment

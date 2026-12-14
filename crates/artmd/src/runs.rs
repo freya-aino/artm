@@ -76,6 +76,21 @@ pub struct RunRecord {
     /// it counts reclaimable page cache and is a poor measure of pressure.
     pub peak_memory: Option<u64>,
     pub peak_pids: Option<u64>,
+    /// The highest sequence number accepted from each reporter that has spoken
+    /// for this run, keyed by the reporter's own name for itself.
+    ///
+    /// **Per source and never global.** One number for the run would let two
+    /// shims silence each other: whichever lost a race would be behind the
+    /// other's count for ever, and the second one to speak would be dropped as
+    /// a replay. A reporter that has never spoken has no entry, which is why
+    /// its first report cannot be stale.
+    ///
+    /// Not persisted, and that is a real hole rather than an oversight: a
+    /// daemon restart forgets every window, so a replay held across one is
+    /// applied. The daemon's whole run table is in memory for the same reason,
+    /// and a sequence window written to disk would outlive the run it belongs
+    /// to. See `SPEC.md`.
+    pub reporters: BTreeMap<String, u64>,
 }
 
 impl RunRecord {
@@ -289,6 +304,7 @@ mod tests {
             outcome: None,
             peak_memory: None,
             peak_pids: None,
+            reporters: BTreeMap::new(),
         });
         id
     }

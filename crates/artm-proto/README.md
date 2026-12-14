@@ -33,9 +33,39 @@ The protocol's rules and reasoning are in [SPEC.md](SPEC.md).
 | `tests/golden.rs` | Byte-level encoding pins | 34 |
 
 **85 tests, all passing** (was 52 before the pruning pass: 43 unit + 9 golden).
-`PROTO_MAJOR = 0`, `PROTO_MINOR = 10`.
+`PROTO_MAJOR = 0`, `PROTO_MINOR = 11`.
 
-The minor is at 10 because of `ListWorktreeChanges` and `WorktreeChanges`, on
+The minor is at 11 because of `CheckedAgentReport`, on `Features::REPORT_RULES`
+(**bit 24**): the three rules a state report must obey before a reporter artm
+did not write can be believed, and a way for one to stop speaking.
+
+A `source` naming the reporter and a `seq` placing this report in that source's
+order, so a shim invoked twice cannot replay a state and two shims cannot
+silence each other. A `ClaimedIdentity` the daemon is entitled to **contradict**,
+because artm forked the process and the pid in the pane is a fact where a
+reporter's claim about itself is a belief. And an `AgentClaim` that is either a
+state or a `Release` — a reporter saying it is no longer speaking for this run,
+which is a different fact from any state and from falling silent.
+
+The third rule is configuration rather than wire: `asserts = "state" | "identity"`
+on `[[harness]]` says what a reporter is **allowed to assert**, and the daemon
+refuses a state from the identity tier while keeping the label and note it
+carried. `--derived` could not express that — a `Confidence::Medium` state is
+still a state.
+
+A **message** and not four fields on `AgentReport`, for the reason three
+features before it became messages: minor 5 ships that struct under
+`AGENT_STATE`, and a peer holding that bit would read a fifth field as the next
+one along. Its **own bit** rather than `AGENT_STATE`'s, because a daemon
+advertising that bit promised to decode a report and never to check one — what
+this bit buys a reporter is not permission to send, it is the knowledge that the
+message is being checked. **Bit 24 was handed out before this branch was
+started**, which is the procedure bits 21 to 23 paid for.
+[ADR-0045](SPEC.md#adr-0045--three-rules-a-state-report-must-obey-and-a-way-to-stop)
+argues all of it, including where the sequence number comes from and what
+happens when a reporter's counter restarts.
+
+The minor was at 10 because of `ListWorktreeChanges` and `WorktreeChanges`, on
 `Features::WORKTREE_CHANGES` (**bit 23**): whether an agent has actually done
 anything in the worktree it is working in. Four things about it are decisions
 rather than details.

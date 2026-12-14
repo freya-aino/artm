@@ -8,9 +8,13 @@ layering, provenance, the trust gate and keymap resolution all work and are well
 covered. The schema was reworked after the pivot: the classifier, MCP and cache
 sections are gone and `[provider]`, `[sandbox]`, `[shell]` and `[run]` took
 their place, so `schema_version` is **2**. `[[harness]]` came back at that
-version — additively, and as four fields rather than a classifier — so the
-multiplexer can start an agent program and list what it reports; see
-[SPEC.md](SPEC.md#harnesses). What is still missing is
+version — additively, and as a handful of fields rather than a classifier — so
+the multiplexer can start an agent program and list what it reports; see
+[SPEC.md](SPEC.md#harnesses). `asserts` joined it additively too: it says what a
+reporter speaking for the harness is *allowed to assert*, `state` or `identity`,
+defaulting to `state` so a configuration written before the key keeps meaning
+what it meant. It is a different question from `report`, which says how a state
+is known rather than whether it may be named at all. What is still missing is
 *consumers* — most of what this crate parses has nothing downstream reading it
 yet, because `artm-run`, `artmd` and `artm` are empty. The rules are in
 [SPEC.md](SPEC.md).
@@ -56,9 +60,9 @@ What a run is built from, which is what `artm-run` will read:
 
 [daemon] [ui] [defaults] [worktree] [notify] [keymap]  — unchanged by the pivot
 [[hook]]              validated and gated; see "Known gaps"
-[[harness]]           name, command, env, worktree, report — an agent
-                      program the multiplexer can start; gated, because an
-                      entry is an argv
+[[harness]]           name, command, env, worktree, report, asserts — an
+                      agent program the multiplexer can start; gated, because
+                      an entry is an argv
 ```
 
 `BudgetConfig`, `JobsConfig` and `InterruptMax` deliberately *mirror*

@@ -1407,6 +1407,20 @@ pub struct HarnessSpec {
     /// a reader would have to guess the precedence of.
     pub worktree: bool,
     pub report: HarnessReport,
+    /// What a reporter speaking for this harness is **allowed to assert**.
+    ///
+    /// A different question from [`Self::report`], which says how a state is
+    /// *known*: `native` is the harness's own word and `shim` is an inference,
+    /// and both arrive labelled with a `Confidence`. This says whether the
+    /// reporter may name a state at all. A wrapper that knows which pane it is
+    /// in and nothing about the agent inside it is a real thing — herdr ships a
+    /// whole tier of them — and `--derived` cannot express it: a `Medium`
+    /// state is still a state, and a sidebar still draws it.
+    ///
+    /// Defaults to [`HarnessAsserts::State`], which is what every harness
+    /// could assert before this key existed, so a configuration written
+    /// without it keeps working and keeps meaning the same thing.
+    pub asserts: HarnessAsserts,
 }
 
 impl Default for HarnessSpec {
@@ -1417,6 +1431,7 @@ impl Default for HarnessSpec {
             env: BTreeMap::new(),
             worktree: true,
             report: HarnessReport::None,
+            asserts: HarnessAsserts::State,
         }
     }
 }
@@ -1441,6 +1456,33 @@ impl HarnessSpec {
     pub const fn reports(&self) -> bool {
         !matches!(self.report, HarnessReport::None)
     }
+
+    /// Whether a reporter speaking for this harness may name a state.
+    ///
+    /// The daemon refuses a state from one that may not, and still honours the
+    /// run it named: refusing the whole message would lose the one thing the
+    /// reporter *is* entitled to say.
+    #[must_use]
+    pub const fn may_assert_state(&self) -> bool {
+        matches!(self.asserts, HarnessAsserts::State)
+    }
+}
+
+/// What a reporter speaking for a harness is allowed to assert.
+///
+/// **Two tiers, and the argument for the set is in this crate's `SPEC.md`**
+/// rather than here, because the interesting part is which tiers were
+/// *declined* and a reader comparing artm with herdr needs the whole case in
+/// one place.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HarnessAsserts {
+    /// Everything: a state, a note, a label. The status quo and the default.
+    #[default]
+    State,
+    /// The run and nothing about it: a label and a note, never a state. A
+    /// report naming a state is refused and the label it carried is kept.
+    Identity,
 }
 
 /// How a harness tells artm what it is doing.

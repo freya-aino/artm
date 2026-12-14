@@ -132,6 +132,12 @@ three things artm's does not, each ~10 lines:
 And one shape: an **explicit release** — OSC `state=clear`,
 `pane.release_agent` — distinct from falling silent (`src/pane/osc.rs:615-621`).
 
+**Implemented**, all four, by *Check a state report before believing it* —
+`ClientMsg::CheckedAgentReport` on `Features::REPORT_RULES` (bit 24), `PROTO_MINOR`
+11, `asserts = "state" | "identity"` on `[[harness]]`, and `artm agent release`.
+Two tiers rather than three, and the sequence number is the reporter's: see
+[ADR-0045](crates/artm-proto/SPEC.md#adr-0045--three-rules-a-state-report-must-obey-and-a-way-to-stop).
+
 ### 3.3 Time, which artm has not thought about
 
 The sharpest finding in the review. **artm can be certain its model called

@@ -367,6 +367,35 @@ below are now the only rules. What this daemon owes that decision:
   out loud**, not dropped. The delivery filter would silently discard an
   `AgentList`, and a harness whose report went nowhere would believe it had
   been heard.
+- **A report that carries the three rules is checked before it is applied.**
+  `ClientMsg::CheckedAgentReport`, on `Features::REPORT_RULES`, is the same
+  report with a `source`, a `seq`, a claimed identity and the option of a
+  release, and this daemon owes each of them an answer. The checks run in one
+  order and the order is normative: **identity, then tier, then the sequence
+  window**, because a refused report must never advance the window — a reporter
+  whose stale number was recorded on its way to being refused for naming the
+  wrong pane would have silenced itself for every later report. The window lives
+  on `RunRecord::reporters`, keyed by the reporter's own name for itself and
+  never globally, so two shims on one agent cannot silence each other. It is not
+  persisted, which is stated as a hole: a daemon restart forgets every window.
+- **A contradicted identity is refused, with both halves named.** This daemon
+  forked the agent, so the pid in the pane and the `[[harness]]` entry it was
+  started from are facts rather than readings. A claim it cannot check — a pane
+  somebody started by hand has no harness name here — is neither believed nor
+  refused, because adopting it would make `AgentSummary::harness` mean both
+  "artm knows" and "artm was told" in one field.
+- **A reporter may be licensed to name the run and never its state.**
+  `asserts = "identity"` on the `[[harness]]` entry, and the daemon refuses the
+  state while **keeping** the label and the note: naming the run is what that
+  tier is for, and refusing the whole message would throw away the one thing the
+  reporter was entitled to say.
+- **A release hands the run back to what this daemon knows**, which while the
+  pane's child is alive is nothing: `TaskState::Unknown` at
+  `Confidence::Certain` with `Reason::HarnessReported { detail: None }` — a
+  harness said so, and what it said was nothing. It also clears that source's
+  window, which is the one way back for a reporter whose counter restarted.
+  [ADR-0045](../artm-proto/SPEC.md#adr-0045--three-rules-a-state-report-must-obey-and-a-way-to-stop)
+  argues all four, including why none of them is an authentication mechanism.
 - **Interrupting or killing an agent is signalling a process.** Every agent is
   a child in a pane, so `RunAction::{Interrupt, Kill}` goes to the pane's
   process group — the same thing typing `^C` into its view does. There is no

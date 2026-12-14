@@ -207,6 +207,13 @@ pub enum AgentVerb {
     Working(NoteArgs),
     /// `report finished`: this agent is done, and answerable.
     Done(NoteArgs),
+    /// Stop speaking for this agent, without saying anything about it.
+    ///
+    /// Distinct from falling silent, which is what a reporter that crashed
+    /// also looks like. A release hands the run back to whatever artm itself
+    /// knows — nothing, while the pane's child is alive — rather than leaving
+    /// the last thing this reporter said standing as the current truth.
+    Release(ReleaseArgs),
     /// Start a configured harness in a pane of its own, in the background.
     Spawn(SpawnArgs),
     /// Every agent this daemon knows of, in every session.
@@ -291,6 +298,54 @@ pub struct NoteArgs {
     /// confident guess.
     #[arg(long)]
     pub derived: bool,
+    /// The `[[harness]]` entry this reporter believes it is speaking for.
+    ///
+    /// artm started the agent, so it already knows; naming it is how a
+    /// reporter finds out it is pointed at the wrong pane. A claim that
+    /// contradicts what the daemon launched is refused with both named.
+    #[arg(long)]
+    pub harness: Option<String>,
+    /// The pid of the **agent**, which is not this process.
+    ///
+    /// Never filled in from `getpid`: whatever runs `artm agent report` is a
+    /// child of the agent, so reporting its own pid would make every report
+    /// contradict the pane. A shim that knows the agent's pid passes it and
+    /// gets the same check the harness name gets.
+    #[arg(long)]
+    pub pid: Option<u32>,
+    #[command(flatten)]
+    pub source: SourceArgs,
+}
+
+/// Who is speaking, and where in its order this report falls.
+///
+/// Flattened into both a report and a release, because a release is subject to
+/// the same ordering: a replayed release would hand a run back to the daemon
+/// after the reporter had resumed speaking.
+#[derive(Debug, Args, Default)]
+pub struct SourceArgs {
+    /// A name for this reporter, so that two of them cannot silence each other.
+    ///
+    /// The sequence window is per-source. Two shims sharing a source share a
+    /// window, which is safe while both let artm mint the sequence from the
+    /// clock and is exactly the race that `--seq` opens — which is why `--seq`
+    /// requires this.
+    #[arg(long)]
+    pub source: Option<String>,
+    /// This report's place in `--source`'s own order.
+    ///
+    /// For a reporter that keeps a counter. The default is milliseconds since
+    /// the epoch, because `artm agent report` is a fresh process every time
+    /// and a clock is the one counter every process reads the same way.
+    #[arg(long, requires = "source")]
+    pub seq: Option<u64>,
+}
+
+/// What `artm agent release` takes: only who is leaving.
+#[derive(Debug, Args, Default)]
+pub struct ReleaseArgs {
+    #[command(flatten)]
+    pub source: SourceArgs,
 }
 
 #[derive(Debug, Args)]
@@ -838,9 +893,12 @@ pub fn run_remote(out: &mut Output, cli: &Cli, start: Option<DaemonStarter<'_>>)
         // The one request this function builds itself, because its content
         // comes from the environment rather than from the arguments: the token
         // the daemon exported into the pane the reporter is running in.
-        None if matches!(cli.verb(), Verb::Agent(_)) => {
-            agent_report_request(cli.verb(), std::env::var(artm_proto::AGENT_ENV).ok())?
-        }
+        None if matches!(cli.verb(), Verb::Agent(_)) => agent_report_request(
+            cli.verb(),
+            std::env::var(artm_proto::AGENT_ENV).ok(),
+            client.negotiated().is_some_and(|n| n.allows(artm_proto::Features::REPORT_RULES)),
+            epoch_ms(),
+        )?,
         None => {
             return Err(Error::Unsupported(format!(
                 "`{}` is not a single request-and-reply verb",
@@ -852,7 +910,8 @@ pub fn run_remote(out: &mut Output, cli: &Cli, start: Option<DaemonStarter<'_>>)
     render_reply(out, cli.verb(), &reply)
 }
 
-/// The `ReportAgentState` a report verb sends.
+/// The request a report verb sends: `CheckedAgentReport` where the daemon
+/// checks it, and `ReportAgentState` where it would not.
 ///
 /// The token is read from the environment, which is why this is not part of
 /// [`request`]: that function is a pure function of the parsed arguments, and
@@ -863,24 +922,46 @@ pub fn run_remote(out: &mut Output, cli: &Cli, start: Option<DaemonStarter<'_>>)
 /// reason every seam in this crate exists: `std::env::set_var` is `unsafe` in
 /// this edition and this workspace forbids `unsafe` outside artm-pty, so a
 /// function that read the environment itself could not be tested at all —
-/// only exercised through a process.
+/// only exercised through a process. `clock_ms` is a parameter for the same
+/// reason, and because a default sequence number read from a clock inside this
+/// function would be a test that cannot assert what it sent.
 ///
 /// A missing variable is the interesting failure, and it gets a sentence rather
 /// than a shrug: the overwhelmingly likely cause is a harness being tested
 /// outside artm, and the next thing the person needs to know is that artm only
 /// exports it into panes of its own.
-fn agent_report_request(verb: &Verb, token: Option<String>) -> Result<ClientMsg> {
+///
+/// **`rules` decides which message, and the fallback is deliberate.** A daemon
+/// that did not negotiate `REPORT_RULES` applies no sequence window, honours no
+/// identity claim and knows no tier, so sending it the checked message would
+/// fail at this client with nothing gained; a plain `artm agent waiting` falls
+/// back to the message such a daemon does serve, and keeps working. What does
+/// **not** fall back is a report that asked for a rule by name — a `--source`,
+/// a `--seq`, a claimed identity, or a release — because silently sending the
+/// unchecked message would be artm agreeing to a defence it then does not
+/// apply.
+fn agent_report_request(
+    verb: &Verb,
+    token: Option<String>,
+    rules: bool,
+    clock_ms: u64,
+) -> Result<ClientMsg> {
     let (state, note) = match verb {
-        Verb::Agent(AgentVerb::Report(a)) => (a.state, &a.note),
-        Verb::Agent(AgentVerb::Waiting(n)) => (artm_core::TaskState::AwaitingInput, n),
-        Verb::Agent(AgentVerb::Working(n)) => (artm_core::TaskState::Working, n),
-        Verb::Agent(AgentVerb::Done(n)) => (artm_core::TaskState::Finished, n),
+        Verb::Agent(AgentVerb::Report(a)) => (Some(a.state), Some(&a.note)),
+        Verb::Agent(AgentVerb::Waiting(n)) => (Some(artm_core::TaskState::AwaitingInput), Some(n)),
+        Verb::Agent(AgentVerb::Working(n)) => (Some(artm_core::TaskState::Working), Some(n)),
+        Verb::Agent(AgentVerb::Done(n)) => (Some(artm_core::TaskState::Finished), Some(n)),
+        Verb::Agent(AgentVerb::Release(_)) => (None, None),
         other => {
             return Err(Error::Unsupported(format!(
                 "`{}` does not report an agent state",
                 verb_name(other)
             )));
         }
+    };
+    let source = match verb {
+        Verb::Agent(AgentVerb::Release(a)) => &a.source,
+        _ => &note.expect("every other report verb carries a note").source,
     };
     let Some(token) = token.filter(|t| !t.trim().is_empty()) else {
         return Err(Error::Unsupported(format!(
@@ -889,21 +970,66 @@ fn agent_report_request(verb: &Verb, token: Option<String>) -> Result<ClientMsg>
             artm_proto::AGENT_ENV
         )));
     };
-    Ok(ClientMsg::ReportAgentState {
+    let claimed = note.map_or_else(artm_proto::ClaimedIdentity::default, |n| {
+        artm_proto::ClaimedIdentity { harness: n.harness.clone(), pid: n.pid }
+    });
+    let asked_for_a_rule = source.source.is_some()
+        || source.seq.is_some()
+        || claimed != artm_proto::ClaimedIdentity::default()
+        || state.is_none();
+    if !rules {
+        if asked_for_a_rule {
+            return Err(Error::Unsupported(
+                "this daemon did not negotiate REPORT_RULES, so it keeps no sequence window, \
+                 checks no identity claim and serves no release: it would record this report as \
+                 if none of that had been asked for"
+                    .to_owned(),
+            ));
+        }
+        let state = state.expect("a release always asks for a rule");
+        let note = note.expect("a state always carries a note");
+        return Ok(ClientMsg::ReportAgentState { token, report: report_of(state, note) });
+    }
+    Ok(ClientMsg::CheckedAgentReport {
         token,
-        report: artm_proto::AgentReport {
-            state,
-            // The reporter's claim about its own knowledge, and the one thing
-            // here artm must not improve on. See ADR-0036.
-            confidence: if note.derived {
-                artm_core::Confidence::Medium
-            } else {
-                artm_core::Confidence::Certain
-            },
-            note: note.note.clone(),
-            label: note.label.clone(),
+        source: source.source.clone().unwrap_or_default(),
+        // A clock, where the reporter kept no counter. It is monotonic across
+        // processes, which an in-process counter is not — and a shim invoked
+        // twice is two processes, which is the whole exposure.
+        seq: source.seq.unwrap_or(clock_ms),
+        identity: claimed,
+        says: match (state, note) {
+            (Some(state), Some(note)) => artm_proto::AgentClaim::State(report_of(state, note)),
+            _ => artm_proto::AgentClaim::Release,
         },
     })
+}
+
+/// The four fields a report carries, whichever message carries them.
+fn report_of(state: artm_core::TaskState, note: &NoteArgs) -> artm_proto::AgentReport {
+    artm_proto::AgentReport {
+        state,
+        // The reporter's claim about its own knowledge, and the one thing
+        // here artm must not improve on. See ADR-0036.
+        confidence: if note.derived {
+            artm_core::Confidence::Medium
+        } else {
+            artm_core::Confidence::Certain
+        },
+        note: note.note.clone(),
+        label: note.label.clone(),
+    }
+}
+
+/// Milliseconds since the epoch, for a reporter that keeps no counter.
+///
+/// A clock that went backwards costs this reporter its next few reports and
+/// nothing else — the daemon drops them and says what it has — which is the
+/// right trade against the alternative, which is no ordering at all.
+fn epoch_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
 /// Whether this verb may start a daemon that is not running.
@@ -1165,7 +1291,7 @@ mod tests {
     #[test]
     fn a_report_names_the_variable_it_needs_when_it_is_missing() {
         for missing in [None, Some(String::new()), Some("  ".to_owned())] {
-            let err = agent_report_request(&verb(&["agent", "waiting"]), missing.clone())
+            let err = agent_report_request(&verb(&["agent", "waiting"]), missing.clone(), true, 9)
                 .expect_err("without a token there is no agent to report about: {missing:?}");
             let text = err.to_string();
             assert!(text.contains(artm_proto::AGENT_ENV), "{text}");
@@ -1189,7 +1315,7 @@ mod tests {
             ),
         ];
         for (args, state, confidence) in cases {
-            match agent_report_request(&verb(&args), Some("1.1".to_owned()))
+            match agent_report_request(&verb(&args), Some("1.1".to_owned()), false, 9)
                 .expect("a token was given")
             {
                 ClientMsg::ReportAgentState { token, report } => {
@@ -1205,6 +1331,121 @@ mod tests {
                 other => panic!("{other:?}"),
             }
         }
+    }
+
+    /// Against a daemon that checks reports, every report carries a sequence
+    /// number whether or not the reporter asked for one.
+    ///
+    /// If this regresses, replay protection becomes opt-in — and the reporter
+    /// most exposed to replay is the shim that was written without ever having
+    /// heard of it.
+    #[test]
+    fn a_report_mints_a_sequence_from_the_clock_when_the_reporter_keeps_none() {
+        match agent_report_request(
+            &verb(&["agent", "waiting"]),
+            Some("1.1".to_owned()),
+            true,
+            1_765_000_000_000,
+        )
+        .expect("a token was given")
+        {
+            ClientMsg::CheckedAgentReport { seq, source, identity, says, .. } => {
+                assert_eq!(seq, 1_765_000_000_000, "the clock is the default counter");
+                assert_eq!(source, "", "and the shared clock window is the default source");
+                assert_eq!(identity, artm_proto::ClaimedIdentity::default(), "nothing is claimed");
+                assert!(matches!(says, artm_proto::AgentClaim::State(_)), "{says:?}");
+            }
+            other => panic!("{other:?}"),
+        }
+        match agent_report_request(
+            &verb(&["agent", "working", "--source", "mine", "--seq", "7"]),
+            Some("1.1".to_owned()),
+            true,
+            1_765_000_000_000,
+        )
+        .expect("a token was given")
+        {
+            ClientMsg::CheckedAgentReport { seq, source, .. } => {
+                assert_eq!((seq, source.as_str()), (7, "mine"), "a reporter's own counter wins");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// A reporter that asked for a rule the daemon does not apply is told, and
+    /// one that asked for nothing keeps working.
+    ///
+    /// If this regresses in one direction `artm agent waiting` stops working
+    /// against an older daemon; in the other, artm quietly accepts a
+    /// `--source` and a claimed identity from a daemon that will check neither.
+    #[test]
+    fn an_old_daemon_is_told_what_it_is_short_of_only_when_a_rule_was_asked_for() {
+        let plain = agent_report_request(
+            &verb(&["agent", "waiting"]),
+            Some("1.1".to_owned()),
+            false,
+            1_765_000_000_000,
+        )
+        .expect("a plain report falls back rather than failing");
+        assert!(matches!(plain, ClientMsg::ReportAgentState { .. }), "{plain:?}");
+
+        for args in [
+            vec!["agent", "waiting", "--source", "mine"],
+            vec!["agent", "working", "--harness", "claude"],
+            vec!["agent", "working", "--pid", "4242"],
+            vec!["agent", "release"],
+        ] {
+            let err = agent_report_request(
+                &verb(&args),
+                Some("1.1".to_owned()),
+                false,
+                1_765_000_000_000,
+            )
+            .expect_err("a rule that cannot be applied must not be silently dropped");
+            let text = err.to_string();
+            assert!(text.contains("REPORT_RULES"), "`artm {}`: {text}", args.join(" "));
+        }
+    }
+
+    /// A release says nothing about the agent, which is the whole point of
+    /// having one.
+    ///
+    /// If this regresses and a release becomes a state, a reporter's departure
+    /// is indistinguishable from its judgement.
+    #[test]
+    fn a_release_carries_no_state_and_names_only_its_source() {
+        match agent_report_request(
+            &verb(&["agent", "release", "--source", "mine"]),
+            Some("1.1".to_owned()),
+            true,
+            1_765_000_000_000,
+        )
+        .expect("a token was given")
+        {
+            ClientMsg::CheckedAgentReport { source, says, identity, .. } => {
+                assert_eq!(source, "mine");
+                assert_eq!(says, artm_proto::AgentClaim::Release);
+                assert_eq!(identity, artm_proto::ClaimedIdentity::default());
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// `--seq` without `--source` is the one combination that reopens the race
+    /// the window closes, so clap refuses it.
+    ///
+    /// If this regresses, two shims minting their own counters share the clock
+    /// window and the slower one is dropped as a replay of the faster.
+    #[test]
+    fn a_reporter_minting_its_own_counter_must_name_itself() {
+        assert!(
+            Cli::try_parse_from(["artm", "agent", "working", "--seq", "7"]).is_err(),
+            "--seq requires --source"
+        );
+        assert!(
+            Cli::try_parse_from(["artm", "agent", "working", "--source", "mine", "--seq", "7"])
+                .is_ok()
+        );
     }
 
     #[test]

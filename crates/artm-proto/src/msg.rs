@@ -82,13 +82,23 @@ pub const PROTO_MAJOR: u16 = 0;
 /// this exactly, declined exactly this way, and `tests/golden.rs` is what
 /// turns the temptation into a build failure.
 ///
+/// Bumped to 11 by [`ClientMsg::CheckedAgentReport`], gated on
+/// [`Features::REPORT_RULES`] (bit 24): the same report as
+/// [`ClientMsg::ReportAgentState`], plus the three things a report needs before
+/// a reporter artm did not write can be believed — a per-source sequence
+/// number, an identity the daemon can contradict, and a release. A new message
+/// for the oldest reason in this file: [`AgentReport`]'s fields are positional,
+/// so a `seq` on it would be read by a peer that advertises
+/// [`Features::AGENT_STATE`] as somebody's `confidence`. `AGENT_STATE` is
+/// minor 5's and cannot be taken back.
+///
 /// **Both 9 and 10 were written as 9, and both were right when written.** The
 /// minor and the bit are allocated in *merge* order, not in the order branches
 /// are started, so "read the current value and add one" is a rule two branches
 /// can both follow into the same number. It is not derivable from a base that
 /// is about to move: it is assigned centrally, and the bits below carry the
 /// same note for the same reason.
-pub const PROTO_MINOR: u16 = 10;
+pub const PROTO_MINOR: u16 = 11;
 
 pub const MAGIC: [u8; 4] = *b"ARTM";
 
@@ -235,6 +245,27 @@ bitflags::bitflags! {
         /// `feature_bits_keep_their_values` is what makes a violation a build
         /// failure rather than a field report.
         const WORKTREE_CHANGES = 1 << 23;
+        /// The peer understands [`ClientMsg::CheckedAgentReport`]: a state
+        /// report carrying a per-source sequence number, an identity the
+        /// daemon is allowed to contradict, and a release.
+        ///
+        /// **Bit 24, and it was handed out rather than found.** Every bit from
+        /// 21 to 23 was written as 21 by a branch that read the tree and took
+        /// the next free value, and all three were right locally; this one was
+        /// allocated centrally, in merge order, before the branch that uses it
+        /// was started. That is the only procedure that works, and the note is
+        /// here rather than in a commit message because the commit message is
+        /// not what the next allocator reads.
+        ///
+        /// A bit rather than a ride on [`Self::AGENT_STATE`], although both
+        /// gate a report of the same fact. `AGENT_STATE` is minor 5's and
+        /// means "I can decode `ReportAgentState`"; a daemon advertising it
+        /// promised nothing about checking a sequence number, and a reporter
+        /// that cannot tell the two apart would believe its replays were being
+        /// dropped by a daemon that is in fact applying every one of them.
+        /// What this bit buys the reporter is not a message it may send: it is
+        /// the knowledge that the message is being *checked*.
+        const REPORT_RULES   = 1 << 24;
     }
 }
 
@@ -280,6 +311,7 @@ impl Features {
             .union(Self::RUN_RESTART)
             .union(Self::TABS)
             .union(Self::WORKTREE_CHANGES)
+            .union(Self::REPORT_RULES)
     }
 
     /// What this build of the daemon supports.
@@ -301,6 +333,7 @@ impl Features {
             .union(Self::RUN_RESTART)
             .union(Self::TABS)
             .union(Self::WORKTREE_CHANGES)
+            .union(Self::REPORT_RULES)
     }
 }
 
@@ -865,6 +898,89 @@ pub enum ClientMsg {
     /// daemon samples git on a debounce of its own and this message reads
     /// whatever the last sample said.
     ListWorktreeChanges,
+
+    /// What a harness says about its agent, with the three rules that let a
+    /// reporter artm did not write be believed.
+    ///
+    /// Everything [`Self::ReportAgentState`] carries, and four things it
+    /// cannot: who is speaking, where in that speaker's order this report
+    /// falls, what the speaker believes it is, and whether it is speaking at
+    /// all any more. A separate message and not four fields on
+    /// [`AgentReport`], because a postcard struct's fields are positional: a
+    /// peer that advertises [`Features::AGENT_STATE`] promised to decode the
+    /// four-field `AgentReport` of minor 5, and a fifth field would be read as
+    /// the next one along rather than skipped.
+    ///
+    /// **The defences are checked, not merely declared.** The daemon drops a
+    /// report whose `seq` does not exceed the highest it has accepted from
+    /// this `source`, refuses one whose `identity` contradicts the pane it
+    /// launched, and refuses a state from a reporter its `[[harness]]` entry
+    /// licensed to name only the run. ADR-0045 in this crate's `SPEC.md`
+    /// argues all four.
+    CheckedAgentReport {
+        /// [`crate::handshake::AGENT_ENV`]'s value, as
+        /// [`Self::ReportAgentState`] takes it, and addressing rather than
+        /// authority for the same reason.
+        token: String,
+        /// Which reporter is speaking.
+        ///
+        /// The sequence window is per-source and never global, because two
+        /// shims reporting on one agent must not be able to silence each other
+        /// by racing: whichever lost the race would be behind the other's
+        /// number for ever. An empty string is a legal source and means the
+        /// shared clock window — see [`Self::CheckedAgentReport::seq`].
+        source: String,
+        /// Where this report falls in `source`'s order.
+        ///
+        /// Strictly increasing within a source, and the daemon's only
+        /// requirement. Whether it is a counter the reporter keeps or a
+        /// reading of a clock is the reporter's business: `artm agent report`
+        /// sends milliseconds since the epoch, because it is a fresh process
+        /// every time and a clock is the one counter every process can read
+        /// the same way.
+        seq: u64,
+        /// What the reporter believes it is speaking for, for the daemon to
+        /// contradict. Both fields are `None` in a report that claims nothing,
+        /// which is the common case and contradicts nothing.
+        identity: ClaimedIdentity,
+        /// A state, or a release.
+        says: AgentClaim,
+    },
+}
+
+/// What a reporter claims to be, so that the daemon can disagree.
+///
+/// artm **launched** the agent, so the pid it forked and the `[[harness]]`
+/// entry it started are facts rather than readings, and a claim that
+/// contradicts one of them is refused with both named rather than merged. The
+/// reporter is not being audited for honesty — a same-user process could type
+/// into the pane instead — it is being caught being *wrong*: a shim with the
+/// right idea of itself and the wrong idea of which pane it is in is the
+/// failure this field exists to name.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ClaimedIdentity {
+    /// The `[[harness]]` entry the reporter believes it is speaking for.
+    pub harness: Option<String>,
+    /// The pid of the process the reporter believes it is speaking for — the
+    /// agent, never the reporter. `artm agent report` never fills this in
+    /// from `getpid`, because the process running it is a child of the agent
+    /// and not the agent.
+    pub pid: Option<u32>,
+}
+
+/// A report, or the end of one reporter's claim on a run.
+///
+/// Two variants and no third. A release is **not** a state: a reporter that
+/// has stopped speaking has not observed an agent that stopped working, and
+/// sending `TaskState::Unknown` to mean "ignore me" would make a reporter's
+/// departure indistinguishable from its judgement. Falling silent says neither
+/// — it is what a crashed shim and a finished one both look like.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AgentClaim {
+    /// The same four fields [`ClientMsg::ReportAgentState`] carries.
+    State(AgentReport),
+    /// This reporter is no longer speaking for this run.
+    Release,
 }
 
 /// What a harness reports about its agent.
@@ -1124,6 +1240,7 @@ impl ClientMsg {
             Self::SpawnHarness { .. } => Some(Features::HARNESS_SPAWN),
             Self::ListWorktrees | Self::RemoveWorktree { .. } => Some(Features::WORKTREE_ADMIN),
             Self::ListWorktreeChanges => Some(Features::WORKTREE_CHANGES),
+            Self::CheckedAgentReport { .. } => Some(Features::REPORT_RULES),
             Self::Scroll { .. } | Self::RequestSnapshot { .. } => Some(Features::SCROLLBACK),
             // A run control is ungated — interrupting a run must work against
             // a peer that offers nothing — but one of its actions is newer than

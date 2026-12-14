@@ -243,6 +243,7 @@ fn variant_name(msg: &ClientMsg) -> &'static str {
         ClientMsg::ListWorktrees => "ListWorktrees",
         ClientMsg::ListWorktreeChanges => "ListWorktreeChanges",
         ClientMsg::RemoveWorktree { .. } => "RemoveWorktree",
+        ClientMsg::CheckedAgentReport { .. } => "CheckedAgentReport",
     }
 }
 

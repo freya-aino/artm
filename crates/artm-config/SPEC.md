@@ -398,6 +398,28 @@ Requirements:
   configured. `none` is legal and **warned about**: its agents are listed and
   watchable with state `Unknown`, and the warning exists so a user never waits
   for a state that is never coming.
+- `asserts` is `state` or `identity`, and says what a reporter speaking for this
+  harness is **allowed to assert**. It defaults to `state`, which is what every
+  harness could assert before the key existed, so a configuration written
+  without it keeps working and keeps meaning the same thing. `identity` licenses
+  the reporter to name the run — a label, a note — and never its state; the
+  daemon refuses a state from such a reporter and keeps the label and note it
+  carried. The tier is declared here because this is where the harness is
+  declared: it is a property of the program, not of any one report.
+
+  **Two tiers, and the question `report` answers is a different one.**
+  `native`/`shim`/`none` says how a state is *known*, and arrives on the wire as
+  a `Confidence`; `asserts` says whether a state may be named at all. They are
+  not one five-valued enum, because the grid has real cells in both columns — a
+  native wrapper may know only which pane it is in, and a shim may be trusted
+  fully — and flattening it would produce a list with impossible rows. There is
+  no third `nothing` tier either: `report = "none"` already says no reporter is
+  expected, and a tier describes a reporter that exists, so a third value would
+  be two keys that can disagree about one fact. herdr has three tiers and its
+  third is a *downgrade* of the first, which here is the `identity` rule reached
+  by another road. The whole argument, including what `--derived` could not
+  express, is
+  [ADR-0045](../artm-proto/SPEC.md#adr-0045--three-rules-a-state-report-must-obey-and-a-way-to-stop).
 - `worktree` defaults to **true**, because an agent editing the tree you are
   working in is the failure this product exists to avoid, and spawning one is
   meant to be a thing you do without thinking. It is **one** field: a `cwd`

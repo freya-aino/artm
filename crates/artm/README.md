@@ -236,6 +236,26 @@ It is a poll. Nothing pushes a working-tree change, so the client asks every
 at all. [SPEC.md](SPEC.md#-w-and--w--where-has-an-agent-actually-done-something)
 argues the ordering, the drawing and the three sentences.
 
+## `artm agent report`, and what it now has to say
+
+A report is how a harness or a shim speaks for a run, and it was trusted
+completely. It carries three things it did not: a `--source` and a `--seq`, so a
+shim invoked twice cannot replay a state and two shims cannot silence each other
+by racing; `--harness` and `--pid`, which the daemon is entitled to
+**contradict**, because artm forked the process and a reporter's belief about
+itself is weaker evidence than the pane artm launched; and the knowledge that a
+`[[harness]]` entry may license it to name the run and never its state. There is
+also `artm agent release`, for a reporter saying it has stopped speaking — which
+is not a state and not silence.
+
+The default sequence number is the wall clock, and nothing has to ask for it: a
+defence a shim must opt into is missing from the shims written without having
+heard of it. `--seq` requires `--source`, since a reporter minting its own
+numbers must name the window it mints into. `--pid` is never filled in from
+`getpid`, because whatever runs this is a *child* of the agent.
+[ADR-0045](../artm-proto/SPEC.md#adr-0045--three-rules-a-state-report-must-obey-and-a-way-to-stop)
+argues all of it; [SPEC.md](SPEC.md#cli-surface) lists the flags.
+
 ## The safety suite
 
 `tests/safety.rs` reads this crate's own source rather than exercising it,

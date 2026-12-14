@@ -224,6 +224,13 @@ fn every_client_msg() -> Vec<ClientMsg> {
         ClientMsg::ListWorktrees,
         ClientMsg::RemoveWorktree { worktree: worktree(), include_adopted: false },
         ClientMsg::ListWorktreeChanges,
+        ClientMsg::CheckedAgentReport {
+            token: "1.1".to_owned(),
+            source: "shim".to_owned(),
+            seq: 7,
+            identity: artm_proto::ClaimedIdentity::default(),
+            says: artm_proto::AgentClaim::State(agent_report()),
+        },
     ];
     for m in &all {
         match m {
@@ -252,7 +259,8 @@ fn every_client_msg() -> Vec<ClientMsg> {
             | ClientMsg::SpawnHarness { .. }
             | ClientMsg::ListWorktrees
             | ClientMsg::RemoveWorktree { .. }
-            | ClientMsg::ListWorktreeChanges => {}
+            | ClientMsg::ListWorktreeChanges
+            | ClientMsg::CheckedAgentReport { .. } => {}
         }
     }
     all
@@ -823,7 +831,7 @@ fn a_state_change_event_is_pinned() {
 #[test]
 fn every_client_msg_variant_keeps_its_tag() {
     pin_tags("ClientMsg", &every_client_msg());
-    assert_eq!(every_client_msg().len(), 26, "ClientMsg's variant count is itself pinned");
+    assert_eq!(every_client_msg().len(), 27, "ClientMsg's variant count is itself pinned");
 }
 
 #[test]
@@ -842,6 +850,21 @@ fn every_probe_verdict_keeps_its_tag() {
     for v in every_probe_verdict().into_iter().skip(1) {
         assert!(!v.is_proven(), "only Accepted proves anything: {v:?}");
     }
+}
+
+/// What a reporter says is an enum on the wire like any other, so a release
+/// must keep its tag.
+///
+/// If this regresses, a `CheckedAgentReport` carrying a state decodes at the
+/// daemon as a release — the run would be handed back to "whatever the daemon
+/// knows" by the very message that was telling it something.
+#[test]
+fn a_release_keeps_its_tag_beside_a_state() {
+    pin_tags(
+        "AgentClaim",
+        &[artm_proto::AgentClaim::State(agent_report()), artm_proto::AgentClaim::Release],
+    );
+    pin(&artm_proto::AgentClaim::Release, "01");
 }
 
 #[test]
@@ -1003,15 +1026,20 @@ fn feature_bits_keep_their_values() {
     // free in the tree you happen to have.** The union check below is what
     // turns a repeat of this into a build failure.
     assert_eq!(Features::WORKTREE_CHANGES.bits(), 1 << 23);
+    // Bit 24: the three rules a state report must obey. The first bit in this
+    // list that was *handed out* before its branch existed rather than read off
+    // a base that was about to move, which is the procedure 21, 22 and 23
+    // between them paid for.
+    assert_eq!(Features::REPORT_RULES.bits(), 1 << 24);
     assert_eq!(
         Features::all().bits(),
-        0xff_00ff,
-        "sixteen bits are allocated; a seventeenth means a bit was taken without \
+        0x1ff_00ff,
+        "seventeen bits are allocated; an eighteenth means a bit was taken without \
          a golden, or taken out of the range reserved for the turn protocol"
     );
     // The set is exchanged as a transparent u32, so the width is wire too.
     pin(&Features::SCROLLBACK, "40");
-    pin(&Features::all(), "ff81fc07");
+    pin(&Features::all(), "ff81fc0f");
     // No bit is allocated twice. `bitflags` is happy to define two names for
     // one value, and every other assertion in this test passes when it does.
     let named = [
@@ -1031,6 +1059,7 @@ fn feature_bits_keep_their_values() {
         Features::RUN_RESTART,
         Features::TABS,
         Features::WORKTREE_CHANGES,
+        Features::REPORT_RULES,
     ];
     let mut union = Features::empty();
     for f in named {

@@ -32,6 +32,19 @@ waiters and the journal are the same ones; the reason is
 `Reason::HarnessReported` and the confidence is the reporter's, never improved
 on here. See [SPEC.md](SPEC.md#a-state-the-daemon-was-told).
 
+A report sent as `CheckedAgentReport` is **checked** before it is applied, which
+is what a harness artm did not write needs before it can be believed. A per-source
+sequence number, so a shim invoked twice cannot replay a state and two shims
+cannot silence each other by racing; a claimed identity this daemon is entitled
+to contradict, because it forked the process and the pid in the pane is a fact;
+and a tier from the `[[harness]]` entry — `asserts = "identity"` licenses a
+reporter to name the run and never its state. There is also a way to stop: a
+release says the reporter is no longer speaking, distinct from falling silent,
+and hands the run back to `TaskState::Unknown` because that is all this daemon
+knows on its own. None of it is authentication — `SO_PEERCRED` already says the
+reporter is the same user — and every rule catches a reporter that is *wrong*
+rather than one that is lying.
+
 Worktrees are **recorded** now, which is what makes `artm worktree ls` and
 `artm worktree rm <id>` possible: before the table existed, a created worktree
 left no trace but a pane's `cwd`, and `WorktreeId` on the wire had never carried

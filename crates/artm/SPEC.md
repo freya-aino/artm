@@ -1302,8 +1302,9 @@ workspace, so they are specified rather than optional:
 | `artm dash` | Monitoring view: run states only, no cell content |
 | `artm agent ls` | Every agent this daemon knows of, in every session |
 | `artm agent spawn <harness> [--branch]` | Start a configured harness in a pane of its own, in the background |
-| `artm agent report <state> [--note] [--derived]` | What a harness says about itself, run **from inside its own pane** |
+| `artm agent report <state> [--note] [--derived] [--source] [--seq] [--harness] [--pid]` | What a harness says about itself, run **from inside its own pane** |
 | `artm agent waiting\|working\|done` | The three of those a harness actually needs |
+| `artm agent release [--source]` | This reporter is no longer speaking for the agent, which is not a state |
 
 > `artm harness lint` and `artm mcp-shim` were in this table and are gone. The
 > first replayed a transcript through a classifier's rules, and the classifier
@@ -1327,6 +1328,27 @@ Requirements:
 - A report is answered with **the agent as the daemon recorded it**, so a
   harness can tell "heard" from "the socket ate it", and learns the run id artm
   gave it.
+- **Every report carries a sequence number, whether or not the reporter asked
+  for one.** The default is milliseconds since the epoch, because a shim invoked
+  twice is two processes and a clock is the one counter they both read the same
+  way; `--seq` is for a reporter that keeps its own, and it requires `--source`,
+  because a reporter minting its own numbers must name the window it mints into.
+  Replay protection that a shim has to opt into would be missing from exactly
+  the shims that were written without having heard of it.
+- **`--pid` is never filled in from `getpid`.** Whatever runs `artm agent
+  report` is a child of the agent, so a self-reported pid would make every
+  report contradict its own pane.
+- **A report that asked for a rule the daemon cannot apply fails with a
+  sentence naming the bit.** A plain report falls back to `ReportAgentState`
+  against a daemon without `REPORT_RULES` and keeps working; one carrying a
+  `--source`, a `--seq`, a claimed identity or a release does not, because
+  sending the unchecked message would be artm agreeing to a defence it then does
+  not apply. See
+  [ADR-0045](../artm-proto/SPEC.md#adr-0045--three-rules-a-state-report-must-obey-and-a-way-to-stop).
+- **`artm agent release` says nothing about the agent**, which is the point: it
+  is distinct from falling silent, which is what a crashed shim also looks like,
+  and from any state, which would make a reporter's departure indistinguishable
+  from its judgement.
 - `artm ls` and `artm dash` subscribe to the monitoring topics and request **no
   terminal content**, which is what makes them cheap.
 - A refused handshake must print the actionable message the protocol produced,

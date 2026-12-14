@@ -411,6 +411,9 @@ impl Daemon {
             ClientMsg::ReportAgentState { token, report } => {
                 self.report_agent_state(client, token, report, now_ms)
             }
+            ClientMsg::CheckedAgentReport { token, source, seq, identity, says } => {
+                self.checked_agent_report(client, token, source, *seq, identity, says, now_ms)
+            }
             ClientMsg::ListAgents => {
                 // Said out loud rather than left to `deliver`, which would drop
                 // the `AgentList` and leave the client waiting for an answer
@@ -1988,6 +1991,7 @@ impl Daemon {
             outcome: None,
             peak_memory: None,
             peak_pids: None,
+            reporters: BTreeMap::new(),
         });
         if let Some(s) = self.reg.get_mut(session)
             && let Some(p) = s.pane_mut(pane)
@@ -2148,93 +2152,11 @@ impl Daemon {
                  what it reports",
             );
         }
-        let Some((session, pane)) = artm_proto::parse_agent_token(token) else {
-            return self.fail(
-                client,
-                ErrorCode::NotFound,
-                format!(
-                    "{token:?} is not an agent token this daemon minted; ${} is set in every \
-                     pane it spawns",
-                    artm_proto::AGENT_ENV
-                ),
-            );
+        let (session, pane, existing) = match self.resolve_agent_pane(token) {
+            Ok(v) => v,
+            Err((code, text)) => return self.fail(client, code, text),
         };
-        // Through the named session, never by searching. A `PaneId` is unique
-        // across this daemon now, so a search would find the right pane — but
-        // the token names a session as well as a pane, and checking the pane
-        // against *that* session is what makes a token for one pane useless
-        // against another.
-        let known = self
-            .reg
-            .get(session)
-            .and_then(|s| s.panes.get(pane))
-            .map(|p| (p.run, p.exit.is_some()));
-        let Some((existing, exited)) = known else {
-            return self.fail(
-                client,
-                ErrorCode::NotFound,
-                format!("no pane {pane} in session {session}; the agent's pane has gone"),
-            );
-        };
-        if exited {
-            return self.fail(
-                client,
-                ErrorCode::InvalidRequest,
-                format!("pane {pane} has exited, so nothing in it has a state to report"),
-            );
-        }
-
-        let mut out = Vec::new();
-        let run = match existing {
-            Some(run) => run,
-            None => {
-                let run = self.runs.next_id();
-                // Hosted in the pane by construction: the token named a pane,
-                // and whatever sent it is running in that pane.
-                //
-                // The harness is unnamed, and that is not a gap. A pane this
-                // daemon spawned *as* a configured harness gets its run record
-                // then and there, so it never reaches this branch; a pane with
-                // no run is one somebody started by hand, and artm does not
-                // know what they ran. Naming it from the pane's title would be
-                // a guess, and this is the one path in the daemon that exists
-                // to avoid guessing.
-                let worktree = self.reg.get(session).and_then(|s| s.worktree);
-                self.runs.insert(RunRecord {
-                    id: run,
-                    session,
-                    pane,
-                    label: report.label.clone(),
-                    harness: None,
-                    worktree,
-                    state: TaskState::Starting,
-                    started_ms: now_ms,
-                    state_since_ms: now_ms,
-                    question: None,
-                    summary: None,
-                    stop_reason: None,
-                    exit_code: None,
-                    outcome: None,
-                    peak_memory: None,
-                    peak_pids: None,
-                });
-                if let Some(s) = self.reg.get_mut(session)
-                    && let Some(p) = s.pane_mut(pane)
-                {
-                    p.run = Some(run);
-                }
-                out.extend(self.publish(
-                    Payload::Run(RunEvent::Started {
-                        run,
-                        pane,
-                        label: report.label.clone(),
-                        worktree,
-                    }),
-                    now_ms,
-                ));
-                run
-            }
-        };
+        let (run, mut out) = self.adopt_or_find_run(session, pane, existing, Some(report), now_ms);
         if let Some(r) = self.runs.get_mut(run) {
             if let Some(label) = &report.label {
                 r.label = Some(label.clone());
@@ -2253,6 +2175,334 @@ impl Daemon {
         // ate it", and it is also how a harness learns the run id artm gave it.
         out.extend(self.reply_with_agent(client, run));
         out
+    }
+
+    /// Resolve `AGENT_ENV`'s value to a live pane, or say why not.
+    ///
+    /// **Through the named session, never by searching.** A `PaneId` comes from
+    /// a per-session slot map, so the same id denotes a pane in every session
+    /// and a search across sessions would find the wrong one.
+    ///
+    /// Shared by both report paths, because a token that does not resolve must
+    /// be refused in the same words whichever message carried it: a reporter
+    /// debugging "which pane am I in" should not get two different answers
+    /// depending on which vocabulary it speaks.
+    /// Resolve an agent token to its session, its pane and whatever run that
+    /// pane already has.
+    ///
+    /// Through the **named session**, never by searching. A `PaneId` is unique
+    /// across this daemon now, so a search would in fact find the right pane —
+    /// but the token names a session as well as a pane, and checking the pane
+    /// against *that* session is what makes a token minted for one pane useless
+    /// against another.
+    fn resolve_agent_pane(
+        &self,
+        token: &str,
+    ) -> std::result::Result<(SessionId, PaneId, Option<RunId>), (ErrorCode, String)> {
+        let Some((session, pane)) = artm_proto::parse_agent_token(token) else {
+            return Err((
+                ErrorCode::NotFound,
+                format!(
+                    "{token:?} is not an agent token this daemon minted; ${} is set in every \
+                     pane it spawns",
+                    artm_proto::AGENT_ENV
+                ),
+            ));
+        };
+        let known = self
+            .reg
+            .get(session)
+            .and_then(|s| s.panes.get(pane))
+            .map(|p| (p.run, p.exit.is_some()));
+        let Some((existing, exited)) = known else {
+            return Err((
+                ErrorCode::NotFound,
+                format!("no pane {pane} in session {session}; the agent's pane has gone"),
+            ));
+        };
+        if exited {
+            return Err((
+                ErrorCode::InvalidRequest,
+                format!("pane {pane} has exited, so nothing in it has a state to report"),
+            ));
+        }
+        Ok((session, pane, existing))
+    }
+
+    /// The run this pane already has, or a new one adopted on this report.
+    ///
+    /// A pane with no run becomes one: an agent nobody asked artm to start
+    /// becomes an agent artm can tell you about, on its first word. The
+    /// harness is left unnamed, and that is not a gap — a pane this daemon
+    /// spawned *as* a configured harness got its run record then and there, so
+    /// it never reaches the adopting branch, and a pane with no run is one
+    /// somebody started by hand, whose program artm does not know. Naming it
+    /// from the pane's title would be a guess, and this is the one path in the
+    /// daemon that exists to avoid guessing.
+    fn adopt_or_find_run(
+        &mut self,
+        session: SessionId,
+        pane: PaneId,
+        existing: Option<RunId>,
+        report: Option<&artm_proto::AgentReport>,
+        now_ms: u64,
+    ) -> (RunId, Vec<Out>) {
+        if let Some(run) = existing {
+            return (run, Vec::new());
+        }
+        let label = report.and_then(|r| r.label.clone());
+        let run = self.runs.next_id();
+        let worktree = self.reg.get(session).and_then(|s| s.worktree);
+        self.runs.insert(RunRecord {
+            id: run,
+            session,
+            pane,
+            label: label.clone(),
+            harness: None,
+            worktree,
+            state: TaskState::Starting,
+            started_ms: now_ms,
+            state_since_ms: now_ms,
+            question: None,
+            summary: None,
+            stop_reason: None,
+            exit_code: None,
+            outcome: None,
+            peak_memory: None,
+            peak_pids: None,
+            reporters: BTreeMap::new(),
+        });
+        if let Some(s) = self.reg.get_mut(session)
+            && let Some(p) = s.pane_mut(pane)
+        {
+            p.run = Some(run);
+        }
+        let out =
+            self.publish(Payload::Run(RunEvent::Started { run, pane, label, worktree }), now_ms);
+        (run, out)
+    }
+
+    /// Record a report that carries the three rules, or refuse it.
+    ///
+    /// The checks run in this order and the order is the decision: **a refused
+    /// report never advances the sequence window.** Identity and tier come
+    /// first because they produce a sentence a reporter can act on, and a
+    /// reporter whose stale number was accepted on the way to being refused for
+    /// lying about its pid would have silenced itself for every later report.
+    ///
+    /// What is *not* checked here is honesty. The daemon checks `SO_PEERCRED`
+    /// on every accept, so a reporter is the same user, and a same-user process
+    /// determined to lie could type into the pane instead. Every rule below
+    /// catches a reporter that is **wrong**: invoked twice, invoked late,
+    /// pointed at the pane next door, or configured to know less than it
+    /// believes. See ADR-0045.
+    #[expect(clippy::too_many_arguments, reason = "the wire shape, one field per argument")]
+    fn checked_agent_report(
+        &mut self,
+        client: ClientId,
+        token: &str,
+        source: &str,
+        seq: u64,
+        identity: &artm_proto::ClaimedIdentity,
+        says: &artm_proto::AgentClaim,
+        now_ms: u64,
+    ) -> Vec<Out> {
+        if !self.allows(client, artm_proto::Features::REPORT_RULES) {
+            return self.fail(
+                client,
+                ErrorCode::FeatureNotNegotiated,
+                "this connection did not negotiate REPORT_RULES, so the daemon will not record \
+                 what it reports",
+            );
+        }
+        // The answer is an `AgentList`, which rides `AGENT_STATE`: a reporter
+        // that cannot be answered must be told so rather than left waiting on a
+        // message the delivery filter dropped.
+        if !self.allows(client, artm_proto::Features::AGENT_STATE) {
+            return self.fail(
+                client,
+                ErrorCode::FeatureNotNegotiated,
+                "this connection negotiated REPORT_RULES but not AGENT_STATE, so the daemon \
+                 could not answer a report with the agent it recorded",
+            );
+        }
+        let (session, pane, existing) = match self.resolve_agent_pane(token) {
+            Ok(v) => v,
+            Err((code, text)) => return self.fail(client, code, text),
+        };
+        if let Some((code, text)) = self.identity_conflict(session, pane, existing, identity) {
+            return self.fail(client, code, text);
+        }
+
+        let report = match says {
+            artm_proto::AgentClaim::State(report) => Some(report),
+            artm_proto::AgentClaim::Release => None,
+        };
+        // Whether this reporter may name a state at all, which is a fact about
+        // the `[[harness]]` entry artm started and never about the message.
+        let refusal = report.and_then(|_| self.state_not_this_reporters_to_assert(existing));
+
+        let (run, mut out) = self.adopt_or_find_run(session, pane, existing, report, now_ms);
+
+        // The window, after every refusal that produces a sentence and before
+        // anything is applied.
+        if let Some(highest) = self.runs.get(run).and_then(|r| r.reporters.get(source).copied())
+            && seq <= highest
+        {
+            let text = format!(
+                "report {seq} from source {source:?} is not newer than {highest}, which this \
+                 daemon has already applied for run {run}, so it was dropped; a reporter whose \
+                 counter restarted resumes above {highest} or speaks under a source of its own"
+            );
+            out.extend(self.fail(client, ErrorCode::Refused, text));
+            return out;
+        }
+        if let Some(r) = self.runs.get_mut(run) {
+            r.reporters.insert(source.to_owned(), seq);
+        }
+
+        if let Some(report) = report {
+            if let Some(r) = self.runs.get_mut(run) {
+                if let Some(label) = &report.label {
+                    r.label = Some(label.clone());
+                }
+                // The note is the reporter's whichever tier it is in: naming
+                // the run is what the identity tier is *for*, so a refused
+                // state must not take the label and the note down with it.
+                r.question = report.note.clone();
+            }
+            if let Some((code, text)) = refusal {
+                out.extend(self.fail(client, code, text));
+                return out;
+            }
+            out.extend(self.change_state(
+                run,
+                report.state,
+                report.confidence,
+                Reason::HarnessReported { detail: report.note.clone() },
+                now_ms,
+            ));
+        } else {
+            out.extend(self.release_run(run, source, now_ms));
+        }
+        out.extend(self.reply_with_agent(client, run));
+        out
+    }
+
+    /// Whether a claimed identity contradicts the one artm has by construction.
+    ///
+    /// artm **launched** the agent, so the pid it forked and the `[[harness]]`
+    /// entry it started are facts and not readings — strictly better evidence
+    /// than any claim a reporter can make about itself. A contradiction is
+    /// therefore refused with **both** named, because the useful half of the
+    /// sentence is the one the reporter did not write: a shim that believes it
+    /// speaks for `claude` and is in fact in `codex`'s pane learns which pane
+    /// it is in, which is the thing it got wrong.
+    ///
+    /// A claim artm cannot check is neither believed nor refused. A pane
+    /// somebody started by hand has no harness name in this daemon, so there
+    /// is nothing for a claim to contradict — and adopting the claim would make
+    /// `AgentSummary::harness` mean two different things, a name artm knows and
+    /// a name artm was told, in one field with no way to tell them apart.
+    fn identity_conflict(
+        &self,
+        session: SessionId,
+        pane: PaneId,
+        existing: Option<RunId>,
+        identity: &artm_proto::ClaimedIdentity,
+    ) -> Option<(ErrorCode, String)> {
+        let known_harness = existing.and_then(|r| self.runs.get(r)).and_then(|r| r.harness.clone());
+        if let (Some(claimed), Some(known)) =
+            (identity.harness.as_deref(), known_harness.as_deref())
+            && claimed != known
+        {
+            return Some((
+                ErrorCode::Refused,
+                format!(
+                    "this report says it speaks for harness {claimed:?}, and pane {pane} of \
+                     session {session} is running harness {known:?}, which artm started itself; \
+                     the state was not recorded"
+                ),
+            ));
+        }
+        let known_pid = self
+            .reg
+            .get(session)
+            .and_then(|s| s.panes.get(pane))
+            .and_then(|p| p.pty)
+            .and_then(|h| self.sup.pid(h));
+        if let (Some(claimed), Some(known)) = (identity.pid, known_pid)
+            && u64::from(claimed) != u64::try_from(known).unwrap_or(u64::MAX)
+        {
+            return Some((
+                ErrorCode::Refused,
+                format!(
+                    "this report says it speaks for pid {claimed}, and pane {pane} of session \
+                     {session} holds pid {known}, which artm forked itself; the state was not \
+                     recorded"
+                ),
+            ));
+        }
+        None
+    }
+
+    /// Why a state from this reporter is not its to assert, if it is not.
+    ///
+    /// The tier is declared where the harness is declared, so a reporter speaking
+    /// for a harness artm did not start has none and may say anything — artm
+    /// has no configuration to consult and inventing a restriction from the
+    /// pane's title would be the guess ADR-0036 forbids.
+    fn state_not_this_reporters_to_assert(
+        &self,
+        existing: Option<RunId>,
+    ) -> Option<(ErrorCode, String)> {
+        let harness = existing.and_then(|r| self.runs.get(r)).and_then(|r| r.harness.clone())?;
+        let spec = self.cfg.config.harness.iter().find(|h| h.name == harness)?;
+        if spec.may_assert_state() {
+            return None;
+        }
+        Some((
+            ErrorCode::Refused,
+            format!(
+                "harness {harness:?} is configured `asserts = \"identity\"`, so a reporter \
+                 speaking for it may name the run and never its state; the label and the note \
+                 were kept and the state was not"
+            ),
+        ))
+    }
+
+    /// Hand a run back to whatever this daemon itself knows.
+    ///
+    /// Which, while the pane's child is alive, is **nothing**: the state goes
+    /// to `TaskState::Unknown` with `Reason::HarnessReported { detail: None }`
+    /// — a harness said so, and what it said was nothing. No new `Reason`
+    /// variant, deliberately. A `Reason` rides `RunEvent::StateChanged`, which
+    /// is gated on `EVENTS` and not on `REPORT_RULES`, so a tag minted for a
+    /// release would reach a client that negotiated the event stream and
+    /// nothing else, and fail that one event rather than be skipped.
+    ///
+    /// `Confidence::Certain`, which reads oddly beside `Unknown` and is right:
+    /// artm is certain it has no channel to this agent's state any more. That
+    /// is the case `TaskState::Unknown`'s own documentation keeps it alive
+    /// for, and `Reason::FramingLost` is its sibling.
+    ///
+    /// The window for this source is cleared, because the reporter that owned
+    /// it has said it is gone. It is also the one way back for a reporter whose
+    /// counter restarted, and the only one it can take on its own: a release
+    /// that was itself stale was dropped above, so the escape cannot be
+    /// replayed.
+    fn release_run(&mut self, run: RunId, source: &str, now_ms: u64) -> Vec<Out> {
+        if let Some(r) = self.runs.get_mut(run) {
+            r.reporters.remove(source);
+            r.question = None;
+        }
+        self.change_state(
+            run,
+            TaskState::Unknown,
+            Confidence::Certain,
+            Reason::HarnessReported { detail: None },
+            now_ms,
+        )
     }
 
     /// Answer a client with one agent, as this daemon now has it.
@@ -2548,6 +2798,7 @@ impl Daemon {
             outcome: None,
             peak_memory: None,
             peak_pids: None,
+            reporters: BTreeMap::new(),
         });
         tracing::info!(%run, previous = %pending.previous, harness = %spec.name, "a run was restarted");
         let mut out = self.publish(
@@ -3320,6 +3571,7 @@ impl Daemon {
                 // would be an assertion about a process this one never saw.
                 peak_memory: None,
                 peak_pids: None,
+                reporters: BTreeMap::new(),
             });
             if was_live {
                 out.extend(self.publish(Payload::Run(RunEvent::Orphaned { run: r.id }), now_ms));
@@ -4682,6 +4934,361 @@ pub(crate) mod tests {
             "the report must release the waiter: {:?}",
             only(&out, waiter)
         );
+    }
+
+    // ---- the three rules a report must obey ----
+
+    /// A `CheckedAgentReport` carrying a state, for a test that cares about one
+    /// field of it.
+    fn checked(token: &str, source: &str, seq: u64, state: TaskState) -> artm_proto::ClientMsg {
+        ClientMsg::CheckedAgentReport {
+            token: token.to_owned(),
+            source: source.to_owned(),
+            seq,
+            identity: artm_proto::ClaimedIdentity::default(),
+            says: artm_proto::AgentClaim::State(report(state, Confidence::Certain)),
+        }
+    }
+
+    /// A shim invoked twice sends the same report twice, and the second one is
+    /// not news.
+    ///
+    /// If this regresses, a replayed `awaiting_input` moves an agent that is
+    /// working back to waiting, and the sidebar asks for a person who is not
+    /// needed — the exact failure the sequence number exists to stop.
+    #[test]
+    fn a_replayed_report_is_dropped_and_a_newer_one_is_not() {
+        let mut d = daemon();
+        let c = join(&mut d);
+        let session = create(&mut d, c, "work");
+        let token = token_for(&d, session);
+        d.handle(c, &checked(&token, "shim", 5, TaskState::Working), 10);
+        d.handle(c, &checked(&token, "shim", 9, TaskState::AwaitingInput), 20);
+        watch_runs(&mut d, c);
+
+        let out = d.handle(c, &checked(&token, "shim", 5, TaskState::Working), 30);
+        let msgs = only(&out, c);
+        assert!(
+            matches!(
+                msgs.first(),
+                Some(DaemonMsg::Error { code: ErrorCode::Refused, text })
+                    if text.contains('5') && text.contains('9')
+            ),
+            "the refusal must name the replay and the high-water mark: {msgs:?}"
+        );
+        assert!(run_events(&out).is_empty(), "and it must publish nothing");
+        let run = d.runs.by_pane(first_pane(&d, session)).expect("a run");
+        assert_eq!(run.state, TaskState::AwaitingInput, "the newer report still stands");
+
+        let out = d.handle(c, &checked(&token, "shim", 10, TaskState::Working), 40);
+        assert!(
+            run_events(&out)
+                .iter()
+                .any(|e| matches!(e, RunEvent::StateChanged { to: TaskState::Working, .. })),
+            "and a number above the mark is applied: {:?}",
+            run_events(&out)
+        );
+    }
+
+    /// Two shims on one agent each keep their own order.
+    ///
+    /// If this regresses the window is global again, and the second reporter to
+    /// speak is dropped as a replay of the first — whichever shim lost one race
+    /// is silenced for the life of the run.
+    #[test]
+    fn two_sources_cannot_silence_each_other() {
+        let mut d = daemon();
+        let c = join(&mut d);
+        let session = create(&mut d, c, "work");
+        let token = token_for(&d, session);
+        d.handle(c, &checked(&token, "loud", 500, TaskState::Working), 10);
+
+        let out = d.handle(c, &checked(&token, "quiet", 1, TaskState::AwaitingInput), 20);
+        assert!(
+            !only(&out, c).iter().any(|m| matches!(m, DaemonMsg::Error { .. })),
+            "a low number from an unheard source is its first word, not a replay: {:?}",
+            only(&out, c)
+        );
+        let run = d.runs.by_pane(first_pane(&d, session)).expect("a run");
+        assert_eq!(run.state, TaskState::AwaitingInput);
+        assert_eq!(
+            run.reporters.get("loud").copied(),
+            Some(500),
+            "and neither window moved the other: {:?}",
+            run.reporters
+        );
+        assert_eq!(run.reporters.get("quiet").copied(), Some(1));
+    }
+
+    /// A reporter that restarted and reset its counter is dropped and **told
+    /// what to do about it**, which is the SPEC's answer: resume above the
+    /// mark, or speak under a source of its own.
+    ///
+    /// If this regresses the refusal becomes a shrug, and a restarted shim has
+    /// no way to learn why its reports stopped landing.
+    #[test]
+    fn a_reporter_whose_counter_restarted_is_told_the_mark_and_the_way_out() {
+        let mut d = daemon();
+        let c = join(&mut d);
+        let session = create(&mut d, c, "work");
+        let token = token_for(&d, session);
+        d.handle(c, &checked(&token, "shim", 42, TaskState::Working), 10);
+
+        let out = d.handle(c, &checked(&token, "shim", 1, TaskState::AwaitingInput), 20);
+        let msgs = only(&out, c);
+        let Some(DaemonMsg::Error { code: ErrorCode::Refused, text }) = msgs.first() else {
+            panic!("{msgs:?}");
+        };
+        assert!(text.contains("42"), "the mark is what a reporter must resume above: {text}");
+        assert!(text.contains("source of its own"), "{text}");
+
+        // And the way out is a release, which clears this source's window.
+        let out = d.handle(
+            c,
+            &ClientMsg::CheckedAgentReport {
+                token: token.clone(),
+                source: "shim".to_owned(),
+                seq: 43,
+                identity: artm_proto::ClaimedIdentity::default(),
+                says: artm_proto::AgentClaim::Release,
+            },
+            30,
+        );
+        assert!(!only(&out, c).iter().any(|m| matches!(m, DaemonMsg::Error { .. })));
+        let out = d.handle(c, &checked(&token, "shim", 1, TaskState::Working), 40);
+        assert!(
+            !only(&out, c).iter().any(|m| matches!(m, DaemonMsg::Error { .. })),
+            "a released source starts again from nothing: {:?}",
+            only(&out, c)
+        );
+    }
+
+    /// artm launched the agent, so it knows which harness is in the pane. A
+    /// report that says otherwise is wrong about the pane, and is told so.
+    ///
+    /// If this regresses, a shim pointed at the wrong pane overwrites another
+    /// agent's state and neither agent's screen says anything is amiss.
+    #[test]
+    fn a_report_contradicting_the_process_table_is_refused_naming_both() {
+        let mut d = daemon_with_harness(harness_spec("claude", false), ScriptedGit::default());
+        let c = join(&mut d);
+        let session = create(&mut d, c, "work");
+        d.handle(
+            c,
+            &ClientMsg::SpawnHarness {
+                session,
+                harness: "claude".to_owned(),
+                label: None,
+                branch: None,
+            },
+            10,
+        );
+        let agent = d.runs.iter().next().expect("the spawn made a run");
+        let (pane, run) = (agent.pane, agent.id);
+        let token = artm_proto::agent_token(session, pane);
+
+        let out = d.handle(
+            c,
+            &ClientMsg::CheckedAgentReport {
+                token: token.clone(),
+                source: "shim".to_owned(),
+                seq: 1,
+                identity: artm_proto::ClaimedIdentity {
+                    harness: Some("codex".to_owned()),
+                    pid: None,
+                },
+                says: artm_proto::AgentClaim::State(report(
+                    TaskState::Finished,
+                    Confidence::Certain,
+                )),
+            },
+            20,
+        );
+        let msgs = only(&out, c);
+        assert!(
+            matches!(
+                msgs.first(),
+                Some(DaemonMsg::Error { code: ErrorCode::Refused, text })
+                    if text.contains("codex") && text.contains("claude")
+            ),
+            "both the claim and the fact must be named: {msgs:?}"
+        );
+        assert_ne!(
+            d.runs.get(run).expect("the run").state,
+            TaskState::Finished,
+            "and the state must not have been merged"
+        );
+
+        // The pid artm forked is the other half of the same fact.
+        let out = d.handle(
+            c,
+            &ClientMsg::CheckedAgentReport {
+                token,
+                source: "shim".to_owned(),
+                seq: 2,
+                identity: artm_proto::ClaimedIdentity { harness: None, pid: Some(7) },
+                says: artm_proto::AgentClaim::State(report(
+                    TaskState::Finished,
+                    Confidence::Certain,
+                )),
+            },
+            30,
+        );
+        let msgs = only(&out, c);
+        assert!(
+            matches!(
+                msgs.first(),
+                Some(DaemonMsg::Error { code: ErrorCode::Refused, text })
+                    if text.contains(" 7,") && text.contains("1001")
+            ),
+            "the claimed pid and the forked pid must both be named: {msgs:?}"
+        );
+    }
+
+    /// The tier `--derived` cannot express: a reporter that may name the run
+    /// and never its state.
+    ///
+    /// If this regresses, a wrapper that knows only which pane it is in can
+    /// publish `finished` — and artm's whole claim is that a state it shows was
+    /// asserted by something that knew.
+    #[test]
+    fn an_identity_only_reporter_may_name_the_run_and_never_the_state() {
+        let mut spec = harness_spec("claude", false);
+        spec.asserts = artm_config::HarnessAsserts::Identity;
+        let mut d = daemon_with_harness(spec, ScriptedGit::default());
+        let c = join(&mut d);
+        let session = create(&mut d, c, "work");
+        d.handle(
+            c,
+            &ClientMsg::SpawnHarness {
+                session,
+                harness: "claude".to_owned(),
+                label: None,
+                branch: None,
+            },
+            10,
+        );
+        let agent = d.runs.iter().next().expect("the spawn made a run");
+        let (pane, run) = (agent.pane, agent.id);
+        let was = d.runs.get(run).expect("the run").state;
+
+        let out = d.handle(
+            c,
+            &ClientMsg::CheckedAgentReport {
+                token: artm_proto::agent_token(session, pane),
+                source: "wrapper".to_owned(),
+                seq: 1,
+                identity: artm_proto::ClaimedIdentity::default(),
+                says: artm_proto::AgentClaim::State(artm_proto::AgentReport {
+                    label: Some("review".to_owned()),
+                    note: Some("on branch fix/build".to_owned()),
+                    ..report(TaskState::Finished, Confidence::Certain)
+                }),
+            },
+            20,
+        );
+        let msgs = only(&out, c);
+        assert!(
+            matches!(
+                msgs.first(),
+                Some(DaemonMsg::Error { code: ErrorCode::Refused, text })
+                    if text.contains("identity") && text.contains("claude")
+            ),
+            "the refusal must name the tier and the harness it was declared on: {msgs:?}"
+        );
+        let after = d.runs.get(run).expect("the run");
+        assert_eq!(after.state, was, "the state is not this reporter's to assert");
+        assert_eq!(
+            after.label.as_deref(),
+            Some("review"),
+            "and naming the run is exactly what it may do"
+        );
+        assert_eq!(after.question.as_deref(), Some("on branch fix/build"));
+    }
+
+    /// A release is not a state: it hands the run back to whatever this daemon
+    /// itself knows, which while the pane's child is alive is nothing.
+    ///
+    /// If this regresses, a reporter that stopped speaking leaves its last word
+    /// standing as the current truth — and a shim that exited after saying
+    /// `working` keeps an agent spinning on the sidebar for ever.
+    #[test]
+    fn a_release_returns_the_run_to_what_the_daemon_itself_knows() {
+        let mut d = daemon();
+        let c = join(&mut d);
+        let session = create(&mut d, c, "work");
+        let token = token_for(&d, session);
+        d.handle(
+            c,
+            &ClientMsg::CheckedAgentReport {
+                token: token.clone(),
+                source: "shim".to_owned(),
+                seq: 1,
+                identity: artm_proto::ClaimedIdentity::default(),
+                says: artm_proto::AgentClaim::State(artm_proto::AgentReport {
+                    note: Some("may I apply the patch?".to_owned()),
+                    ..report(TaskState::AwaitingInput, Confidence::Certain)
+                }),
+            },
+            10,
+        );
+        watch_runs(&mut d, c);
+
+        let out = d.handle(
+            c,
+            &ClientMsg::CheckedAgentReport {
+                token,
+                source: "shim".to_owned(),
+                seq: 2,
+                identity: artm_proto::ClaimedIdentity::default(),
+                says: artm_proto::AgentClaim::Release,
+            },
+            20,
+        );
+        let evs = run_events(&out);
+        assert!(
+            evs.iter().any(|e| matches!(
+                e,
+                RunEvent::StateChanged {
+                    to: TaskState::Unknown,
+                    confidence: Confidence::Certain,
+                    reason: Reason::HarnessReported { detail: None },
+                    ..
+                }
+            )),
+            "a harness said so, and what it said was nothing: {evs:?}"
+        );
+        let run = d.runs.by_pane(first_pane(&d, session)).expect("a run");
+        assert_eq!(run.state, TaskState::Unknown);
+        assert_eq!(run.question, None, "the note went with the reporter that wrote it");
+    }
+
+    /// A connection that did not negotiate the bit is refused out loud, like
+    /// every other request whose answer rides one.
+    ///
+    /// If this regresses, the delivery filter drops the `AgentList` and a
+    /// reporter cannot tell "heard" from "the socket ate it" — which is the
+    /// one thing a report that got no answer must never be ambiguous about.
+    #[test]
+    fn a_checked_report_without_the_bit_is_refused_by_name() {
+        let mut d = daemon();
+        let c = d.admit(
+            negotiated(Features::daemon_default() & !Features::REPORT_RULES),
+            "old".into(),
+            0,
+        );
+        let session = create(&mut d, c, "work");
+        let out = d.handle(c, &checked(&token_for(&d, session), "shim", 1, TaskState::Working), 10);
+        let msgs = only(&out, c);
+        assert!(
+            matches!(
+                msgs.first(),
+                Some(DaemonMsg::Error { code: ErrorCode::FeatureNotNegotiated, text })
+                    if text.contains("REPORT_RULES")
+            ),
+            "{msgs:?}"
+        );
+        assert!(d.runs.is_empty(), "and nothing was adopted");
     }
 
     /// The inventory exists because a `RunEvent` names a run and a pane but

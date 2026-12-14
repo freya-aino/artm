@@ -314,6 +314,9 @@ in `AGENT_ENV` is addressing, not authority. It names a session as well as a pan
 which is what the daemon checks the pane against; a bare `PaneId` is unambiguous now
 (artm-session mints them from one allocator) but carries nothing to scope the lookup,
 and this message arrives from a client that is attached to nothing.
+[ADR-0045](#adr-0045--three-rules-a-state-report-must-obey-and-a-way-to-stop) adds three
+checks on top of this and does **not** move the boundary: each of them catches a reporter
+that is *wrong* rather than one that is lying.
 
 **What the summary no longer carries, and why that is a simplification.** An
 `AgentSummary` had an `AgentHost` on it: `Daemon` for an agent this daemon's own
@@ -335,6 +338,150 @@ no MCP block — the declarative harness of ADR-0014 was all of those, and they 
 made it a machine for guessing. Naming the new table something else would hide the
 lineage and invite somebody to re-add the knobs beside it; naming it the same, with this
 list, makes the difference the first thing a reader meets.
+
+## ADR-0045 — three rules a state report must obey, and a way to stop
+
+**Decision.** `ClientMsg::CheckedAgentReport`, on `Features::REPORT_RULES` (bit 24),
+carries everything `ReportAgentState` carries and four things it cannot: a `source`
+naming the reporter, a `seq` placing this report in that source's order, a
+`ClaimedIdentity` the daemon is entitled to contradict, and an `AgentClaim` that is
+either a state or a `Release`. The daemon **drops** a report whose `seq` does not exceed
+the highest it has accepted from that source, **refuses** one whose claimed identity
+contradicts the pane artm launched, and **refuses** a state from a reporter whose
+`[[harness]]` entry says `asserts = "identity"`. `ReportAgentState` is unchanged and
+still served.
+
+**What this protects, and what it does not.** ADR-0036's trust boundary stands: the
+daemon checks `SO_PEERCRED`, a reporter is the same user, and a same-user process set on
+lying could type into the pane instead. None of these rules is an authentication
+mechanism and none should be read as one. Every one of them catches a reporter that is
+**wrong** — invoked twice by a hook that fires twice, invoked late because a socket
+buffered, pointed at the pane next door, or configured to know less than it believes it
+knows. herdr has all three because it must trust reporters it did not write, and artm's
+`artm agent report` is open to anything on the box for exactly the same reason. The
+confidence model §5 of the herdr review defends is what is at stake: a state artm shows
+is supposed to have been asserted by something that knew, and a replay, a mis-addressed
+report and an identity-only wrapper each break that promise without ever producing a
+wrong *confidence*.
+
+### Where the sequence comes from
+
+**A reporter mints it, and the daemon only ever asks whether it increased.** Not a clock
+the daemon reads, because the daemon cannot tell a replay from a slow report by the time
+of arrival — both arrive now. Not a counter the daemon mints either, because a reporter
+is a fresh process that has never spoken to this daemon before.
+
+`artm agent report` sends **milliseconds since the epoch** by default and takes `--seq`
+from a reporter that keeps its own counter. The argument for the clock is that a shim
+invoked twice is *two processes*, so an in-process counter is worth nothing at exactly
+the moment it is needed, and a wall clock is the one counter every process on the box
+reads the same way. A clock that goes backwards costs that reporter its next few reports
+and nothing else.
+
+`--seq` requires `--source`, and that pair is the whole reason the window is per-source.
+Two reporters sharing a window is harmless while both read the clock — they are reading
+one counter — and is a race the moment either mints its own: whichever lost one race
+would be behind the other's number for the life of the run. So a reporter that mints must
+name itself, and the default source is the empty string, which means *the clock window*.
+
+**When a reporter restarts and its counter resets**, its report is dropped and the
+refusal names both numbers and both ways out: resume above the mark, or speak under a
+source of its own. The daemon never expires a window on its own, because expiry is a
+replay window with a timer on it. The one escape a reporter can take unaided is a
+**release**, which clears its own window — and a release is itself sequenced, so the
+escape cannot be replayed either. A reporter minting from the clock never meets this at
+all, which is the other reason the clock is the default.
+
+**A refused report never advances the window.** The identity and tier checks run first
+for that reason: a reporter whose stale number was recorded on the way to being refused
+for naming the wrong pane would have silenced itself for every later report.
+
+**The window is not persisted**, and that is a hole rather than a decision: a daemon
+restart forgets every window, so a report held across one is applied. The run table is in
+memory for the same reason and a window on disk would outlive the run it belongs to.
+
+### Identity from what artm launched outranks identity from the report
+
+artm **forked the process**. The pid in the pane and the `[[harness]]` entry it was
+started from are facts, not readings, which makes them strictly better evidence than any
+claim a reporter can make about itself — herdr reads the process table to get a weaker
+version of the same thing. So a contradiction is refused, with **both** named: the useful
+half of that sentence is the half the reporter did not write, because a shim that
+believes it speaks for `claude` and is in fact in `codex`'s pane has learnt the one thing
+it got wrong.
+
+A claim artm cannot check is neither believed nor refused. A pane somebody started by
+hand has no harness name in this daemon, so there is nothing to contradict, and adopting
+the claim would make `AgentSummary::harness` mean two things in one field — a name artm
+knows and a name artm was told — with no way for a reader to tell them apart.
+
+`--pid` is never filled in from `getpid`. Whatever runs `artm agent report` is a *child*
+of the agent, so a self-reported pid would make every report contradict its own pane.
+
+### Two tiers, and the three that were declined
+
+The tier is declared where the harness is: `asserts = "state" | "identity"` on
+`[[harness]]`, defaulting to `state`, which is what every harness could assert before the
+key existed.
+
+- **`state`** — a state, a note and a label. The status quo.
+- **`identity`** — the run and nothing about it. A state from such a reporter is refused,
+  and the label and note it carried are **kept**, because naming the run is precisely
+  what this tier is for and refusing the whole message would throw away the one thing the
+  reporter was entitled to say.
+
+Why not three, as herdr has:
+
+- **A "nothing" tier is not a tier.** `report = "none"` already says no reporter is
+  expected, and a tier describes a reporter that exists. Adding `asserts = "nothing"`
+  beside it would be two keys that can disagree about the same fact.
+- **herdr's third tier is a downgrade, not a rank.** Its reserved-native reporters have
+  their state reports *rewritten* as session reports — which in artm is the `identity`
+  rule applied to a reporter that asked for `state`, the same tier reached by another
+  road. A third name for it would be a second place to change when the rule changes.
+- **And `report` is the other axis, not a fourth tier.** `native`/`shim`/`none` says how
+  a state is *known* and arrives as a `Confidence`; `asserts` says whether it may be
+  named at all. Folding them into one five-valued enum would flatten a grid with real
+  cells in both columns — a native wrapper may be identity-only, and a shim may be fully
+  trusted — into a list with impossible rows.
+
+What `--derived` cannot express is the whole reason this is not a flag: `Confidence::Medium`
+is still a state, and a sidebar still draws it. "This reporter may name the session and
+never the state" has no spelling in a confidence value.
+
+### A release is not a state
+
+`AgentClaim::Release` says the reporter has stopped speaking for this run, which is a
+different fact from any state and from falling silent. Silence is what a crashed shim and
+a finished one both look like; a state would make a reporter's departure
+indistinguishable from its judgement.
+
+The daemon hands the run back to what it knows itself, which while the pane's child is
+alive is **nothing**: `TaskState::Unknown`, `Confidence::Certain` — artm is certain it
+has no channel any more, which is the case `Unknown`'s own documentation keeps it alive
+for — and `Reason::HarnessReported { detail: None }`. **No new `Reason` variant**, and
+the asymmetry with `ModelAsked` and `HarnessReported` is the argument: a `Reason` rides
+`RunEvent::StateChanged`, which is gated on `EVENTS` and not on `REPORT_RULES`, so a tag
+minted for a release would reach a client that negotiated the event stream and nothing
+else, and fail that one event rather than be skipped.
+
+### A message, not fields, for the usual reason
+
+`AgentReport`'s fields are positional. A `seq` added to it changes the bytes of every
+`ReportAgentState` a peer advertising `AGENT_STATE` has promised to decode since minor 5,
+and that promise cannot be taken back — the fourth time this crate has met
+"a new *field* cannot be gated" and the fourth time it has become a message.
+`PROTO_MINOR` is **11**.
+
+The bit is 24 and was **handed out before this branch existed**, which is the procedure
+bits 21, 22 and 23 paid for. It is not `AGENT_STATE`'s: a daemon advertising that bit
+promised to decode a report, never to check one, and a reporter that could not tell the
+two apart would believe its replays were being dropped by a daemon applying every one of
+them. What the bit buys a reporter is not permission to send — it is the knowledge that
+the message is being checked. `artm agent report` therefore falls back to
+`ReportAgentState` against a daemon without the bit, and **refuses** to fall back when a
+rule was asked for by name: sending the unchecked message after a `--source` would be
+artm agreeing to a defence it does not then apply.
 
 ## `run.restart` and `run.cancel`
 
@@ -460,8 +607,9 @@ it, not a code the user has to look up.
 `KITTY_KBD`, `SYNC_OUTPUT`, `EVENTS`, `PASSTHROUGH`, `SCROLLBACK`, `JSON_CODEC`.
 Bits 8..=15 are reserved (ADR-0023). Above that promise: `PROVIDER_CHECK` (16),
 `SESSION_PATHS` (17), `AGENT_STATE` (18), `HARNESS_SPAWN` (19),
-`WORKTREE_ADMIN` (20), `RUN_RESTART` (21), `TABS` (22) and `WORKTREE_CHANGES`
-(23). The last three did not arrive in that order — `WORKTREE_CHANGES` was
+`WORKTREE_ADMIN` (20), `RUN_RESTART` (21), `TABS` (22), `WORKTREE_CHANGES`
+(23) and `REPORT_RULES` (24). Of those, 21 to 23 did not arrive in that order —
+`WORKTREE_CHANGES` was
 renumbered to 23 while `TABS` was in flight for 22, so 23 was allocated before
 22 was taken — and nothing in the finished list shows it, which is exactly the
 problem. **A bit is assigned centrally and never derived from what looks free
@@ -470,7 +618,8 @@ peer's `TABS` would be another's `WORKTREE_CHANGES`.
 `feature_bits_keep_their_values` walks every named bit, asserts none intersects
 one before it, and asserts their union is `all()` — the only check that could
 have caught either collision, and the reason the next one will be a build
-failure.
+failure. **24 is the first bit that was handed out before the branch using it
+was started**, which is the procedure those three paid for: see ADR-0045.
 
 The negotiated set is the **intersection** of what both peers offer. Bit values
 are permanent — pinned by `feature_bits_keep_their_values` — because they are
@@ -541,7 +690,7 @@ wire struct changes the bytes of every message that carries it**. There is no
 bit that can gate it, because the struct is inside a message an old peer already
 promised to decode.
 
-It has come up three times and been declined the same way three times.
+It has come up four times and been declined the same way four times.
 `SESSION_PATHS` wanted a `cwd` on `SessionSummary` and became a message.
 `AgentSummary`'s `host` field *changed shape* and cost a minor bump even though
 the enum it replaced had the same meaning. `WORKTREE_CHANGES` wanted two
@@ -549,7 +698,11 @@ counters on `WorktreeSummary` and became `ClientMsg::ListWorktreeChanges` and
 `DaemonMsg::WorktreeChanges` — minor 7 already ships `WorktreeList` under
 `WORKTREE_ADMIN`, so a peer advertising that bit has promised to decode a shape
 with no room in it, and a client reading a changes count as somebody's
-`in_use_by` would be told nothing was wrong.
+`in_use_by` would be told nothing was wrong. And `REPORT_RULES` wanted a `seq`, a
+claimed identity and a release on `AgentReport`, and became
+`ClientMsg::CheckedAgentReport` — minor 5 ships that struct under `AGENT_STATE`,
+so a fifth field would be read by a peer holding that bit as the next field
+along (see [ADR-0045](#adr-0045--three-rules-a-state-report-must-obey-and-a-way-to-stop)).
 
 The recipe is the one ADR-0023 lists, and `tests/golden.rs` is what makes
 skipping it a build failure rather than a field report.

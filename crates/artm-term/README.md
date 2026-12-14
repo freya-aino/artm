@@ -22,14 +22,16 @@ declares `artm-proto` and uses nothing from it. The design is in
 
 | Module | Contents | Tests |
 |---|---|---|
-| `tty` | `TtyGuard`, `RealTerminal` — raw mode, restore on drop, panic hook | 14 |
-| `input` | `InputDecoder`, `InputEvent`, `MouseEvent`, `Wheel`, `encode`, `bracketed_paste` | 24 |
-| `compositor` | `Compositor`, `Screen`, `Chrome`, `Restyle` — compose, patch, restyle and diff | 23 |
+| `tty` | `TtyGuard`, `RealTerminal` — raw mode, restore on drop, panic hook | 16 |
+| `input` | `InputDecoder`, `InputEvent`, `MouseEvent`, `Wheel`, `encode`, `bracketed_paste` | 30 |
+| `compositor` | `Compositor`, `Screen`, `Chrome`, `Frame`, `Weight`, `Restyle` — compose, frame, patch, restyle, encode and commit | 31 |
 | `clipboard` | `osc52`, `base64`, `Copied` — the clipboard, and what artm can honestly claim about it | 7 |
 | `render` | `RenderOp`, `RenderBackend`, `TermCaps`, `NullBackend` | 3 |
-| `ansi` | `AnsiBackend` — ops to bytes, the input-reporting modes, the clipboard | 19 |
+| `ansi` | `AnsiBackend` — ops to bytes, the input-reporting modes, the clipboard | 21 |
+| `appearance` | `Appearance`, `AppearanceProbe` — asking the terminal whether it is light or dark, and the luminance fallback when it will not say | 10 |
+| `render_prof` | Opt-in diff counters: scanned cells, changed cells, changed runs, bytes emitted | 4 |
 
-**90 tests, all passing** on 2026-12-12 through `./scripts/test.sh artm-term`,
+**122 tests, all passing** on 2026-12-12 through `./scripts/test.sh artm-term`,
 which runs the suite under the memory cap. Sixteen of those are new, and they
 cover the three things copy-on-select needed from this crate and did not have:
 

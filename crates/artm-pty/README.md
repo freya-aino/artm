@@ -16,7 +16,7 @@ The intended design is in [SPEC.md](SPEC.md).
 | `linux` | `LinuxPtySupervisor` — the real one | 12 |
 | `mock` | `MockSupervisor`, `Script` — scripted, no forking | 7 |
 
-24 tests, all passing, plus one `#[ignore]`d that writes into a real cgroup
+35 tests, all passing, plus one `#[ignore]`d that writes into a real cgroup
 tree and runs through
 [artmd's container runner](../artmd/ci/cgroup-tests.sh).
 

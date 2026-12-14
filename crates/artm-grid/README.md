@@ -18,7 +18,7 @@ reasoning are in [SPEC.md](SPEC.md).
 | `delta` | `GridDelta`, `GridOp`, `Snapshot`, `Cursor`, `ModeFlags` | 4 |
 | `scrollback` | `Scrollback`, `ScrollRow`, `Limits`, `truncation_marker` | 7 |
 
-75 tests, all passing.
+82 tests, all passing.
 
 ## What the tests pin down
 

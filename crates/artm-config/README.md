@@ -30,7 +30,7 @@ yet, because `artm-run`, `artmd` and `artm` are empty. The rules are in
 | `keymap` | `Keymap`, `Chord`, `Key`, `Mode`, `Mods`, `KeyProblem` | 24 |
 | `lib` | `Loader`, `Loaded`, `LAYER_FILES` — assembling the layers | 31 |
 
-**123 tests, all passing** (was 63 before the rework). Every row above is from
+**128 tests, all passing** (was 63 before the rework). Every row above is from
 `scripts/test.sh artm-config` on 2026-12-13 and four of them were wrong before
 it: this table read 28/9/13/19/22 for a crate that measured 107, which is the
 failure mode the root SPEC's gate table exists to shame — a column nobody

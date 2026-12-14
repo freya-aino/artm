@@ -19,7 +19,7 @@ with. The design is in
 | `session` | `Session`, `Window` | 9 |
 | `registry` | `Registry` | 13 |
 
-64 tests, all passing.
+69 tests, all passing.
 
 ## What the tests pin down
 

@@ -284,7 +284,21 @@ pub enum MouseMode {
 #[serde(default, deny_unknown_fields)]
 pub struct UiConfig {
     pub mouse: MouseMode,
+    /// The most scrollback rows a pane retains. A backstop against a pathological
+    /// row *count*, not a memory bound — see `scrollback_bytes_max`.
     pub scrollback_lines: usize,
+    /// The most scrollback bytes a pane retains, per pane. **This is the bound
+    /// that bounds memory.**
+    ///
+    /// A row cap cannot: with a grapheme-interning arena behind each cell, eighty
+    /// ASCII characters and eighty interned ZWJ sequences differ in cost by more
+    /// than an order of magnitude, so `scrollback_lines` says nothing about how
+    /// much a pane will hold. Both are enforced and the oldest rows are evicted
+    /// when either is exceeded; one row always survives, however large.
+    ///
+    /// Ten mebibytes per pane by default. Accepts a plain integer or a suffixed
+    /// string (`"10MiB"`, `"512kB"`). See `artm-grid`'s `SPEC.md` for what a row
+    /// is charged.
     pub scrollback_bytes_max: Bytes,
     pub pane_border: String,
     pub pane_title: String,
@@ -303,7 +317,7 @@ impl Default for UiConfig {
         Self {
             mouse: MouseMode::Passthrough,
             scrollback_lines: 50_000,
-            scrollback_bytes_max: Bytes(64 * 1024 * 1024),
+            scrollback_bytes_max: Bytes(10 * 1024 * 1024),
             pane_border: "single".into(),
             pane_title: "{index}:{title}{state}".into(),
             status_position: "bottom".into(),
@@ -314,6 +328,50 @@ impl Default for UiConfig {
             true_color: true,
             frame_interval: Millis(16),
         }
+    }
+}
+
+impl UiConfig {
+    /// Check the scrollback limits can be honoured as written.
+    ///
+    /// Zero is refused for both, and refused rather than clamped, because the
+    /// grid cannot honour it: eviction keeps one row whatever the budget says,
+    /// since a pane that retains nothing and reports a gap for everything is
+    /// worse than one row over budget. A configuration asking for zero would
+    /// therefore be silently disobeyed, and naming the key is better than that.
+    /// Someone who wants no history has `ui.scrollback_lines = 1`.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.scrollback_lines == 0 {
+            return Err(
+                "ui.scrollback_lines = 0 cannot be honoured: a pane always retains its last \
+                 scrolled-out row. Use 1."
+                    .into(),
+            );
+        }
+        if self.scrollback_bytes_max.0 == 0 {
+            return Err(
+                "ui.scrollback_bytes_max = 0 cannot be honoured: a pane always retains its last \
+                 scrolled-out row, whatever it cost. Set ui.scrollback_lines = 1 instead."
+                    .into(),
+            );
+        }
+        Ok(())
+    }
+
+    /// Scrollback settings artm will honour but the user may not have meant.
+    #[must_use]
+    pub fn warnings(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        // One row of a wide pane is a couple of kilobytes once its interned
+        // clusters are counted, so this is "a handful of lines", not "a page".
+        if self.scrollback_bytes_max.0 < 64 * 1024 && self.scrollback_lines > 1 {
+            out.push(format!(
+                "ui.scrollback_bytes_max is {} bytes, so ui.scrollback_lines = {} will never be \
+                 reached: a pane will retain a handful of lines",
+                self.scrollback_bytes_max.0, self.scrollback_lines
+            ));
+        }
+        out
     }
 }
 
@@ -1702,6 +1760,53 @@ mod tests {
         };
         assert!(config.default_harness().is_none(), "a dangling name does not fall back");
         assert_eq!(config.dangling_default_harness(), Some("typo"));
+    }
+
+    // ---- the scrollback limits ----
+
+    /// Two caps and the byte one is the bound. Ten mebibytes per pane is a
+    /// figure a daemon can hold a dozen of; the row cap is left high because it
+    /// is only a backstop against a pathological row count.
+    #[test]
+    fn scrollback_is_capped_in_bytes_as_well_as_rows_by_default() {
+        let ui = UiConfig::default();
+        assert_eq!(ui.scrollback_bytes_max, Bytes(10 * 1024 * 1024));
+        assert_eq!(ui.scrollback_lines, 50_000);
+        ui.validate().expect("the defaults are valid");
+        assert!(ui.warnings().is_empty(), "and unremarkable");
+    }
+
+    #[test]
+    fn a_byte_budget_parses_in_the_units_the_rest_of_the_schema_uses() {
+        let c: Config =
+            toml::from_str("[ui]\nscrollback_bytes_max = \"512kB\"\n").expect("the key must parse");
+        assert_eq!(c.ui.scrollback_bytes_max, Bytes(512_000));
+        c.ui.validate().expect("valid");
+    }
+
+    /// Zero is refused rather than clamped: the grid keeps one row whatever the
+    /// budget says, so accepting zero would be accepting a lie.
+    #[test]
+    fn a_scrollback_limit_of_zero_is_refused_with_the_key_named() {
+        for (toml_src, key) in [
+            ("[ui]\nscrollback_lines = 0\n", "ui.scrollback_lines"),
+            ("[ui]\nscrollback_bytes_max = 0\n", "ui.scrollback_bytes_max"),
+        ] {
+            let c: Config = toml::from_str(toml_src).expect("parses");
+            let e = c.ui.validate().expect_err(key);
+            assert!(e.starts_with(key), "{e:?} should name {key}");
+        }
+    }
+
+    /// A budget this small makes the row cap unreachable, which is a thing the
+    /// user may not have meant — but it is honoured, not refused.
+    #[test]
+    fn a_byte_budget_that_makes_the_row_cap_unreachable_is_warned_about() {
+        let ui = UiConfig { scrollback_bytes_max: Bytes(8 * 1024), ..UiConfig::default() };
+        ui.validate().expect("a small budget is still valid");
+        let w = ui.warnings();
+        assert_eq!(w.len(), 1, "{w:?}");
+        assert!(w[0].contains("scrollback_bytes_max"), "{w:?}");
     }
 
     // ---- the run's resource bounds ----

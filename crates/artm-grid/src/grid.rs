@@ -1448,6 +1448,46 @@ mod tests {
         }
     }
 
+    /// Scrollback rows are addressable, so a byte-driven eviction has to leave
+    /// the numbering truthful: the oldest row a window can serve must still be
+    /// the line `dropped` lines after the first one ever archived. If this
+    /// regresses, a page-up draws the wrong history and nothing says so.
+    #[test]
+    fn dropped_stays_truthful_after_a_byte_driven_eviction() {
+        let budget = 16 * 1024;
+        let mut g = Grid::new(Size::new(80, 5), Limits { max_rows: usize::MAX, max_bytes: budget });
+        for i in 0..600 {
+            g.feed(format!("line {i} {}\r\n", "-".repeat(40)).as_bytes());
+        }
+
+        let dropped = g.scrollback().dropped();
+        let retained = g.scrollback().len();
+        assert!(dropped > 0, "the byte budget must have bitten with no row cap at all");
+        assert!(g.scrollback().bytes() <= budget, "{} over {budget}", g.scrollback().bytes());
+
+        // Lines leave the viewport oldest first, so line N is the Nth archived.
+        let oldest = g.line_text(-i64::try_from(retained).unwrap()).unwrap();
+        assert!(
+            oldest.starts_with(&format!("line {dropped} ")),
+            "oldest retained row is {oldest:?}, but {dropped} dropped says it should be line \
+             {dropped}"
+        );
+
+        // And the window agrees with the counter it reports alongside.
+        let snap = g.snapshot_window(win(80, i64::MIN / 2, 0), MAX_WINDOW_ROWS);
+        assert_eq!(snap.dropped, dropped);
+        assert!(
+            snap.region.top >= -i64::try_from(retained).unwrap(),
+            "{:?} reaches below the oldest row that survived eviction",
+            snap.region
+        );
+        assert_eq!(
+            window_text(&snap).first().map(String::as_str),
+            Some(oldest.as_str()),
+            "the first row served is the oldest row retained"
+        );
+    }
+
     /// Existing callers must be unaffected: `snapshot` is still the viewport
     /// whatever it is handed, which is what bounds the cost of an attach.
     #[test]

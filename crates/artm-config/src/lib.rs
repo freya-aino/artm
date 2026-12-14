@@ -166,6 +166,7 @@ impl Loader {
 
         // Fatal: a configuration that cannot describe a working run is not a
         // configuration artm can start with. Each message names its key.
+        config.ui.validate().map_err(Error::Config)?;
         config.provider.validate().map_err(Error::Config)?;
         config.sandbox.validate().map_err(Error::Config)?;
         config.shell.validate().map_err(Error::Config)?;
@@ -199,6 +200,7 @@ impl Loader {
         }
 
         // Warned: a choice artm will honour but the user may not have meant.
+        warnings.extend(config.ui.warnings());
         warnings.extend(config.provider.warnings());
         warnings.extend(config.sandbox.warnings());
         warnings.extend(config.run.warnings());

@@ -706,10 +706,12 @@ impl Daemon {
     }
 
     fn limits(&self) -> Limits {
+        // Both caps, because the row cap alone does not bound memory: see
+        // `artm-grid`'s scrollback module. `as_usize` saturates rather than
+        // wrapping on a 32-bit build.
         Limits {
             max_rows: self.cfg.config.ui.scrollback_lines,
-            max_bytes: usize::try_from(self.cfg.config.ui.scrollback_bytes_max.0)
-                .unwrap_or(usize::MAX),
+            max_bytes: self.cfg.config.ui.scrollback_bytes_max.as_usize(),
         }
     }
 

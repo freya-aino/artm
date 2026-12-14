@@ -207,6 +207,34 @@ which is strange rather than broken. None of the four is an exec key — a
 project layer can set its own run's bound exactly as it can set `max_tokens`,
 and for the same reason: it buys no code execution.
 
+### `[ui]` — the two scrollback limits
+
+`scrollback_lines` and `scrollback_bytes_max` are both caps and both enforced;
+the oldest rows are evicted when either is exceeded. They are not two spellings
+of one bound. A row cap bounds a *count*, and a grid's rows do not have a common
+cost: with a grapheme-interning arena behind each cell, eighty ASCII characters
+and eighty interned ZWJ sequences differ by more than an order of magnitude. So
+**`scrollback_bytes_max` is the key that bounds memory** and `scrollback_lines`
+is a backstop against a pathological row count — and the number a user thinks in,
+which is why it stays. `artm-grid`'s `SPEC.md` says what a row is charged and
+what is approximated.
+
+The default is **10 MiB per pane**, down from 64 MiB, which is herdr's own
+figure for the same decision. The argument is arithmetic: `artm-grid`'s
+scrollback module opens by calling 32 MiB of history per pane untenable with
+eight agents running, and a 64 MiB default contradicted that in the same file —
+twelve panes is three quarters of a gigabyte of history alone. Ten mebibytes is
+a figure a daemon can hold a dozen of. The cost is real and is the point: a
+chatty pane no longer reaches `scrollback_lines = 50_000`, because fifty
+thousand rows of wide output was never a promise this process could keep.
+
+Zero is **fatal** for either key, and refused rather than clamped: the grid
+retains its last scrolled-out row whatever the budget says, so a configuration
+asking for zero would be silently disobeyed, and naming the key beats that.
+Someone who wants no history writes `scrollback_lines = 1`. A byte budget small
+enough that the row cap can never be reached is **warned** about, not refused —
+it is strange rather than broken, and it is a thing someone may have meant.
+
 ## Errors versus warnings
 
 The distinction is deliberate, because a daemon holding hours of agent state
@@ -219,11 +247,13 @@ with no `base_url`, an empty credential reference); a retired sampling key
 (`provider.temperature`, `top_p`, `top_k`), refused with a message naming
 `provider.effort` rather than serde's "unknown field"; a sandbox bind onto a
 credential path; a budget that keeps no output or a line cap too small to split; a run with a zero ceiling or a zero resource bound; `cwd = "fixed"`
-with no `cwd_fixed`; a hook on a point artm never reaches.
+with no `cwd_fixed`; a zero scrollback limit, which the grid cannot honour; a
+hook on a point artm never reaches.
 
 **Warned, load continues** — an untrusted project config; a stripped exec key; a
 model this build has not heard of; a sandbox turned off or opened to the
-network; `run.max_wall = "never"`; a swap bound with no memory bound; hooks configured
+network; `run.max_wall = "never"`; a swap bound with no memory bound; a scrollback byte
+budget that makes `scrollback_lines` unreachable; hooks configured
 while no executor exists.
 Warnings are collected into `Loaded::warnings` and surfaced by the caller, never
 printed from this crate.

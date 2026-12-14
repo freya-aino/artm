@@ -232,6 +232,22 @@ grapheme-interning arena a row's cost varies by more than an order of magnitude,
 so a row cap does not bound memory. Keep a row cap alongside, as Ghostty does
 (`PageList.zig:618-623`).
 
+**Implemented** — *"Charge scrollback for the arena it fills"*. `Limits` already
+carried a `max_bytes` field and `artmd` already passed `ui.scrollback_bytes_max`
+through, and neither bounded anything: `ScrollRow::bytes` counted the run array
+alone, so a row of distinct interned clusters was charged under half of what it
+cost, and eviction only ever dropped a *whole chunk* while more than one chunk
+existed — so a budget was unenforced below 512 rows and overshot by an unbounded
+amount above. A row is now charged for its own overhead, its runs, and 32 bytes
+per interned run for the arena entry the row is the only referrer to; eviction
+drops whole chunks while a whole chunk is surplus and then single rows from the
+oldest end, keeping one row always, and counts every one of them in
+`Snapshot::dropped`. The default is 10 MiB per pane, herdr's own figure, against
+`artm-grid`'s own argument that 32 MiB per pane is untenable with eight agents.
+Kept approximate on purpose: the arena is never compacted, so a cluster outlives
+the row that was charged for it, and over-charging is the only direction that
+keeps the process near its budget.
+
 ### 3.7 Search must honour the snapshot discipline — their counter-example
 
 `src/pane/terminal.rs:501-510` reads **all** rows (`screen_text_rows()` =

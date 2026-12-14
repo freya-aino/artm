@@ -771,11 +771,27 @@ mod tests {
             let delta = daemon.take_delta();
             assert_eq!(mirror.apply_delta(&delta).unwrap(), Applied::Ok, "delta {i}");
         }
-        assert_eq!(
+        // Everything a delta carries, and deliberately not `dropped`.
+        //
+        // `dropped` counts rows this grid has evicted from its *own*
+        // scrollback, and the two sides are built to disagree about it: the
+        // daemon's grid retains a configured budget of history, this mirror's
+        // is `Limits::tiny()` because scrollback does not live on the client.
+        // Charging scrollback for its grapheme arena made that comment true
+        // for the first time — before it, a mirror silently held up to one
+        // chunk of rows nothing wanted — so a mirror now evicts where a
+        // producer does not, and the counter diverges by design. The client's
+        // own gap marker comes from `PaneMirror::dropped`, which is set from
+        // the daemon's snapshot rather than from this grid.
+        let (here, there) = (
             mirror.grid().snapshot(Region::viewport(SCREEN)),
             daemon.snapshot(Region::viewport(SCREEN)),
-            "twenty chained deltas drifted"
         );
+        assert_eq!(here.rows, there.rows, "twenty chained deltas drifted");
+        assert_eq!(here.cursor, there.cursor, "the cursor drifted");
+        assert_eq!(here.modes, there.modes, "the modes drifted");
+        assert_eq!(here.size, there.size, "the size drifted");
+        assert_eq!(here.seq, there.seq, "the sequence drifted");
         assert!(!mirror.is_stale());
     }
 

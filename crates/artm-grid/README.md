@@ -28,6 +28,21 @@ transport safe: `delta_roundtrip_makes_two_grids_identical`,
 `scroll_delta_roundtrips_to_the_same_content`,
 `snapshot_restore_reproduces_the_grid`.
 
+Scrollback is bounded in **bytes** as well as rows, because a row's cost varies
+by more than an order of magnitude once the grapheme arena is counted, and that
+is arithmetic worth a property test:
+`retained_rows_and_bytes_stay_within_both_budgets_and_only_the_oldest_leave`
+feeds random content under six budgets and holds the running byte total to the
+cost of what is retained, what is retained to the newest rows pushed, and
+`dropped` to the difference. Then the boundaries:
+`a_row_larger_than_the_whole_budget_is_retained_alone`,
+`a_zero_byte_budget_keeps_exactly_one_row`,
+`wide_graphemes_hit_the_byte_cap_at_a_far_lower_row_count_than_ascii`,
+`an_interned_row_is_charged_for_its_arena_entries`,
+`a_chunk_is_not_dropped_when_only_part_of_it_is_surplus`, and
+`dropped_stays_truthful_after_a_byte_driven_eviction` — which is the one that
+keeps a page-up drawing the history it names.
+
 Then the cheapness claims: `streaming_output_emits_one_scroll_region_op`,
 `single_character_edit_patches_a_single_cell`,
 `an_idle_grid_produces_an_empty_delta`,

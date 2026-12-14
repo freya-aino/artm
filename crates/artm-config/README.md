@@ -160,7 +160,12 @@ and they now carry copy mode's motions, `y` and the search keys.
   `keys::InputRouter` dispatches chords and honours `PassthroughConfig`, but the
   attach loop that would hand it keystrokes is not written. `UiConfig` is partly
   read — `frame_interval` and the two scrollback limits, by `artmd` — and
-  `MouseMode` is read by nothing. Only the vocabulary changed here:
+  `MouseMode` is read by nothing. The two scrollback limits are now validated as
+  well as read: zero is refused for either, because `artm-grid` retains one row
+  whatever the budget says, and a byte budget that makes `scrollback_lines`
+  unreachable is warned about. `scrollback_bytes_max`, not `scrollback_lines`,
+  is the one that bounds memory — see
+  [SPEC.md § `[ui]`](SPEC.md#ui--the-two-scrollback-limits). Only the vocabulary changed here:
   `KeyProblem::HarnessConflict` became `PaneReserveConflict` and
   `passthrough.respect_harness_reserve` became `respect_pane_reserve`, because
   the thing reserving keys is now the program in the pane rather than a harness

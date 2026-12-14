@@ -33,11 +33,232 @@ use std::fmt::Write as _;
 use artm_core::{Confidence, PaneId, RunId, TaskState, Urgency};
 use artm_proto::{Event, Payload, RunEvent};
 
+/// Every [`TaskState`], for a property to be asserted over.
+///
+/// A literal rather than a derive, because `artm-core` ships no iterator and a
+/// crate boundary is the wrong place to grow one. It cannot silently fall out
+/// of date: [`RowStatus::of`] matches `TaskState` exhaustively, so a tenth
+/// state is a build failure in this module before it is a missing row here.
+pub const ALL_STATES: [TaskState; 9] = [
+    TaskState::Starting,
+    TaskState::Working,
+    TaskState::Idle,
+    TaskState::AwaitingInput,
+    TaskState::Stalled,
+    TaskState::Finished,
+    TaskState::Failed,
+    TaskState::Killed,
+    TaskState::Unknown,
+];
+
+/// What a sidebar row says about itself: a [`TaskState`], plus the one fact
+/// about a *viewer* that belongs in the same slot.
+///
+/// This is the type `crates/artm/SPEC.md`'s
+/// [table](../../SPEC.md#what-a-sidebar-row-says) is normative about, and it
+/// exists as a type rather than as two fields for the reason
+/// [herdr-review.md](../../../herdr-review.md) §2.3 gives: a dot plus a
+/// modifier cannot be sorted. `Finished ∧ ¬seen` is a **status**, in its own
+/// place in one total order, so a list can be sorted by what wants attention
+/// and a project row can aggregate its children without a second dimension to
+/// reconcile.
+///
+/// Seen-ness is the client's and never the daemon's. It is a fact about a
+/// person looking at a screen, so it is never sent anywhere and one client
+/// looking does not clear another's: see [`Roster::mark_seen`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RowStatus {
+    /// The model asked. The state the whole product exists to surface.
+    Awaiting,
+    /// `Finished ∧ ¬seen`: done while you were looking somewhere else.
+    Unseen,
+    Working,
+    Starting,
+    Idle,
+    Stalled,
+    /// `Finished ∧ seen`.
+    Finished,
+    Failed,
+    Killed,
+    Unknown,
+}
+
+impl RowStatus {
+    /// Every status, for a property to be asserted over.
+    pub const ALL: [Self; 10] = [
+        Self::Awaiting,
+        Self::Unseen,
+        Self::Working,
+        Self::Starting,
+        Self::Idle,
+        Self::Stalled,
+        Self::Finished,
+        Self::Failed,
+        Self::Killed,
+        Self::Unknown,
+    ];
+
+    /// What a row with this state, looked at or not, says.
+    #[must_use]
+    pub const fn of(state: TaskState, seen: bool) -> Self {
+        match state {
+            TaskState::AwaitingInput => Self::Awaiting,
+            TaskState::Working => Self::Working,
+            TaskState::Starting => Self::Starting,
+            TaskState::Idle => Self::Idle,
+            TaskState::Stalled => Self::Stalled,
+            TaskState::Finished => {
+                if seen {
+                    Self::Finished
+                } else {
+                    Self::Unseen
+                }
+            }
+            TaskState::Failed => Self::Failed,
+            TaskState::Killed => Self::Killed,
+            TaskState::Unknown => Self::Unknown,
+        }
+    }
+
+    /// The one column the row leads with.
+    ///
+    /// **Every glyph here is different, and that is the requirement rather
+    /// than an accident of filling the table in.** The first draft gave `●` to
+    /// `AwaitingInput`, `Working` and `Stalled` and told them apart by colour,
+    /// under a heading saying colour must never be the only carrier; the
+    /// reference implementation ships that exact mistake as its default. artm
+    /// ships one vocabulary and it is the distinct one, so the sidebar is
+    /// legible with colour stripped, in a light terminal, and to a reader who
+    /// cannot tell green from red.
+    ///
+    /// Two of these differ from [`TaskState::glyph`] — `Starting` and `Idle`
+    /// are swapped — and the row deliberately does not call that method. The
+    /// status bar's vocabulary is `artm-core`'s and this one is the SPEC's
+    /// table; reconciling them means editing a crate three other crates read,
+    /// which is not this change's business. See the README.
+    #[must_use]
+    pub const fn glyph(self) -> char {
+        match self {
+            Self::Awaiting => '◐',
+            Self::Unseen => '◆',
+            Self::Working => '●',
+            Self::Starting => '◌',
+            Self::Idle => '○',
+            Self::Stalled => '◍',
+            Self::Finished => '✓',
+            Self::Failed => '✗',
+            Self::Killed => '⊘',
+            Self::Unknown => '?',
+        }
+    }
+
+    /// The SGR colour index the glyph is drawn in, as the SPEC's table fixes
+    /// it.
+    ///
+    /// A closed table rather than a palette, because [`TaskState`] is a closed
+    /// set. **Nothing in this crate draws it yet**, and that is recorded here
+    /// rather than left to be discovered: a sidebar row reaches the screen as
+    /// a `String` through `crate::paint::PaneContent::Lines`, and
+    /// `crate::paint`'s `sanitize` strips every control character on the way —
+    /// deliberately, because a row carries a label a model chose. So there is
+    /// no style channel for the sidebar at all today. This method is the
+    /// table, kept beside the glyph it reinforces, so that whoever plumbs one
+    /// does not have to re-derive it; until then the glyphs carry the whole
+    /// signal, which is exactly what "colour is reinforcement and never the
+    /// only carrier" was written to make survivable.
+    #[must_use]
+    pub const fn colour(self) -> u8 {
+        match self {
+            // The two that mean *this row wants you*, in the one colour that
+            // has to be seen from across a room.
+            Self::Awaiting | Self::Unseen => 11,
+            Self::Working | Self::Finished => 2,
+            Self::Starting | Self::Idle => 8,
+            Self::Stalled => 5,
+            Self::Failed | Self::Killed | Self::Unknown => 1,
+        }
+    }
+
+    /// Where this status sits in the claim order from
+    /// [The panes](../../SPEC.md#the-panes), or `None` for a status that never
+    /// claims.
+    ///
+    /// The *same* order that decides which pane claims the view, because a
+    /// project row asking "what is under me that matters" is the same question
+    /// asked of a row: two orders would let the sidebar and the view disagree
+    /// about which agent matters. `Working`, `Starting` and `Idle` never claim.
+    ///
+    /// [`Self::Unseen`] takes the slot immediately above a seen `Finished`,
+    /// which is the only placement that leaves every other claim where "The
+    /// panes" put it.
+    #[must_use]
+    pub const fn claim(self) -> Option<u8> {
+        match self {
+            Self::Awaiting => Some(0),
+            Self::Unknown => Some(1),
+            Self::Stalled => Some(2),
+            Self::Unseen => Some(3),
+            Self::Finished => Some(4),
+            Self::Failed | Self::Killed => Some(5),
+            Self::Working | Self::Starting | Self::Idle => None,
+        }
+    }
+
+    /// The fallback order among the statuses that never claim.
+    ///
+    /// A project whose agents are all working still has a state to show, and
+    /// `Working` is more of an answer than `Idle` is.
+    const fn quiet_rank(self) -> u8 {
+        match self {
+            Self::Working => 0,
+            Self::Starting => 1,
+            _ => 2,
+        }
+    }
+
+    /// The state a parent row borrows from its children.
+    ///
+    /// The worst of them by the claim order, falling back to the liveliest of
+    /// the ones that never claim. `None` for a parent with nothing under it —
+    /// which draws no glyph at all, because a project with no agents has no
+    /// state and `Idle` would be a claim nobody made.
+    #[must_use]
+    pub fn worst(children: impl IntoIterator<Item = Self>) -> Option<Self> {
+        children.into_iter().min_by_key(|s| (s.claim().unwrap_or(u8::MAX), s.quiet_rank()))
+    }
+}
+
 /// How a state is drawn given how sure artm is of it.
 ///
 /// Three forms rather than two, because `Medium` is a real third thing: a turn
 /// whose text was derived rather than observed is not inconsistent, it is just
 /// second-hand.
+///
+/// ## Why the qualifier is still a column and not a transform of the dot
+///
+/// [ADR-0043](../../SPEC.md#adr-0043--a-sidebar-row-is-a-dot-a-name-and-where-the-work-is)
+/// asked for the `~`/`?` suffixes to go: `Medium` would draw the dot hollow
+/// and `Low` would draw it dim. Implementing it showed that is not available,
+/// and the SPEC has been corrected rather than approximated.
+///
+/// **Hollowness is already spent.** The nine-state vocabulary is built out of
+/// the filled/hollow axis — `●` against `○` is *exactly* `Working` against
+/// `Idle` — so "the same dot, hollow" is another state's dot for the two
+/// states anybody looks at most. A hollow twin for each of the ten statuses
+/// means twenty glyphs, several of them near-identical pairs
+/// (`✓`/`✔`, `✗`/`✘`), which is a worse answer than a second column.
+///
+/// **Dim is nothing.** A row reaches the screen as a `String` and
+/// `crate::paint`'s `sanitize` removes every control character in it, so there
+/// is no attribute to set. A qualifier that renders as nothing is a maybe
+/// rendered as a certainty, which is the one thing this module exists to
+/// prevent.
+///
+/// So the qualifier keeps its column, and only its vocabulary moves towards
+/// the ADR: `◦` for `Medium` — the hollow mark the ADR named, as a mark rather
+/// than as a transform — and `?` unchanged for `Low`, because it is the one
+/// character that reads as *artm is not sure* to somebody who has never read a
+/// specification.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StateGlyph {
     /// What goes in a one-column slot.
@@ -47,19 +268,39 @@ pub struct StateGlyph {
     pub qualifier: Option<char>,
 }
 
+/// The mark for a state that was derived rather than observed.
+pub const DERIVED: char = '◦';
+
+/// The mark for a state artm is reporting as its best reading.
+pub const UNCONFIRMED: char = '?';
+
 impl StateGlyph {
+    /// The row's glyph: a [`RowStatus`] qualified by how sure artm is of it.
+    ///
+    /// What the sidebar draws. [`Self::of`] is what everything with a
+    /// `TaskState` and no notion of seen-ness draws, and the two agree on the
+    /// qualifier by construction.
     #[must_use]
-    pub fn of(state: TaskState, confidence: Confidence) -> Self {
+    pub const fn for_row(status: RowStatus, confidence: Confidence) -> Self {
+        Self { glyph: status.glyph(), qualifier: Self::mark(confidence) }
+    }
+
+    const fn mark(confidence: Confidence) -> Option<char> {
         match confidence {
-            Confidence::Certain => Self { glyph: state.glyph(), qualifier: None },
+            Confidence::Certain => None,
             // Derived rather than observed: the state is right, the reading of
             // it is second-hand.
-            Confidence::Medium => Self { glyph: state.glyph(), qualifier: Some('~') },
+            Confidence::Medium => Some(DERIVED),
             // Something was inconsistent. The glyph still says which way artm
             // read it, because "unknown" would throw away information the user
             // wants, but it is never shown bare.
-            Confidence::Low => Self { glyph: state.glyph(), qualifier: Some('?') },
+            Confidence::Low => Some(UNCONFIRMED),
         }
+    }
+
+    #[must_use]
+    pub fn of(state: TaskState, confidence: Confidence) -> Self {
+        Self { glyph: state.glyph(), qualifier: Self::mark(confidence) }
     }
 
     /// The two-column rendering.
@@ -324,6 +565,55 @@ impl Changed {
 /// worktree nobody has looked at would be a claim nobody made.
 pub const CHANGED: char = '±';
 
+/// How many further agreeing reports publish a damped transition early.
+///
+/// Two, where the reference uses three, and the difference is the difference
+/// between a sample and a report. herdr is watching a *screen*: its three
+/// confirmations are three more looks at a spinner that has stopped, and a
+/// third look is cheap because a fourth is already on its way. artm's evidence
+/// is a `RunEvent` the harness chose to send, so a second agreeing report is
+/// already much stronger than herdr's third sample — and, more to the point,
+/// there may never be a third, because a run that has genuinely gone idle has
+/// nothing further to report. Requiring three would make the deadline do all
+/// the work in every case, which is a constant pretending to be a mechanism.
+///
+/// Two means: one corroboration publishes immediately, and otherwise
+/// [`DAMP_DEADLINE`] decides.
+pub const DAMP_CONFIRMATIONS: u8 = 2;
+
+/// How long a transition whose evidence is an absence is held.
+///
+/// 400 ms, and the number is taken from the finding itself:
+/// [herdr-review.md](../../../herdr-review.md) §3.3 opens with *"artm can be
+/// certain its model called `ask_user` and still tell the user about a state
+/// that ended 400 ms ago"*. That is the error the damping exists to avoid, so
+/// the damping must not spend more than it on the opposite error. A window
+/// equal to the complaint is the largest one that cannot be the complaint.
+///
+/// It is also four of this loop's [`crate::attach::IDLE_TICK`]s, which matters
+/// for a reason that is not aesthetic: the client re-examines its own state at
+/// roughly 10 Hz, so a deadline that is not a comfortable multiple of a tick
+/// is a deadline whose real length is whatever the next poll happened to be.
+/// And it sits under the ~500 ms where a person stops reading a pause as
+/// "nothing has happened yet" and starts reading it as "this is stuck".
+pub const DAMP_DEADLINE: std::time::Duration = std::time::Duration::from_millis(400);
+
+/// A transition held back until something confirms it or its deadline passes.
+///
+/// One per run, newest replacing older. See [`Roster::apply_at`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Held {
+    run: RunId,
+    to: TaskState,
+    confidence: Confidence,
+    urgency: Urgency,
+    /// When it was parked, so the deadline is measured rather than counted in
+    /// polls.
+    since: std::time::Instant,
+    /// How many further reports have agreed with it since.
+    agreed: u8,
+}
+
 /// Every run the client knows about, built from the event stream.
 ///
 /// From events and nothing else: the roster never asks for a cell of terminal
@@ -347,6 +637,56 @@ pub struct Roster {
     /// Set by `SubscriberLagged`: this roster is missing events and says so
     /// rather than showing a confident but incomplete list.
     lagged: bool,
+    /// Which worktree is which, from the inventory.
+    ///
+    /// What lets an agent row say **where its work is**: the branch when there
+    /// is one, the path's last component when `HEAD` is detached. Absent until
+    /// a `WorktreeList` arrives, and absent for good against a daemon that
+    /// withholds `Features::WORKTREE_ADMIN` — in which case a row draws
+    /// nothing rather than a placeholder.
+    worktrees: std::collections::BTreeMap<artm_core::WorktreeId, Work>,
+    /// Whether a `WorktreeList` has been adopted at all, which distinguishes
+    /// "this daemon has no worktrees" from "nobody has asked yet".
+    worktrees_listed: bool,
+    /// Which finished runs this viewer has looked at.
+    ///
+    /// **The client's, and never the daemon's.** Seen-ness is a fact about a
+    /// person in front of a screen, so there is no wire field for it and one
+    /// client looking does not clear another's. Keyed by run rather than
+    /// stored on the entry because a run that finishes *again* is unseen
+    /// again, and the clearing in [`Self::apply_run`] is one line that way.
+    seen: std::collections::BTreeSet<RunId>,
+    /// Transitions parked by the damping rule. One per run, newest first.
+    held: Vec<Held>,
+}
+
+/// One worktree, as the row needs it.
+///
+/// [`artm_proto::WorktreeSummary`] cut down to the two fields a row reads, so
+/// the roster does not hold a wire type it would then have to keep in step
+/// with. `None` for `branch` is a detached `HEAD`, which is a fact and not a
+/// gap: the path is what names such a worktree.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Work {
+    pub path: String,
+    pub branch: Option<String>,
+}
+
+impl Work {
+    /// What the row says: the branch, or the path's last component.
+    ///
+    /// Nothing at all when the path has no last component either — `/` is not
+    /// a name, and a row saying `/` would be worse than a row saying nothing.
+    #[must_use]
+    pub fn label(&self) -> Option<&str> {
+        if let Some(b) = self.branch.as_deref().filter(|b| !b.is_empty()) {
+            return Some(b);
+        }
+        std::path::Path::new(&self.path)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|n| !n.is_empty())
+    }
 }
 
 impl Roster {
@@ -382,6 +722,99 @@ impl Roster {
 
     pub fn entries(&self) -> impl Iterator<Item = &RosterEntry> + '_ {
         self.entries.iter()
+    }
+
+    /// Whether this viewer has looked at a run since it finished.
+    #[must_use]
+    pub fn is_seen(&self, run: RunId) -> bool {
+        self.seen.contains(&run)
+    }
+
+    /// What one row says about itself, seen-ness folded in.
+    #[must_use]
+    pub fn row_status(&self, e: &RosterEntry) -> RowStatus {
+        RowStatus::of(e.state, self.is_seen(e.run))
+    }
+
+    /// Note that the viewer has looked at a run.
+    ///
+    /// Idempotent, and called from the frame rather than from a gesture: the
+    /// sidebar's cursor *is* what the view shows, so a run the cursor is
+    /// resting on is a run being looked at, and anything finer would be a
+    /// second answer to "which agent are you looking at".
+    pub fn mark_seen(&mut self, run: RunId) {
+        self.seen.insert(run);
+    }
+
+    /// Clear the unseen mark across a whole window's panes.
+    ///
+    /// **Looking at a window is looking at what is in it**, which is the
+    /// clearing behaviour worth copying exactly from the reference: a user who
+    /// has the window open has seen the four agents in it, and four rows that
+    /// each need their own visit would make the mark noise rather than signal.
+    /// `panes` is the attached session's pane set, which is the only place a
+    /// client learns which window a pane is in.
+    pub fn mark_window_seen(
+        &mut self,
+        panes: &[artm_proto::PaneSummary],
+        window: artm_core::WindowId,
+    ) {
+        let in_window: Vec<PaneId> =
+            panes.iter().filter(|p| p.window == window).map(|p| p.id).collect();
+        let runs: Vec<RunId> =
+            self.entries.iter().filter(|e| in_window.contains(&e.pane)).map(|e| e.run).collect();
+        for run in runs {
+            self.seen.insert(run);
+        }
+    }
+
+    /// Adopt a `WorktreeList`.
+    ///
+    /// A whole answer, so it replaces rather than merges, for the reason
+    /// [`Self::adopt_changes`] already gives: arriving late, twice or out of
+    /// order then changes nothing, and a worktree that has dropped out of the
+    /// answer has gone.
+    pub fn adopt_worktrees(&mut self, worktrees: &[artm_proto::WorktreeSummary]) {
+        self.worktrees = worktrees
+            .iter()
+            .map(|w| (w.id, Work { path: w.path.clone(), branch: w.branch.clone() }))
+            .collect();
+        self.worktrees_listed = true;
+    }
+
+    /// Whether the inventory is worth asking for.
+    ///
+    /// True until one has arrived, because the listing is a **baseline** and
+    /// not a repair — a client that only asked once an agent turned up in an
+    /// unknown worktree would draw that agent with no branch for a round trip,
+    /// which is the row's most interesting field missing at exactly the moment
+    /// the row appears. True again whenever an agent names a worktree the last
+    /// answer did not describe.
+    #[must_use]
+    pub fn wants_worktrees(&self) -> bool {
+        !self.worktrees_listed
+            || self
+                .entries
+                .iter()
+                .filter_map(|e| e.worktree)
+                .any(|w| !self.worktrees.contains_key(&w))
+    }
+
+    /// Where one agent's work is, as the row draws it.
+    ///
+    /// `None` for an agent with no worktree — the common case, and not a gap:
+    /// a run in the session's own folder has no branch of its own. `None` too
+    /// when the inventory has not arrived or the daemon withheld it, and the
+    /// row then draws nothing rather than a placeholder.
+    #[must_use]
+    pub fn work_of(&self, e: &RosterEntry) -> Option<&str> {
+        self.worktrees.get(&e.worktree?)?.label()
+    }
+
+    /// One worktree, as the inventory described it.
+    #[must_use]
+    pub fn worktree_of(&self, id: artm_core::WorktreeId) -> Option<&Work> {
+        self.worktrees.get(&id)
     }
 
     /// Adopt an `AgentList`: which project each agent is in, and what is
@@ -448,11 +881,47 @@ impl Roster {
         self.entries.iter().any(|e| e.session.is_none() || !e.listed)
     }
 
-    /// Fold one event in.
+    /// Fold one event in, as of now.
     pub fn apply(&mut self, ev: &Event) {
+        self.apply_at(ev, std::time::Instant::now());
+    }
+
+    /// Fold one event in, as of `now`.
+    ///
+    /// The clock is a parameter and not a call to
+    /// [`std::time::Instant::now`](std::time::Instant::now) because the
+    /// damping rule below has a deadline in it, and a test that asserted on a
+    /// deadline by sleeping would be measuring the machine it ran on.
+    ///
+    /// ## Damping the transition whose evidence is an absence
+    ///
+    /// [herdr-review.md](../../../herdr-review.md) §3.3 is the finding:
+    /// structured truth removes guessing *what* and does nothing about *when*.
+    /// artm can be certain its model called `ask_user` and still put a state on
+    /// screen 400 ms after it ended.
+    ///
+    /// Exactly one transition is held: **`Working → Idle` reported as
+    /// [`artm_proto::Reason::Quiescence`]** — artm's equivalent of "the spinner
+    /// stopped". Its evidence is an *absence*: no output for longer than the
+    /// shell's grace, with a foreign process group still in the foreground.
+    /// Nothing happened, and nothing happening is the weakest evidence there
+    /// is, so it is held until [`DAMP_CONFIRMATIONS`] further reports agree or
+    /// [`DAMP_DEADLINE`] passes.
+    ///
+    /// Every other reason on that transition names something artm *saw* — an
+    /// exit status, a tool call it dispatched, framing that stopped agreeing, a
+    /// harness that said so — and is published at once.
+    ///
+    /// **A transition into a state that wants the user is never damped.** Not
+    /// as a consequence of the rule above but as a rule of its own, asserted
+    /// separately, because it is the asymmetry the whole mechanism rests on:
+    /// never damp *needs you*, always damp *probably done*. A human waiting
+    /// four hundred milliseconds longer than they had to is the failure this
+    /// product cannot have.
+    pub fn apply_at(&mut self, ev: &Event, now: std::time::Instant) {
         self.last_seq = self.last_seq.max(ev.seq);
         match &ev.payload {
-            Payload::Run(run_event) => self.apply_run(run_event),
+            Payload::Run(run_event) => self.apply_run(run_event, now),
             Payload::SubscriberLagged { .. } => self.lagged = true,
             Payload::PaneExited { pane, code, .. } => {
                 for e in self.entries.iter_mut().filter(|e| e.pane == *pane) {
@@ -465,8 +934,9 @@ impl Roster {
 
     /// Fold a batch in, as a `DaemonMsg::Events` carries it.
     pub fn apply_all(&mut self, events: &[Event]) {
+        let now = std::time::Instant::now();
         for ev in events {
-            self.apply(ev);
+            self.apply_at(ev, now);
         }
     }
 
@@ -475,9 +945,84 @@ impl Roster {
         self.lagged = false;
     }
 
-    fn apply_run(&mut self, ev: &RunEvent) {
+    /// Whether a transition is the one whose evidence is an absence.
+    ///
+    /// A free function of the three facts the event carries, so the rule can be
+    /// read — and asserted — without a roster.
+    #[must_use]
+    pub fn should_hold(from: TaskState, to: TaskState, reason: &artm_proto::Reason) -> bool {
+        // Said first and on its own, because it is the asymmetry rather than a
+        // consequence of the match below: a state that wants the user is
+        // published the moment artm hears of it.
+        if to.needs_attention() {
+            return false;
+        }
+        matches!(
+            (from, to, reason),
+            (TaskState::Working, TaskState::Idle, artm_proto::Reason::Quiescence { .. })
+        )
+    }
+
+    /// Publish every held transition whose deadline has passed.
+    ///
+    /// Returns whether anything moved, so the caller knows to repaint. Called
+    /// from the attach loop's pass rather than from a timer of its own: the
+    /// loop already wakes on a deadline it computes, and a second clock would
+    /// be a second answer to when this happens.
+    pub fn settle(&mut self, now: std::time::Instant) -> bool {
+        let due: Vec<Held> = self
+            .held
+            .iter()
+            .copied()
+            .filter(|h| now.saturating_duration_since(h.since) >= DAMP_DEADLINE)
+            .collect();
+        if due.is_empty() {
+            return false;
+        }
+        self.held.retain(|h| now.saturating_duration_since(h.since) < DAMP_DEADLINE);
+        for h in due {
+            self.publish(h);
+        }
+        true
+    }
+
+    /// When the loop next has to come back here, if ever.
+    ///
+    /// The one deadline this module owns, handed to
+    /// [`crate::attach::Timer`] so that a wake is the
+    /// *minimum* of what everything wants rather than whatever asked last.
+    #[must_use]
+    pub fn next_deadline(&self) -> Option<std::time::Instant> {
+        self.held.iter().map(|h| h.since + DAMP_DEADLINE).min()
+    }
+
+    /// How many transitions are parked. For a test, and for a status row that
+    /// must be able to assert it is not reading them.
+    #[must_use]
+    pub fn held(&self) -> usize {
+        self.held.len()
+    }
+
+    /// Apply a held transition to its entry.
+    fn publish(&mut self, h: Held) {
+        if let Some(e) = self.entries.iter_mut().find(|e| e.run == h.run) {
+            e.state = h.to;
+            e.confidence = h.confidence;
+            e.urgency = h.urgency;
+            e.in_state_ms = 0;
+        }
+    }
+
+    fn apply_run(&mut self, ev: &RunEvent, now: std::time::Instant) {
+        // A run that said anything other than "still idle" has overtaken
+        // whatever was parked for it: one pending thing per run, newest
+        // replacing older, and nothing replayed from a queue.
         match ev {
             RunEvent::Started { run, pane, label, .. } => {
+                self.held.retain(|h| h.run != *run);
+                // A run that is starting again has not been looked at since,
+                // whatever was true of the run that bore this id before.
+                self.seen.remove(run);
                 let mut entry = RosterEntry::new(*run, *pane);
                 if let Some(l) = label {
                     entry.label = l.clone();
@@ -492,17 +1037,54 @@ impl Roster {
                 }
             }
             RunEvent::StateChanged {
-                run, to, confidence, urgency, duration_in_prev_ms, ..
+                run,
+                from,
+                to,
+                confidence,
+                urgency,
+                reason,
+                duration_in_prev_ms,
             } => {
+                let _ = duration_in_prev_ms;
+                // An agreeing report for something already parked: the
+                // corroboration the damping is waiting for.
+                if let Some(h) = self.held.iter_mut().find(|h| h.run == *run && h.to == *to) {
+                    h.agreed = h.agreed.saturating_add(1);
+                    h.confidence = *confidence;
+                    h.urgency = *urgency;
+                    if h.agreed >= DAMP_CONFIRMATIONS {
+                        let h = *h;
+                        self.held.retain(|x| x.run != *run);
+                        self.publish(h);
+                    }
+                    return;
+                }
+                // Anything else overtakes whatever was parked for this run:
+                // one pending thing per run, newest replacing older.
+                self.held.retain(|h| h.run != *run);
+                if Self::should_hold(*from, *to, reason) {
+                    self.held.push(Held {
+                        run: *run,
+                        to: *to,
+                        confidence: *confidence,
+                        urgency: *urgency,
+                        since: now,
+                        agreed: 0,
+                    });
+                    return;
+                }
                 if let Some(e) = self.entries.iter_mut().find(|e| e.run == *run) {
                     e.state = *to;
                     e.confidence = *confidence;
                     e.urgency = *urgency;
                     e.in_state_ms = 0;
-                    let _ = duration_in_prev_ms;
                 }
             }
             RunEvent::Finished { run, code, outcome, .. } => {
+                self.held.retain(|h| h.run != *run);
+                // A run that has finished *again* is a finish nobody has
+                // looked at, whatever was true of the last one.
+                self.seen.remove(run);
                 if let Some(e) = self.entries.iter_mut().find(|e| e.run == *run) {
                     e.state = match outcome {
                         artm_core::OutcomeClass::Success => TaskState::Finished,
@@ -517,6 +1099,7 @@ impl Roster {
                 }
             }
             RunEvent::Orphaned { run } => {
+                self.held.retain(|h| h.run != *run);
                 if let Some(e) = self.entries.iter_mut().find(|e| e.run == *run) {
                     e.state = TaskState::Unknown;
                     // The daemon restarted and the process is gone. artm knows
@@ -528,15 +1111,15 @@ impl Roster {
         }
     }
 
-    /// The display order: certain calls to action first, then maybes, then
-    /// work in progress, then everything finished.
+    /// The display order: certain calls to action first, then maybes, then a
+    /// finish nobody has looked at, then work in progress.
     ///
     /// Within a band, by urgency and then by run id, so the list does not
     /// reshuffle under the user's cursor every time a metric arrives.
     #[must_use]
     pub fn sorted(&self) -> Vec<&RosterEntry> {
         let mut out: Vec<&RosterEntry> = self.entries.iter().collect();
-        out.sort_by_key(|e| (band(e), std::cmp::Reverse(e.urgency), e.run.raw()));
+        out.sort_by_key(|e| (self.band(e), std::cmp::Reverse(e.urgency), e.run.raw()));
         out
     }
 
@@ -753,18 +1336,38 @@ impl Roster {
     }
 }
 
-/// Which display band an entry falls in. Lower sorts first.
-fn band(e: &RosterEntry) -> u8 {
-    if e.is_certainly_waiting() {
-        0
-    } else if e.is_possibly_waiting() {
-        1
-    } else if e.state.is_busy() {
-        2
-    } else if e.state == TaskState::Idle {
-        3
-    } else {
-        4
+impl Roster {
+    /// Which display band an entry falls in. Lower sorts first.
+    ///
+    /// The SPEC's total order — `AwaitingInput`, `Finished ∧ ¬seen`, `Working`,
+    /// `Finished ∧ seen`, then the rest — laid over the certain/uncertain split
+    /// this module already had, which is not negotiable and is not in the SPEC
+    /// because it is a property of the roster rather than of the row: a
+    /// `needs_attention` state at `Confidence::Low` is a *maybe*, and a product
+    /// that shouts about maybes trains you to ignore it. So bands 0 and 1 are
+    /// the two halves of `AwaitingInput`, and the SPEC's order resumes at 2.
+    ///
+    /// A method rather than a free function because seen-ness lives on the
+    /// roster: it is a fact about a viewer, not about a run.
+    fn band(&self, e: &RosterEntry) -> u8 {
+        if e.is_certainly_waiting() {
+            0
+        } else if e.is_possibly_waiting() {
+            1
+        } else if self.row_status(e) == RowStatus::Unseen {
+            // Above `Working`, which is the whole point: an agent that finished
+            // while you were in another project must not read like one you read
+            // ten minutes ago, and must not sort below one still typing.
+            2
+        } else if e.state.is_busy() {
+            3
+        } else if e.state == TaskState::Finished {
+            4
+        } else if e.state == TaskState::Idle {
+            5
+        } else {
+            6
+        }
     }
 }
 
@@ -798,15 +1401,55 @@ mod tests {
         )
     }
 
+    /// A transition with an explicit report behind it, which is never damped.
+    ///
+    /// The reason matters and used to be `Quiescence` here by accident: a
+    /// `Working → Idle` reported as quiescence is the one transition
+    /// [`Roster::should_hold`] parks, so a helper that used it would have had
+    /// every test in this module silently asserting the damped path. The
+    /// damped path has tests that say so.
     fn changed(seq: u64, n: u32, to: TaskState, confidence: Confidence, urgency: Urgency) -> Event {
+        reported(
+            seq,
+            n,
+            TaskState::Working,
+            to,
+            confidence,
+            urgency,
+            Reason::HarnessReported { detail: None },
+        )
+    }
+
+    /// A `Working → Idle` whose only evidence is that nothing happened.
+    fn went_quiet(seq: u64, n: u32) -> Event {
+        reported(
+            seq,
+            n,
+            TaskState::Working,
+            TaskState::Idle,
+            Confidence::Certain,
+            Urgency::Low,
+            Reason::Quiescence { idle_ms: 1000 },
+        )
+    }
+
+    fn reported(
+        seq: u64,
+        n: u32,
+        from: TaskState,
+        to: TaskState,
+        confidence: Confidence,
+        urgency: Urgency,
+        reason: Reason,
+    ) -> Event {
         ev(
             seq,
             Payload::Run(RunEvent::StateChanged {
                 run: run(n),
-                from: TaskState::Working,
+                from,
                 to,
                 confidence,
-                reason: Reason::Quiescence { idle_ms: 1000 },
+                reason,
                 duration_in_prev_ms: 500,
                 urgency,
             }),
@@ -919,7 +1562,11 @@ mod tests {
 
         let order: Vec<&str> = r.sorted().iter().map(|e| e.name()).collect();
         assert_eq!(order[0], "r3", "the waiting run must be first: {order:?}");
-        assert_eq!(order, vec!["r3", "r1", "r4", "r2"], "{order:?}");
+        // `r2` has finished and nobody has looked at it, which is its own place
+        // in the order and is **above** the run still working. Before
+        // seen-ness folded into the status this read `r3, r1, r4, r2` and a
+        // finish nobody had read sorted last of all.
+        assert_eq!(order, vec!["r3", "r2", "r1", "r4"], "{order:?}");
     }
 
     #[test]
@@ -1259,6 +1906,360 @@ mod tests {
         r.adopt_changes(&[]);
         assert!(!r.any_changes_known(), "it was not kept");
         assert_eq!(r.next_changed(None), None);
+    }
+
+    // ---- the row's glyph vocabulary ----
+
+    /// The one requirement the whole table rests on, asserted as a property
+    /// rather than as nine assertions: a reader with colour stripped, in a
+    /// light terminal, or who cannot tell green from red must still be able to
+    /// tell two states apart. The first draft of this table collided
+    /// `AwaitingInput`, `Working` and `Stalled` on one `●` and told them apart
+    /// by colour, under a heading saying colour must never be the only
+    /// carrier. If this regresses, the sidebar's central signal becomes
+    /// unreadable for exactly the readers it was written for.
+    #[test]
+    fn every_row_status_draws_a_glyph_no_other_status_draws() {
+        let mut seen: Vec<char> = Vec::new();
+        for s in RowStatus::ALL {
+            let g = s.glyph();
+            assert!(!seen.contains(&g), "{s:?} draws {g:?}, which another status already draws");
+            seen.push(g);
+        }
+        assert_eq!(seen.len(), RowStatus::ALL.len());
+        // And the table covers the state space: every `TaskState` maps into it,
+        // both ways round, so there is no state the sidebar cannot draw.
+        let mut reached: Vec<RowStatus> = Vec::new();
+        for state in ALL_STATES {
+            for looked_at in [true, false] {
+                let s = RowStatus::of(state, looked_at);
+                if !reached.contains(&s) {
+                    reached.push(s);
+                }
+            }
+        }
+        assert_eq!(reached.len(), RowStatus::ALL.len(), "reached {reached:?}");
+    }
+
+    /// Colour reinforces the glyph and never replaces it. `AwaitingInput` and
+    /// an unread finish share the one colour that has to be seen from across a
+    /// room, which is only safe *because* they are different glyphs.
+    #[test]
+    fn the_two_statuses_that_want_you_share_the_attention_colour() {
+        assert_eq!(RowStatus::Awaiting.colour(), 11);
+        assert_eq!(RowStatus::Unseen.colour(), 11);
+        assert_ne!(RowStatus::Awaiting.glyph(), RowStatus::Unseen.glyph());
+    }
+
+    /// A project row asks the same question the view's pane claim asks, and
+    /// must get the same answer: two orders would let the sidebar and the view
+    /// disagree about which agent matters.
+    #[test]
+    fn a_parent_borrows_the_worst_of_its_children_by_the_claim_order() {
+        assert_eq!(
+            RowStatus::worst([RowStatus::Working, RowStatus::Awaiting, RowStatus::Idle]),
+            Some(RowStatus::Awaiting)
+        );
+        // `Unknown` outranks everything but a question, because the framing
+        // broke and that is not a quiet state.
+        assert_eq!(
+            RowStatus::worst([RowStatus::Finished, RowStatus::Unknown]),
+            Some(RowStatus::Unknown)
+        );
+        // An unread finish outranks a read one, and nothing else moves.
+        assert_eq!(
+            RowStatus::worst([RowStatus::Finished, RowStatus::Unseen]),
+            Some(RowStatus::Unseen)
+        );
+        // Nothing here claims, so the liveliest wins rather than the first.
+        assert_eq!(
+            RowStatus::worst([RowStatus::Idle, RowStatus::Working, RowStatus::Starting]),
+            Some(RowStatus::Working)
+        );
+        assert_eq!(RowStatus::worst([]), None, "a project with nothing under it has no state");
+    }
+
+    // ---- seen-ness ----
+
+    /// The failure without this: an agent that finished while you were in
+    /// another project looks exactly like one you read ten minutes ago. Its
+    /// place in the order is what makes a list sortable by what wants
+    /// attention, which a dot plus a modifier could not be.
+    #[test]
+    fn an_unread_finish_sorts_above_working_and_clears_when_it_is_looked_at() {
+        let mut r = Roster::new();
+        r.apply(&started(1, 1, "working"));
+        r.apply(&started(2, 2, "done"));
+        r.apply(&changed(3, 1, TaskState::Working, Confidence::Certain, Urgency::Low));
+        r.apply(&ev(
+            4,
+            Payload::Run(RunEvent::Finished {
+                run: run(2),
+                code: Some(0),
+                signal: None,
+                outcome: OutcomeClass::Success,
+                duration_ms: 1,
+                worktree_dirty: false,
+            }),
+        ));
+        let done = r.get(run(2)).expect("the finished run").clone();
+        assert_eq!(r.row_status(&done), RowStatus::Unseen);
+        assert_eq!(
+            r.sorted().iter().map(|e| e.name()).collect::<Vec<_>>(),
+            vec!["done", "working"],
+            "an unread finish wants you more than a run still typing does"
+        );
+
+        r.mark_seen(run(2));
+        let done = r.get(run(2)).expect("the finished run").clone();
+        assert_eq!(r.row_status(&done), RowStatus::Finished);
+        assert_eq!(done.state, TaskState::Finished, "the *state* never moved; only the viewer did");
+        assert_eq!(
+            r.sorted().iter().map(|e| e.name()).collect::<Vec<_>>(),
+            vec!["working", "done"]
+        );
+    }
+
+    /// Looking at a window is looking at what is in it. Four agents in one
+    /// window that each needed their own visit would make the mark noise
+    /// rather than signal.
+    #[test]
+    fn looking_at_a_window_clears_every_pane_in_it_together() {
+        let window = artm_core::WindowId::from_parts(7, 1);
+        let other = artm_core::WindowId::from_parts(8, 1);
+        let summary = |n: u32, w: artm_core::WindowId| artm_proto::PaneSummary {
+            id: pane(n),
+            window: w,
+            title: String::new(),
+            size: artm_core::Size::new(1, 1),
+            rect: artm_core::Rect::new(0, 0, 1, 1),
+            run: Some(run(n)),
+            state: None,
+            exited: None,
+        };
+        let mut r = Roster::new();
+        for n in 1..=3u32 {
+            r.apply(&started(u64::from(n), n, &format!("a{n}")));
+        }
+        let panes = [summary(1, window), summary(2, window), summary(3, other)];
+        r.mark_window_seen(&panes, window);
+        assert!(r.is_seen(run(1)));
+        assert!(r.is_seen(run(2)), "its neighbour in the same window cleared with it");
+        assert!(!r.is_seen(run(3)), "and a pane in another window did not");
+    }
+
+    /// A finish nobody has read must come back as unread when the run finishes
+    /// *again*, or a resumed-and-refinished agent is silently marked as
+    /// already dealt with.
+    #[test]
+    fn a_second_finish_is_unread_again() {
+        let finish = |seq| {
+            ev(
+                seq,
+                Payload::Run(RunEvent::Finished {
+                    run: run(1),
+                    code: Some(0),
+                    signal: None,
+                    outcome: OutcomeClass::Success,
+                    duration_ms: 1,
+                    worktree_dirty: false,
+                }),
+            )
+        };
+        let mut r = Roster::new();
+        r.apply(&started(1, 1, "a"));
+        r.apply(&finish(2));
+        r.mark_seen(run(1));
+        assert!(r.is_seen(run(1)));
+        r.apply(&finish(3));
+        assert!(!r.is_seen(run(1)), "a fresh finish is a fresh thing to read");
+    }
+
+    // ---- where the work is ----
+
+    /// The branch when there is one, the path's last component when `HEAD` is
+    /// detached, and **nothing** when the inventory has not arrived — never a
+    /// placeholder, because a row that says `-` has made a claim.
+    #[test]
+    fn an_agent_row_says_the_branch_or_the_folder_and_otherwise_nothing() {
+        let wt = |n: u32, path: &str, branch: Option<&str>| artm_proto::WorktreeSummary {
+            id: worktree(n),
+            path: path.to_owned(),
+            repo: "/src/artm".to_owned(),
+            branch: branch.map(str::to_owned),
+            created_by_artm: true,
+            in_use_by: 1,
+        };
+        let mut r = Roster::new();
+        r.adopt_agents(&[agent(1, Some(1)), agent(2, Some(2)), agent(3, None)]);
+        let entry = |r: &Roster, n: u32| r.get(run(n)).expect("the agent").clone();
+
+        assert!(r.wants_worktrees(), "nobody has asked yet");
+        assert_eq!(r.work_of(&entry(&r, 1)), None, "and nothing is drawn until somebody has");
+
+        r.adopt_worktrees(&[
+            wt(1, "/src/wt/fix", Some("artm/fix-1")),
+            wt(2, "/src/wt/loose", None),
+        ]);
+        assert!(!r.wants_worktrees());
+        assert_eq!(r.work_of(&entry(&r, 1)), Some("artm/fix-1"));
+        assert_eq!(r.work_of(&entry(&r, 2)), Some("loose"), "a detached HEAD is named by its path");
+        assert_eq!(r.work_of(&entry(&r, 3)), None, "an agent in the session's own folder has none");
+
+        // An agent turning up in a worktree the last answer did not describe
+        // is what makes the listing worth asking for again.
+        r.adopt_agents(&[agent(4, Some(9))]);
+        assert!(r.wants_worktrees());
+    }
+
+    // ---- time: damping the transition whose evidence is an absence ----
+
+    /// §3.3 of the review, which is the whole of part two: artm can be certain
+    /// its model called `ask_user` and still report a state that ended 400 ms
+    /// ago. A `Working → Idle` backed by nothing but silence is the one
+    /// transition held, and if this regresses the sidebar flickers to "idle"
+    /// every time an agent pauses to think.
+    #[test]
+    fn a_working_to_idle_backed_by_silence_is_held_and_then_published() {
+        let t0 = std::time::Instant::now();
+        let mut r = Roster::new();
+        r.apply_at(&started(1, 1, "a"), t0);
+        r.apply_at(&changed(2, 1, TaskState::Working, Confidence::Certain, Urgency::Low), t0);
+
+        r.apply_at(&went_quiet(3, 1), t0);
+        assert_eq!(r.held(), 1, "it is parked");
+        assert_eq!(r.get(run(1)).unwrap().state, TaskState::Working, "and not yet on the row");
+        assert_eq!(r.next_deadline(), Some(t0 + DAMP_DEADLINE));
+
+        // A tick inside the window changes nothing.
+        assert!(!r.settle(t0 + DAMP_DEADLINE / 2));
+        assert_eq!(r.get(run(1)).unwrap().state, TaskState::Working);
+
+        assert!(r.settle(t0 + DAMP_DEADLINE), "the deadline publishes it");
+        assert_eq!(r.get(run(1)).unwrap().state, TaskState::Idle);
+        assert_eq!(r.held(), 0);
+        assert_eq!(r.next_deadline(), None, "and the loop has nothing left to come back for");
+    }
+
+    /// The early exit: a corroborating report does not have to wait out the
+    /// deadline. Without it the constant does all the work and the
+    /// confirmation count is decoration.
+    #[test]
+    fn an_agreeing_report_publishes_a_held_transition_before_its_deadline() {
+        let t0 = std::time::Instant::now();
+        let mut r = Roster::new();
+        r.apply_at(&started(1, 1, "a"), t0);
+        r.apply_at(&went_quiet(2, 1), t0);
+        for i in 1..DAMP_CONFIRMATIONS {
+            r.apply_at(&went_quiet(2 + u64::from(i), 1), t0);
+            assert_eq!(r.held(), 1, "still short of {DAMP_CONFIRMATIONS}");
+        }
+        r.apply_at(&went_quiet(2 + u64::from(DAMP_CONFIRMATIONS), 1), t0);
+        assert_eq!(r.held(), 0);
+        assert_eq!(r.get(run(1)).unwrap().state, TaskState::Idle);
+    }
+
+    /// **The asymmetry the whole mechanism rests on.** Never damp "needs you";
+    /// always damp "probably done". A human waiting four hundred milliseconds
+    /// longer than they had to is the failure this product cannot have, so
+    /// this is asserted on its own and not as a consequence of the rule above.
+    #[test]
+    fn a_transition_into_a_state_that_wants_the_user_is_never_held() {
+        let t0 = std::time::Instant::now();
+        let mut r = Roster::new();
+        r.apply_at(&started(1, 1, "a"), t0);
+        // Quiescence — the weakest evidence there is — into the state the
+        // product exists for. Published at once all the same.
+        r.apply_at(
+            &reported(
+                2,
+                1,
+                TaskState::Working,
+                TaskState::AwaitingInput,
+                Confidence::Certain,
+                Urgency::High,
+                Reason::Quiescence { idle_ms: 1000 },
+            ),
+            t0,
+        );
+        assert_eq!(r.held(), 0, "nothing was parked");
+        assert_eq!(r.get(run(1)).unwrap().state, TaskState::AwaitingInput);
+        assert_eq!(r.next_deadline(), None);
+
+        for to in ALL_STATES.into_iter().filter(|s| s.needs_attention()) {
+            assert!(
+                !Roster::should_hold(TaskState::Working, to, &Reason::Quiescence { idle_ms: 1 }),
+                "{to:?} wants the user"
+            );
+        }
+    }
+
+    /// Only the transition whose evidence is an absence. Every other reason on
+    /// that same transition names something artm *saw*, and damping an
+    /// observation would be inventing a delay nobody asked for.
+    #[test]
+    fn a_working_to_idle_with_a_report_behind_it_is_published_at_once() {
+        let t0 = std::time::Instant::now();
+        let mut r = Roster::new();
+        r.apply_at(&started(1, 1, "a"), t0);
+        r.apply_at(&changed(2, 1, TaskState::Idle, Confidence::Certain, Urgency::Low), t0);
+        assert_eq!(r.held(), 0);
+        assert_eq!(r.get(run(1)).unwrap().state, TaskState::Idle);
+        assert!(!Roster::should_hold(
+            TaskState::Idle,
+            TaskState::Idle,
+            &Reason::Quiescence { idle_ms: 1 }
+        ));
+        assert!(!Roster::should_hold(
+            TaskState::Working,
+            TaskState::Idle,
+            &Reason::Exited { code: Some(0), signal: None }
+        ));
+    }
+
+    /// At most one pending thing per run, newest replacing older. A queue of
+    /// transitions would be a second source of truth for a row, which is the
+    /// thing §3.3's second rule names: recompute from live state, never replay.
+    #[test]
+    fn a_newer_transition_replaces_the_one_already_held_rather_than_queueing() {
+        let t0 = std::time::Instant::now();
+        let mut r = Roster::new();
+        r.apply_at(&started(1, 1, "a"), t0);
+        r.apply_at(&went_quiet(2, 1), t0);
+        assert_eq!(r.held(), 1);
+        // The model asked. Published immediately, and the stale "probably
+        // done" goes with it rather than landing afterwards.
+        r.apply_at(
+            &reported(
+                3,
+                1,
+                TaskState::Working,
+                TaskState::AwaitingInput,
+                Confidence::Certain,
+                Urgency::High,
+                Reason::ModelAsked,
+            ),
+            t0,
+        );
+        assert_eq!(r.held(), 0, "the park was dropped, not queued behind the publish");
+        assert!(!r.settle(t0 + DAMP_DEADLINE * 2), "and never comes due");
+        assert_eq!(r.get(run(1)).unwrap().state, TaskState::AwaitingInput);
+    }
+
+    /// The counts the status row reads are a function of the roster, and a
+    /// transition that is being held is not in the roster yet. If this
+    /// regresses, the row is being built from a queue.
+    #[test]
+    fn the_summary_counts_live_state_and_not_what_is_held() {
+        let t0 = std::time::Instant::now();
+        let mut r = Roster::new();
+        r.apply_at(&started(1, 1, "a"), t0);
+        r.apply_at(&changed(2, 1, TaskState::Working, Confidence::Certain, Urgency::Low), t0);
+        let before = r.summary();
+        r.apply_at(&went_quiet(3, 1), t0);
+        assert_eq!(r.summary(), before, "a held transition is not on the status row");
+        r.settle(t0 + DAMP_DEADLINE);
+        assert_ne!(r.summary(), before, "and is, once it is the roster's own state");
     }
 
     #[test]

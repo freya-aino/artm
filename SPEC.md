@@ -1339,7 +1339,10 @@ as written; extending it to say so explicitly is the pty pass's job.
 
 ### ADR-0043 — a sidebar row is a dot, a name, and where the work is
 
-**Status: proposed** (2026-12-14).
+**Status: accepted** (2026-12-14), with one bullet corrected by implementing it
+— see *Confidence* below and
+[artm's SPEC](crates/artm/SPEC.md#what-a-sidebar-row-says), which is the
+normative text.
 
 **The problem.** A row in the sidebar is assembled out of text that has grown by
 accretion: a cursor marker, a label, an attached marker, per-state counts, a
@@ -1367,11 +1370,25 @@ name, then what the row needs to say about itself:
   reinforces it — the table in
   [artm's SPEC](crates/artm/SPEC.md#what-a-sidebar-row-says) is normative, and
   the first draft of it collided three states on one `●`.
-- **Confidence is the dot's qualifier, not a second glyph.** `Confidence::Medium`
-  draws the dot hollow and `Low` draws it dim; the `~` and `?` suffixes go.
-  Reporting a maybe as a certainty is the one thing
+- **Confidence is the dot's qualifier, not a second glyph.** Reporting a maybe
+  as a certainty is the one thing
   [`crate::status`](crates/artm/src/status.rs) exists to prevent, so the
-  qualifier survives the redesign — it stops being a character.
+  qualifier survives the redesign.
+
+  **This bullet first said the qualifier stops being a character — `Medium`
+  hollow, `Low` dim, the `~` and `?` suffixes gone — and that is withdrawn.**
+  Two findings from implementing it, and neither is a matter of taste.
+  *Hollowness is already spent*: the state vocabulary is built out of the
+  filled/hollow axis, and `●` against `○` is exactly `Working` against `Idle`,
+  so "the same dot, hollow" is another state's dot for the two states anybody
+  looks at most — a hollow twin per status means twenty glyphs and breaks the
+  all-different requirement two bullets up. *Dim is nothing*: a sidebar row
+  reaches the screen as a `String` and `crate::paint`'s `sanitize` strips every
+  control character, so there is no attribute to set and a qualifier that
+  renders as nothing is a maybe rendered as a certainty. The qualifier keeps
+  its column; only its vocabulary moves towards this ADR, `◦` for `Medium` and
+  `?` unchanged for `Low`. What the ADR actually bought is the column itself,
+  which exists because the glyph moved out of the middle of the line.
 - **Seen-ness folds into the row's status rather than decorating it.** An unseen
   `Finished` is its own glyph in its own place in one total order, not a
   differently-coloured `✓` — which is what lets a list be sorted by what wants

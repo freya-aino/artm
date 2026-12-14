@@ -175,6 +175,21 @@ artm has no notifications and should keep it that way, but the status row is the
 same question in different clothes: **recompute from live state on each render,
 never from a queued event.**
 
+**Implemented** — *Lead a row with its state, and hold the state that is only
+silence*. Both rules, in the client. `Roster::should_hold` fires on exactly one
+transition — `Working → Idle` reported as `Reason::Quiescence`, artm's "the
+spinner stopped" — and holds it until **2** further reports agree or **400 ms**
+pass; two rather than herdr's three because artm's evidence is a report a
+harness chose to send rather than another look at a screen, and a run that has
+genuinely gone idle may never send a third. 400 ms is taken from this section's
+own opening sentence: a window equal to the complaint is the largest one that
+cannot be the complaint. `→ AwaitingInput` is never held, asserted on its own
+and not as a consequence. The second rule needed no repair and now has a test
+that says so: the status row was already a function of the roster, and the
+damping queue is per-run with the newest replacing the older, so a stale
+"probably done" is dropped rather than landing after the question that overtook
+it.
+
 ### 3.4 Pane ids that stay valid — artm's gap 4
 
 `src/workspace.rs:1145-1152`, `:150-172`. Public pane and tab numbers are
@@ -426,6 +441,21 @@ better trade.
   (`src/ui/sidebar.rs:106-275`). For artm that reads: dot, name, branch — branch
   truncates first, the name never vanishes. Take the policy; the implementation
   is licence-visible (§6).
+
+  **Implemented** — *Lead a row with its state, and hold the state that is only
+  silence*. The policy, written from the sentence above and not from their code:
+  `crate::tree::Line` splits a row into a trunk that yields first, a mark that
+  never yields, a name that yields last and never vanishes, and tail tokens that
+  yield from the right. The order is the change count, the shells, the branch,
+  the harness, the folder, applied per line because that is where width is
+  spent. A survivor is drawn whole and right-aligned rather than squeezed — a
+  `±` with its number cut off is a marker claiming something it no longer says.
+  The two additions artm needed are that the **trunk yields before the glyph**
+  (indentation is recoverable from the rows above; a state is not) and that the
+  **confidence qualifier never yields at all**. The same commit took the
+  collapsed-parent rule (`RowStatus::worst`, over artm's existing claim order),
+  the unbroken nesting trunk, the two-line row, the seen-ness fold from §2.3,
+  and the monotonic-minimum timer below.
 - **A collapsed parent borrows the worst status of its children**
   (`src/client/shell/sidebar.rs:633-661`). A collapsed project hiding a blocked
   agent is the failure mode; max-by-priority is the fix. artm already has the
@@ -442,6 +472,13 @@ better trade.
   minimum of the current and the requested, and incoming events do **not** postpone
   it — `incoming_events_do_not_postpone_timer_deadline`. The fix for "the UI stops
   updating while input keeps arriving", which an agent streaming output is exactly.
+
+  **Implemented** — *Lead a row with its state, and hold the state that is only
+  silence*. `crate::attach::Timer`, carrying the damping deadline from §3.3,
+  with their test name kept verbatim because it is the argument. The hazard is
+  not hypothetical here: the damping holds a *quiet* transition, and the thing
+  most likely to keep the loop busy while it is held is another run making
+  noise.
 - **Do not clear the screen on resize** (`src/protocol/render_ansi.rs:95`), split
   `encode` from `commit` so a failed write does not corrupt the diff baseline
   (`:72`, `:133-138`), and hide the cursor *before* writing any cell.

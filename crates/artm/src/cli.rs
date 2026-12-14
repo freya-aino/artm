@@ -1550,7 +1550,10 @@ mod tests {
         let text = captured.text();
         assert!(text.contains("review"), "{text}");
         assert!(text.contains("claude"), "the harness must be named: {text}");
-        assert!(text.contains('~'), "a second-hand state must be marked: {text}");
+        assert!(
+            text.contains(crate::status::DERIVED),
+            "a second-hand state must be marked: {text}"
+        );
 
         let (mut out, captured) = Output::buffer();
         render_agents(

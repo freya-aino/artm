@@ -127,6 +127,66 @@ pub const IDLE_TICK: Duration = Duration::from_millis(100);
 /// [`artm_proto::ClientMsg::ListWorktreeChanges`].
 pub const CHANGES_POLL: Duration = Duration::from_secs(5);
 
+/// A wake deadline that only ever moves **earlier**.
+///
+/// Taken from the reference ([herdr-review.md](../../../herdr-review.md)
+/// §3.11), whose own test name is the whole argument:
+/// *`incoming_events_do_not_postpone_timer_deadline`*. A deadline is the
+/// **minimum** of the one already set and the one being asked for, and
+/// absorbing an event does not touch it at all.
+///
+/// The failure it prevents is "the UI stops updating while input keeps
+/// arriving", and for a terminal multiplexer that is its own agent harness
+/// that is not a hypothetical: an agent streaming output wakes this loop
+/// continuously, and a deadline that each wake pushed out by its own interval
+/// would be a deadline that never arrives for exactly as long as the agent
+/// keeps talking — which is exactly as long as there is something to show.
+///
+/// The one deadline it currently carries is
+/// [`crate::status::DAMP_DEADLINE`]'s, which makes the hazard concrete: the
+/// damping holds a *quiet* transition, and the thing most likely to keep this
+/// loop busy while it is held is another run making noise.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Timer {
+    at: Option<Instant>,
+}
+
+impl Timer {
+    /// Ask to be woken by `at`, or earlier if something already wanted that.
+    ///
+    /// Never later. A second caller asking for a later time is told nothing
+    /// and changes nothing, which is the property the whole type exists for.
+    pub fn request(&mut self, at: Instant) {
+        self.at = Some(match self.at {
+            Some(cur) => cur.min(at),
+            None => at,
+        });
+    }
+
+    /// The deadline as it stands.
+    #[must_use]
+    pub const fn deadline(&self) -> Option<Instant> {
+        self.at
+    }
+
+    /// Forget the deadline, once whatever wanted it has been served.
+    pub fn clear(&mut self) {
+        self.at = None;
+    }
+
+    /// How long to wait, given a ceiling the loop has of its own.
+    ///
+    /// Zero when the deadline has passed, so the next pass runs immediately
+    /// rather than sleeping through a deadline it has already missed.
+    #[must_use]
+    pub fn wait(&self, now: Instant, ceiling: Duration) -> Duration {
+        match self.at {
+            Some(at) => at.saturating_duration_since(now).min(ceiling),
+            None => ceiling,
+        }
+    }
+}
+
 /// The read timeout the socket wants once the loop owns it.
 ///
 /// Not [`crate::cli::REPLY_TIMEOUT`]: past the handshake and the `Attach` there
@@ -692,6 +752,9 @@ pub struct Attachment<D: Duplex> {
     /// `None` until the first ask, which happens with the other baselines right
     /// after the attach. See [`CHANGES_POLL`].
     changes_polled: Option<Instant>,
+    /// When the loop next has to come back for something that is not an
+    /// arriving byte. See [`Timer`].
+    wake: Timer,
 }
 
 impl<D: Duplex> Attachment<D> {
@@ -742,6 +805,7 @@ impl<D: Duplex> Attachment<D> {
             scan: None,
             copy_request: None,
             changes_polled: None,
+            wake: Timer::default(),
             needs_paint: true,
             exit: None,
             chord_timeout: Duration::from_millis(loaded.config.keymap.timeout.0),
@@ -891,6 +955,20 @@ impl<D: Duplex> Attachment<D> {
         if self.agreed(artm_proto::Features::AGENT_STATE) {
             self.client.request(&ClientMsg::ListAgents)?;
         }
+        // The worktree inventory, which this loop did not ask for at all until
+        // now — and the row that says **where an agent's work is** cannot be
+        // drawn without it. `RosterEntry::worktree` is only an id; the branch
+        // and the path are on `WorktreeSummary` and nowhere else.
+        //
+        // A baseline rather than a repair, for the reason
+        // [`crate::status::Roster::wants_worktrees`] gives. Gated on
+        // `WORKTREE_ADMIN`, because sending an ungated message is a protocol
+        // error on this side rather than something to discover from the peer,
+        // and a daemon that withholds the bit leaves every row's second line
+        // undrawn — which is exactly what it is.
+        if self.agreed(artm_proto::Features::WORKTREE_ADMIN) && self.roster.wants_worktrees() {
+            self.client.request(&ClientMsg::ListWorktrees)?;
+        }
         self.poll_changes()?;
         Ok(())
     }
@@ -969,6 +1047,10 @@ impl<D: Duplex> Attachment<D> {
         }
         self.expire_chord()?;
         self.raise_chord_hint();
+        // After absorbing and before the next paint: a held transition becomes
+        // the roster's own state here, and the row is then composed from the
+        // roster like every other row. Nothing is replayed from a queue.
+        self.settle_states();
         // Once per pass, debounced: the loop wakes on input, on the wire and on
         // the idle tick, and none of those is a clock. Putting the ask here
         // rather than on a timer of its own means a client whose terminal is
@@ -988,11 +1070,37 @@ impl<D: Duplex> Attachment<D> {
     /// A pending chord shortens the wait so its deadline is noticed near when
     /// it passes; it does not *set* the wait, because the deadline is measured
     /// against a clock rather than against whichever poll happened to expire.
+    ///
+    /// [`IDLE_TICK`] is the ceiling and the [`Timer`] can only bring it in,
+    /// which is what makes a damped transition land near its own deadline
+    /// however busy the socket is.
     fn tick(&self) -> Duration {
-        if self.router.is_pending() {
+        let ceiling = if self.router.is_pending() {
             IDLE_TICK.min(self.chord_timeout.max(Duration::from_millis(1)))
         } else {
             IDLE_TICK
+        };
+        self.wake.wait(Instant::now(), ceiling)
+    }
+
+    /// Publish anything the damping rule has finished holding.
+    ///
+    /// Called once per pass, before the next paint. The deadline is re-asked
+    /// of the roster rather than remembered here, so a transition that was
+    /// overtaken by a fresher one takes its deadline with it.
+    fn settle_states(&mut self) {
+        let now = Instant::now();
+        if self.roster.settle(now) {
+            self.needs_paint = true;
+            // The counts on the status row and on the project rows are a
+            // function of state, so a publish moves them.
+            if let Some(session) = self.session {
+                self.spaces.set_states(session, self.roster.state_counts());
+            }
+        }
+        self.wake.clear();
+        if let Some(at) = self.roster.next_deadline() {
+            self.wake.request(at);
         }
     }
 
@@ -1141,6 +1249,13 @@ impl<D: Duplex> Attachment<D> {
                 self.follow_selection();
                 self.needs_paint = true;
             }
+            // The inventory. A whole answer, so it replaces rather than
+            // merges; no cursor movement, for the same reason an arriving
+            // `WorktreeChanges` moves none.
+            DaemonMsg::WorktreeList { worktrees, .. } => {
+                self.roster.adopt_worktrees(worktrees);
+                self.needs_paint = true;
+            }
             DaemonMsg::WorktreeChanges(changes) => {
                 // A whole answer, so it replaces rather than merges, and a
                 // repaint because a `±` may have appeared or gone. No cursor
@@ -1168,6 +1283,7 @@ impl<D: Duplex> Attachment<D> {
                 if self.spaces.wants_paths()
                     || self.spaces.wants_counts()
                     || self.roster.wants_inventory()
+                    || self.roster.wants_worktrees()
                 {
                     self.request_baselines()?;
                 }
@@ -3342,6 +3458,7 @@ impl<D: Duplex> Attachment<D> {
             return Ok(());
         }
         self.needs_paint = false;
+        self.note_seen();
         let panel = self.panel();
         self.painter.set_panel(panel);
         let status = self.status_line();
@@ -3357,6 +3474,43 @@ impl<D: Duplex> Attachment<D> {
         let highlight = self.highlight();
         self.painter.paint(backend, &self.bench, &content, &status, cursor, &highlight)?;
         Ok(())
+    }
+
+    /// Clear the unseen mark on whatever this frame is about to show.
+    ///
+    /// Called from the frame rather than from a keystroke, because *focus* is
+    /// what clears it and focus here is the sidebar's cursor: the cursor
+    /// decides what the view shows, so a run the cursor is on is a run being
+    /// looked at, and a second answer to "which agent are you looking at" is
+    /// the one thing requirement 2 of
+    /// [The panes](../../SPEC.md#the-panes) forbids.
+    ///
+    /// Before the compose, not after: by the time a row reaches the screen the
+    /// user has seen it, so a frame that drew `◆` and *then* recorded the look
+    /// would have to be followed by a second frame drawing `✓`, and the row
+    /// would flicker with no state behind the change.
+    ///
+    /// **The whole window's panes clear together**, which is the reference's
+    /// behaviour and worth copying exactly: looking at a window is looking at
+    /// what is in it, and four agents in one window that each needed their own
+    /// visit would make the mark noise rather than signal.
+    fn note_seen(&mut self) {
+        let Some(run) = self.tree.selected_agent() else { return };
+        self.roster.mark_seen(run);
+        // The window is the attached session's, which is the only pane set
+        // this client has. An agent in another project is marked on its own:
+        // nothing here knows what window it is in, and inventing one would be
+        // a guess about somebody else's session.
+        if let Some(window) = self
+            .roster
+            .get(run)
+            .and_then(|e| self.panes.iter().find(|p| p.id == e.pane))
+            .map(|p| p.window)
+        {
+            let panes = std::mem::take(&mut self.panes);
+            self.roster.mark_window_seen(&panes, window);
+            self.panes = panes;
+        }
     }
 
     /// Open `what`, unless it was what was already open.
@@ -4589,6 +4743,230 @@ mod tests {
         let sent = peer.received().expect("decode");
         let asks = sent.iter().filter(|m| matches!(m, ClientMsg::ListWorktreeChanges)).count();
         assert_eq!(asks, 1, "one ask per `CHANGES_POLL`, not one per pass: {sent:?}");
+    }
+
+    // ------------------------------------------------------------ the clock
+
+    /// The reference's own test name, and the whole argument
+    /// ([herdr-review.md](../../../herdr-review.md) §3.11): a deadline is the
+    /// **minimum** of the current and the requested, and an arriving event does
+    /// not push it out. The failure it prevents is "the UI stops updating while
+    /// input keeps arriving", which for a harness is an agent streaming output
+    /// — so a held transition would come due only once the noise stopped,
+    /// which is exactly when nobody needed it any more.
+    #[test]
+    fn incoming_events_do_not_postpone_timer_deadline() {
+        let t0 = Instant::now();
+        let soon = t0 + Duration::from_millis(100);
+        let later = t0 + Duration::from_millis(900);
+
+        let mut timer = Timer::default();
+        assert_eq!(timer.deadline(), None);
+        timer.request(later);
+        timer.request(soon);
+        assert_eq!(timer.deadline(), Some(soon), "the minimum wins whichever order it arrives in");
+        timer.request(later);
+        assert_eq!(timer.deadline(), Some(soon), "and a later request moves nothing");
+
+        // The wait is bounded by the loop's own ceiling and floors at zero, so
+        // a deadline already past runs the next pass rather than sleeping
+        // through it.
+        assert_eq!(timer.wait(t0, IDLE_TICK), Duration::from_millis(100).min(IDLE_TICK));
+        assert_eq!(timer.wait(later, IDLE_TICK), Duration::ZERO);
+        assert_eq!(Timer::default().wait(t0, IDLE_TICK), IDLE_TICK, "no deadline, no hurry");
+
+        // And the thing that actually matters: absorbing a run's worth of
+        // chatter must leave a parked transition's deadline where it was.
+        let run = artm_core::RunId::from_parts(5, 1);
+        let (mut a, mut peer, _g) = plain_shell();
+        peer.say(&DaemonMsg::Events(vec![Event {
+            seq: 1,
+            ts_ms: 0,
+            payload: Payload::Run(RunEvent::Started {
+                run,
+                pane: pane_id(0),
+                label: Some("noisy".to_owned()),
+                worktree: None,
+            }),
+        }]))
+        .expect("say");
+        peer.say(&DaemonMsg::Events(vec![quiesced(2, run)])).expect("say");
+        let (_exit, _b) = drive(&mut a, &[]);
+        let parked = a.wake.deadline().expect("the damped transition set a deadline");
+        for seq in 3..20 {
+            a.absorb(&DaemonMsg::Events(vec![Event {
+                seq,
+                ts_ms: 0,
+                payload: Payload::Run(RunEvent::Metrics {
+                    run,
+                    cpu_pct: 1.0,
+                    cpu_ewma: 1.0,
+                    rss_bytes: 1,
+                    children: 0,
+                    out_bytes: 1,
+                    idle_ms: 0,
+                }),
+            }]))
+            .expect("absorb");
+        }
+        assert_eq!(a.wake.deadline(), Some(parked), "an agent talking does not defer the deadline");
+    }
+
+    /// A `Working → Idle` whose only evidence is that nothing happened.
+    fn quiesced(seq: u64, run: artm_core::RunId) -> Event {
+        Event {
+            seq,
+            ts_ms: 0,
+            payload: Payload::Run(RunEvent::StateChanged {
+                run,
+                from: artm_core::TaskState::Working,
+                to: artm_core::TaskState::Idle,
+                confidence: artm_core::Confidence::Certain,
+                reason: artm_proto::Reason::Quiescence { idle_ms: 2000 },
+                duration_in_prev_ms: 10,
+                urgency: artm_core::Urgency::Low,
+            }),
+        }
+    }
+
+    /// §3.3's second rule, where it actually bites: **the status row is
+    /// recomputed from live state on every render and never from a queued
+    /// event.** A transition that is being held is not state yet, so it is not
+    /// on the row; once the loop settles it, it is — and it got there by
+    /// becoming the roster's own state, not by being replayed onto a line.
+    #[test]
+    fn the_status_row_follows_the_roster_and_not_the_transition_being_held() {
+        let run = artm_core::RunId::from_parts(5, 1);
+        let (mut a, mut peer, _g) = plain_shell();
+        peer.say(&DaemonMsg::Events(vec![Event {
+            seq: 1,
+            ts_ms: 0,
+            payload: Payload::Run(RunEvent::Started {
+                run,
+                pane: pane_id(0),
+                label: Some("thinking".to_owned()),
+                worktree: None,
+            }),
+        }]))
+        .expect("say");
+        peer.say(&DaemonMsg::Events(vec![Event {
+            seq: 2,
+            ts_ms: 0,
+            payload: Payload::Run(RunEvent::StateChanged {
+                run,
+                from: artm_core::TaskState::Starting,
+                to: artm_core::TaskState::Working,
+                confidence: artm_core::Confidence::Certain,
+                reason: artm_proto::Reason::HarnessReported { detail: None },
+                duration_in_prev_ms: 1,
+                urgency: artm_core::Urgency::Low,
+            }),
+        }]))
+        .expect("say");
+        let (_exit, _b) = drive(&mut a, &[]);
+        let working = a.status_line();
+        assert!(working.contains("●1"), "one run is going: {working:?}");
+
+        a.absorb(&DaemonMsg::Events(vec![quiesced(3, run)])).expect("absorb");
+        a.settle_states();
+        assert_eq!(
+            a.status_line(),
+            working,
+            "a held transition must not reach the row: {:?}",
+            a.status_line()
+        );
+        assert!(a.wake.deadline().is_some(), "and the loop knows to come back for it");
+
+        // Wind the clock past the deadline the only honest way a test can:
+        // ask the roster to settle as of a moment after it.
+        let due = a.roster.next_deadline().expect("a deadline");
+        assert!(a.roster.settle(due), "the deadline publishes it");
+        assert!(a.status_line().contains("●0"), "{:?}", a.status_line());
+    }
+
+    /// The row that says **where an agent's work is** cannot be drawn without
+    /// the inventory, and this loop did not ask for it at all. A baseline, not
+    /// a repair: a client that waited for an agent to appear in an unknown
+    /// worktree would draw the row's most interesting field blank at exactly
+    /// the moment the row appeared.
+    #[test]
+    fn the_attach_loop_asks_for_the_worktree_inventory_as_a_baseline() {
+        let (mut a, mut peer, _g) = plain_shell();
+        let (_exit, _b) = drive(&mut a, &[]);
+        let sent = peer.received().expect("decode");
+        assert_eq!(
+            sent.iter().filter(|m| matches!(m, ClientMsg::ListWorktrees)).count(),
+            1,
+            "once, before anything has turned up to need it: {sent:?}"
+        );
+    }
+
+    /// And the answer reaches the row. `RosterEntry::worktree` is only an id;
+    /// the branch is on `WorktreeSummary` and nowhere else, so without the
+    /// absorb the second line is never drawn however many inventories arrive.
+    #[test]
+    fn an_absorbed_inventory_puts_the_branch_on_the_agents_row() {
+        let run = artm_core::RunId::from_parts(7, 1);
+        let g = grid_with("shell", Size::new(60, 39));
+        let (mut a, mut peer) =
+            attached(vec![pane(0, None), pane(1, Some(run))], &[(pane_id(0), &g)]);
+        peer.say(&DaemonMsg::AgentList(vec![with_worktree(run, Some(wt(1)))])).expect("say");
+        peer.say(&DaemonMsg::WorktreeList {
+            worktrees: vec![artm_proto::WorktreeSummary {
+                id: wt(1),
+                path: "/src/wt/fix".to_owned(),
+                repo: "/src/artm".to_owned(),
+                branch: Some("artm/fix-1".to_owned()),
+                created_by_artm: true,
+                in_use_by: 1,
+            }],
+            removal: None,
+        })
+        .expect("say");
+        a.set_spaces(&[snapshot(Vec::new()).summary]);
+        let (_exit, _b) = drive(&mut a, &[]);
+
+        let rows = a.tree().render(&a.tree_view(), 44, 20);
+        assert!(
+            rows.iter().any(|r| r.contains("artm/fix-1")),
+            "the branch is where the work is: {rows:?}"
+        );
+    }
+
+    /// Focus clears an unread finish, and focus here is the sidebar's cursor —
+    /// the one answer to "which agent are you looking at". If this regresses,
+    /// every finished agent shouts for attention forever.
+    #[test]
+    fn looking_at_a_finished_agent_clears_its_unread_mark() {
+        let run = artm_core::RunId::from_parts(7, 1);
+        let g = grid_with("shell", Size::new(60, 39));
+        let (mut a, mut peer) =
+            attached(vec![pane(0, None), pane(1, Some(run))], &[(pane_id(0), &g)]);
+        peer.say(&DaemonMsg::AgentList(vec![with_worktree(run, None)])).expect("say");
+        peer.say(&DaemonMsg::Events(vec![Event {
+            seq: 1,
+            ts_ms: 0,
+            payload: Payload::Run(RunEvent::Finished {
+                run,
+                code: Some(0),
+                signal: None,
+                outcome: artm_core::OutcomeClass::Success,
+                duration_ms: 1,
+                worktree_dirty: false,
+            }),
+        }]))
+        .expect("say");
+        a.set_spaces(&[snapshot(Vec::new()).summary]);
+        let (_exit, _b) = drive(&mut a, &[]);
+        assert!(!a.roster.is_seen(run), "nobody has looked at it yet");
+
+        // A finish does not drag the cursor — `follow_selection` moves it for
+        // a state that *wants* the user and `Finished` is not one — so the look
+        // is the user's, here the cursor landing on the row.
+        a.tree.select_agent(run);
+        a.needs_paint = true;
+        let (_exit, _b) = drive(&mut a, &[]);
+        assert!(a.roster.is_seen(run), "the frame that drew it is the look");
     }
 
     // ------------------------------------------------------- the new panes

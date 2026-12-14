@@ -216,13 +216,17 @@ about itself. [ADR-0043](../../SPEC.md#adr-0043--a-sidebar-row-is-a-dot-a-name-a
 is the argument; these are the rules.
 
 ```
-● artm                                  ▫3
-    ~/src/artm
-  ● fix-tests                     claude
-    artm/fix-1 ±4
-  ◐ review-docs               artm-agent
-    artm/docs
-  ▫ shell
+ ◐ artm ◀                      ±16
+   ~/src/artm
+ ├─◐ !review-docs       artm-agent
+ │    artm/docs
+ ├─◆  write-specs           claude
+ │    artm/specs               ±12
+ ├─●  fix-tests             claude
+ │    artm/fix-1                ±4
+ └─▫  shell
+   koki                         ▫1
+   ~/src/koki
 ```
 
 A row is **one line, or two when there is work to name**. The second line is the
@@ -238,6 +242,15 @@ spent saying nothing.
   in the same colour as the text beside it, is a glyph the eye has to look for;
   the state of a run is the thing this product exists to surface. One dot, first
   column, in the state's own colour.
+
+  "Column one" is the first column of the row's **content**, after the cursor
+  marker and the nesting trunk, which are chrome: a cursor nobody can see is
+  worse than a dot one column in, and the sample above already indents a child
+  by two. What the rule forbids is what it was written against — a dot buried
+  among per-state counts and attachment markers, with text of the same weight
+  on both sides of it. The order within the lead is settled where the width
+  policy is: **the trunk yields before the glyph**, because indentation is
+  recoverable from the rows above and a state is not.
 - **The colours are a closed table, not a palette**, because `TaskState` is a
   closed set. `AwaitingInput` is the one that has to be seen without looking:
 
@@ -263,6 +276,25 @@ spent saying nothing.
   product admitting in its UI that its default is three identical glyphs. artm
   ships one vocabulary and it is the distinct one. See
   [herdr-review.md](../../herdr-review.md#2-the-correction-this-review-forces-on-artms-own-specs).
+
+  **This table is the row's, not `artm_core::TaskState::glyph`'s**, and
+  implementing it found that the two disagree: `artm-core` draws `Starting` as
+  `○` and `Idle` as `◌`, which is this table with those two swapped. Both are
+  internally distinct, so neither is wrong — they are two vocabularies, and the
+  status bar has had its one since before the sidebar had any. The row reads
+  this table and does not call that method. Reconciling them means editing a
+  crate three others read for the sake of a glyph, which is a change worth
+  making on its own and not as a rider on this one.
+
+  **The colours are specified here and are not drawn yet.** A sidebar row
+  reaches the screen as a `String` through `crate::paint`'s
+  `PaneContent::Lines`, and `sanitize` strips every control character on the way
+  — deliberately, because a row carries a label a model chose — so the sidebar
+  has no style channel at all. `crate::status::RowStatus::colour` is the table,
+  kept beside the glyph it reinforces so that whoever plumbs a style channel
+  does not re-derive it. That the product is usable meanwhile is the whole point
+  of the bullet below: colour is reinforcement, so a row with none is a row that
+  still says everything.
 
 - **Colour is reinforcement and never the only carrier.** Every dot in the
   table above is a *different glyph*, so the row is readable with colour
@@ -300,11 +332,33 @@ spent saying nothing.
   claiming. The same order that decides which pane claims the view, because it
   is the same question asked of a row, and two orders would let the sidebar and
   the view disagree about which agent matters.
-- **Confidence qualifies the dot rather than following it.** `Certain` is the
-  dot above; `Medium` draws it hollow (`◦`); `Low` draws it dim whatever the
-  state's colour is. The `~` and `?` *suffixes* go, and the distinction they
-  carried does not: reporting a maybe as a certainty is what
-  [`crate::status`](src/status.rs) exists to prevent.
+- **Confidence qualifies the dot, and keeps a column to do it in.** `Certain`
+  is the dot above; `Medium` marks it `◦`; `Low` marks it `?`. The distinction
+  is the point and is never dropped to save a column: reporting a maybe as a
+  certainty is what [`crate::status`](src/status.rs) exists to prevent.
+
+  **This is a correction.** [ADR-0043](../../SPEC.md#adr-0043--a-sidebar-row-is-a-dot-a-name-and-where-the-work-is)
+  asked for the suffixes to go — `Medium` would draw the dot *hollow* and `Low`
+  would draw it *dim* — and neither is available:
+
+  - **Hollowness is already spent.** The vocabulary above is built out of the
+    filled/hollow axis, and `●` against `○` is *exactly* `Working` against
+    `Idle`. "The same dot, hollow" is another state's dot for the two states
+    anybody looks at most. A hollow twin per status means twenty glyphs,
+    several of them near-identical pairs (`✓`/`✔`, `✗`/`✘`), which is a worse
+    answer than a second column — and it would break the requirement two
+    bullets up, which is not negotiable.
+  - **Dim is nothing**, for the reason the colours above are not drawn: there
+    is no attribute to set. A qualifier that renders as nothing is a maybe
+    rendered as a certainty.
+
+  So the qualifier keeps its column and only its vocabulary moves towards the
+  ADR: `◦` is the hollow mark the ADR named, as a mark rather than as a
+  transform. `?` is unchanged, because it is the one character that reads as
+  *artm is not sure* to a reader who has never seen a specification. The
+  qualifier sits in the column after the glyph, which is a column the row has
+  because the glyph moved out of the middle of the line and into the front of
+  it — the ADR's real win.
 - **An agent row says where its work is.** The branch when the agent is in a
   worktree, the path's last component when it is not, drawn after the name and
   before the change count. The client has the facts as soon as it asks:
@@ -313,11 +367,35 @@ spent saying nothing.
   baseline — gated on `WORKTREE_ADMIN`, absent when a daemon withholds it, and
   a row with no branch to show draws nothing rather than a placeholder.
 - **A project row names its folder**, and so does the session: see
-  [the naming rule](#a-session-is-named-after-its-folder).
+  [the naming rule](#a-session-is-named-after-its-folder). The label is the
+  path's last component — the project — and the **second line is the rest of
+  the path**, shortened against `$HOME` to a `~`, because every project under
+  one checkout root shares the prefix and the prefix is never the answer. A
+  project whose path has not arrived, or whose daemon is too old to send one,
+  keeps a single line.
+
+  **A project with nothing under it draws no dot**, and the name starts in the
+  column it would have been in. There is no state to show, and `○` would be a
+  claim nobody made — the rule `Space::panes` already follows about zeros.
+
+  **A shell row's `▫` lands in the same column as an agent's dot.** The
+  qualifier column an agent spends on its confidence is a column a shell has no
+  use for, and a sidebar whose first column moved about between row kinds would
+  undo the whole point of putting the state in it.
 - **Everything after the name is dropped before the name is.** In order of what
   a narrow pane gives up first: the change count, the shell count, the branch,
   the harness, the folder. The name and the dot are the last two things
   standing, because a row that cannot be identified cannot be acted on.
+
+  **The rightmost token yields first and every survivor keeps a column** — the
+  reference's policy, taken as a policy, because its implementation is
+  licence-visible ([herdr-review.md](../../herdr-review.md#311-the-visual-language)
+  §6). A surviving token is drawn whole and right-aligned rather than squeezed:
+  a `±` with its number cut off is a marker claiming something it no longer
+  says. The order is applied **per line**, which is where width is actually
+  spent, and each line's tokens are in the global order — so a continuation's
+  change count goes before the branch it qualifies, and the branch yields only
+  once the count has.
 - **Unknown is not zero**, for every count on the row. The rule
   `Space::panes` already follows.
 - **The rows are not templated, and that is a deferral rather than a
@@ -327,6 +405,90 @@ spent saying nothing.
   things it did not think of. artm's rows have one shape and one configuration
   surface is enough; this is written down so the precedent is on record for the
   day that stops being true.
+
+## When a state was true
+
+Everything above is about *what* a row says. This is about *when*, which is a
+different question and one artm had not asked.
+
+**artm can be certain its model called `ask_user` and still tell the user about
+a state that ended 400 ms ago.** Structured truth removes guessing what a run
+is doing; it does nothing about whether the thing on screen is still the case.
+[herdr-review.md](../../herdr-review.md#33-time-which-artm-has-not-thought-about)
+§3.3 is the finding and this is the answer: two rules, both in the client,
+because the daemon reports facts and a client decides when to believe them.
+
+### Damp the transition whose evidence is an absence
+
+Exactly one transition is held back: **`Working → Idle` reported as
+`Reason::Quiescence`** — artm's equivalent of *the spinner stopped*. Its
+evidence is an absence, which is the weakest evidence there is: no output for
+longer than the shell's grace, with a foreign process group still in the
+foreground of the pty. Every other reason on that same transition names
+something artm *saw* — an exit status, a tool call it dispatched, framing that
+stopped agreeing, a harness that said so — and is published the moment it
+arrives.
+
+A held transition is published when **two further reports agree** with it or
+when **400 ms** pass, whichever comes first.
+
+- **Two, not three.** The reference uses three, and the difference is the
+  difference between a sample and a report. herdr is watching a screen: its
+  three confirmations are three more looks at a spinner, and a third look is
+  cheap because a fourth is already on its way. artm's evidence is a `RunEvent`
+  a harness chose to send, so a second agreeing report is already much stronger
+  than herdr's third sample — and there may never be a third, because a run
+  that has genuinely gone idle has nothing further to report. Requiring three
+  would make the deadline do all the work in every case, which is a constant
+  pretending to be a mechanism. Two means one corroboration publishes
+  immediately and otherwise the deadline decides.
+- **400 ms**, taken from the finding itself: §3.3 opens with *"a state that
+  ended 400 ms ago"*. That is the error the damping exists to avoid, so the
+  damping must not spend more than it on the opposite error — a window equal to
+  the complaint is the largest one that cannot be the complaint. It is also four
+  of the loop's `IDLE_TICK`s, which matters because the client re-examines its
+  own state at roughly 10 Hz and a deadline that is not a comfortable multiple
+  of a tick has whatever length the next poll happened to be. And it sits under
+  the ~500 ms at which a person stops reading a pause as *nothing has happened
+  yet* and starts reading it as *this is stuck*.
+- Both are tuning rather than specification, and they live beside their
+  arguments in `crate::status::DAMP_CONFIRMATIONS` and
+  `crate::status::DAMP_DEADLINE`.
+
+**A transition into a state that wants the user is never damped.** Not as a
+consequence of the rule above but as a rule of its own, asserted separately:
+`AwaitingInput` is published the instant artm hears of it, however weak the
+evidence, because a human is waiting. Never damp *needs you*; always damp
+*probably done*. That asymmetry is the whole mechanism.
+
+### Recompute, never replay
+
+**The status row and every sidebar row are recomputed from live state on each
+render, and never from a queued event.** A held transition is not state, so it
+is not on the row; when it comes due it becomes the roster's own state and the
+row is composed from the roster like every other row. Nothing is ever applied
+to a line.
+
+**At most one pending thing per run, newest replacing older.** Anything a run
+reports that is not a corroboration overtakes whatever was parked for it, and
+the park is dropped rather than queued behind the publish — otherwise a stale
+"probably done" lands after the `AwaitingInput` that overtook it, which is the
+original bug with an extra step.
+
+### A wake deadline only moves earlier
+
+The attach loop's timer takes the **minimum** of the deadline it holds and the
+one being asked for, and **an incoming event does not postpone it**. The
+reference's own test name is the argument —
+`incoming_events_do_not_postpone_timer_deadline` — and the failure it prevents
+is "the UI stops updating while input keeps arriving", which for a multiplexer
+that is its own agent harness is an agent streaming output.
+
+The hazard is concrete here rather than hypothetical: the damping holds a
+*quiet* transition, and the thing most likely to keep this loop busy while it
+is held is another run making noise. A deadline each wake pushed out by its own
+interval would be a deadline that never arrives for exactly as long as there is
+something to show.
 
 ## A session is named after its folder
 

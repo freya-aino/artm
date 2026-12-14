@@ -38,13 +38,10 @@ own echo arrives as a delta and is composed onto the screen.
 ## What is missing
 
 **The screen this crate is specified to draw.** Four ADRs landed on 2026-12-14
-and none of them is implemented, so `SPEC.md` is ahead of `src/` in four places
-and this is the list: panes are still divided by a one-column rule rather than
+and two of them are implemented, so `SPEC.md` is ahead of `src/` in three
+places and this is the list: panes are still divided by a one-column rule rather than
 outlined with their titles in the top edge ([SPEC](SPEC.md#the-panes),
-requirement 7); a sidebar row still carries its state as a glyph two columns in
-rather than a coloured dot in column one, and says nothing about which branch an
-agent is working on ([SPEC](SPEC.md#what-a-sidebar-row-says)) — the client does
-not even request the worktree inventory yet; the run-scoped chords still want
+requirement 7); the run-scoped chords still want
 their leader with the cursor in the sidebar, `<CR>` on an agent attaches instead
 of entering its pane, and `keymap.bind`'s `when` clause still has no consumer
 ([SPEC](SPEC.md#with-the-cursor-in-the-sidebar-the-leader-is-implied)); and a
@@ -215,6 +212,81 @@ come back are dropped: the differential harness they exist for is not built.
 The gap that used to be here was the loop itself, and the way the one before it
 failed is worth keeping. `artm dash` is a daemon verb that is a *stream* rather
 than a request and a reply, it was routed through `run_remote` anyway, and so it
+## What a sidebar row says, and when it was true
+
+A row leads with a **glyph in its first column of content** and every state has
+one of its own: `◐` awaiting, `●` working, `◌` starting, `○` idle, `◍` stalled,
+`◆` a finish nobody has read, `✓` one they have, `✗` failed, `⊘` killed, `?`
+unknown. Colour reinforces the glyph and is specified in
+[`RowStatus::colour`](src/status.rs) — it is **not drawn yet**, because a row
+reaches the screen as a `String` and [`paint`](src/paint.rs)'s `sanitize` strips
+every control character on the way. That the sidebar is fully readable meanwhile
+is the whole argument for the vocabulary being distinct rather than coloured.
+
+```
+ ◐ artm ◀                      ±16
+   ~/src/artm
+ ├─◐ !review-docs       artm-agent
+ │    artm/docs
+ ├─◆  write-specs           claude
+ │    artm/specs               ±12
+ ├─●  fix-tests             claude
+ │    artm/fix-1                ±4
+ └─▫  shell
+   koki                         ▫1
+   ~/src/koki
+```
+
+Five things in that sketch are the whole feature:
+
+- **A row is one line, or two when there is work to name.** The second line is
+  where the work is — the branch, or the path's last component for a detached
+  `HEAD` — indented to the name's own column. A row with no worktree stays one
+  line, because a blank second line is a row of pane spent saying nothing. The
+  branch comes from the **worktree inventory**, which the attach loop did not
+  request at all until now: `RosterEntry::worktree` is an id and the branch is
+  on `WorktreeSummary`. It is asked for as a baseline, gated on
+  `WORKTREE_ADMIN`, and a daemon that withholds the bit leaves the second line
+  undrawn rather than drawing a placeholder.
+- **A finish nobody has read is its own status**, `◆`, in its own place in one
+  total order — `AwaitingInput`, then `Finished ∧ ¬seen`, then `Working`, then
+  `Finished ∧ seen`, then the rest — so the list sorts by what wants attention.
+  Seen-ness is the **client's** and is never sent to the daemon; the cursor
+  resting on a row is the look that clears it, and the whole window's panes
+  clear together.
+- **A project row borrows the worst of its children**, by the same claim order
+  that decides which pane claims the view. A project with nothing under it
+  draws no dot, because `○` would be a claim nobody made.
+- **The rightmost token yields first and every survivor keeps a column**:
+  change count, then shells, then branch, then harness, then folder. The glyph
+  and the name are the last two standing, and within the lead the *trunk*
+  yields before the glyph — indentation is recoverable from the rows above and
+  a state is not.
+- **Nesting keeps its trunk.** A child's first line carries `├─` or `└─` and its
+  continuation lines carry a bare `│`. The continuation is the detail people
+  get wrong.
+
+And the row says **when**, not only what. artm could be certain its model called
+`ask_user` and still report a state that ended 400 ms ago, so two rules apply
+([SPEC](SPEC.md#when-a-state-was-true)):
+
+- **The transition whose evidence is an absence is damped.** A `Working → Idle`
+  reported as `Reason::Quiescence` — nothing happened for a while — is held
+  until two further reports agree or 400 ms pass. Every other reason on that
+  transition names something artm *saw* and publishes at once. **A transition
+  into a state that wants the user is never held**, however weak its evidence:
+  never damp *needs you*, always damp *probably done*.
+- **Rows recompute from live state, never from a queued event.** A held
+  transition is not state, so it is not on a row; when it comes due it becomes
+  the roster's own state and the row is composed from the roster like any
+  other. At most one pending thing per run, newest replacing older.
+
+The loop's wake deadline is a **monotonic minimum** — the smaller of what it
+holds and what is asked for — and absorbing an event does not touch it. Without
+that, a run streaming output would defer the deadline for exactly as long as
+there was something to show, which is the "UI stops updating while input keeps
+arriving" failure under a different name.
+
 ## `] w`, and the rule under it
 
 `] w` and `[ w` move the sidebar's cursor to the next agent that has changed

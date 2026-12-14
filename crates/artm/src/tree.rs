@@ -37,12 +37,10 @@
 //!   project holding a certainly-waiting agent sorts first, which is the same
 //!   rule `Roster::sorted` applies inside one.
 
-use std::fmt::Write as _;
-
 use artm_core::{PaneId, RunId, SessionId};
 use artm_proto::PaneSummary;
 
-use crate::spaces::Spaces;
+use crate::spaces::{SHELL, Spaces};
 use crate::status::{CHANGED, Roster, StateGlyph, clip};
 
 /// The group an agent goes in when its project is not known yet.
@@ -70,6 +68,13 @@ pub struct Row {
     pub depth: u8,
     /// The line as drawn, cursor marker and all.
     pub text: String,
+    /// Whether this is a row's *second* line rather than its first.
+    ///
+    /// A row is one line, or two when there is work to name, and both lines
+    /// carry the same [`Node`] — the second is where the work is, not a thing
+    /// of its own. The cursor walks nodes, so `AgentTree::nodes` drops these
+    /// and `j` moves by whole rows however many lines a row happens to take.
+    pub continuation: bool,
 }
 
 /// Everything the tree draws from, borrowed for the length of one frame.
@@ -99,6 +104,182 @@ const CURSOR: char = '▸';
 
 /// The marker on the project this client is attached to.
 const HERE: char = '◀';
+
+/// The nesting trunk: a child with more below it.
+const TRUNK_MID: &str = "├─";
+
+/// The nesting trunk: the last child under a project.
+const TRUNK_END: &str = "└─";
+
+/// The nesting trunk, on a **continuation** line of a child that is not the
+/// last.
+///
+/// A bare `│`, which is the detail people get wrong: a second line drawn with
+/// `├─` repeats the branch the first line already made, and one drawn with
+/// nothing breaks the trunk in two. The trunk has to run unbroken past
+/// everything that belongs to the child above it.
+const TRUNK_ON: &str = "│ ";
+
+/// The nesting trunk, on a continuation line of the **last** child.
+///
+/// Blank, because there is nothing below it for the trunk to reach.
+const TRUNK_OFF: &str = "  ";
+
+/// The fewest columns a name is squeezed to before a tail token yields
+/// instead.
+///
+/// Three, because [`clip`] spends one of them on the ellipsis: two characters
+/// and a `…` is the shortest thing that still reads as a shortened name rather
+/// than as a smudge, and a row that cannot be identified cannot be acted on.
+const NAME_FLOOR: usize = 3;
+
+/// One line of a row, before the pane's width is applied.
+///
+/// Four parts because they yield in four different ways, and the order is the
+/// SPEC's: **the glyph and the name are the last two things standing.**
+#[derive(Debug, Clone, Default)]
+struct Line {
+    /// The cursor marker and the nesting trunk: where the row *is*.
+    ///
+    /// Yields before the glyph, which is the one ordering here that is not
+    /// obvious. A child row spends three columns on `├─` before its dot, so a
+    /// lead that yielded as one piece would take the dot with it — and at that
+    /// point the sidebar is still saying *where* a row is while no longer
+    /// saying *what* it is, which is the wrong half to keep. Indentation is
+    /// recoverable from the rows above; a state is not.
+    trunk: String,
+    /// The glyph, its confidence qualifier and the urgency column.
+    ///
+    /// Never yields and is never truncated. The qualifier is in here and not
+    /// in the tail on purpose: dropping it to save a column is how a maybe
+    /// comes to render like a certainty.
+    mark: String,
+    name: String,
+    /// In draw order, so the **last** element is the rightmost and yields
+    /// first.
+    tail: Vec<String>,
+    /// How many columns the name claims before any tail token yields.
+    ///
+    /// [`NAME_FLOOR`] on a row's first line, where the name is the row's
+    /// identity and everything after it is a qualifier of something. The whole
+    /// name on a **continuation** line, where it is not: a continuation's
+    /// leftmost token is the branch, and the one global yield order has the
+    /// change count going before the branch it qualifies rather than after.
+    /// Without this the branch would be squeezed to `artm/fix…` to keep a
+    /// `±4` that was supposed to leave first.
+    floor: usize,
+}
+
+impl Line {
+    fn new(trunk: impl Into<String>, mark: impl Into<String>, name: impl Into<String>) -> Self {
+        Self {
+            trunk: trunk.into(),
+            mark: mark.into(),
+            name: name.into(),
+            tail: Vec::new(),
+            floor: NAME_FLOOR,
+        }
+    }
+
+    /// A line whose name yields only once every token after it has.
+    fn name_first(mut self) -> Self {
+        self.floor = self.name.chars().count();
+        self
+    }
+
+    /// Append a token, which will yield before everything already there.
+    fn then(mut self, token: impl Into<String>) -> Self {
+        let token = token.into();
+        if !token.is_empty() {
+            self.tail.push(token);
+        }
+        self
+    }
+
+    /// Compose the line at a width.
+    ///
+    /// **The rightmost token yields first and every survivor keeps a column.**
+    /// The policy is the reference's
+    /// ([herdr-review.md](../../../herdr-review.md) §3.11); the code is not,
+    /// because that file's implementation is licence-visible. In artm's order
+    /// the row gives up the change count, then the shells, then the branch,
+    /// then the harness, then the folder — which is the order they are pushed
+    /// in, reversed.
+    ///
+    /// A surviving token is drawn whole and right-aligned. It is never
+    /// squeezed, which is how "keeps a column" is honoured here: a `±` with
+    /// its number cut off is a marker claiming something it no longer says,
+    /// and the three-column `▫12` either fits or is not the fact this pane has
+    /// room for.
+    fn fit(&self, width: u16) -> String {
+        let w = usize::from(width);
+        let mark_w = self.mark.chars().count();
+        // Not even the glyph and a column of name. Nothing this narrow is a
+        // usable sidebar — `MIN_COLS` refuses the layout long before it — but
+        // what is left must still be the signal rather than the indentation,
+        // and it is taken rather than [`clip`]ped: an `…` in the one column
+        // there is would say *something was here* where the glyph says what.
+        // The glyph is the mark's first character and the qualifier its
+        // second, which is the order they must survive in.
+        if mark_w + 1 > w {
+            return self.mark.chars().take(w).collect::<String>().trim_end().to_owned();
+        }
+        // The trunk is the first thing to go, and it goes whole: half a `├─` is
+        // a box-drawing character pointing at nothing.
+        let lead = if self.trunk.chars().count() + mark_w + 1 > w {
+            self.mark.clone()
+        } else {
+            format!("{}{}", self.trunk, self.mark)
+        };
+        let lead_w = lead.chars().count();
+        let avail = w - lead_w;
+        let cost = |keep: usize| -> usize {
+            self.tail.iter().take(keep).map(|t| 1 + t.chars().count()).sum()
+        };
+        let mut keep = self.tail.len();
+        while keep > 0 && self.floor + cost(keep) > avail {
+            keep -= 1;
+        }
+        let field = avail - cost(keep);
+        // An ellipsis earns its column only when there is a character of the
+        // name beside it; in the one column a very narrow pane leaves, `f` is
+        // the name and `…` is not.
+        let name = if field <= 1 {
+            self.name.chars().take(field).collect()
+        } else {
+            clip(&self.name, u16::try_from(field).unwrap_or(u16::MAX))
+        };
+        let mut out = lead;
+        out.push_str(&name);
+        if keep > 0 {
+            for _ in name.chars().count()..field {
+                out.push(' ');
+            }
+            for t in self.tail.iter().take(keep) {
+                out.push(' ');
+                out.push_str(t);
+            }
+        }
+        out
+    }
+}
+
+/// Shorten a path against the viewer's home directory.
+///
+/// `~` rather than the whole path, because every project under one checkout
+/// root shares the same prefix and the prefix is the part that is never the
+/// answer. The home is a parameter so this is a function of its inputs: the
+/// one call site reads the environment, and a test does not have to.
+fn tildify(path: &str, home: Option<&str>) -> String {
+    let Some(home) = home.filter(|h| !h.is_empty()) else { return path.to_owned() };
+    if path == home {
+        return "~".to_owned();
+    }
+    match path.strip_prefix(home) {
+        Some(rest) if rest.starts_with('/') => format!("~{rest}"),
+        _ => path.to_owned(),
+    }
+}
 
 impl AgentTree {
     #[must_use]
@@ -202,8 +383,15 @@ impl AgentTree {
     }
 
     /// Every node, in drawn order.
+    ///
+    /// One entry per *row*, not per line: a two-line row is one thing the
+    /// cursor can be on, so `j` moves past both of its lines at once.
     fn nodes(&self, view: &View<'_>) -> Vec<Node> {
-        self.rows_inner(view, u16::MAX, u16::MAX, false).into_iter().map(|r| r.node).collect()
+        self.rows_inner(view, u16::MAX, u16::MAX, false)
+            .into_iter()
+            .filter(|r| !r.continuation)
+            .map(|r| r.node)
+            .collect()
     }
 
     /// The lines the pane draws.
@@ -223,11 +411,21 @@ impl AgentTree {
         if rows == 0 {
             return out;
         }
-        let push = |row: Row, out: &mut Vec<Row>| -> bool {
-            if out.len() >= usize::from(rows) {
-                return false;
+        // One row's worth of lines. The first carries the node; a second, where
+        // there is work to name, carries the same node and says so, so the
+        // cursor sees one row and the pane sees two lines.
+        let push = |node: Node, depth: u8, lines: Vec<Line>, out: &mut Vec<Row>| -> bool {
+            for (i, line) in lines.iter().enumerate() {
+                if out.len() >= usize::from(rows) {
+                    return false;
+                }
+                out.push(Row {
+                    node,
+                    depth,
+                    text: if text { line.fit(width) } else { String::new() },
+                    continuation: i > 0,
+                });
             }
-            out.push(row);
             true
         };
 
@@ -236,45 +434,30 @@ impl AgentTree {
                 continue;
             };
             let here = view.attached == Some(session);
-            if !push(
-                Row {
-                    node: Node::Project(session),
-                    depth: 0,
-                    text: if text {
-                        self.project_line(view, space, here, width)
-                    } else {
-                        String::new()
-                    },
-                },
-                &mut out,
-            ) {
+            if !push(Node::Project(session), 0, self.project_lines(view, space, here), &mut out) {
                 return out;
             }
-            for e in view.roster.sorted().into_iter().filter(|e| e.session == Some(session)) {
-                if !push(
-                    Row {
-                        node: Node::Agent(e.run),
-                        depth: 1,
-                        text: if text { self.agent_line(view, e, width) } else { String::new() },
-                    },
-                    &mut out,
-                ) {
+            // The children, gathered first: a trunk cannot be drawn without
+            // knowing which of them is the last one.
+            let agents: Vec<&crate::status::RosterEntry> =
+                view.roster.sorted().into_iter().filter(|e| e.session == Some(session)).collect();
+            // Terminals, for the one project whose panes this client can see.
+            let shells: Vec<&PaneSummary> = if here {
+                view.panes.iter().filter(|p| p.run.is_none()).collect()
+            } else {
+                Vec::new()
+            };
+            let last = agents.len() + shells.len();
+            for (i, e) in agents.iter().enumerate() {
+                let lines = self.agent_lines(view, e, i + 1 == last);
+                if !push(Node::Agent(e.run), 1, lines, &mut out) {
                     return out;
                 }
             }
-            // Terminals, for the one project whose panes this client can see.
-            if here {
-                for p in view.panes.iter().filter(|p| p.run.is_none()) {
-                    if !push(
-                        Row {
-                            node: Node::Terminal(p.id),
-                            depth: 1,
-                            text: if text { self.terminal_line(p, width) } else { String::new() },
-                        },
-                        &mut out,
-                    ) {
-                        return out;
-                    }
+            for (i, p) in shells.iter().enumerate() {
+                let lines = vec![self.terminal_line(p, agents.len() + i + 1 == last)];
+                if !push(Node::Terminal(p.id), 1, lines, &mut out) {
+                    return out;
                 }
             }
         }
@@ -283,32 +466,29 @@ impl AgentTree {
         let orphans: Vec<&crate::status::RosterEntry> =
             view.roster.sorted().into_iter().filter(|e| e.session.is_none()).collect();
         if !orphans.is_empty() {
-            if !push(
-                Row {
-                    node: Node::Elsewhere,
-                    depth: 0,
-                    text: if text { clip(ELSEWHERE, width) } else { String::new() },
-                },
-                &mut out,
-            ) {
+            // Three columns of lead so the group's name starts where a
+            // project's does, under a column one it deliberately leaves empty:
+            // "elsewhere" is not a thing with a state.
+            let trunk = format!("{}  ", self.marker(Node::Elsewhere));
+            if !push(Node::Elsewhere, 0, vec![Line::new(trunk, "", ELSEWHERE)], &mut out) {
                 return out;
             }
-            for e in orphans {
-                if !push(
-                    Row {
-                        node: Node::Agent(e.run),
-                        depth: 1,
-                        text: if text { self.agent_line(view, e, width) } else { String::new() },
-                    },
-                    &mut out,
-                ) {
+            let last = orphans.len();
+            for (i, e) in orphans.iter().enumerate() {
+                let lines = self.agent_lines(view, e, i + 1 == last);
+                if !push(Node::Agent(e.run), 1, lines, &mut out) {
                     return out;
                 }
             }
         }
 
         if out.is_empty() {
-            out.push(Row { node: Node::Elsewhere, depth: 0, text: clip("no projects", width) });
+            out.push(Row {
+                node: Node::Elsewhere,
+                depth: 0,
+                text: clip("no projects", width),
+                continuation: false,
+            });
         }
         out
     }
@@ -330,33 +510,42 @@ impl AgentTree {
         sessions
     }
 
-    fn project_line(
+    /// A project's row: the state of what is under it, its folder's name, and
+    /// — on a second line — where that folder is.
+    fn project_lines(
         &self,
         view: &View<'_>,
         space: &crate::spaces::Space,
         here: bool,
-        width: u16,
-    ) -> String {
+    ) -> Vec<Line> {
         let cursor = self.marker(Node::Project(space.session));
-        let counts = space.counts();
-        let mut line = format!("{cursor} {}", space.label());
+        // Column one is **what is under this project**, by the claim order
+        // from "The panes" — the same order that decides which pane claims the
+        // view, because it is the same question asked of a row. A collapsed
+        // project hiding a waiting agent is the failure mode this prevents.
+        let mark = match Self::project_status(view, space.session) {
+            Some((status, confidence)) => StateGlyph::for_row(status, confidence).render(),
+            // Nothing under it, so there is no state. Two blanks rather than a
+            // dot, because `○` would be a claim nobody made — the rule
+            // `Space::panes` already follows about zeros.
+            None => "  ".to_owned(),
+        };
+        let mut name = space.label().to_owned();
         if here {
-            line.push(' ');
-            line.push(HERE);
+            // Beside the name rather than out among the tail tokens: it says
+            // *this* is the project you are in, and a marker that drifted to
+            // the right edge would be saying it about the row rather than
+            // about the name.
+            name.push(' ');
+            name.push(HERE);
         }
-        if !counts.is_empty() {
-            line.push(' ');
-            line.push_str(&counts);
-        }
+        let mut first = Line::new(cursor.to_string(), mark, name);
         // Only for a project you are not in. The one you are in lists its
         // shells as rows below this line, and a count beside a list of the
         // things it counts is the kind of duplication that goes out of step.
+        first = first.then(space.counts());
         if !here {
-            let shells = space.shells();
-            if !shells.is_empty() {
-                line.push(' ');
-                line.push_str(&shells);
-            }
+            first = first.then(space.shells());
         }
         // And last of all, the project's total, which is the same number its
         // agents' rows carry added up rather than a count of how many of them
@@ -367,9 +556,46 @@ impl AgentTree {
         if let Some(total) = Self::project_changes(view, space)
             && total > 0
         {
-            let _ = write!(line, " {CHANGED}{total}");
+            first = first.then(format!("{CHANGED}{total}"));
         }
-        clip(&line, width)
+        let mut out = vec![first];
+        // The second line is where the project *is*. The label is only the
+        // last component, which is the project; this is the rest of it, and it
+        // is the one thing on a project row that cannot be guessed from
+        // anything else on the screen. A project whose path has not arrived —
+        // or whose daemon is too old to send one — keeps a single line, because
+        // a blank second line is a row of pane spent saying nothing.
+        if let Some(cwd) = space.cwd.as_deref().filter(|p| !p.is_empty()) {
+            let home = std::env::var_os("HOME").and_then(|h| h.into_string().ok());
+            out.push(Line::new("   ", "", tildify(cwd, home.as_deref())).name_first());
+        }
+        out
+    }
+
+    /// The state a project row borrows from what is under it.
+    ///
+    /// Carries the winning child's confidence with it, because a project
+    /// row's dot is one of its agents' dots and reporting a maybe as a
+    /// certainty one level up is the same lie one level down. `None` for a
+    /// project with no agents.
+    fn project_status(
+        view: &View<'_>,
+        session: SessionId,
+    ) -> Option<(crate::status::RowStatus, artm_core::Confidence)> {
+        let mut best: Option<(crate::status::RowStatus, artm_core::Confidence)> = None;
+        for e in view.roster.entries().filter(|e| e.session == Some(session)) {
+            let status = view.roster.row_status(e);
+            let better = match best {
+                None => true,
+                Some((cur, _)) => {
+                    crate::status::RowStatus::worst([status, cur]) == Some(status) && cur != status
+                }
+            };
+            if better {
+                best = Some((status, e.confidence));
+            }
+        }
+        best
     }
 
     /// How much has changed in this project, or `None` if nothing here is
@@ -405,36 +631,72 @@ impl AgentTree {
         total
     }
 
-    /// An agent's line: the state first, then the name, then the harness.
+    /// An agent's row: the state and the name, then where the work is.
     ///
     /// The glyph and its qualifier lead, because they are the thing that must
     /// survive a narrow pane; the harness's name goes last, because it is the
     /// thing you can afford to lose.
-    fn agent_line(&self, view: &View<'_>, e: &crate::status::RosterEntry, width: u16) -> String {
+    ///
+    /// **Two lines when there is work to name, one when there is not.** The
+    /// branch competes with the name for width on one line and wins or loses by
+    /// accident, and the name is what the row is identified by — which is why
+    /// the reference defaults its rows to exactly this shape. A row whose agent
+    /// is in the session's own folder has no branch, so it stays one line.
+    fn agent_lines(
+        &self,
+        view: &View<'_>,
+        e: &crate::status::RosterEntry,
+        last: bool,
+    ) -> Vec<Line> {
         let cursor = self.marker(Node::Agent(e.run));
-        let glyph = StateGlyph::of(e.state, e.confidence);
+        let trunk = if last { TRUNK_END } else { TRUNK_MID };
+        let glyph = StateGlyph::for_row(view.roster.row_status(e), e.confidence);
         let urgent = if e.urgency == artm_core::Urgency::High { "!" } else { " " };
-        let mut line = format!("{cursor}  {}{urgent}{}", glyph.render(), e.name());
-        // Before the harness name, because this is the fact worth keeping when
-        // the pane narrows and the harness is the thing you can afford to lose.
+        let mut first =
+            Line::new(format!("{cursor}{trunk}"), format!("{}{urgent}", glyph.render()), e.name());
+        if let Some(h) = e.harness() {
+            first = first.then(h);
+        }
         // Nothing at all for an agent with no worktree, and nothing for one
         // whose worktree has not been sampled: the absence of a marker is how
         // an unknown is drawn, exactly as it is for a count of zero.
-        if let Some(c) = view.roster.changes_for(e)
-            && c.any()
-        {
-            let _ = write!(line, " {CHANGED}{}", c.total());
+        let changed = view
+            .roster
+            .changes_for(e)
+            .filter(crate::status::Changed::any)
+            .map(|c| format!("{CHANGED}{}", c.total()));
+        // The branch when the agent is in a worktree, the path's last component
+        // when it is not. A row with no branch to show draws nothing rather
+        // than a placeholder — including against a daemon that withheld
+        // `WORKTREE_ADMIN`, where the inventory never arrives at all.
+        let Some(work) = view.roster.work_of(e) else {
+            // The change count is a fact about the agent's work whether or not
+            // the inventory has described where that work is, so it stays on
+            // the first line rather than taking a second line of its own.
+            return vec![match changed {
+                Some(c) => first.then(c),
+                None => first,
+            }];
+        };
+        // Indented to the name's own column, under a trunk that runs unbroken
+        // past the child it belongs to.
+        let cont = if last { TRUNK_OFF } else { TRUNK_ON };
+        let mut second = Line::new(format!(" {cont}   "), "", work).name_first();
+        if let Some(c) = changed {
+            second = second.then(c);
         }
-        if let Some(h) = e.harness() {
-            line.push_str("  ");
-            line.push_str(h);
-        }
-        clip(&line, width)
+        vec![first, second]
     }
 
-    fn terminal_line(&self, pane: &PaneSummary, width: u16) -> String {
+    fn terminal_line(&self, pane: &PaneSummary, last: bool) -> Line {
         let cursor = self.marker(Node::Terminal(pane.id));
-        clip(&format!("{cursor}  ▫ {}", pane.title), width)
+        let trunk = if last { TRUNK_END } else { TRUNK_MID };
+        // Two spaces after the glyph, not one, so a shell's `▫` lands in the
+        // same column as an agent's dot: the qualifier column an agent spends
+        // on its confidence is a column a shell has no use for, and a sidebar
+        // whose first column jumped about between row kinds would undo the
+        // whole point of putting the state in it.
+        Line::new(format!("{cursor}{trunk}"), format!("{SHELL}  "), pane.title.clone())
     }
 
     fn marker(&self, node: Node) -> char {
@@ -445,6 +707,7 @@ impl AgentTree {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::status::RowStatus;
     use artm_core::{Confidence, Key as _, TaskState, Urgency};
     use artm_proto::{AgentSummary, Event, Payload, RunEvent, SessionSummary};
 
@@ -949,6 +1212,433 @@ mod tests {
         assert!(lines.iter().any(|l| l.contains("\u{b1}4")), "the first agent: {lines:?}");
         assert!(lines.iter().any(|l| l.contains("\u{b1}2")), "the second agent: {lines:?}");
     }
+
+    // ---- the row, as ADR-0043 specifies it ----
+
+    /// A worktree inventory, because a row that says where the work is cannot
+    /// be drawn without one.
+    fn inventory(n: u32, path: &str, branch: Option<&str>) -> artm_proto::WorktreeSummary {
+        artm_proto::WorktreeSummary {
+            id: worktree(n),
+            path: path.to_owned(),
+            repo: "/src/artm".to_owned(),
+            branch: branch.map(ToOwned::to_owned),
+            created_by_artm: true,
+            in_use_by: 1,
+        }
+    }
+
+    /// The row's shape: two lines when there is work to name, one when there
+    /// is not. A blank second line is a row of pane spent saying nothing, and
+    /// in a sidebar every row costs a row somebody else wanted.
+    #[test]
+    fn an_agent_in_a_worktree_draws_two_lines_and_one_in_the_session_folder_draws_one() {
+        let mut spaces = Spaces::new();
+        spaces.adopt(&[summary(1, "artm")]);
+        let mut roster = Roster::new();
+        roster.apply_all(&[started(1, 10, 10, "fix-tests"), started(2, 11, 11, "plain")]);
+        roster.adopt_agents(&[
+            AgentSummary { worktree: Some(worktree(1)), ..agent(10, 1, Some("claude")) },
+            agent(11, 1, Some("claude")),
+        ]);
+        roster.adopt_worktrees(&[inventory(1, "/src/wt/fix", Some("artm/fix-1"))]);
+
+        let tree = AgentTree::new();
+        let v = view(&spaces, &roster, &[]);
+        let rows = tree.rows(&v, 44, 20);
+
+        let branched: Vec<&Row> = rows.iter().filter(|r| r.node == Node::Agent(run(10))).collect();
+        assert_eq!(branched.len(), 2, "a worktree is worth a second line: {rows:?}");
+        assert!(!branched[0].continuation);
+        assert!(branched[0].text.contains("fix-tests"), "{:?}", branched[0].text);
+        assert!(branched[0].text.contains("claude"), "the harness: {:?}", branched[0].text);
+        assert!(branched[1].continuation, "the second line is not a row of its own");
+        assert!(branched[1].text.contains("artm/fix-1"), "{:?}", branched[1].text);
+        assert!(
+            !branched[1].text.contains("fix-tests"),
+            "the name is on the first line only: {:?}",
+            branched[1].text
+        );
+
+        let plain: Vec<&Row> = rows.iter().filter(|r| r.node == Node::Agent(run(11))).collect();
+        assert_eq!(plain.len(), 1, "no worktree, no second line: {rows:?}");
+
+        // And the cursor sees one row per agent however many lines it took.
+        let mut walking = AgentTree::new();
+        walking.move_by(&v, 1);
+        walking.move_by(&v, 1);
+        assert_eq!(walking.cursor(), Some(Node::Agent(run(10))));
+        walking.move_by(&v, 1);
+        assert_eq!(
+            walking.cursor(),
+            Some(Node::Agent(run(11))),
+            "one `j` past a two-line row lands on the next row, not on its own second line"
+        );
+    }
+
+    /// A daemon that withholds `WORKTREE_ADMIN` never sends an inventory, and
+    /// the row must then draw nothing rather than a placeholder: a `-` where a
+    /// branch goes is a claim that there is no branch.
+    #[test]
+    fn a_row_with_no_inventory_to_read_draws_no_second_line_at_all() {
+        let mut spaces = Spaces::new();
+        spaces.adopt(&[summary(1, "artm")]);
+        let mut roster = Roster::new();
+        roster.apply_all(&[started(1, 10, 10, "fix-tests")]);
+        roster.adopt_agents(&[AgentSummary { worktree: Some(worktree(1)), ..agent(10, 1, None) }]);
+
+        let tree = AgentTree::new();
+        let rows = tree.rows(&view(&spaces, &roster, &[]), 44, 20);
+        assert_eq!(
+            rows.iter().filter(|r| r.node == Node::Agent(run(10))).count(),
+            1,
+            "an id with nothing behind it is not a branch: {rows:?}"
+        );
+    }
+
+    /// **The rightmost token yields first and the name never vanishes.** A row
+    /// that cannot be identified cannot be acted on, and the dot is the signal
+    /// the whole product exists for, so those two are the last pair standing.
+    #[test]
+    fn a_row_yields_from_the_right_and_keeps_its_glyph_and_its_name() {
+        let mut spaces = Spaces::new();
+        spaces.adopt(&[summary(1, "artm")]);
+        let mut roster = Roster::new();
+        roster.apply_all(&[
+            started(1, 10, 10, "fix-tests"),
+            changed(2, 10, TaskState::Working, Confidence::Certain),
+        ]);
+        roster.adopt_agents(&[AgentSummary {
+            worktree: Some(worktree(1)),
+            ..agent(10, 1, Some("claude"))
+        }]);
+        roster.adopt_worktrees(&[inventory(1, "/src/wt/fix", Some("artm/fix-1"))]);
+        roster.adopt_changes(&[seen(1, 4, 0)]);
+
+        let tree = AgentTree::new();
+        let v = view(&spaces, &roster, &[]);
+        let first = |w: u16| {
+            tree.rows(&v, w, 20)
+                .into_iter()
+                .find(|r| r.node == Node::Agent(run(10)) && !r.continuation)
+                .expect("the row")
+                .text
+        };
+        let second = |w: u16| {
+            tree.rows(&v, w, 20)
+                .into_iter()
+                .find(|r| r.node == Node::Agent(run(10)) && r.continuation)
+                .map(|r| r.text)
+        };
+
+        // Wide: everything is there.
+        let wide = first(44);
+        assert!(wide.contains("fix-tests") && wide.contains("claude"), "{wide:?}");
+        let under = second(44).expect("a second line");
+        assert!(under.contains("artm/fix-1") && under.contains("\u{b1}4"), "{under:?}");
+
+        // Narrower: the change count goes before the branch it qualifies.
+        let under = second(18).expect("a second line");
+        assert!(under.contains("artm/fix-1"), "{under:?}");
+        assert!(!under.contains("\u{b1}4"), "the count yields first: {under:?}");
+
+        // Narrower still: the harness goes, and the name does not.
+        let narrow = first(14);
+        assert!(!narrow.contains("claude"), "the harness yields: {narrow:?}");
+        assert!(narrow.contains("fix-"), "and the name stays: {narrow:?}");
+
+        // At every width from a single column up, the glyph survives and the
+        // name is never reduced to nothing.
+        for w in 1..44u16 {
+            let line = first(w);
+            assert!(
+                line.chars().count() <= usize::from(w),
+                "a row must fit the pane it was composed for: {w} -> {line:?}"
+            );
+            assert!(
+                line.contains(RowStatus::Working.glyph()),
+                "the state is the last thing standing, at {w} columns: {line:?}"
+            );
+            if w >= 7 {
+                assert!(
+                    line.trim_end().chars().last().is_some_and(|c| c != ' '),
+                    "no row ends in padding: {w} -> {line:?}"
+                );
+                assert!(line.contains('f'), "a column of the name survives {w}: {line:?}");
+            }
+        }
+    }
+
+    /// A project row shows the state of what is under it, by the **claim
+    /// order** — the same order that decides which pane claims the view,
+    /// because it is the same question asked of a row. A collapsed project
+    /// hiding a waiting agent is the failure mode.
+    #[test]
+    fn a_project_row_takes_the_claim_order_state_of_its_children() {
+        let mut spaces = Spaces::new();
+        spaces.adopt(&[summary(1, "artm")]);
+        let mut roster = Roster::new();
+        roster.apply_all(&[
+            started(1, 10, 10, "busy"),
+            changed(2, 10, TaskState::Working, Confidence::Certain),
+            started(3, 11, 11, "asking"),
+        ]);
+        roster.adopt_agents(&[agent(10, 1, None), agent(11, 1, None)]);
+        let tree = AgentTree::new();
+
+        let line = |roster: &Roster| {
+            tree.rows(&view(&spaces, roster, &[]), 40, 20)
+                .into_iter()
+                .find(|r| r.node == Node::Project(session(1)) && !r.continuation)
+                .expect("the project row")
+                .text
+        };
+
+        // Both working: the project is working.
+        roster.apply(&changed(4, 11, TaskState::Working, Confidence::Certain));
+        assert!(line(&roster).contains(RowStatus::Working.glyph()), "{:?}", line(&roster));
+
+        // One of them asks. The project says so, however quiet the other is.
+        roster.apply(&changed(5, 11, TaskState::AwaitingInput, Confidence::Certain));
+        let asking = line(&roster);
+        assert!(asking.contains(RowStatus::Awaiting.glyph()), "{asking:?}");
+        assert!(!asking.contains(RowStatus::Working.glyph()), "one dot, not two: {asking:?}");
+
+        // A project with nothing under it has no state, and draws none: `○`
+        // would be a claim nobody made.
+        let empty = Roster::new();
+        let bare = line(&empty);
+        assert!(
+            RowStatus::ALL.iter().all(|s| !bare.contains(s.glyph())),
+            "a project with no agents draws no dot: {bare:?}"
+        );
+        assert!(bare.contains("artm"), "but it is still a row with a name: {bare:?}");
+    }
+
+    /// Nesting keeps its trunk: the first line of a child row carries `└─` or
+    /// `├─` and **continuation lines carry a bare `│`**. The continuation is
+    /// the detail people get wrong — a second `├─` repeats a branch that was
+    /// already made, and nothing at all breaks the trunk in two.
+    #[test]
+    fn the_nesting_trunk_runs_unbroken_past_a_two_line_child() {
+        let mut spaces = Spaces::new();
+        spaces.adopt(&[summary(1, "artm")]);
+        let mut roster = Roster::new();
+        roster.apply_all(&[started(1, 10, 10, "first"), started(2, 11, 11, "second")]);
+        roster.adopt_agents(&[
+            AgentSummary { worktree: Some(worktree(1)), ..agent(10, 1, None) },
+            AgentSummary { worktree: Some(worktree(2)), ..agent(11, 1, None) },
+        ]);
+        roster.adopt_worktrees(&[
+            inventory(1, "/src/wt/a", Some("artm/a")),
+            inventory(2, "/src/wt/b", Some("artm/b")),
+        ]);
+
+        let tree = AgentTree::new();
+        let rows = tree.rows(&view(&spaces, &roster, &[]), 44, 20);
+        let text: Vec<&str> = rows.iter().map(|r| r.text.as_str()).collect();
+
+        // Row 0 is the project; 1 and 2 are the first child; 3 and 4 the last.
+        assert!(text[1].starts_with(&format!(" {TRUNK_MID}")), "{:?}", text[1]);
+        assert!(
+            text[2].starts_with(&format!(" {TRUNK_ON}")),
+            "a continuation under a child with more below it carries a bare trunk: {:?}",
+            text[2]
+        );
+        assert!(text[3].starts_with(&format!(" {TRUNK_END}")), "the last child: {:?}", text[3]);
+        assert!(
+            text[4].starts_with(&format!(" {TRUNK_OFF}")),
+            "and nothing is below it for the trunk to reach: {:?}",
+            text[4]
+        );
+        // The branch on a continuation line starts in the same column as the
+        // name on the line above it.
+        // Char positions, not byte offsets: a trunk is three bytes wide and
+        // one column wide, and the two are the whole question here.
+        let column = |line: &str, needle: &str| {
+            let at = line.find(needle).expect("the token");
+            line[..at].chars().count()
+        };
+        let name_at = column(text[1], "first");
+        let branch_at = column(text[2], "artm/a");
+        assert_eq!(name_at, branch_at, "the second line is indented under the name");
+    }
+
+    /// A shell's `▫` lands in the same column as an agent's dot. A sidebar
+    /// whose first column jumped about between row kinds would undo the whole
+    /// point of putting the state in it.
+    #[test]
+    fn every_row_kind_puts_its_glyph_in_the_same_column() {
+        let mut spaces = Spaces::new();
+        spaces.adopt(&[summary(1, "artm")]);
+        spaces.set_current(session(1));
+        let mut roster = Roster::new();
+        roster.apply_all(&[started(1, 10, 10, "build")]);
+        roster.adopt_agents(&[agent(10, 1, None)]);
+        let panes = vec![PaneSummary {
+            id: pane(1),
+            window: artm_core::WindowId::from_parts(0, 1),
+            title: "zsh".to_owned(),
+            size: artm_core::Size::new(80, 24),
+            rect: artm_core::Rect::new(0, 0, 80, 24),
+            run: None,
+            state: None,
+            exited: None,
+        }];
+        let tree = AgentTree::new();
+        let rows = tree.rows(&view(&spaces, &roster, &panes), 40, 20);
+
+        let col = |node: Node, needle: char| {
+            rows.iter()
+                .find(|r| r.node == node && !r.continuation)
+                .and_then(|r| r.text.chars().position(|c| c == needle))
+                .unwrap_or_else(|| panic!("{node:?} has no {needle:?}: {rows:?}"))
+        };
+        assert_eq!(
+            col(Node::Agent(run(10)), RowStatus::Starting.glyph()),
+            col(Node::Terminal(pane(1)), SHELL),
+        );
+    }
+
+    /// A project's second line is where the project *is*: the label is only
+    /// the last component, and the rest of the path is the one thing on the
+    /// row that cannot be guessed from anything else on the screen. A project
+    /// whose path has not arrived keeps a single line.
+    #[test]
+    fn a_project_names_its_folder_on_a_second_line_once_the_path_has_arrived() {
+        let mut spaces = Spaces::new();
+        spaces.adopt(&[summary(1, "whatever")]);
+        let roster = Roster::new();
+        let tree = AgentTree::new();
+
+        let rows = tree.rows(&view(&spaces, &roster, &[]), 40, 20);
+        assert_eq!(rows.len(), 1, "no path, one line: {rows:?}");
+
+        spaces.adopt_paths(&[artm_proto::SessionPath {
+            session: session(1),
+            cwd: "/home/fey/src/artm".to_owned(),
+        }]);
+        let rows = tree.rows(&view(&spaces, &roster, &[]), 40, 20);
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        // The attached marker rides the name, because it says *this* is the
+        // project you are in and a marker that drifted to the right edge would
+        // be saying it about the row instead.
+        assert_eq!(rows[0].text.trim(), format!("artm {HERE}"), "{:?}", rows[0].text);
+        assert!(rows[1].continuation);
+        assert!(rows[1].text.contains("src/artm"), "{:?}", rows[1].text);
+    }
+
+    /// `~` rather than the whole path, because every project under one
+    /// checkout root shares the prefix and the prefix is never the answer.
+    #[test]
+    fn a_path_under_the_home_directory_is_shortened_to_a_tilde() {
+        assert_eq!(tildify("/home/fey/src/artm", Some("/home/fey")), "~/src/artm");
+        assert_eq!(tildify("/home/fey", Some("/home/fey")), "~");
+        assert_eq!(tildify("/srv/artm", Some("/home/fey")), "/srv/artm");
+        assert_eq!(tildify("/home/feynman/x", Some("/home/fey")), "/home/feynman/x");
+        assert_eq!(tildify("/srv/artm", None), "/srv/artm");
+        assert_eq!(tildify("/srv/artm", Some("")), "/srv/artm");
+    }
+
+    /// An agent that finished while you were looking somewhere else must not
+    /// read like one you read ten minutes ago — and must stop standing out the
+    /// moment the cursor rests on it.
+    #[test]
+    fn an_unread_finish_draws_its_own_glyph_until_the_cursor_reaches_it() {
+        let mut spaces = Spaces::new();
+        spaces.adopt(&[summary(1, "artm")]);
+        let mut roster = Roster::new();
+        roster.apply_all(&[
+            started(1, 10, 10, "done"),
+            changed(2, 10, TaskState::Finished, Confidence::Certain),
+        ]);
+        roster.adopt_agents(&[agent(10, 1, None)]);
+        let tree = AgentTree::new();
+
+        let line = |roster: &Roster| {
+            tree.rows(&view(&spaces, roster, &[]), 40, 20)
+                .into_iter()
+                .find(|r| r.node == Node::Agent(run(10)))
+                .expect("the row")
+                .text
+        };
+        assert!(line(&roster).contains(RowStatus::Unseen.glyph()), "{:?}", line(&roster));
+        roster.mark_seen(run(10));
+        let read = line(&roster);
+        assert!(read.contains(RowStatus::Finished.glyph()), "{read:?}");
+        assert!(!read.contains(RowStatus::Unseen.glyph()), "{read:?}");
+    }
+
+    /// The whole sidebar at one width, asserted against the sketch in the
+    /// SPEC. A golden row, and the thing it is really guarding is that the
+    /// sketch and the code cannot drift: every other test here asserts one
+    /// property, and a reader deciding whether this feature works reads the
+    /// picture.
+    #[test]
+    fn the_sidebar_draws_what_the_spec_sketches() {
+        let mut spaces = Spaces::new();
+        spaces.adopt(&[summary(1, "artm"), summary(2, "koki")]);
+        spaces.adopt_paths(&[
+            artm_proto::SessionPath { session: session(1), cwd: "/home/u/src/artm".to_owned() },
+            artm_proto::SessionPath { session: session(2), cwd: "/home/u/src/koki".to_owned() },
+        ]);
+        spaces.set_current(session(1));
+
+        let mut roster = Roster::new();
+        roster.apply_all(&[
+            started(1, 10, 10, "review-docs"),
+            changed(2, 10, TaskState::AwaitingInput, Confidence::Certain),
+            started(3, 11, 11, "fix-tests"),
+            changed(4, 11, TaskState::Working, Confidence::Certain),
+            started(5, 12, 12, "write-specs"),
+            changed(6, 12, TaskState::Finished, Confidence::Certain),
+        ]);
+        roster.adopt_agents(&[
+            AgentSummary { worktree: Some(worktree(1)), ..agent(10, 1, Some("artm-agent")) },
+            AgentSummary { worktree: Some(worktree(2)), ..agent(11, 1, Some("claude")) },
+            AgentSummary { worktree: Some(worktree(3)), ..agent(12, 1, Some("claude")) },
+        ]);
+        roster.adopt_worktrees(&[
+            inventory(1, "/src/wt/docs", Some("artm/docs")),
+            inventory(2, "/src/wt/fix", Some("artm/fix-1")),
+            inventory(3, "/src/wt/specs", Some("artm/specs")),
+        ]);
+        roster.adopt_changes(&[seen(2, 4, 0), seen(3, 10, 2)]);
+        let panes = vec![PaneSummary {
+            id: pane(1),
+            window: artm_core::WindowId::from_parts(0, 1),
+            title: "shell".to_owned(),
+            size: artm_core::Size::new(80, 24),
+            rect: artm_core::Rect::new(0, 0, 80, 24),
+            run: None,
+            state: None,
+            exited: None,
+        }];
+
+        let tree = AgentTree::new();
+        let lines = tree.render(&view(&spaces, &roster, &panes), 34, 20);
+        assert_eq!(lines.join("\n"), SKETCH, "\n{}", lines.join("\n"));
+    }
+
+    /// The sketch in [artm's SPEC](../SPEC.md#what-a-sidebar-row-says), to
+    /// the column.
+    ///
+    /// The path is not shortened to a `~` here because `$HOME` is the
+    /// environment's and a test may not have one; [`tildify`] has its own
+    /// test for that half.
+    const SKETCH: &str = concat!(
+        " ◐ artm ◀                      ±16\n",
+        "   /home/u/src/artm\n",
+        " ├─◐ !review-docs       artm-agent\n",
+        " │    artm/docs\n",
+        " ├─◆  write-specs           claude\n",
+        " │    artm/specs               ±12\n",
+        " ├─●  fix-tests             claude\n",
+        " │    artm/fix-1                ±4\n",
+        " └─▫  shell\n",
+        "   koki                         ▫1\n",
+        "   /home/u/src/koki",
+    );
 
     /// Two agents in one worktree share its changes. Adding the same count
     /// twice would make a project look busier the more agents are pointed at

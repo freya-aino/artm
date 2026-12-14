@@ -332,6 +332,26 @@ reader of both commit messages would know. Writing that mapping down — a table
 of minor to capability, asserted against the features that exist — is what it
 would take, and it has not been done.
 
+**Directories are a shared space too, and this is the one that bites hardest.**
+Four agents on 2026-12-14 were each corrupted by a sibling's artifacts, in three
+different ways: a `CARGO_TARGET_DIR` under the session scratchpad served another
+worktree's `artm-session` rlib, so a test binary failed on a `ClientMsg` variant
+that existed in **no** branch of this tree; a target dir on `/tmp` served a stale
+`.rmeta` and reported a type as "not found in the root" while per-crate builds
+passed; and one agent's `test-in-container.sh` log landed in a file another had
+just written, so a figure was read out of a file its writer never wrote. The
+rule is therefore wider than rule 12's target directory:
+
+> **Every path a parallel agent writes to is private to it** — the target
+> directory, the log directory, and anything in a session scratchpad. A figure
+> read out of a shared directory is a figure somebody else may have written.
+
+The practical form: a worktree's own `./target`, a per-agent `LOG_DIR`, and
+`mktemp -d` for anything else. **If a result is impossible — a symbol that does
+not exist, a test that cannot have run — suspect the directory before the
+code.** Three of the four agents reached for the code first, and it cost each of
+them a round of debugging that the environment, not the tree, had caused.
+
 **The numbers in documents are the other shared space**, and the answer there is
 the opposite one: do not touch them at all. The test-count and module-count
 lines live in `README.md`, `SPEC.md`, this file and every crate's README, and

@@ -1224,6 +1224,76 @@ one's history. Keeping artm's one grid per pane and refusing is cheaper than a
 second grid per pane, and the refusal names which program's history it would
 have been.
 
+### ADR-0042 — the screen is framed, and the frame is the boundary
+
+**Status: accepted** (2026-12-14). Spans two crates — the geometry is
+[artm](crates/artm/SPEC.md#the-panes)'s and the glyphs are
+[artm-term](crates/artm-term/SPEC.md#the-frame-is-chrome-and-it-is-composed-rather-than-patched)'s
+— which is why it is here.
+
+**The problem.** Each pane gave up its last column to a vertical rule and its
+first row to a title. Between them those two did one job — a line that fills a
+pane no longer runs into the first character of the pane beside it — and did it
+twice, in two places, in two modules, with neither able to say which pane had
+focus. The rule was a column of `│` patched over the composed frame by
+`paint.rs`; the title was a bold line fed to the pane's own emulator by
+`render_text`. Meanwhile `Chrome::borders` had existed since the compositor was
+written, drew a box with corners, and **no caller had ever passed it a rect**.
+
+**Decision 1: one frame per pane, and the frame is where the boundary lives.**
+The rule and the per-pane title row are deleted. Each pane is outlined, the
+outline carries the pane's name on its top edge, and its *weight* says whether
+the pane has focus. One mechanism in place of two, and the pane gets its first
+row of content back.
+
+The first draft of this ADR said focus was "two colours and nothing else … not a
+doubled line", and that was wrong for the reason the rest of this tree states
+everywhere: a distinction a reader must not miss is a glyph, because a user in a
+light terminal cannot see the colour. Weight carries it and colour reinforces it.
+The record of that correction, and the rule that a junction between a heavy frame
+and a light one is drawn **heavy**, are in
+[artm-term's SPEC](crates/artm-term/SPEC.md#the-frame-is-chrome-and-it-is-composed-rather-than-patched);
+[herdr-review.md §2](herdr-review.md#2-the-correction-this-review-forces-on-artms-own-specs)
+is where it was caught.
+
+**Decision 2: a connectivity map, not a glyph per case.** Each border cell
+records which of up, down, left and right the line continues in; records from
+every frame are OR-ed together; the glyph is chosen from the four booleans at
+the end. Adjacent frames therefore share a column rather than standing `┐┌`
+beside each other, and three panes meeting a divider come out as a tee because
+`up | down | right` *is* a tee — not because anything counted the panes. The
+alternative, a table of named junction cases, is what the review of `herdr`
+found there: twelve arms, twenty-odd entries, and a bug in every entry nobody
+had drawn yet.
+
+**Decision 3: `view_size` is the content, and the content is inside the frame.**
+The client sends the daemon **one** size per attachment and the daemon applies
+it to the whole session, so this number decides where a child's output wraps. It
+is the inside of the frame. A pane that reported its framed size would have
+every program in it wrapping one column before the user can see, which is the
+failure mode the rule column already had and which a frame makes two columns
+wide.
+
+**What it costs: `MIN_COLS` × `MIN_ROWS` goes from 60 × 8 to 62 × 10.** The
+arithmetic is per pane and deliberately ignores the shared column: a frame costs
+each of the two panes two columns, which is four, and the two rules give two of
+them back — 60 + 4 − 2 = 62. The rows are simpler, because the panes are side by
+side and pay for the top and bottom edges once: 8 + 2 = 10. Counting the shared
+divider would give 61, and the extra column is slack in the safe direction. The
+layout refuses below that in the sentence it already used, which names both the
+minimum and the terminal's actual size.
+
+Two further costs, both accepted:
+
+- **A rect too small to be framed is drawn without a frame**, not with half of
+  one, and keeps its whole rect as content. A lone `│` in a one-column pane
+  reads as a divider between panes that are not there.
+- **A title is clipped to `width - 4` and dropped below five columns.** Padded
+  as `" {} "` so the line never touches the text, and clipped to its budget
+  *before* it is drawn, so the corner is never what stops it. A frame with one
+  end missing reads as a broken pane; a shortened name reads as a shortened
+  name.
+
 ### Does ADR-0012 still hold?
 
 **Yes, and its reasoning now covers more ground than when it was written.**
@@ -1266,79 +1336,6 @@ has grown is the set of things artm learns from a descriptor rather than from a
 handler or from the screen. The ADR's text in
 [artm-pty's spec](crates/artm-pty/SPEC.md#exit-is-an-fd-not-a-signal) is accurate
 as written; extending it to say so explicitly is the pty pass's job.
-
-### ADR-0042 — the screen is framed, and the frame is the boundary
-
-**Status: proposed** (2026-12-14). Supersedes the single-column pane rule
-specified in [artm's SPEC](crates/artm/SPEC.md#the-panes) requirement 7.
-
-**The problem.** A pane currently gives up its **last column** to a vertical
-rule, and that is all the chrome there is. Three things follow from it, and two
-of them are faults:
-
-1. A pane has no top and no bottom edge, so where one ends and the next begins
-   is inferred from the content rather than seen.
-2. **A selection made with the host terminal's own mouse crosses panes**, and
-   nothing on the screen says it should not. The terminal is selecting a
-   rectangle of *its* screen; artm's panes are not in that rectangle's
-   vocabulary. A user who drags across the view gets the sidebar's text spliced
-   into every line, and the screen gave them no reason to expect otherwise.
-3. Each pane's title is written into the pane's own first row, which costs a
-   row of content and makes the title scroll-adjacent to the content it names.
-
-**Decision.** Panes are drawn **outlined**: a box per pane, its title in the top
-edge, the **focused pane's frame in the heavy box-drawing set and every other in
-the light set**, colour reinforcing the weight rather than carrying it alone.
-`Compositor::draw_border` has existed in artm-term since the compositor was
-written and `Chrome::borders` has never been given a rect by any caller — this
-ADR is mostly the decision to use what is already built and tested, plus what
-the client has to give up to pay for it.
-
-**What it costs, exactly.** Two columns and two rows per pane, against one
-column per pane today:
-
-| | now | framed | delta |
-|---|---|---|---|
-| columns of chrome | 2 (one rule per pane) | 4 (two edges per pane) | +2 |
-| rows of chrome | 0 | 2 (one band of panes) | +2 |
-| `MIN_COLS` × `MIN_ROWS` | 60 × 8 | **62 × 10** | derived, not chosen |
-
-The minimum is *derived* from the frame rather than picked, and the layout
-refuses below it with the sentence it already uses, because a frame that is
-sometimes there is worse than one that always is.
-
-**The consequences that are not arithmetic:**
-
-- **The daemon is told the content size, never the framed size.** A pane's
-  child must wrap at the column the user can see, which is the inside of the
-  frame. `Workbench::view_size` already exists for exactly this distinction and
-  it now subtracts the frame.
-- **The title moves into the top edge** and is clipped before the frame is: a
-  frame with a hole in it reads as a rendering bug, a truncated title reads as a
-  long title.
-- **The frame is drawn by the compositor, not patched over the panes.** It is
-  part of the frame rather than decoration on top of it, which is the rule
-  `Workbench::rules` already follows and the reason a selection highlight
-  cannot restyle a neighbour's edge.
-- **A frame is not a second focus indicator.** The pane titles say which pane
-  has focus today; with a frame that marks focus, the title's own emphasis goes,
-  because two indicators that can disagree will.
-- **Focus is a glyph before it is a colour.** This ADR first said focus was
-  "two colours and nothing else … not a doubled line", which contradicts the
-  rule ADR-0043 and `artm-agent`'s SPEC both state: a distinction a reader must
-  not miss is a different glyph, because a user in a light terminal cannot see
-  the colour. Heavy against light box-drawing costs nothing — the connectivity
-  map that joins the corners picks from whichever set the pane's focus selects —
-  and the reference implementation's own scrollbar does exactly this (`▐`
-  against `▕`) while its borders do not. See
-  [herdr-review.md](herdr-review.md#2-the-correction-this-review-forces-on-artms-own-specs).
-
-**What it does not fix**, and this is the honest half of fault 2: a host
-terminal selecting its own screen still selects a rectangle, and no renderer
-artm could write changes that. The frame makes the boundary visible and
-therefore makes the behaviour explicable; `ui.mouse = "artm"`, where the
-selection is artm's and is clipped to one pane, is what makes it *right*. See
-[ADR-0044](#adr-0044--a-selection-belongs-to-artm-or-to-the-terminal-and-the-frame-says-which).
 
 ### ADR-0043 — a sidebar row is a dot, a name, and where the work is
 

@@ -91,6 +91,23 @@ render slot ("so slow clients cannot build lag"); and an ordered lane for
 graphics that demotes a pending render to keep order. Their 64 MB control budget
 is too generous — pick single-digit MB.
 
+**Implemented** — *Coalesce a slow client instead of resyncing it*. `artmd` now
+keeps a per-client baseline per pane in `frames.rs` and advances it only when a
+frame has been accepted into a lane, so a client that could not be handed one is
+coalesced into rather than resynced; the log line *"a client is behind;
+resyncing with snapshots instead of queueing deltas"* is gone. Two differences
+from herdr. artm merges **ops** rather than re-diffing against a per-client
+grid, which is sound because `Grid::apply` is a fold — and is therefore bounded
+at 256 KiB, past which the pane owes a *repaint*, every row of the viewport as a
+delta from that client's own baseline, so a client's lag costs a screen and not
+a stream. And artm needed two lanes rather than four: the reliable lane **is**
+the ordered lane, because there is no graphics channel, and a pending frame is
+demoted into it rather than overtaken. The reliable budget is **2 MiB**,
+disconnecting on overflow, for the reason the review gives. `artm-proto`'s rule
+was not deleted but **scoped**: drop-and-resync is what a `FrameWriter` — a byte
+queue with no state behind it — can do, and was never the daemon's policy; both
+SPECs now say so in those words.
+
 ### 3.2 Three rules for `artm agent report`
 
 artm already distinguishes observed from `--derived`. herdr's reporting path has

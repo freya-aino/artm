@@ -165,14 +165,23 @@ pub const MAX_SIDEBAR_COLS: u16 = 36;
 /// Below this the panes are too narrow to read and artm says so instead of
 /// drawing unusable columns. `Error::Unsupported` naming the width is a better
 /// answer than a screen the user has to guess at.
-pub const MIN_COLS: u16 = 60;
+///
+/// Sixty-two rather than the sixty it was, and the two columns are the frame's
+/// (ADR-0042). The arithmetic is per pane: a frame costs each of the two panes
+/// two columns, which is four, and the vertical rule each pane used to give up
+/// gives two of them back — sixty plus four minus two. The shared divider means
+/// the screen actually carries one column *more* content than that at the
+/// minimum, which is the direction to be wrong in.
+pub const MIN_COLS: u16 = 62;
 
 /// The shortest terminal the layout is honest at.
 ///
-/// Eight rather than the six it was before the sidebar became a tree. One row
-/// is the title, and a tree of projects *and* the agents under them wants more
-/// than the one remaining line a six-row terminal would leave it.
-pub const MIN_ROWS: u16 = 8;
+/// Ten rather than the eight it was: the frame's top and bottom edges are two
+/// rows, and the panes are side by side so they are paid for once. The title
+/// row each pane used to spend out of its own content is what comes back —
+/// which is why ten rows of this layout hold more than eight rows of the
+/// previous one did, rather than less.
+pub const MIN_ROWS: u16 = 10;
 
 /// The panes, their layout, and which one has focus.
 #[derive(Debug, Clone)]
@@ -425,37 +434,54 @@ impl Workbench {
         Cow::Owned(LayoutTree::Split { axis: *axis, children: capped })
     }
 
-    /// The part of a pane's rect its own content is drawn in.
+    /// The part of a pane's rect its own content is drawn in: **inside the
+    /// frame**.
     ///
-    /// Every pane gives up its **last column** to a vertical rule, so the
-    /// panes read as panes instead of as text that happens to stop. Before
-    /// this, a shell line long enough to fill its pane ran straight into the
-    /// first character of the pane beside it, and the only thing telling the
-    /// user where one ended was the content itself.
+    /// Each pane is outlined, and the outline is geometry rather than
+    /// decoration drawn over the panes: a frame painted on top of composed
+    /// content would bleed through on the next frame that did not redraw it,
+    /// and a pane that believed it owned the cells its own border is in would
+    /// wrap text under the line.
     ///
-    /// Taken from the pane rather than carved out of the layout on purpose.
-    /// The alternative is reserving divider columns before the split, which
-    /// means arithmetic alongside the layout algebra and a `rects` that no
-    /// longer tiles its area — exactly the property the algebra is here to
-    /// keep. A column off each pane is a rule that cannot overlap a neighbour
-    /// by construction, and it keeps the two mirrored panes equal: they are
-    /// equal rects, so they are equal content.
+    /// This replaced a single rule column down each pane's right-hand side.
+    /// The rule did the one job a frame also does — a shell line long enough
+    /// to fill its pane no longer runs into the first character of the pane
+    /// beside it — and nothing else: it could not say which pane had focus, it
+    /// could not carry a name, and the pane's first row of content had to be
+    /// spent on a title to make up for it. A frame does all three, and the
+    /// title row comes back.
     ///
-    /// The rightmost pane gives up a column too, which reads as the screen's
-    /// right-hand edge. It is not decoration for its own sake: without it the
-    /// agent pane would be one column wider than the shell, and the daemon
-    /// reflows both to one size.
+    /// Taken out of the pane rather than carved out of the layout before the
+    /// split, which would mean arithmetic alongside the layout algebra and a
+    /// `rects` that no longer tiles its area — exactly the property the algebra
+    /// is here to keep.
     pub fn content_rect(&self, screen: Size, role: PaneRole) -> artm_core::Result<Rect> {
         Ok(Self::content_of(self.rect_of(screen, role)?))
     }
 
-    /// The content part of a pane rect: everything but the rule column.
+    /// The rect a pane's frame is drawn on, given the pane's own rect.
+    ///
+    /// A pane with a neighbour to its left extends one column *into* it, so the
+    /// two frames share that column and their corners join instead of standing
+    /// `┐┌` beside each other with the user left to decide whether the gap
+    /// between them means anything. The panes themselves still tile exactly;
+    /// it is only the outlines that overlap, and they overlap on cells neither
+    /// pane's content is in.
     #[must_use]
-    pub const fn content_of(rect: Rect) -> Rect {
-        if rect.w == 0 {
+    pub const fn frame_of(rect: Rect) -> Rect {
+        if rect.x == 0 || rect.w == 0 {
             return rect;
         }
-        Rect::new(rect.x, rect.y, rect.w - 1, rect.h)
+        Rect::new(rect.x - 1, rect.y, rect.w + 1, rect.h)
+    }
+
+    /// The content part of a pane rect: the inside of its frame.
+    ///
+    /// A pane too small to be framed keeps all of its rect, because such a pane
+    /// is drawn without a frame rather than with half of one.
+    #[must_use]
+    pub const fn content_of(rect: Rect) -> Rect {
+        artm_term::Frame::content_of(Self::frame_of(rect))
     }
 
     /// Every pane and the rect its content occupies.
@@ -463,19 +489,14 @@ impl Workbench {
         Ok(self.rects(screen)?.into_iter().map(|(r, rect)| (r, Self::content_of(rect))).collect())
     }
 
-    /// The rule columns: one per pane, down its last column.
+    /// Every pane and the rect its frame is drawn on.
     ///
     /// Returned as rects rather than drawn here because this module owns the
-    /// geometry and [`crate::paint`] owns the cells. A zero-width pane
-    /// contributes nothing, which is the degenerate case a very narrow
-    /// terminal reaches before [`MIN_COLS`] refuses it.
-    pub fn rules(&self, screen: Size) -> artm_core::Result<Vec<Rect>> {
-        Ok(self
-            .rects(screen)?
-            .into_iter()
-            .filter(|&(_, rect)| rect.w > 1 && rect.h > 0)
-            .map(|(_, rect)| Rect::new(rect.x + rect.w - 1, rect.y, 1, rect.h))
-            .collect())
+    /// geometry and [`crate::paint`] owns the cells — and because the frames of
+    /// adjacent panes overlap, which is a fact about the layout and not about
+    /// the glyphs.
+    pub fn frames(&self, screen: Size) -> artm_core::Result<Vec<(PaneRole, Rect)>> {
+        Ok(self.rects(screen)?.into_iter().map(|(r, rect)| (r, Self::frame_of(rect))).collect())
     }
 
     /// One role's rect.
@@ -596,15 +617,30 @@ mod tests {
         }
     }
 
-    /// Every pane gets a title row and at least one row of content at the
-    /// smallest size artm agrees to draw.
+    /// Every pane keeps a readable amount of content *inside its frame* at the
+    /// smallest size artm agrees to draw. The title no longer comes out of this
+    /// budget — it rides the top edge — which is the row [`MIN_ROWS`] went up
+    /// by two to buy and gave one of back.
     #[test]
-    fn no_pane_is_left_with_only_its_title_at_the_minimum_size() {
+    fn no_pane_is_left_with_a_frame_and_nothing_in_it_at_the_minimum_size() {
         let screen = Size::new(MIN_COLS, MIN_ROWS);
         for (role, rect) in Workbench::new().content_rects(screen).unwrap() {
             assert!(rect.h >= 2, "{role:?} has {} content rows at the minimum size", rect.h);
             assert!(rect.w >= 10, "{role:?} is {} content columns wide", rect.w);
         }
+        // The frame's whole cost at the minimum, counted once: three columns
+        // (two panes, one shared divider) and two rows.
+        let content: usize = Workbench::new()
+            .content_rects(screen)
+            .unwrap()
+            .iter()
+            .map(|(_, r)| usize::from(r.w))
+            .sum();
+        assert_eq!(
+            content + 3,
+            usize::from(MIN_COLS),
+            "two frames sharing a column cost three columns, not four"
+        );
     }
 
     #[test]
@@ -625,10 +661,12 @@ mod tests {
         let err = Workbench::new().rects(Size::new(40, 20)).unwrap_err();
         let text = err.to_string();
         assert!(matches!(err, artm_core::Error::Unsupported(_)), "{err:?}");
-        assert!(text.contains("60x8"), "{text}");
+        assert!(text.contains("62x10"), "{text}");
         assert!(text.contains("40x20"), "the actual size must be named too: {text}");
 
-        assert!(Workbench::new().rects(Size::new(80, 7)).is_err(), "too few rows is also refused");
+        assert!(Workbench::new().rects(Size::new(61, 24)).is_err(), "one column short is refused");
+        assert!(Workbench::new().rects(Size::new(80, 9)).is_err(), "too few rows is also refused");
+        assert!(Workbench::new().rects(Size::new(MIN_COLS, MIN_ROWS)).is_ok(), "and 62x10 is not");
     }
 
     /// A quarter of a very wide terminal is seventy columns of short labels, so
@@ -706,37 +744,65 @@ mod tests {
     }
 
     /// The view's size is what the daemon is told, and it is the content size:
-    /// the rule column is not the view's to wrap text in.
+    /// the frame is not the view's to wrap text in. A child that wrapped at a
+    /// column inside the frame would wrap where the user cannot see it.
     #[test]
     fn the_size_sent_to_the_daemon_is_the_views_content_rect() {
         let w = Workbench::new();
+        let pane = at(&w, SCREEN, PaneRole::View);
         let rect = w.content_rect(SCREEN, PaneRole::View).unwrap();
         assert_eq!(w.view_size(SCREEN).unwrap(), Size::new(rect.w, rect.h));
-        assert_eq!(rect.w + 1, at(&w, SCREEN, PaneRole::View).w);
+        // The view shares its left-hand frame column with the sidebar, so the
+        // frame costs it one column on the left and one on the right.
+        assert_eq!(rect.w + 1, pane.w, "a shared column on the left, its own on the right");
+        assert_eq!(rect.h + 2, pane.h, "and a top and a bottom edge");
+        assert_eq!(rect.y, pane.y + 1, "the content starts below the top edge");
         assert!(
             w.view_size(SCREEN).unwrap().cols < SCREEN.cols,
             "the sidebar's columns are not the view's, and the daemon must be told"
         );
     }
 
-    /// The rules are what make the panes read as panes, and the one thing that
-    /// must never happen is a rule over a neighbour's content.
+    /// The frames are what make the panes read as panes, and the one thing that
+    /// must never happen is a frame over a neighbour's content. The panes still
+    /// tile; it is only their outlines that overlap, and they overlap on cells
+    /// no pane's content is in.
     #[test]
-    fn every_rule_sits_in_its_own_panes_last_column_and_touches_no_content() {
+    fn every_frame_surrounds_its_own_pane_and_touches_no_panes_content() {
         for cols in MIN_COLS..400u16 {
             let screen = Size::new(cols, 24);
             let w = Workbench::new();
-            let rules = w.rules(screen).unwrap();
-            assert_eq!(rules.len(), PaneRole::ALL.len(), "one rule per pane at {cols} columns");
-            for rule in &rules {
-                for (role, c) in &w.content_rects(screen).unwrap() {
-                    assert!(
-                        rule.x < c.x || rule.x >= c.x + c.w,
-                        "a rule at {} is inside {role:?}'s content {c:?} at {cols} columns",
-                        rule.x
-                    );
+            let frames = w.frames(screen).unwrap();
+            assert_eq!(frames.len(), PaneRole::ALL.len(), "one frame per pane at {cols} columns");
+            let contents = w.content_rects(screen).unwrap();
+            for (owner, f) in &frames {
+                let edge_cols = [f.x, f.x + f.w - 1];
+                let edge_rows = [f.y, f.y + f.h - 1];
+                for (role, c) in &contents {
+                    for col in edge_cols {
+                        assert!(
+                            col < c.x || col >= c.x + c.w,
+                            "{owner:?}'s frame column {col} is inside {role:?}'s content {c:?} \
+                             at {cols} columns"
+                        );
+                    }
+                    for row in edge_rows {
+                        assert!(
+                            row < c.y || row >= c.y + c.h,
+                            "{owner:?}'s frame row {row} is inside {role:?}'s content {c:?}"
+                        );
+                    }
                 }
             }
+            // One edge between the two panes, not two: the sidebar's frame ends
+            // on the column the view's frame starts on.
+            let tree = frames.iter().find(|(r, _)| *r == PaneRole::Tree).unwrap().1;
+            let view = frames.iter().find(|(r, _)| *r == PaneRole::View).unwrap().1;
+            assert_eq!(
+                tree.x + tree.w - 1,
+                view.x,
+                "the two frames must share one column at {cols} columns"
+            );
         }
     }
 

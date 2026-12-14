@@ -69,6 +69,52 @@ the client: `diff` swaps the front and back buffers, so `back_buffer()` after a
 one just drawn. `front_buffer()` now exists for that caller and the swap is
 pinned by a test.
 
+## Outlined panes, and the connectivity map that draws them
+
+`Chrome::borders` was declared with the compositor and never used: it took
+`(Rect, bool)`, drew a box with four corners, and no caller ever passed it a
+rect. It now takes a `Frame` — a rect, a `Weight`, and an optional title — and
+the client's pane boundaries come through it
+([ADR-0042](../../SPEC.md#adr-0042--the-screen-is-framed-and-the-frame-is-the-boundary)).
+
+What changed about the drawing is that there is no longer a glyph per case.
+Each frame records which way its line continues out of each of its own border
+cells, the records from every frame are OR-ed together, and the glyph is chosen
+from the four booleans at the end. Two consequences, neither of them written
+anywhere as a rule:
+
+- **Adjacent frames share a column.** The sidebar's right-hand edge *is* the
+  view's left-hand edge, and the cells where that divider meets the top and
+  bottom edges collect arms from both frames, so they come out as tees.
+- **Three panes meeting a divider need no special case.** `up | down | right` is
+  what `├` means. The table is read, not consulted.
+
+The weight is the caller's word, not a `focused` flag: this crate is told how
+heavy to draw and never what focus means. Heavy is U+2501's set in bright 4,
+light is U+2500's in dim 8, and a junction between the two is heavy, because the
+alternative is a focused frame with a light notch in it. The one-armed stubs at
+U+2574 are in the table too — a real case, not a defensive one, for a frame
+drawn against the screen's own edge.
+
+```text
+┌ agents ──────────┳ view ━━━━━━━━━━━━━━━━━━┓
+│ ▸ work ◀         ┃ $ cargo test -p artm   ┃
+│   ▫ pane 0       ┃                        ┃
+└──────────────────┻━━━━━━━━━━━━━━━━━━━━━━━━┛
+```
+
+A title rides the top edge, padded as `" {} "`, clipped to `width - 4` before
+anything is drawn and dropped entirely below five columns; a rect too small to
+be framed is drawn without one and keeps all of itself as content.
+
+Two things came with it that are not about frames at all. **A resize no longer
+clears the screen** — it repaints every cell, which it was already going to do,
+and the erase it used to emit first was one frame of blank screen on a terminal
+being dragged by its corner. **`encode` is split from `commit`**, so a write
+that fails leaves the compositor still believing the previous frame is on the
+screen; a frame adopted and then not written is a screen permanently missing
+exactly those cells.
+
 ## What the tests pin down
 
 Input passthrough, which is the crate's central promise:
@@ -103,7 +149,18 @@ Rendering economy: `identical_styling_emits_one_sgr_sequence`,
 Compositing: `an_unchanged_frame_produces_no_ops_at_all`,
 `a_one_character_change_produces_a_tiny_patch`,
 `short_gaps_between_changes_are_bridged_rather_than_skipped`,
-`the_cursor_op_comes_last_so_it_is_not_moved_again`.
+`the_cursor_op_comes_last_so_it_is_not_moved_again`,
+`resizing_repaints_without_blanking_the_screen`,
+`encoding_a_frame_without_committing_it_leaves_the_baseline_alone`.
+
+The frames, which are assertions on the actual glyphs rather than on the fact
+that something was drawn: `two_frames_sharing_a_column_join_at_their_corners`,
+`three_panes_meeting_a_divider_come_out_as_a_tee_with_no_special_case`,
+`focus_changes_the_weight_of_the_line_and_not_only_its_colour`,
+`a_junction_between_a_focused_frame_and_an_unfocused_one_is_drawn_heavy`,
+`a_title_rides_the_top_edge_with_the_rule_held_off_it`,
+`a_title_is_clipped_to_four_columns_short_of_the_frame_and_dropped_below_five`,
+`a_rect_too_small_for_a_frame_is_drawn_without_one`.
 
 ## The killed test runs: what the source says
 

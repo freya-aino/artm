@@ -20,7 +20,7 @@ pub mod tty;
 
 pub use ansi::AnsiBackend;
 pub use clipboard::{Copied, osc52};
-pub use compositor::{Chrome, Compositor, Restyle, Screen};
+pub use compositor::{Chrome, Compositor, Frame, Restyle, Screen, Weight};
 pub use input::{InputDecoder, InputEvent, MouseEvent, Wheel, bracketed_paste, encode};
 pub use render::{NullBackend, RenderBackend, RenderOp, TermCaps};
 pub use tty::{RealTerminal, TtyGuard};

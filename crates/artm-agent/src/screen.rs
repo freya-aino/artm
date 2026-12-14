@@ -562,10 +562,20 @@ mod tests {
         ui.resize(bigger);
         backend.resize(bigger);
         let ops = ui.draw(&mut backend).expect("a frame");
+        // Every row, including the ones the smaller screen never had — and no
+        // `ClearScreen`, because an erase in front of a total repaint is one
+        // frame of blank screen and nothing else. See
+        // [`Compositor::resize`](artm_term::Compositor::resize).
         assert!(
-            ops.iter().any(|o| matches!(o, RenderOp::ClearScreen)),
-            "a resize must repaint: {ops:?}"
+            !ops.iter().any(|o| matches!(o, RenderOp::ClearScreen)),
+            "a resize repaints rather than blanking: {ops:?}"
         );
+        for row in 0..bigger.rows {
+            assert!(
+                ops.iter().any(|o| matches!(o, RenderOp::MoveTo(p) if p.row == row)),
+                "row {row} was not repainted"
+            );
+        }
     }
 
     /// Nothing is drawn wider than the terminal, at any width worth drawing in.

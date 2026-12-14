@@ -57,11 +57,28 @@ Requirements on the compositor:
   cells is where a cursor-move sequence stops being cheaper than overwriting.
   Longer gaps are skipped with a move.
 - The **cursor op comes last**, so nothing moves it again afterwards.
-- Resize and explicit invalidation force a full repaint. Invalidation is the
-  honest answer whenever artm cannot know what is on the screen.
+- Resize and explicit invalidation force a full repaint — every cell of every
+  row, blanks included, because what is on the screen is not known. They differ
+  in one op: **invalidation erases first and a resize does not.** A resize
+  repaints by definition, since the front buffer is a different shape and
+  nothing in it matches, and an erase in front of a total repaint buys exactly
+  one frame in which the screen is blank. On a terminal being dragged by its
+  corner, that frame is the flicker. Invalidation keeps the erase because it is
+  the answer to *somebody else* having written to this terminal, and only an
+  erase covers what artm does not believe it owns.
+- **Encoding a frame and committing it are separate.** `encode` produces the
+  ops and changes nothing; `commit` adopts the composed frame as what the
+  terminal is showing. `diff` is the two together for a caller whose write
+  cannot fail. A caller writing to something that can — a pipe, an ssh link —
+  calls them around the write, because a frame adopted and then not written
+  leaves the screen permanently missing exactly those cells: every later diff
+  compares against a screen that was never drawn and finds nothing to say about
+  them. `encode` is idempotent, so the remedy for a failed write is to not
+  commit.
 - A pane larger than its rect is clipped; writing outside the screen is ignored
   rather than panicking.
-- A degenerate border is skipped rather than drawn wrong.
+- A rect too small for a frame is drawn **without** one rather than with half of
+  one.
 
 ## A composed frame is writable and restylable, by rect
 
@@ -104,60 +121,70 @@ that should not need to know what a selection is.
 
 ## The frame is chrome, and it is composed rather than patched
 
-`Chrome::borders` and `Compositor::draw_border` have existed since this
-compositor was written and no caller has ever given them a rect. The client's
-move to outlined panes
-([ADR-0042](../../SPEC.md#adr-0042--the-screen-is-framed-and-the-frame-is-the-boundary))
-is that caller, and it puts requirements on this crate rather than on itself:
+`Chrome::borders` existed from the compositor's first commit, drew a box with
+four corners, and no caller ever passed it a rect: the client drew its pane
+boundaries by patching a column of `│` over the composed frame instead. It now
+carries the panes' outlines, and it has to, because **adjacent frames share a
+column**. Two neighbours patched one at a time would both write that column and
+the second would win; only a pass that can see every frame at once can join
+them.
 
-- **A border is composed with the panes, before the diff.** It is part of the
-  frame, not decoration over it, for the reason the client's rules already had:
-  chrome patched over composed content bleeds through on the next frame that
-  does not redraw it. `Chrome::borders` is therefore the way to ask for one, and
-  `patch` is not.
-- **Focus is a glyph set first and a colour second**: the focused rect is drawn
-  with the heavy box-drawing characters in bright (4), every other with the
-  light ones in dim (8). This requirement said "two colours and nothing else"
-  until the review on 2026-12-14, and that was wrong for the reason this
-  workspace states everywhere else: a distinction a reader must not miss is a
-  different glyph, because a user in a light terminal cannot see the colour. The
-  cost that argued for colour-only — a terminal that renders a heavy box badly
-  renders it badly everywhere — is real and is the lesser harm: a slightly ugly
-  frame still says which pane has focus, and an invisible one does not.
-- **The two sets are the caller's, not this crate's.** A border is asked for
-  with its weight, so a client that wants one weight everywhere says so, and
-  this crate never infers a visual meaning from a flag called `focused`.
-- **Adjacent frames share their edge.** Two panes side by side draw one column
-  between them, not two, and the corners where their edges meet join (`┬`, `┴`,
-  `├`, `┤`, `┼`) rather than overdrawing each other. The mechanism is a
-  **connectivity map**: each border cell records which of up/down/left/right the
-  line continues in, and the glyph is chosen from those four booleans at the end.
-  Three panes meeting a divider then come out right with no special case, and the
-  heavy/light focus sets are two lookups over one map rather than two drawing
-  paths. (The idea is the reference implementation's; the table is artm's own —
-  see [herdr-review.md](../../herdr-review.md#6-licence-register).) The caller passes rects; it
-  is this crate that knows what a cell already holds, so joining is **its**
-  job. A frame that looks like two walls with a corridor between them is
-  chrome spending columns to say nothing.
+The mechanism is a **connectivity map**, and it is the whole of why there are no
+junction cases:
 
-  A design worth naming because it chose the other way: herdr's `ui.pane_gaps`
-  defaults to `true` and "keeps split panes visually separated instead of
-  sharing divider borders". That is the right default for a screen of many
-  agent panes, where a shared edge makes two agents look like one pane split in
-  half. artm's client draws two panes — a sidebar and a view — so sharing the
-  edge costs nothing in legibility and buys a column that the view's content
-  gets instead.
-- **A title rides the top edge**, given with the rect, clipped to what the edge
-  can hold minus its corners, and drawn in the frame's own colour. A frame with
-  a gap in it reads as a rendering fault; a truncated title reads as a long
-  title.
-- **A rect too small for a frame is drawn without one** rather than drawn
-  wrong: under two columns or two rows there is nothing but corners, and the
-  existing early return stays.
+1. Each frame records, for every cell of its own outline, which of up, down,
+   left and right its line continues in. A horizontal run continues sideways
+   towards the next cell of the same edge and turns at the corners, so nothing
+   draws a corner — a corner is the cell that is on two edges.
+2. The records from every frame are OR-ed together. The column two side-by-side
+   panes share collects arms from both.
+3. **The glyph is chosen from the four booleans at the end.** Three panes
+   meeting a divider come out as `├` because `up | down | right` is what `├`
+   means, not because anything here noticed that there were three panes.
 
-> **Normative.** A border is **never drawn over a cell a pane composed**, and a
-> pane is never composed over a border. The caller's content rect excludes the
-> frame; this crate does not clip it there as a courtesy.
+> **Normative.** The glyph table is one map read twice: each arm pattern names
+> its light glyph and its heavy one, and the weight picks a side. Two tables
+> would be two places to get U+2534 wrong.
+
+> **Normative.** This crate is given a **weight**, never a flag called
+> `focused`. The caller knows what focus means on its own screen; this crate
+> knows what a heavy line looks like. Colour reinforces the weight — bright 4
+> heavy, dim 8 light — rather than carrying the distinction alone, so a frame
+> still reads as focused where the palette has been recoloured. A junction
+> between a heavy frame and a light one is drawn heavy: the alternative is a
+> focused frame with a light notch in the middle of its own edge, which reads as
+> a rendering fault rather than as a boundary.
+
+A frame may carry a **title**, which rides its top edge: padded as `" {} "` so
+the line never touches the text, budgeted at `width - 4` columns, dropped
+entirely below five, and drawn in the frame's own colour because a title is part
+of the frame. The budget is applied **before anything is drawn**, so the clip is
+a decision about the title rather than a corner the title happened to survive —
+a frame with one end missing reads as a broken pane, and a shortened name reads
+as a shortened name.
+
+A frame whose rect cannot hold an outline contributes nothing at all, and such a
+rect keeps all of itself as content. `Frame::content_of` is that arithmetic in
+one place, so a caller cannot disagree with the compositor about which cells are
+the inside.
+
+This requirement said **"focus is two colours and nothing else"** until
+2026-12-14, and that was wrong for the reason this workspace states everywhere
+else: a distinction a reader must not miss is a different glyph, because a user
+in a light terminal cannot see the colour. The argument that was made for
+colour-only — a terminal that renders a heavy box badly renders it badly on
+every pane — is true, and is the lesser harm: a slightly ugly frame still says
+which pane has focus, and an invisible one does not.
+
+The connectivity map is the reference implementation's idea; **the glyph table
+is artm's own**, derived from the Unicode box-drawing block rather than
+transcribed, for the reason
+[herdr-review.md's licence register](../../herdr-review.md#6-licence-register)
+gives. That review also records the design that chose the other way: herdr's
+`ui.pane_gaps` defaults to keeping split panes visually separated instead of
+sharing a divider, which is right for a screen of many agent panes — a shared
+edge makes two agents look like one pane split in half — and wrong for a screen
+of two, where sharing costs nothing in legibility and buys the view a column.
 
 ## The clipboard is an OSC 52, and nothing comes back
 

@@ -266,6 +266,38 @@ harness picker the obvious next user of the list.
 crate: `SpawnHarness` names a session and the daemon allocates the pane, so
 there is no way to start a harness in a pane that already exists.
 
+## The panes are framed
+
+Each pane is outlined, the outline carries the pane's name on its top edge, and
+its weight says which pane has focus — heavy for the focused one, light for the
+other
+([ADR-0042](../../SPEC.md#adr-0042--the-screen-is-framed-and-the-frame-is-the-boundary)).
+
+```text
+┌ agents ──────────┳ view ━━━━━━━━━━━━━━━━━━┓
+│ ▸ work ◀         ┃ $ cargo test -p artm   ┃
+│   ▫ pane 0       ┃                        ┃
+└──────────────────┻━━━━━━━━━━━━━━━━━━━━━━━━┛
+ NORMAL  waiting on you
+```
+
+This replaced a vertical rule down each pane's last column plus a title written
+into each pane's first line. The two of them did one job between them — a line
+that fills a pane cannot run into the pane beside it — and could not say which
+pane had focus. What is worth knowing about the replacement:
+
+- **`Workbench::frames` is geometry and `paint` only turns it into cells.** The
+  frames go to the compositor as `Chrome::borders`, all of them at once,
+  because the sidebar's right-hand edge *is* the view's left-hand edge: two
+  neighbours patched one at a time would both write that column.
+- **`content_rect` is the inside of the frame, and `view_size` is the content.**
+  That number is the one the daemon is sent, and it is what every child in the
+  pane wraps its lines at.
+- **The panes got their first row back**, so the sidebar draws one more line of
+  tree than it used to.
+- **The minimum terminal is now 62 × 10**, up from 60 × 8, and the layout
+  refuses below it naming both that and the size you have.
+
 The seam that would simplify this crate **now exists and is only half used**:
 `Compositor::patch` writes a caller's own cells into a rect and
 `Compositor::restyle` changes the styling of a region, both applied between

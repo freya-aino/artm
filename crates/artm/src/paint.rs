@@ -51,7 +51,7 @@
 use artm_core::{PaneId, Pos, Rect, Result, Size};
 use artm_grid::{Cell, CursorShape, Grid};
 use artm_term::compositor::Chrome;
-use artm_term::{Compositor, RenderBackend, RenderOp, TermCaps};
+use artm_term::{Compositor, Frame, RenderBackend, RenderOp, TermCaps, Weight};
 
 use crate::help::Panel;
 use crate::mirror::Mirror;
@@ -95,21 +95,6 @@ pub struct Painter {
 /// The style the status overlay uses.
 fn plain() -> Cell {
     Cell::BLANK
-}
-
-impl Painter {
-    /// One cell of a pane rule.
-    ///
-    /// Dim rather than coloured, and the same whichever pane has focus. A rule
-    /// that brightened with focus would be a second focus indicator competing
-    /// with the pane titles, and it would redraw two full columns on every
-    /// focus change for no information the titles do not already carry.
-    fn rule_cell() -> Cell {
-        let mut cell = Cell::BLANK;
-        cell.text = artm_grid::CellText::from_char('\u{2502}');
-        cell.fg = artm_grid::Color::indexed(8);
-        cell
-    }
 }
 
 /// Strip anything that could steer the local emulator.
@@ -203,11 +188,10 @@ impl Painter {
         highlight: &[(PaneRole, Rect)],
     ) -> Result<Vec<RenderOp>> {
         let (_, status_row) = Workbench::split_status(self.size)?;
-        // Content rects, not pane rects: the last column of every pane is the
-        // rule drawn below, and a pane composed into it would be overwritten
-        // one frame and bleed through the next.
+        // Content rects, not pane rects: the outside of every pane is its
+        // frame, and a pane composed into those cells would be overwritten one
+        // frame and bleed through the next.
         let rects = bench.content_rects(self.size)?;
-        let rules = bench.rules(self.size)?;
 
         // Every locally composed pane is rendered into its own grid first, so
         // that `compose` can treat every pane alike.
@@ -217,7 +201,7 @@ impl Painter {
                 Some((_, PaneContent::Waiting(why))) => vec![format!("… {why}")],
                 _ => continue,
             };
-            self.render_text(*role, *rect, bench.focus() == *role, &lines);
+            self.render_text(*role, *rect, &lines);
         }
 
         let mut grids: Vec<(Rect, &Grid)> = Vec::new();
@@ -237,16 +221,20 @@ impl Painter {
         if !status.is_empty() {
             chrome.overlays.push((status_row, sanitize(status), plain()));
         }
-        self.compositor.compose(&grids, &chrome);
-
-        // The rules, after the panes and before the restyle, because they are
-        // part of the frame rather than decoration over it: a selection
-        // dragged to a pane's edge must not highlight the rule beside it, and
-        // `clip_into` keeps it out by working in content coordinates.
-        for rule in &rules {
-            let cells = vec![Self::rule_cell(); usize::from(rule.w) * usize::from(rule.h)];
-            self.compositor.patch(*rule, &cells);
+        // The frames go in as chrome rather than being patched over the panes
+        // afterwards, which is what lets the compositor see all of them at once
+        // and join the column two adjacent panes share. Patching them one at a
+        // time would be two half-drawn dividers in the same column, and
+        // whichever went second would win.
+        //
+        // The weight is this module's decision and the glyphs are the
+        // compositor's: focus is the heavy set because focus is where typing
+        // goes, and artm-term is not told what `focused` means.
+        for (role, rect) in bench.frames(self.size)? {
+            let weight = if bench.focus() == role { Weight::Heavy } else { Weight::Light };
+            chrome.borders.push(Frame::new(rect, weight).titled(role.title()));
         }
+        self.compositor.compose(&grids, &chrome);
 
         // After the panes and before the diff, which is the contract
         // `Compositor::restyle` states: `compose` cleared the buffer these are
@@ -291,13 +279,20 @@ impl Painter {
             self.compositor.set_cursor(at, shape, visible && self.panel.is_none());
         }
 
-        let ops = self.compositor.diff();
+        // Encode, write, *then* commit. The compositor's baseline must not
+        // move until the bytes have landed: a frame adopted and then not
+        // written leaves a screen permanently missing exactly those cells,
+        // because the next diff compares against a screen that was never drawn
+        // and finds nothing to say about them. A write that fails returns here
+        // with the baseline intact, so the same frame is re-encoded next tick.
+        let ops = self.compositor.encode();
         if ops.is_empty() {
             return Ok(ops);
         }
         backend.begin_frame()?;
         backend.present(&ops)?;
         backend.end_frame()?;
+        self.compositor.commit();
         Ok(ops)
     }
 
@@ -347,7 +342,7 @@ impl Painter {
     /// pane: the compositor copies `rect.w.min(grid.cols)` columns, and if the
     /// grid were the screen's width the clip would be the screen's edge rather
     /// than the pane's.
-    fn render_text(&mut self, role: PaneRole, rect: Rect, focused: bool, lines: &[String]) {
+    fn render_text(&mut self, role: PaneRole, rect: Rect, lines: &[String]) {
         if rect.w == 0 || rect.h == 0 {
             return;
         }
@@ -362,11 +357,13 @@ impl Painter {
         }
         // Home, erase, then one absolutely positioned line at a time. No
         // newlines: a newline at the last row would scroll the pane.
+        //
+        // No title row: the pane's name rides its frame's top edge now, and the
+        // row it used to cost is content. A title drawn here as well would be
+        // the pane's name twice, three rows apart.
         let mut out = String::from("\x1b[H\x1b[2J");
-        let title = if focused { 4 } else { 8 };
-        out.push_str(&format!("\x1b[1;1H\x1b[1m\x1b[38;5;{title}m{}\x1b[0m", role.title()));
         for (i, line) in lines.iter().enumerate() {
-            let Ok(row) = u16::try_from(i + 2) else { break };
+            let Ok(row) = u16::try_from(i + 1) else { break };
             if row > rect.h {
                 break;
             }
@@ -411,7 +408,7 @@ pub fn compose_panes<'a>(
     screen: Size,
 ) -> Vec<(PaneRole, PaneContent<'a>)> {
     // Content rects: the lines are composed to the width they will be drawn
-    // at, which is the pane minus its rule column. Composing them to the pane
+    // at, which is the inside of the pane's frame. Composing them to the pane
     // width instead cost the last character of every line that filled one.
     let rects = bench.content_rects(screen).unwrap_or_default();
     let size_of = |role: PaneRole| {
@@ -424,7 +421,10 @@ pub fn compose_panes<'a>(
     vec![
         (
             PaneRole::Tree,
-            PaneContent::Lines(tree.render(view, sidebar.cols, sidebar.rows.saturating_sub(1))),
+            // The full height of the content rect: the row that used to go on
+            // the pane's own title is inside the frame's top edge now, so the
+            // tree gets it back.
+            PaneContent::Lines(tree.render(view, sidebar.cols, sidebar.rows)),
         ),
         (
             PaneRole::View,
@@ -604,7 +604,7 @@ mod tests {
         assert_eq!(backend.frames, 2);
 
         // And the text is where the shell pane is.
-        let shell_rect = bench.rect_of(SCREEN, PaneRole::View).unwrap();
+        let shell_rect = bench.content_rect(SCREEN, PaneRole::View).unwrap();
         let row = pane_row(&painter, shell_rect, 0);
         assert!(
             row.starts_with("$ cargo test"),
@@ -663,12 +663,14 @@ mod tests {
         let mut painter = Painter::new(SCREEN, caps());
         let mut backend = NullBackend::with_caps(SCREEN, caps());
         painter.paint(&mut backend, &bench, &panes, "", None, &[]).unwrap();
-        let shell_rect = bench.rect_of(SCREEN, PaneRole::View).unwrap();
+        let shell_rect = bench.content_rect(SCREEN, PaneRole::View).unwrap();
         assert!(
             (0..shell_rect.h).all(|r| !painter.row_text(r).contains("old contents")),
             "the old contents must not be anywhere on screen"
         );
-        let drawn = pane_row(&painter, shell_rect, 1);
+        // The placeholder is on the first row of the content, which is the row
+        // the pane's own title used to take.
+        let drawn = pane_row(&painter, shell_rect, 0);
         assert!(drawn.contains("resync"), "{drawn:?}");
     }
 
@@ -802,8 +804,17 @@ mod tests {
         let panes = compose_panes(&bench, &empty, &AgentTree::new(), &view, SCREEN);
         painter.paint(&mut backend, &bench, &panes, "", None, &[]).unwrap();
 
-        assert_eq!(pane_row(&painter, rect, 0), "agents", "the pane names itself");
-        let rows: Vec<String> = (1..rect.h).map(|r| pane_row(&painter, rect, r)).collect();
+        // The pane names itself on its frame's top edge, which is the row above
+        // its content — so every row of the content is content.
+        let frame = bench.frames(SCREEN).unwrap();
+        let frame = frame.iter().find(|(r, _)| *r == PaneRole::Tree).unwrap().1;
+        assert!(
+            painter.row_text(frame.y).starts_with("\u{250c} agents "),
+            "the pane names itself on its frame: {:?}",
+            painter.row_text(frame.y)
+        );
+        let rows: Vec<String> = (0..rect.h).map(|r| pane_row(&painter, rect, r)).collect();
+        assert!(!rows[0].is_empty(), "and the row the title used to cost is content: {rows:?}");
         assert!(rows.iter().any(|l| l.contains("topic")), "the project: {rows:?}");
         assert!(
             rows.iter().any(|l| l.contains("review")),
@@ -834,7 +845,7 @@ mod tests {
             )
             .unwrap();
 
-        let shell_rect = bench.rect_of(SCREEN, PaneRole::View).unwrap();
+        let shell_rect = bench.content_rect(SCREEN, PaneRole::View).unwrap();
         let cursor = ops
             .iter()
             .rev()
@@ -852,7 +863,7 @@ mod tests {
     }
 
     #[test]
-    fn a_resize_invalidates_the_screen_so_the_next_frame_repaints() {
+    fn a_resize_repaints_every_row_rather_than_blanking_the_screen() {
         let bench = Workbench::new();
         let mut painter = Painter::new(SCREEN, caps());
         let mut backend = NullBackend::with_caps(SCREEN, caps());
@@ -867,8 +878,12 @@ mod tests {
         let panes = compose(&bench, &empty, Size::new(100, 30));
         let ops = painter.paint(&mut backend, &bench, &panes, "", None, &[]).unwrap();
         assert!(
-            ops.iter().any(|o| matches!(o, RenderOp::ClearScreen)),
-            "a resize must repaint rather than diff against a differently shaped screen"
+            !ops.iter().any(|o| matches!(o, RenderOp::ClearScreen)),
+            "clearing is the flicker: a resize repaints, it does not blank: {ops:?}"
+        );
+        assert!(
+            ops.iter().any(|o| matches!(o, RenderOp::MoveTo(Pos { row: 28, .. }))),
+            "but it must write every row, including ones the old screen never had: {ops:?}"
         );
     }
 
@@ -909,7 +924,7 @@ mod tests {
     fn a_grid_larger_than_its_pane_is_clipped_to_the_pane() {
         let mut bench = Workbench::new();
         bench.bind_view(pane(1));
-        let view_rect = bench.rect_of(SCREEN, PaneRole::View).unwrap();
+        let view_rect = bench.content_rect(SCREEN, PaneRole::View).unwrap();
         let oversized = Size::new(view_rect.w * 2, view_rect.h);
 
         let daemon = producer(oversized, &b"x".repeat(usize::from(oversized.cols)));
@@ -921,10 +936,10 @@ mod tests {
         let panes = compose(&bench, &mirror, SCREEN);
         painter.paint(&mut backend, &bench, &panes, "", None, &[]).unwrap();
 
-        let tree_rect = bench.rect_of(SCREEN, PaneRole::Tree).unwrap();
+        let tree_rect = bench.content_rect(SCREEN, PaneRole::Tree).unwrap();
         let sidebar = pane_row(&painter, tree_rect, 0);
         assert!(
-            sidebar.starts_with("agents"),
+            !sidebar.contains('x'),
             "the oversized grid reached backwards into the sidebar: {sidebar:?}"
         );
         let view = pane_row(&painter, view_rect, 0);
@@ -949,7 +964,7 @@ mod tests {
         mirror.apply_snapshot(pane(1), &shell.snapshot(Region::viewport(view_size))).unwrap();
         mirror.apply_snapshot(pane(2), &agent.snapshot(Region::viewport(view_size))).unwrap();
 
-        let rect = bench.rect_of(SCREEN, PaneRole::View).unwrap();
+        let rect = bench.content_rect(SCREEN, PaneRole::View).unwrap();
         let mut painter = Painter::new(SCREEN, caps());
         let mut backend = NullBackend::with_caps(SCREEN, caps());
         let panes = compose(&bench, &mirror, SCREEN);
@@ -1079,7 +1094,7 @@ mod tests {
             )
             .unwrap();
 
-        let rect = bench.rect_of(SCREEN, PaneRole::View).unwrap();
+        let rect = bench.content_rect(SCREEN, PaneRole::View).unwrap();
         let cell = painter.screen().get(rect.x, rect.y).expect("a cell inside the shell pane");
         assert_eq!(cell.text.as_char(), Some('c'), "the glyph must survive the highlight");
         assert!(
@@ -1123,9 +1138,11 @@ mod tests {
             )
             .unwrap();
 
-        let rect = bench.rect_of(SCREEN, PaneRole::View).unwrap();
-        assert!(rect.x > 0, "the shell pane does not start at column zero");
-        assert!(painter.screen().get(rect.x, 0).unwrap().attrs.contains(artm_grid::Attrs::REVERSE));
+        let rect = bench.content_rect(SCREEN, PaneRole::View).unwrap();
+        assert!(rect.x > 0 && rect.y > 0, "the view's content starts inside its frame");
+        assert!(
+            painter.screen().get(rect.x, rect.y).unwrap().attrs.contains(artm_grid::Attrs::REVERSE)
+        );
         assert!(
             !painter.screen().get(0, 0).unwrap().attrs.contains(artm_grid::Attrs::REVERSE),
             "the agents list is not where the shell's selection goes"
@@ -1306,8 +1323,14 @@ mod tests {
         );
         let below = painter.screen().get(panel.rect.x + hl.x, row + 1).expect("the row under it");
         assert!(!below.attrs.contains(artm_grid::Attrs::REVERSE), "and only that row: {below:?}");
+        // The panel's own right-hand edge, not the last character of the row:
+        // the row now ends in the view pane's frame, which is heavy when the
+        // view has focus and would answer for the box.
         assert_eq!(
-            painter.row_text(row).trim_end().chars().last(),
+            painter
+                .screen()
+                .get(panel.rect.x + panel.rect.w - 1, row)
+                .and_then(|c| c.text.as_char()),
             Some('\u{2502}'),
             "the box is still a box"
         );

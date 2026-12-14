@@ -4621,9 +4621,10 @@ mod tests {
                     .to_owned()
             })
             .collect();
-        assert_eq!(rows[0], "agents", "the pane names itself: {rows:?}");
-        assert!(rows[1].contains("work"), "the attached project leads: {rows:?}");
-        assert!(rows[1].contains('◀'), "and is marked as the one you are in: {rows:?}");
+        // The pane names itself on its frame's top edge now, so the first row
+        // of its content is the first row of the tree.
+        assert!(rows[0].contains("work"), "the attached project leads: {rows:?}");
+        assert!(rows[0].contains('◀'), "and is marked as the one you are in: {rows:?}");
         assert!(rows.iter().any(|r| r.contains("review")), "the other project too: {rows:?}");
     }
 
@@ -4661,9 +4662,11 @@ mod tests {
         );
         let _ = a.step(&mut driver, &mut backend).expect("a step must not fail");
         let rect = a.bench.content_rect(SCREEN, PaneRole::Tree).expect("fits");
+        // The first row of the content, which is the first row of the tree: the
+        // pane's name is on its frame now rather than on its first line.
         let row = a
             .painter()
-            .row_text(rect.y + 1)
+            .row_text(rect.y)
             .chars()
             .skip(usize::from(rect.x))
             .take(usize::from(rect.w))
@@ -5437,7 +5440,7 @@ mod tests {
         assert_eq!(a.marked_text().as_deref(), Some("cargo"));
         assert!(a.mouse_selection().is_none(), "the keyboard made this one");
 
-        let rect = a.bench.rect_of(SCREEN, PaneRole::View).expect("the layout fits");
+        let rect = a.bench.content_rect(SCREEN, PaneRole::View).expect("the layout fits");
         let click = sgr(0, rect.x + 6, rect.y, true);
         tap(&mut a, &mut backend, &[&click]);
         assert!(a.mouse_selection().is_some(), "the press is now the selection");
@@ -5662,7 +5665,7 @@ mod tests {
     fn dragging_in_the_shell_pane_highlights_the_text_and_copying_happens_on_release() {
         let g = grid_with("cargo test -p artm", Size::new(60, 39));
         let (mut a, _peer) = attached_for_the_mouse(&g);
-        let rect = a.bench.rect_of(SCREEN, PaneRole::View).expect("the layout fits");
+        let rect = a.bench.content_rect(SCREEN, PaneRole::View).expect("the layout fits");
 
         // Press on the `c`, drag to the `o` of `cargo`, release there.
         let press = sgr(0, rect.x, rect.y, true);
@@ -5699,7 +5702,7 @@ mod tests {
     fn the_highlight_is_on_the_screen_while_the_button_is_still_down() {
         let g = grid_with("selectable text", Size::new(60, 39));
         let (mut a, _peer) = attached_for_the_mouse(&g);
-        let rect = a.bench.rect_of(SCREEN, PaneRole::View).expect("fits");
+        let rect = a.bench.content_rect(SCREEN, PaneRole::View).expect("fits");
         let mut backend = NullBackend::new(SCREEN);
         let mut driver =
             Scripted::new(&[&sgr(0, rect.x, rect.y, true), &sgr(32, rect.x + 7, rect.y, true)]);
@@ -5725,7 +5728,7 @@ mod tests {
     fn a_click_that_selects_nothing_leaves_the_clipboard_alone_and_says_so() {
         let g = grid_with("$ ", Size::new(60, 39));
         let (mut a, _peer) = attached_for_the_mouse(&g);
-        let rect = a.bench.rect_of(SCREEN, PaneRole::View).expect("fits");
+        let rect = a.bench.content_rect(SCREEN, PaneRole::View).expect("fits");
         let press = sgr(0, rect.x + 3, rect.y + 2, true);
         let release = sgr(0, rect.x + 3, rect.y + 2, false);
         let (_exit, backend) = drive(&mut a, &[&press, &release]);
@@ -5741,8 +5744,8 @@ mod tests {
     fn a_click_in_another_pane_still_focuses_it_and_ends_the_selection() {
         let g = grid_with("text", Size::new(60, 39));
         let (mut a, _peer) = attached_for_the_mouse(&g);
-        let shell = a.bench.rect_of(SCREEN, PaneRole::View).expect("fits");
-        let roster = a.bench.rect_of(SCREEN, PaneRole::Tree).expect("fits");
+        let shell = a.bench.content_rect(SCREEN, PaneRole::View).expect("fits");
+        let roster = a.bench.content_rect(SCREEN, PaneRole::Tree).expect("fits");
         let in_shell = sgr(0, shell.x, shell.y, true);
         let drag = sgr(32, shell.x + 3, shell.y, true);
         let in_roster = sgr(0, roster.x + 1, roster.y + 1, true);
@@ -5761,7 +5764,7 @@ mod tests {
     fn scrolling_does_not_disturb_a_selection() {
         let g = grid_with("precious selection", Size::new(60, 39));
         let (mut a, _peer) = attached_for_the_mouse(&g);
-        let rect = a.bench.rect_of(SCREEN, PaneRole::View).expect("fits");
+        let rect = a.bench.content_rect(SCREEN, PaneRole::View).expect("fits");
         let press = sgr(0, rect.x, rect.y, true);
         let drag = sgr(32, rect.x + 7, rect.y, true);
         let release = sgr(0, rect.x + 7, rect.y, false);
@@ -5784,7 +5787,7 @@ mod tests {
     fn a_selection_is_dropped_when_the_panes_content_changes_under_it() {
         let mut g = grid_with("first line", Size::new(60, 39));
         let (mut a, mut peer) = attached_for_the_mouse(&g);
-        let rect = a.bench.rect_of(SCREEN, PaneRole::View).expect("fits");
+        let rect = a.bench.content_rect(SCREEN, PaneRole::View).expect("fits");
         let mut backend = NullBackend::new(SCREEN);
         // A wheel notch last, which this loop ignores: the script must still
         // have something in it, because an exhausted one reads zero bytes, that
@@ -5825,7 +5828,7 @@ mod tests {
     fn copy_yank_copies_the_mouse_selection_and_says_so_when_there_is_none() {
         let g = grid_with("yank me", Size::new(60, 39));
         let (mut a, _peer) = attached_for_the_mouse(&g);
-        let rect = a.bench.rect_of(SCREEN, PaneRole::View).expect("fits");
+        let rect = a.bench.content_rect(SCREEN, PaneRole::View).expect("fits");
         let mut backend = NullBackend::new(SCREEN);
 
         // Two taps of `<C-Space>` for normal mode — one tap is the one-shot
@@ -5861,7 +5864,7 @@ mod tests {
     fn what_the_status_row_says_about_a_copy_is_what_artm_sent_and_not_what_the_terminal_did() {
         let g = grid_with("hello", Size::new(60, 39));
         let (mut a, _peer) = attached_for_the_mouse(&g);
-        let rect = a.bench.rect_of(SCREEN, PaneRole::View).expect("fits");
+        let rect = a.bench.content_rect(SCREEN, PaneRole::View).expect("fits");
         let (_exit, _b) = drive(
             &mut a,
             &[
@@ -5882,7 +5885,7 @@ mod tests {
         let g = grid_with("not mine", Size::new(60, 39));
         let (mut a, mut peer) = attached(vec![pane(0, None)], &[(pane_id(0), &g)]);
         let _ = peer.received();
-        let rect = a.bench.rect_of(SCREEN, PaneRole::View).expect("fits");
+        let rect = a.bench.content_rect(SCREEN, PaneRole::View).expect("fits");
         let press = sgr(0, rect.x, rect.y, true);
         let (_exit, backend) = drive(&mut a, &[&press]);
         assert!(a.mouse_selection().is_none(), "passthrough means artm does not act on the mouse");
@@ -5902,7 +5905,7 @@ mod tests {
         let g = grid_with("abcdefghij", Size::new(60, 39));
         let (mut a, _peer) = attached_for_the_mouse(&g);
         let view = a.bench.content_rect(SCREEN, PaneRole::View).expect("fits");
-        let sidebar = a.bench.rect_of(SCREEN, PaneRole::Tree).expect("fits");
+        let sidebar = a.bench.content_rect(SCREEN, PaneRole::Tree).expect("fits");
         // Press inside the view, then drag off its right-hand edge — the rule
         // column and then the screen's edge, neither of which is a cell the
         // grid has.

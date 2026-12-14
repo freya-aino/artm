@@ -121,9 +121,13 @@ The requirements, in order of what breaks if they are dropped:
    [ADR-0042](../../SPEC.md#adr-0042--the-screen-is-framed-and-the-frame-is-the-boundary),
    which supersedes the single-column rule this requirement used to specify.
    The frame comes out of `Chrome::borders`, composed with the panes rather
-   than patched over them, for the reason the rule already had: chrome painted
+   than patched over them, for the reason the rule already had — chrome painted
    over composed content bleeds through on the next frame that does not redraw
-   it. Four consequences are requirements of their own:
+   it — and for a second reason implementing it turned up: **adjacent frames
+   share a column**, and whichever of two neighbours patched that column second
+   would win it. One compositor pass over all the frames is the only way the
+   shared edge can be drawn once. Five consequences are requirements of their
+   own:
    - **The content rect is the inside of the frame.** `Workbench::content_rects`
      subtracts it, and `Workbench::view_size` — the one size the daemon is sent
      — is the content, never the framed pane. A child that wraps at a column
@@ -141,6 +145,9 @@ The requirements, in order of what breaks if they are dropped:
      who cannot tell blue from grey, has no focus indicator at all. The
      reference makes this mistake on its borders and avoids it one file over on
      its scrollbar, which changes glyph (`▐` against `▕`) rather than colour.
+   - **The panes get their first row back.** The title is on the frame, so
+     nothing writes one into the pane's own first line any more — which is
+     where the row the frame costs comes from.
    - **The frame is the only focus indicator.** The titles stop carrying
      emphasis of their own, because two indicators that can disagree will.
 8. **The sidebar has a ceiling** (`MAX_SIDEBAR_COLS`). A proportion that reads

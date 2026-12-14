@@ -141,6 +141,25 @@ Three variants carry policy rather than information:
   string **names the rule**, so the user learns which invariant blocked them
   rather than that something went wrong.
 
+**A ninth variant is specified and not built: the environment did not hold what
+the configuration pointed at.** `Config` currently carries both "this file is
+wrong" and "this file is right and the machine is not set up", and those are
+different facts to a caller:
+[ADR-0045](../../SPEC.md#adr-0045--artm-agent-opens-before-it-can-fail) routes
+one to the shell and the other into an interface that opens anyway, which it
+cannot do while both arrive as `Config`. The case that forced it is
+`artm_run::resolve_credential`, which reports a `$ANTHROPIC_API_KEY` that is
+simply unset as `invalid configuration`; `bwrap` not being installed is the same
+class. The requirements on it, whatever it ends up called:
+
+- It means **the configuration is valid and the machine does not satisfy it**.
+  A key that is not a key, a TOML file that does not parse and a value out of
+  range all stay `Config`.
+- Its string names **what is missing and where to put it**, the way `Refused`
+  names its rule.
+- **A caller routes on the variant and never on the message text**, which is
+  what makes this a type change rather than a rewording.
+
 ## Task state
 
 `TaskState` lives here rather than in whichever crate decides it, because

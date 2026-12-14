@@ -109,6 +109,29 @@ The line is **does it prevent the interface, or only a turn?** A credential
 prevents a turn. A terminal prevents the interface. A configuration that cannot
 be read prevents knowing what the interface is.
 
+**The categories must be distinguishable in the error, not in its wording.**
+What this program prints today is
+
+```
+artm-agent: invalid configuration: the provider credential is environment
+variable $ANTHROPIC_API_KEY, which is not set in this process's environment
+```
+
+and that configuration is valid — it names an environment variable correctly,
+and `artm config dump` prints it without complaint. The *environment* is what is
+missing, which is the same class of fact as `bwrap` not being installed, and
+the two classes fall on opposite sides of the line above.
+`artm_run::resolve_credential` raises `Error::Config` because
+`artm_core::Error` has no variant meaning "the environment did not hold what the
+configuration pointed at". It needs one, and then:
+
+> **Normative.** A caller routes on the error's variant and never on the text
+> of its message. Rewording the sentence does not fix this, because what is
+> wrong is the category and the category is what the routing reads.
+
+Until that variant exists, this program cannot implement the table above
+correctly, which makes it the first piece of work this section asks for.
+
 A fact in the second group is a **line in the chat and a state on the status
 row**, not a dialog: the composer stays usable, `/help` works, and the first
 thing a user does about a missing key is read how to set it.

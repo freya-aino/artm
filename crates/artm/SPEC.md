@@ -201,11 +201,23 @@ about itself. [ADR-0043](../../SPEC.md#adr-0043--a-sidebar-row-is-a-dot-a-name-a
 is the argument; these are the rules.
 
 ```
-● artm                    ~/src/artm · ▫3
-  ● fix-tests             artm/fix-1 ±4   claude
-  ◐ review-docs           artm/docs       artm-agent
+● artm                                  ▫3
+    ~/src/artm
+  ● fix-tests                     claude
+    artm/fix-1 ±4
+  ◐ review-docs               artm-agent
+    artm/docs
   ▫ shell
 ```
+
+A row is **one line, or two when there is work to name**. The second line is the
+branch and what is in it, indented under the name. The reference this was taken
+from defaults its rows to exactly that shape —
+`[["state_icon", "workspace"], ["branch", "git_status"]]` — and the reason is
+width: a branch on the same line competes with the name and wins or loses by
+accident, and the name is what the row is identified by. A row with no worktree
+and no counts stays one line, because a blank second line is a row of pane
+spent saying nothing.
 
 - **Column one is the state and nothing else.** A glyph two columns into a line,
   in the same colour as the text beside it, is a glyph the eye has to look for;
@@ -226,6 +238,28 @@ is the argument; these are the rules.
   | `Killed` | `⊘` | red (1) | terminal, and artm did it |
   | `Unknown` | `?` | red (1) | the framing broke; not a quiet state |
 
+- **Colour is reinforcement and never the only carrier.** Every dot in the
+  table above is a *different glyph*, so the row is readable with colour
+  stripped, in a light terminal, and by a reader who cannot tell green from
+  red. This is the workspace rule `artm-agent`'s SPEC already states, and it is
+  the one place this design deliberately differs from the Catppuccin-themed
+  reference it otherwise follows: that interface offers "compact color dots or
+  distinct static symbols" as a *setting*, and artm needs no setting because
+  its dots are already distinct.
+- **A finished run that has not been looked at keeps the attention.** `Finished`
+  draws in the accent rather than in its own green until the cursor has rested
+  on it, then reverts. Seen-ness is **the client's**: it is a fact about a
+  viewer, not about a grid, so it is never sent to the daemon and one client
+  looking does not clear another's. Without it, an agent that finished while
+  you were in another project looks exactly like one you read ten minutes ago —
+  the distinction the reference draws between `done` and `idle`, which artm's
+  `TaskState` does not have and does not need, because *seen* is not a state.
+- **A project row shows the state of what is under it**, by the claim order in
+  [The panes](#the-panes) — `AwaitingInput`, then `Unknown`, `Stalled`,
+  `Finished`, `Failed`/`Killed`, with `Working`, `Starting` and `Idle` never
+  claiming. The same order that decides which pane claims the view, because it
+  is the same question asked of a row, and two orders would let the sidebar and
+  the view disagree about which agent matters.
 - **Confidence qualifies the dot rather than following it.** `Certain` is the
   dot above; `Medium` draws it hollow (`◦`); `Low` draws it dim whatever the
   state's colour is. The `~` and `?` *suffixes* go, and the distinction they
@@ -246,6 +280,13 @@ is the argument; these are the rules.
   standing, because a row that cannot be identified cannot be acted on.
 - **Unknown is not zero**, for every count on the row. The rule
   `Space::panes` already follows.
+- **The rows are not templated, and that is a deferral rather than a
+  judgement.** The reference interpolates tokens — `state_icon`, `branch`,
+  `git_status`, `agent`, `$summary`, `terminal_title` — with per-token styling
+  rules, and it is a good design for a product whose users want rows to say
+  things it did not think of. artm's rows have one shape and one configuration
+  surface is enough; this is written down so the precedent is on record for the
+  day that stops being true.
 
 ## A session is named after its folder
 

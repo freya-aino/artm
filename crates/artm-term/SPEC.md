@@ -125,6 +125,14 @@ is that caller, and it puts requirements on this crate rather than on itself:
   is this crate that knows what a cell already holds, so joining is **its**
   job. A frame that looks like two walls with a corridor between them is
   chrome spending columns to say nothing.
+
+  A design worth naming because it chose the other way: herdr's `ui.pane_gaps`
+  defaults to `true` and "keeps split panes visually separated instead of
+  sharing divider borders". That is the right default for a screen of many
+  agent panes, where a shared edge makes two agents look like one pane split in
+  half. artm's client draws two panes — a sidebar and a view — so sharing the
+  edge costs nothing in legibility and buys a column that the view's content
+  gets instead.
 - **A title rides the top edge**, given with the rect, clipped to what the edge
   can hold minus its corners, and drawn in the frame's own colour. A frame with
   a gap in it reads as a rendering fault; a truncated title reads as a long

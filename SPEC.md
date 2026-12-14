@@ -1372,6 +1372,65 @@ name, then what the row needs to say about itself:
 - The counts keep the rule they have: drawn when known and non-zero, nothing
   when unknown, because unknown is not zero.
 
+**What the reference does, where its documentation says so.** The user named
+[herdr](https://github.com/herdrdev/herdr) as the design to take from, and its
+configuration reference documents four things worth taking, with its own
+defaults quoted:
+
+- **A row is two lines, and the second one is the work.**
+  `ui.sidebar.spaces.rows` defaults to
+  `[["state_icon", "workspace"], ["branch", "git_status"]]` — state and name on
+  the first line, branch and git status on the second. That is a better answer
+  than the single line this ADR first proposed: a branch competes with a name
+  for width on one line and loses, and the thing it loses to is the thing the
+  row is identified by. artm takes the two-line shape for a row whose agent has
+  a worktree and keeps one line for everything else, because a blank second line
+  is a row of pane spent saying nothing.
+- **A coloured dot is the default and a distinct symbol is the alternative.**
+  `ui.status_indicators` defaults to `"dots"` with `"symbols"` as the other
+  option, described as "compact color dots or distinct static symbols". artm
+  needs no setting here, because its dots are *already* distinct per state —
+  `●`, `○`, `◌`, `✓`, `✗`, `⊘`, `?` — which is this workspace's own rule
+  (`artm-agent`'s SPEC: a distinction a reader must not miss is a different
+  glyph and not a dimmer colour, because a user in a light terminal cannot see
+  the colour). **Colour is reinforcement and never the only carrier**, and that
+  is the one place artm deliberately differs from a Catppuccin-themed interface.
+- **A pane border is conditional.** `ui.pane_borders` defaults to `"auto"`:
+  borders for split panes, with `"always"` framing a lone pane too. artm frames
+  always, because its screen is never one pane — there is a sidebar beside the
+  view at every size.
+- **Rows are templated.** herdr interpolates tokens (`state_icon`, `branch`,
+  `git_status`, `agent`, `$summary`, `terminal_title`) with per-token styling
+  rules. artm does **not** adopt that now: a template language is a second
+  configuration surface and the rows here have one shape. It is recorded as the
+  precedent for the day somebody wants a row to say something artm did not
+  think of.
+
+**A state rolls up, and the order it rolls up by already exists.** herdr's
+sidebar "rolls state upward" — "a blocked agent makes its pane, tab, and
+workspace look blocked" — and its documentation does not state what a workspace
+shows when it holds both a blocked agent and a working one. artm must, and does
+not need a new order to do it: [the claim order](crates/artm/SPEC.md#the-panes)
+that decides which pane claims the view is the same question asked of a row.
+`AwaitingInput` wins, then `Unknown`, then `Stalled`, then `Finished`, then
+`Failed`/`Killed`; `Working`, `Starting` and `Idle` never claim. One order, two
+uses, so a project row and the view cannot disagree about which agent matters.
+
+**A finished run you have not looked at is not the same as an idle one.**
+herdr's state set distinguishes `done` — "finished and you have not looked at it
+yet" — from `idle`, "finished or waiting and has been seen", and tracks the
+badge **per client**: "viewing a completion in one client does not clear another
+client's Done badge." artm has `Finished` and no notion of seen, so an agent
+that finished while you were elsewhere looks exactly like one you read ten
+minutes ago. Seen-ness is **the client's**, by the rule
+[ADR-0041](#adr-0041--a-view-is-the-clients-a-window-of-history-rides-snapshot)
+and [ADR-0042](#adr-0042--the-screen-is-framed-and-the-frame-is-the-boundary)
+arrived at together — a view of a grid is the viewer's; anything that changes a
+grid is the session's — so it is held in the client, cleared when the cursor
+rests on the run, and never sent to the daemon. The dot for an unseen
+`Finished` is the one that keeps the attention: drawn in the accent rather than
+in `Finished`'s own green until it has been looked at.
+
 **A session is named after the folder it is in.** `artm-session`'s
 `default_name` numbers sessions — `0`, `1`, `2` — with the argument that
 `artm attach 3` is typeable. The argument is real and the result is a product
@@ -1450,6 +1509,30 @@ Everything else opens the interface first and is reported inside it:
 The line between the two tables is: **does the fact prevent the interface, or
 only a turn?** A credential prevents a turn. A terminal prevents the interface.
 A configuration that cannot be parsed prevents knowing what the interface is.
+
+**The error type cannot currently tell those apart, and that is the first thing
+to fix.** What a user sees today is
+
+```
+artm-agent: invalid configuration: the provider credential is environment
+variable $ANTHROPIC_API_KEY, which is not set in this process's environment
+```
+
+and the configuration in that sentence is *valid*: it correctly names an
+environment variable, and `artm config dump` would print it without complaint.
+What is missing is the **environment**, which is not a configuration fact at
+all — it is the same class as `bwrap` not being installed. The sentence is
+accurate about the cause and wrong about the category, and the category is what
+decides which side of the line above it falls on.
+
+`artm_core::Error` has `Config`, `NotFound`, `Unsupported` and `Refused`, and
+`resolve_credential` reaches for `Config` because none of them says *the
+environment did not have what the configuration pointed at*. So: a variant that
+does — the name is the implementer's to pick, `Error::Missing` is the obvious
+one — raised by `resolve_credential` and by every other pre-flight check whose
+failure is about the machine rather than about the file. The rule that follows
+it: **a caller routes on the variant, never on the text of the message**, which
+is why this cannot be fixed by rewording the sentence.
 
 **And the interface is an agent CLI, not a transcript.** The requirements are in
 [artm-agent's SPEC](crates/artm-agent/SPEC.md#the-interface): its own commands

@@ -217,11 +217,29 @@ than a request and a reply, it was routed through `run_remote` anyway, and so it
 A row leads with a **glyph in its first column of content** and every state has
 one of its own: `◐` awaiting, `●` working, `◌` starting, `○` idle, `◍` stalled,
 `◆` a finish nobody has read, `✓` one they have, `✗` failed, `⊘` killed, `?`
-unknown. Colour reinforces the glyph and is specified in
-[`RowStatus::colour`](src/status.rs) — it is **not drawn yet**, because a row
-reaches the screen as a `String` and [`paint`](src/paint.rs)'s `sanitize` strips
-every control character on the way. That the sidebar is fully readable meanwhile
-is the whole argument for the vocabulary being distinct rather than coloured.
+unknown. Colour reinforces the glyph and comes from
+[`RowStatus::colour`](src/status.rs), which is now drawn: a row reaches the
+screen as [`paint`](src/paint.rs)'s `StyledLine` — a sequence of spans, each
+with at most one SGR index — and the sidebar's cells are written through
+`Compositor::patch` instead of being fed to a terminal emulator per pane. The
+text in a span is still sanitized, because it carries a label a model chose;
+what changed is that artm's own styling is a field beside that text rather than
+escape bytes inside it, and those two used to be mutually exclusive.
+
+The table is a function of `artm_term::Appearance`, because SGR indices do not
+all survive both backgrounds: bright yellow (11) is the attention colour on a
+dark terminal and unreadable on a white one, so a light terminal gets plain
+yellow (3); dim grey (8) can vanish on either, so the quiet states take the
+terminal's own foreground instead of an index. A terminal that will not say
+gets the light column, which is the one whose hues read against both. And
+because `CSI ? 2031 h` means the terminal can answer again hours later, a
+changed answer invalidates the whole screen — the glyphs are identical, so a
+diff would find nothing to send.
+
+That the sidebar is fully readable with every one of those colours stripped is
+still the whole argument for the vocabulary being distinct rather than coloured,
+and it is now asserted as a property over every `RowStatus` rather than read off
+the table.
 
 ```
  ◐ artm ◀                      ±16

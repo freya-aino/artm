@@ -298,12 +298,14 @@ crossover is: `(L + 0.05)² = 1.05 × 0.05`, so `L = √0.0525 − 0.05 ≈ 0.17
 Choosing the crossover rather than the midpoint of a scale matters because the
 crossover is the decision a caller is actually making.
 
-### What the first caller will need
+### What the first caller needs
 
-**artm has no palette.** Colours are index constants at their call sites, so
-there is nothing here to plug an appearance into, and plumbing it into the
-drawing is deliberately not part of this. What a palette will need from this
-crate, when there is one:
+The first caller arrived: `crate::status::RowStatus::colour` in the `artm`
+crate takes an `Appearance` and the sidebar draws it, so the list below is no
+longer a forecast. Nothing in *this* crate changed to make that possible —
+`Compositor::patch` and `InputRouter::appearance()` were already the two things
+it needed — which is the useful fact about it. What a palette needs from this
+crate:
 
 1. `InputRouter::appearance()` — already wired, in `crates/artm/src/keys.rs`.
    The replies are **consumed** there and never forwarded to a pane: artm asked
@@ -318,7 +320,10 @@ crate, when there is one:
    at any time, including hours in. A palette that reads the appearance once at
    attach has implemented the query and not the subscription; the caller has to
    `Compositor::invalidate` on a second report, because every cell on the screen
-   is now the wrong colour and the compositor has no way to know it.
+   is now the wrong colour and the compositor has no way to know it. This was
+   named here as the item easiest to miss and the first caller did not miss it:
+   `artm`'s attach loop invalidates on a *changed* answer and not on a repeated
+   one, since the report and its OSC 11 fallback routinely land in one read.
 
 ## Measuring the diff: `render_prof`
 

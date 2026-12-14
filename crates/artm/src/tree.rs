@@ -39,9 +39,11 @@
 
 use artm_core::{PaneId, RunId, SessionId};
 use artm_proto::PaneSummary;
+use artm_term::Appearance;
 
+use crate::paint::{Span, StyledLine};
 use crate::spaces::{SHELL, Spaces};
-use crate::status::{CHANGED, Roster, StateGlyph, clip};
+use crate::status::{CHANGED, Roster, RowStatus, StateGlyph, clip};
 
 /// The group an agent goes in when its project is not known yet.
 pub const ELSEWHERE: &str = "elsewhere";
@@ -68,6 +70,14 @@ pub struct Row {
     pub depth: u8,
     /// The line as drawn, cursor marker and all.
     pub text: String,
+    /// The same line, in the styles its parts are drawn in.
+    ///
+    /// Beside [`Self::text`] rather than instead of it: the text is what a test
+    /// asserts a user would read and what anything measuring a row wants, and
+    /// deriving one from the other at every call site would be the same
+    /// concatenation written many times. They cannot drift — `text` *is* the
+    /// concatenation, computed once here.
+    pub spans: Vec<Span>,
     /// Whether this is a row's *second* line rather than its first.
     ///
     /// A row is one line, or two when there is work to name, and both lines
@@ -91,6 +101,14 @@ pub struct View<'a> {
     pub panes: &'a [PaneSummary],
     /// Which project this client is attached to, if any.
     pub attached: Option<SessionId>,
+    /// Whether this terminal is light, dark, or would not say.
+    ///
+    /// In the view rather than an argument to [`AgentTree::rows`] because it is
+    /// the same kind of thing as the other four — a fact about *this frame*
+    /// that the tree reads and never owns — and because a terminal that answers
+    /// again at dusk must change every row at once rather than whichever
+    /// call site remembered to pass the new value.
+    pub appearance: Appearance,
 }
 
 /// The sidebar's cursor, and the lines it draws.
@@ -168,6 +186,15 @@ struct Line {
     /// Without this the branch would be squeezed to `artm/fix…` to keep a
     /// `±4` that was supposed to leave first.
     floor: usize,
+    /// The SGR index [`Self::mark`] is drawn in, or `None` for the terminal's
+    /// own foreground.
+    ///
+    /// Resolved here rather than carried as a [`crate::status::RowStatus`] and
+    /// resolved by the painter, because the appearance is a property of *this
+    /// frame* and the row already has it: [`View::appearance`] is in the same
+    /// borrow as the roster the status came from. A painter that resolved it
+    /// would need the status table, and the table is `crate::status`'s.
+    colour: Option<u8>,
 }
 
 impl Line {
@@ -178,7 +205,14 @@ impl Line {
             name: name.into(),
             tail: Vec::new(),
             floor: NAME_FLOOR,
+            colour: None,
         }
+    }
+
+    /// Draw the mark in a status's colour.
+    fn coloured(mut self, status: RowStatus, appearance: Appearance) -> Self {
+        self.colour = status.colour(appearance);
+        self
     }
 
     /// A line whose name yields only once every token after it has.
@@ -196,7 +230,7 @@ impl Line {
         self
     }
 
-    /// Compose the line at a width.
+    /// Compose the line at a width, in the styles its parts are drawn in.
     ///
     /// **The rightmost token yields first and every survivor keeps a column.**
     /// The policy is the reference's
@@ -211,7 +245,21 @@ impl Line {
     /// its number cut off is a marker claiming something it no longer says,
     /// and the three-column `▫12` either fits or is not the fact this pane has
     /// room for.
-    fn fit(&self, width: u16) -> String {
+    ///
+    /// Spans rather than a `String`, which is the change that let a row be
+    /// drawn in colour at all; `Row::text` is this concatenated, so there is
+    /// one width policy and not two. A styled sidebar that computed its own
+    /// layout would be a second place for the yield order to be got wrong, and
+    /// the tests that assert on row *text* would stop covering the thing that
+    /// reaches the screen.
+    ///
+    /// **Only the mark is coloured.** The trunk is chrome, the name came from a
+    /// label, and the tail tokens qualify the name — none of them is the state,
+    /// and a row whose name took the state's colour would be telling the eye
+    /// that the name is the signal. The mark is the whole state column: the
+    /// glyph, its confidence qualifier and the urgency marker, which are three
+    /// facts about the same thing.
+    fn spans(&self, width: u16) -> Vec<Span> {
         let w = usize::from(width);
         let mark_w = self.mark.chars().count();
         // Not even the glyph and a column of name. Nothing this narrow is a
@@ -222,16 +270,19 @@ impl Line {
         // The glyph is the mark's first character and the qualifier its
         // second, which is the order they must survive in.
         if mark_w + 1 > w {
-            return self.mark.chars().take(w).collect::<String>().trim_end().to_owned();
+            let mark = self.mark.chars().take(w).collect::<String>().trim_end().to_owned();
+            return vec![Span::maybe(mark, self.colour)];
         }
         // The trunk is the first thing to go, and it goes whole: half a `├─` is
         // a box-drawing character pointing at nothing.
-        let lead = if self.trunk.chars().count() + mark_w + 1 > w {
-            self.mark.clone()
+        let mut out: Vec<Span> = Vec::new();
+        let lead_w = if self.trunk.chars().count() + mark_w + 1 > w {
+            mark_w
         } else {
-            format!("{}{}", self.trunk, self.mark)
+            out.push(Span::plain(self.trunk.clone()));
+            self.trunk.chars().count() + mark_w
         };
-        let lead_w = lead.chars().count();
+        out.push(Span::maybe(self.mark.clone(), self.colour));
         let avail = w - lead_w;
         let cost = |keep: usize| -> usize {
             self.tail.iter().take(keep).map(|t| 1 + t.chars().count()).sum()
@@ -249,17 +300,21 @@ impl Line {
         } else {
             clip(&self.name, u16::try_from(field).unwrap_or(u16::MAX))
         };
-        let mut out = lead;
-        out.push_str(&name);
+        let mut rest: String = name.clone();
         if keep > 0 {
             for _ in name.chars().count()..field {
-                out.push(' ');
+                rest.push(' ');
             }
             for t in self.tail.iter().take(keep) {
-                out.push(' ');
-                out.push_str(t);
+                rest.push(' ');
+                rest.push_str(t);
             }
         }
+        out.push(Span::plain(rest));
+        // A span of nothing is a span the painter would walk for no glyphs: a
+        // continuation line has an empty mark, and every line at a width that
+        // leaves no room for a name has an empty rest.
+        out.retain(|s| !s.text.is_empty());
         out
     }
 }
@@ -394,10 +449,21 @@ impl AgentTree {
             .collect()
     }
 
-    /// The lines the pane draws.
+    /// The lines the pane draws, as text.
+    ///
+    /// What a user would read, with the styling dropped — which is exactly the
+    /// thing "colour is reinforcement and never the only carrier" promises is
+    /// still a complete sidebar. The tests that hold the promise assert on
+    /// this.
     #[must_use]
     pub fn render(&self, view: &View<'_>, width: u16, rows: u16) -> Vec<String> {
         self.rows(view, width, rows).into_iter().map(|r| r.text).collect()
+    }
+
+    /// The lines the pane draws, styled, which is what reaches the screen.
+    #[must_use]
+    pub fn styled(&self, view: &View<'_>, width: u16, rows: u16) -> Vec<StyledLine> {
+        self.rows(view, width, rows).into_iter().map(|r| StyledLine::new(r.spans)).collect()
     }
 
     /// The rows the pane draws, with what each one stands for.
@@ -419,10 +485,17 @@ impl AgentTree {
                 if out.len() >= usize::from(rows) {
                     return false;
                 }
+                // One call to the width policy per line, and the text is its
+                // concatenation: see `Line::spans`. `nodes` passes `text:
+                // false` because it only wants the cursor's order, and
+                // composing lines it will throw away is the one cost on a path
+                // that runs per keystroke.
+                let spans = if text { line.spans(width) } else { Vec::new() };
                 out.push(Row {
                     node,
                     depth,
-                    text: if text { line.fit(width) } else { String::new() },
+                    text: spans.iter().map(|s| s.text.as_str()).collect(),
+                    spans,
                     continuation: i > 0,
                 });
             }
@@ -483,10 +556,14 @@ impl AgentTree {
         }
 
         if out.is_empty() {
+            // artm's own words about artm's own state, so there is nothing to
+            // reinforce and no colour to pick: an empty daemon is not a status.
+            let text = clip("no projects", width);
             out.push(Row {
                 node: Node::Elsewhere,
                 depth: 0,
-                text: clip("no projects", width),
+                spans: vec![Span::plain(text.clone())],
+                text,
                 continuation: false,
             });
         }
@@ -523,7 +600,8 @@ impl AgentTree {
         // from "The panes" — the same order that decides which pane claims the
         // view, because it is the same question asked of a row. A collapsed
         // project hiding a waiting agent is the failure mode this prevents.
-        let mark = match Self::project_status(view, space.session) {
+        let status = Self::project_status(view, space.session);
+        let mark = match status {
             Some((status, confidence)) => StateGlyph::for_row(status, confidence).render(),
             // Nothing under it, so there is no state. Two blanks rather than a
             // dot, because `○` would be a claim nobody made — the rule
@@ -540,6 +618,13 @@ impl AgentTree {
             name.push(HERE);
         }
         let mut first = Line::new(cursor.to_string(), mark, name);
+        // The borrowed state keeps the borrowed colour. A project row's dot is
+        // one of its agents' dots, so drawing it in a different colour from the
+        // row it came from would be the parent disagreeing with the child about
+        // a fact they share.
+        if let Some((status, _)) = status {
+            first = first.coloured(status, view.appearance);
+        }
         // Only for a project you are not in. The one you are in lists its
         // shells as rows below this line, and a count beside a list of the
         // things it counts is the kind of duplication that goes out of step.
@@ -650,10 +735,12 @@ impl AgentTree {
     ) -> Vec<Line> {
         let cursor = self.marker(Node::Agent(e.run));
         let trunk = if last { TRUNK_END } else { TRUNK_MID };
-        let glyph = StateGlyph::for_row(view.roster.row_status(e), e.confidence);
+        let status = view.roster.row_status(e);
+        let glyph = StateGlyph::for_row(status, e.confidence);
         let urgent = if e.urgency == artm_core::Urgency::High { "!" } else { " " };
         let mut first =
-            Line::new(format!("{cursor}{trunk}"), format!("{}{urgent}", glyph.render()), e.name());
+            Line::new(format!("{cursor}{trunk}"), format!("{}{urgent}", glyph.render()), e.name())
+                .coloured(status, view.appearance);
         if let Some(h) = e.harness() {
             first = first.then(h);
         }
@@ -799,7 +886,9 @@ mod tests {
     }
 
     fn view<'a>(spaces: &'a Spaces, roster: &'a Roster, panes: &'a [PaneSummary]) -> View<'a> {
-        View { spaces, roster, panes, attached: Some(session(1)) }
+        // Dark, so the colours in the table are the ones these tests see; the
+        // appearance-specific assertions pick their own.
+        View { spaces, roster, panes, attached: Some(session(1)), appearance: Appearance::Dark }
     }
 
     /// The shape the sidebar exists to draw.
@@ -1001,7 +1090,13 @@ mod tests {
     fn an_empty_daemon_says_so_rather_than_drawing_nothing() {
         let spaces = Spaces::new();
         let roster = Roster::new();
-        let v = View { spaces: &spaces, roster: &roster, panes: &[], attached: None };
+        let v = View {
+            spaces: &spaces,
+            roster: &roster,
+            panes: &[],
+            attached: None,
+            appearance: Appearance::Dark,
+        };
         let rows = AgentTree::new().rows(&v, 20, 10);
         assert_eq!(rows.len(), 1);
         assert!(rows[0].text.contains("no projects"), "{rows:?}");
@@ -1676,6 +1771,80 @@ mod tests {
         assert!(
             lines.iter().all(|l| !l.contains('\u{b1}')),
             "changes belong to a worktree, and this agent is in none: {lines:?}"
+        );
+    }
+
+    /// The styled rows and the text rows are one layout, not two.
+    ///
+    /// Every test above this one asserts on `Row::text`, and they keep covering
+    /// what reaches the screen only for as long as the text *is* the spans
+    /// concatenated. If a styled sidebar grew its own width policy, a yield
+    /// order could be wrong on screen while every one of those tests passed.
+    #[test]
+    fn a_styled_row_says_exactly_what_the_text_row_says() {
+        let (spaces, roster) = populated();
+        let tree = AgentTree::new();
+        let v = view(&spaces, &roster, &[]);
+        for width in 8..60u16 {
+            let text = tree.render(&v, width, 20);
+            let styled: Vec<String> =
+                tree.styled(&v, width, 20).iter().map(StyledLine::text).collect();
+            assert_eq!(styled, text, "at {width} columns the two layouts disagree");
+        }
+    }
+
+    /// The trunk is chrome and the name came from a label; neither is the
+    /// state. A row whose indentation or whose name took the state's colour
+    /// would be telling the eye that they are the signal, and would make an
+    /// agent called `review` inside a failed run look like part of the failure.
+    #[test]
+    fn only_the_state_column_of_a_row_is_coloured() {
+        let (spaces, roster) = populated();
+        let mut tree = AgentTree::new();
+        tree.select(Node::Agent(run(20)));
+        let v = view(&spaces, &roster, &[]);
+        let coloured: String = tree
+            .styled(&v, 44, 20)
+            .iter()
+            .flat_map(|l| l.spans().to_vec())
+            .filter(|s| s.fg.is_some())
+            .map(|s| s.text)
+            .collect();
+        assert!(!coloured.is_empty(), "something is coloured");
+        assert!(!coloured.contains("review"), "a name must not be: {coloured:?}");
+        assert!(!coloured.contains(TRUNK_MID), "nor a trunk: {coloured:?}");
+        assert!(!coloured.contains(CURSOR), "nor the cursor marker: {coloured:?}");
+        assert!(
+            coloured.contains(RowStatus::Awaiting.glyph()),
+            "and the waiting glyph is: {coloured:?}"
+        );
+    }
+
+    /// A shell is not a run and has no state, so its `▫` takes no colour — the
+    /// same rule `project_lines` follows for a project with nothing under it.
+    /// A coloured shell row would be claiming a status that does not exist.
+    #[test]
+    fn a_terminal_row_claims_no_state_and_so_no_colour() {
+        let (spaces, roster) = populated();
+        let panes = vec![PaneSummary {
+            id: pane(1),
+            window: artm_core::WindowId::from_parts(0, 1),
+            title: "zsh".to_owned(),
+            size: artm_core::Size::new(80, 24),
+            rect: artm_core::Rect::new(0, 0, 80, 24),
+            run: None,
+            state: None,
+            exited: None,
+        }];
+        let v = view(&spaces, &roster, &panes);
+        let row = AgentTree::new()
+            .styled(&v, 44, 20)
+            .into_iter()
+            .find(|l| l.text().contains("zsh"))
+            .expect("the shell's row");
+        assert!(
+            row.spans().iter().all(|s| s.fg.is_none()),
+            "a shell has no status to reinforce: {row:?}"
         );
     }
 }

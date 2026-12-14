@@ -32,6 +32,7 @@ use std::fmt::Write as _;
 
 use artm_core::{Confidence, PaneId, RunId, TaskState, Urgency};
 use artm_proto::{Event, Payload, RunEvent};
+use artm_term::Appearance;
 
 /// Every [`TaskState`], for a property to be asserted over.
 ///
@@ -156,29 +157,57 @@ impl RowStatus {
     }
 
     /// The SGR colour index the glyph is drawn in, as the SPEC's table fixes
-    /// it.
+    /// it — and `None` for a status drawn in the terminal's own foreground.
     ///
     /// A closed table rather than a palette, because [`TaskState`] is a closed
-    /// set. **Nothing in this crate draws it yet**, and that is recorded here
-    /// rather than left to be discovered: a sidebar row reaches the screen as
-    /// a `String` through `crate::paint::PaneContent::Lines`, and
-    /// `crate::paint`'s `sanitize` strips every control character on the way —
-    /// deliberately, because a row carries a label a model chose. So there is
-    /// no style channel for the sidebar at all today. This method is the
-    /// table, kept beside the glyph it reinforces, so that whoever plumbs one
-    /// does not have to re-derive it; until then the glyphs carry the whole
-    /// signal, which is exactly what "colour is reinforcement and never the
-    /// only carrier" was written to make survivable.
+    /// set. It is drawn: [`crate::paint::StyledLine`] carries a row to the
+    /// screen as styled spans rather than as a `String`, so artm's own styling
+    /// no longer has to travel as escape bytes inside text that
+    /// [`crate::tree`] assembled from a label a model chose. Sanitising still
+    /// applies to that text; it is the *channel* that moved out of it.
+    ///
+    /// ## Why it is a function of the appearance
+    ///
+    /// These are SGR indices, so the terminal's own theme supplies the hues
+    /// and artm supplies only which slot each state takes. Most slots survive
+    /// either background. Two do not, and those two are the reason
+    /// [`Appearance`] exists at all:
+    ///
+    /// - **Bright yellow (11) on a white background is unreadable.** It is
+    ///   also the one colour that has to be seen from across a room, so it
+    ///   cannot simply be dropped: on a light terminal the attention states
+    ///   take plain yellow (3) instead, which is a darker olive against white
+    ///   and still the same hue.
+    /// - **Dim grey (8) can vanish on either**, being near-black on a dark
+    ///   background and near-white on a light one. The quiet states therefore
+    ///   take **no colour at all** rather than a safer index. The terminal's
+    ///   default foreground is by construction readable on the terminal's own
+    ///   background, and a state that means "not yet anything" is precisely
+    ///   the one where a hue buys nothing and a bad hue costs a row.
+    ///
+    /// [`Appearance::Unknown`] gets the *light* answer, which is not a guess
+    /// dressed up as a default. The light column is the conservative one: its
+    /// indices are the unbrightened 0–7 hues, which read against black as well
+    /// as against white, whereas the dark column's 9 and 11 do not read against
+    /// white. So "avoid the extremes" and "take the light column" are the same
+    /// instruction here, and a terminal that would not answer still gets a
+    /// legible row rather than one that happens to work in whichever half of
+    /// the world artm assumed.
     #[must_use]
-    pub const fn colour(self) -> u8 {
+    pub const fn colour(self, appearance: Appearance) -> Option<u8> {
+        let dark = matches!(appearance, Appearance::Dark);
         match self {
             // The two that mean *this row wants you*, in the one colour that
-            // has to be seen from across a room.
-            Self::Awaiting | Self::Unseen => 11,
-            Self::Working | Self::Finished => 2,
-            Self::Starting | Self::Idle => 8,
-            Self::Stalled => 5,
-            Self::Failed | Self::Killed | Self::Unknown => 1,
+            // has to be seen from across a room — as bright as the background
+            // will carry.
+            Self::Awaiting | Self::Unseen => Some(if dark { 11 } else { 3 }),
+            Self::Working | Self::Finished => Some(2),
+            // See above: the terminal's own foreground, on purpose.
+            Self::Starting | Self::Idle => None,
+            Self::Stalled => Some(5),
+            // Bright red pops off black and goes pink against white, where the
+            // unbrightened red is what keeps the contrast.
+            Self::Failed | Self::Killed | Self::Unknown => Some(if dark { 9 } else { 1 }),
         }
     }
 
@@ -1949,9 +1978,62 @@ mod tests {
     /// room, which is only safe *because* they are different glyphs.
     #[test]
     fn the_two_statuses_that_want_you_share_the_attention_colour() {
-        assert_eq!(RowStatus::Awaiting.colour(), 11);
-        assert_eq!(RowStatus::Unseen.colour(), 11);
+        for a in [Appearance::Dark, Appearance::Light, Appearance::Unknown] {
+            assert_eq!(
+                RowStatus::Awaiting.colour(a),
+                RowStatus::Unseen.colour(a),
+                "both mean `this row wants you`, in {a}"
+            );
+        }
         assert_ne!(RowStatus::Awaiting.glyph(), RowStatus::Unseen.glyph());
+    }
+
+    /// The whole reason the appearance capability exists: bright yellow (11) is
+    /// the attention colour on a dark terminal and is unreadable on a white
+    /// one, so the attention states must not be the same index in both. If this
+    /// regresses, a user in a light terminal loses the one signal the product
+    /// exists to deliver — and loses it invisibly, because the row still draws.
+    #[test]
+    fn the_attention_colour_is_not_the_same_index_in_a_light_terminal() {
+        assert_eq!(RowStatus::Awaiting.colour(Appearance::Dark), Some(11));
+        assert_ne!(
+            RowStatus::Awaiting.colour(Appearance::Light),
+            Some(11),
+            "bright yellow on white is unreadable"
+        );
+    }
+
+    /// A terminal that would not say must still get a legible row. The light
+    /// column is the conservative one — unbrightened 0–7 hues read against
+    /// either background — so `Unknown` takes it rather than guessing dark, and
+    /// never takes an index that only works on one background.
+    #[test]
+    fn an_unknown_appearance_takes_the_column_that_reads_on_both() {
+        for s in RowStatus::ALL {
+            assert_eq!(
+                s.colour(Appearance::Unknown),
+                s.colour(Appearance::Light),
+                "{s:?} must not guess dark"
+            );
+            if let Some(i) = s.colour(Appearance::Unknown) {
+                assert!(i < 8, "{s:?} took a bright index ({i}) that only one background carries");
+            }
+        }
+    }
+
+    /// Dim grey (8) is near-black on a dark terminal and near-white on a light
+    /// one, so the quiet states take the terminal's own foreground instead of
+    /// an index. A regression here puts "not yet anything" rows at the mercy of
+    /// whichever background the user happens to have.
+    #[test]
+    fn no_row_is_ever_drawn_in_the_grey_that_vanishes_on_both() {
+        for s in RowStatus::ALL {
+            for a in [Appearance::Dark, Appearance::Light, Appearance::Unknown] {
+                assert_ne!(s.colour(a), Some(8), "{s:?} in {a}");
+            }
+        }
+        assert_eq!(RowStatus::Idle.colour(Appearance::Dark), None);
+        assert_eq!(RowStatus::Starting.colour(Appearance::Light), None);
     }
 
     /// A project row asks the same question the view's pane claim asks, and

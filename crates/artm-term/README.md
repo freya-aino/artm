@@ -155,13 +155,15 @@ sending. A multiplexer that exited without undoing it leaves the shell
 underneath reading `CSI ? 997 ; n` as keystrokes every time the user changes
 their theme.
 
-**artm has no palette**, so nothing is wired into the drawing — colours are
-index constants at their call sites. The capability stops at
-`InputRouter::appearance()`, where the replies are consumed rather than
-forwarded to a pane, and [SPEC.md](SPEC.md#what-the-first-caller-will-need) says
-what the first caller will need. The one thing easy to get wrong there is the
-fourth item: the answer can change hours in, so a palette must repaint on a
-second report rather than read the appearance once at attach.
+The replies are consumed at `InputRouter::appearance()` rather than forwarded
+to a pane, and the first caller is `artm`'s sidebar, whose row colours are a
+function of the appearance. It needed nothing new from this crate:
+`Compositor::patch` lets a caller write its own cells, which is how a row
+carries a style at all, and
+[SPEC.md](SPEC.md#what-the-first-caller-needs) lists what else a palette
+wants. The one thing easy to get wrong there is the fourth item — the answer
+can change hours in, so a palette must repaint on a second report rather than
+read the appearance once at attach — and that one is now asserted in `artm`.
 
 ## A profiler for the compositor's diff
 

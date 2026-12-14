@@ -13,18 +13,25 @@
 //!   it would put a plausible screen in front of the user. [`Painter`] draws a
 //!   placeholder instead. This is the whole reason
 //!   [`PaneMirror::is_primed`](crate::mirror::PaneMirror::is_primed) exists.
-//! - **The locally composed panes go through a local `Grid`.** The spaces and
-//!   the agents list are text, and the natural thing would be to write them
-//!   straight into the compositor's back buffer. So each text pane owns a
-//!   `Grid` of its own rect's size and is rendered by feeding that grid
-//!   cursor-addressing sequences — the same path the daemon's panes take. It
-//!   costs a terminal emulator per text pane, which is more than this needs.
-//!   The seam that would remove it now exists: `Compositor::patch` writes a
-//!   caller's own cells into a rect, which is what this module asked for and
-//!   did not have. Moving the two text panes over to it is a separate change
-//!   with its own risk — the titles carry SGR, the lines are sanitized and
-//!   clipped on the way through the emulator — and it is not what the mouse
-//!   needed, so it is still here and still named.
+//! - **The locally composed panes write their own cells.** They used to go
+//!   through a local `Grid` each: a pane's worth of text was rendered by
+//!   feeding a private terminal emulator cursor-addressing sequences, the same
+//!   path the daemon's panes take, at the cost of an emulator per text pane.
+//!   That cost was never the worst of it. A `Grid` is reached through bytes,
+//!   and bytes are the one thing a roster line may not carry, because its label
+//!   came from a model — so `sanitize` stripped every control character on the
+//!   way in and artm's *own* styling, which would have had to travel as the
+//!   same bytes, was excluded along with the attacker's. A row therefore had no
+//!   style channel at all, and `crate::status::RowStatus::colour` was a
+//!   normative table nothing could draw.
+//!
+//!   The seam `Compositor::patch` offers — a caller's own cells written into a
+//!   rect — is taken here instead. A locally composed pane arrives as
+//!   [`StyledLine`]s, each a sequence of [`Span`]s, and this module turns them
+//!   into cells directly. Sanitising did not go away and must not: it moved to
+//!   the one place where a span's *text* becomes glyphs. What changed is that
+//!   artm's styling is now a field beside that text rather than an escape
+//!   sequence inside it, which is what made the two mutually exclusive.
 //! - **A highlight is a restyle, not a redraw.** A selection has to be visible
 //!   over whatever the program in the pane chose to look like, so
 //!   `Compositor::restyle` flips `REVERSE` on the cells already composed rather
@@ -58,13 +65,87 @@ use crate::mirror::Mirror;
 use crate::tree::AgentTree;
 use crate::workbench::{PaneRole, Workbench};
 
+/// A run of text drawn in one style.
+///
+/// The style is one optional SGR colour index and nothing else, which is the
+/// whole of what a locally composed pane has ever wanted: `crate::status`'s
+/// table is indices, so the terminal's theme supplies the hues. `None` is the
+/// terminal's own foreground rather than a neutral grey — see
+/// [`crate::status::RowStatus::colour`] for why that is a palette decision and
+/// not an omission.
+///
+/// The text is **not** sanitized here. It is sanitized where it becomes cells,
+/// so that there is one boundary rather than one per constructor, and so that
+/// a span cannot be built by a path that forgot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Span {
+    pub text: String,
+    pub fg: Option<u8>,
+}
+
+impl Span {
+    /// A span in the terminal's own foreground.
+    pub fn plain(text: impl Into<String>) -> Self {
+        Self { text: text.into(), fg: None }
+    }
+
+    /// A span in one SGR colour index.
+    pub fn fg(text: impl Into<String>, fg: u8) -> Self {
+        Self { text: text.into(), fg: Some(fg) }
+    }
+
+    /// A span in a colour that may be the terminal's own.
+    pub fn maybe(text: impl Into<String>, fg: Option<u8>) -> Self {
+        Self { text: text.into(), fg }
+    }
+}
+
+/// One line of a locally composed pane.
+///
+/// The type that replaced a `String` on the way to the screen, and the reason
+/// the sidebar has colour: see this module's docs.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StyledLine {
+    spans: Vec<Span>,
+}
+
+impl StyledLine {
+    #[must_use]
+    pub const fn new(spans: Vec<Span>) -> Self {
+        Self { spans }
+    }
+
+    /// A whole line in the terminal's own foreground.
+    ///
+    /// For the lines artm composes that have no state to reinforce — a
+    /// placeholder, a "no projects" — so that a caller with nothing to say
+    /// about style does not have to say anything.
+    pub fn plain(text: impl Into<String>) -> Self {
+        Self { spans: vec![Span::plain(text)] }
+    }
+
+    #[must_use]
+    pub fn spans(&self) -> &[Span] {
+        &self.spans
+    }
+
+    /// The line as text, before sanitising and before the pane's width.
+    ///
+    /// The inverse of what the styling bought: a caller that only wants to know
+    /// what the line says can ask without reassembling it.
+    #[must_use]
+    pub fn text(&self) -> String {
+        self.spans.iter().map(|s| s.text.as_str()).collect()
+    }
+}
+
 /// A pane's content as the painter needs it.
 #[derive(Debug)]
 pub enum PaneContent<'a> {
     /// A mirrored grid, fresh enough to draw.
     Grid(&'a Grid),
-    /// Locally composed lines.
-    Lines(Vec<String>),
+    /// Locally composed lines, each a sequence of styled spans.
+    Lines(Vec<StyledLine>),
     /// Known stale: a placeholder, not a guess.
     ///
     /// The string says *why*, because "waiting for the daemon" and "the
@@ -79,9 +160,6 @@ pub struct Painter {
     compositor: Compositor,
     /// Cached so a resize can be detected rather than announced.
     size: Size,
-    /// One grid per locally composed pane. Kept across frames so a 60 Hz
-    /// repaint does not allocate a terminal emulator per pane per tick.
-    text: std::collections::BTreeMap<PaneRole, Grid>,
     /// The which-key panel, drawn over everything when one is open.
     ///
     /// State on the painter rather than an eighth argument to [`Painter::paint`],
@@ -109,12 +187,7 @@ fn sanitize(line: &str) -> String {
 impl Painter {
     #[must_use]
     pub fn new(size: Size, caps: TermCaps) -> Self {
-        Self {
-            compositor: Compositor::new(size, caps),
-            size,
-            text: Default::default(),
-            panel: None,
-        }
+        Self { compositor: Compositor::new(size, caps), size, panel: None }
     }
 
     #[must_use]
@@ -169,6 +242,30 @@ impl Painter {
             .to_owned()
     }
 
+    /// What one row of the composed screen reads as, **and in what colour**.
+    ///
+    /// The styled equivalent of [`Self::row_text`], and it exists for the same
+    /// reason: a test about colour that asserted on the op list would restate
+    /// the encoder rather than check the screen. One entry per column, each the
+    /// glyph and its SGR index, with `None` for the terminal's own foreground —
+    /// which is a real value in `crate::status`'s table and not just the
+    /// absence of one.
+    ///
+    /// Trailing blanks are kept rather than trimmed, unlike `row_text`: a
+    /// column's colour is only meaningful next to its column number, so a test
+    /// indexes this and cannot have the indices shift.
+    #[must_use]
+    pub fn row_styled(&self, row: u16) -> Vec<(char, Option<u8>)> {
+        let size = self.screen().size();
+        (0..size.cols)
+            .map(|col| {
+                self.screen()
+                    .get(col, row)
+                    .map_or((' ', None), |c| (c.text.as_char().unwrap_or(' '), c.fg.as_indexed()))
+            })
+            .collect()
+    }
+
     /// Compose one frame and present the difference.
     ///
     /// Returns the ops presented, which is empty when nothing changed. A caller
@@ -193,27 +290,13 @@ impl Painter {
         // frame and bleed through the next.
         let rects = bench.content_rects(self.size)?;
 
-        // Every locally composed pane is rendered into its own grid first, so
-        // that `compose` can treat every pane alike.
-        for (role, rect) in &rects {
-            let lines = match content.iter().find(|(r, _)| r == role) {
-                Some((_, PaneContent::Lines(lines))) => lines.clone(),
-                Some((_, PaneContent::Waiting(why))) => vec![format!("… {why}")],
-                _ => continue,
-            };
-            self.render_text(*role, *rect, &lines);
-        }
-
+        // Only the mirrored panes are grids now. The locally composed ones are
+        // patched in after `compose`, because `compose` clears the back buffer
+        // and would wipe anything written before it.
         let mut grids: Vec<(Rect, &Grid)> = Vec::new();
         for (role, rect) in &rects {
-            match content.iter().find(|(r, _)| r == role) {
-                Some((_, PaneContent::Grid(g))) => grids.push((*rect, g)),
-                Some(_) => {
-                    if let Some(g) = self.text.get(role) {
-                        grids.push((*rect, g));
-                    }
-                }
-                None => {}
+            if let Some((_, PaneContent::Grid(g))) = content.iter().find(|(r, _)| r == role) {
+                grids.push((*rect, g));
             }
         }
 
@@ -235,6 +318,22 @@ impl Painter {
             chrome.borders.push(Frame::new(rect, weight).titled(role.title()));
         }
         self.compositor.compose(&grids, &chrome);
+
+        // The locally composed panes, straight into the frame `compose` just
+        // laid out. After it because it clears; before the highlight because
+        // `patch` writes whole cells and would undo a restyle.
+        for (role, rect) in &rects {
+            let lines = match content.iter().find(|(r, _)| r == role) {
+                Some((_, PaneContent::Lines(lines))) => std::borrow::Cow::Borrowed(&lines[..]),
+                // A placeholder is artm's own words about artm's own state, so
+                // it has no span structure worth keeping: one plain line.
+                Some((_, PaneContent::Waiting(why))) => {
+                    std::borrow::Cow::Owned(vec![StyledLine::plain(format!("… {why}"))])
+                }
+                _ => continue,
+            };
+            self.compositor.patch(*rect, &cells_of(*rect, &lines));
+        }
 
         // After the panes and before the diff, which is the contract
         // `Compositor::restyle` states: `compose` cleared the buffer these are
@@ -333,45 +432,52 @@ impl Painter {
             compositor.restyle(area, artm_term::Restyle::reverse());
         }
     }
+}
 
-    /// Render a locally composed pane into its own grid.
-    ///
-    /// Through the emulator rather than into cells directly, because artm-term
-    /// exposes no writable screen. The grid is the pane's size, so a line that
-    /// would overflow is clipped here and cannot bleed into the neighbouring
-    /// pane: the compositor copies `rect.w.min(grid.cols)` columns, and if the
-    /// grid were the screen's width the clip would be the screen's edge rather
-    /// than the pane's.
-    fn render_text(&mut self, role: PaneRole, rect: Rect, lines: &[String]) {
-        if rect.w == 0 || rect.h == 0 {
-            return;
-        }
-        let size = Size::new(rect.w, rect.h);
-        let grid =
-            self.text.entry(role).or_insert_with(|| Grid::new(size, artm_grid::Limits::tiny()));
-        if grid.size() != size {
-            // A resize is not a reflow here: the content is recomputed from
-            // state every frame, so truncating and redrawing is both correct
-            // and cheaper than reflowing text that is about to be replaced.
-            let _ = grid.resize(size, artm_grid::Reflow::Truncate);
-        }
-        // Home, erase, then one absolutely positioned line at a time. No
-        // newlines: a newline at the last row would scroll the pane.
-        //
-        // No title row: the pane's name rides its frame's top edge now, and the
-        // row it used to cost is content. A title drawn here as well would be
-        // the pane's name twice, three rows apart.
-        let mut out = String::from("\x1b[H\x1b[2J");
-        for (i, line) in lines.iter().enumerate() {
-            let Ok(row) = u16::try_from(i + 1) else { break };
-            if row > rect.h {
+/// One locally composed pane's cells, in the layout [`Compositor::patch`] reads.
+///
+/// `rect.w * rect.h` cells always, blanks included, so the pane is opaque: a
+/// shorter list would leave whatever the frame held under the rows the content
+/// does not reach, and `patch` stops at the first index it cannot find.
+///
+/// **This is where a span's text stops being data and becomes glyphs, so this
+/// is where it is sanitized.** A row carries a label a model or a user chose,
+/// and a label containing `\x1b[2J` must not be able to steer anything.
+/// Stripping rather than escaping, as before: there is no legitimate reason for
+/// a control byte to be in a roster line. The styling is not in this text —
+/// that is the point of [`Span::fg`] — so stripping costs artm nothing it used
+/// to be able to say.
+///
+/// One cell per `char`, which is also what `crate::tree`'s width policy counts
+/// in: a double-width glyph therefore occupies one column here rather than the
+/// two a terminal would give it. That is the arithmetic the sidebar has always
+/// used — `Line::fit` has counted `chars` since it was written — and making
+/// this function disagree with it would put the clip in a different place from
+/// the layout. A pane is never overrun either way: the row is cut at `rect.w`.
+fn cells_of(rect: Rect, lines: &[StyledLine]) -> Vec<Cell> {
+    let (w, h) = (usize::from(rect.w), usize::from(rect.h));
+    let mut cells = vec![Cell::BLANK; w * h];
+    for (row, line) in lines.iter().take(h).enumerate() {
+        let mut col = 0usize;
+        for span in line.spans() {
+            if col >= w {
                 break;
             }
-            let clipped: String = sanitize(line).chars().take(usize::from(rect.w)).collect();
-            out.push_str(&format!("\x1b[{row};1H{clipped}"));
+            for c in sanitize(&span.text).chars() {
+                if col >= w {
+                    break;
+                }
+                let mut cell = Cell::BLANK;
+                cell.text = artm_grid::CellText::from_char(c);
+                if let Some(i) = span.fg {
+                    cell.fg = artm_grid::Color::indexed(i);
+                }
+                cells[row * w + col] = cell;
+                col += 1;
+            }
         }
-        grid.feed(out.as_bytes());
     }
+    cells
 }
 
 /// A rect given in a pane's coordinates, placed on the screen and clipped to
@@ -424,7 +530,7 @@ pub fn compose_panes<'a>(
             // The full height of the content rect: the row that used to go on
             // the pane's own title is inside the frame's top edge now, so the
             // tree gets it back.
-            PaneContent::Lines(tree.render(view, sidebar.cols, sidebar.rows)),
+            PaneContent::Lines(tree.styled(view, sidebar.cols, sidebar.rows)),
         ),
         (
             PaneRole::View,
@@ -513,7 +619,7 @@ mod tests {
     use crate::workbench::LeaseView;
     use artm_core::{Key, PaneId, Region};
     use artm_grid::Limits;
-    use artm_term::NullBackend;
+    use artm_term::{Appearance, NullBackend};
 
     const SCREEN: Size = Size::new(120, 24);
 
@@ -555,8 +661,13 @@ mod tests {
     ) -> Vec<(PaneRole, PaneContent<'a>)> {
         let spaces = Spaces::new();
         let roster = Roster::new();
-        let view =
-            crate::tree::View { spaces: &spaces, roster: &roster, panes: &[], attached: None };
+        let view = crate::tree::View {
+            spaces: &spaces,
+            roster: &roster,
+            panes: &[],
+            attached: None,
+            appearance: Appearance::Unknown,
+        };
         compose_panes(bench, mirror, &AgentTree::new(), &view, screen)
     }
 
@@ -800,6 +911,7 @@ mod tests {
             roster: &roster,
             panes: &[],
             attached: Some(SessionId::from_parts(1, 1)),
+            appearance: Appearance::Unknown,
         };
         let panes = compose_panes(&bench, &empty, &AgentTree::new(), &view, SCREEN);
         painter.paint(&mut backend, &bench, &panes, "", None, &[]).unwrap();
@@ -1042,6 +1154,7 @@ mod tests {
             roster: &roster,
             panes: &[],
             attached: Some(SessionId::from_parts(1, 1)),
+            appearance: Appearance::Unknown,
         };
 
         let mut tree = AgentTree::new();
@@ -1333,6 +1446,229 @@ mod tests {
                 .and_then(|c| c.text.as_char()),
             Some('\u{2502}'),
             "the box is still a box"
+        );
+    }
+
+    /// One project with one agent in a given state, painted, with the sidebar's
+    /// content rect.
+    ///
+    /// A whole frame rather than a call to `tree.styled`, because the thing
+    /// under test is that a colour *survives the journey* — spans, cells,
+    /// `patch`, the compositor's buffer — and every one of those is a place the
+    /// style used to be dropped on the floor.
+    fn sidebar(
+        state: artm_core::TaskState,
+        seen: bool,
+        label: &str,
+        appearance: Appearance,
+    ) -> (Painter, Rect) {
+        use artm_core::{Confidence, RunId, SessionId, TaskState, Urgency, WorkspaceId};
+        use artm_proto::{Event, Payload, Reason, RunEvent};
+
+        let sid = SessionId::from_parts(1, 1);
+        let rid = RunId::from_parts(1, 1);
+        let mut spaces = Spaces::new();
+        spaces.adopt(&[artm_proto::SessionSummary {
+            id: sid,
+            name: "topic".to_owned(),
+            workspace: WorkspaceId::from_parts(1, 1),
+            worktree: None,
+            panes: 1,
+            windows: 1,
+            attached: 1,
+            run_states: Vec::new(),
+            created_ms: 0,
+            last_activity_ms: 0,
+            memory_bytes: 0,
+        }]);
+        spaces.set_current(sid);
+
+        let mut roster = Roster::new();
+        roster.apply_all(&[
+            Event {
+                seq: 1,
+                ts_ms: 0,
+                payload: Payload::Run(RunEvent::Started {
+                    run: rid,
+                    pane: pane(9),
+                    label: Some(label.to_owned()),
+                    worktree: None,
+                }),
+            },
+            Event {
+                seq: 2,
+                ts_ms: 0,
+                payload: Payload::Run(RunEvent::StateChanged {
+                    run: rid,
+                    from: TaskState::Working,
+                    to: state,
+                    confidence: Confidence::Certain,
+                    reason: Reason::Starting,
+                    duration_in_prev_ms: 0,
+                    urgency: Urgency::Low,
+                }),
+            },
+        ]);
+        roster.adopt_agents(&[artm_proto::AgentSummary {
+            session: sid,
+            pane: pane(9),
+            run: rid,
+            label: None,
+            harness: None,
+            state,
+            confidence: Confidence::Certain,
+            exit_code: None,
+            worktree: None,
+        }]);
+        if seen {
+            roster.mark_seen(rid);
+        }
+
+        let bench = Workbench::new();
+        let mut painter = Painter::new(SCREEN, caps());
+        let mut backend = NullBackend::with_caps(SCREEN, caps());
+        let rect = bench.content_rect(SCREEN, PaneRole::Tree).unwrap();
+        let empty = Mirror::new();
+        let view = crate::tree::View {
+            spaces: &spaces,
+            roster: &roster,
+            panes: &[],
+            attached: Some(sid),
+            appearance,
+        };
+        let panes = compose_panes(&bench, &empty, &AgentTree::new(), &view, SCREEN);
+        painter.paint(&mut backend, &bench, &panes, "", None, &[]).unwrap();
+        (painter, rect)
+    }
+
+    /// The row an agent is drawn on, as (glyph, colour) per column of the
+    /// sidebar's content.
+    fn agent_row(painter: &Painter, rect: Rect, label: &str) -> Vec<(char, Option<u8>)> {
+        for r in 0..rect.h {
+            let row = rect.y.saturating_add(r);
+            let styled: Vec<(char, Option<u8>)> = painter
+                .row_styled(row)
+                .into_iter()
+                .skip(usize::from(rect.x))
+                .take(usize::from(rect.w))
+                .collect();
+            if styled.iter().map(|(c, _)| *c).collect::<String>().contains(label) {
+                return styled;
+            }
+        }
+        panic!("no row of the sidebar carries {label:?}");
+    }
+
+    /// Where a glyph sits in a row, and in what colour.
+    fn glyph_at(row: &[(char, Option<u8>)], glyph: char) -> Option<u8> {
+        let at = row.iter().position(|(c, _)| *c == glyph).unwrap_or_else(|| {
+            let text: String = row.iter().map(|(c, _)| *c).collect();
+            panic!("no {glyph:?} in {text:?}")
+        });
+        row[at].1
+    }
+
+    /// The whole point of the style channel, and the thing two passes could not
+    /// join: `RowStatus::colour` reaches the screen. If this regresses the
+    /// table is normative and undrawn again, which is where this started.
+    ///
+    /// **And the name does not take it.** A row whose label were drawn in the
+    /// state's colour would be telling the eye that the name is the signal, and
+    /// would make an agent called `review` in a failed run look like part of
+    /// the failure.
+    #[test]
+    fn a_rows_glyph_carries_its_states_colour_and_its_name_does_not() {
+        use crate::status::RowStatus;
+        let (painter, rect) =
+            sidebar(artm_core::TaskState::AwaitingInput, false, "review", Appearance::Dark);
+        let row = agent_row(&painter, rect, "review");
+        let text: String = row.iter().map(|(c, _)| *c).collect();
+
+        assert_eq!(
+            glyph_at(&row, RowStatus::Awaiting.glyph()),
+            RowStatus::Awaiting.colour(Appearance::Dark),
+            "the glyph is drawn in the state's colour: {text:?}"
+        );
+
+        let name = text.find("review").expect("the label");
+        for (i, (c, fg)) in row.iter().enumerate().skip(name).take("review".len()) {
+            assert_eq!(*fg, None, "column {i} ({c:?}) of the name took the state's colour");
+        }
+    }
+
+    /// Colour is reinforcement and never the only carrier, asserted as a
+    /// property over every `RowStatus` rather than as ten assertions: strip the
+    /// colour off every row and they must still be ten different rows. A
+    /// distinction that existed only in colour would be invisible to a reader
+    /// who cannot tell green from red, and this is the test that forbids
+    /// introducing one along with the palette that made it possible.
+    #[test]
+    fn every_row_status_is_still_distinct_with_its_colour_stripped() {
+        use crate::status::RowStatus;
+        let mut seen: Vec<(RowStatus, String)> = Vec::new();
+        for state in crate::status::ALL_STATES {
+            for was_seen in [true, false] {
+                let status = RowStatus::of(state, was_seen);
+                if seen.iter().any(|(s, _)| *s == status) {
+                    continue;
+                }
+                let (painter, rect) = sidebar(state, was_seen, "review", Appearance::Dark);
+                let row = agent_row(&painter, rect, "review");
+                assert_eq!(
+                    glyph_at(&row, status.glyph()),
+                    status.colour(Appearance::Dark),
+                    "{status:?} is not drawn in the colour its own table gives it"
+                );
+                // The glyphs alone: the row as a reader with no colour sees it.
+                seen.push((status, row.iter().map(|(c, _)| *c).collect()));
+            }
+        }
+        assert_eq!(seen.len(), RowStatus::ALL.len(), "every status was drawn: {seen:?}");
+        for (i, (a, ta)) in seen.iter().enumerate() {
+            for (b, tb) in seen.iter().skip(i + 1) {
+                assert_ne!(ta, tb, "{a:?} and {b:?} differ only in colour");
+            }
+        }
+    }
+
+    /// The palette is a function of the appearance because two indices do not
+    /// survive both backgrounds. If `Dark` and `Light` ever agree about the
+    /// attention colour again, a user in a light terminal has lost the one
+    /// signal the product exists to deliver — and lost it invisibly, because
+    /// the row still draws.
+    #[test]
+    fn the_attention_colour_on_the_screen_follows_the_terminals_appearance() {
+        use crate::status::RowStatus;
+        let colour = |appearance| {
+            let (painter, rect) =
+                sidebar(artm_core::TaskState::AwaitingInput, false, "review", appearance);
+            let row = agent_row(&painter, rect, "review");
+            glyph_at(&row, RowStatus::Awaiting.glyph())
+        };
+        let dark = colour(Appearance::Dark);
+        let light = colour(Appearance::Light);
+        assert_ne!(dark, light, "bright yellow on white is unreadable; the two must differ");
+        assert_eq!(dark, Some(11));
+        // A terminal that would not say still gets a legible row, and gets it
+        // from the column that reads on both rather than from a guess.
+        assert_eq!(colour(Appearance::Unknown), light);
+    }
+
+    /// Sanitising is what the style channel had to keep. A label is chosen by a
+    /// model, and one containing an escape sequence reaches the sidebar as
+    /// text — so it must arrive as inert characters or as nothing, never as
+    /// bytes a terminal would obey. The difference from before is only that
+    /// artm's own styling no longer travels this way.
+    #[test]
+    fn a_label_carrying_control_bytes_arrives_inert() {
+        let (painter, rect) =
+            sidebar(artm_core::TaskState::Working, false, "ev\x1b[2Jil\u{7}", Appearance::Dark);
+        let row = agent_row(&painter, rect, "ev");
+        let text: String = row.iter().map(|(c, _)| *c).collect();
+        assert!(text.contains("ev[2Jil"), "the printable characters survive: {text:?}");
+        assert!(
+            !row.iter().any(|(c, _)| c.is_control()),
+            "not one control character reached a cell: {text:?}"
         );
     }
 }

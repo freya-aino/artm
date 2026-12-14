@@ -609,6 +609,15 @@ pub struct Attachment<D: Duplex> {
     bench: Workbench,
     router: InputRouter,
     painter: Painter,
+    /// The terminal's appearance as of the last input this client read.
+    ///
+    /// Cached rather than asked for at every use, so that there is one place
+    /// where a *change* is noticed. The subscription this is fed from
+    /// (`CSI ? 2031 h`) means the terminal may answer again hours later, when a
+    /// user switches their theme at dusk — and every coloured cell on the
+    /// screen is then wrong with no way for the compositor to know, because
+    /// nothing in the model changed. See [`Self::note_appearance`].
+    appearance: artm_term::Appearance,
     caps: TermCaps,
     screen: Size,
     /// The size last sent to the daemon, so an unchanged layout costs nothing.
@@ -783,6 +792,7 @@ impl<D: Duplex> Attachment<D> {
             bench: Workbench::new(),
             router: InputRouter::from_config(loaded),
             painter: Painter::new(screen, caps),
+            appearance: artm_term::Appearance::default(),
             caps,
             screen,
             sent: None,
@@ -855,6 +865,7 @@ impl<D: Duplex> Attachment<D> {
             roster: &self.roster,
             panes: &self.panes,
             attached: self.session,
+            appearance: self.appearance,
         }
     }
 
@@ -1543,7 +1554,40 @@ impl<D: Duplex> Attachment<D> {
         for d in self.router.feed(&buf[..n]) {
             self.dispatch(d)?;
         }
+        // After the dispatches rather than inside them: an appearance report is
+        // not a `Dispatch` — the router records it and forwards nothing — so
+        // this is the one point where the answer can have changed.
+        self.note_appearance();
         Ok(())
+    }
+
+    /// Adopt a new answer about the terminal's appearance, and repaint if it
+    /// is new.
+    ///
+    /// **The invalidate is the whole point.** `crate::status::RowStatus::colour`
+    /// is a function of the appearance, so a second report changes the colour
+    /// of cells whose *glyphs* are identical — and the compositor diffs against
+    /// what it believes is on the screen, which for every unchanged row is the
+    /// old colour it already wrote. A plain `needs_paint` would compose the
+    /// same frame, diff it against a front buffer holding the new colours, and
+    /// find nothing to send; the screen would keep the old palette until
+    /// something else happened to touch each row. `invalidate` is the honest
+    /// answer for the same reason a reattach uses it: artm no longer knows what
+    /// is on the screen.
+    ///
+    /// Guarded on a *change*, because the probe is asked once per attach and
+    /// the fallback and the report routinely arrive a millisecond apart — an
+    /// unconditional invalidate would be a full repaint on every keystroke that
+    /// shared a read with them.
+    fn note_appearance(&mut self) {
+        let now = self.router.appearance();
+        if now == self.appearance {
+            return;
+        }
+        tracing::debug!(from = %self.appearance, to = %now, "the terminal's appearance changed");
+        self.appearance = now;
+        self.painter.invalidate();
+        self.needs_paint = true;
     }
 
     /// One routed input event.
@@ -2981,6 +3025,7 @@ impl<D: Duplex> Attachment<D> {
             roster: &self.roster,
             panes: &self.panes,
             attached: self.session,
+            appearance: self.appearance,
         };
         let mut tree = std::mem::take(&mut self.tree);
         tree.move_by(&view, delta);
@@ -3498,6 +3543,7 @@ impl<D: Duplex> Attachment<D> {
             roster: &self.roster,
             panes: &self.panes,
             attached: self.session,
+            appearance: self.appearance,
         };
         let content =
             crate::paint::compose_panes(&self.bench, &self.mirror, &self.tree, &view, self.screen);
@@ -7686,5 +7732,89 @@ mod tests {
         let screen: String = (0..SCREEN.rows).map(|r| a.painter().row_text(r)).collect();
         assert!(screen.contains("> fixed"), "the prompt is what is on the screen: {screen}");
         assert!(!screen.contains("events ·"), "and the log is not: {screen}");
+    }
+
+    /// The colour the one waiting row's glyph is drawn in, anywhere on the
+    /// screen.
+    ///
+    /// Searched for rather than addressed, because where the sidebar puts the
+    /// row is the sidebar's business and this test is about the palette.
+    fn attention_colour(a: &Attachment<Loopback>) -> Option<u8> {
+        let glyph = crate::status::RowStatus::Awaiting.glyph();
+        // The sidebar's own rect, not the whole screen: the status bar draws
+        // the same glyph in its run counts, as plain chrome, and a search that
+        // started at row zero would read the status bar's `None` and call the
+        // palette broken.
+        let rect = a.workbench().content_rect(SCREEN, PaneRole::Tree).expect("the sidebar");
+        for r in 0..rect.h {
+            let row = a.painter().row_styled(rect.y.saturating_add(r));
+            if let Some((_, fg)) = row
+                .into_iter()
+                .skip(usize::from(rect.x))
+                .take(usize::from(rect.w))
+                .find(|(c, _)| *c == glyph)
+            {
+                return fg;
+            }
+        }
+        panic!(
+            "the waiting row is not in the sidebar: {:?}",
+            a.tree().render(&a.tree_view(), rect.w, rect.h)
+        );
+    }
+
+    /// The thing the appearance pass said its first caller would most easily
+    /// miss, and it was right. `CSI ? 2031 h` subscribes, so the terminal can
+    /// answer again *hours* later — a user switching their theme at dusk — and
+    /// at that moment every coloured cell on the screen is wrong while nothing
+    /// in the model has changed. The compositor diffs against what it believes
+    /// it wrote, so a plain repaint request would compose the identical frame,
+    /// find no difference and send nothing: the screen would keep the old
+    /// palette until something else happened to touch each row. Only
+    /// `Compositor::invalidate` is an honest answer.
+    ///
+    /// The second half is the cost of the first: the probe is asked once per
+    /// attach and its two answers routinely land in one read, so an
+    /// unconditional invalidate would be a full repaint on every keystroke that
+    /// shared a buffer with one.
+    #[test]
+    fn a_second_appearance_report_repaints_every_coloured_cell() {
+        // A whole project with a waiting agent in it, because a sidebar with no
+        // project draws "no projects" and has no coloured cell to be wrong.
+        let run = artm_core::RunId::from_parts(7, 1);
+        let g = grid_with("shell", Size::new(60, 39));
+        let (mut a, mut peer) =
+            attached(vec![pane(0, None), pane(1, Some(run))], &[(pane_id(0), &g)]);
+        peer.say(&DaemonMsg::AgentList(vec![with_worktree(run, None)])).expect("say");
+        peer.say(&DaemonMsg::Events(waiting_events(1, run, pane_id(1)))).expect("say");
+        a.set_spaces(&[snapshot(Vec::new()).summary]);
+        let mut backend = NullBackend::new(SCREEN);
+        pump(&mut a, &mut backend);
+        pump(&mut a, &mut backend);
+
+        // `step` paints before it absorbs, so an answer taken in one step
+        // reaches the screen in the next.
+        tap(&mut a, &mut backend, &[b"\x1b[?997;1n"]);
+        pump(&mut a, &mut backend);
+        assert_eq!(
+            attention_colour(&a),
+            crate::status::RowStatus::Awaiting.colour(artm_term::Appearance::Dark),
+            "the terminal said dark and the row took the dark palette"
+        );
+
+        let frames = backend.frames;
+        tap(&mut a, &mut backend, &[b"\x1b[?997;1n"]);
+        pump(&mut a, &mut backend);
+        assert_eq!(backend.frames, frames, "the same answer twice is not a repaint");
+
+        // Dusk.
+        tap(&mut a, &mut backend, &[b"\x1b[?997;2n"]);
+        pump(&mut a, &mut backend);
+        assert!(backend.frames > frames, "a changed answer must reach the terminal");
+        assert_eq!(
+            attention_colour(&a),
+            crate::status::RowStatus::Awaiting.colour(artm_term::Appearance::Light),
+            "and every cell of it, not only the ones something else happened to touch"
+        );
     }
 }

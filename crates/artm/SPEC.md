@@ -254,17 +254,20 @@ spent saying nothing.
 - **The colours are a closed table, not a palette**, because `TaskState` is a
   closed set. `AwaitingInput` is the one that has to be seen without looking:
 
-  | State | Glyph | Colour | Why |
-  |---|---|---|---|
-  | `AwaitingInput` | `◐` | bright yellow (11) | the state the product exists for |
-  | `Working` | `●` | green (2) | going, nothing wanted |
-  | `Starting` | `◌` | dim (8) | not yet anything |
-  | `Idle` | `○` | dim (8) | at a prompt, nobody driving |
-  | `Stalled` | `◍` | magenta (5) | went quiet without asking, which may need you more than a question |
-  | `Finished` | `✓` | green (2) | done, and **seen** |
-  | `Failed` | `✗` | red (1) | terminal |
-  | `Killed` | `⊘` | red (1) | terminal, and artm did it |
-  | `Unknown` | `?` | red (1) | the framing broke; not a quiet state |
+  | State | Glyph | Dark | Light / unknown | Why |
+  |---|---|---|---|---|
+  | `AwaitingInput` | `◐` | bright yellow (11) | yellow (3) | the state the product exists for |
+  | `Working` | `●` | green (2) | green (2) | going, nothing wanted |
+  | `Starting` | `◌` | the terminal's own | the terminal's own | not yet anything |
+  | `Idle` | `○` | the terminal's own | the terminal's own | at a prompt, nobody driving |
+  | `Stalled` | `◍` | magenta (5) | magenta (5) | went quiet without asking, which may need you more than a question |
+  | `Finished` | `✓` | green (2) | green (2) | done, and **seen** |
+  | `Failed` | `✗` | bright red (9) | red (1) | terminal |
+  | `Killed` | `⊘` | bright red (9) | red (1) | terminal, and artm did it |
+  | `Unknown` | `?` | bright red (9) | red (1) | the framing broke; not a quiet state |
+
+  `Finished ∧ ¬seen` is `◆` in the attention colour, which the bullet on it
+  below explains.
 
   **The table is `artm_core::TaskState::glyph`'s**, and there is only one of
   them. The row drew from its own copy until 2026-12-14, with `Starting` and
@@ -285,24 +288,50 @@ spent saying nothing.
   ships one vocabulary and it is the distinct one. See
   [herdr-review.md](../../herdr-review.md#2-the-correction-this-review-forces-on-artms-own-specs).
 
-  **This table is the row's, not `artm_core::TaskState::glyph`'s**, and
-  implementing it found that the two disagree: `artm-core` draws `Starting` as
-  `○` and `Idle` as `◌`, which is this table with those two swapped. Both are
-  internally distinct, so neither is wrong — they are two vocabularies, and the
-  status bar has had its one since before the sidebar had any. The row reads
-  this table and does not call that method. Reconciling them means editing a
-  crate three others read for the sake of a glyph, which is a change worth
-  making on its own and not as a rider on this one.
+  **The colours are drawn, and the two columns are why the appearance
+  capability exists.** `crate::status::RowStatus::colour` takes an
+  `artm_term::Appearance` and answers the table above; the sidebar reaches the
+  screen as `crate::paint::StyledLine`s — sequences of spans, each with at most
+  one SGR index — and `crate::paint` writes cells through `Compositor::patch`
+  rather than feeding a per-pane terminal emulator. That is what made the two
+  possible at once: a row's *text* still carries a label a model chose, so it is
+  still sanitized on the way to a cell, but artm's own styling is a field beside
+  that text instead of escape bytes inside it. While it had to travel as bytes,
+  stripping the attacker's control characters stripped artm's as well, and the
+  table was normative and undrawn.
 
-  **The colours are specified here and are not drawn yet.** A sidebar row
-  reaches the screen as a `String` through `crate::paint`'s
-  `PaneContent::Lines`, and `sanitize` strips every control character on the way
-  — deliberately, because a row carries a label a model chose — so the sidebar
-  has no style channel at all. `crate::status::RowStatus::colour` is the table,
-  kept beside the glyph it reinforces so that whoever plumbs a style channel
-  does not re-derive it. That the product is usable meanwhile is the whole point
-  of the bullet below: colour is reinforcement, so a row with none is a row that
-  still says everything.
+  These are SGR indices, so the terminal's theme supplies the hues and artm
+  supplies only which slot each state takes. Most slots survive either
+  background. Two do not:
+
+  - **Bright yellow (11) on a white background is unreadable**, and it is also
+    the one colour that has to be seen from across a room, so it cannot simply
+    be dropped. A light terminal gets plain yellow (3): the same hue, dark
+    enough against white.
+  - **Dim grey (8) can vanish on either**, being near-black on a dark
+    background and near-white on a light one. The quiet states therefore take
+    **no colour at all** rather than a safer index. The terminal's own
+    foreground is by construction readable on the terminal's own background,
+    and "not yet anything" is exactly the state where a hue buys nothing and a
+    bad hue costs a row.
+
+  **`Appearance::Unknown` gets the light column**, which is not a guess dressed
+  up as a default. The light column is the conservative one — unbrightened 0–7
+  hues, which read against black as well as against white — whereas the dark
+  column's 9 and 11 do not read against white. "Avoid the extremes" and "take
+  the light column" are the same instruction here, so a terminal that would not
+  answer gets a legible row rather than one that works in whichever half of the
+  world artm assumed.
+
+  **A second report repaints everything.** `CSI ? 2031 h` subscribes, so a user
+  who switches their terminal to light at dusk sends a new authoritative report
+  hours after the first. At that moment every coloured cell is wrong while
+  nothing in the model has changed, and the compositor diffs against what it
+  believes it wrote — so an ordinary repaint request would compose an identical
+  frame and send nothing. A changed answer calls `Compositor::invalidate`, for
+  the same reason a reattach does: artm no longer knows what is on the screen.
+  An *unchanged* answer does not, because the probe's report and its OSC 11
+  fallback routinely arrive in one read.
 
 - **Colour is reinforcement and never the only carrier.** Every dot in the
   table above is a *different glyph*, so the row is readable with colour
@@ -311,9 +340,13 @@ spent saying nothing.
   the one place this design deliberately differs from the Catppuccin-themed
   reference it otherwise follows: that interface offers "compact color dots or
   distinct static symbols" as a *setting*, and artm needs no setting because
-  its dots are already distinct.
+  its dots are already distinct. Now that the colour is actually drawn, that is
+  an asserted property rather than a reading of the table:
+  `every_row_status_is_still_distinct_with_its_colour_stripped` paints a row for
+  every `RowStatus`, throws the colour away and requires the ten rows to still
+  be ten different rows.
 - **A finished run that has not been looked at is its own row state, not a
-  colour.** `Finished ∧ ¬seen` draws `◆` in bright yellow (11) — the same
+  colour.** `Finished ∧ ¬seen` draws `◆` in the attention colour — the same
   attention colour as `AwaitingInput`, because both mean *this row wants you* —
   and becomes `Finished`'s `✓` once the cursor has rested on it. It is a
   **distinct glyph** for the same reason every other state is.

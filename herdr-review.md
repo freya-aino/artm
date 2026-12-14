@@ -431,10 +431,26 @@ better trade.
   makes the terminal keep *sending*. **artm has no palette** (§4.12 names
   herdr's hue-named slots as the reason not to copy theirs either), so nothing
   is wired into the drawing; the capability stops at `InputRouter::appearance()`
-  and [artm-term's SPEC](crates/artm-term/SPEC.md#what-the-first-caller-will-need)
+  and [artm-term's SPEC](crates/artm-term/SPEC.md#what-the-first-caller-needs)
   states what the first caller will need — including the item easiest to miss,
   that a palette must repaint on a *second* report rather than read the
   appearance once at attach.
+
+  **And now it has a consumer** — *"Draw the row's colour, and ask the terminal
+  which one"*. `crate::status::RowStatus::colour` takes an `Appearance` and the
+  sidebar draws it, which also forced the style channel the colour had nowhere
+  to travel through: a row is `crate::paint::StyledLine`s rather than a
+  `String`, written into cells by `Compositor::patch`, so the per-pane terminal
+  emulator is gone and sanitising applies to a span's text without taking
+  artm's own styling with it. The palette is **two columns, not one**, which is
+  the capability earning itself: bright yellow (11) is the attention colour on
+  dark and unreadable on white, and dim grey (8) vanishes on both, so the quiet
+  states take the terminal's own foreground and `Unknown` takes the light
+  column — the one whose unbrightened hues read against either background —
+  rather than guessing dark. The item this review called easiest to miss is
+  asserted: `a_second_appearance_report_repaints_every_coloured_cell` switches
+  the terminal to light hours in and requires `Compositor::invalidate`, because
+  the glyphs are identical and a diff would otherwise send nothing.
 - **A sidebar row is a token list** whose empty tokens vanish, with separators a
   function of the *pair* (`src/ui/sidebar/tokens.rs:180-188`), and a width policy
   of **rightmost yields first, every survivor keeps one column**

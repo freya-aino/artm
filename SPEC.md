@@ -1287,7 +1287,8 @@ of them are faults:
    row of content and makes the title scroll-adjacent to the content it names.
 
 **Decision.** Panes are drawn **outlined**: a box per pane, its title in the top
-edge, the focused pane's frame bright and every other frame dim.
+edge, the **focused pane's frame in the heavy box-drawing set and every other in
+the light set**, colour reinforcing the weight rather than carrying it alone.
 `Compositor::draw_border` has existed in artm-term since the compositor was
 written and `Chrome::borders` has never been given a rect by any caller — this
 ADR is mostly the decision to use what is already built and tested, plus what
@@ -1320,8 +1321,17 @@ sometimes there is worse than one that always is.
   `Workbench::rules` already follows and the reason a selection highlight
   cannot restyle a neighbour's edge.
 - **A frame is not a second focus indicator.** The pane titles say which pane
-  has focus today; with a frame that brightens, the title's own emphasis goes,
+  has focus today; with a frame that marks focus, the title's own emphasis goes,
   because two indicators that can disagree will.
+- **Focus is a glyph before it is a colour.** This ADR first said focus was
+  "two colours and nothing else … not a doubled line", which contradicts the
+  rule ADR-0043 and `artm-agent`'s SPEC both state: a distinction a reader must
+  not miss is a different glyph, because a user in a light terminal cannot see
+  the colour. Heavy against light box-drawing costs nothing — the connectivity
+  map that joins the corners picks from whichever set the pane's focus selects —
+  and the reference implementation's own scrollbar does exactly this (`▐`
+  against `▕`) while its borders do not. See
+  [herdr-review.md](herdr-review.md#2-the-correction-this-review-forces-on-artms-own-specs).
 
 **What it does not fix**, and this is the honest half of fault 2: a host
 terminal selecting its own screen still selects a rectangle, and no renderer
@@ -1356,12 +1366,22 @@ name, then what the row needs to say about itself:
   thing in column one. A state is a bounded set
   ([`TaskState`](crates/artm-core/src/task.rs)), so the colours are a closed
   table in the SPEC rather than a palette: waiting is the one that must be seen
-  from across a room.
+  from across a room. **Every state's glyph is different**, and the colour
+  reinforces it — the table in
+  [artm's SPEC](crates/artm/SPEC.md#what-a-sidebar-row-says) is normative, and
+  the first draft of it collided three states on one `●`.
 - **Confidence is the dot's qualifier, not a second glyph.** `Confidence::Medium`
   draws the dot hollow and `Low` draws it dim; the `~` and `?` suffixes go.
   Reporting a maybe as a certainty is the one thing
   [`crate::status`](crates/artm/src/status.rs) exists to prevent, so the
   qualifier survives the redesign — it stops being a character.
+- **Seen-ness folds into the row's status rather than decorating it.** An unseen
+  `Finished` is its own glyph in its own place in one total order, not a
+  differently-coloured `✓` — which is what lets a list be sorted by what wants
+  attention and lets a project row aggregate its children without a second
+  dimension to reconcile. This ADR first proposed the colour, and
+  [herdr-review.md](herdr-review.md#2-the-correction-this-review-forces-on-artms-own-specs)
+  is why it does not.
 - **An agent row names its branch** when the agent is working in a worktree, and
   its path's last component when it is not. The client has the facts the moment
   it asks for them: `WorktreeSummary` carries `branch` and `path`, `RosterEntry`

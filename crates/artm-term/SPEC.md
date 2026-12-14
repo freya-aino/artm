@@ -115,13 +115,27 @@ is that caller, and it puts requirements on this crate rather than on itself:
   chrome patched over composed content bleeds through on the next frame that
   does not redraw it. `Chrome::borders` is therefore the way to ask for one, and
   `patch` is not.
-- **Focus is two colours and nothing else**: bright (4) for the focused rect,
-  dim (8) for every other. Not a different glyph set, not a doubled line — a
-  terminal that renders a heavy box badly renders it badly on every pane, and
-  the client is already told which rect has focus.
+- **Focus is a glyph set first and a colour second**: the focused rect is drawn
+  with the heavy box-drawing characters in bright (4), every other with the
+  light ones in dim (8). This requirement said "two colours and nothing else"
+  until the review on 2026-12-14, and that was wrong for the reason this
+  workspace states everywhere else: a distinction a reader must not miss is a
+  different glyph, because a user in a light terminal cannot see the colour. The
+  cost that argued for colour-only — a terminal that renders a heavy box badly
+  renders it badly everywhere — is real and is the lesser harm: a slightly ugly
+  frame still says which pane has focus, and an invisible one does not.
+- **The two sets are the caller's, not this crate's.** A border is asked for
+  with its weight, so a client that wants one weight everywhere says so, and
+  this crate never infers a visual meaning from a flag called `focused`.
 - **Adjacent frames share their edge.** Two panes side by side draw one column
   between them, not two, and the corners where their edges meet join (`┬`, `┴`,
-  `├`, `┤`, `┼`) rather than overdrawing each other. The caller passes rects; it
+  `├`, `┤`, `┼`) rather than overdrawing each other. The mechanism is a
+  **connectivity map**: each border cell records which of up/down/left/right the
+  line continues in, and the glyph is chosen from those four booleans at the end.
+  Three panes meeting a divider then come out right with no special case, and the
+  heavy/light focus sets are two lookups over one map rather than two drawing
+  paths. (The idea is the reference implementation's; the table is artm's own —
+  see [herdr-review.md](../../herdr-review.md#6-licence-register).) The caller passes rects; it
   is this crate that knows what a cell already holds, so joining is **its**
   job. A frame that looks like two walls with a corridor between them is
   chrome spending columns to say nothing.

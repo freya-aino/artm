@@ -133,6 +133,14 @@ The requirements, in order of what breaks if they are dropped:
      with the sentence it already uses.
    - **The title is clipped before the frame is.** A frame with a hole in it
      reads as a bug; a truncated title reads as a long title.
+   - **Focus is a heavier line, and the colour is reinforcement.** The focused
+     pane's frame is drawn with the heavy box-drawing set (`┏━┓`, `┗━┛`) in
+     colour 4; every other frame is the light set (`┌─┐`, `└─┘`) in colour 8.
+     Colour alone was the first draft of this requirement and it was wrong for
+     the same reason the state dots were: a reader in a light terminal, or one
+     who cannot tell blue from grey, has no focus indicator at all. The
+     reference makes this mistake on its borders and avoids it one file over on
+     its scrollbar, which changes glyph (`▐` against `▕`) rather than colour.
    - **The frame is the only focus indicator.** The titles stop carrying
      emphasis of their own, because two indicators that can disagree will.
 8. **The sidebar has a ceiling** (`MAX_SIDEBAR_COLS`). A proportion that reads
@@ -226,17 +234,28 @@ spent saying nothing.
 - **The colours are a closed table, not a palette**, because `TaskState` is a
   closed set. `AwaitingInput` is the one that has to be seen without looking:
 
-  | State | Dot | Colour | Why |
+  | State | Glyph | Colour | Why |
   |---|---|---|---|
-  | `AwaitingInput` | `●` | bright yellow (11) | the state the product exists for |
+  | `AwaitingInput` | `◐` | bright yellow (11) | the state the product exists for |
   | `Working` | `●` | green (2) | going, nothing wanted |
   | `Starting` | `◌` | dim (8) | not yet anything |
   | `Idle` | `○` | dim (8) | at a prompt, nobody driving |
-  | `Stalled` | `●` | magenta (5) | went quiet without asking, which may need you more than a question |
-  | `Finished` | `✓` | green (2) | done, and answerable |
+  | `Stalled` | `◍` | magenta (5) | went quiet without asking, which may need you more than a question |
+  | `Finished` | `✓` | green (2) | done, and **seen** |
   | `Failed` | `✗` | red (1) | terminal |
   | `Killed` | `⊘` | red (1) | terminal, and artm did it |
   | `Unknown` | `?` | red (1) | the framing broke; not a quiet state |
+
+  **Every glyph in that table is different, and that is the requirement rather
+  than an accident of filling it in.** The first draft of this table gave `●` to
+  `AwaitingInput`, `Working` and `Stalled` and distinguished them by colour,
+  which contradicts the bullet above it. The reference implementation ships that
+  exact mistake as its default — `status_indicators = "dots"` maps working,
+  blocked *and* done to one `●` — and its own settings screen offers the choice
+  as "color dots `● ● ● ○ ·`" against "distinct symbols `× ◐ ✓ ○ ·`", which is a
+  product admitting in its UI that its default is three identical glyphs. artm
+  ships one vocabulary and it is the distinct one. See
+  [herdr-review.md](../../herdr-review.md#2-the-correction-this-review-forces-on-artms-own-specs).
 
 - **Colour is reinforcement and never the only carrier.** Every dot in the
   table above is a *different glyph*, so the row is readable with colour
@@ -246,14 +265,28 @@ spent saying nothing.
   reference it otherwise follows: that interface offers "compact color dots or
   distinct static symbols" as a *setting*, and artm needs no setting because
   its dots are already distinct.
-- **A finished run that has not been looked at keeps the attention.** `Finished`
-  draws in the accent rather than in its own green until the cursor has rested
-  on it, then reverts. Seen-ness is **the client's**: it is a fact about a
-  viewer, not about a grid, so it is never sent to the daemon and one client
-  looking does not clear another's. Without it, an agent that finished while
-  you were in another project looks exactly like one you read ten minutes ago —
-  the distinction the reference draws between `done` and `idle`, which artm's
-  `TaskState` does not have and does not need, because *seen* is not a state.
+- **A finished run that has not been looked at is its own row state, not a
+  colour.** `Finished ∧ ¬seen` draws `◆` in bright yellow (11) — the same
+  attention colour as `AwaitingInput`, because both mean *this row wants you* —
+  and becomes `Finished`'s `✓` once the cursor has rested on it. It is a
+  **distinct glyph** for the same reason every other state is.
+
+  Seen-ness is **the client's**: a fact about a viewer rather than about a grid,
+  so it is never sent to the daemon and one client looking does not clear
+  another's. Two consequences, both taken from the reference after its first
+  draft here got the shape wrong:
+
+  - **It folds into one ordered status rather than decorating another.** The
+    row's status is a total order — `AwaitingInput`, then `Finished ∧ ¬seen`,
+    then `Working`, then `Finished ∧ seen`, then the rest — which is what lets a
+    list be sorted by what wants attention and lets a project row aggregate its
+    children without a second dimension to reconcile. A dot plus a modifier
+    cannot be sorted.
+  - **Focus clears it, and the whole window's panes clear together**, because
+    looking at a window is looking at what is in it.
+
+  Without any of this, an agent that finished while you were in another project
+  looks exactly like one you read ten minutes ago.
 - **A project row shows the state of what is under it**, by the claim order in
   [The panes](#the-panes) — `AwaitingInput`, then `Unknown`, `Stalled`,
   `Finished`, `Failed`/`Killed`, with `Working`, `Starting` and `Idle` never

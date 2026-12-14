@@ -3589,7 +3589,24 @@ impl<D: Duplex> Attachment<D> {
                 // looked up there too or `<C-Space> g` at a shell prompt would
                 // draw an empty box.
                 let mode = if self.router.in_oneshot() { Mode::Normal } else { self.router.mode() };
-                let rows = crate::help::menu(self.router.keymap(), mode, &keys);
+                let mut rows = crate::help::menu(self.router.keymap(), mode, &keys);
+                // A prefix that is *also* a binding has something to say that
+                // no continuation lists: what happens if you stop here. `[` is
+                // the case — `mode.copy`, and the front of `[ a` and `[ w` —
+                // and without this row the panel shows two continuations for a
+                // key whose own meaning is the one most people pressed it for.
+                // It leads, because it is what the key alone does.
+                if let Some(binding) =
+                    self.router.keymap().get(mode, &artm_config::Chord(keys.clone()))
+                {
+                    rows.insert(
+                        0,
+                        crate::help::Entry {
+                            keys: "(alone)".to_owned(),
+                            what: crate::help::describe(binding),
+                        },
+                    );
+                }
                 let title = format!("keys · {} …", self.router.pending_chord());
                 crate::help::Panel::place(&title, &rows, area)
             }
@@ -6747,9 +6764,16 @@ mod tests {
 
     /// Two taps of `<C-Space>` reach normal mode — one tap is the one-shot
     /// leader chord — and `[` is copy mode, where the scroll bindings live.
+    ///
+    /// `[` is followed by a key here, and that is the `[` rule rather than
+    /// ceremony: `[` is `mode.copy` *and* the front of `[ a` and `[ w`, so it
+    /// waits for the first key that cannot continue it and then fires. In real
+    /// use that key is whatever you came to copy mode to press — `[ j`, `[ G`,
+    /// `[ /`. Here it is `x`, chosen because copy mode binds nothing to it, so
+    /// the helper enters the mode and moves nothing.
     fn into_copy_mode(a: &mut Attachment<Loopback>, backend: &mut NullBackend) {
-        let mut driver = Scripted::new(&[b"\x00", b"\x00", b"["]);
-        for _ in 0..3 {
+        let mut driver = Scripted::new(&[b"\x00", b"\x00", b"[", b"x"]);
+        for _ in 0..4 {
             a.step(&mut driver, backend).expect("step");
         }
         assert_eq!(a.router.mode(), Mode::Copy);

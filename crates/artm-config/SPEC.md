@@ -539,6 +539,14 @@ Requirements on the keymap itself:
 - A binding that is a **prefix** of another is reported as ambiguous, and both
   must remain reachable. Partial chords are recognised so input waits for more
   rather than firing early.
+- **A binding that is a prefix of another is reachable from both ends.** The
+  shorter one does not fire on sight — that made `[ a` and `[ w` untypable,
+  because `[` is `mode.copy` — and it does not wait for ever either. The client
+  holds its answer while the chord is open and spends it on the first key that
+  cannot continue, then reads that key again in the mode the short binding left
+  behind. `KeyProblem::Ambiguous` still reports the collision, because a prefix
+  that is also a binding costs its user a keystroke of indirection and a keymap
+  full of them is one where nothing happens when you press anything.
 - **A half-typed chord waits for the user, not for a clock.** It ends when a key
   completes it, when a key cannot continue it, or when `<Esc>` abandons it —
   and `<Esc>` is reported as a *cancellation* rather than as a key bound to

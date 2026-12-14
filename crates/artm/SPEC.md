@@ -1205,6 +1205,25 @@ per-client. See
 ## The keys, on screen
 
 
+**A prefix that is also a binding of its own waits, then fires on the first key
+that cannot continue it.** `[` is `mode.copy` and the front of `[ a` and `[ w` —
+the only such collision in the default keymap, and one `artm keys check` has
+reported as `Ambiguous` since the keymap was written. The exact match used to
+win on sight, so **the longer chords could not be typed at all**. Now the client
+holds the short binding's answer while the chord is open and spends it on the
+first key that cannot extend it, reading that key again afterwards in whatever
+mode the short binding left behind: `[ a` is the agent motion, `[ j` is copy
+mode *and* a line down, `[ /` is copy mode and a search. No key is eaten, and
+nothing waits on a clock.
+
+The cost is one keystroke of indirection on the short binding, and it is near
+zero in use because `[` is always followed by something in copy mode anyway. The
+panel pays it back: a pending prefix that is itself a binding gets an `(alone)`
+row saying what stopping there would do, leading the list because it is what the
+key by itself means. A keymap with many such prefixes is one where nothing seems
+to happen when you press anything, which is why `artm keys check` still reports
+them.
+
 **A chord waits for the user.** Pressing the leader leaves it pressed: the chord
 ends when a key completes it, when a key cannot continue it, or when `<Esc>`
 abandons it — never on a timer. The panel below is the reason this matters,

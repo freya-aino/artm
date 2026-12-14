@@ -410,11 +410,21 @@ pub struct Binding {
 /// A problem found by `artm keys check`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum KeyProblem {
-    /// A shorter binding is a prefix of a longer one, so firing it costs a
-    /// `keymap.timeout` wait while artm decides which was meant.
+    /// A shorter binding is a prefix of a longer one, so pressing it waits for
+    /// the first key that cannot continue the chord before it fires.
     ///
-    /// Reported but not an error: this is the same trade vim makes for `d`
-    /// versus `dd`, and artm's bracket motions (`[a`, `]w`) rely on it.
+    /// Reported but not an error, and no longer paid for with a clock. The
+    /// client holds the short binding's answer while the chord is open and
+    /// spends it on the first key that cannot extend it, then reads that key
+    /// again in whatever mode the short binding left behind — so `[` is
+    /// `mode.copy` *and* the front of `[ a` and `[ w`, and `[ j` is copy mode
+    /// plus a line down with no key eaten and no wait. Until 2026-12-14 the
+    /// exact match won immediately and **the longer chords were unreachable**,
+    /// which is what this variant was reporting without anybody reading it.
+    ///
+    /// It is still worth reporting: a prefix that is also a binding costs its
+    /// user a keystroke of indirection, and a keymap with many of them is one
+    /// where nothing happens when you press anything.
     Ambiguous { mode: Mode, shorter: String, longer: String },
     /// artm binds a key the program in the pane has reserved.
     ///

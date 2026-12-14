@@ -111,6 +111,24 @@ pub struct InputRouter {
     mode: Mode,
     /// Keys of a chord in progress.
     pending: Vec<Key>,
+    /// The binding `pending` would fire **if nothing continued it**.
+    ///
+    /// Set when a chord is both a complete binding and the prefix of a longer
+    /// one — `[` is `mode.copy` and also the front of `[ a` and `[ w`, which is
+    /// the only such collision in the default keymap. Firing the short one at
+    /// once makes the long ones unreachable, which is what artm did and what
+    /// `artm keys check` reported as `Ambiguous`; waiting for ever would make
+    /// `[` dead. So it waits with its answer in hand and spends it on the first
+    /// key that cannot continue the chord.
+    fallback: Option<(String, u32)>,
+    /// Dispatches a key produced *before* its own, in order.
+    ///
+    /// Exactly one thing fills this: a resolved [`Self::fallback`], which fires
+    /// and is then followed by the key that ended the chord, re-read from
+    /// scratch in whatever mode the fallback left behind. `key` returns one
+    /// outcome, so the earlier of the two is handed over here rather than by
+    /// changing that signature for one case.
+    deferred: Vec<Dispatch>,
     /// A count prefix being typed, as in `3j`.
     count: Option<u32>,
     /// A count has gone over [`MAX_COUNT`] and the digits still arriving are
@@ -156,6 +174,8 @@ impl InputRouter {
             keymap,
             mode: Mode::default(),
             pending: Vec::new(),
+            fallback: None,
+            deferred: Vec::new(),
             count: None,
             count_overflowed: false,
             literal_armed: false,
@@ -361,6 +381,9 @@ impl InputRouter {
     pub fn set_mode(&mut self, mode: Mode) {
         self.mode = mode;
         self.pending.clear();
+        // A fallback belongs to a chord in a mode; leaving one behind would
+        // spend the old mode's binding on the new mode's first key.
+        self.fallback = None;
         self.count = None;
         self.count_overflowed = false;
         self.oneshot = false;
@@ -421,20 +444,32 @@ impl InputRouter {
 
         for event in &events {
             match event {
-                InputEvent::Key(key) => match self.key(*key) {
-                    KeyOutcome::Pass => {
-                        pass.extend_from_slice(&artm_term::encode(*key, self.app_cursor_keys))
-                    }
-                    KeyOutcome::Consumed(d) => {
+                InputEvent::Key(key) => {
+                    let outcome = self.key(*key);
+                    // A chord that resolved its shorter self on this key emitted
+                    // that first; it goes out before whatever the key then did.
+                    if !self.deferred.is_empty() {
                         consumed_anything = true;
                         if !pass.is_empty() {
                             out.push(Dispatch::ToPane(std::mem::take(&mut pass)));
                         }
-                        if let Some(d) = d {
-                            out.push(d);
+                        out.append(&mut self.deferred);
+                    }
+                    match outcome {
+                        KeyOutcome::Pass => {
+                            pass.extend_from_slice(&artm_term::encode(*key, self.app_cursor_keys))
+                        }
+                        KeyOutcome::Consumed(d) => {
+                            consumed_anything = true;
+                            if !pass.is_empty() {
+                                out.push(Dispatch::ToPane(std::mem::take(&mut pass)));
+                            }
+                            if let Some(d) = d {
+                                out.push(d);
+                            }
                         }
                     }
-                },
+                }
                 InputEvent::Raw(raw) => {
                     if self.capture {
                         // An overlay has the keyboard, so a sequence artm's
@@ -501,7 +536,9 @@ impl InputRouter {
         let mut out = Vec::new();
         for event in events {
             if let InputEvent::Key(key) = event {
-                match self.key(key) {
+                let outcome = self.key(key);
+                out.append(&mut self.deferred);
+                match outcome {
                     KeyOutcome::Pass => {
                         out.push(Dispatch::ToPane(artm_term::encode(key, self.app_cursor_keys)));
                     }
@@ -633,6 +670,7 @@ impl InputRouter {
         if (!self.pending.is_empty() || self.oneshot) && key == Key::plain(KeyCode::Esc) {
             let chord = self.pending_chord();
             self.pending.clear();
+            self.fallback = None;
             self.oneshot = false;
             self.count = None;
             self.count_overflowed = false;
@@ -643,9 +681,18 @@ impl InputRouter {
         let chord = Chord(self.pending.clone());
 
         if let Some(binding) = self.keymap.get(self.mode, &chord) {
+            // Complete, but also the front of something longer: hold the answer
+            // rather than spending it, or the longer chord can never be typed.
+            // `self.count` is read and **not taken**, because the chord is not
+            // over and a count belongs to whichever binding finally fires.
+            if self.keymap.is_partial(self.mode, &self.pending) {
+                self.fallback = Some((binding.action.clone(), self.count.unwrap_or(1)));
+                return KeyOutcome::Consumed(Some(Dispatch::Pending(chord.to_string())));
+            }
             let action = binding.action.clone();
             let count = self.count.take().unwrap_or(1);
             self.pending.clear();
+            self.fallback = None;
             // A `mode.*` action is handled here rather than handed back, so
             // the router's own mode and the caller's view of it cannot drift.
             if let Some(next) = mode_action(&action) {
@@ -657,6 +704,23 @@ impl InputRouter {
 
         if self.keymap.is_partial(self.mode, &self.pending) {
             return KeyOutcome::Consumed(Some(Dispatch::Pending(chord.to_string())));
+        }
+
+        // Nothing continues this chord. If a shorter prefix of it was itself a
+        // binding, that is what the user asked for: fire it, then read this key
+        // again from scratch — in the mode the fallback may just have entered,
+        // so `[` then `j` is copy mode *and* a line down, with no key eaten and
+        // nothing waiting on a clock.
+        if let Some((action, count)) = self.fallback.take() {
+            self.pending.clear();
+            if let Some(next) = mode_action(&action) {
+                self.set_mode(next);
+                self.deferred.push(Dispatch::ModeChanged(next));
+            } else {
+                self.count = None;
+                self.deferred.push(Dispatch::Action { action, count });
+            }
+            return self.key(key);
         }
 
         let text = chord.to_string();
@@ -1025,7 +1089,12 @@ mod tests {
     #[test]
     fn mode_actions_are_applied_by_the_router_so_its_mode_cannot_drift() {
         let mut r = normal();
-        assert_eq!(r.feed(b"["), vec![Dispatch::ModeChanged(Mode::Copy)]);
+        // `[` is `mode.copy` and the front of `[ a`/`[ w`, so it waits; the
+        // next key that cannot continue it fires the mode change and is then
+        // read again in copy mode, where `x` is bound to nothing.
+        assert_eq!(r.feed(b"["), vec![Dispatch::Pending("[".into())]);
+        let out = r.feed(b"x");
+        assert!(out.contains(&Dispatch::ModeChanged(Mode::Copy)), "{out:?}");
         assert_eq!(r.mode(), Mode::Copy);
         assert_eq!(r.feed(b"v"), vec![Dispatch::ModeChanged(Mode::Visual)]);
         assert_eq!(r.mode(), Mode::Visual);
@@ -1437,7 +1506,9 @@ mod tests {
     #[test]
     fn a_half_typed_chord_takes_one_more_press_to_escape() {
         let mut r = normal();
-        let _ = r.feed(b"[");
+        // `[` waits for a key that cannot continue it (`[ a`/`[ w` exist), and
+        // `x` is unbound in copy mode, so this enters the mode and moves nothing.
+        let _ = r.feed(b"[x");
         assert_eq!(r.mode(), Mode::Copy);
         let d = r.feed(b"g");
         assert!(matches!(d.as_slice(), [Dispatch::Pending(_)]), "`g p` and `g n` exist: {d:?}");
@@ -1538,10 +1609,93 @@ mod tests {
         );
         assert_eq!(r.mode(), Mode::Insert);
         let mut r = normal();
-        let _ = r.feed(b"[");
+        let _ = r.feed(b"[x");
         assert_eq!(r.mode(), Mode::Copy);
         let _ = r.feed(b"\x1b");
         let _ = r.flush_timeout();
         assert_eq!(r.mode(), Mode::Insert, "copy mode's own `<Esc>` still fires");
+    }
+
+    // ------------------------------- a prefix that is also a binding of its own
+
+    /// The whole of the `[` ambiguity, which `artm keys check` has reported
+    /// since the keymap was written: `[` is `mode.copy` **and** the front of
+    /// `[ a` and `[ w`. Firing the short one on sight made the long ones
+    /// unreachable.
+    #[test]
+    fn a_longer_chord_is_reachable_through_a_prefix_that_is_itself_bound() {
+        let mut r = normal();
+        assert!(
+            matches!(r.feed(b"[").as_slice(), [Dispatch::Pending(c)] if c == "["),
+            "`[` waits, because something longer starts with it"
+        );
+        assert_eq!(r.mode(), Mode::Normal, "and copy mode has not been entered");
+        assert_eq!(
+            r.feed(b"a"),
+            vec![Dispatch::Action { action: "agent.prev_pane".to_owned(), count: 1 }],
+            "`[ a` was unreachable before this rule"
+        );
+        assert!(r.pending_keys().is_empty());
+    }
+
+    /// And the short one still happens — on the first key that cannot continue
+    /// the chord, which is then read again in the mode it just entered. No key
+    /// is eaten and nothing waits on a clock.
+    #[test]
+    fn a_key_that_cannot_continue_fires_the_prefix_and_is_then_read_again() {
+        let mut r = normal();
+        let _ = r.feed(b"[");
+        let out = r.feed(b"j");
+        assert_eq!(
+            out,
+            vec![
+                Dispatch::ModeChanged(Mode::Copy),
+                Dispatch::Action { action: "copy.down".to_owned(), count: 1 },
+            ],
+            "copy mode, then a line down, in that order: {out:?}"
+        );
+        assert_eq!(r.mode(), Mode::Copy);
+    }
+
+    /// `<Esc>` abandons the chord *and* its fallback: a user who changed their
+    /// mind about `[` does not get copy mode as a parting gift.
+    #[test]
+    fn escape_abandons_the_prefix_as_well_as_the_chord() {
+        let mut r = normal();
+        let _ = r.feed(b"[");
+        assert_eq!(r.feed(b"\x1b"), vec![], "the decoder holds a lone `<Esc>`");
+        let d = r.flush_timeout();
+        assert!(d.iter().any(|x| matches!(x, Dispatch::Cancelled(_))), "{d:?}");
+        assert_eq!(r.mode(), Mode::Normal, "copy mode was not entered");
+        assert!(r.pending_keys().is_empty());
+    }
+
+    /// A count belongs to whichever binding finally fires, so it survives the
+    /// wait rather than being spent by the prefix that is still undecided.
+    #[test]
+    fn a_count_survives_a_prefix_that_is_waiting() {
+        let mut r = normal();
+        let _ = r.feed(b"3");
+        let _ = r.feed(b"[");
+        assert_eq!(
+            r.feed(b"a"),
+            vec![Dispatch::Action { action: "agent.prev_pane".to_owned(), count: 3 }],
+            "`3 [ a` moves three"
+        );
+    }
+
+    /// Switching mode throws the fallback away with the chord. Keeping one
+    /// would spend the old mode's binding on the new mode's first key.
+    #[test]
+    fn a_mode_switch_drops_a_waiting_prefix() {
+        let mut r = normal();
+        let _ = r.feed(b"[");
+        r.set_mode(Mode::Normal);
+        let out = r.feed(b"j");
+        assert_eq!(
+            out,
+            vec![Dispatch::Action { action: "pane.focus_down".to_owned(), count: 1 }],
+            "`j` is normal mode's own, with no copy mode arriving first: {out:?}"
+        );
     }
 }

@@ -8,7 +8,13 @@
 
 use artm_config::{Key, KeyCode, Mods};
 
+use crate::appearance::{Appearance, Rgb};
+
 /// Something the user did.
+///
+/// Or, for the last two, something the terminal *answered*. A terminal's reply
+/// to a query arrives on the same descriptor as the user's typing, interleaved
+/// with it, so it is decoded here or it is decoded twice.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum InputEvent {
     Key(Key),
@@ -16,6 +22,20 @@ pub enum InputEvent {
     /// A bracketed paste's contents, with the markers stripped.
     Paste(Vec<u8>),
     Focus(bool),
+    /// The terminal's own answer to "are you light or dark?", solicited by
+    /// [`appearance::QUERY`](crate::appearance::QUERY) or pushed unasked after
+    /// [`appearance::SUBSCRIBE`](crate::appearance::SUBSCRIBE).
+    ///
+    /// Never [`Appearance::Unknown`]: this event means the terminal said
+    /// something, and `Unknown` is what a caller has when no such event
+    /// arrived. See [`crate::appearance::AppearanceProbe`].
+    Appearance(Appearance),
+    /// The background colour, from an `OSC 11` reply.
+    ///
+    /// Carried rather than reduced to a verdict on the spot, because the
+    /// precedence between this and an [`InputEvent::Appearance`] is a policy
+    /// and the decoder does not hold policies.
+    Background(Rgb),
     /// Bytes the decoder did not recognise. Forwarded rather than dropped.
     Raw(Vec<u8>),
 }
@@ -86,6 +106,9 @@ enum State {
     Escape,
     /// Inside a `CSI` sequence.
     Csi,
+    /// Inside an `OSC` string — a terminal's reply to a colour query, in
+    /// practice, since nothing else sends artm one.
+    Osc,
     /// Accumulating a bracketed paste.
     Paste,
 }
@@ -188,6 +211,8 @@ impl InputDecoder {
                 self.pending.push(b);
                 if b == b'[' {
                     self.state = State::Csi;
+                } else if b == b']' {
+                    self.state = State::Osc;
                 } else if b == b'O' {
                     // SS3: application-mode cursor keys.
                     self.state = State::Csi;
@@ -204,6 +229,29 @@ impl InputDecoder {
                     if let Some(c) = char::from_u32(u32::from(b)) {
                         out.push(InputEvent::Key(Key::new(KeyCode::Char(c), Mods::ALT)));
                     }
+                }
+            }
+            State::Osc => {
+                self.pending.push(b);
+                // An OSC string ends at a BEL or at a string terminator. Both
+                // are in use: xterm's original reply is BEL-terminated and the
+                // standard one is `ESC \`, and a terminal picks for itself.
+                if b == 0x07 || self.pending.ends_with(b"\x1b\\") {
+                    let seq = std::mem::take(&mut self.pending);
+                    self.state = State::Ground;
+                    match decode_osc(&seq) {
+                        Some(ev) => out.push(ev),
+                        // Not a reply artm asked for: pass it on, the same
+                        // bargain the CSI path makes.
+                        None => out.push(InputEvent::Raw(seq)),
+                    }
+                } else if self.pending.len() > 256 {
+                    // Runaway string. An unterminated OSC would otherwise
+                    // swallow everything the user typed after it, including the
+                    // keystroke they would use to get out.
+                    let seq = std::mem::take(&mut self.pending);
+                    self.state = State::Ground;
+                    out.push(InputEvent::Raw(seq));
                 }
             }
             State::Csi => {
@@ -359,6 +407,20 @@ fn decode_csi(seq: &[u8], decode_mouse: bool) -> Option<InputEvent> {
         }));
     }
 
+    // A private-parameter DSR reply: `CSI ? 997 ; 1 n` is the terminal saying
+    // it is dark. Checked before the generic parameter parse because `?997`
+    // would otherwise parse as the number zero and be compared against the
+    // cursor-key table.
+    if let Some(private) = params_text.strip_prefix('?') {
+        if final_byte == b'n' {
+            // `None` for anything else in this space, which falls through to
+            // `Raw` and reaches the pane: there are other `CSI ? … n` reports,
+            // and one artm does not know is not one artm may eat.
+            return crate::appearance::parse_report(private).map(InputEvent::Appearance);
+        }
+        return None;
+    }
+
     let params: Vec<u16> = params_text.split(';').map(|p| p.parse().unwrap_or(0)).collect();
     let mods = params.get(1).copied().map_or(Mods::empty(), decode_mods);
 
@@ -391,6 +453,17 @@ fn decode_csi(seq: &[u8], decode_mouse: bool) -> Option<InputEvent> {
         _ => return None,
     };
     Some(InputEvent::Key(Key::new(code, mods)))
+}
+
+/// Decode an `OSC` string, which for artm means a colour reply or nothing.
+///
+/// `seq` is the whole thing including the `ESC ]` and its terminator, because
+/// the caller passes on exactly these bytes when this returns `None`.
+fn decode_osc(seq: &[u8]) -> Option<InputEvent> {
+    let body = seq.strip_prefix(b"\x1b]")?;
+    let body = body.strip_suffix(b"\x1b\\").or_else(|| body.strip_suffix(b"\x07")).unwrap_or(body);
+    let text = std::str::from_utf8(body).ok()?;
+    crate::appearance::parse_background(text).map(InputEvent::Background)
 }
 
 /// Encode a key back into bytes for a pane's child.
@@ -627,6 +700,115 @@ mod tests {
         assert_eq!(mouse(decode(b"\x1b[<8;1;1M")).mods, Mods::ALT);
         assert_eq!(mouse(decode(b"\x1b[<16;1;1M")).mods, Mods::CTRL);
         assert_eq!(mouse(decode(b"\x1b[<20;1;1M")).mods, Mods::SHIFT | Mods::CTRL);
+    }
+
+    // ------------------------------------------------ the terminal's replies
+
+    /// The appearance reply is decoded here, with everything else the terminal
+    /// sends, rather than by a reader of its own. A second private path for one
+    /// sequence would have to steal bytes out of the same stream this decoder
+    /// is reading, and the two would disagree about where a sequence ended.
+    #[test]
+    fn both_appearance_replies_decode_to_an_appearance_event() {
+        assert_eq!(
+            decode(b"\x1b[?997;1n"),
+            vec![InputEvent::Appearance(crate::appearance::Appearance::Dark)]
+        );
+        assert_eq!(
+            decode(b"\x1b[?997;2n"),
+            vec![InputEvent::Appearance(crate::appearance::Appearance::Light)]
+        );
+    }
+
+    /// A reply does not arrive alone or on a boundary. It arrives in the middle
+    /// of whatever the user is typing, possibly split across two reads, and the
+    /// keystrokes either side of it must survive intact — a dropped character
+    /// is a worse bug than an unanswered query.
+    #[test]
+    fn an_appearance_reply_interleaved_with_typing_loses_neither() {
+        assert_eq!(
+            decode(b"ab\x1b[?997;2ncd"),
+            vec![
+                InputEvent::Key(Key::char('a')),
+                InputEvent::Key(Key::char('b')),
+                InputEvent::Appearance(crate::appearance::Appearance::Light),
+                InputEvent::Key(Key::char('c')),
+                InputEvent::Key(Key::char('d')),
+            ]
+        );
+
+        // And split across reads, which is how it will usually arrive: the
+        // query goes out at attach and the answer races the first keystroke.
+        let mut d = InputDecoder::new();
+        let mut out = Vec::new();
+        d.feed(b"x\x1b[?99", &mut out);
+        assert_eq!(out, vec![InputEvent::Key(Key::char('x'))]);
+        assert!(d.is_mid_sequence());
+        d.feed(b"7;1n", &mut out);
+        d.feed(b"y", &mut out);
+        assert_eq!(
+            out,
+            vec![
+                InputEvent::Key(Key::char('x')),
+                InputEvent::Appearance(crate::appearance::Appearance::Dark),
+                InputEvent::Key(Key::char('y')),
+            ]
+        );
+    }
+
+    /// The fallback's reply, in both terminators terminals use. An OSC used to
+    /// decode as `Alt+]` followed by its own text as keystrokes, which is the
+    /// shape of bug that makes a terminal reply look like the user typing.
+    #[test]
+    fn a_background_reply_decodes_to_a_colour_under_either_terminator() {
+        let colour = crate::appearance::Rgb::new(0x1e, 0x1e, 0x2e);
+        assert_eq!(
+            decode(b"\x1b]11;rgb:1e1e/1e1e/2e2e\x1b\\"),
+            vec![InputEvent::Background(colour)]
+        );
+        assert_eq!(decode(b"\x1b]11;rgb:1e1e/1e1e/2e2e\x07"), vec![InputEvent::Background(colour)]);
+        assert_eq!(
+            decode(b"a\x1b]11;rgb:ff/ff/ff\x07b"),
+            vec![
+                InputEvent::Key(Key::char('a')),
+                InputEvent::Background(crate::appearance::Rgb::new(255, 255, 255)),
+                InputEvent::Key(Key::char('b')),
+            ]
+        );
+    }
+
+    /// Same bargain as the CSI path: an OSC artm did not ask for belongs to
+    /// whoever did, so it is forwarded byte for byte.
+    #[test]
+    fn an_osc_artm_did_not_ask_for_is_passed_through_rather_than_dropped() {
+        let seq = b"\x1b]0;a window title\x07";
+        match decode(seq).as_slice() {
+            [InputEvent::Raw(bytes)] => assert_eq!(bytes, seq),
+            other => panic!("expected raw passthrough, got {other:?}"),
+        }
+    }
+
+    /// An unterminated OSC would otherwise swallow every keystroke after it,
+    /// including the one the user would press to escape.
+    #[test]
+    fn a_runaway_osc_does_not_buffer_forever() {
+        let long: Vec<u8> =
+            b"\x1b]11;".iter().copied().chain(std::iter::repeat_n(b'1', 400)).collect();
+        let evs = decode(&long);
+        assert!(!evs.is_empty(), "the decoder must give up and pass the bytes on");
+        assert!(matches!(evs[0], InputEvent::Raw(_)));
+    }
+
+    /// A paste containing a colour reply is a paste, not a reply. The same
+    /// property `escape_sequences_inside_a_paste_are_not_interpreted` pins for
+    /// keys: pasted text must not be able to tell artm what its terminal looks
+    /// like.
+    #[test]
+    fn a_reply_inside_a_paste_is_not_interpreted() {
+        assert_eq!(
+            decode(b"\x1b[200~\x1b]11;rgb:ff/ff/ff\x07\x1b[?997;2n\x1b[201~"),
+            vec![InputEvent::Paste(b"\x1b]11;rgb:ff/ff/ff\x07\x1b[?997;2n".to_vec())]
+        );
     }
 
     #[test]

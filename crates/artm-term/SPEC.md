@@ -237,6 +237,142 @@ routinely run inside ssh inside another multiplexer, where `$TERM` says very
 little about the real terminal at the far end. Minimal caps assume nothing;
 synchronized output in particular is never assumed.
 
+## artm asks the terminal whether it is light or dark
+
+artm states in three SPECs that **a distinction a reader must not miss is a
+glyph, not a colour, because a user in a light terminal cannot see the colour.**
+The rule is right. Until this landed, nothing in this workspace had ever asked
+which kind of terminal it was in, so the rule's premise was an assumption with a
+rule built on top of it.
+
+`appearance.rs` asks, and there are two questions because there are two kinds of
+answer:
+
+| Question | Sequence | Answer |
+|---|---|---|
+| What are you? | `CSI ? 996 n` | `CSI ? 997 ; 1 n` dark, `CSI ? 997 ; 2 n` light |
+| Tell me when that changes | `CSI ? 2031 h` | the same reply, unasked, on a theme change |
+| What colour is your background? | `OSC 11 ; ? ST` | `OSC 11 ; rgb:…` — the fallback |
+
+> **Normative.** A terminal that answers nothing is **`Unknown`**, not `Dark`.
+> Guessing dark is how a user in a light terminal gets an interface they cannot
+> read, and the guess is invisible when it is wrong: it looks exactly like a
+> terminal that answered. `Unknown` is the honest third answer and it is the one
+> that lets a caller choose something legible on both. `Appearance::default()`
+> is `Unknown` for the same reason — a struct literal must not be able to
+> reintroduce the guess.
+
+> **Normative.** The replies are decoded by `InputDecoder`, with everything else
+> the terminal sends. A terminal's answer arrives on the same descriptor as the
+> user's typing and interleaved with it, so a second, private reader for one
+> sequence would have to take bytes out of the stream this decoder is reading,
+> and the two would disagree about where a sequence ended. The decoder gained an
+> `OSC` state for this, which it had never had: an `OSC` used to decode as
+> `Alt+]` followed by its own text as keystrokes.
+
+> **Normative.** There is **one** relative-luminance function, in
+> `appearance::relative_luminance`. The review that prompted this records that
+> the reference project carries three independent copies of the same
+> constant-laden arithmetic; three copies are three chances for one to drift,
+> and the drift is invisible because each copy looks right on its own.
+
+> **Normative.** The `2031` subscription is **one entry on the terminal's mode
+> stack and it is given back.** `AnsiBackend::enter_sequences` sets it and
+> `TtyGuard`'s leave sequences undo it, first in the list, because it is the one
+> mode there that makes the terminal keep *sending*: a multiplexer that exited
+> without undoing it leaves the shell underneath reading `CSI ? 997 ; n` as
+> keystrokes every time the user changes their theme.
+
+Both queries go out together rather than the colour query being held back until
+the first times out. One round trip instead of two and no timer, at the cost of
+one short sequence to a terminal that was going to answer properly — and because
+either can therefore arrive first, `AppearanceProbe` holds the precedence:
+**a terminal's own report beats an inference from its colour, in either order of
+arrival**, and a *later* report replaces an earlier one, which is the whole
+reason to subscribe. A probe that let the newest answer win would flicker on
+exactly the terminals that are best at this.
+
+The threshold is **not** `0.5`. A background is light when black text on it
+reads better than white text, and WCAG's contrast ratios say exactly where that
+crossover is: `(L + 0.05)² = 1.05 × 0.05`, so `L = √0.0525 − 0.05 ≈ 0.1791`.
+Choosing the crossover rather than the midpoint of a scale matters because the
+crossover is the decision a caller is actually making.
+
+### What the first caller will need
+
+**artm has no palette.** Colours are index constants at their call sites, so
+there is nothing here to plug an appearance into, and plumbing it into the
+drawing is deliberately not part of this. What a palette will need from this
+crate, when there is one:
+
+1. `InputRouter::appearance()` — already wired, in `crates/artm/src/keys.rs`.
+   The replies are **consumed** there and never forwarded to a pane: artm asked
+   the question, and a child's own query reaches the daemon's emulator rather
+   than this decoder.
+2. `AppearanceProbe::is_authoritative()`, to tell "this terminal says it is
+   light" from "artm thinks it is", which a caller offering a `--theme`
+   override wants to report differently.
+3. `AppearanceProbe::background()`, the colour itself rather than the verdict: a
+   theme that blends with the user's background needs the background.
+4. **A repaint when it changes.** The subscription means the answer can arrive
+   at any time, including hours in. A palette that reads the appearance once at
+   attach has implemented the query and not the subscription; the caller has to
+   `Compositor::invalidate` on a second report, because every cell on the screen
+   is now the wrong colour and the compositor has no way to know it.
+
+## Measuring the diff: `render_prof`
+
+The compositor's whole claim is that a one-character change costs a
+one-character write, and nothing here could tell you whether that held on a real
+screen rather than in a test somebody wrote by hand. `render_prof` answers it
+for the frames an agent is producing right now, in **four numbers**:
+
+| Metric | What it tells you |
+|---|---|
+| `render.scanned_cells` | how much screen was considered |
+| `render.changed_cells` | how much of it moved |
+| `render.changed_runs` | how *fragmented* the movement was |
+| `render.bytes_emitted` | what the terminal actually received |
+| `render.encode_us` | and how long deciding took |
+
+`changed_runs` is the one that is easy to leave out and the one that earns its
+place: forty single-cell changes and one forty-cell change have the same
+`changed_cells` and nothing like the same cost. `bytes_emitted` is the answer the
+other three are predicting, and the only one the terminal sees.
+
+> **Normative.** Off by default. `ARTM_RENDER_PROF` turns it on, resolved once
+> through a `OnceLock<bool>`, so a call site costs one atomic load. `timer()`
+> returns an `Option` that is `None` when disabled, which is what makes an
+> instrumented call site two lines with no `if` in it and no second code path to
+> get wrong.
+
+> **Normative.** It reports through `tracing` — `info`, target
+> `artm_term::render_prof`, one line per second — and **never to `stdout`**.
+> This crate owns a terminal file descriptor: a `print!` here lands in the
+> middle of the frame it was measuring, and a direct `stdout()` write escapes
+> libtest's capture into the developer's own terminal. That is not
+> hypothetical; see `the_leave_sequences_are_written_to_the_owned_fd_not_stdout`
+> and the rule in [AGENT.md](../../AGENT.md). A source-level test fails the
+> build if a write to either stream comes back.
+
+> **Normative.** The metric names are the interface. A run profiled today is
+> compared with a run profiled next month by grepping for these strings, so
+> `METRICS` lists them in a fixed order, a test pins the spellings, and a rename
+> is a silent break of every saved comparison rather than a build failure.
+
+The four counts are gathered **unconditionally**, which is a deliberate
+departure from gating everything. None of them needs a per-cell counter:
+scanned cells is the screen's area, and changed cells and changed runs
+accumulate once per emitted span — of which a quiet frame has none and a busy
+frame has a few dozen. A branch inside the diff's inner loop to save four
+additions per frame would cost more than it saved and would put a conditional in
+the hot path this exists to measure. `Compositor::encode_with_stats` returns
+those three alongside the ops, so a test can assert that the figures reported
+are the figures the diff produced; a profiler whose numbers are only ever read
+out of a log is a profiler nobody can check. The fourth belongs to the backend,
+because only the backend knows it, and `AnsiBackend::last_frame_bytes` exposes
+it whether or not the profiler is on, for the same reason.
+
 ## Rendering
 
 The ANSI backend is more than a `write!` loop in two respects:
@@ -332,7 +468,8 @@ unusable session. A zero size falls back to something usable.
   it or drop both the shim and the dependency.
 - `unicode-width` is declared and unused: the compositor does no wide-char
   accounting of its own, though the grid does.
-- `tracing` is declared and unused.
+- ~~`tracing` is declared and unused.~~ **Closed:** `render_prof` reports
+  through it, which is also the only thing this crate may report through.
 - ~~**The test binary has twice killed the controlling session.**~~ **Closed,
   2026-12-11; the suite is in the test gate and passes 90.** Kept here because
   the shape of the mistake is the open decision that survives it. This bullet

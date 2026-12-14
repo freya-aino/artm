@@ -354,6 +354,31 @@ better trade.
   `CSI ? 2031 h` to subscribe, `CSI ? 996 n` to query, `CSI ? 997;1n|2n` in reply,
   with a luminance fallback computed from the OSC 11 background. The difference
   between "we chose a dark palette" and "we asked".
+
+  **Implemented** — *"Ask the terminal what colour it is, and say so when it
+  will not"*. `crates/artm-term/src/appearance.rs`, with the replies decoded by
+  `InputDecoder` rather than by a private reader of one sequence — which is what
+  made the decoder finally grow an `OSC` state, having previously decoded one as
+  `Alt+]` followed by its own text as keystrokes. Three departures. A terminal
+  that answers nothing is **`Unknown`**, not `Dark`, and `Appearance::default()`
+  is `Unknown` too, so a struct literal cannot reintroduce the guess; the review
+  calls the three copies of the luminance arithmetic a drift risk, so artm has
+  exactly one, and the threshold is **derived** rather than picked — the
+  crossover where black text and white text are equally readable, `√0.0525 −
+  0.05`, out of WCAG's own contrast formula, which is the question a caller is
+  actually asking rather than the midpoint of a scale. Both queries go out
+  together rather than the colour query waiting on a timeout, so
+  `AppearanceProbe` holds the precedence: a report beats an inference in either
+  order of arrival, and a later report replaces an earlier one. The `2031`
+  subscription is one entry on the terminal's mode stack and it is given back,
+  first in `TtyGuard`'s leave sequences, because it is the one mode there that
+  makes the terminal keep *sending*. **artm has no palette** (§4.12 names
+  herdr's hue-named slots as the reason not to copy theirs either), so nothing
+  is wired into the drawing; the capability stops at `InputRouter::appearance()`
+  and [artm-term's SPEC](crates/artm-term/SPEC.md#what-the-first-caller-will-need)
+  states what the first caller will need — including the item easiest to miss,
+  that a palette must repaint on a *second* report rather than read the
+  appearance once at attach.
 - **A sidebar row is a token list** whose empty tokens vanish, with separators a
   function of the *pair* (`src/ui/sidebar/tokens.rs:180-188`), and a width policy
   of **rightmost yields first, every survivor keeps one column**
@@ -384,6 +409,22 @@ better trade.
   compositor diff works — scanned cells, changed cells, changed **runs**, bytes
   emitted. `timer()` returns `Option` so an instrumented call site is two lines
   and costs one atomic load when off.
+
+  **Implemented** — *"Ask the terminal what colour it is, and say so when it
+  will not"*. `crates/artm-term/src/render_prof.rs`, `ARTM_RENDER_PROF`, the
+  same four numbers and the same `Option`-returning timer, because all of that
+  was right. What this tree added is three requirements of its own. It reports
+  through `tracing` and **never to `stdout`** — a rule rather than a preference
+  in a crate that owns a terminal fd, and a source-level test fails the build if
+  a write to either stream comes back. The metric names are pinned by a test,
+  because a run profiled today is compared with one profiled next month by
+  grepping for exactly those strings. And the figures are assertable rather than
+  only loggable: `Compositor::encode_with_stats` hands back the three the diff
+  owns and `AnsiBackend::last_frame_bytes` the one the backend owns, whether or
+  not the profiler is on, since a number that can only be read out of a log is a
+  number nobody can check. The counts are gathered unconditionally — none needs
+  a per-cell counter, so a branch in the diff's inner loop would cost more than
+  it saved and would put a conditional in the hot path being measured.
 - **Selections store absolute screen-buffer rows, not viewport rows**
   (`src/selection.rs:12-13`, `:33-44`) — *"That keeps selection stable while the
   pane scrolls."* artm's copy mode reached the same four lines of arithmetic

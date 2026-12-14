@@ -272,6 +272,40 @@ pub struct Chrome {
     pub borders: Vec<Frame>,
 }
 
+/// What one call to [`Compositor::encode`] cost.
+///
+/// Three of the four numbers in [`crate::render_prof`]; the fourth, bytes
+/// emitted, belongs to the backend because only the backend knows it. Public so
+/// a test can assert the figures the profiler reports are the figures the diff
+/// actually produced, rather than reading them back out of a log.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FrameStats {
+    /// Cells the diff looked at. The screen's area, on any frame that was not
+    /// short-circuited.
+    pub scanned_cells: u64,
+    /// Cells the diff decided to write, including the short matching runs it
+    /// bridged rather than paying a cursor move to skip.
+    pub changed_cells: u64,
+    /// Run-length runs those cells compressed into. The fragmentation: forty
+    /// single-cell changes and one forty-cell change have the same
+    /// `changed_cells` and nothing like the same cost.
+    pub changed_runs: u64,
+}
+
+impl FrameStats {
+    /// Hand these to the profiler.
+    ///
+    /// A no-op when it is off — see [`crate::render_prof::count`] — so this is
+    /// called unconditionally rather than behind a test the caller has to
+    /// remember.
+    pub fn report(self) {
+        use crate::render_prof::{CHANGED_CELLS, CHANGED_RUNS, SCANNED_CELLS, count};
+        count(SCANNED_CELLS, self.scanned_cells);
+        count(CHANGED_CELLS, self.changed_cells);
+        count(CHANGED_RUNS, self.changed_runs);
+    }
+}
+
 /// Composes frames and diffs them.
 #[derive(Debug)]
 pub struct Compositor {
@@ -534,6 +568,23 @@ impl Compositor {
     /// simply not commit and try the same frame again.
     #[must_use]
     pub fn encode(&self) -> Vec<RenderOp> {
+        let _timer = crate::render_prof::timer(crate::render_prof::ENCODE);
+        let (ops, stats) = self.encode_with_stats();
+        stats.report();
+        ops
+    }
+
+    /// [`Self::encode`], and what the diff cost to produce.
+    ///
+    /// The numbers behind
+    /// [`render_prof`](crate::render_prof) in a form a test can assert on
+    /// directly, because a profiler whose figures are only ever read out of a
+    /// log is a profiler nobody can check. They are gathered unconditionally:
+    /// see that module for why none of them needs a per-cell counter and why a
+    /// branch in the inner loop would cost more than it saved.
+    #[must_use]
+    pub fn encode_with_stats(&self) -> (Vec<RenderOp>, FrameStats) {
+        let mut stats = FrameStats::default();
         let mut ops = Vec::new();
         if self.caps.sync_output {
             ops.push(RenderOp::SyncBegin);
@@ -553,10 +604,15 @@ impl Compositor {
             // repaint rather than an erase — the cells are covered, and never
             // uncovered first.
             if self.repaint {
+                let runs = Self::runs_of(back);
+                stats.scanned_cells += back.len() as u64;
+                stats.changed_cells += back.len() as u64;
+                stats.changed_runs += runs.len() as u64;
                 ops.push(RenderOp::MoveTo(Pos::new(0, row)));
-                ops.push(RenderOp::Cells(Self::runs_of(back)));
+                ops.push(RenderOp::Cells(runs));
                 continue;
             }
+            stats.scanned_cells += back.len() as u64;
             let front = self.front.row(row);
             let mut col = 0usize;
             while col < back.len() {
@@ -600,8 +656,13 @@ impl Compositor {
                 debug_assert!(end > start, "the span must advance past `start`");
 
                 let Ok(start_col) = u16::try_from(start) else { break };
+                let runs = Self::runs_of(&back[start..end]);
+                // One add per span, not per cell: a quiet frame has no spans
+                // and a busy one has a few dozen.
+                stats.changed_cells += (end - start) as u64;
+                stats.changed_runs += runs.len() as u64;
                 ops.push(RenderOp::MoveTo(Pos::new(start_col, row)));
-                ops.push(RenderOp::Cells(Self::runs_of(&back[start..end])));
+                ops.push(RenderOp::Cells(runs));
                 col = end;
             }
         }
@@ -616,9 +677,9 @@ impl Compositor {
         // Nothing changed: drop the sync wrapper rather than presenting an empty
         // frame, which would still cost a write.
         if ops.iter().all(|o| matches!(o, RenderOp::SyncBegin | RenderOp::SyncEnd)) {
-            return Vec::new();
+            return (Vec::new(), stats);
         }
-        ops
+        (ops, stats)
     }
 
     /// A span of cells as run-length pairs.
@@ -761,6 +822,66 @@ mod tests {
         c.compose(&[(Rect::new(0, 0, 40, 10), &g)], &Chrome::default());
         let ops = c.diff();
         assert!(ops.is_empty(), "a still screen must cost nothing, got {ops:?}");
+    }
+
+    /// The four numbers the profiler reports have to be the four numbers the
+    /// diff produced, and a figure read back out of a log cannot be checked
+    /// against anything. So they are asserted here, against a diff whose answer
+    /// is countable by hand.
+    ///
+    /// The frame: an 80x4 screen showing `"hello world"`, then the same screen
+    /// with the word made plural. Four rows of eighty is 320 cells scanned
+    /// whichever frame it is, and the three figures either side of that are
+    /// what separate a working diff from a broken one.
+    #[test]
+    fn the_four_counters_report_what_they_claim_for_a_known_diff() {
+        /// `changed_cells` and `changed_runs` as the emitted ops say they are,
+        /// which is the cross-check: the counters must measure the work rather
+        /// than a number that happens to be near it.
+        fn from_ops(ops: &[RenderOp]) -> (u64, u64) {
+            let mut cells = 0;
+            let mut runs = 0;
+            for op in ops {
+                if let RenderOp::Cells(r) = op {
+                    cells += r.iter().map(|run| u64::from(run.len)).sum::<u64>();
+                    runs += r.len() as u64;
+                }
+            }
+            (cells, runs)
+        }
+
+        let size = Size::new(80, 4);
+        let mut c = Compositor::new(size, caps());
+        let before = grid_with("hello world", size);
+        c.compose(&[(Rect::new(0, 0, 80, 4), &before)], &Chrome::default());
+
+        // The first frame is a repaint, so every cell of every row is written:
+        // changed is scanned. The runs are countable by hand — row 0 is
+        // `h e ll o ␣ w o r l d` and then one run of 69 blanks, so eleven, and
+        // each of the three blank rows below it is one run of eighty.
+        let (ops, repaint) = c.encode_with_stats();
+        assert_eq!(repaint.scanned_cells, 320);
+        assert_eq!(repaint.changed_cells, 320, "a repaint writes the blanks too");
+        assert_eq!(repaint.changed_runs, 14, "11 + 1 + 1 + 1");
+        assert_eq!(from_ops(&ops), (repaint.changed_cells, repaint.changed_runs));
+        c.commit();
+
+        // One cell on one row of four. `end` advances only past a cell known to
+        // differ, so the three matching blanks the scan looked at past the `s`
+        // are not written: one changed cell, one run.
+        let after = grid_with("hello worlds", size);
+        c.compose(&[(Rect::new(0, 0, 80, 4), &after)], &Chrome::default());
+        let (ops, edit) = c.encode_with_stats();
+        assert_eq!(edit, FrameStats { scanned_cells: 320, changed_cells: 1, changed_runs: 1 });
+        assert_eq!(from_ops(&ops), (1, 1));
+        c.commit();
+
+        // And a still screen: scanned in full, nothing written. That ratio is
+        // what the profiler exists to put in front of somebody.
+        c.compose(&[(Rect::new(0, 0, 80, 4), &after)], &Chrome::default());
+        let (ops, still) = c.encode_with_stats();
+        assert!(ops.is_empty());
+        assert_eq!(still, FrameStats { scanned_cells: 320, changed_cells: 0, changed_runs: 0 });
     }
 
     #[test]

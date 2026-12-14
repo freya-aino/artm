@@ -42,6 +42,9 @@ pub struct AnsiBackend<W: Write> {
     /// The input-reporting modes this terminal has been *told*, so
     /// [`Self::set_input_modes`] can write only the difference.
     input_modes: ModeFlags,
+    /// The size of the last frame assembled, which is the number
+    /// [`crate::render_prof`] calls `render.bytes_emitted`.
+    last_frame_bytes: usize,
 }
 
 impl<W: Write> AnsiBackend<W> {
@@ -56,7 +59,18 @@ impl<W: Write> AnsiBackend<W> {
             cursor: Pos::new(0, 0),
             in_frame: false,
             input_modes: ModeFlags::empty(),
+            last_frame_bytes: 0,
         }
+    }
+
+    /// How many bytes the last frame cost this terminal.
+    ///
+    /// The figure handed to [`crate::render_prof`], readable whether or not the
+    /// profiler is on — so a test can check that the number reported is the
+    /// number written, which is the one thing a log cannot tell you.
+    #[must_use]
+    pub const fn last_frame_bytes(&self) -> usize {
+        self.last_frame_bytes
     }
 
     /// Sequences to put the terminal into the state a client needs.
@@ -68,12 +82,26 @@ impl<W: Write> AnsiBackend<W> {
     /// quietly stopped working in exchange for nothing. Tracking is turned on
     /// by [`Self::set_input_modes`] while something actually wants it, and is
     /// off the rest of the time, which is most of the time at a shell prompt.
+    ///
+    /// It also **asks the terminal whether it is light or dark**, because artm
+    /// has a rule about light terminals whose premise it had never once
+    /// checked. Both questions go out together — `CSI ? 996 n` and
+    /// `OSC 11 ; ?` — rather than the second being held back until the first
+    /// times out: one round trip instead of two, and no timer, at the cost of
+    /// one short sequence to a terminal that was going to answer the first
+    /// properly. [`crate::appearance::AppearanceProbe`] holds which answer
+    /// wins. The subscription alongside them, `CSI ? 2031 h`, is the only
+    /// reason a terminal going light at dusk is ever noticed; `TtyGuard`'s
+    /// leave sequences give it back.
     #[must_use]
     pub fn enter_sequences(&self) -> Vec<u8> {
         let mut v = Vec::new();
         v.extend_from_slice(b"\x1b[?1049h"); // alternate screen
         v.extend_from_slice(b"\x1b[?2004h"); // bracketed paste
         v.extend_from_slice(b"\x1b[?1004h"); // focus reporting
+        v.extend_from_slice(crate::appearance::SUBSCRIBE);
+        v.extend_from_slice(crate::appearance::QUERY);
+        v.extend_from_slice(crate::appearance::BACKGROUND_QUERY);
         v.extend_from_slice(b"\x1b[2J\x1b[H");
         v
     }
@@ -369,6 +397,12 @@ impl<W: Write + std::fmt::Debug> RenderBackend for AnsiBackend<W> {
             self.buf.extend_from_slice(b"\x1b[?2026l");
         }
         self.in_frame = false;
+        // The fourth of the profiler's four numbers, and the only one the
+        // terminal actually sees: the other three predict it. Recorded before
+        // the write rather than after, because a frame that failed to go out
+        // still says what the diff decided to spend.
+        self.last_frame_bytes = self.buf.len();
+        crate::render_prof::count(crate::render_prof::BYTES_EMITTED, self.buf.len() as u64);
         // One write for the whole frame.
         self.out.write_all(&self.buf).map_err(artm_core::Error::Io)?;
         self.out.flush().map_err(artm_core::Error::Io)?;
@@ -465,6 +499,62 @@ mod tests {
             assert!(!enter.contains(code), "the mouse is not claimed at attach: {enter:?}");
         }
         assert!(enter.contains("\x1b[?1049h"), "the alternate screen still is");
+    }
+
+    /// artm states in three SPECs that a user in a light terminal cannot see a
+    /// colour, and until this landed it had never asked which kind of terminal
+    /// it was in. Both questions go out at attach, and the subscription with
+    /// them, or the rule has no premise.
+    #[test]
+    fn entering_asks_the_terminal_whether_it_is_light_or_dark() {
+        let b = AnsiBackend::new(Vec::new(), Size::new(80, 24), TermCaps::minimal());
+        let enter = b.enter_sequences();
+        for expected in [
+            crate::appearance::SUBSCRIBE,
+            crate::appearance::QUERY,
+            crate::appearance::BACKGROUND_QUERY,
+        ] {
+            assert!(
+                enter.windows(expected.len()).any(|w| w == expected),
+                "{:?} missing from {:?}",
+                String::from_utf8_lossy(expected),
+                String::from_utf8_lossy(&enter)
+            );
+        }
+    }
+
+    /// The fourth of the profiler's four numbers, and the only one the terminal
+    /// actually sees. A figure read back out of a log cannot be checked against
+    /// anything, so the backend reports it whether or not the profiler is on
+    /// and this asserts it is the number of bytes that were written.
+    #[test]
+    fn the_frame_byte_count_is_the_bytes_the_frame_wrote() {
+        let mut b = AnsiBackend::new(Vec::new(), Size::new(80, 24), truecolor());
+        assert_eq!(b.last_frame_bytes(), 0, "before any frame, nothing");
+
+        b.begin_frame().unwrap();
+        b.present(&[
+            RenderOp::MoveTo(Pos::new(4, 2)),
+            RenderOp::Cells(vec![Run::new(5, cell('x'))]),
+        ])
+        .unwrap();
+        b.end_frame().unwrap();
+        assert_eq!(
+            b.last_frame_bytes(),
+            b.out.len(),
+            "the reported frame size must be the frame: {:?}",
+            String::from_utf8_lossy(&b.out)
+        );
+        assert!(b.last_frame_bytes() > 5, "five glyphs plus a move and a hide");
+
+        // A second frame reports its own size, not the running total: this is
+        // a per-frame figure and the profiler accumulates it itself.
+        let first = b.last_frame_bytes();
+        let before = b.out.len();
+        b.begin_frame().unwrap();
+        b.end_frame().unwrap();
+        assert_eq!(b.last_frame_bytes(), b.out.len() - before);
+        assert!(b.last_frame_bytes() < first);
     }
 
     fn cell(c: char) -> Cell {

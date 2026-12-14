@@ -57,7 +57,7 @@
 use std::collections::BTreeMap;
 
 use artm_config::{Chord, Key, KeyCode, Keymap, Mode};
-use artm_term::{InputDecoder, InputEvent, MouseEvent};
+use artm_term::{Appearance, AppearanceProbe, InputDecoder, InputEvent, MouseEvent};
 
 /// What the client should do about some input.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -124,6 +124,13 @@ pub struct InputRouter {
     /// An overlay has the keyboard: every key is handed back as
     /// [`Dispatch::Typed`]. See [`InputRouter::set_capture`].
     capture: bool,
+    /// What the terminal has said about being light or dark.
+    ///
+    /// The replies arrive interleaved with the user's typing, so they arrive
+    /// here; and they are **consumed**, never forwarded, because artm asked the
+    /// question and the pane's child did not. A child's own query reaches the
+    /// daemon's emulator rather than this decoder.
+    appearance: AppearanceProbe,
 }
 
 /// A count prefix above this is refused rather than honoured.
@@ -149,6 +156,7 @@ impl InputRouter {
             count_enabled,
             app_cursor_keys: false,
             capture: false,
+            appearance: AppearanceProbe::new(),
         }
     }
 
@@ -232,6 +240,27 @@ impl InputRouter {
     #[must_use]
     pub const fn in_oneshot(&self) -> bool {
         self.oneshot
+    }
+
+    /// Whether the terminal is light, dark, or has not said.
+    ///
+    /// `Unknown` until a reply arrives, and `Unknown` forever on a terminal
+    /// that implements neither query — which is the honest answer and not a
+    /// placeholder for `Dark`. artm has no palette to spend this on yet, so
+    /// this accessor is where the capability stops; see
+    /// [artm-term's SPEC](../../artm-term/SPEC.md) for what the first caller
+    /// will need from it.
+    #[must_use]
+    pub fn appearance(&self) -> Appearance {
+        self.appearance.appearance()
+    }
+
+    /// The probe behind [`Self::appearance`], for a caller that also wants the
+    /// background colour or wants to know whether the answer was reported or
+    /// inferred.
+    #[must_use]
+    pub const fn appearance_probe(&self) -> &AppearanceProbe {
+        &self.appearance
     }
 
     /// Hand every key to the caller until this is turned off.
@@ -419,6 +448,15 @@ impl InputRouter {
                         out.push(Dispatch::ToPane(std::mem::take(&mut pass)));
                     }
                     out.push(Dispatch::Focus(*f));
+                }
+                // artm's own question, so artm's own answer: recorded here and
+                // not forwarded. No `Dispatch` for it, because nothing in this
+                // tree can act on it yet -- artm has no palette, only index
+                // constants at their call sites -- and a dispatch nobody
+                // handles is worse than an accessor nobody calls.
+                InputEvent::Appearance(_) | InputEvent::Background(_) => {
+                    consumed_anything = true;
+                    self.appearance.observe(event);
                 }
             }
         }
@@ -652,6 +690,33 @@ mod tests {
             [Dispatch::ToPane(b)] => b.clone(),
             other => panic!("expected exactly one ToPane, got {other:?}"),
         }
+    }
+
+    // ------------------------------------------------- the terminal's replies
+
+    /// artm asked the question, so artm keeps the answer. If a reply were
+    /// forwarded, the pane's child would be handed `\x1b[?997;1n` as if the
+    /// user had typed it — which at a shell prompt is a line of garbage on the
+    /// command line, arriving every time the user changes their terminal theme.
+    #[test]
+    fn an_appearance_reply_is_recorded_and_never_reaches_the_pane() {
+        let mut r = router();
+        assert_eq!(r.appearance(), Appearance::Unknown, "nothing has been asked yet");
+
+        let out = r.feed(b"\x1b[?997;2n");
+        assert!(out.is_empty(), "the reply is artm's, not the pane's: {out:?}");
+        assert_eq!(r.appearance(), Appearance::Light);
+        assert!(r.appearance_probe().is_authoritative());
+
+        // And the typing either side of it still gets through, in order.
+        let out = r.feed(b"a\x1b]11;rgb:00/00/00\x07b");
+        assert_eq!(only_pane(&out), b"ab");
+        assert_eq!(
+            r.appearance(),
+            Appearance::Light,
+            "a later inference must not overrule the terminal's own answer"
+        );
+        assert_eq!(r.appearance_probe().background(), Some(artm_term::Rgb::new(0, 0, 0)));
     }
 
     // ------------------------------------------------- the one-shot prefix

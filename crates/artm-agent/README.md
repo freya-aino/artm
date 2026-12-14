@@ -100,6 +100,23 @@ somebody else wrote does the same thing with three lines of shell calling `artm
 agent waiting` — see [docs/integrations](../../docs/integrations/README.md) —
 which is the point: artm's own agent goes through the same door.
 
+## What is specified and not built
+
+**The interface opens after everything that can fail, and it should open
+before.** [ADR-0045](../../SPEC.md#adr-0045--artm-agent-opens-before-it-can-fail)
+and [SPEC.md](SPEC.md#the-interface) were written on 2026-12-14 and describe an
+agent CLI of the kind a user already knows: it opens, says what it is, has its
+own `/` commands with `/help` generated from the parser's own table, renders a
+*kind* per thing the agent does, and keeps a status row naming the model, the
+worktree and the sandbox. What exists instead is a chat that is drawn only once
+the configuration, the credential, the provider settings, the worktree and the
+sandbox plan have all resolved — so a user with no API key gets a diagnostic in
+their shell where every comparable tool would have opened and told them inside
+itself. Nothing in that section is implemented: there are no `/` commands, no
+completion, no per-kind rendering table, and no status row of the specified
+shape. The one rule of it that already holds is the one that stays: no terminal
+means no interface, said in the shell.
+
 ## What has never run
 
 The live path, end to end: this workspace's rules forbid running a program that

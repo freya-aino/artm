@@ -387,7 +387,26 @@ locking anywhere in `artmd`, and every crate below it owns its state behind
 9. **artm-term is not wired to the wire.** It declares `artm-proto` and uses
    nothing from it; the client mirrors and the daemon diffs. That is a question
    of which crate should own the job rather than a missing capability.
-10. **The isolation stack is two layers deep, and two more are specified.** A
+10. **The screen is designed and not drawn.** Four ADRs were written on
+    2026-12-14 and none of them is built: panes are outlined with their titles
+    in the top edge rather than divided by one column of rule
+    ([ADR-0042](SPEC.md#adr-0042--the-screen-is-framed-and-the-frame-is-the-boundary));
+    a sidebar row leads with a coloured dot for the state and says which branch
+    an agent is working on
+    ([ADR-0043](SPEC.md#adr-0043--a-sidebar-row-is-a-dot-a-name-and-where-the-work-is));
+    a drag under the default mouse mode still splices the sidebar into the
+    view's lines, and the frame plus a one-off hint is the answer rather than a
+    different renderer, because a host terminal selects its own screen and no
+    renderer changes that
+    ([ADR-0044](SPEC.md#adr-0044--a-selection-belongs-to-artm-or-to-the-terminal-and-the-frame-says-which));
+    and `artm-agent` still resolves its credential before its chat exists, so a
+    missing key is a diagnostic in the shell instead of a line in the interface
+    with the way to fix it
+    ([ADR-0045](SPEC.md#adr-0045--artm-agent-opens-before-it-can-fail)). With
+    them, two smaller things a user meets immediately: a session with no name
+    given is still called `0`, and `<CR>` on an agent in the sidebar attaches
+    rather than entering the pane.
+11. **The isolation stack is two layers deep, and two more are specified.** A
     sandboxed command is bounded by `bwrap`'s namespaces and mounts, and — since
     2026-12-13 — by a cgroup v2 leaf the daemon creates per run: `pids.max`
     against a fork bomb, `memory.oom.group` so an OOM kills the run as a unit

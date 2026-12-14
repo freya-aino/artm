@@ -80,6 +80,106 @@ byte at a time. The multiplexer's view of a pane is where live bytes are, and a
   a light terminal cannot see the colour. The one use of it is pushing the
   status row back, where losing it costs nothing.
 
+## The interface
+
+The chat above says how a *line* is drawn. This says what the program is: an
+agent CLI, of the kind a user already knows from Claude Code, Codex or Junie —
+it opens, it tells you what it is, it has its own commands, and it says what it
+cannot do rather than refusing to appear.
+[ADR-0045](../../SPEC.md#adr-0045--artm-agent-opens-before-it-can-fail) is the
+argument. These are the requirements.
+
+### It opens before it can fail
+
+**Exactly one condition keeps the interface closed: there is no terminal.** A
+chat cannot be drawn into a pipe, that refusal stays in the shell, and it keeps
+the sentence it has. Everything else opens the interface and is reported inside
+it:
+
+| Fact | Reported | What is still possible |
+|---|---|---|
+| no terminal | the shell, non-zero exit | nothing |
+| configuration refused — untrusted, unparseable, a key that is not a key | the shell, non-zero exit | nothing: the configuration decides what the agent *is* |
+| no credential | the chat's first lines, naming the variable and `artm provider check` | everything but a turn |
+| provider unreachable | the chat, once, in the probe's own words | everything but a turn |
+| `bwrap` missing | the chat, as the degraded sandbox it already reports | everything, unsandboxed and saying so |
+| no worktree — branch in use, tree dirty | the chat, naming the branch | everything, in the session's own folder |
+
+The line is **does it prevent the interface, or only a turn?** A credential
+prevents a turn. A terminal prevents the interface. A configuration that cannot
+be read prevents knowing what the interface is.
+
+A fact in the second group is a **line in the chat and a state on the status
+row**, not a dialog: the composer stays usable, `/help` works, and the first
+thing a user does about a missing key is read how to set it.
+
+### Its commands are its own, and discoverable
+
+The composer takes commands beginning with `/`, which the agent answers itself
+and never sends to a model. A text stream with no commands makes the user guess
+what the program can do.
+
+| Command | Does | Needs a model? |
+|---|---|---|
+| `/help` | every command, one line each, from the same table the parser uses | no |
+| `/model` | what it is; with an argument, change it for the next turn | no |
+| `/sandbox` | the profile in force, and what degraded it | no |
+| `/worktree` | the path, the branch, and what is uncommitted in it | no |
+| `/cost` | what this conversation has spent, from the ledger artm-provider already keeps | no |
+| `/transcript` | where `conversation.jsonl` is, and how many turns are in it | no |
+| `/clear` | start a new conversation in the same worktree, keeping the old transcript | no |
+| `/retry` | the last turn again | yes |
+| `/stop` | interrupt the turn in flight, the same rung as the multiplexer's | no |
+| `/quit` | end the agent, writing the transcript | no |
+
+Requirements on the set, which matter more than the set:
+
+- **`/help` is generated from the parser's own table**, so a command that exists
+  is listed and a listed command exists. A hand-written help text is a second
+  source of truth, and this tree has learned what those are worth.
+- **An unknown command is answered, not sent.** `/moddel` is a typo, and sending
+  it to a model spends money to be told so.
+- **Completion on `<Tab>`** over the same table, because a command nobody can
+  find is a command nobody uses.
+- **A command that needs no model works without a credential.** That is the
+  whole point of opening first: `/worktree` and `/sandbox` are exactly what a
+  user wants when something is wrong.
+- **Commands are not the keymap.** This program is not the multiplexer and has
+  no modes; `<C-c>` interrupts, `<C-d>` on an empty composer quits, and both
+  say so on the status row rather than being discovered.
+
+### It renders a kind, not a stream
+
+Every kind of thing an agent does gets a rendering that says what kind it is,
+and the set of kinds is closed because `artm-run`'s turn decision is:
+
+| Kind | Drawn as |
+|---|---|
+| what the person said | `»` and the text, the one thing not elided |
+| the model's prose | `·` and the text, wrapped to the terminal |
+| a command it ran | `$` and the argv, then its output elided per the chat's rules, then its exit status |
+| a question | `?` and the question, with the composer armed and the state `awaiting_input` |
+| an end | `✓` or `✗`, the reason, and what it cost |
+| artm's own voice | `~`, and never anything a model wrote |
+
+- **The status row always says the model, the worktree and the sandbox**, and
+  during a turn what the turn is doing and for how long. A user who cannot see
+  which model is answering cannot audit the bill.
+- **Streaming is visible**: prose appears as it arrives, because an agent that
+  shows nothing for forty seconds is indistinguishable from one that has hung.
+  A command's *output* is not streamed — it is elided when it finishes, and the
+  spinner says a command is running.
+- **Nothing a model wrote is drawn in artm's own voice**, ever. `~` is artm;
+  everything a model produced is `·`, `$` or `?`. A tool that lets a model write
+  in the harness's voice has handed it the harness's authority.
+
+### What it is not
+
+Not a multiplexer: no panes, no sessions, no second agent, no keymap. Not a
+pager: the transcript scrolls, it is not a document. And **not a dashboard** —
+it shows one agent, because it *is* one agent, and the thing that shows many is
+`artm`.
+
 ## The loop
 
 - The run, the provider and the shell live in a **task**; the interface owns the

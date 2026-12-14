@@ -37,6 +37,22 @@ own echo arrives as a delta and is composed onto the screen.
 
 ## What is missing
 
+**The screen this crate is specified to draw.** Four ADRs landed on 2026-12-14
+and none of them is implemented, so `SPEC.md` is ahead of `src/` in four places
+and this is the list: panes are still divided by a one-column rule rather than
+outlined with their titles in the top edge ([SPEC](SPEC.md#the-panes),
+requirement 7); a sidebar row still carries its state as a glyph two columns in
+rather than a coloured dot in column one, and says nothing about which branch an
+agent is working on ([SPEC](SPEC.md#what-a-sidebar-row-says)) — the client does
+not even request the worktree inventory yet; the run-scoped chords still want
+their leader with the cursor in the sidebar, `<CR>` on an agent attaches instead
+of entering its pane, and `keymap.bind`'s `when` clause still has no consumer
+([SPEC](SPEC.md#with-the-cursor-in-the-sidebar-the-leader-is-implied)); and a
+drag under `ui.mouse = "passthrough"` still splices the sidebar into the view's
+lines with nothing said about it
+([SPEC](SPEC.md#selecting-with-the-mouse-and-the-clipboard)). `MIN_COLS` and
+`MIN_ROWS` are still 60 × 8 and the frame makes them 62 × 10.
+
 **One chord of the keymap, and nine honest refusals.** `DEFAULT_BINDINGS` is
 160 chords and [`attach`](src/attach.rs) has an arm for 159 of them — a figure
 that was *twelve* on 2026-12-13 before nine parallel passes landed, and the

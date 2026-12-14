@@ -162,7 +162,20 @@ A window is a tab, and the tab order **is** `windows`' order:
 Naming is a user-facing surface and is specified tightly:
 
 - Duplicate names are **refused**.
-- Unnamed sessions get **typeable numbers**, not UUIDs.
+- Unnamed sessions are named after **the folder they are in** — the last
+  component of `cwd`, sanitized to what a name may hold, de-duplicated with a
+  numeric suffix (`artm`, then `artm-2`). They used to get typeable numbers
+  (`0`, `1`, `2`), and the argument was that `artm attach 3` has to be typeable;
+  the result was a product whose status row said `0` while its sidebar said
+  `artm`, which is two names for one thing and one of them carries no
+  information. See
+  [ADR-0043](../../SPEC.md#adr-0043--a-sidebar-row-is-a-dot-a-name-and-where-the-work-is).
+- **A bare number still resolves**, against the listing's order, which is the
+  half of the numbering argument worth keeping: `artm attach 3` works whatever
+  the sessions are called.
+- A folder whose name is already taken, or which sanitizes to nothing (`/`, a
+  path of separators), falls back to the numbering — it is a fallback now
+  rather than the rule, and the name it produces is still typeable.
 - Lookup accepts a name, an `id:` form, or a bare number.
 - An **explicit numeric name wins over slot lookup**, so a user who named a
   session `3` gets that session.

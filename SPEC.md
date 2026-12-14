@@ -1267,6 +1267,197 @@ handler or from the screen. The ADR's text in
 [artm-pty's spec](crates/artm-pty/SPEC.md#exit-is-an-fd-not-a-signal) is accurate
 as written; extending it to say so explicitly is the pty pass's job.
 
+### ADR-0042 — the screen is framed, and the frame is the boundary
+
+**Status: proposed** (2026-12-14). Supersedes the single-column pane rule
+specified in [artm's SPEC](crates/artm/SPEC.md#the-panes) requirement 7.
+
+**The problem.** A pane currently gives up its **last column** to a vertical
+rule, and that is all the chrome there is. Three things follow from it, and two
+of them are faults:
+
+1. A pane has no top and no bottom edge, so where one ends and the next begins
+   is inferred from the content rather than seen.
+2. **A selection made with the host terminal's own mouse crosses panes**, and
+   nothing on the screen says it should not. The terminal is selecting a
+   rectangle of *its* screen; artm's panes are not in that rectangle's
+   vocabulary. A user who drags across the view gets the sidebar's text spliced
+   into every line, and the screen gave them no reason to expect otherwise.
+3. Each pane's title is written into the pane's own first row, which costs a
+   row of content and makes the title scroll-adjacent to the content it names.
+
+**Decision.** Panes are drawn **outlined**: a box per pane, its title in the top
+edge, the focused pane's frame bright and every other frame dim.
+`Compositor::draw_border` has existed in artm-term since the compositor was
+written and `Chrome::borders` has never been given a rect by any caller — this
+ADR is mostly the decision to use what is already built and tested, plus what
+the client has to give up to pay for it.
+
+**What it costs, exactly.** Two columns and two rows per pane, against one
+column per pane today:
+
+| | now | framed | delta |
+|---|---|---|---|
+| columns of chrome | 2 (one rule per pane) | 4 (two edges per pane) | +2 |
+| rows of chrome | 0 | 2 (one band of panes) | +2 |
+| `MIN_COLS` × `MIN_ROWS` | 60 × 8 | **62 × 10** | derived, not chosen |
+
+The minimum is *derived* from the frame rather than picked, and the layout
+refuses below it with the sentence it already uses, because a frame that is
+sometimes there is worse than one that always is.
+
+**The consequences that are not arithmetic:**
+
+- **The daemon is told the content size, never the framed size.** A pane's
+  child must wrap at the column the user can see, which is the inside of the
+  frame. `Workbench::view_size` already exists for exactly this distinction and
+  it now subtracts the frame.
+- **The title moves into the top edge** and is clipped before the frame is: a
+  frame with a hole in it reads as a rendering bug, a truncated title reads as a
+  long title.
+- **The frame is drawn by the compositor, not patched over the panes.** It is
+  part of the frame rather than decoration on top of it, which is the rule
+  `Workbench::rules` already follows and the reason a selection highlight
+  cannot restyle a neighbour's edge.
+- **A frame is not a second focus indicator.** The pane titles say which pane
+  has focus today; with a frame that brightens, the title's own emphasis goes,
+  because two indicators that can disagree will.
+
+**What it does not fix**, and this is the honest half of fault 2: a host
+terminal selecting its own screen still selects a rectangle, and no renderer
+artm could write changes that. The frame makes the boundary visible and
+therefore makes the behaviour explicable; `ui.mouse = "artm"`, where the
+selection is artm's and is clipped to one pane, is what makes it *right*. See
+[ADR-0044](#adr-0044--a-selection-belongs-to-artm-or-to-the-terminal-and-the-frame-says-which).
+
+### ADR-0043 — a sidebar row is a dot, a name, and where the work is
+
+**Status: proposed** (2026-12-14).
+
+**The problem.** A row in the sidebar is assembled out of text that has grown by
+accretion: a cursor marker, a label, an attached marker, per-state counts, a
+shell count, a change count. The state of a run — the thing the whole product
+exists to surface — is a **glyph inside a run of other glyphs**, two columns
+into a line, in the same colour as everything beside it. And a row says nothing
+about *where the work is*: an agent in a worktree on branch `artm/fix-1` reads
+exactly like an agent in the session's own folder.
+
+**Decision.** A row leads with a **coloured dot in the first column**, then the
+name, then what the row needs to say about itself:
+
+```
+● artm                    ~/src/artm · 3 shells
+  ● fix-tests             artm/fix-1 ±4
+  ◐ review-docs           artm/docs
+  ▫ shell
+```
+
+- **The dot is the state and the colour is the state's**, and it is the only
+  thing in column one. A state is a bounded set
+  ([`TaskState`](crates/artm-core/src/task.rs)), so the colours are a closed
+  table in the SPEC rather than a palette: waiting is the one that must be seen
+  from across a room.
+- **Confidence is the dot's qualifier, not a second glyph.** `Confidence::Medium`
+  draws the dot hollow and `Low` draws it dim; the `~` and `?` suffixes go.
+  Reporting a maybe as a certainty is the one thing
+  [`crate::status`](crates/artm/src/status.rs) exists to prevent, so the
+  qualifier survives the redesign — it stops being a character.
+- **An agent row names its branch** when the agent is working in a worktree, and
+  its path's last component when it is not. The client has the facts the moment
+  it asks for them: `WorktreeSummary` carries `branch` and `path`, `RosterEntry`
+  carries the `WorktreeId`, and the attach loop does not currently ask for the
+  inventory at all. It asks now, as a baseline, gated on `WORKTREE_ADMIN`.
+- **A project row names its folder**, which it already does — and it is also now
+  the session's *name*, see below.
+- The counts keep the rule they have: drawn when known and non-zero, nothing
+  when unknown, because unknown is not zero.
+
+**A session is named after the folder it is in.** `artm-session`'s
+`default_name` numbers sessions — `0`, `1`, `2` — with the argument that
+`artm attach 3` is typeable. The argument is real and the result is a product
+whose status row says `0`, so it is overturned: a session with no name given is
+named after the last component of its `cwd`, de-duplicated with a numeric
+suffix (`artm`, `artm-2`). Typeability is kept by `artm attach` continuing to
+accept a bare index as well as a name, which is the half of the old argument
+worth keeping.
+
+### ADR-0044 — a selection belongs to artm or to the terminal, and the frame says which
+
+**Status: proposed** (2026-12-14). Amends
+[artm's SPEC](crates/artm/SPEC.md#selecting-with-the-mouse-and-the-clipboard),
+which specified the selection but not the trade the default makes.
+
+**The problem.** `ui.mouse` defaults to `passthrough`, which leaves the mouse to
+the program in the pane or, when nothing has asked for it, to the terminal. That
+was argued as the better trade — the terminal's own copy-on-select is good and
+taking it away to offer a worse one would be a bad swap. What the argument
+missed is that the terminal's selection is a rectangle of the **terminal's**
+screen, and artm's screen has two panes side by side in it. Every drag in the
+view splices the sidebar into the text.
+
+**Decision.** Both selections stay, the difference is specified rather than
+implied, and the frame is what makes it legible:
+
+- **artm's own selection never crosses a pane.** It is clipped to the pane it
+  began in; a drag that leaves the pane extends to that pane's edge and stops.
+  This is already how `select.rs` behaves and it is now a requirement rather
+  than an implementation detail.
+- **The host terminal's selection is a screen rectangle and artm cannot change
+  that.** Not with a different renderer, not with a different compositor: the
+  terminal is selecting its own grid. What artm can do is draw the boundary, so
+  a selection that crosses it is visibly crossing something.
+- **The status row says which mouse is which** the first time a drag crosses a
+  pane boundary under `passthrough`, naming `ui.mouse = "artm"` — once per
+  attachment, because a hint that repeats is noise.
+- Most terminals offer a **block selection** on a modifier (commonly `Alt`),
+  which selects a rectangle inside one pane. The documentation says so, because
+  it is the answer that costs nothing to implement.
+
+**Rejected: changing the default to `artm`.** It would fix the drag and take
+away the terminal's own copy-on-select, including in the sidebar, for every
+user who never splits. The hint plus the frame costs them nothing and tells
+them what to type.
+
+### ADR-0045 — artm-agent opens before it can fail
+
+**Status: proposed** (2026-12-14).
+
+**The problem.** `artm-agent` is an agent CLI whose interface is a chat, and it
+currently resolves its configuration, its credential, its provider settings, its
+worktree and its sandbox plan **before** the chat exists. Everything fallible is
+ordered before the terminal is claimed, and the reason is good — an agent that
+cannot start should say why in the shell that launched it rather than inside a
+raw-mode screen nobody can read. The consequence is that a user with no API key
+configured types `artm-agent` and gets a diagnostic, where every comparable tool
+— Claude Code, Codex, Junie — opens, says what is missing *in its own
+interface*, and lets them fix it there.
+
+**Decision.** Exactly one condition keeps the interface closed: **there is no
+terminal**. A chat cannot be drawn into a pipe, and that refusal stays where it
+is, in the shell, with the sentence it has.
+
+Everything else opens the interface first and is reported inside it:
+
+| Pre-flight fact | Where it is reported | What the agent can still do |
+|---|---|---|
+| no terminal | the shell, exit non-zero | nothing: there is no interface |
+| no credential | first line of the chat, naming the variable and `artm provider check` | everything but a turn |
+| provider unreachable | the chat, once, with the probe's own sentence | everything but a turn |
+| `bwrap` missing | the chat, as the degraded sandbox it already reports | everything, unsandboxed and saying so |
+| no worktree (branch in use, dirty tree) | the chat, naming the branch | everything in the session's own folder |
+| configuration refused (untrusted, bad key) | the shell, exit non-zero | nothing: the configuration decides what the agent *is* |
+
+The line between the two tables is: **does the fact prevent the interface, or
+only a turn?** A credential prevents a turn. A terminal prevents the interface.
+A configuration that cannot be parsed prevents knowing what the interface is.
+
+**And the interface is an agent CLI, not a transcript.** The requirements are in
+[artm-agent's SPEC](crates/artm-agent/SPEC.md#the-interface): its own commands
+in the composer, a rendering per kind of thing the agent does, and a status line
+that always says which model, which worktree and which sandbox. A tool whose
+whole surface is a text stream makes the user guess what it can do; the commands
+are the discoverable part, and `/help` is the one that must exist.
+
 ## Open decisions at workspace level
 
 Per-component gaps live in each crate's `SPEC.md`, under *Open decisions*. These

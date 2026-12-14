@@ -511,6 +511,28 @@ Requirements on the keymap itself:
   with inheritance is one where `artm keys list` stops being the answer to what
   a mode does. `motions_are_bound_in_every_mode_that_selects` holds the three
   lists in step with copy mode's.
+- **`when` decides where a binding is live, and `focus` is its first key.**
+  `BindSpec::when` has been parsed, merged and validated since the schema was
+  written and read by nothing. Its first consumer is the sidebar: the
+  run-scoped chords are bound a second time without their leader, under
+  `when = { focus = "tree" }`, so `r`, `i`, `K`, `l` and `p` act on the element
+  the cursor is on while the sidebar has focus and mean what they always meant
+  everywhere else. See
+  [artm's SPEC](../artm/SPEC.md#with-the-cursor-in-the-sidebar-the-leader-is-implied).
+
+  Requirements on the clause itself, because an unevaluated condition is worse
+  than no condition: **a `when` key this crate does not know fails the load**,
+  the way an unknown action does — a binding that is silently never live is
+  indistinguishable from one that is never pressed. The known keys are a closed
+  list in the schema with a test that fails when it grows one the documentation
+  does not name. `focus` takes the pane roles the client draws (`tree`, `view`).
+  A binding with no `when` is live everywhere, which is every default but
+  these.
+
+  The alternative — a `Mode::Sidebar` — was rejected in the client's SPEC and
+  the reason belongs here too: a mode is something the user enters, and the
+  focus moves on its own with `h`, `l` and a mouse click, so a mode tied to it
+  would have an indicator that lies.
 - Actions are validated against a **namespace list**; an unknown action in a
   user binding fails the load. Every default action must be in a known
   namespace.

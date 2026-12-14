@@ -115,11 +115,26 @@ The requirements, in order of what breaks if they are dropped:
    `ListAgents`, and a wrong parent is never drawn.
 6. **The sidebar takes no typing**, and says so rather than swallowing a
    keystroke.
-7. **Each pane gives up its last column to a vertical rule**, so a line that
-   fills a pane cannot run into the first character of the pane beside it. The
-   rules are geometry (`Workbench::rules`, `Workbench::content_rect`) rather
-   than decoration drawn over the panes: a rule painted over composed content
-   would bleed through on the next frame that did not redraw it.
+7. **Every pane is outlined, and the outline is geometry.** A box per pane,
+   its title in the top edge, the focused pane's frame bright (colour 4) and
+   every other frame dim (colour 8) — see
+   [ADR-0042](../../SPEC.md#adr-0042--the-screen-is-framed-and-the-frame-is-the-boundary),
+   which supersedes the single-column rule this requirement used to specify.
+   The frame comes out of `Chrome::borders`, composed with the panes rather
+   than patched over them, for the reason the rule already had: chrome painted
+   over composed content bleeds through on the next frame that does not redraw
+   it. Four consequences are requirements of their own:
+   - **The content rect is the inside of the frame.** `Workbench::content_rects`
+     subtracts it, and `Workbench::view_size` — the one size the daemon is sent
+     — is the content, never the framed pane. A child that wraps at a column
+     inside the frame wraps where the user cannot see.
+   - **`MIN_COLS` × `MIN_ROWS` is 62 × 10**, which is 60 × 8 plus the frame and
+     minus the rule it replaces. It is derived, and the layout refuses below it
+     with the sentence it already uses.
+   - **The title is clipped before the frame is.** A frame with a hole in it
+     reads as a bug; a truncated title reads as a long title.
+   - **The frame is the only focus indicator.** The titles stop carrying
+     emphasis of their own, because two indicators that can disagree will.
 8. **The sidebar has a ceiling** (`MAX_SIDEBAR_COLS`). A proportion that reads
    well at 80 columns is seventy columns of short labels at 300. A horizontal
    resize pins the sidebar where the user put it and `=` gives the ceiling
@@ -178,6 +193,77 @@ The requirements, in order of what breaks if they are dropped:
     been told that it is. This requirement used to have a third case, for an
     agent the daemon drove into a pane with no pty, and that kind of agent no
     longer exists.
+
+## What a sidebar row says
+
+A row leads with a **coloured dot**, then a name, then what the row needs to say
+about itself. [ADR-0043](../../SPEC.md#adr-0043--a-sidebar-row-is-a-dot-a-name-and-where-the-work-is)
+is the argument; these are the rules.
+
+```
+● artm                    ~/src/artm · ▫3
+  ● fix-tests             artm/fix-1 ±4   claude
+  ◐ review-docs           artm/docs       artm-agent
+  ▫ shell
+```
+
+- **Column one is the state and nothing else.** A glyph two columns into a line,
+  in the same colour as the text beside it, is a glyph the eye has to look for;
+  the state of a run is the thing this product exists to surface. One dot, first
+  column, in the state's own colour.
+- **The colours are a closed table, not a palette**, because `TaskState` is a
+  closed set. `AwaitingInput` is the one that has to be seen without looking:
+
+  | State | Dot | Colour | Why |
+  |---|---|---|---|
+  | `AwaitingInput` | `●` | bright yellow (11) | the state the product exists for |
+  | `Working` | `●` | green (2) | going, nothing wanted |
+  | `Starting` | `◌` | dim (8) | not yet anything |
+  | `Idle` | `○` | dim (8) | at a prompt, nobody driving |
+  | `Stalled` | `●` | magenta (5) | went quiet without asking, which may need you more than a question |
+  | `Finished` | `✓` | green (2) | done, and answerable |
+  | `Failed` | `✗` | red (1) | terminal |
+  | `Killed` | `⊘` | red (1) | terminal, and artm did it |
+  | `Unknown` | `?` | red (1) | the framing broke; not a quiet state |
+
+- **Confidence qualifies the dot rather than following it.** `Certain` is the
+  dot above; `Medium` draws it hollow (`◦`); `Low` draws it dim whatever the
+  state's colour is. The `~` and `?` *suffixes* go, and the distinction they
+  carried does not: reporting a maybe as a certainty is what
+  [`crate::status`](src/status.rs) exists to prevent.
+- **An agent row says where its work is.** The branch when the agent is in a
+  worktree, the path's last component when it is not, drawn after the name and
+  before the change count. The client has the facts as soon as it asks:
+  `RosterEntry::worktree` is the id, `WorktreeSummary` carries `branch` and
+  `path`, and the attach loop must now request the worktree inventory as a
+  baseline — gated on `WORKTREE_ADMIN`, absent when a daemon withholds it, and
+  a row with no branch to show draws nothing rather than a placeholder.
+- **A project row names its folder**, and so does the session: see
+  [the naming rule](#a-session-is-named-after-its-folder).
+- **Everything after the name is dropped before the name is.** In order of what
+  a narrow pane gives up first: the change count, the shell count, the branch,
+  the harness, the folder. The name and the dot are the last two things
+  standing, because a row that cannot be identified cannot be acted on.
+- **Unknown is not zero**, for every count on the row. The rule
+  `Space::panes` already follows.
+
+## A session is named after its folder
+
+`artm-session`'s `default_name` numbers sessions — `0`, `1`, `2` — and the
+argument was that `artm attach 3` is typeable. The result is a product whose
+status row says `0` and whose sidebar says `artm`, which is two names for one
+thing and one of them is useless. So:
+
+- A session created with no name is named after **the last component of its
+  `cwd`**, sanitized to what a session name may contain, de-duplicated with a
+  numeric suffix: `artm`, then `artm-2`.
+- `artm attach <n>` keeps accepting a bare index, which is the half of the old
+  argument worth keeping; it is resolved against the listing's order, not
+  against a name.
+- The status row, `artm ls` and the sidebar then agree, because they are all
+  reading the same name. The sidebar keeps preferring the `cwd` it was told
+  over the name it was given — a session the user *did* name shows that name
+  only where the name is what it is for.
 
 ## The session's layout
 
@@ -425,6 +511,42 @@ which crosses projects to whatever is waiting anywhere, `<leader> n`, the most
 expensive keystroke in the interface rather than the cheapest, which is an
 awkward thing for the product whose whole premise is that signal.
 
+## With the cursor in the sidebar, the leader is implied
+
+The sidebar's cursor already names a run: `Attachment::selected_run` is what
+`<leader> i`, `<leader> K`, `<leader> r` and `<leader> l` act on. So in the
+sidebar the leader is **ceremony** — the cursor has already said which run, and
+the user is looking straight at it. The requirement:
+
+- **With focus on the sidebar, the run-scoped chords lose their leader.** `r`
+  restarts, `i` interrupts, `K` kills, `l` labels, `p` prompts — the same
+  actions, the same letters, one keystroke instead of two, acting on the
+  element under the cursor and on nothing else.
+- **`<CR>` enters the element.** On a pane or an agent it focuses the view and
+  returns to insert, which is what `i` used to be the only way to do and what
+  everybody tries first. On a project it attaches, which is what it does today.
+  One key, and what it means is what the cursor is on.
+- **The element-scoped keys are only live while the sidebar has focus.** In the
+  view, `i` is insert and `r` is `mode.pane_resize`, unchanged, because a key
+  that moved with the focus would be a key nobody could learn.
+
+**This is `keymap.bind`'s `when` clause getting its first consumer.**
+`BindSpec::when` is parsed, validated and read by nothing; the default bindings
+above are written as `when = { focus = "tree" }`, which the client evaluates
+against the focused pane role. Inventing a `Mode::Sidebar` was rejected: the
+sidebar is not a mode, it is *where the focus is*, and a mode that the focus
+enters and leaves on its own is a mode whose indicator lies.
+
+The risk, stated because it is real: `i` means interrupt in the sidebar and
+insert everywhere else, and someone will press it meaning insert. The mitigation
+is that `<CR>` is the obvious way in and is what the pane's own placeholder
+names; the alternative — leaving the run-scoped keys under the leader in both
+places — costs the gesture this whole section is about.
+
+A full table of what each key means on each kind of row lives in
+[The keys, on screen](#the-keys-on-screen), which is also what `<leader> ?`
+draws, so the panel and this document cannot disagree.
+
 ## Controlling a run
 
 Every run-control key resolves "which run" the same way: the agent the sidebar's
@@ -550,6 +672,21 @@ select, release to copy. Requirements, in the order they bite:
   then belongs to the program in the pane, or, when nothing has asked for it,
   to the terminal — which is where its own copy-on-select lives, and taking
   that away to offer a worse copy of it would be a bad trade.
+- **artm's own selection never crosses a pane**, which is a requirement and not
+  an implementation detail: a drag that leaves the pane it began in extends to
+  that pane's edge and stops.
+- **The host terminal's selection is a rectangle of the terminal's screen, and
+  no renderer artm could write changes that.** With two panes side by side, a
+  drag in the view splices the sidebar into every line. artm's answers are: the
+  frame ([requirement 7](#the-panes)), which makes the boundary visible so the
+  behaviour is explicable; `ui.mouse = "artm"`, which makes the selection artm's
+  and clips it; and the status row naming that setting **once per attachment**
+  the first time a `passthrough` drag crosses a boundary — once, because a hint
+  that repeats is noise. Most terminals also offer a block selection on a
+  modifier, usually `Alt`, which selects a rectangle inside one pane; the
+  documentation says so because it is the answer that costs nothing.
+  [ADR-0044](../../SPEC.md#adr-0044--a-selection-belongs-to-artm-or-to-the-terminal-and-the-frame-says-which)
+  records why the default does **not** change to `artm`.
 
 `copy.yank` copies whichever selection there is, which is the mouse's unless
 copy mode made one.
@@ -821,6 +958,30 @@ per-client. See
 `DEFAULT_BINDINGS` since the first commit, and the default keymap's own comment
 promises that the agentic bindings sit under `<leader>` "where they are
 discoverable via which-key". `src/help.rs` is that panel. Requirements:
+
+What each key means on each kind of row, which is the table
+[the sidebar section](#with-the-cursor-in-the-sidebar-the-leader-is-implied)
+refers to and which the panel must agree with because it is drawn from the same
+keymap:
+
+| Key | On a project | On an agent | On a terminal |
+|---|---|---|---|
+| `<CR>` | attach to it | focus its pane, insert mode | focus its pane, insert mode |
+| `r` | — | restart the run | — |
+| `i` | — | interrupt it | — |
+| `K` | — | kill it | — |
+| `l` | — | label it | — |
+| `p` | — | send it a prompt | — |
+| `x` | — | close the pane | close the pane |
+| `Q` | kill the session | — | — |
+| `t` | new tab in it | — | — |
+| `j` / `k` | move the cursor | move the cursor | move the cursor |
+
+A dash is a key that is **not bound on that row**, and an unbound key in the
+sidebar says so on the status row rather than falling through to a global
+action: `K` on a project must not kill a run the cursor is not on. The panel
+draws the rows for what the cursor is on, so a user holding the cursor over a
+project never reads about `interrupt`.
 
 - **The rows are the keymap's, not a written-down list.** Every row comes out
   of `Keymap::iter`, so a binding added in a user's `keymap.toml` appears, an

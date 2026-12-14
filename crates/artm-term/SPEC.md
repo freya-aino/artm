@@ -102,6 +102,41 @@ meaning of a *text* selection — the tail of its first row, the block between,
 the head of its last — in the client that has one, and out of a compositor
 that should not need to know what a selection is.
 
+## The frame is chrome, and it is composed rather than patched
+
+`Chrome::borders` and `Compositor::draw_border` have existed since this
+compositor was written and no caller has ever given them a rect. The client's
+move to outlined panes
+([ADR-0042](../../SPEC.md#adr-0042--the-screen-is-framed-and-the-frame-is-the-boundary))
+is that caller, and it puts requirements on this crate rather than on itself:
+
+- **A border is composed with the panes, before the diff.** It is part of the
+  frame, not decoration over it, for the reason the client's rules already had:
+  chrome patched over composed content bleeds through on the next frame that
+  does not redraw it. `Chrome::borders` is therefore the way to ask for one, and
+  `patch` is not.
+- **Focus is two colours and nothing else**: bright (4) for the focused rect,
+  dim (8) for every other. Not a different glyph set, not a doubled line — a
+  terminal that renders a heavy box badly renders it badly on every pane, and
+  the client is already told which rect has focus.
+- **Adjacent frames share their edge.** Two panes side by side draw one column
+  between them, not two, and the corners where their edges meet join (`┬`, `┴`,
+  `├`, `┤`, `┼`) rather than overdrawing each other. The caller passes rects; it
+  is this crate that knows what a cell already holds, so joining is **its**
+  job. A frame that looks like two walls with a corridor between them is
+  chrome spending columns to say nothing.
+- **A title rides the top edge**, given with the rect, clipped to what the edge
+  can hold minus its corners, and drawn in the frame's own colour. A frame with
+  a gap in it reads as a rendering fault; a truncated title reads as a long
+  title.
+- **A rect too small for a frame is drawn without one** rather than drawn
+  wrong: under two columns or two rows there is nothing but corners, and the
+  existing early return stays.
+
+> **Normative.** A border is **never drawn over a cell a pane composed**, and a
+> pane is never composed over a border. The caller's content rect excludes the
+> frame; this crate does not clip it there as a courtesy.
+
 ## The clipboard is an OSC 52, and nothing comes back
 
 `RenderBackend::set_clipboard` asks the terminal to set the user's clipboard.

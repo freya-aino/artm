@@ -364,7 +364,10 @@ mod tests {
     #[test]
     fn a_started_run_is_announced_with_the_label_the_user_chose() {
         let out = lines(&[started(run(1), "fix-tests")]);
-        assert_eq!(out, vec!["○  fix-tests started"]);
+        // `◌` is `Starting`: a dotted circle is a thing not yet formed. It was
+        // `○` until the sidebar and the status bar were found to be drawing one
+        // run two ways; `artm-core` now carries the only vocabulary.
+        assert_eq!(out, vec!["◌  fix-tests started"]);
     }
 
     #[test]
@@ -583,7 +586,7 @@ mod tests {
             .expect("a closed stream is not a failure");
         assert_eq!(
             captured.lines(),
-            vec!["○  fix-tests started", "✗ !fix-tests (1) in 1.5s", "the daemon stopped"]
+            vec!["◌  fix-tests started", "✗ !fix-tests (1) in 1.5s", "the daemon stopped"]
         );
     }
 

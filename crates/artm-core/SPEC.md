@@ -162,6 +162,16 @@ class. The requirements on it, whatever it ends up called:
 
 ## Task state
 
+
+**One glyph vocabulary for the workspace, and it is `TaskState::glyph`.** The
+status bar, `artm dash`, the pane borders and the sidebar all draw from it. They
+did not always: the client kept a second table and had `Starting` and `Idle` the
+other way round, so a single run drew as `○` in one place and `◌` in another.
+The assignment here is the one that reads — `◌` is a dotted circle, a thing not
+yet formed; `○` is an empty one, a prompt with nobody at it — and a consumer that
+needs something this enum cannot say, such as *a finish nobody has looked at*,
+adds its own glyph beside this table rather than forking it.
+
 `TaskState` lives here rather than in whichever crate decides it, because
 several crates must agree on it: artm-proto puts it on the wire, artm-run
 decides it, artm-shell reports what the shell did, and artm-term renders it. One

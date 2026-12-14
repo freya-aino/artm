@@ -132,23 +132,26 @@ impl RowStatus {
     /// cannot tell green from red.
     ///
     /// Two of these differ from [`TaskState::glyph`] — `Starting` and `Idle`
-    /// are swapped — and the row deliberately does not call that method. The
-    /// status bar's vocabulary is `artm-core`'s and this one is the SPEC's
-    /// table; reconciling them means editing a crate three other crates read,
-    /// which is not this change's business. See the README.
+    /// were swapped. They are not any more: `artm-core` carries the one
+    /// vocabulary and this method defers to it for every state that *is* a
+    /// `TaskState`, adding only the one thing that is not — a finish nobody
+    /// has looked at, which is a fact about a viewer rather than about a run.
+    /// Two tables for one closed set is how the status bar and the row beside
+    /// it came to draw the same run differently.
     #[must_use]
     pub const fn glyph(self) -> char {
         match self {
-            Self::Awaiting => '◐',
+            // The client's own, because `TaskState` has no word for "seen".
             Self::Unseen => '◆',
-            Self::Working => '●',
-            Self::Starting => '◌',
-            Self::Idle => '○',
-            Self::Stalled => '◍',
-            Self::Finished => '✓',
-            Self::Failed => '✗',
-            Self::Killed => '⊘',
-            Self::Unknown => '?',
+            Self::Awaiting => TaskState::AwaitingInput.glyph(),
+            Self::Working => TaskState::Working.glyph(),
+            Self::Starting => TaskState::Starting.glyph(),
+            Self::Idle => TaskState::Idle.glyph(),
+            Self::Stalled => TaskState::Stalled.glyph(),
+            Self::Finished => TaskState::Finished.glyph(),
+            Self::Failed => TaskState::Failed.glyph(),
+            Self::Killed => TaskState::Killed.glyph(),
+            Self::Unknown => TaskState::Unknown.glyph(),
         }
     }
 

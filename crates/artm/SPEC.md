@@ -266,6 +266,14 @@ spent saying nothing.
   | `Killed` | `⊘` | red (1) | terminal, and artm did it |
   | `Unknown` | `?` | red (1) | the framing broke; not a quiet state |
 
+  **The table is `artm_core::TaskState::glyph`'s**, and there is only one of
+  them. The row drew from its own copy until 2026-12-14, with `Starting` and
+  `Idle` swapped against core's — so one run appeared as `○` in the status bar
+  and `◌` in the row beside it. Core now carries the vocabulary, the row defers
+  to it, and the client adds only the two things `TaskState` has no word for: a
+  finish nobody has looked at (`◆`), which is a fact about a *viewer*, and the
+  confidence qualifier.
+
   **Every glyph in that table is different, and that is the requirement rather
   than an accident of filling it in.** The first draft of this table gave `●` to
   `AwaitingInput`, `Working` and `Stalled` and distinguished them by colour,

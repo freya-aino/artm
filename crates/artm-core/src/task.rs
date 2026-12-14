@@ -70,13 +70,27 @@ impl TaskState {
         matches!(self, Self::Starting | Self::Working)
     }
 
-    /// A single character for the status bar and pane borders.
+    /// A single character for the status bar, the sidebar and pane borders.
+    ///
+    /// **One vocabulary, here, for the whole workspace.** `Starting` and `Idle`
+    /// used to be the other way round — `○` for starting, `◌` for idle — and
+    /// the sidebar's own table, written from `artm`'s SPEC, had them swapped,
+    /// so the same run drew as `○` in the status bar and `◌` in the row beside
+    /// it. Two vocabularies for one closed set is the drift this workspace
+    /// spends its documentation convention on avoiding, so the assignment here
+    /// is the one that reads: `◌` is a **dotted** circle, which is a thing not
+    /// yet formed, and `○` is an **empty** one, which is a prompt with nobody
+    /// at it.
+    ///
+    /// Two states this enum cannot express are the client's and stay there: a
+    /// finish nobody has looked at yet, which is a fact about a *viewer*, and
+    /// how sure artm is of any of them, which is `Confidence`.
     #[must_use]
     pub const fn glyph(self) -> char {
         match self {
-            Self::Starting => '○',
+            Self::Starting => '◌',
             Self::Working => '●',
-            Self::Idle => '◌',
+            Self::Idle => '○',
             Self::AwaitingInput => '◐',
             Self::Stalled => '◍',
             Self::Finished => '✓',

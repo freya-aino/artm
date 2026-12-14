@@ -160,6 +160,26 @@ fourteen sites that could produce a message. Under postcard an unnegotiated
 message is not ignorable by the peer — it *mis-decodes* — so this is a
 correctness filter and not a politeness.
 
+## Three waits that live on the frame tick
+
+The daemon has one thread and `Daemon` has no clock, so anything that has to
+*wait* is a slot plus a deadline that `tick` reads. Three of them:
+
+- **The kill ladder.** `kill_tree` sends `SIGHUP` and schedules `SIGTERM` and
+  `SIGKILL`; `tick` calls `escalate_kills`, which is the only thing that
+  advances them. It had no caller before, which meant every pane close was a
+  hangup and nothing else — a child that trapped `SIGHUP` outlived its pane.
+- **The resize slot.** One size per session, latest wins, applied once per
+  tick. A client dragging an edge used to cost a grid reallocation, an epoch
+  bump and a snapshot broadcast *per mouse event*.
+- **The reattach winsize nudge.** Rows − 1 on attach, rows again `NUDGE_MS`
+  later, so a full-screen child that reattached at an unchanged size repaints.
+  The pause is the tick's; a sleep in `attach` would stall every other
+  session's output.
+
+Each is specified in [SPEC.md](SPEC.md#session-geometry) with the failure it
+answers.
+
 ## A slow client is coalesced, not resynced
 
 What used to happen when a client could not be handed a frame was that the frame
@@ -340,6 +360,51 @@ rule, because it is the rule that already refuses the last pane of the last
 window: a session with nothing in it is not a state artm has a screen for. A
 layout op never destroys a session — `artm kill` does, and the user has to say
 so.
+
+## Named gaps
+
+A gap with a name and a price, rather than a silence. Neither of these is a
+bug to be fixed in passing; both are decisions somebody has to take.
+
+### The `SIGHUP` startup window
+
+**It exists.** `tokio::signal::unix::signal(SignalKind::hangup())` is called
+inside `serve`, and everything `main` does before it — loading configuration,
+taking the single-instance lock, reading `state.json`, restoring, sweeping stale
+run cgroups — runs with `SIGHUP` at its **default disposition, which is
+terminate**. A hangup in that window does not reload anything; it kills the
+daemon. The window is short but it is not empty: it contains a lock acquisition,
+a stale-socket cleanup and a `/sys/fs/cgroup` walk, and it is exactly the window
+a `artmd` started from a terminal that is itself closing sits in. The same
+argument applies to `SIGTERM` and `SIGINT`, whose dispositions are installed in
+the same three lines.
+
+**What closing it would cost, and why it is not closed.** Ignoring a signal
+before a runtime exists means setting a disposition, which means `sigaction`.
+`rustix` exposes it only as an `unsafe` call and `signal_hook` hides one behind
+a safe wrapper, so either route costs artm **a second `unsafe` block, in a
+second file, in a second crate**, against a budget that is spent: the whole
+project has exactly one — the `pre_exec` closure in
+[`artm-pty/src/spawn.rs`](../artm-pty/src/spawn.rs) — and
+[`scripts/check-unsafe.sh`](../../scripts/check-unsafe.sh) enforces *one crate,
+one file* as a gate rather than a convention, precisely so that adding the line
+to a manifest costs a conversation. That gate is doing its job here. The
+argument for spending it would go in this crate's SPEC first, and the number in
+the gate would move in the same commit.
+
+The cheap half-measures were considered and are worse than the gap. Registering
+the signal streams earlier only moves the window, because something has to run
+first. Re-execing under a wrapper that ignores the signal replaces one `unsafe`
+block with a process. Neither is worth doing without being asked.
+
+### A child inherits the daemon's signal dispositions
+
+[artm-pty's SPEC](../artm-pty/SPEC.md#what-pre_exec-must-do) lists resetting
+them as the fourth thing `pre_exec` must do, and it is not done, for the same
+reason. In practice the daemon ignores nothing and blocks nothing, so a child
+starts at the defaults anyway and the gap is latent. It stops being latent the
+day anything in artm — or anything in a future tokio signal driver — starts
+ignoring a signal artm later sends a pane.
 
 ## Two findings worth carrying out of this crate
 

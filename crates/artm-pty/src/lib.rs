@@ -22,11 +22,13 @@
 //!   [`artm_core::Error::WouldBlock`] rather than blocking, because they run on
 //!   the one thread that owns all of the daemon's mutable state.
 
+pub mod kill;
 pub mod linux;
 pub mod mock;
 pub mod spawn;
 pub mod supervisor;
 
+pub use kill::{Ladder, Reach, Rung, SysReach};
 pub use linux::LinuxPtySupervisor;
 pub use mock::{MockSupervisor, Script};
 pub use spawn::{PtyPair, get_winsize, open_pty, set_winsize};

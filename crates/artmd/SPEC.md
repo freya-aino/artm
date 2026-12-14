@@ -147,6 +147,50 @@ remembers what it was last given and lays out in that; a session no client has
 sized yet falls back to the old inference, because a restored session's grids
 are the only record of a size anything was ever shown at.
 
+### A resize storm collapses to one applied size
+
+A client dragging a window edge emits a resize per mouse event. Applied on
+arrival, each one costs a grid reallocation in **every** pane of the session, an
+epoch bump, and an authoritative snapshot to every attached client — so a
+one-second drag costs sixty rebuilds of a screen nobody is ever shown, and
+pushes sixty `SIGWINCH`es at a full-screen child that will redraw for each.
+
+So the daemon holds **a slot per session, not a queue**: `Resize` writes the
+size and returns nothing, and the frame tick applies whatever the slot holds.
+The size written last before the tick is the one applied and the ones before it
+are discarded unread. A queue would pay for every intermediate size; dropping
+the storm would leave the session at a size its client is not. A slot does
+neither, and it costs the resize at most one frame of latency.
+
+Returning nothing is not a protocol change: a resize to the size the session
+already is has always returned nothing, so a client that waited for a reply here
+was already broken. An `Attach` still resizes **synchronously**, because the
+snapshots that follow it must already be at the new geometry, and it clears the
+slot — a size queued by the attachment that has just ended describes a screen
+nobody is looking at.
+
+### A reattach nudges the children into repainting
+
+A full-screen child — an editor, a pager, a TUI agent — draws on `SIGWINCH` and
+otherwise assumes its screen is still what it last drew. A client that detaches
+and reattaches at the **same** size gets no `SIGWINCH` at all, because the
+resize correctly finds nothing to change: the daemon's grid is right and the
+client paints from the snapshot, but the child never redraws, so whatever it was
+holding off-grid stays gone until the user resizes the window by hand.
+
+The fix is to change the winsize and change it back: rows − 1, a pause, then
+rows. **The pause is the part that cannot be copied literally.** A sleep in
+`attach` would sit on the one thread that drains every pane, so one client
+reattaching would stall every other session's output for its duration. So the
+first half is armed in `attach` — one `tcsetwinsize` — and the restoring half
+runs from the **frame tick** `NUDGE_MS` later. Nothing waits, and no pane's I/O
+path is behind a sleep.
+
+The daemon's own grids are deliberately untouched by both halves: this is a pair
+of `SIGWINCH`es aimed at the child, not a geometry change, so no epoch is bumped
+and no client is told anything. A pane one row tall is skipped, having no row to
+spare.
+
 ### Layout operations
 
 Every `LayoutOp` the wire can carry is served: `Split`, `Close`, `Focus`,
@@ -291,11 +335,25 @@ What the daemon serves, and the refusals:
 
 At most one frame per client per tick, 60 Hz-ish. Per tick:
 
-1. Drain readable ptys into their grids.
-2. For each client, compute a delta per **dirty** pane only — the dirty set is a
+1. Advance every pane's kill ladder whose grace has expired.
+2. Apply at most one coalesced resize per session.
+3. Restore any reattach winsize nudge whose pause is up.
+4. Drain readable ptys into their grids.
+5. For each client, compute a delta per **dirty** pane only — the dirty set is a
    bitset indexed by slot, sized from `SlotMap::slot_capacity()`.
-3. Coalesce screen updates.
-4. Emit state transitions, which are **never droppable**.
+6. Coalesce screen updates.
+7. Emit state transitions, which are **never droppable**.
+
+Steps 1 to 3 are here rather than where they are asked for because each of them
+is a **wait**, and the daemon has one thread. The tick is the only clock it
+turns, so it is the only place a wait can be spent without a pane's I/O path
+sitting behind it.
+
+**Step 1 is not optional.** `artm-pty`'s `kill_tree` sends `SIGHUP` and
+schedules the rest; a caller that never calls `escalate_kills` gets the hangup
+and nothing else, which is a pane close that silently leaves a child behind
+whenever that child trapped it. At 60 Hz this polls finer than the ladder's
+graces. See [artm-pty](../artm-pty/SPEC.md#killing).
 
 The tick rate and the coalesce window used to be `monitor.tick` and
 `monitor.screen_coalesce`. They are **not configurable at this commit**:
@@ -1070,6 +1128,11 @@ Three of `artm-config`'s six hook points are this daemon's: `daemon.post_start`,
   installs no `SIGCHLD` handler at all; exit arrives as a `pidfd`.
 - `daemon.watch_config` makes reload automatic; the atomicity requirement is
   what makes that safe to offer.
+- **A `SIGHUP` arriving before the runtime starts kills the daemon**, because
+  the disposition that turns it into a reload is installed inside `serve` and
+  everything before that runs at the default. This is a known, unclosed gap
+  rather than an oversight; what closing it would cost is in
+  [the README](README.md#named-gaps).
 
 ## Hooks
 

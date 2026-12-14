@@ -204,7 +204,24 @@ pub trait PtySupervisor: std::fmt::Debug {
 
     /// Escalate `SIGHUP` to `SIGTERM` to `SIGKILL` over `grace`, then release the
     /// slot. Targets the process group, so an agent's own children die too.
+    ///
+    /// This sends only the **first** rung. The rest arrive from
+    /// [`Self::escalate_kills`], because a grace period that blocked here would
+    /// stall every other pane on the daemon's one thread.
     fn kill_tree(&mut self, h: PtyHandle, grace: Duration) -> Result<()>;
+
+    /// Advance every in-progress [`Self::kill_tree`] whose grace has expired.
+    ///
+    /// **A caller that never calls this gets `SIGHUP` and nothing else**, which
+    /// is a pane close that silently leaves a child behind whenever that child
+    /// trapped the hangup. `artmd` calls it from the frame tick, which is 60 Hz
+    /// and therefore finer than the ladder's graces; `artm-shell`'s driver has
+    /// its own ladder and does not use this one.
+    ///
+    /// The default is a no-op so that a supervisor with no real processes
+    /// behind it — the mock, and the recording doubles in `artmd`'s tests —
+    /// need not pretend to have a clock.
+    fn escalate_kills(&mut self, _now: std::time::Instant) {}
 
     /// The child's pid, for `/proc` sampling.
     fn pid(&self, h: PtyHandle) -> Option<i32>;

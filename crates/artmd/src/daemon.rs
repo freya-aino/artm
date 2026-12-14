@@ -114,6 +114,15 @@ pub const CLIENT_QUEUE_BUDGET: usize = 4 * 1024 * 1024;
 /// same number. `artm-pty`'s escalation ladder does the rest.
 pub const KILL_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
 
+/// How long a reattach's winsize nudge holds the shrunken size.
+///
+/// Long enough for a child to act on the first `SIGWINCH` before the second
+/// arrives — a child that coalesces the pair sees one size change and repaints
+/// once, which is also the outcome we want — and short enough that a user
+/// never sees the missing row. It is spent on the frame tick, not on any
+/// pane's I/O path; see `Daemon::nudge_winsize` and this crate's SPEC.
+pub const NUDGE_MS: u64 = 50;
+
 /// How many events are kept for a subscriber that resumes with `since_seq`.
 ///
 /// Bounded, because a monitoring client that never reconnects must not cost
@@ -238,6 +247,23 @@ pub struct Daemon {
     /// A record rather than an inference: see [`Self::area_of`] for what
     /// inferring it from a pane's grid cost.
     areas: BTreeMap<SessionId, Size>,
+    /// The resize a client has asked for and the frame tick has not applied —
+    /// **a slot per session, not a queue**.
+    ///
+    /// A client dragging a window edge emits a resize per mouse event, and
+    /// each one applied on arrival costs a grid reallocation in every pane, an
+    /// epoch bump and an authoritative snapshot to every attached client. A
+    /// queue would pay all of that for every intermediate size nobody will ever
+    /// see; dropping the storm would leave the session at a size the client is
+    /// not. A slot does neither: the last size written before the next tick is
+    /// the one applied, and the sizes between it and the first are discarded
+    /// unread. Argued in this crate's `SPEC.md`, under session geometry; no ADR
+    /// is claimed for it, because an ADR number is a shared allocation and this
+    /// pass is one of several landing on one base.
+    pending_size: BTreeMap<SessionId, Size>,
+    /// Reattached sessions owed a `SIGWINCH` nudge, as `(session, restore at
+    /// this millisecond)`. See [`Self::nudge_winsize`].
+    winch_nudge: Vec<(SessionId, u64)>,
     seq: u64,
     journal: VecDeque<Event>,
     waits: Vec<Waiting>,
@@ -342,6 +368,8 @@ impl Daemon {
             git,
             epoch: 1,
             areas: BTreeMap::new(),
+            pending_size: BTreeMap::new(),
+            winch_nudge: Vec::new(),
             seq: 0,
             journal: VecDeque::new(),
             waits: Vec::new(),
@@ -1165,8 +1193,16 @@ impl Daemon {
         }
 
         // The client's terminal decides the geometry of the session it attaches
-        // to, and the daemon then owns that decision.
+        // to, and the daemon then owns that decision. Any resize still sitting
+        // in the slot described the screen of an attachment that is over.
+        self.pending_size.remove(&target);
+        let unchanged = self.areas.get(&target) == Some(&caps.size);
         let mut out = self.apply_size(target, caps.size, now_ms);
+        if unchanged {
+            // No geometry changed, so no `SIGWINCH` went out, so a full-screen
+            // child will not repaint. Force one. See `nudge_winsize`.
+            self.nudge_winsize(target, now_ms);
+        }
         if let Some(s) = self.reg.get_mut(target) {
             if !s.attached.contains(&client) {
                 s.attached.push(client);
@@ -1296,6 +1332,10 @@ impl Daemon {
         }
         self.reg.remove(session);
         self.areas.remove(&session);
+        // A size nobody will ever apply, and a nudge with nothing left to
+        // nudge: both would otherwise name a session the registry has dropped.
+        self.pending_size.remove(&session);
+        self.winch_nudge.retain(|(s, _)| *s != session);
         if self.reg.is_empty() {
             self.idle_since_ms = Some(now_ms);
         }
@@ -1411,7 +1451,14 @@ impl Daemon {
         self.rebuilt(session, now_ms)
     }
 
-    fn resize(&mut self, client: ClientId, size: Size, now_ms: u64) -> Vec<Out> {
+    /// Record a client's new terminal size. **Latest wins, applied on the tick.**
+    ///
+    /// The reply is the snapshots [`Self::apply_size`] produces, and they come
+    /// from the frame tick rather than from here. A resize is one of the few
+    /// client messages with no synchronous answer owed — a resize to the size
+    /// the session already is has always returned nothing — so a client that
+    /// waited for a reply here would already be broken.
+    fn resize(&mut self, client: ClientId, size: Size, _now_ms: u64) -> Vec<Out> {
         let Some(session) = self.clients.get(client).and_then(|c| c.attached) else {
             return self.fail(client, ErrorCode::InvalidRequest, "a resize needs an attachment");
         };
@@ -1420,7 +1467,94 @@ impl Daemon {
         {
             caps.size = size;
         }
-        self.apply_size(session, size, now_ms)
+        // Overwrite rather than push: the size written last before the next
+        // tick is the only one anybody will see.
+        self.pending_size.insert(session, size);
+        Vec::new()
+    }
+
+    /// Apply the coalesced resizes, at most one per session per tick.
+    fn apply_pending_sizes(&mut self, now_ms: u64) -> Vec<Out> {
+        if self.pending_size.is_empty() {
+            return Vec::new();
+        }
+        let due: Vec<(SessionId, Size)> =
+            std::mem::take(&mut self.pending_size).into_iter().collect();
+        let mut out = Vec::new();
+        for (session, size) in due {
+            out.extend(self.apply_size(session, size, now_ms));
+        }
+        out
+    }
+
+    /// Make a reattaching client's children repaint, by changing the winsize
+    /// and changing it back.
+    ///
+    /// A full-screen child — an editor, a pager, a TUI agent — draws on
+    /// `SIGWINCH` and otherwise assumes its screen is still what it last drew.
+    /// A client that detaches, is replaced, and reattaches at the **same** size
+    /// gets no `SIGWINCH` at all, because [`Self::apply_size`] correctly finds
+    /// nothing to change: the daemon's grid is right and the client paints from
+    /// the snapshot, but the child never redraws, so anything it was holding
+    /// off-grid is gone until the user resizes the window by hand.
+    ///
+    /// herdr's fix is to set rows − 1, sleep, and set them back. The sleep is
+    /// the part artm cannot copy: a pause here would sit on the one thread that
+    /// drains every pane, so a reattach would stall every other session's
+    /// output for its duration. So the nudge is **armed** here — one
+    /// `tcsetwinsize` to rows − 1 — and the restoring half runs from the frame
+    /// tick [`NUDGE_MS`] later, which is a clock artm already turns. Nothing
+    /// waits, and no pane's I/O path is on the path of a sleep.
+    ///
+    /// The daemon's own grids are deliberately untouched: this is a pair of
+    /// `SIGWINCH`es aimed at the child, not a geometry change, so no epoch is
+    /// bumped and no client is told anything.
+    fn nudge_winsize(&mut self, session: SessionId, now_ms: u64) {
+        let panes: Vec<(artm_pty::PtyHandle, Size)> = self
+            .reg
+            .get(session)
+            .into_iter()
+            .flat_map(|s| s.panes.values())
+            .filter_map(|p| p.pty.map(|h| (h, p.grid.size())))
+            .filter(|(_, size)| size.rows > 1)
+            .collect();
+        if panes.is_empty() {
+            return;
+        }
+        for (h, size) in panes {
+            if let Err(e) = self.sup.resize(h, Size::new(size.cols, size.rows - 1)) {
+                tracing::debug!(error = %e, "a pane refused the reattach nudge");
+            }
+        }
+        self.winch_nudge.retain(|(s, _)| *s != session);
+        self.winch_nudge.push((session, now_ms.saturating_add(NUDGE_MS)));
+    }
+
+    /// Put back the rows [`Self::nudge_winsize`] took away.
+    fn restore_nudged_winsizes(&mut self, now_ms: u64) {
+        if self.winch_nudge.is_empty() {
+            return;
+        }
+        let (due, keep): (Vec<_>, Vec<_>) =
+            std::mem::take(&mut self.winch_nudge).into_iter().partition(|(_, at)| now_ms >= *at);
+        self.winch_nudge = keep;
+        for (session, _) in due {
+            let panes: Vec<(artm_pty::PtyHandle, Size)> = self
+                .reg
+                .get(session)
+                .into_iter()
+                .flat_map(|s| s.panes.values())
+                .filter_map(|p| p.pty.map(|h| (h, p.grid.size())))
+                .collect();
+            for (h, size) in panes {
+                // Back to the grid's own size, which is the size this pane has
+                // had all along: the child sees a second `SIGWINCH` and
+                // repaints at the geometry it already believed in.
+                if let Err(e) = self.sup.resize(h, size) {
+                    tracing::debug!(error = %e, "a pane refused the restoring nudge");
+                }
+            }
+        }
     }
 
     /// Tell every attached client that a session's layout is new.
@@ -3132,9 +3266,17 @@ impl Daemon {
     /// second here, not 100 MB/s, and that property belongs to `artm-grid` —
     /// the daemon's job is not to defeat it by queueing per write.
     pub fn tick(&mut self, now_ms: u64) -> Vec<Out> {
+        // Before anything reads a pane: the ladder a closing pane started is
+        // only `SIGHUP` until something advances it, and this tick is the only
+        // thing that does. At 60 Hz it polls finer than the ladder's graces,
+        // which is what makes the grace a grace and not a deadline the daemon
+        // sleeps through.
+        self.sup.escalate_kills(std::time::Instant::now());
         self.reclaim_due_cgroups(now_ms);
+        self.restore_nudged_winsizes(now_ms);
         self.poll_worktrees(now_ms);
-        let mut out = self.drain_ptys(now_ms);
+        let mut out = self.apply_pending_sizes(now_ms);
+        out.extend(self.drain_ptys(now_ms));
         out.extend(self.frame(now_ms));
         out.extend(self.flush_events(now_ms));
         out.extend(self.settle_waits(now_ms));
@@ -6098,7 +6240,10 @@ pub(crate) mod tests {
             0,
         );
         let before = d.epoch();
-        let out = d.handle(c, &ClientMsg::Resize { size: Size::new(100, 30) }, 0);
+        // The resize lands in the slot; the frame tick applies it. See
+        // `a_storm_of_resizes_collapses_to_the_one_size_that_was_last_asked_for`.
+        assert!(d.handle(c, &ClientMsg::Resize { size: Size::new(100, 30) }, 0).is_empty());
+        let out = d.tick(0);
         assert!(d.epoch() > before, "a delta against the old geometry must be discarded");
         let msgs = only(&out, c);
         assert!(msgs.iter().any(|m| matches!(m, DaemonMsg::Attached { .. })), "{msgs:?}");
@@ -6122,9 +6267,125 @@ pub(crate) mod tests {
             0,
         );
         let before = d.epoch();
-        let out = d.handle(c, &ClientMsg::Resize { size: SIZE }, 0);
-        assert!(out.is_empty(), "{out:?}");
-        assert_eq!(d.epoch(), before);
+        assert!(d.handle(c, &ClientMsg::Resize { size: SIZE }, 0).is_empty());
+        d.tick(0);
+        assert_eq!(d.epoch(), before, "a resize to the size it already is rebuilds nothing");
+    }
+
+    /// Latest wins. A client dragging a window edge sends a resize per mouse
+    /// event, and each one applied on arrival costs every pane a grid
+    /// reallocation, an epoch bump and a snapshot to every attached client. If
+    /// this regresses, a one-second drag costs the daemon sixty rebuilds of a
+    /// screen nobody was ever shown, and every intermediate size is pushed down
+    /// the pty as a `SIGWINCH` a full-screen child will redraw for.
+    #[test]
+    fn a_storm_of_resizes_collapses_to_the_one_size_that_was_last_asked_for() {
+        let mut sup = MockSupervisor::new();
+        for _ in 0..8 {
+            // `stream`, not `say`: a `say` child exits the moment the first
+            // tick drains it, and this test needs a pane that is still there
+            // on the tick after.
+            sup.push_script(Script::stream([b"$ ".to_vec()]));
+        }
+        let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let spy = ResizeSpy { inner: sup, seen: std::rc::Rc::clone(&seen) };
+        let mut d = Daemon::new(config(), Box::new(spy), Box::new(RefusingProber), 0);
+        let c = join(&mut d);
+        let session = create(&mut d, c, "work");
+        d.handle(
+            c,
+            &ClientMsg::Attach { session: Some(session), caps: caps(), passthrough: false },
+            0,
+        );
+        seen.borrow_mut().clear();
+        let before = d.epoch();
+
+        // A drag: twenty sizes between one frame and the next.
+        for cols in 80..100 {
+            assert!(
+                d.handle(c, &ClientMsg::Resize { size: Size::new(cols, 30) }, 0).is_empty(),
+                "a resize is answered by the tick, not by the handler"
+            );
+        }
+        assert_eq!(d.epoch(), before, "and nothing was rebuilt while the drag was happening");
+        assert!(seen.borrow().is_empty(), "nor did any of it reach a child");
+
+        let out = d.tick(1);
+        assert_eq!(
+            *seen.borrow(),
+            vec![Size::new(99, 30)],
+            "one winsize, the last one asked for, and no queue of the nineteen before it"
+        );
+        let pane = d.reg.get(session).and_then(artm_session::Session::focus).unwrap();
+        assert_eq!(pane_size(&d, session, pane), Size::new(99, 30));
+        assert_eq!(d.epoch(), before + 1, "one rebuild, not twenty");
+        assert!(only(&out, c).iter().any(|m| matches!(m, DaemonMsg::Snapshot { .. })));
+
+        // A tick with an empty slot touches no winsize. (It still drains the
+        // panes and frames them, which is every tick's other job.)
+        seen.borrow_mut().clear();
+        let epoch = d.epoch();
+        d.tick(2);
+        assert!(seen.borrow().is_empty(), "an empty slot costs no resize");
+        assert_eq!(d.epoch(), epoch, "and no rebuild");
+    }
+
+    /// A reattach at the same size changes no geometry, so nothing sends a
+    /// `SIGWINCH`, so a full-screen child never repaints — it is still holding
+    /// the screen it drew for the client that went away. The nudge forces one
+    /// by taking a row and giving it back. If this regresses, reattaching to a
+    /// pane running an editor shows the editor's old frame until the user
+    /// resizes the window by hand.
+    #[test]
+    fn a_reattach_at_the_same_size_still_nudges_the_children_into_repainting() {
+        let mut sup = MockSupervisor::new();
+        for _ in 0..8 {
+            // `stream`, not `say`: a `say` child exits the moment the first
+            // tick drains it, and this test needs a pane that is still there
+            // on the tick after.
+            sup.push_script(Script::stream([b"$ ".to_vec()]));
+        }
+        let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let spy = ResizeSpy { inner: sup, seen: std::rc::Rc::clone(&seen) };
+        let mut d = Daemon::new(config(), Box::new(spy), Box::new(RefusingProber), 0);
+        let c = join(&mut d);
+        let session = create(&mut d, c, "work");
+        let attach = |d: &mut Daemon, at| {
+            d.handle(
+                c,
+                &ClientMsg::Attach { session: Some(session), caps: caps(), passthrough: false },
+                at,
+            )
+        };
+        attach(&mut d, 0);
+        let pane = d.reg.get(session).and_then(artm_session::Session::focus).unwrap();
+        let full = pane_size(&d, session, pane);
+        d.handle(c, &ClientMsg::Detach, 1);
+        seen.borrow_mut().clear();
+
+        attach(&mut d, 2);
+        assert_eq!(
+            *seen.borrow(),
+            vec![Size::new(full.cols, full.rows - 1)],
+            "one row short, which is a SIGWINCH the child cannot ignore"
+        );
+        assert_eq!(
+            pane_size(&d, session, pane),
+            full,
+            "the daemon's own grid is untouched: this is a signal, not a geometry change"
+        );
+
+        // The restoring half is the frame tick's, never a sleep on the path
+        // that drains panes.
+        seen.borrow_mut().clear();
+        d.tick(2);
+        assert!(seen.borrow().is_empty(), "too early: the nudge has not had its pause");
+        d.tick(2 + NUDGE_MS);
+        assert_eq!(*seen.borrow(), vec![full], "and the row comes back");
+
+        seen.borrow_mut().clear();
+        d.tick(1000);
+        assert!(seen.borrow().is_empty(), "a nudge fires once, not on every tick after it");
     }
 
     #[test]

@@ -299,6 +299,31 @@ counterparts**; adapting the design costs artm no unsafe.
   rather than trusting the handshake; `rustix::net::sockopt::get_socket_peercred`
   is safe.
 
+**Taken, in `Adopt the ladder herdr paid for, and name the signal it cannot
+buy`.** The ladder now has all three rungs with a grace each, advanced from
+`artmd`'s frame tick — which had no caller before, so every pane close was a
+`SIGHUP` and nothing else — and all three of the details above: the pane's own
+pgid first with the `/proc` scan as the fallback **only after a rung has
+failed**, rather than herdr's walk on every close; `EPERM` counted as alive;
+and a reaped child never probed, which is also what makes the probe safe
+against a recycled pid. Latest-wins resize coalescing is a slot per session
+applied on the tick; the reattach nudge is armed on attach and restored from
+the tick, because the pause herdr sleeps for cannot sit on the one thread that
+drains every pane. All of it is safe `rustix` and ordinary file I/O: the
+project's `unsafe` count did not move.
+
+**Refused, and recorded rather than done.** `close_range` in `pre_exec` was
+already unnecessary — artm's one `unsafe` block walks no directory and
+allocates nothing, so there was nothing to replace. **Ignoring `SIGHUP` before
+the runtime starts is the one item declined.** The window is real and confirmed
+in this tree, and it is now a named gap in
+[artmd's README](crates/artmd/README.md#named-gaps) with its price: a second
+`unsafe` block in a second file in a second crate, or a dependency that hides
+one, against `scripts/check-unsafe.sh`'s enforced count of one each. Resetting
+a child's inherited signal dispositions is declined for the same reason and
+recorded beside it. Spending that budget is a decision for the maintainer, not
+for a pass that was asked for a ladder.
+
 ### 3.9 Configuration: the asymmetry
 
 `src/config/io.rs:131-181` versus `:245-386`. At **startup** a parse failure

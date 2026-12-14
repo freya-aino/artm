@@ -82,6 +82,18 @@ artm drops and resyncs, which sends a full grid to the one client already too
 slow to keep up. The refactor is small: split "compute delta" from "adopt delta
 as the baseline".
 
+**Implemented** — *"Coalesce a slow client instead of resyncing it"*. Two
+structures carry three semantics, because artm has no graphics channel and so
+its reliable lane is also its ordered lane. The baseline commits **at the
+transport**, in queue order, so a frame the socket refused leaves it where it
+was. One departure from herdr, and it is the interesting one: pending ops are
+**merged** rather than re-diffed against a per-client grid — sound because
+`Grid::apply` is a fold — bounded at 256 KiB, past which the pane owes a
+**repaint**: every row of the viewport as a delta from that client's own
+baseline, which is still a delta on the render slot rather than a resync.
+Unbounded concatenation would have been a memory leak with a correctness
+argument attached.
+
 Its writer queue is four lanes with different semantics
 (`src/server/client_transport.rs:299-320`): reliable control that is never
 dropped and whose overflow **disconnects the client rather than blocking the

@@ -493,6 +493,108 @@ fn what_the_shell_prints_reaches_the_client_as_a_delta_it_can_apply() {
     );
 }
 
+/// Two clients on one session, one of which does not read its socket until the
+/// end, over the real transport.
+///
+/// The fast client must see nothing of its neighbour's trouble, and the slow
+/// one must be able to apply every frame it eventually reads, in order, without
+/// a single refusal. That is the whole claim of commit-on-send made against a
+/// real socket: a client that falls behind is coalesced, so what it finally
+/// reads is a chain of deltas each of which bases on the one before it, rather
+/// than a hole and a full grid.
+///
+/// If this regresses, the symptom in the field is a second attached terminal
+/// that freezes and resyncs while the first one is fine.
+#[test]
+fn a_client_that_reads_nothing_costs_the_other_client_nothing_and_still_applies_in_order() {
+    let h = Harness::start();
+    let mut fast = h.client();
+    let session = match fast
+        .exchange(&ClientMsg::CreateSession {
+            name: Some("shared".into()),
+            cwd: Some("/tmp".into()),
+            size: Size::new(100, 30),
+            branch: None,
+            from_ref: None,
+        })
+        .expect("create")
+    {
+        DaemonMsg::Attached { session, .. } => session.summary.id,
+        other => panic!("{other:?}"),
+    };
+
+    let mut mirrors = Vec::new();
+    let mut slow = h.client();
+    for client in [&mut fast, &mut slow] {
+        let attached = client.attach(Some(session), caps(), false).expect("attach");
+        let mut mirror = artm::Mirror::new();
+        match attached {
+            DaemonMsg::Attached { session, epoch } => {
+                mirror.attached(&session, epoch);
+                mirrors.push((mirror, session.focus, epoch));
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+    let (mut slow_mirror, slow_pane, slow_epoch) = mirrors.pop().expect("the slow client's mirror");
+    let (mut fast_mirror, fast_pane, fast_epoch) = mirrors.pop().expect("the fast client's mirror");
+
+    // The fast client drives the shell and keeps up. The slow one has not
+    // pumped a single byte off its socket since it attached.
+    let marker = "artm-two-clients";
+    let saw = type_and_wait(
+        &mut fast,
+        &mut fast_mirror,
+        fast_pane,
+        fast_epoch,
+        &format!("echo {marker}\n"),
+        marker,
+    );
+    assert!(
+        saw,
+        "the fast client saw nothing of its own shell; it holds:\n{}",
+        mirror_lines(&fast_mirror, fast_pane).join("\n")
+    );
+
+    // Now the slow client reads its backlog. Every delta in it must apply:
+    // each one is a delta from the frame before it, which is the property a
+    // drop-and-resync daemon could not offer.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut primed = false;
+    while Instant::now() < deadline {
+        for msg in slow.pump().expect("pump") {
+            match msg {
+                DaemonMsg::Snapshot { pane, grid } => {
+                    slow_mirror.apply_snapshot(pane, &grid).expect("a snapshot applies");
+                    primed = true;
+                }
+                DaemonMsg::FrameDelta { epoch, panes, focus } => {
+                    assert_eq!(epoch, slow_epoch);
+                    for (pane, verdict) in
+                        slow_mirror.apply_frame(epoch, &panes, focus).expect("apply")
+                    {
+                        assert_eq!(
+                            verdict,
+                            artm::Applied::Ok,
+                            "pane {pane} refused a delta: a client that fell behind was sent one \
+                             against a screen it never had"
+                        );
+                    }
+                }
+                _ => {}
+            }
+        }
+        if primed && mirror_lines(&slow_mirror, slow_pane).iter().any(|l| l.contains(marker)) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    panic!(
+        "the slow client never caught up; it holds:\n{}",
+        mirror_lines(&slow_mirror, slow_pane).join("\n")
+    );
+}
+
 /// The daemon tells every pane which session it is in, and that is the fact the
 /// client's nesting refusal is built on.
 ///

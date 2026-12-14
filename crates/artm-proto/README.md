@@ -266,6 +266,17 @@ Backpressure: `budget_overflow_is_reported_rather_than_grown_into`,
 `dropping_the_queue_preserves_a_partially_written_frame`,
 `urgent_frames_jump_the_queue`.
 
+Those four are still the framing layer's whole story, and `SPEC.md` now says so
+in those words: *drop the queue and resync* is what a byte queue with no state
+behind it can do, not the daemon's answer to a slow client. The daemon's answer
+is a per-client delta baseline committed on send
+([artmd](../artmd/README.md#a-slow-client-is-coalesced-not-resynced)), and the
+one thing this crate grew for it is **`DaemonMsg::approx_len`**: a size estimate
+for a budget that is spent before a message is encoded. It is explicitly not a
+wire fact — a reader still bounds a frame by its header's `len` and by
+`MAX_PAYLOAD`, both exact — which is why it is a plain method with no golden
+bytes behind it.
+
 Handshake, in check order: `unauthorized_peers_are_refused_before_anything_else_is_checked`,
 `a_bad_magic_is_refused`, `a_non_hello_first_message_is_refused`,
 `a_major_mismatch_is_refused_even_though_the_path_should_prevent_it`,

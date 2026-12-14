@@ -745,18 +745,41 @@ offset, width and endianness is wire — pinned by
 
 ## Backpressure
 
-The governing requirement: **a stalled client must never grow the daemon's
-memory or throttle an agent.**
+The governing requirement, unchanged: **a stalled client must never grow the
+daemon's memory or throttle an agent.**
+
+What this section used to say next was "on overflow the daemon drops the queued
+deltas and requests a resync", stated as the rule for the whole system. **That
+sentence was scoped wrongly, and the scope is the correction.** It is a true
+statement about a `FrameWriter` — a byte queue holding encoded frames, which
+knows nothing about what a frame means and therefore has exactly two options
+when it is full, drop or grow. It was never a good *policy*, because read as
+one it answers a client too slow to take a delta by sending it a full grid,
+which is strictly more bytes. A daemon that holds the state the delta was
+computed from has a third option the framing layer does not: compute the next
+delta from where that client actually is. artm takes it —
+[artmd § the frame tick](../artmd/SPEC.md#the-frame-tick) is the policy, and
+this section is the floor under it.
+
+**At this layer**, which is the one this crate owns:
 
 - Each client has a byte budget. Overflow is **reported, not grown into**.
-- On overflow the daemon **drops the queued deltas and requests a resync**: the
-  client is then sent an authoritative snapshot
-  ([artm-grid](../artm-grid/SPEC.md#deltas-and-snapshots)).
+- `FrameWriter::drop_queued` remains, and remains the last line: a frame that
+  does not fit the budget at all, or a backlog behind a stalled socket, is
+  dropped and `needs_resync` is set, because at that point nothing coherent can
+  be written and there is no state here to recompute from.
 - Dropping the queue **preserves a partially written frame**, because the peer
   has already seen its header and would otherwise desynchronise.
+- A delta is still valid **only** against the grid state its `base_seq` names,
+  and a receiver must refuse one that does not match rather than apply it. That
+  requirement is what makes a per-client baseline expressible at all: the
+  daemon rewrites `base_seq` per client, so the same screen reaches two clients
+  as two deltas with two sequence numbers.
 
-Deltas are therefore lossy and snapshots authoritative — a client can always be
-made correct again cheaply, which is what makes dropping safe.
+Deltas are therefore lossy **where they are bytes** and authoritative where they
+are state. Snapshots remain the authoritative message and the only way a client
+that has decided its mirror is wrong becomes right again. What is no longer true
+is that falling behind is one of those cases.
 
 ## Scrollback rides `Snapshot`, and spends nothing
 

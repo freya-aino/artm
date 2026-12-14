@@ -100,9 +100,16 @@ broken (or disconnect that one client), and leave everything else running.
 - Run the handshake in the specified check order, authorisation first.
 - Honour the negotiated feature set per client: a client without `SCROLLBACK`
   must not be sent scrollback.
-- Enforce the per-client byte budget. On overflow, **drop queued deltas and
-  resync with a snapshot** — never grow, never block a pane's reader. See
+- Give each client **lanes, not a queue**: a reliable lane that is never
+  dropped and whose overflow disconnects that client, and a capacity-one render
+  slot. Never grow, never block a pane's reader, and never answer a slow client
+  with more bytes than the frame it could not take. See
+  [the frame tick](#the-frame-tick) and
   [backpressure](../artm-proto/SPEC.md#backpressure).
+- **A connection that fails on a write ends the same way one that fails on a
+  read does**: the daemon is told the client is gone. Which half of a dead
+  socket is noticed first is a race, and a client the daemon still thinks is
+  attached is a client it keeps computing frames nothing will ever deliver.
 - Publish the event stream with resumable sequence numbers, so a monitoring
   client can reconnect without replaying the world.
 
@@ -301,6 +308,70 @@ pass.
 A pane producing 100 MB/s must cost 60 deltas per second, not 100 MB/s on the
 socket. That property belongs to [artm-grid](../artm-grid/SPEC.md#adr-0005--transport-grid-deltas-not-raw-terminal-bytes);
 the daemon's job is not to defeat it by queueing per write.
+
+### A slow client is coalesced, never resynced
+
+The delta is computed **once per pane** — `take_delta` resets the grid's damage,
+so computing it per client would hand the second client an empty delta — and
+then it is **staged per client**. Each client has its own baseline per pane, and
+the baseline advances only when a frame has been **accepted for sending**. A
+frame that could not be queued leaves the baseline where it was, so the ops stay
+pending and the next frame that client receives is a correct delta from the last
+frame it really got. Requirements:
+
+- A client whose render slot is occupied is **not sent a frame and not sent a
+  snapshot**. It is coalesced: it misses intermediate frames, and every frame it
+  receives applies cleanly. Answering a client too slow to take a delta with a
+  full grid is strictly more bytes and is the thing this replaces.
+- **Computing a delta and adopting it as a baseline are two steps.** The second
+  happens at the transport, in queue order, so a snapshot that follows a delta
+  replaces the baseline that delta advanced — which is what the receiving mirror
+  does with them.
+- **A client's lag costs a screen, not a stream.** Coalescing is bounded: past
+  the cap the pending ops are discarded and the pane owes a *repaint*, a delta
+  carrying every row of the current viewport. A repaint is valid from any
+  baseline, so it is still a delta and still travels on the render slot. A
+  stalled client must never grow the daemon's memory, and unbounded
+  concatenation would be exactly that.
+- **A drained slot re-renders for that client.** A client that missed a frame
+  gets the next one when its slot frees, not when the pane next happens to
+  change — otherwise a shell that printed its last line and went quiet leaves
+  that client a frame behind indefinitely. The re-render is for the client that
+  needed it and for nobody else.
+- **What still resyncs**, because these are not backpressure: a new attachment,
+  an epoch change (a resize or a layout rebuild), a client asking for a snapshot
+  after refusing a delta, and a frame the transport refused although it had said
+  its slot was free.
+
+### The lanes, and what bounds each
+
+The outbound side of a connection is two structures with three semantics:
+
+| Lane | Holds | Bound | Overflow |
+|---|---|---|---|
+| reliable | everything that is not a frame | 2 MiB of estimated bytes | **disconnect**, with a sentence |
+| render | one frame | **one frame**, wherever it is sitting | refuse; the daemon coalesces instead |
+
+- The reliable lane **never drops a message that carries state**. A client that
+  cannot be told about a transition has a view that will be wrong indefinitely,
+  so ending its connection is the honest outcome and reconnecting costs one
+  snapshot. The single exception is a payload the protocol itself marks
+  droppable — a metrics sample, a worktree status a later read supersedes.
+- **2 MiB**, and the number is a decision. The lane cannot drop, so the only
+  remaining bound is one that ends the connection; it is paid per client; and
+  its traffic is replies, event batches and snapshots, which is dozens of
+  snapshots or thousands of replies deep at this size. A client further behind
+  than that is not slow, it is gone. herdr buffers 64 MB here, which is a budget
+  for a daemon that would rather hold a client's whole session than let go of it.
+- **Order is preserved against the reliable lane by demotion.** A snapshot, an
+  `Attached` with a new epoch or a pane's raw passthrough bytes must not be
+  overtaken by a frame computed before them, so queueing reliable traffic while
+  a frame is pending moves that frame to the back of the reliable lane first. A
+  demoted frame still counts as *the* frame in flight, or a client with chatty
+  replies would accumulate one frame per reply.
+- **Raw passthrough bytes are reliable traffic**, not droppable. A byte stream
+  has no snapshot that repairs a hole in it, so a client that asked for one and
+  cannot read it is disconnected rather than quietly corrupted.
 
 ## Run state
 

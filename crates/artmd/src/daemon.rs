@@ -44,11 +44,64 @@ pub struct Out {
     pub msg: DaemonMsg,
 }
 
-/// How much may be queued for one client before the daemon stops sending it
-/// deltas and resyncs instead.
+/// What a message, once it has been accepted for sending, says about the
+/// receiving client's mirror.
 ///
-/// The rule is `artm-proto`'s: on overflow, **drop queued deltas and resync
-/// with a snapshot** — never grow, never block a pane's reader. A pane
+/// Read off the message *before* it is handed to a lane, so that committing
+/// what was sent costs a pane id and a sequence number rather than a clone of a
+/// grid. It exists at all because the commit happens at the transport — see
+/// [`Daemon::committed`] and [`crate::frames`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Adopt {
+    /// Nothing in this message describes a pane's screen.
+    Nothing,
+    /// A delta per pane: each of these clients' baselines advances by one.
+    Frame(Vec<PaneId>),
+    /// An authoritative screen: this pane's baseline becomes `seq`.
+    Snapshot { pane: PaneId, seq: u64 },
+}
+
+impl Adopt {
+    #[must_use]
+    pub fn of(msg: &DaemonMsg) -> Self {
+        match msg {
+            DaemonMsg::FrameDelta { panes, .. } => {
+                Self::Frame(panes.iter().map(|(p, _)| *p).collect())
+            }
+            // Only a snapshot of the live viewport: a window of history is
+            // drawn in place of the live grid and leaves the mirror's sequence
+            // where it was. The sign of `region.top` is the discriminator, as
+            // `artm-proto` specifies.
+            DaemonMsg::Snapshot { pane, grid } if grid.region.top >= 0 => {
+                Self::Snapshot { pane: *pane, seq: grid.seq }
+            }
+            _ => Self::Nothing,
+        }
+    }
+
+    /// The panes this message was carrying, for the refusal path.
+    #[must_use]
+    pub fn panes(&self) -> &[PaneId] {
+        match self {
+            Self::Frame(panes) => panes,
+            Self::Nothing | Self::Snapshot { .. } => &[],
+        }
+    }
+}
+
+/// How much may be queued for one client before a snapshot it is owed waits
+/// for room.
+///
+/// **This is no longer the backpressure policy**, and the change is the point.
+/// It used to be the threshold above which the daemon stopped sending a client
+/// deltas and sent it a full grid instead — which answered a client that was
+/// too slow to take a frame by sending it more bytes than the frame. A slow
+/// client is now *coalesced* against its own baseline ([`crate::frames`]) and
+/// the lane that bounds it is [`crate::lanes`]. What is left for this number is
+/// the one case where a big authoritative message is genuinely owed: it waits
+/// until the socket has taken enough of the backlog to be worth sending into.
+///
+/// The requirement behind both is unchanged and is `artm-proto`'s: a pane
 /// producing 100 MB/s must not be able to make the daemon's memory a function
 /// of how slowly one client reads its socket.
 pub const CLIENT_QUEUE_BUDGET: usize = 4 * 1024 * 1024;
@@ -1125,6 +1178,11 @@ impl Daemon {
             // daemon believe this client is reading the past while it paints
             // the present.
             c.scroll.clear();
+            // A new attachment is one of the things that genuinely resyncs:
+            // the snapshots below are this client's baseline, and anything
+            // pending from a previous attachment described a screen nobody is
+            // looking at any more.
+            c.frames.clear();
             c.attached = Some(target);
             c.caps = Some(caps);
             // Only if it was negotiated: the bit is the licence, the field is
@@ -1177,6 +1235,7 @@ impl Daemon {
             // scroll position it had forgotten about would be shown the past
             // and told nothing.
             c.scroll.clear();
+            c.frames.clear();
             c.attached.take()
         });
         let mut out = self.reply(client, DaemonMsg::Detached);
@@ -3228,7 +3287,18 @@ impl Daemon {
         self.cgroups.reclaim(run);
     }
 
-    /// One delta batch per session, fanned out to its attached clients.
+    /// One delta batch per session, staged for each attached client, and at
+    /// most one frame per client on the wire.
+    ///
+    /// The delta is still computed **once per pane**: `take_delta` resets the
+    /// grid's damage, so computing it per client would hand the second client
+    /// an empty delta and leave its screen behind forever. What is per client
+    /// is what happens to it afterwards — see [`crate::frames`]. A client whose
+    /// render slot is occupied is staged and not sent, which is the whole
+    /// mechanism: its ops accumulate against *its* baseline and go out as one
+    /// correct delta when the slot frees, rather than being thrown away in
+    /// favour of a full grid for the one client that was already too slow to
+    /// take a partial one.
     fn frame(&mut self, _now_ms: u64) -> Vec<Out> {
         let sessions: Vec<SessionId> = self.reg.iter().map(|(id, _)| id).collect();
         let mut out = Vec::new();
@@ -3258,37 +3328,41 @@ impl Daemon {
                     }
                 }
             }
-            if deltas.is_empty() {
+            let clients: Vec<ClientId> = self.clients.attached_to(session).collect();
+            if deltas.is_empty()
+                && !clients
+                    .iter()
+                    .any(|c| self.clients.get(*c).is_some_and(|c| c.frames.owes_frame()))
+            {
+                // Nothing new and nobody behind. An idle session costs a walk
+                // of its panes and nothing else.
                 continue;
             }
             let Some(focus) = focus else { continue };
-            let weight: usize = deltas.iter().map(|(_, d)| d.weight()).sum();
-            for client in self.clients.attached_to(session).collect::<Vec<_>>() {
-                let over = self
-                    .clients
-                    .get(client)
-                    .is_some_and(|c| c.queued_bytes.saturating_add(weight) > CLIENT_QUEUE_BUDGET);
-                if over {
-                    // The rule is never grow and never block: this client is
-                    // owed a snapshot instead, and the pane's reader is not
-                    // slowed down for it.
-                    tracing::info!(
+            for client in clients {
+                let Some(c) = self.clients.get_mut(client) else { continue };
+                c.frames.note_focus(focus);
+                for (pane, delta) in &deltas {
+                    c.frames.stage(*pane, delta);
+                }
+                if c.render_in_flight {
+                    // Coalesced, not resynced. The ops stay against this
+                    // client's own baseline and the next frame it is handed is
+                    // a correct delta from the last one it really got.
+                    tracing::trace!(
                         ?client,
-                        weight,
-                        "a client is behind; resyncing with snapshots instead of queueing deltas"
+                        "a frame is still in flight; coalescing into the next"
                     );
-                    if let Some(c) = self.clients.get_mut(client) {
-                        for (pane, _) in &deltas {
-                            if !c.owes_snapshot.contains(pane) {
-                                c.owes_snapshot.push(*pane);
-                            }
-                        }
-                    }
                     continue;
                 }
+                let Some((panes, focus)) =
+                    c.frames.frame(|pane| self.reg.find_pane(pane).map(|(_, p)| &p.grid))
+                else {
+                    continue;
+                };
                 out.push(Out {
                     to: client,
-                    msg: DaemonMsg::FrameDelta { epoch: self.epoch, panes: deltas.clone(), focus },
+                    msg: DaemonMsg::FrameDelta { epoch: self.epoch, panes, focus },
                 });
             }
             // Whatever a client was owed, it gets now that its queue has room.
@@ -3375,21 +3449,57 @@ impl Daemon {
         self.publish(Payload::ConfigReloaded { ok: true, errors }, now_ms)
     }
 
-    /// Record how many bytes a client's socket still has not taken.
+    /// Record how many bytes a client's socket still has not taken, and whether
+    /// a frame of its own is still in flight.
     ///
-    /// Reported by the serve loop rather than counted here, because the queue
-    /// lives next to the socket. The frame logic reads it to decide whether to
-    /// send this tick's delta or to resync instead.
-    pub fn note_queue(&mut self, client: ClientId, bytes: usize) {
+    /// Reported by the serve loop rather than counted here, because the lanes
+    /// live next to the socket. The byte count gates a *snapshot* a client is
+    /// owed, so an authoritative frame does not land on top of a backlog; the
+    /// flag gates a *delta*, and is the whole of the backpressure policy —
+    /// there is no byte threshold above which artm stops sending a client
+    /// deltas, because the answer to a slow client is a later delta and not a
+    /// bigger message.
+    pub fn note_outbound(&mut self, client: ClientId, bytes: usize, render_in_flight: bool) {
         if let Some(c) = self.clients.get_mut(client) {
             c.queued_bytes = bytes;
+            c.render_in_flight = render_in_flight;
         }
     }
 
-    /// Record that a client lost a frame and is owed a snapshot of these panes.
+    /// Adopt a message that has been accepted for sending.
+    ///
+    /// This is the commit half of commit-on-send, and the reason it is driven
+    /// by the transport rather than by whoever built the message: a baseline
+    /// that advanced when a frame was *computed* would describe a screen the
+    /// client might never be given. Called in queue order, so a snapshot that
+    /// follows a delta replaces the baseline the delta advanced, which is what
+    /// the client's mirror will do with them.
+    pub fn committed(&mut self, client: ClientId, adopt: &Adopt) {
+        let Some(c) = self.clients.get_mut(client) else { return };
+        match adopt {
+            Adopt::Frame(panes) => c.frames.committed(panes),
+            Adopt::Snapshot { pane, seq } => c.frames.snapshotted(*pane, *seq),
+            Adopt::Nothing => {}
+        }
+    }
+
+    /// Record that the transport refused a frame outright.
+    ///
+    /// Deliberately almost nothing: the baseline and the pending ops are
+    /// untouched, which *is* the behaviour — the next frame this client is
+    /// handed will be a delta from the last one it really has. What is left is
+    /// a snapshot owed, because the daemon asks before building a frame and a
+    /// refusal therefore means the transport and the state machine disagreed
+    /// about what was in flight, which is worth repairing with the truth rather
+    /// than reasoning about.
+    pub fn frame_refused(&mut self, client: ClientId, panes: &[PaneId]) {
+        tracing::warn!(?client, "a frame was refused by a lane that said it was free");
+        self.owe_snapshot(client, panes.to_vec());
+    }
+
+    /// Record that a client is owed a snapshot of these panes.
     pub fn owe_snapshot(&mut self, client: ClientId, panes: Vec<PaneId>) {
         let Some(c) = self.clients.get_mut(client) else { return };
-        c.queued_bytes = CLIENT_QUEUE_BUDGET;
         for pane in panes {
             if !c.owes_snapshot.contains(&pane) {
                 c.owes_snapshot.push(pane);
@@ -5804,7 +5914,10 @@ pub(crate) mod tests {
             &ClientMsg::Attach { session: Some(session), caps: caps(), passthrough: false },
             0,
         );
-        d.tick(1);
+        // Committed, because that is what the transport does with a frame it
+        // accepts, and an uncommitted frame is one the client is still owed.
+        let first = d.tick(1);
+        commit_all(&mut d, &first);
         assert!(
             d.tick(2).iter().all(|o| !matches!(o.msg, DaemonMsg::FrameDelta { .. })),
             "an idle session must not cost a frame"
@@ -7321,34 +7434,241 @@ pub(crate) mod tests {
 
     // ---- backpressure ----
 
-    #[test]
-    fn a_client_whose_socket_is_full_gets_a_snapshot_instead_of_a_delta() {
-        let mut d = daemon();
-        let c = join(&mut d);
-        let session = create(&mut d, c, "work");
-        d.handle(
+    /// What the transport does when it accepts everything, which is the
+    /// ordinary case and the one the per-client baselines are measured
+    /// against.
+    fn commit_all(d: &mut Daemon, out: &[Out]) {
+        for o in out {
+            d.committed(o.to, &Adopt::of(&o.msg));
+        }
+    }
+
+    /// A client's mirror of one pane, primed from the snapshot the daemon sent
+    /// it, so a test can assert that a delta *applies* rather than that it
+    /// exists.
+    fn mirror_of(out: &[Out], client: ClientId, pane: PaneId) -> artm_grid::Grid {
+        let snap = out
+            .iter()
+            .find_map(|o| match &o.msg {
+                DaemonMsg::Snapshot { pane: p, grid } if o.to == client && *p == pane => Some(grid),
+                _ => None,
+            })
+            .expect("the daemon snapshots every pane on attach");
+        let mut g = artm_grid::Grid::with_size(snap.size);
+        g.restore(snap).expect("a snapshot restores");
+        g
+    }
+
+    fn frame_for(out: &[Out], client: ClientId) -> Option<Vec<(PaneId, GridDelta)>> {
+        out.iter().find_map(|o| match &o.msg {
+            DaemonMsg::FrameDelta { panes, .. } if o.to == client => Some(panes.clone()),
+            _ => None,
+        })
+    }
+
+    /// Attach one client and return the session, its focused pane and the
+    /// client's own mirror of it.
+    fn attached(d: &mut Daemon, c: ClientId) -> (SessionId, PaneId, artm_grid::Grid) {
+        let session = create(d, c, "work");
+        let out = d.handle(
             c,
             &ClientMsg::Attach { session: Some(session), caps: caps(), passthrough: false },
             0,
         );
-        d.tick(1);
+        commit_all(d, &out);
         let pane = d.reg.get(session).and_then(artm_session::Session::focus).unwrap();
-        d.reg.get_mut(session).unwrap().pane_mut(pane).unwrap().feed(b"a lot of output");
+        let mut mirror = mirror_of(&out, c, pane);
+        // The shell's first output, applied to the mirror as a real client
+        // would, so the mirror and the pane start out agreeing.
+        let first = d.tick(1);
+        commit_all(d, &first);
+        if let Some(panes) = frame_for(&first, c) {
+            for (_, delta) in &panes {
+                mirror.apply(delta).expect("the first frame applies");
+            }
+        }
+        (session, pane, mirror)
+    }
 
-        d.note_queue(c, CLIENT_QUEUE_BUDGET);
-        let out = d.tick(2);
+    fn write_to(d: &mut Daemon, session: SessionId, pane: PaneId, bytes: &[u8]) {
+        d.reg.get_mut(session).unwrap().pane_mut(pane).unwrap().feed(bytes);
+    }
+
+    /// **The point of the whole design.** A client that could not be handed a
+    /// frame is not resynced — it is coalesced. It misses the intermediate
+    /// frame, and the next delta it receives still applies to the screen it
+    /// actually has, because its baseline never moved past what it was given.
+    ///
+    /// If this regresses, a slow client is sent a full grid for being slow, or
+    /// worse, a delta against a screen it never saw — which its mirror refuses,
+    /// so the symptom is a client that freezes and then resyncs forever.
+    #[test]
+    fn a_client_whose_lane_was_full_applies_the_next_delta_to_the_screen_it_really_has() {
+        let mut d = daemon();
+        let c = join(&mut d);
+        let (session, pane, mut mirror) = attached(&mut d, c);
+
+        // A frame this client cannot be handed: the transport says one is
+        // already in flight.
+        d.note_outbound(c, 0, true);
+        write_to(&mut d, session, pane, b"the frame that was missed\r\n");
+        let missed = d.tick(2);
+        commit_all(&mut d, &missed);
         assert!(
-            out.iter().all(|o| !matches!(o.msg, DaemonMsg::FrameDelta { .. })),
-            "never grow and never block: the delta goes: {out:?}"
+            frame_for(&missed, c).is_none(),
+            "a client with a frame in flight is not sent another: {missed:?}"
         );
-        assert_eq!(d.clients.get(c).unwrap().owes_snapshot, vec![pane]);
+        assert!(
+            missed.iter().all(|o| !matches!(o.msg, DaemonMsg::Snapshot { .. })),
+            "and it is certainly not sent a full grid for being slow: {missed:?}"
+        );
 
-        // Once the socket drains, the snapshot is what restores coherence.
-        d.note_queue(c, 0);
-        d.reg.get_mut(session).unwrap().pane_mut(pane).unwrap().feed(b"more");
+        // The lane drains, and more output arrives in the meantime.
+        write_to(&mut d, session, pane, b"and the frame after it\r\n");
+        d.note_outbound(c, 0, false);
+        let out = d.tick(3);
+        commit_all(&mut d, &out);
+        let panes = frame_for(&out, c).expect("the coalesced frame");
+        for (p, delta) in &panes {
+            assert_eq!(*p, pane);
+            mirror.apply(delta).expect("the delta applies to the mirror as it stands");
+        }
+        let live = d.reg.get(session).unwrap().pane(pane).unwrap().grid.snapshot(Region::viewport(
+            d.reg.get(session).unwrap().pane(pane).unwrap().grid.size(),
+        ));
+        assert_eq!(
+            mirror.snapshot(Region::viewport(mirror.size())).rows,
+            live.rows,
+            "and it leaves the client looking at both lines, not just the second"
+        );
+    }
+
+    /// Commit-on-send, stated as the thing that is *not* done: a frame the
+    /// transport did not take leaves the baseline where it was, so the next
+    /// frame carries the missed ops as well as the new ones.
+    #[test]
+    fn the_baseline_does_not_advance_when_a_frame_is_not_committed() {
+        let mut d = daemon();
+        let c = join(&mut d);
+        let (session, pane, _) = attached(&mut d, c);
+        let before = d.clients.get(c).unwrap().frames.baseline(pane).expect("primed by the attach");
+
+        write_to(&mut d, session, pane, b"one\r\n");
+        let first = frame_for(&d.tick(2), c).expect("a frame");
+        assert_eq!(first[0].1.base_seq, before);
+        assert_eq!(
+            d.clients.get(c).unwrap().frames.baseline(pane),
+            Some(before),
+            "computing a frame is not adopting it"
+        );
+
+        write_to(&mut d, session, pane, b"two\r\n");
+        let second = frame_for(&d.tick(3), c).expect("a frame");
+        assert_eq!(second[0].1.base_seq, before, "still the baseline the client is really at");
+        assert!(
+            second[0].1.ops.len() > first[0].1.ops.len(),
+            "and it carries what the uncommitted frame carried as well"
+        );
+    }
+
+    /// A client that missed a frame must get the next one when its lane
+    /// drains, not whenever the pane next happens to change — a shell that
+    /// printed its last line and went quiet would otherwise leave that client
+    /// a frame behind indefinitely.
+    #[test]
+    fn a_drained_lane_re_renders_for_that_client_and_for_nobody_else() {
+        let mut d = daemon();
+        let slow = join(&mut d);
+        let fast = join(&mut d);
+        let (session, pane, _) = attached(&mut d, slow);
+        let out = d.handle(
+            fast,
+            &ClientMsg::Attach { session: Some(session), caps: caps(), passthrough: false },
+            0,
+        );
+        commit_all(&mut d, &out);
+
+        d.note_outbound(slow, 0, true);
+        write_to(&mut d, session, pane, b"output\r\n");
+        let out = d.tick(2);
+        commit_all(&mut d, &out);
+        assert!(frame_for(&out, slow).is_none(), "the slow client is coalesced");
+        assert!(frame_for(&out, fast).is_some(), "the fast one is not");
+
+        // Nothing changes in the session; only the lane drains.
+        d.note_outbound(slow, 0, false);
+        let out = d.tick(3);
+        commit_all(&mut d, &out);
+        assert!(frame_for(&out, slow).is_some(), "the drain is what re-renders: {out:?}");
+        assert!(
+            frame_for(&out, fast).is_none(),
+            "and a re-render is for the client that needed it, not a broadcast: {out:?}"
+        );
+    }
+
+    /// The cost of the whole mechanism to everybody else, which must be none.
+    /// A client sharing a session with one that cannot keep up receives
+    /// exactly the frames it would have received alone, with the sequence
+    /// numbers it would have had.
+    #[test]
+    fn a_slow_client_changes_nothing_about_what_the_fast_one_receives() {
+        let alone = {
+            let mut d = daemon();
+            let c = join(&mut d);
+            let (session, pane, _) = attached(&mut d, c);
+            let mut seen = Vec::new();
+            for tick in 2..6 {
+                write_to(&mut d, session, pane, format!("line {tick}\r\n").as_bytes());
+                let out = d.tick(tick);
+                commit_all(&mut d, &out);
+                seen.push(frame_for(&out, c));
+            }
+            seen
+        };
+
+        let mut d = daemon();
+        let fast = join(&mut d);
+        let slow = join(&mut d);
+        let (session, pane, _) = attached(&mut d, fast);
+        let out = d.handle(
+            slow,
+            &ClientMsg::Attach { session: Some(session), caps: caps(), passthrough: false },
+            0,
+        );
+        commit_all(&mut d, &out);
+        let mut seen = Vec::new();
+        for tick in 2..6 {
+            // The slow client never takes anything, for every tick.
+            d.note_outbound(slow, CLIENT_QUEUE_BUDGET, true);
+            write_to(&mut d, session, pane, format!("line {tick}\r\n").as_bytes());
+            let out = d.tick(tick);
+            commit_all(&mut d, &out);
+            assert!(frame_for(&out, slow).is_none());
+            seen.push(frame_for(&out, fast));
+        }
+        assert_eq!(seen, alone, "the fast client's frames are byte-for-byte what they would be");
+    }
+
+    /// The resync path that remains, and the one the review did not delete:
+    /// a frame the transport refused although it said it was free means the
+    /// two disagreed about what is in flight, and the honest repair is the
+    /// authoritative screen rather than a cleverer delta.
+    #[test]
+    fn a_frame_refused_by_a_lane_that_said_it_was_free_is_repaired_with_a_snapshot() {
+        let mut d = daemon();
+        let c = join(&mut d);
+        let (session, pane, _) = attached(&mut d, c);
+        write_to(&mut d, session, pane, b"output\r\n");
+        let out = d.tick(2);
+        let panes = frame_for(&out, c).expect("a frame");
+        let ids: Vec<PaneId> = panes.iter().map(|(p, _)| *p).collect();
+
+        d.frame_refused(c, &ids);
+        assert_eq!(d.clients.get(c).unwrap().owes_snapshot, vec![pane]);
+        d.note_outbound(c, 0, false);
         let out = d.tick(3);
         assert!(
-            out.iter().any(|o| matches!(o.msg, DaemonMsg::Snapshot { .. })),
+            out.iter().any(|o| o.to == c && matches!(o.msg, DaemonMsg::Snapshot { .. })),
             "the snapshot that was owed: {out:?}"
         );
         assert!(d.clients.get(c).unwrap().owes_snapshot.is_empty());

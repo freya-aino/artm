@@ -1314,6 +1314,51 @@ impl DaemonMsg {
             | Self::Error { .. } => None,
         }
     }
+
+    /// Roughly what this message will cost on the wire.
+    ///
+    /// An estimate on purpose. A byte budget is spent *before* a message is
+    /// encoded — the daemon decides whether a client's outbound lane will hold
+    /// it one layer above the codec — and encoding first to find out would be
+    /// paying for every encode twice over for the one in a thousand that does
+    /// not fit. The same reasoning `GridDelta::weight` gives, applied to the
+    /// enclosing message, and the numbers come from the same place: the
+    /// variable-length parts counted, the fixed parts rounded up to a word or
+    /// two.
+    ///
+    /// It is therefore not a wire fact and nothing on the wire may be derived
+    /// from it. A reader bounds a frame by its header's `len` and by
+    /// [`crate::MAX_PAYLOAD`], which are exact.
+    #[must_use]
+    pub fn approx_len(&self) -> usize {
+        /// Enough for a variant tag, a pane id and a length prefix.
+        const FIXED: usize = 32;
+        FIXED
+            + match self {
+                Self::FrameDelta { panes, .. } => {
+                    panes.iter().map(|(_, d)| 16 + d.weight()).sum::<usize>()
+                }
+                Self::Snapshot { grid, .. } => grid.weight(),
+                Self::Passthrough { bytes, .. } => bytes.len(),
+                Self::Events(events) => events.len() * 64,
+                Self::SessionList(s) => s.len() * 128,
+                Self::SessionPaths(p) => p.len() * 128,
+                Self::AgentList(a) => a.len() * 128,
+                Self::WorktreeList { worktrees, .. } => worktrees.len() * 192,
+                Self::WorktreeChanges(c) => c.len() * 64,
+                Self::Attached { session, .. } => 128 + session.panes.len() * 128,
+                Self::Error { text, .. } => text.len(),
+                Self::PaneTitle { title, .. } => title.len(),
+                Self::HelloOk { daemon_version, .. } => daemon_version.len(),
+                Self::ProviderStatus(_)
+                | Self::HelloErr { .. }
+                | Self::Pong { .. }
+                | Self::Detached
+                | Self::PaneBell { .. }
+                | Self::PaneExit { .. }
+                | Self::WaitResult { .. } => 0,
+            }
+    }
 }
 
 #[cfg(test)]

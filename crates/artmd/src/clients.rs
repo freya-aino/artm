@@ -80,10 +80,26 @@ pub struct ClientState {
     /// The last event sequence number this client has been sent.
     pub last_seq: u64,
     /// Bytes queued for this client that the socket has not taken. Grown by
-    /// the writer, read here so the daemon can decide to resync instead of
-    /// queueing another delta.
+    /// the writer, read here so a snapshot this client is owed waits for room
+    /// rather than arriving on top of a backlog.
     pub queued_bytes: usize,
-    /// Panes owed a snapshot because a delta was dropped for this client.
+    /// Whether a frame has been accepted for this client and not yet written.
+    ///
+    /// Reported by the transport, which owns the capacity-one render slot
+    /// ([`crate::lanes`]). `true` means the daemon coalesces into
+    /// [`Self::frames`] rather than building a frame that could not be queued:
+    /// a slow client is answered with a later delta, never with a resync.
+    pub render_in_flight: bool,
+    /// Where this client's mirror stands, per pane, and what it has not been
+    /// told yet. See [`crate::frames`] for why the baseline in here advances on
+    /// send and not on compute.
+    pub frames: crate::frames::ClientFrames,
+    /// Panes owed a snapshot.
+    ///
+    /// Backpressure no longer puts anything in here — that is the whole point
+    /// of [`Self::frames`] — so what is left is the genuine article: a frame
+    /// the transport refused outright, which should not happen and is answered
+    /// with the truth rather than with a guess.
     pub owes_snapshot: Vec<PaneId>,
     /// Where this client is looking in each pane it has scrolled back in.
     ///
@@ -107,6 +123,8 @@ impl ClientState {
             coalesce_since_ms: now_ms,
             last_seq: 0,
             queued_bytes: 0,
+            render_in_flight: false,
+            frames: crate::frames::ClientFrames::default(),
             owes_snapshot: Vec::new(),
             scroll: BTreeMap::new(),
         }

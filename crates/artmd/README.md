@@ -127,6 +127,8 @@ argument, and what it costs, are in
 | `serve` | The tokio loop: listener, connections, clock, signals | Complete |
 | `conn` | Framing, the codec, `SO_PEERCRED` | Complete |
 | `clients` | Per-client negotiation, subscription, queue depth | Complete |
+| `frames` | Where each client's mirror stands per pane, and what it has not been told yet | Complete |
+| `lanes` | One client's outbound lanes: the reliable one, and the capacity-one render slot | Complete |
 | `runs` | The run table, and `Deferred` for an answer a task finishes later | Complete |
 | `provider` | The `Prober` seam: one `count_tokens` request, for `artm provider check` | Complete |
 | `hooks` | The three hook points this daemon reaches, queued pure and run off-thread | Complete |
@@ -157,6 +159,48 @@ The feature check happens once, in `Daemon::deliver`, rather than at each of the
 fourteen sites that could produce a message. Under postcard an unnegotiated
 message is not ignorable by the peer — it *mis-decodes* — so this is a
 correctness filter and not a politeness.
+
+## A slow client is coalesced, not resynced
+
+What used to happen when a client could not be handed a frame was that the frame
+was dropped and the client was owed a snapshot — which answered a client too slow
+to take a delta by sending it a full grid, and the log line said so out loud:
+*"a client is behind; resyncing with snapshots instead of queueing deltas"*. That
+line is gone, and so is the policy behind it.
+
+What exists instead is two small modules and one changed habit.
+
+`frames` holds, per client and per pane, the sequence number that client's
+mirror is at and the ops it has not been told about. Staging a delta appends to
+the pending ops; building a frame reads them without consuming them; and
+`committed` — called by `serve::dispatch`, after the message is in a lane — is
+the only thing that advances the baseline. **The refusal path is not a method.**
+Leaving the state alone is the whole behaviour, and a path with no code cannot
+have a bug in it.
+
+Two consequences are worth stating because they are easy to get wrong:
+
+- Concatenating two consecutive deltas' ops is exactly applying them in
+  sequence, because `Grid::apply` is a fold over ops with no state but the grid.
+  That is why coalescing is sound and why the merged frame keeps the earlier
+  `base_seq`.
+- Concatenating without a bound would be a memory leak with a correctness
+  argument attached. Past 256 KiB of pending ops, the ops are thrown away and
+  the pane owes a **repaint**: every row of the current viewport, as a delta
+  from that client's own baseline. A repaint is valid from any baseline, so it
+  stays a delta rather than becoming a resync — the distinction is not a word
+  game, since a snapshot resets the client's sequence and a repaint does not.
+
+`lanes` is the other half: a reliable FIFO bounded at 2 MiB whose overflow
+disconnects the client, and a capacity-one render slot the daemon asks about
+*before* it builds a frame. Queueing anything reliable while a frame is pending
+demotes that frame into the reliable lane, so nothing overtakes it, and a demoted
+frame still counts as the one frame in flight. That replaced a 256-message
+channel; what is left of the channel is a one-slot `wake` through which the loop
+nudges the connection task and, by dropping its end, ends it.
+
+The whole thing comes from reading herdr — see §3.1 of the review, which also
+explains why its 64 MB control budget is not a number artm wants.
 
 ## Deliberate deviations from SPEC.md
 
@@ -195,10 +239,16 @@ reads `state.json`.
   [its README](../artm-agent/README.md).
 - **A second user.** `SO_PEERCRED` is checked on every accept and refuses a uid
   that is not ours; nothing has ever connected from another uid.
-- **A client that stops reading.** The backpressure path is tested at the
-  `Daemon` level (a full queue drops the delta and owes a snapshot) and at the
-  `Connection` level (a 4 MiB budget drops the queue and sets `needs_resync`).
-  No real socket has ever filled.
+- **A client that stops reading, for long enough to be disconnected.** The
+  backpressure path is tested at every level it exists at — `frames` (a frame
+  that was not committed leaves the baseline alone; a client that never drains
+  costs a screen rather than a stream), `lanes` (capacity one, demotion,
+  overflow), `Daemon` (a client whose slot is full is coalesced and its next
+  delta applies to the screen it really has), `serve` (an overflowing client is
+  disconnected and forgotten) — and there is one end-to-end test with two
+  clients where one reads nothing until the end. **No real socket has ever
+  filled**, and the 2 MiB reliable budget has therefore never been reached by
+  anything but a test that set it to 300 bytes.
 - **An eager spawn.** `eager.rs` decides *whether* to fill a project's agent
   pane — one per project, a concurrency limit, a doubling backoff — and nothing
   calls it. The gap is not the policy but the path: `spawn_harness` reports

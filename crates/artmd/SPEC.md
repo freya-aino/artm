@@ -164,11 +164,13 @@ and `Swap`, `Resize` and `Equalize` change where they are.
   `Attached` plus fresh snapshots sent to every attached client. A pane whose
   rect grew and whose child was not told its winsize is a shell wrapping at a
   column the user cannot see.
-- A pane the attached session's window does not hold — including one named by an
-  id that exists in *another* session, since pane ids are per session — does not
-  apply, and the refusal names the op. There is no separate access check
-  because there is no path by which a client reaches a layout other than the one
-  it is attached to.
+- A pane the attached session's window does not hold — including one named by a
+  perfectly valid id belonging to *another* session — does not apply, and the
+  refusal names the op. Pane ids used to be per session, so that refusal was
+  partly a disambiguation; a `PaneId` is unique across this daemon now, so it is
+  purely an access check, the same way a `WindowId`'s is. Resolving through the
+  attachment is the only path a client has to a pane, which is what keeps the
+  lookup and the check one thing.
 
 Every pane is told the session it belongs to through `ARTM_SESSION`
 (`artm_proto::SESSION_ENV`), carrying the session's **name**. That is a contract
@@ -355,9 +357,12 @@ below are now the only rules. What this daemon owes that decision:
   persisted and never reused, and the record is restored by `persist.rs` with
   its harness name, if it has one.
 - **The token is resolved, never searched.** `AGENT_ENV` carries a session and a
-  pane together, and the pane is looked up *through its session*: a `PaneId`
-  comes from a per-session slot map, so a search across sessions would find the
-  wrong pane. A token that does not resolve is refused and named.
+  pane together, and the pane is looked up *through its session*. That used to
+  be because a `PaneId` came from a per-session slot map and a search would
+  find the wrong pane; ids are unique daemon-wide now, so the reason is the
+  remaining one: checking the pane against the session the token names is what
+  makes a token for one pane useless against another. A token that does not
+  resolve is refused and named.
 - **A report from a connection that did not negotiate `AGENT_STATE` is refused
   out loud**, not dropped. The delivery filter would silently discard an
   `AgentList`, and a harness whose report went nowhere would believe it had
@@ -984,6 +989,15 @@ executed by nothing. The executor belongs here:
 outcomes. Ids are safe to persist precisely because
 [they are never reused](../artm-core/SPEC.md#typed-ids): a `RunId` in a state
 file cannot later denote a different run.
+
+That guarantee is a counter as well as a generation, so the counters are
+persisted too: `next_run_slot`, `next_worktree_slot` and `next_pane_slot`, each
+restored with a never-backwards `max`. The pane one is the subtle member of the
+three, because panes are the one thing a restart does **not** bring back: every
+`RunState` names the pane its run was in, so a daemon that restarted pane
+numbering at zero would have those ids denote panes it creates afterwards. A
+stale pane id must resolve to "that pane is gone" for as long as the id is
+written down anywhere, and this file is where it is written down.
 
 Writes are atomic (write-then-rename). A corrupt state file must degrade to
 "no prior state" with a warning, not prevent startup.

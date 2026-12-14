@@ -3,12 +3,10 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use artm_core::{
-    ClientId, Dir, PaneId, Rect, SessionId, Size, SlotMap, WindowId, WorkspaceId, WorktreeId,
-};
+use artm_core::{ClientId, Dir, PaneId, Rect, SessionId, Size, WindowId, WorkspaceId, WorktreeId};
 
 use crate::layout::{Axis, LayoutTree};
-use crate::pane::Pane;
+use crate::pane::{Pane, PaneSet};
 
 /// A tab: one layout tree over a set of panes.
 #[derive(Debug)]
@@ -94,7 +92,7 @@ pub struct Session {
     pub worktree: Option<WorktreeId>,
     pub cwd: PathBuf,
     pub windows: Vec<Window>,
-    pub panes: SlotMap<PaneId, Pane>,
+    pub panes: PaneSet,
     pub active_window: usize,
     /// Session-scoped environment overlay applied to new panes.
     pub env: BTreeMap<String, String>,
@@ -167,12 +165,22 @@ impl Session {
         changed
     }
 
-    /// Split `target`, building the new pane once its id is known.
+    /// Split `target`, building the new pane from an id the caller minted.
     ///
-    /// The builder exists because a `Pane` stores its own id and the slot map
-    /// owns id allocation; see [`SlotMap::insert_with`].
+    /// `id` comes from [`Registry::new_pane_id`](crate::Registry::new_pane_id),
+    /// which owns the one pane-id allocator every session draws from: a pane id
+    /// is unique across the daemon and is never reused, and a session that
+    /// numbered its own panes is exactly what made `pane:0` ambiguous. The
+    /// builder stays a closure because a `Pane` also needs the window it lands
+    /// in, which only this method knows.
+    ///
+    /// A refused split returns the id to nobody. Nothing recycles pane ids, so
+    /// a number spent on an operation that failed is spent — the same price
+    /// `artmd` already pays for a window id allocated before the session is
+    /// borrowed.
     pub fn split(
         &mut self,
+        id: PaneId,
         target: PaneId,
         axis: Axis,
         build: impl FnOnce(PaneId, WindowId) -> Pane,
@@ -181,7 +189,7 @@ impl Session {
         if !self.window()?.layout.contains(target) {
             return None;
         }
-        let id = self.panes.insert_with(|id| build(id, window_id));
+        let id = self.panes.insert(build(id, window_id));
         let w = self.find_window_mut(window_id)?;
         if !w.layout.split(target, axis, id) {
             // Roll back rather than leaving an unreachable pane registered.
@@ -197,9 +205,10 @@ impl Session {
 
     /// Add a window with one pane in it, and make it the active one.
     ///
-    /// The id comes from the caller because window ids are allocated by the
-    /// [`Registry`](crate::Registry), which owns the one allocator every
-    /// session's windows are drawn from; the pane is built by a closure for the
+    /// Both ids come from the caller because both allocators are the
+    /// [`Registry`](crate::Registry)'s: it owns the one window-id allocator
+    /// every session's windows are drawn from, and the one pane-id allocator
+    /// every session's panes are. The pane is still built by a closure for the
     /// reason [`Self::split`]'s is.
     ///
     /// **Appended, never inserted.** The tab order *is* this vector's order, so
@@ -211,9 +220,10 @@ impl Session {
         &mut self,
         id: WindowId,
         name: String,
+        pane_id: PaneId,
         build: impl FnOnce(PaneId, WindowId) -> Pane,
     ) -> PaneId {
-        let pane = self.panes.insert_with(|p| build(p, id));
+        let pane = self.panes.insert(build(pane_id, id));
         self.windows.push(Window::new(id, name, pane));
         self.active_window = self.windows.len() - 1;
         // Zoom is a property of the window you were in, and the pane it names
@@ -338,6 +348,18 @@ mod tests {
     use crate::pane::PaneKind;
     use artm_core::Key;
 
+    /// A pane id out of one process-wide counter.
+    ///
+    /// These tests build sessions by hand, where the real thing is handed ids
+    /// by `Registry::new_pane_id`. One counter for the whole test binary keeps
+    /// the property the registry guarantees — no id twice, ever — without a
+    /// registry, and starting it well clear of the ids written as literals
+    /// below keeps the two from meeting.
+    fn mint() -> PaneId {
+        static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1_000);
+        PaneId::from_parts(NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed), 1)
+    }
+
     fn shell(id: PaneId, window: WindowId) -> Pane {
         Pane::new(
             id,
@@ -352,8 +374,8 @@ mod tests {
     /// A one-pane session, plus that pane's id.
     fn session() -> (Session, PaneId) {
         let win = WindowId::from_parts(0, 1);
-        let mut panes = SlotMap::new();
-        let first = panes.insert_with(|id| shell(id, win));
+        let mut panes = PaneSet::new();
+        let first = panes.insert(shell(mint(), win));
         let s = Session {
             id: SessionId::from_parts(0, 1),
             name: "test".into(),
@@ -377,7 +399,7 @@ mod tests {
     #[test]
     fn splitting_registers_the_pane_and_moves_focus() {
         let (mut s, a) = session();
-        let id = s.split(a, Axis::Cols, shell).unwrap();
+        let id = s.split(mint(), a, Axis::Cols, shell).unwrap();
         assert_eq!(s.panes.len(), 2);
         assert_eq!(s.focus(), Some(id), "a new pane takes focus");
         assert!(s.window().unwrap().layout.contains(id));
@@ -388,7 +410,7 @@ mod tests {
     fn splitting_an_absent_pane_registers_nothing() {
         let (mut s, _) = session();
         let before = s.panes.len();
-        assert_eq!(s.split(PaneId::from_parts(99, 1), Axis::Cols, shell), None);
+        assert_eq!(s.split(mint(), PaneId::from_parts(99, 1), Axis::Cols, shell), None);
         assert_eq!(s.panes.len(), before, "a failed split must not leak a pane");
     }
 
@@ -396,7 +418,7 @@ mod tests {
     fn splitting_cancels_zoom_so_the_new_pane_is_visible() {
         let (mut s, a) = session();
         s.zoomed = Some(a);
-        s.split(a, Axis::Cols, shell);
+        s.split(mint(), a, Axis::Cols, shell);
         assert_eq!(s.zoomed, None);
     }
 
@@ -410,7 +432,7 @@ mod tests {
     #[test]
     fn closing_moves_focus_to_a_surviving_neighbour() {
         let (mut s, a) = session();
-        let b = s.split(a, Axis::Cols, shell).unwrap();
+        let b = s.split(mint(), a, Axis::Cols, shell).unwrap();
         assert!(s.close_pane(b, AREA));
         assert_eq!(s.focus(), Some(a), "focus must land on a pane that still exists");
         assert_eq!(s.panes.len(), 1);
@@ -420,7 +442,7 @@ mod tests {
     #[test]
     fn a_zoomed_pane_takes_the_whole_area() {
         let (mut s, a) = session();
-        s.split(a, Axis::Cols, shell);
+        s.split(mint(), a, Axis::Cols, shell);
         let w = s.window().unwrap();
         assert_eq!(w.rects(AREA, None).len(), 2);
         assert_eq!(w.rects(AREA, Some(a)), vec![(a, AREA)], "zoom hides the others entirely");
@@ -429,7 +451,7 @@ mod tests {
     #[test]
     fn resizing_the_session_resizes_every_visible_grid() {
         let (mut s, a) = session();
-        s.split(a, Axis::Cols, shell);
+        s.split(mint(), a, Axis::Cols, shell);
         let changed = s.apply_size(Size::new(100, 30));
         assert_eq!(changed.len(), 2, "both panes should be resized");
         assert_eq!(
@@ -443,7 +465,7 @@ mod tests {
     #[test]
     fn focus_dir_follows_the_layout_and_stops_at_the_edge() {
         let (mut s, a) = session();
-        let b = s.split(a, Axis::Cols, shell).unwrap();
+        let b = s.split(mint(), a, Axis::Cols, shell).unwrap();
         let w = s.window_mut().unwrap();
         w.focus = a;
         assert_eq!(w.focus_dir(AREA, Dir::Right), Some(b));
@@ -456,7 +478,7 @@ mod tests {
     #[test]
     fn swapping_two_panes_exchanges_them_and_leaves_focus_on_the_pane_that_moved() {
         let (mut s, a) = session();
-        let b = s.split(a, Axis::Cols, shell).unwrap();
+        let b = s.split(mint(), a, Axis::Cols, shell).unwrap();
         let w = s.window_mut().unwrap();
         w.focus = b;
         let before: Vec<Rect> = w.rects(AREA, None).into_iter().map(|(_, r)| r).collect();
@@ -470,7 +492,7 @@ mod tests {
     #[test]
     fn swapping_a_pane_with_itself_or_with_an_absent_one_is_refused() {
         let (mut s, a) = session();
-        let b = s.split(a, Axis::Cols, shell).unwrap();
+        let b = s.split(mint(), a, Axis::Cols, shell).unwrap();
         let w = s.window_mut().unwrap();
         assert!(!w.swap_panes(a, a), "a pane is already where it is");
         assert!(!w.swap_panes(a, PaneId::from_parts(99, 1)), "a pane this window does not hold");
@@ -484,7 +506,7 @@ mod tests {
             let w = s.window_mut().unwrap();
             assert!(!w.resize_pane(AREA, a, Dir::Right, 3), "one pane has no divider to move");
         }
-        let b = s.split(a, Axis::Cols, shell).unwrap();
+        let b = s.split(mint(), a, Axis::Cols, shell).unwrap();
         let w = s.window_mut().unwrap();
         let before = w.rects(AREA, None)[0].1.w;
         assert!(w.resize_pane(AREA, a, Dir::Right, 3));
@@ -504,7 +526,7 @@ mod tests {
             w.equalize();
             assert_eq!(w.layout, crate::LayoutTree::leaf(a), "one pane is already even");
         }
-        s.split(a, Axis::Cols, shell);
+        s.split(mint(), a, Axis::Cols, shell);
         let w = s.window_mut().unwrap();
         w.resize_pane(AREA, a, Dir::Right, 20);
         let widths = |w: &Window| -> Vec<u16> {
@@ -537,7 +559,7 @@ mod tests {
             match r % 6 {
                 0 | 1 => {
                     let axis = if r % 2 == 0 { Axis::Cols } else { Axis::Rows };
-                    if let Some(id) = s.split(target, axis, shell) {
+                    if let Some(id) = s.split(mint(), target, axis, shell) {
                         live.push(id);
                     }
                 }
@@ -585,7 +607,7 @@ mod tests {
     fn a_new_window_arrives_active_with_one_pane_in_it() {
         let (mut s, a) = session();
         let two = WindowId::from_parts(1, 1);
-        let pane = s.new_window(two, "2".into(), shell);
+        let pane = s.new_window(two, "2".into(), mint(), shell);
         assert_eq!(s.windows.len(), 2);
         assert_eq!(s.active_window, 1, "a tab you cannot see is a tab that was not created");
         assert_eq!(s.window().unwrap().id, two);
@@ -600,7 +622,7 @@ mod tests {
         let (mut s, a) = session();
         s.zoomed = Some(a);
         let two = WindowId::from_parts(1, 1);
-        s.new_window(two, "2".into(), shell);
+        s.new_window(two, "2".into(), mint(), shell);
         assert_eq!(s.zoomed, None);
         s.zoomed = Some(a);
         assert!(s.select_window(two), "already here, and the zoom is not this window's");
@@ -618,7 +640,7 @@ mod tests {
         let ids: Vec<WindowId> = (1..3)
             .map(|n| {
                 let id = WindowId::from_parts(n, 1);
-                s.new_window(id, n.to_string(), shell);
+                s.new_window(id, n.to_string(), mint(), shell);
                 id
             })
             .collect();
@@ -633,7 +655,7 @@ mod tests {
     #[test]
     fn selecting_a_window_of_another_session_changes_nothing() {
         let (mut s, _) = session();
-        s.new_window(WindowId::from_parts(1, 1), "2".into(), shell);
+        s.new_window(WindowId::from_parts(1, 1), "2".into(), mint(), shell);
         let before = s.active_window;
         assert!(!s.select_window(WindowId::from_parts(77, 1)));
         assert_eq!(s.active_window, before);
@@ -656,8 +678,8 @@ mod tests {
     fn closing_a_window_takes_its_panes_and_leaves_the_tab_to_its_left() {
         let (mut s, a) = session();
         let two = WindowId::from_parts(1, 1);
-        let b = s.new_window(two, "2".into(), shell);
-        let c = s.split(b, Axis::Rows, shell).unwrap();
+        let b = s.new_window(two, "2".into(), mint(), shell);
+        let c = s.split(mint(), b, Axis::Rows, shell).unwrap();
         assert_eq!(s.panes.len(), 3);
         let mut taken = s.close_window(two).expect("not the last window");
         taken.sort_by_key(|p| p.slot());
@@ -694,10 +716,15 @@ mod tests {
                 match r % 10 {
                     0..=2 => {
                         let axis = if r % 2 == 0 { Axis::Cols } else { Axis::Rows };
-                        s.split(target, axis, shell);
+                        s.split(mint(), target, axis, shell);
                     }
                     3..=4 => {
-                        s.new_window(WindowId::from_parts(window_ids, 1), "w".into(), shell);
+                        s.new_window(
+                            WindowId::from_parts(window_ids, 1),
+                            "w".into(),
+                            mint(),
+                            shell,
+                        );
                         window_ids += 1;
                     }
                     5..=6 => {
@@ -768,7 +795,7 @@ mod tests {
     #[test]
     fn memory_accounting_sums_the_panes() {
         let (mut s, a) = session();
-        s.split(a, Axis::Cols, shell);
+        s.split(mint(), a, Axis::Cols, shell);
         assert_eq!(s.memory_bytes(), 2 * 80 * 24 * 16);
     }
 }

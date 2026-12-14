@@ -129,6 +129,20 @@ pub struct State {
     /// a sharper consequence: this id is what a removal request names.
     #[serde(default)]
     pub next_worktree_slot: u32,
+    /// The next pane slot, for the third time and the same reason.
+    ///
+    /// Sessions do not come back, so no pane in this file is ever recreated —
+    /// which is exactly why the counter has to: every `RunState` above names
+    /// the `PaneId` its run was in, and a daemon that restarted pane numbering
+    /// would have those ids denote panes it creates afterwards. A stale id must
+    /// resolve to "that pane is gone" for as long as the id is written down
+    /// anywhere, and this file is where it is written down.
+    ///
+    /// `#[serde(default)]` so a `state.json` written before this existed still
+    /// reads. Such a file is from a daemon whose pane ids restarted at 0 in
+    /// every session anyway, so there is no number in it to honour.
+    #[serde(default)]
+    pub next_pane_slot: u32,
 }
 
 /// One worktree's record, as the state file keeps it.
@@ -157,6 +171,7 @@ impl Default for State {
             next_run_slot: 0,
             worktrees: Vec::new(),
             next_worktree_slot: 0,
+            next_pane_slot: 0,
         }
     }
 }
@@ -283,6 +298,7 @@ mod tests {
                 created_ms: 1,
             }],
             next_worktree_slot: 1,
+            next_pane_slot: 1,
         }
     }
 

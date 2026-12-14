@@ -1244,11 +1244,14 @@ impl Daemon {
 
     /// A pane, resolved through the session the client is attached to.
     ///
-    /// Never through `Registry::find_pane`. A `PaneId` comes from a slot map
-    /// *per session*, so the first pane of every session is `pane:0@1` and a
-    /// search across sessions is a coin toss. Resolving through the
-    /// attachment is both the correct lookup and the access check, which is
-    /// why it is one function.
+    /// Still never through `Registry::find_pane`, and the reason changed.
+    /// Pane ids used to come from a slot map *per session*, so the first pane
+    /// of every session was `pane:0@1` and a search across sessions was a coin
+    /// toss; they come from one registry-wide allocator now and that search
+    /// would find the right pane. It is not used anyway, because resolving
+    /// through the attachment is the **access check** as well as the lookup,
+    /// and unique ids are not permission to name somebody else's pane. One
+    /// function, so the two cannot come apart.
     fn pane_of(&self, client: ClientId, pane: PaneId) -> Option<&artm_session::Pane> {
         let session = self.clients.get(client)?.attached?;
         self.reg.get(session)?.pane(pane)
@@ -1406,11 +1409,14 @@ impl Daemon {
             return self.fail(client, ErrorCode::Internal, "the session has no geometry");
         };
         let limits = self.limits();
-        // Allocated before the session is borrowed, because the allocator is the
-        // registry's: a window id is unique across every session this daemon
-        // holds. Taking one for an op that then fails costs a number out of a
-        // 32-bit slot space and buys a borrow that is not split in two.
+        // Allocated before the session is borrowed, because the allocators are
+        // the registry's: a window id is unique across every session this
+        // daemon holds, and so is a pane id. Taking one for an op that then
+        // fails costs a number out of a 32-bit slot space and buys a borrow
+        // that is not split in two.
         let fresh_window = matches!(op, LayoutOp::NewWindow).then(|| self.reg.new_window_id());
+        let fresh_pane = matches!(op, LayoutOp::NewWindow | LayoutOp::Split { .. })
+            .then(|| self.reg.new_pane_id());
         let Some(s) = self.reg.get_mut(session) else {
             return self.fail(client, ErrorCode::NotFound, "the session vanished");
         };
@@ -1427,7 +1433,8 @@ impl Daemon {
                 // axis. Left and right divide width, up and down divide
                 // height, which is the whole of the translation.
                 let axis = if dir.is_horizontal() { Axis::Cols } else { Axis::Rows };
-                let created = s.split(*pane, axis, |id, win| {
+                let fresh = fresh_pane.expect("allocated for exactly this op");
+                let created = s.split(fresh, *pane, axis, |id, win| {
                     Pane::new(id, win, PaneKind::Shell, size, cwd.clone(), limits)
                 });
                 match created {
@@ -1490,9 +1497,12 @@ impl Daemon {
                 let size = Size::new(area.w, area.h);
                 let id = fresh_window.expect("allocated for exactly this op");
                 let name = (s.windows.len() + 1).to_string();
-                let pane = s.new_window(id, name, |p, win| {
-                    Pane::new(p, win, PaneKind::Shell, size, cwd.clone(), limits)
-                });
+                let pane = s.new_window(
+                    id,
+                    name,
+                    fresh_pane.expect("allocated for exactly this op"),
+                    |p, win| Pane::new(p, win, PaneKind::Shell, size, cwd.clone(), limits),
+                );
                 new_pane = Some((pane, size, cwd));
                 true
             }
@@ -1912,16 +1922,19 @@ impl Daemon {
 
         let limits = self.limits();
         let pane_cwd = cwd.clone();
+        // Minted before the session is borrowed, as everywhere else: the
+        // allocator is the registry's, because a pane id means one thing across
+        // this whole daemon.
+        let fresh_pane = self.reg.new_pane_id();
         let Some(s) = self.reg.get_mut(session) else {
             self.cgroups.reclaim(run);
             return self.fail(client, ErrorCode::NotFound, format!("no session {session}"));
         };
         // An ordinary pane with an extraordinary child: a harness writes real
         // bytes to a real pty, and nothing in this daemon renders into a pane.
-        let pane = s.panes.insert_with(|id| {
-            let window = s.windows.first().map_or_else(|| WindowId::from_parts(0, 1), |w| w.id);
-            Pane::new(id, window, PaneKind::Shell, size, pane_cwd, limits)
-        });
+        let window = s.windows.first().map_or_else(|| WindowId::from_parts(0, 1), |w| w.id);
+        let pane =
+            s.panes.insert(Pane::new(fresh_pane, window, PaneKind::Shell, size, pane_cwd, limits));
         let mut out = self.publish(Payload::PaneCreated { pane, session }, now_ms);
 
         let argv: Vec<std::ffi::OsString> =
@@ -2146,9 +2159,11 @@ impl Daemon {
                 ),
             );
         };
-        // Through the named session, never by searching: a `PaneId` comes from
-        // a per-session slot map, so the same id denotes a pane in every
-        // session and a search would find the wrong one.
+        // Through the named session, never by searching. A `PaneId` is unique
+        // across this daemon now, so a search would find the right pane — but
+        // the token names a session as well as a pane, and checking the pane
+        // against *that* session is what makes a token for one pane useless
+        // against another.
         let known = self
             .reg
             .get(session)
@@ -3210,6 +3225,7 @@ impl Daemon {
             sessions,
             runs,
             next_run_slot: self.runs.next_slot(),
+            next_pane_slot: self.reg.next_pane_slot(),
             worktrees,
             next_worktree_slot: self.worktrees.next_slot(),
         }
@@ -3240,6 +3256,12 @@ impl Daemon {
             ));
         }
         self.runs.restore_slot(state.next_run_slot);
+        // And the pane counter, for a sharper version of the same reason: a
+        // restored run record names the pane it ran in, and a daemon that
+        // restarted its pane numbering would have that id denote a pane this
+        // daemon creates later. The panes themselves are gone — a pty does not
+        // outlive its process — so the id must resolve to nothing, forever.
+        self.reg.restore_pane_slot(state.next_pane_slot);
         // Worktrees come back where sessions do not, and the asymmetry is the
         // same one: a worktree is a directory, and a directory survives the
         // process that made it. A restart that forgot them would leave
@@ -5275,14 +5297,14 @@ pub(crate) mod tests {
         }
     }
 
-    /// Pane ids are only unique *within* a session: `Registry::create` gives
-    /// each session its own slot map, so the first pane of every session is
-    /// `pane:0@1`. This test is here to pin that, because it is the reason
-    /// every pane lookup in this crate goes through `pane_of` rather than
-    /// `Registry::find_pane` — a daemon that searched across sessions would
-    /// write one session's input into another's pane by numeric coincidence.
+    /// Pane ids are unique across this daemon — the first pane of two sessions
+    /// used to be `pane:0@1` twice — and that is **not** permission to name
+    /// one. Both halves are asserted here because the second is the one a
+    /// global allocator could quietly have taken away: every pane lookup still
+    /// goes through `pane_of`, which resolves through the attachment, so a
+    /// client holding a correct id for a session it is not in is refused.
     #[test]
-    fn a_pane_id_is_only_unique_within_its_session() {
+    fn a_pane_id_is_unique_across_sessions_and_still_needs_the_attachment() {
         let mut d = daemon();
         let a = join(&mut d);
         let b = join(&mut d);
@@ -5290,10 +5312,24 @@ pub(crate) mod tests {
         let yours = create(&mut d, b, "yours");
         let first = d.reg.get(mine).and_then(artm_session::Session::focus).unwrap();
         let second = d.reg.get(yours).and_then(artm_session::Session::focus).unwrap();
-        assert_eq!(first, second, "two sessions, one pane id");
+        assert_ne!(first, second, "two sessions, two pane ids");
+        assert_eq!(d.reg.find_pane(first).map(|(s, _)| s), Some(mine), "and each resolves once");
+        assert_eq!(d.reg.find_pane(second).map(|(s, _)| s), Some(yours));
 
-        // So a client attached to neither has no pane at all, which is the
-        // check that actually protects a pane.
+        // A client attached to one session, naming the other's pane by its
+        // real, unambiguous id. This is the access check.
+        attach_to(&mut d, a, mine);
+        let out = d.handle(a, &ClientMsg::Input { pane: second, bytes: b"rm -rf /".to_vec() }, 0);
+        match &out[0].msg {
+            DaemonMsg::Error { code, text } => {
+                assert_eq!(*code, ErrorCode::NotFound);
+                assert!(text.contains("not in the session this client is attached to"), "{text}");
+            }
+            other => panic!("{other:?}"),
+        }
+
+        // And a client attached to neither has no pane at all, which is the
+        // check before that one.
         let c = join(&mut d);
         let out = d.handle(c, &ClientMsg::Input { pane: first, bytes: b"x".to_vec() }, 0);
         match &out[0].msg {
@@ -5303,6 +5339,28 @@ pub(crate) mod tests {
             }
             other => panic!("{other:?}"),
         }
+    }
+
+    /// The pane counter survives a restart, which is artm's equivalent of
+    /// herdr's restore: sessions do not come back, but a run record does and it
+    /// names the pane it ran in.
+    #[test]
+    fn a_restored_daemon_does_not_reissue_a_pane_id_a_state_file_names() {
+        let mut d = daemon();
+        let c = join(&mut d);
+        let session = create(&mut d, c, "work");
+        let pane = d.reg.get(session).and_then(artm_session::Session::focus).unwrap();
+        let state = d.state_snapshot(100);
+        assert!(state.next_pane_slot > 0, "the counter is written down");
+
+        // A fresh daemon, as a restart is: it has handed out nothing.
+        let mut next = daemon();
+        next.restore(&state, 200);
+        let c2 = join(&mut next);
+        let fresh = create(&mut next, c2, "work");
+        let after = next.reg.get(fresh).and_then(artm_session::Session::focus).unwrap();
+        assert_ne!(after, pane, "a pane id in a state file must not be minted again");
+        assert!(next.reg.find_pane(pane).is_none(), "the pane it named is gone, and stays gone");
     }
 
     // ---- geometry ----

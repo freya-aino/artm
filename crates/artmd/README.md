@@ -280,14 +280,19 @@ so.
 
 ## Two findings worth carrying out of this crate
 
-**A `PaneId` is only unique within its session.** `Registry::create` gives each
-session its own `SlotMap`, so the first pane of every session is `pane:0@1`.
-`Registry::find_pane` therefore searches an ambiguous key space, and a daemon
-that used it would write one session's input into another's pane by numeric
-coincidence. Every pane lookup here goes through `Daemon::pane_of`, which
-resolves through the session the client is attached to — which is also the
-access check, which is why it is one function. The ambiguity itself is
-`artm-session`'s to fix.
+**A `PaneId` is unique across this daemon, and that is not permission to name
+one.** It used to be unique only within its session — `Registry::create` gave
+each session its own `SlotMap`, so the first pane of every session was
+`pane:0@1` — and `artm-session` fixed that where it lived: one registry-wide
+allocator, nothing ever returned to it, so an id names one pane for the life of
+the daemon and a closed pane's id names nothing. `Registry::find_pane` is
+therefore correct now. It is still not what this crate uses. Every pane lookup
+goes through `Daemon::pane_of`, which resolves through the session the client is
+attached to, because that is the **access check** as well as the lookup — a
+client holding a real id for a session it is not attached to gets `NotFound`,
+which `a_pane_id_is_unique_across_sessions_and_still_needs_the_attachment`
+pins. The daemon also persists the pane counter in `state.json`, so a restarted
+daemon cannot mint a `PaneId` that a restored run record already names.
 
 **`artm --session` does double duty.** It names the socket *and* the session to
 act on, because the original design was one daemon per session. One daemon now

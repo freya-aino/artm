@@ -137,6 +137,91 @@ impl Pane {
     }
 }
 
+/// The panes of one session, keyed by an id this collection did not mint.
+///
+/// A `BTreeMap` rather than a [`SlotMap`](artm_core::SlotMap), for the reason
+/// `artmd`'s run table is one: a `PaneId` is allocated by the
+/// [`Registry`](crate::Registry), which owns pane numbering across every
+/// session, so there is no slot here to recycle and nothing to recycle it to.
+/// A per-session slot map was the ambiguity itself — it restarted at slot 0 in
+/// every session, so the first pane of every session had the same id — and the
+/// fix is where the id comes from, not how it is stored.
+///
+/// Ordering is by id, which is creation order, because ids only ever climb.
+/// Lookup is therefore exact: an id this session does not hold is absent,
+/// whether it belongs to another session or to a pane that is gone, and
+/// neither can be mistaken for a live pane of this one.
+#[derive(Debug, Default)]
+pub struct PaneSet {
+    panes: std::collections::BTreeMap<PaneId, Pane>,
+}
+
+impl PaneSet {
+    #[must_use]
+    pub const fn new() -> Self {
+        Self { panes: std::collections::BTreeMap::new() }
+    }
+
+    /// Register a pane under its own id, returning it.
+    ///
+    /// The pane carries the id rather than being handed one, so the key and
+    /// [`Pane::id`] cannot disagree.
+    pub fn insert(&mut self, pane: Pane) -> PaneId {
+        let id = pane.id;
+        let previous = self.panes.insert(id, pane);
+        debug_assert!(previous.is_none(), "a pane id was minted twice: {id:?}");
+        id
+    }
+
+    pub fn remove(&mut self, id: PaneId) -> Option<Pane> {
+        self.panes.remove(&id)
+    }
+
+    #[must_use]
+    pub fn get(&self, id: PaneId) -> Option<&Pane> {
+        self.panes.get(&id)
+    }
+
+    pub fn get_mut(&mut self, id: PaneId) -> Option<&mut Pane> {
+        self.panes.get_mut(&id)
+    }
+
+    #[must_use]
+    pub fn contains(&self, id: PaneId) -> bool {
+        self.panes.contains_key(&id)
+    }
+
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.panes.len()
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.panes.is_empty()
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (PaneId, &Pane)> + '_ {
+        self.panes.iter().map(|(id, p)| (*id, p))
+    }
+
+    pub fn iter_mut(&mut self) -> impl Iterator<Item = (PaneId, &mut Pane)> + '_ {
+        self.panes.iter_mut().map(|(id, p)| (*id, p))
+    }
+
+    pub fn keys(&self) -> impl Iterator<Item = PaneId> + '_ {
+        self.panes.keys().copied()
+    }
+
+    pub fn values(&self) -> impl Iterator<Item = &Pane> + '_ {
+        self.panes.values()
+    }
+
+    pub fn values_mut(&mut self) -> impl Iterator<Item = &mut Pane> + '_ {
+        self.panes.values_mut()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

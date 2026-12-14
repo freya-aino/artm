@@ -310,8 +310,10 @@ completes the same handshake, and is subject to the same feature negotiation.
 **The trust boundary.** The daemon checks `SO_PEERCRED` on every accept, so a reporter
 is the same user. A same-user process lying about its own agent's state is not a threat
 artm defends against — it could as easily start a pane and type into it — and the token
-in `AGENT_ENV` is addressing, not authority: it names a pane unambiguously where a
-`PaneId` from a per-session slot map cannot.
+in `AGENT_ENV` is addressing, not authority. It names a session as well as a pane,
+which is what the daemon checks the pane against; a bare `PaneId` is unambiguous now
+(artm-session mints them from one allocator) but carries nothing to scope the lookup,
+and this message arrives from a client that is attached to nothing.
 
 **What the summary no longer carries, and why that is a simplification.** An
 `AgentSummary` had an `AgentHost` on it: `Daemon` for an agent this daemon's own

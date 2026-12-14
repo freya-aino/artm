@@ -796,11 +796,14 @@ pub enum ClientMsg {
     /// harness it belongs to.
     ///
     /// `token` is [`crate::handshake::AGENT_ENV`]'s value, which the daemon
-    /// minted and exported into the pane. A [`PaneId`] would not do: pane ids
-    /// come from a per-session slot map, so the first pane of every session
-    /// has the same one, and this message arrives from a client that is
-    /// attached to nothing. The token names the session too, and the client
-    /// never does arithmetic on it.
+    /// minted and exported into the pane. A bare [`PaneId`] would still not
+    /// do, though the reason narrowed: pane ids used to come from a slot map
+    /// per session, so the first pane of every session had the same one, and
+    /// they now come from one allocator and name one pane each. What is left
+    /// is that this message arrives from a client attached to nothing, so
+    /// nothing scopes the lookup — the token names the **session** as well,
+    /// which is what the daemon checks the pane against, and the client never
+    /// does arithmetic on it.
     ReportAgentState {
         token: String,
         report: AgentReport,

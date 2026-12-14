@@ -2,8 +2,9 @@
 
 Session, window and pane model with the layout tree algebra.
 
-**Current state: complete.** Pure logic with nothing to stub, including the
-property test that the whole layout model rests on. `swap`, `equalize` and both
+**Current state: complete.** Pure logic with nothing to stub, including the two
+property tests this crate rests on: the layout model's tiling invariant, and
+that a pane id is never issued twice. `swap`, `equalize` and both
 resizes — in weight and in cells — are reachable from a `Window`, which is what
 [artmd](../artmd/README.md) serves `LayoutOp::Swap`, `Resize` and `Equalize`
 with. The design is in
@@ -14,7 +15,7 @@ with. The design is in
 | Module | Contents | Tests |
 |---|---|---|
 | `layout` | `LayoutTree`, `Axis`, `Child` | 18 |
-| `pane` | `Pane`, `PaneKind`, `ViewKind` | 6 |
+| `pane` | `Pane`, `PaneSet`, `PaneKind`, `ViewKind` | 6 |
 | `session` | `Session`, `Window` | 9 |
 | `registry` | `Registry` | 13 |
 
@@ -67,6 +68,18 @@ state with nothing in it. Around it,
 `changing_window_cancels_a_zoom_from_the_window_you_left`,
 `selecting_a_window_of_another_session_changes_nothing` and
 `closing_a_window_takes_its_panes_and_leaves_the_tab_to_its_left`.
+
+Pane ids, which are now unique across the daemon rather than within a session:
+`random_pane_sequences_never_issue_an_id_twice` is the arithmetic one — random
+create, split, new-window, close and kill sequences across several sessions,
+asserting at every step that **no id has ever been issued twice**, that no two
+live panes share one, and that a live pane is in exactly one session. Around it,
+`the_first_pane_of_two_sessions_is_two_different_ids` (both used to be
+`pane:0@1`), `the_last_pane_of_a_session_does_not_hand_its_id_back`,
+`a_closed_panes_id_never_names_the_next_pane` — the property an agent holding
+`pane:7` depends on — and `restoring_the_pane_counter_never_reissues_an_id`.
+The access check that goes with them is `artmd`'s, and so is its test:
+unique ids are not permission to name another session's pane.
 
 Naming and lookup, which is user-facing surface:
 `duplicate_names_are_refused`, `unnamed_sessions_get_typeable_numbers`,

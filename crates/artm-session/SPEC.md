@@ -132,8 +132,9 @@ A window is a tab, and the tab order **is** `windows`' order:
   pane in it. A window with no pane has no focus, and a tab the user cannot see
   is indistinguishable from a tab that was not created.
 - Window ids come from one allocator in the [registry](#the-registry) and
-  nothing is ever returned to it, so ids increase with creation order and
-  therefore with tab position. That is an invariant other components depend on,
+  nothing is ever returned to it — the same rule pane ids follow, and for a
+  second reason here — so ids increase with creation order and therefore with
+  tab position. That is an invariant other components depend on,
   not an implementation detail: no wire type carries a window's *name* or its
   *position*, so a client infers tab order from the ids in a snapshot. Appending
   a window anywhere but the end would renumber the tabs a user can see.
@@ -158,6 +159,42 @@ A window is a tab, and the tab order **is** `windows`' order:
   arithmetic, so it is property-tested rather than argued.
 
 ## The registry
+
+### A pane id means one thing forever
+
+**Pane ids come from one allocator in the registry, and no id is ever reused.**
+That is a guarantee this crate makes to everything above it, not an
+implementation detail:
+
+- A `PaneId` is unique **across the daemon**, not within a session. It used to
+  be the latter — every session had its own pane slot map, so the first pane of
+  every session was `pane:0@1`, and `find_pane` searched a key space in which
+  one id named as many panes as there were sessions.
+- **Closing a pane returns nothing to the allocator.** The counter only climbs.
+  So a closed pane's id resolves to *that pane is gone* and can never come to
+  mean a different pane — which is the property that makes an id safe to hand to
+  an agent, a shim or a script. A number spent on an operation that then failed
+  is spent; a 32-bit slot space is cheap and a retargeted id is not.
+- **It is minted before the session is borrowed**, by the caller, and handed to
+  `split` and `new_window`. A session that numbered its own panes is exactly
+  what the ambiguity was.
+- `restore_pane_slot` resumes numbering where a previous process left off and
+  **never moves backwards**, for the same reason `artmd`'s run counter does: a
+  state file claiming less than has already been handed out is a stale write.
+- **Nothing on the wire changed.** A `PaneId` is the same packed `u64`
+  ([artm-core](../artm-core/SPEC.md#typed-ids)) it always was, with generation 1
+  and an ever-climbing slot, so `Display` is still `pane:7` and no golden byte
+  moved. The fix is *where the number comes from*, not how it is encoded, which
+  is why it cost no protocol minor.
+- **`find_pane` is therefore correct**, and is still not an authorization.
+  `artmd` resolves a pane through the session the asking client is attached to,
+  and that attachment *is* the access check; unique ids are not permission to
+  name somebody else's pane, and a client naming a real id for a session it is
+  not attached to gets `NotFound`.
+
+This is arithmetic, so it is property-tested rather than argued: over random
+create, split, new-window, close and kill sequences across several sessions, no
+id is ever issued twice and no two live panes share one.
 
 Naming is a user-facing surface and is specified tightly:
 
@@ -187,7 +224,8 @@ Naming is a user-facing surface and is specified tightly:
 The registry also answers the cross-cutting questions the agentic layer asks:
 which sessions use a given worktree, which panes live inside a path (both needed
 by [worktree removal](../artm-worktree/SPEC.md#worktree-removal-rails)), where a
-pane is across all sessions, and how many runs are in each state.
+pane is across all sessions — exactly one can answer, see above — and how many
+runs are in each state.
 
 Detaching a client removes it **everywhere** — no dangling client ids in
 windows the client happened to be viewing.

@@ -346,12 +346,29 @@ locking anywhere in `artmd`, and every crate below it owns its state behind
    matching `$` against the screen is the screen-scraping
    [ADR-0030](SPEC.md) removed, and `g o` because this client starts no
    processes and nothing says what is under the cursor.
-4. **A `PaneId` is only unique within its session.** Each session gets its own
-   slot map, so the first pane of every session is `pane:0@1` — and
-   `Registry::find_pane`, offered for exactly that lookup, searches an ambiguous
-   key space. `artmd` resolves panes through the session a client is attached to
-   instead, which is also the access check. The ambiguity is `artm-session`'s to
-   fix.
+4. **Closed: a `PaneId` now means one thing for the life of the daemon.** Each
+   session used to get its own pane slot map, so the first pane of every session
+   was `pane:0@1` and `Registry::find_pane` searched an ambiguous key space.
+   `artm-session` mints every pane id from one registry-wide allocator now, and
+   **nothing is ever returned to it**: a closed pane's id resolves to *that pane
+   is gone* and can never come to name a different pane, which is what makes an
+   id safe to hand to an agent, a shim or a script. `find_pane` is correct
+   rather than deleted. `artmd` persists the counter in `state.json` beside the
+   run and worktree ones, because a restored run record names the pane it ran
+   in.
+
+   **What it cost: nothing on the wire.** A `PaneId` is the same packed `u64`
+   it always was — generation 1 and an ever-climbing slot — so no golden byte
+   moved, no `Features` bit was spent and `PROTO_MINOR` did not move. The fix
+   is where the number comes from, not how it is encoded. Inside the crate,
+   `Session::panes` is a `PaneSet` over a `BTreeMap` rather than a `SlotMap`,
+   since there is no slot left to recycle, and `split` and `new_window` take
+   the id the caller minted.
+
+   **What deliberately did not change is the access check.** `artmd` still
+   resolves a pane through the session the client is attached to, because that
+   attachment *is* the authorization: a client naming another session's pane by
+   its real id gets `NotFound`, and a unique id is not permission.
 5. **A panic still takes the whole daemon.** The release profile sets
    `panic = "unwind"` so that per-client work can be wrapped in `catch_unwind`,
    and `artmd/SPEC.md` requires it. It is the one requirement there that was

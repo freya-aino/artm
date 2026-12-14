@@ -149,6 +149,14 @@ So `w3:p7` means one thing forever. artm's `PaneId` is unique only within its
 session ([gap 4](README.md#what-is-missing)); this is the pattern that makes an
 id safe to hand to an agent, and it is ~30 lines.
 
+**Implemented** — *Mint a pane id that means one thing forever*. One allocator
+in `Registry`, nothing ever returned to it, and the counter persisted in
+`state.json` so a restored run record's pane id cannot be minted again; artm's
+equivalent of the CAS loop is a never-backwards `max`, because one thread owns
+the registry. No wire change: the representation was already fine, only the
+minting was not. The access check stayed where it was — `artmd` still resolves
+a pane through the client's attachment, because a unique id is not permission.
+
 ### 3.5 Two protocol tests worth more than their length
 
 - **Assert each enum variant's integer tag by name**

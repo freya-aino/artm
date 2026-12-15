@@ -29,6 +29,7 @@ artm-worktree = { path = "crates/artm-worktree" }
 artm-sandbox = { path = "crates/artm-sandbox" }
 artm-shell = { path = "crates/artm-shell" }
 artm-provider = { path = "crates/artm-provider" }
+artm-agent = { path = "crates/artm-agent" }
 artm-run = { path = "crates/artm-run" }
 # The client. Declared here only so `artmd`'s end-to-end test can drive the real
 # one over a real socket; nothing in the workspace depends on it otherwise.

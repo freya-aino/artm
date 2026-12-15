@@ -99,6 +99,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "artm-paint"
+version = "0.1.3"
+dependencies = [
+ "artm-agent",
+ "artm-core",
+ "artm-grid",
+ "artm-provider",
+ "artm-term",
+ "clap",
+]
+
+[[package]]
 name = "artm-proto"
 version = "0.1.3"
 dependencies = [

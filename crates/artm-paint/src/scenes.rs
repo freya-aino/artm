@@ -1,0 +1,284 @@
+//! The screens this tool can draw, and the fixtures they are drawn from.
+//!
+//! A scene is a *composed* screen, built by driving artm's own interface types
+//! with plausible content and then taking the buffer the compositor composed. It
+//! is not a mock-up: nothing here draws a row itself, and a scene that looks
+//! wrong is the real interface looking wrong.
+//!
+//! The fixtures are the interesting part of the file. A screenshot of an empty
+//! chat tells you nothing, and one of a chat full of lorem ipsum tells you
+//! something false. These are the states that are actually hard to lay out: a
+//! run mid-command with output under it, a run waiting on a person, a run that
+//! failed, a terminal too narrow for the content, a setup screen nobody has
+//! given a key to. If a scene is comfortable at every one of those, it is
+//! finished.
+
+use artm_agent::chat::Entry;
+use artm_agent::facts::{Credential, Facts, Sandbox, Workspace};
+use artm_agent::screen::Ui;
+use artm_core::{Size, TaskState};
+use artm_grid::Cell;
+use artm_term::compositor::Screen;
+use artm_term::{NullBackend, TermCaps};
+
+/// What a caller may ask to be drawn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Scene {
+    /// Every glyph this tool can draw, for checking the font itself.
+    Specimen,
+    /// The agent chat, mid-run, with a command and its output.
+    AgentWorking,
+    /// The agent chat with the model waiting on a person. The state the whole
+    /// product exists to surface.
+    AgentAsking,
+    /// The agent chat after artm stopped the run.
+    AgentFailed,
+    /// The agent chat with nothing in it yet.
+    AgentEmpty,
+    /// The agent with no credential: the vendor list, which is what the
+    /// interface shows instead of refusing to open.
+    AgentSetup,
+}
+
+impl Scene {
+    /// Every scene, for `--all` and for the test that draws all of them.
+    pub(crate) const ALL: [Self; 6] = [
+        Self::Specimen,
+        Self::AgentWorking,
+        Self::AgentAsking,
+        Self::AgentFailed,
+        Self::AgentEmpty,
+        Self::AgentSetup,
+    ];
+
+    /// The name a caller types.
+    #[must_use]
+    pub(crate) const fn name(self) -> &'static str {
+        match self {
+            Self::Specimen => "specimen",
+            Self::AgentWorking => "agent-working",
+            Self::AgentAsking => "agent-asking",
+            Self::AgentFailed => "agent-failed",
+            Self::AgentEmpty => "agent-empty",
+            Self::AgentSetup => "agent-setup",
+        }
+    }
+
+    pub(crate) fn parse(s: &str) -> Result<Self, String> {
+        Self::ALL.into_iter().find(|v| v.name() == s).ok_or_else(|| {
+            format!(
+                "unknown scene {s:?}: expected one of {}",
+                Self::ALL.map(Self::name).join(", ")
+            )
+        })
+    }
+
+    /// Compose this scene at a size.
+    pub(crate) fn compose(self, size: Size) -> Result<Screen, String> {
+        match self {
+            Self::Specimen => Ok(specimen(size)),
+            Self::AgentWorking => agent(size, Fixture::Working),
+            Self::AgentAsking => agent(size, Fixture::Asking),
+            Self::AgentFailed => agent(size, Fixture::Failed),
+            Self::AgentEmpty => agent(size, Fixture::Empty),
+            Self::AgentSetup => agent(size, Fixture::Setup),
+        }
+    }
+}
+
+/// Which transcript to put in the chat.
+#[derive(Debug, Clone, Copy)]
+enum Fixture {
+    Working,
+    Asking,
+    Failed,
+    Empty,
+    Setup,
+}
+
+/// Drive the real [`Ui`] and take what it composed.
+fn agent(size: Size, fixture: Fixture) -> Result<Screen, String> {
+    let caps = TermCaps { unicode: true, truecolor: true, ..TermCaps::minimal() };
+    // A fully configured agent for every scene but the setup one, which is
+    // about what the interface does when it is *not* configured.
+    let facts = if matches!(fixture, Fixture::Setup) {
+        Facts::default()
+    } else {
+        Facts {
+            credential: Credential::Ready {
+                source: "environment variable $ANTHROPIC_API_KEY".to_owned(),
+            },
+            sandbox: Sandbox { name: "bubblewrap".to_owned(), degraded: None },
+            workspace: Workspace {
+                path: "/home/you/.local/share/artm/wt/artm-fix-build".into(),
+                branch: "artm/fix-build".to_owned(),
+                is_worktree: true,
+            },
+            ..Facts::default()
+        }
+    };
+    let mut ui = Ui::with_facts(size, caps, facts);
+    let mut backend = NullBackend::new(size);
+    ui.set_task("the artm-term suite is failing on main, find out why");
+
+    match fixture {
+        Fixture::Empty => {
+            ui.set_task("");
+            ui.note("type what this agent is for");
+        }
+        Fixture::Setup => {
+            ui.set_task("");
+        }
+        Fixture::Working => {
+            for entry in working_transcript() {
+                ui.push(entry);
+            }
+            ui.apply(artm_agent::driver::Update::State(TaskState::Working));
+            ui.apply(artm_agent::driver::Update::Spent(24_100_000));
+            ui.set_elapsed(Some(std::time::Duration::from_secs(134)));
+        }
+        Fixture::Asking => {
+            for entry in working_transcript() {
+                ui.push(entry);
+            }
+            ui.push(Entry::Asked {
+                question: "`cargo test -p artm-term` is the suite AGENT.md says to run capped. \
+                           Shall I run it through scripts/test.sh instead?"
+                    .to_owned(),
+            });
+            ui.apply(artm_agent::driver::Update::State(TaskState::AwaitingInput));
+            ui.apply(artm_agent::driver::Update::Spent(41_900_000));
+            ui.set_elapsed(Some(std::time::Duration::from_secs(41)));
+        }
+        Fixture::Failed => {
+            for entry in working_transcript() {
+                ui.push(entry);
+            }
+            ui.push(Entry::Stopped {
+                reason: "the turn budget for this run is spent: 40 turns, $1.80".to_owned(),
+            });
+            ui.apply(artm_agent::driver::Update::State(TaskState::Failed));
+            ui.apply(artm_agent::driver::Update::Spent(1_804_000_000));
+        }
+    }
+    ui.draw(&mut backend).map_err(|e| e.to_string())?;
+    Ok(ui.screen().clone())
+}
+
+/// A transcript with every shape of entry in it, in a plausible order.
+fn working_transcript() -> Vec<Entry> {
+    vec![
+        Entry::Note { text: "worktree ~/.local/share/artm/wt/artm-fix-build on artm/fix-build".to_owned() },
+        Entry::Note { text: "sandbox: bubblewrap".to_owned() },
+        Entry::You { text: "the artm-term suite is failing on main, find out why".to_owned() },
+        Entry::Said {
+            text: "Looking at the failure first rather than the code: a count that disagrees with \
+                   AGENT.md is usually the document."
+                .to_owned(),
+        },
+        Entry::Ran {
+            command: "./scripts/test.sh artm-term".to_owned(),
+            outcome: "running artm-term capped at 2048 MiB\n\
+                      test result: FAILED. 89 passed; 1 failed\n\
+                      \n\
+                      failures:\n    \
+                      compositor::tests::a_single_edit_on_a_blank_row_terminates"
+                .to_owned(),
+            failed: true,
+        },
+        Entry::Said {
+            text: "One test, and it is the diff's own termination property. That is the loop \
+                   AGENT.md describes, so the fix is in `Compositor::diff`."
+                .to_owned(),
+        },
+        Entry::Ran {
+            command: "rg -n 'trailing run of matching cells' crates/artm-term/src/compositor.rs".to_owned(),
+            outcome: "  741:            // subtract the trailing run of matching cells".to_owned(),
+            failed: false,
+        },
+    ]
+}
+
+/// Every glyph the font module can draw, laid out in rows.
+///
+/// Not a screen artm ever shows: this one is for checking the tool rather than
+/// the interface, and it is the first thing to look at when a frame comes out
+/// looking wrong, because it answers "is it the font or is it the layout".
+fn specimen(size: Size) -> Screen {
+    let mut screen = Screen::new(size);
+    let rows = [
+        " !\"#$%&'()*+,-./0123456789:;<=>?",
+        "@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_",
+        "`abcdefghijklmnopqrstuvwxyz{|}~",
+        "",
+        // Spaced on purpose. Box-drawing characters are *meant* to join their
+        // neighbours, so a crowded specimen row shows one long tangle and tells
+        // you nothing about any single glyph. Every row below reads one glyph
+        // at a time; the joining is checked by the frames, where it matters.
+        "lines    \u{2500} \u{2501} \u{2502} \u{2503} \u{2550} \u{2551}    corners  \u{250c} \u{2510} \u{2514} \u{2518}   \u{250f} \u{2513} \u{2517} \u{251b}   \u{2554} \u{2557} \u{255a} \u{255d}",
+        "joins    \u{251c} \u{2524} \u{252c} \u{2534} \u{253c}      heavy    \u{2523} \u{252b} \u{2533} \u{253b} \u{254b}   double \u{2560} \u{2563} \u{2566} \u{2569} \u{256c}",
+        "blocks   \u{2588} \u{2580} \u{2584} \u{258c} \u{2590} \u{2581} \u{2594} \u{258f} \u{2595}  shades   \u{2591} \u{2592} \u{2593}",
+        "states   \u{25cf} \u{25cb} \u{25d0} \u{25cc} \u{25cd} \u{2298} \u{25c6} \u{25c7}  marks    \u{2713} \u{2717} \u{00d7} \u{00b1} \u{2022} \u{00b7} \u{2026}",
+        "arrows   \u{2192} \u{2190} \u{2191} \u{2193} \u{00bb} \u{00ab} \u{203a} \u{2039}  points   \u{25b8} \u{25c2} \u{25be} \u{25b4}",
+        "",
+        "colours below: 0-7 then 8-15, foreground then background",
+    ];
+    for (r, text) in rows.iter().enumerate() {
+        screen.write_str(0, u16::try_from(r).unwrap_or(0), text, Cell::BLANK);
+    }
+    // The palette, so a theme change is visible at a glance.
+    let base = u16::try_from(rows.len()).unwrap_or(0) + 1;
+    for i in 0..16u8 {
+        let col = u16::from(i) * 4;
+        screen.write_str(
+            col,
+            base,
+            &format!("{i:>3} "),
+            Cell { fg: artm_grid::Color::indexed(i), ..Cell::BLANK },
+        );
+        screen.write_str(
+            col,
+            base + 1,
+            "    ",
+            Cell { bg: artm_grid::Color::indexed(i), ..Cell::BLANK },
+        );
+    }
+    screen
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every scene has to compose at the sizes somebody will ask for, including
+    /// the narrow one — a scene that panics at 80 columns is a scene nobody can
+    /// use to check the narrow case, which is the case that is usually wrong.
+    #[test]
+    fn every_scene_composes_at_every_width_worth_drawing() {
+        for scene in Scene::ALL {
+            for cols in [60u16, 80, 120, 200] {
+                let size = Size::new(cols, 36);
+                scene
+                    .compose(size)
+                    .unwrap_or_else(|e| panic!("{} at {cols} columns: {e}", scene.name()));
+            }
+        }
+    }
+
+    #[test]
+    fn a_scene_name_round_trips() {
+        for scene in Scene::ALL {
+            assert_eq!(Scene::parse(scene.name()), Ok(scene));
+        }
+        assert!(Scene::parse("nope").is_err());
+    }
+
+    /// The composed screen is the size it was asked for, or the picture is of a
+    /// different layout than the one being judged.
+    #[test]
+    fn a_composed_scene_is_the_size_it_was_asked_for() {
+        let size = Size::new(100, 30);
+        let screen = Scene::AgentAsking.compose(size).expect("composed");
+        assert_eq!(screen.size(), size);
+    }
+}

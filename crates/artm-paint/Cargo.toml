@@ -1,0 +1,28 @@
+[package]
+name = "artm-paint"
+description = "Render artm's own screens to a picture, so somebody can look at one without a terminal"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+# A development tool. It is in the workspace so it compiles against the real
+# types and breaks when they change -- which is the whole of its value -- and it
+# is not something anybody installs.
+publish = false
+
+[[bin]]
+name = "artm-paint"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+artm-core.workspace = true
+artm-grid.workspace = true
+artm-term.workspace = true
+artm-agent.workspace = true
+artm-provider.workspace = true
+clap.workspace = true

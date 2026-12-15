@@ -347,7 +347,7 @@ because a gate's history is the only evidence that it ever caught anything.
 | Build | `cargo check --workspace --all-targets --locked` | **Passes**, zero warnings. It was failing when the gate was written — four `E0433`s over a `CellText` missing from an import in artm-term's test code — which is the case for `--all-targets`: a test that stopped compiling is a test that stopped running, and nothing else here would notice |
 | Lints | `cargo clippy --workspace --all-targets --locked -- -D warnings` | **Passes, zero warnings.** It was 50 across 8 crates when CI landed, then 40 across 6, and each crate's own pass cleared its own. The three `cast_possible_truncation` sites — the ones the workspace lint set exists for, in a project that is a pile of conversions between terminal coordinates, byte counts and syscall returns — were the last to go |
 | Formatting | `cargo fmt --all --check` | **Passes, zero diff sites.** It failed at 766 sites across 67 files, and the diagnosis held: `rustfmt.toml` now exists and sets `use_small_heuristics = "Max"`, which is what this tree's compact style was always asking for and which accounted for about four fifths of the count on its own. The rest was genuine drift and was formatted away in one commit |
-| Tests | `scripts/test.sh` — per-crate, redirected, stdin detached, timeout-bounded | **Passes: 1,904 tests** over all sixteen crates, plus 24 `#[ignore]`d, measured on 2026-12-13 in containers. artm 535, artmd 247, artm-provider 161, artm-shell 141, artm-config 128, artm-term 122, artm-run 105, artm-proto 87, artm-grid 82, artm-session 69, artm-worktree 62, artm-sandbox 59, artm-agent 41, artm-pty 35, artm-core 25, artm-tests 5. Every figure here is a measurement with a date — re-measure rather than reconcile, which is [AGENT.md](AGENT.md)'s rule and the reason this row was 1,452 for longer than it was true. No crate has none, which this row recorded as four until the client, the daemon, the provider and the run loop each got their own pass. The count went *down* by 5 when `artm-core::token` was deleted: tests of a type nothing used were the only thing keeping it alive. artm-term is included rather than refused: the runner caps its memory, which is what made it safe to run at all |
+| Tests | `scripts/test.sh` — per-crate, redirected, stdin detached, timeout-bounded | **Passes: 1,931 tests** over all sixteen crates, plus 24 `#[ignore]`d, measured on 2026-12-13 in containers. artm 554, artmd 247, artm-provider 161, artm-shell 141, artm-config 136, artm-term 122, artm-run 105, artm-proto 87, artm-grid 82, artm-session 69, artm-worktree 62, artm-sandbox 59, artm-agent 41, artm-pty 35, artm-core 25, artm-tests 5. Every figure here is a measurement with a date — re-measure rather than reconcile, which is [AGENT.md](AGENT.md)'s rule and the reason this row was 1,452 for longer than it was true. No crate has none, which this row recorded as four until the client, the daemon, the provider and the run loop each got their own pass. The count went *down* by 5 when `artm-core::token` was deleted: tests of a type nothing used were the only thing keeping it alive. artm-term is included rather than refused: the runner caps its memory, which is what made it safe to run at all |
 | Dependency ceiling | `scripts/check-deps.sh` — 20 direct, 190 third-party lock packages | **Passes**: 16 direct, 174 third-party of 190 `[[package]]` entries |
 | Duplicate versions | `scripts/check-dup-lock.sh` — no crate is *compiled* at two versions for a supported target | **Passes**, with one self-expiring exception: `base64` 0.22.1 + 0.23.1, inside reqwest's own tree. `syn` was resolved by a dependency update; `embedded-io`, `getrandom` and `windows-sys` are in the lock but compiled by no target artm ships to |
 | Unsafe audit | `scripts/check-unsafe.sh` — exactly **one** crate relaxes `unsafe_code`, and only `artm-pty/src/spawn.rs` contains `unsafe` | **Passes.** One relaxation (`crates/artm-pty/Cargo.toml`), one block (`spawn.rs`). This document said "exactly two" of each, and is wrong in the *tighter* direction |
@@ -1574,6 +1574,60 @@ in the composer, a rendering per kind of thing the agent does, and a status line
 that always says which model, which worktree and which sandbox. A tool whose
 whole surface is a text stream makes the user guess what it can do; the commands
 are the discoverable part, and `/help` is the one that must exist.
+
+### ADR-0046 — a binding can be live in one place and not another
+
+**Status: accepted** (2026-12-15). Spans two crates — the clause is
+[artm-config](crates/artm-config/SPEC.md#adr-0007--modal-not-prefix-bound)'s and
+the condition it is evaluated against is
+[artm](crates/artm/SPEC.md#with-the-cursor-in-the-sidebar-the-leader-is-implied)'s
+— which is why it is here. **It is also here because it was missing**: the
+mechanism was specified in both crate SPECs and implemented without a record at
+this level, and two briefs cited
+[ADR-0044](#adr-0044--a-selection-belongs-to-artm-or-to-the-terminal-and-the-frame-says-which)
+for it, which is the ADR about mouse selections and has nothing to do with
+keys. The agent that built the clause refused to mark that ADR accepted on the
+strength of a keymap change, correctly, and declined to mint a number of its own
+because ADR numbers are a shared space and parallel agents collide in those. So
+the number is allocated here.
+
+**The problem.** `keymap.bind`'s `when` table was parsed, merged, validated and
+**read by nothing** from the day the schema was written. A condition nobody
+evaluates is worse than no condition: a binding guarded by one is silently live
+everywhere, and `docs/examples/keymap.toml` shipped `when = { pane_kind = "run" }`
+— a key no version of artm has ever had — for exactly as long as nothing looked.
+
+**Decision.** `when` is evaluated, and its first key is `focus`, taking the pane
+roles the client draws. The clause earns its keep immediately: `d` closes the
+element the sidebar's cursor is on and does nothing in the view, which is how one
+letter can be destructive in a list and inert over a terminal.
+
+- **An unknown `when` key fails the load**, as an unknown action does. The
+  example file's invented key is the argument: the failure mode of a silently
+  ignored condition is a binding that works everywhere and a user who cannot
+  tell. The known keys are a closed list in artm-config with a test that fails
+  when it grows one the documentation does not name.
+- **The focus is pushed in once per read of the terminal**, before decoding, so
+  a binding is never resolved against a focus one frame stale.
+- **`artm keys list` prints the clause and the which-key panel filters on it.**
+  A key that is live only somewhere must say where, or the panel is a list of
+  things that may or may not happen.
+
+**What it cannot do, which is the cost.** The keymap is keyed by
+`(Mode, Chord)`, so one chord in one mode has one binding whatever its clause.
+`d` fits because `d` was free. The other five letters
+[artm's SPEC asks for](crates/artm/SPEC.md#with-the-cursor-in-the-sidebar-the-leader-is-implied)
+— `r`, `i`, `K`, `l`, `p` without their leader — do not, because binding them in
+the sidebar would take `mode.pane_resize`, `mode.insert` and `pane.focus_right`
+away from the view, which the same section forbids in the same breath it asks for
+them. A focus-dependent `<CR>` is blocked the same way.
+
+Keying by `(Mode, Chord, When)` would allow both, and the price is that a user's
+unconditional `keys = "d"` would sit *beside* the default rather than replacing
+it — an override that silently does not override, which is a worse bug than the
+one it fixes. **Booked, not paid.** The day someone wants the other five letters,
+that is the decision to make, and it is a decision about *overriding*, not about
+focus.
 
 ## Open decisions at workspace level
 

@@ -583,7 +583,8 @@ Requirements on the keymap itself:
   with inheritance is one where `artm keys list` stops being the answer to what
   a mode does. `motions_are_bound_in_every_mode_that_selects` holds the three
   lists in step with copy mode's.
-- **`when` decides where a binding is live, and `focus` is its first key.**
+- **`when` decides where a binding is live, and `focus` is its first key**
+  ([ADR-0046](../../SPEC.md#adr-0046--a-binding-can-be-live-in-one-place-and-not-another))**.**
   **Built 2026-12-15.** `BindSpec::when` was parsed, merged and validated from
   the first commit and read by nothing; it is now parsed into `keymap::When` at
   load and evaluated by the client against the focused pane role

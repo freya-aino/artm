@@ -4,7 +4,7 @@ The artm client: the CLI, the client half of the wire protocol, and the
 terminal workbench.
 
 **Current state: every verb served, and 159 of the keymap's 160 chords.** Nineteen modules,
-**535 tests, all passing** — 527 unit tests and eight source-scanning safety
+**554 tests, all passing** — 546 unit tests and eight source-scanning safety
 tests — observed on 2026-12-13 in a run of `scripts/test.sh`. The daemon verbs
 are additionally driven against the real `artmd` over a real socket by
 `crates/artmd/tests/socket.rs`, and so, now, is the attach loop: one test there

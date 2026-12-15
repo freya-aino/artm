@@ -3258,7 +3258,7 @@ impl<D: Duplex> Attachment<D> {
         if self.panes.len() == 1 {
             self.note = format!(
                 "pane {pane} is this session's only one, and a session with no panes is not a \
-                 thing the daemon will make; Q kills the session"
+                 thing the daemon will make; Q kills the session, and d on its row asks first"
             );
             return Ok(());
         }
@@ -3562,6 +3562,34 @@ impl<D: Duplex> Attachment<D> {
                     self.note = format!("pane {pane} is not in this client's snapshot");
                     return Ok(());
                 };
+                // **The session's only pane: `d` escalates to the project.**
+                //
+                // The daemon will not hold a session with no panes, so closing
+                // this one cannot be served — and the refusal it earns says so
+                // and then points at `Q`, which is a dead end wearing a
+                // sentence. `d` on a row means "get rid of what this row stands
+                // for", and when the row is the project's only content, getting
+                // rid of it *is* ending the project. So ask that question
+                // instead of refusing a smaller one.
+                //
+                // This asks even when the pane has exited, which is the one
+                // place the dead-closes-without-a-question rule does not hold:
+                // the rule is about the *consequence* matching the row, and
+                // here the consequence is larger than the row. An exited shell
+                // is cheap to lose; the project it is the last pane of is not.
+                if self.panes.len() == 1 {
+                    let Some(session) = self.session else {
+                        self.note = "this client is not attached to a project".to_owned();
+                        return Ok(());
+                    };
+                    let project = self.project_name(session);
+                    let question = format!(
+                        "pane {pane} is {project}'s only pane, so closing it ends the project. \
+                         Kill {project}?"
+                    );
+                    self.open_confirm(Confirm::new(question), Doom::Project(session));
+                    return Ok(());
+                }
                 (Doom::Pane { window, pane }, self.describe_pane(pane))
             }
             crate::tree::Node::Elsewhere => {
@@ -3685,12 +3713,19 @@ impl<D: Duplex> Attachment<D> {
     /// are alive is the conservative direction, and the question says how many
     /// agents there are so the user is not asked to trust a bare "are you
     /// sure".
-    fn describe_project(&self, session: SessionId) -> Option<String> {
-        let name = self
-            .spaces
+    /// What to call a project in a sentence: its label, or its id if this
+    /// client has no space for it. Two questions need it, so it is one
+    /// accessor — a project the user is asked about by label in one sentence
+    /// and by id in another reads as two different projects.
+    fn project_name(&self, session: SessionId) -> String {
+        self.spaces
             .entries()
             .find(|s| s.session == session)
-            .map_or_else(|| session.to_string(), |s| s.label().to_owned());
+            .map_or_else(|| session.to_string(), |s| s.label().to_owned())
+    }
+
+    fn describe_project(&self, session: SessionId) -> Option<String> {
+        let name = self.project_name(session);
         let agents: Vec<RunId> = self
             .roster
             .entries()
@@ -8620,5 +8655,64 @@ mod tests {
         assert_eq!(a.router.mode(), Mode::Normal, "no mode change");
         assert_eq!(a.bench.focus(), PaneRole::Tree, "no focus change");
         assert!(a.status_line().contains("nothing is selected"), "{}", a.status_line());
+    }
+
+    /// `d` on the session's only shell used to earn a refusal that named `Q`
+    /// and stopped: the daemon will not hold a session with no panes, so the
+    /// close could not be served. A pointer is not an answer. `d` means "get
+    /// rid of what this row stands for", and when the row is the project's only
+    /// content, that is the project — so the question is the project's.
+    #[test]
+    fn d_on_the_only_shell_offers_to_end_the_project_it_is_the_whole_of() {
+        let (mut a, _peer, _g) = plain_shell();
+        in_sidebar(&mut a, crate::tree::Node::Terminal(pane_id(0)));
+        a.action("tree.close", 1).expect("the action must not fail");
+
+        let q = question(&a).expect("the only pane must ask, not refuse");
+        assert!(q.contains("only pane"), "the question says why it is the project's: {q}");
+        assert!(q.contains("ends the project"), "and what saying yes costs: {q}");
+        assert!(
+            !a.status_line().contains("Q kills the session"),
+            "the dead-end sentence is gone: {}",
+            a.status_line()
+        );
+    }
+
+    /// The one place the dead-closes-without-a-question rule does not hold.
+    /// The rule is about a consequence that matches its row; here an exited
+    /// shell is cheap to lose and the project it is the last pane of is not.
+    #[test]
+    fn d_on_an_exited_only_shell_still_asks_because_the_project_goes_with_it() {
+        let g = grid_with("$ ", Size::new(60, 39));
+        let mut summary = pane(0, None);
+        summary.exited = Some(0);
+        let (mut a, _peer) = attached(vec![summary], &[(pane_id(0), &g)]);
+        in_sidebar(&mut a, crate::tree::Node::Terminal(pane_id(0)));
+        a.action("tree.close", 1).expect("the action must not fail");
+        assert!(question(&a).is_some(), "an exited pane that is the project asks anyway");
+    }
+
+    /// Saying yes ends the project rather than sending a `Close` the daemon
+    /// would refuse — the escalation is the whole point, so the message on the
+    /// wire has to be the escalated one.
+    #[test]
+    fn saying_yes_to_the_only_shell_kills_the_session_and_not_the_pane() {
+        let (mut a, mut peer, _g) = plain_shell();
+        in_sidebar(&mut a, crate::tree::Node::Terminal(pane_id(0)));
+        let _ = peer.received();
+        a.action("tree.close", 1).expect("the action must not fail");
+        a.overlay_key(artm_config::Key::char('y')).expect("yes");
+
+        let sent = peer.received().expect("decode");
+        assert!(
+            sent.iter().any(|m| matches!(m, ClientMsg::KillSession { .. })),
+            "the session is what ends: {sent:?}"
+        );
+        assert!(
+            !sent
+                .iter()
+                .any(|m| matches!(m, ClientMsg::SetLayout { op: LayoutOp::Close { .. }, .. })),
+            "and no Close is sent, because the daemon would refuse it: {sent:?}"
+        );
     }
 }

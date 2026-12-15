@@ -913,6 +913,18 @@ under the *cursor*, which is what `x` cannot do, because `x` acts on the pane
 the view is showing and the two come apart the moment the cursor moves without
 the view following.
 
+**The session's only shell escalates to the project.** The daemon will not hold
+a session with no panes, so closing that pane cannot be served, and the refusal
+it earns names `Q` and stops — a pointer is not an answer. `d` means "get rid of
+what this row stands for", and when the row is the project's only content, that
+is the project: the question becomes `pane pane:0 is artm's only pane, so
+closing it ends the project. Kill artm?`, and a yes sends `KillSession` rather
+than a `Close` the daemon would refuse. **This asks even for an exited shell**,
+which is the one place the dead-closes-without-a-question rule gives way: the
+rule is that the consequence matches the row, and here the consequence is larger
+than the row. The same case under the *last tab* stays a refusal, because a
+session with one window and several panes loses nothing by keeping its window.
+
 **A confirmation when it is running, and only then.** What *running* means is
 written down per kind rather than guessed:
 

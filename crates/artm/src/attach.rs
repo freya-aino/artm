@@ -2519,6 +2519,15 @@ impl<D: Duplex> Attachment<D> {
         if m.wheel.is_some() {
             return;
         }
+        // Under `auto` the mouse is artm's only while the focused pane's child
+        // has not asked for it. The decoder is told the same thing by
+        // `follow_modes`, so in practice a report should not arrive here while
+        // the child holds the mouse; this is the second half of that decision,
+        // stated where the gesture is interpreted rather than trusted to the
+        // mode negotiation having already happened.
+        if !self.artm_holds_the_mouse() {
+            return;
+        }
         if m.is_press() {
             if let Ok(rects) = self.bench.rects(self.screen)
                 && let Some((role, _)) =
@@ -2527,12 +2536,21 @@ impl<D: Duplex> Attachment<D> {
                 self.bench.focus_role(role);
                 self.needs_paint = true;
             }
-            // A press replaces whatever was selected, wherever it lands: a
-            // click outside the shell pane is still the end of a selection in
-            // it, which is what the user means by clicking somewhere else. It
-            // replaces a *keyboard* selection too, which is how "never both"
-            // is enforced from this side; see [`Marked`].
-            self.marked = self.view_pos(m).map(Selection::begin).map(Marked::Mouse);
+            // A press replaces whatever was selected. **A press that lands
+            // outside the view starts no selection** — it only clears the old
+            // one and moves focus.
+            //
+            // It used to start one, because `view_pos` clamped every report
+            // into the view's rect: pressing in the sidebar and dragging began
+            // a selection of shell output the pointer had never touched. The
+            // clamping is right *during* a drag, where leaving the pane means
+            // "keep going to the edge", and wrong at the press, where it
+            // invents a gesture the user did not make. So the press asks
+            // whether the pointer is actually in the view, and the drag clamps.
+            // This is also what makes ADR-0044's "a selection never crosses a
+            // pane" true at the start of a gesture and not only at its end.
+            self.marked =
+                self.view_pos_strict(m).map(Selection::begin).map(Marked::Mouse);
             self.needs_paint = true;
             return;
         }
@@ -2557,6 +2575,29 @@ impl<D: Duplex> Attachment<D> {
         }
     }
 
+    /// Whether this client, rather than the pane's child, is interpreting the
+    /// mouse right now.
+    ///
+    /// A function rather than a field because under `auto` the answer changes
+    /// with the focused pane's own modes, which change as its child runs.
+    fn artm_holds_the_mouse(&self) -> bool {
+        use artm_config::schema::MouseMode;
+        use artm_grid::ModeFlags;
+        const MOUSE: ModeFlags = ModeFlags::MOUSE_CLICK
+            .union(ModeFlags::MOUSE_DRAG)
+            .union(ModeFlags::MOUSE_MOTION)
+            .union(ModeFlags::MOUSE_SGR);
+        match self.mouse {
+            MouseMode::Off | MouseMode::Passthrough => false,
+            MouseMode::Artm => true,
+            MouseMode::Auto => self
+                .bench
+                .view_pane()
+                .and_then(|p| self.mirror.get(p))
+                .is_none_or(|m| (m.grid().modes() & MOUSE).is_empty()),
+        }
+    }
+
     /// Where a mouse report is in the shell pane's own coordinates.
     ///
     /// Clamped into the pane rather than rejected outside it, because a drag
@@ -2574,6 +2615,20 @@ impl<D: Duplex> Attachment<D> {
         let col = m.col.clamp(rect.x, rect.x.saturating_add(rect.w - 1));
         let row = m.row.clamp(rect.y, rect.y.saturating_add(rect.h - 1));
         Some(Pos::new(col - rect.x, row - rect.y))
+    }
+
+    /// The same, but `None` when the pointer is not actually in the view.
+    ///
+    /// The difference between the two is the difference between a press and a
+    /// drag. A drag that leaves the pane means "keep going to the edge", so it
+    /// clamps; a **press** outside the pane is not a selection in it, and
+    /// clamping one invents a gesture nobody made.
+    fn view_pos_strict(&self, m: artm_term::MouseEvent) -> Option<Pos> {
+        let rect = self.bench.content_rect(self.screen, PaneRole::View).ok()?;
+        if rect.is_empty() || !rect.contains(Pos::new(m.col, m.row)) {
+            return None;
+        }
+        Some(Pos::new(m.col - rect.x, m.row - rect.y))
     }
 
     /// Queue what is selected for the clipboard.
@@ -4435,16 +4490,31 @@ impl<D: Duplex> Attachment<D> {
             .union(ModeFlags::MOUSE_DRAG)
             .union(ModeFlags::MOUSE_MOTION)
             .union(ModeFlags::MOUSE_SGR);
+        // Click to focus a pane and drag to select in it, reported in SGR
+        // because the old protocol cannot address a column past 223.
+        const ARTM: ModeFlags =
+            ModeFlags::MOUSE_CLICK.union(ModeFlags::MOUSE_DRAG).union(ModeFlags::MOUSE_SGR);
         let want = match self.mouse {
             MouseMode::Off => ModeFlags::empty(),
             MouseMode::Passthrough => child & MOUSE,
-            // Click to focus a pane and drag to select in it, reported in SGR
-            // because the old protocol cannot address a column past 223.
-            MouseMode::Artm => {
-                ModeFlags::MOUSE_CLICK | ModeFlags::MOUSE_DRAG | ModeFlags::MOUSE_SGR
+            MouseMode::Artm => ARTM,
+            // The default. artm takes the mouse only while the child wants
+            // nothing, so a shell prompt gets artm's selection and `vim` gets
+            // its own mouse, with no setting to choose between them.
+            MouseMode::Auto => {
+                if (child & MOUSE).is_empty() {
+                    ARTM
+                } else {
+                    child & MOUSE
+                }
             }
         };
         self.router.set_app_cursor_keys(child.contains(ModeFlags::APP_CURSOR_KEYS));
+        // Decoding follows the same decision tracking does, per frame. An
+        // event artm declines to act on is an event nobody forwards, so a
+        // decoder left on while the child holds the mouse swallows every
+        // report — which is a pane whose mouse silently stops working.
+        self.router.set_decode_mouse(self.artm_holds_the_mouse());
         // The backend diffs against what it last emitted, so this is a call per
         // frame and a write only on a change.
         backend.set_input_modes(want)
@@ -5311,22 +5381,62 @@ mod tests {
 
     // ------------------------------------------------ the pane's own modes
 
-    /// The default: the mouse belongs to whatever asked for it, and at a shell
-    /// prompt nothing has — so it stays the terminal's, which is where
-    /// select-and-copy lives.
+    /// The default is `auto`: at a shell prompt nothing has asked for the
+    /// mouse, so **artm** takes it — which is what makes copy-on-select
+    /// reachable without a setting.
+    ///
+    /// This test asserted the opposite until the default changed. The
+    /// behaviour it was defending — not enabling tracking and then throwing
+    /// the drags away — is still defended, by
+    /// `a_pane_whose_child_asks_for_tracking_takes_the_mouse_back_under_auto`:
+    /// what must never happen is tracking enabled by somebody who ignores the
+    /// reports.
     #[test]
-    fn a_pane_that_wants_no_mouse_leaves_the_terminals_own_selection_alone() {
+    fn a_pane_that_wants_no_mouse_leaves_the_selection_to_artm() {
         let g = grid_with("$ ", Size::new(60, 39));
         let (mut a, _p) = attached(vec![pane(0, None)], &[(pane_id(0), &g)]);
+        let mut backend = NullBackend::new(SCREEN);
+        let mut driver = Scripted::empty();
+        let _ = a.step(&mut driver, &mut backend).expect("step");
+        assert!(
+            backend.input_modes.contains(artm_grid::ModeFlags::MOUSE_DRAG),
+            "artm takes the mouse while nothing else wants it: {:?}",
+            backend.input_modes
+        );
+        assert!(a.artm_holds_the_mouse(), "and says so when asked");
+    }
+
+    /// And hands it straight back when a program asks, with no setting
+    /// changed. This is the half of `auto` that `artm` mode cannot do.
+    #[test]
+    fn a_pane_whose_child_asks_for_tracking_takes_the_mouse_back_under_auto() {
+        let mut g = Grid::new(Size::new(60, 39), Limits::tiny());
+        g.feed(b"\x1b[?1002h\x1b[?1006h");
+        let (mut a, _p) = attached(vec![pane(0, None)], &[(pane_id(0), &g)]);
+        let mut backend = NullBackend::new(SCREEN);
+        let mut driver = Scripted::empty();
+        let _ = a.step(&mut driver, &mut backend).expect("step");
+        assert!(
+            !a.artm_holds_the_mouse(),
+            "a child that asked for the mouse has it, and artm must not also act on reports"
+        );
+    }
+
+    /// `passthrough` is still available and still means what it meant.
+    #[test]
+    fn passthrough_leaves_the_terminals_own_selection_alone() {
+        let g = grid_with("$ ", Size::new(60, 39));
+        let (mut a, _p) = attached(vec![pane(0, None)], &[(pane_id(0), &g)]);
+        a.mouse = artm_config::schema::MouseMode::Passthrough;
         let mut backend = NullBackend::new(SCREEN);
         let mut driver = Scripted::empty();
         let _ = a.step(&mut driver, &mut backend).expect("step");
         assert_eq!(
             backend.input_modes,
             artm_grid::ModeFlags::empty(),
-            "artm used to enable drag tracking here and throw the drags away, which took \
-             the mouse off the user and gave it to nobody"
+            "artm must not enable tracking it then throws away"
         );
+        assert!(!a.artm_holds_the_mouse());
     }
 
     /// A program in the pane that asks for the mouse gets it.
@@ -7858,12 +7968,17 @@ mod tests {
         assert!(line.contains("cannot confirm"), "{line}");
     }
 
-    /// Under `passthrough`, the default, the mouse is the pane's and the
-    /// terminal's. artm must not grow a selection that steals it back.
+    /// Under `passthrough` the mouse is the pane's and the terminal's, and
+    /// artm must not grow a selection that steals it back.
+    ///
+    /// No longer the default — see
+    /// `a_pane_that_wants_no_mouse_leaves_the_selection_to_artm` — so the mode
+    /// is set explicitly here, which is also the point: it still works.
     #[test]
-    fn the_default_mouse_mode_makes_no_selection_and_sends_the_report_to_the_pane() {
+    fn passthrough_makes_no_selection_and_sends_the_report_to_the_pane() {
         let g = grid_with("not mine", Size::new(60, 39));
         let (mut a, mut peer) = attached(vec![pane(0, None)], &[(pane_id(0), &g)]);
+        a.mouse = artm_config::schema::MouseMode::Passthrough;
         let _ = peer.received();
         let rect = a.bench.content_rect(SCREEN, PaneRole::View).expect("fits");
         let press = sgr(0, rect.x, rect.y, true);
@@ -7874,6 +7989,54 @@ mod tests {
         assert!(
             sent.iter().any(|m| matches!(m, ClientMsg::Input { bytes, .. } if *bytes == press)),
             "and the report reaches the pane byte for byte"
+        );
+    }
+
+    /// A press in the sidebar is not the start of a selection in the view.
+    ///
+    /// It was, and invisibly: `view_pos` clamped every report into the view's
+    /// rect, so pressing in the sidebar and dragging selected shell output the
+    /// pointer had never been over. The clamping is right *during* a drag and
+    /// wrong at the press, which is why there are now two functions.
+    #[test]
+    fn a_press_outside_the_view_starts_no_selection_in_it() {
+        let g = grid_with("abcdefghij", Size::new(60, 39));
+        let (mut a, _peer) = attached_for_the_mouse(&g);
+        let sidebar = a.bench.content_rect(SCREEN, PaneRole::Tree).expect("fits");
+        let view = a.bench.content_rect(SCREEN, PaneRole::View).expect("fits");
+        assert_ne!(sidebar.x, view.x, "the fixture must actually have two panes");
+
+        let press = sgr(0, sidebar.x, sidebar.y + 1, true);
+        let drag = sgr(32, sidebar.x + 2, sidebar.y + 1, true);
+        let release = sgr(0, sidebar.x + 2, sidebar.y + 1, false);
+        let (_exit, backend) = drive(&mut a, &[&press, &drag, &release]);
+
+        assert!(
+            a.mouse_selection().is_none(),
+            "a gesture that began outside the view must not select inside it"
+        );
+        assert!(
+            backend.clipboard.is_empty(),
+            "and nothing may be copied: the clipboard the user filled earlier survives"
+        );
+    }
+
+    /// The gesture that does work, end to end: press in the view, drag, let
+    /// go, and the text is on its way to the clipboard with no key pressed.
+    #[test]
+    fn a_drag_inside_the_view_copies_on_release() {
+        let g = grid_with("abcdefghij", Size::new(60, 39));
+        let (mut a, _peer) = attached_for_the_mouse(&g);
+        let view = a.bench.content_rect(SCREEN, PaneRole::View).expect("fits");
+        let press = sgr(0, view.x, view.y, true);
+        let drag = sgr(32, view.x + 3, view.y, true);
+        let release = sgr(0, view.x + 3, view.y, false);
+        let (_exit, backend) = drive(&mut a, &[&press, &drag, &release]);
+        assert_eq!(
+            backend.clipboard.last().map(String::as_str),
+            Some("abcd"),
+            "copy on select, with no key pressed: {:?}",
+            backend.clipboard
         );
     }
 

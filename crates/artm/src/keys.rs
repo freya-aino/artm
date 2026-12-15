@@ -217,6 +217,21 @@ impl InputRouter {
         router
     }
 
+    /// Decode mouse reports into events, or pass their bytes to the pane.
+    ///
+    /// Settable after construction because under
+    /// [`MouseMode::Auto`](artm_config::schema::MouseMode::Auto) the answer
+    /// changes with the focused pane: artm decodes while the pane's child has
+    /// asked for nothing, and stops the moment one asks, so that the bytes
+    /// reach the program that wants them **unchanged**.
+    ///
+    /// Doing this at construction and leaving it was the bug: a decoder that
+    /// decoded always would swallow every report once a child took the mouse,
+    /// because an event artm declines to act on is an event nobody forwards.
+    pub fn set_decode_mouse(&mut self, decode: bool) {
+        self.decoder.set_decode_mouse(decode);
+    }
+
     #[must_use]
     pub const fn mode(&self) -> Mode {
         self.mode

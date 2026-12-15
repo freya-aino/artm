@@ -272,12 +272,32 @@ impl Default for DaemonConfig {
 #[serde(rename_all = "snake_case")]
 pub enum MouseMode {
     Off,
-    /// artm interprets the mouse (select pane, resize borders).
+    /// artm interprets the mouse: click to focus a pane, drag to select in it,
+    /// release to copy. The pane's child never sees a report.
     Artm,
-    /// The pane's child gets the mouse. The default: a TUI inside a pane needs it
-    /// more than artm does.
-    #[default]
+    /// The pane's child gets the mouse, and when nothing has asked for it the
+    /// host terminal keeps its own selection.
     Passthrough,
+    /// **The default.** artm takes the mouse while the focused pane's child has
+    /// not asked for it, and hands it over the moment one does.
+    ///
+    /// The two fixed modes each give something up. `passthrough` leaves every
+    /// drag to the host terminal, whose selection is a rectangle of the
+    /// *terminal's* screen — so with two panes side by side it splices the
+    /// sidebar into every line, and no renderer artm could write changes that.
+    /// `artm` fixes the drag and takes the mouse away from `vim`.
+    ///
+    /// `auto` is the observation that the conflict is not simultaneous. A
+    /// shell at a prompt has asked for nothing, and that is when a user
+    /// selects text; a full-screen program has asked, and that is when they do
+    /// not. The pane's own mode flags already say which it is — the client has
+    /// mirrored them since `follow_modes` was written — so the question can be
+    /// answered per frame instead of per configuration.
+    ///
+    /// What it costs is that the gesture changes meaning with the pane, which
+    /// is a real cost and the reason the other two modes stay.
+    #[default]
+    Auto,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -324,7 +344,7 @@ pub struct UiConfig {
 impl Default for UiConfig {
     fn default() -> Self {
         Self {
-            mouse: MouseMode::Passthrough,
+            mouse: MouseMode::Auto,
             scrollback_lines: 50_000,
             scrollback_bytes_max: Bytes(10 * 1024 * 1024),
             pane_border: "single".into(),
@@ -2041,7 +2061,7 @@ mod tests {
         let c: Config = toml::from_str("").expect("an empty config must parse");
         assert_eq!(c, Config::default());
         assert_eq!(c.schema_version, SCHEMA_VERSION);
-        assert_eq!(c.ui.mouse, MouseMode::Passthrough);
+        assert_eq!(c.ui.mouse, MouseMode::Auto);
         assert_eq!(c.shell.stdin_grace.0, 10_000);
         assert_eq!(c.keymap.mode_switch, "<C-Space>");
         // The one-shot prefix is on, and it is the mode switch: one tap opens a

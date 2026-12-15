@@ -15,7 +15,7 @@ called `ask_user`; when it says a command failed, it is because artm read the
 exit status out of band. There is no screen-scraping and no heuristic anywhere
 in the tree.
 
-Linux, Rust, 16 crates, 1,953 tests.
+Linux, Rust, 17 crates, 2,172 tests.
 
 > **Status: it runs, you can attach to it, and it has never called a model.**
 > `artmd` serves clients, owns PTYs and streams frames; `artm` talks to it; and
@@ -107,8 +107,9 @@ one.
 unmetered and not streamed — and reports one of five verdicts. Only
 `Accepted` proves anything, and a gateway without a token counter is reported
 as *the credential was NOT checked* rather than as a failure, because the
-recommended way to reach another model today is a gateway speaking the
-Anthropic Messages API.
+way to reach another model used to be a gateway speaking the Anthropic Messages
+API. It is now `provider.vendor`, or `provider.base_url` with
+`kind = "openai-compatible"`, and the gateway still works.
 
 ```sh
 ./target/release/artm                   # the agents on the left, the one you are looking at on the right
@@ -155,21 +156,29 @@ case against a prefix was about a *burst* of ten navigations, and it still
 holds, but it said nothing about the single operation that is the common case
 from a prompt.
 
-**The mouse belongs to whoever asked for it.** `vim` in the view gets
-tracking because it turned it on; a shell prompt asks for nothing, so the mouse
-stays your terminal's and click-drag selection — and your terminal's
-copy-on-select — keeps working. `ui.mouse` is the policy: `off` never claims
-it, `passthrough` is the child's own modes, `artm` takes click and drag for the
-client. artm used to claim drag tracking on every attach and then discard every
-drag, which took selection away from the user and gave a mouse to nobody.
+**The mouse belongs to whoever asked for it, decided per frame.** `vim` in the
+view gets tracking because it turned it on; a shell prompt asks for nothing, so
+artm takes the mouse and gives you a selection that **stays inside one pane**
+and copies when you let go — no key, no setting. That is `ui.mouse = "auto"`,
+the default, and it works because the conflict is never simultaneous: you select
+text at a prompt, not inside a full-screen program. `off` never claims the
+mouse, `passthrough` is the child's own modes and leaves selection to your
+terminal, `artm` takes click and drag always.
 
-Under `artm` it now has a selection of its own: drag in the view and what
-you cover is highlighted as you go, and letting go copies it with an OSC 52, so
-the text lands on the clipboard of the machine in front of you even across ssh.
-Nothing replies to an OSC 52, so the status row says what artm sent rather than
-claiming your terminal took it. A *mouse* selection goes away when the pane's
-output scrolls under it, because screen cells are all it is anchored to — what
-was already copied stays copied.
+The default used to be `passthrough`, which left every drag to the host
+terminal — whose selection is a rectangle of the *terminal's* screen, so with a
+sidebar beside a view it splices the sidebar into every line. No renderer could
+fix that; artm has to own the drag to clip it.
+
+Drag in the view and what you cover is highlighted as you go; letting go copies
+it with an OSC 52, so the text lands on the clipboard of the machine in front of
+you even across ssh. Nothing replies to an OSC 52, so the status row says what
+artm sent rather than claiming your terminal took it. A *mouse* selection goes
+away when the pane's output scrolls under it, because screen cells are all it is
+anchored to — what was already copied stays copied. A press **outside** the view
+starts no selection in it, which sounds obvious and was not: every report used
+to be clamped into the view's rect, so pressing in the sidebar and dragging
+selected shell output the pointer had never been over.
 
 **Or select with the keyboard.** `[` enters copy mode, where `h`/`j`/`k`/`l`,
 `w`/`b`/`e`, `0`/`^`/`$`, `g g` and `G` move a cursor over the pane's history,
@@ -292,10 +301,12 @@ locking anywhere in `artmd`, and every crate below it owns its state behind
    `artm-provider`, and the loop around them in `artm-run`. The one request this
    workspace makes on purpose is the free `count_tokens` probe behind `artm
    provider check`. `artm-agent` assembles the real thing — credential, sandbox,
-   a framed bash on a pty inside it, the provider, the turn loop — and orders
-   every pre-fork failure before the terminal is claimed, so an agent that
-   cannot start says why in the shell that launched it. Everything after that is
-   untried.
+   a framed bash on a pty inside it, the provider, the turn loop. It now
+   **opens before it can fail**: only a missing terminal or an unreadable
+   configuration keeps the interface shut, and a missing credential is a line in
+   the chat beside the list of vendors artm can reach
+   ([ADR-0045](SPEC.md#adr-0045--artm-agent-opens-before-it-can-fail)).
+   Everything past the request is untried.
 2. **`artm attach` has no `SIGWINCH`.** What stood here — "serves twelve chords"
    — stopped being true on 2026-12-13: the loop has an arm for 159 of the
    keymap's 160 chords, nine of them refusals that name what is missing, and the
@@ -579,19 +590,25 @@ that disagree about `PROTO_MAJOR` cannot half-talk to each other — the major
 version is part of the socket path, so the client finds no socket rather than
 mis-decoding a frame.
 
-**Another provider.** `provider.kind` accepts `anthropic` and nothing else.
-The key used to also accept `openai-compatible` and `mock`, which the code that
-built the provider then ignored — it builds an Anthropic backend
-unconditionally — so the first sent Anthropic-shaped requests to an OpenAI
-endpoint and reported whatever 400 came back, and the second made real calls
-while reading as a dry run. Both are now refused at load with what to do
-instead. What to do instead is a gateway that speaks the Anthropic Messages API
-with `provider.base_url` pointed at it, which works today and keeps artm's
-`bash`/`ask_user` tool contract intact. A real second backend is not an HTTP
-problem: the turn decision is read out of Anthropic `tool_use` blocks and the
-confidence rules depend on them, so it needs a second SSE assembler, a second
-mapping into `Decision`, and a pricing answer for model ids the cost ledger has
-never heard of.
+**Another provider.** `provider.kind` accepts `anthropic` and
+`openai-compatible`; `mock` is still refused, because a configuration that reads
+as a dry run while making live calls is the one failure here that costs money.
+
+The second backend was never an HTTP problem. The turn decision is read out of
+Anthropic `tool_use` blocks and the confidence rules depend on them, so the
+obstacle was that `Model` was a closed enum of four Anthropic ids and the
+`Provider` trait returns one — a closed set of model ids is a closed set of
+vendors. `Model` is an open identifier now, cost is an `Option` for models artm
+has no price list for, and `artm-provider`'s OpenAI backend **translates the
+wire and reuses the interpreter**: one decision logic, two wires, so the rule
+about two actionable calls being a refusal cannot drift between them.
+
+A vendor is therefore a base URL, a wire and an environment variable.
+`provider.vendor = "groq"` is the whole configuration, and a vendor not in the
+catalogue is one `base_url` away. See
+[ADR-0048](SPEC.md#adr-0048--a-model-id-is-open-and-a-vendor-is-a-base-url).
+**Still untested against any live service**, like everything else in this
+column.
 
 `Cargo.toml` used to claim "Linux, Rust, no C". That is no longer true: `libc`
 arrives by two independent routes, `tokio → signal-hook-registry` and

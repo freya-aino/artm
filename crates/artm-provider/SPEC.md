@@ -304,6 +304,63 @@ only in a log — an agent that believes it is still in the directory it `cd`ed 
 three turns ago is worse than one that knows it was restarted. How that is said
 to the model is `artm-run`'s to decide; that it must be said is this section's.
 
+## Two wires, one interpreter
+
+artm speaks the Anthropic Messages API and the OpenAI chat-completions shape.
+The second is not a second provider so much as a second *vendor list*: xAI,
+Groq, DeepSeek, Mistral, Together, Fireworks, OpenRouter, Cerebras, Google's
+compatibility endpoint, Ollama, vLLM and llama.cpp are all that one shape with a
+different base URL. See
+[ADR-0048](../../SPEC.md#adr-0048--a-model-id-is-open-and-a-vendor-is-a-base-url).
+
+**The rule that keeps them honest: `openai.rs` has no judgement in it.** It
+turns a conversation into the OpenAI request shape, assembles the stream, and
+turns the result back into the Anthropic-shaped `MessagesResponse` that
+`interpret` already consumes. Every decision — which tool was called, whether
+exactly one was, whether the stop reason means the answer can be trusted, what
+it cost — is then made once, by the same code, for both vendors.
+
+A second copy of that logic would have drifted, and in the direction nobody
+notices: the Anthropic path would keep the rule that two actionable calls in one
+turn is a refusal rather than a vote, and the OpenAI path would quietly pick the
+first.
+
+Four translations are easy to get wrong and each has a test named for it:
+
+- **`prompt_tokens` includes cached tokens; Anthropic's `input_tokens` does
+  not.** Copying the field across double-counts the cache, and a long run is
+  mostly cache, so the error grows with the thing it measures.
+- **Tool arguments are a JSON *string*, not an object.** A model emitting
+  malformed JSON there is common, and it must arrive as `MalformedToolUse`
+  rather than as a panic or an empty command.
+- **A tool result is its own message with role `tool`**, directly after the
+  assistant message that called it. One Anthropic user message carrying three
+  `tool_result` blocks becomes three OpenAI messages.
+- **The bash tool has no schema on the Anthropic wire** — it is a server-side
+  tool type there — so one has to be written out here, and it has to produce
+  exactly the `{"command": "..."}` the interpreter reads.
+
+## A model id is open, and an unknown one is not priced
+
+`Model` is any id up to 64 bytes, still `Copy`, with the four Anthropic ids as
+associated constants. The near-miss check the closed enum existed for lives in
+`Model::anthropic_checked`, which fires on an unrecognised `claude-*` id and is
+silent about everything else: a 404 from a typo'd Claude id says nothing useful,
+and artm is not the authority on anybody else's catalogue.
+
+**`Usage::cost` returns `Option<Cost>`, and `None` is the answer rather than a
+gap.** artm has price lists for four models and cannot maintain one for every
+vendor — it would be wrong within a month and wrong silently. An unpriced turn
+reports its tokens, which the response carried, and declines to turn them into
+money. `Ledger` counts `unpriced_turns` separately, and `total_cost()` is `None`
+as soon as one turn is unpriced, because a partial total presented as a total is
+the lie rather than the absence.
+
+This also removed a quieter bug. `interpret` used to bill a model id it could
+not parse at the rates of the model that had been *asked for* — a number that
+looked authoritative and was invented, in the one module whose whole premise is
+that nothing in a ledger is estimated.
+
 ## The retry rails
 
 `classify` is a **pure function** of the failure, the attempt number and a seed

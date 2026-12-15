@@ -119,6 +119,41 @@ meaning of a *text* selection — the tail of its first row, the block between,
 the head of its last — in the client that has one, and out of a compositor
 that should not need to know what a selection is.
 
+## A styled line is the type that keeps the drawing out of the terminal
+
+`line::StyledLine` is a row of spans, each carrying its text and its style **side
+by side**. Two things depend on that being a field rather than an escape
+sequence inside the string, and they are different things.
+
+**Sanitising.** Some of what artm draws contains text artm did not write: a
+run's label comes from a model, a command's output from a program. That has to
+be stripped of anything that steers a terminal. If artm's own styling travelled
+as escape bytes in the same string, stripping the attacker's sequences would
+strip artm's too — which is exactly what happened for as long as the client's
+locally composed panes went through a private emulator, and is why those panes
+had no colour at all. The text is sanitised where it becomes cells; the style
+cannot be touched by it.
+
+**Portability.** A span says *bold*, *dim*, *the terminal's colour 4*. It says
+nothing about SGR, about bytes, or about how any of that is achieved. Along with
+`RenderOp`, this is where the claim in
+[ADR-0049](../../SPEC.md#adr-0049--the-drawing-is-a-cell-grid-and-that-is-a-choice-with-a-boundary)
+is cashed: a renderer that is not a terminal consumes the same spans and never
+sees an escape sequence.
+
+The colour is an **SGR index** and not an RGB triple, which is a decision rather
+than a limitation: an index means the user's own theme picks the hue, so artm
+never fights a theme it cannot see. `None` is the terminal's own foreground
+rather than a neutral grey, because a grey that reads on one background is
+invisible on the other.
+
+It lives in this crate rather than in a client because two interfaces needed it
+— the multiplexer's sidebar and `artm-agent`'s transcript — and a second
+definition of "a line with colours in it" is how two interfaces of one product
+start looking like two products. `Compositor::draw_line` is the seam that writes
+one into a composed frame; `Chrome::overlays` remains for the case it was built
+for, a whole row in one style.
+
 ## The frame is chrome, and it is composed rather than patched
 
 `Chrome::borders` existed from the compositor's first commit, drew a box with

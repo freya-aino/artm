@@ -6,6 +6,13 @@ terminal, a forked shell in a sandbox, a request to a provider — is assembled
 from pieces that are each tested elsewhere and has never been watched working.
 See [README.md](README.md).
 
+**The interface section below is implemented** as of 2026-12-15: it opens
+before it can fail, it has its own commands, and it renders a kind rather than
+a stream. What is drawn can be looked at without a terminal — `cargo run -p
+artm-paint -- agent-asking -o /tmp/f.png` composes this crate's real `Ui` and
+rasterises the frame — which is how the layout was checked, since `AGENT.md`
+rule 5 forbids running this program from a session that matters.
+
 ## Scope
 
 One agent: one model, one conversation, one thread of work, in a worktree and a
@@ -75,10 +82,22 @@ byte at a time. The multiplexer's view of a pane is where live bytes are, and a
 - **Nothing is drawn wider than the terminal**, at any width, and the composer
   scrolls under the cursor rather than wrapping: a composer that changed height
   as you typed would move the transcript under the reader's eye.
-- **Almost no colour.** This workspace's rule is that a distinction a reader
-  must not miss is a different glyph and not a dimmer colour, because a user in
-  a light terminal cannot see the colour. The one use of it is pushing the
-  status row back, where losing it costs nothing.
+- **Colour agrees; it never carries.** This workspace's rule is that a
+  distinction a reader must not miss is a different glyph and not a dimmer
+  colour, because a user in a light terminal cannot see the colour. Colour was
+  therefore restricted to one use for as long as there was no way to draw a row
+  in more than one style; `artm_term::StyledLine` is that way, and the rule is
+  now enforced rather than approximated:
+  - every entry kind is a **different glyph** before it is a different hue, and
+    a test asserts the glyphs are all distinct;
+  - every assertion in this crate about what a transcript *says* is made
+    against text with no colour in it, so the styling cannot start carrying
+    meaning without a test noticing;
+  - the palette avoids the bright range entirely and never uses grey 8 — bright
+    yellow is unreadable on white and grey 8 vanishes on both, so quiet text
+    uses the `DIM` *attribute* against the terminal's own foreground;
+  - every glyph has an ASCII stand-in (`theme::Glyphs`), walked by a test,
+    because the ASCII path is the one that rots silently.
 
 ## The interface
 
@@ -129,8 +148,13 @@ configuration pointed at". It needs one, and then:
 > of its message. Rewording the sentence does not fix this, because what is
 > wrong is the category and the category is what the routing reads.
 
-Until that variant exists, this program cannot implement the table above
-correctly, which makes it the first piece of work this section asks for.
+**That variant exists**: `artm_core::Error::Missing`, with `Error::is_missing`
+as the predicate callers route on. `resolve_credential` raises it whenever the
+configuration was right and the machine was not, keeping `Error::Config` for
+the one genuinely malformed file. The table above is implemented against it:
+a missing credential, a worktree that could not be made and a missing `bwrap`
+are all lines in the chat and tokens on the status row, and the composer stays
+live through all three.
 
 A fact in the second group is a **line in the chat and a state on the status
 row**, not a dialog: the composer stays usable, `/help` works, and the first
@@ -151,6 +175,7 @@ what the program can do.
 | `/cost` | what this conversation has spent, from the ledger artm-provider already keeps | no |
 | `/transcript` | where `conversation.jsonl` is, and how many turns are in it | no |
 | `/clear` | start a new conversation in the same worktree, keeping the old transcript | no |
+| `/vendor` | which vendors artm can reach, and which have a key | no |
 | `/retry` | the last turn again | yes |
 | `/stop` | interrupt the turn in flight, the same rung as the multiplexer's | no |
 | `/quit` | end the agent, writing the transcript | no |
@@ -377,6 +402,19 @@ made the worktree. The rules, in the order they matter:
 - **One line of input.** `Enter` submits, so a multi-line message needs a key
   this does not bind yet. The composer deliberately does not grow history
   browsing: `Up` belongs to the transcript.
+- **`/clear` and `/retry` are listed, answered, and not built.** Both need
+  something this crate does not have: `/clear` needs a second conversation
+  against the same shell and worktree, and `Run` is built once from one
+  `Conversation` with no path that replaces it; `/retry` needs the last turn's
+  prompt kept after the turn ended, and the loop keeps no such thing. They say
+  which when invoked, rather than being commands that quietly do nothing —
+  which is the failure the command table is arranged against — but a command
+  that explains why it cannot work is still a command that does not work.
+- **A credential cannot be supplied from inside the interface.** The setup view
+  names the variable and lists the alternatives; setting one means exporting it
+  and starting the agent again. Taking a pasted key would mean artm writing a
+  secret to disk, which is a decision with a blast radius and is deliberately
+  not taken in the same pass that made the interface open.
 - **No per-turn streaming.** `artm-provider` assembles a whole response before
   returning it, so prose appears a turn at a time rather than a word at a time.
   Changing that is a provider decision, not an interface one.

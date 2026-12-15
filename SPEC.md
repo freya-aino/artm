@@ -1476,7 +1476,8 @@ worth keeping.
 
 ### ADR-0044 — a selection belongs to artm or to the terminal, and the frame says which
 
-**Status: proposed** (2026-12-14). Amends
+**Status: accepted** (2026-12-15), **with its rejected alternative adopted**
+— see the amendment at the end. Amends
 [artm's SPEC](crates/artm/SPEC.md#selecting-with-the-mouse-and-the-clipboard),
 which specified the selection but not the trade the default makes.
 
@@ -1511,9 +1512,52 @@ away the terminal's own copy-on-select, including in the sidebar, for every
 user who never splits. The hint plus the frame costs them nothing and tells
 them what to type.
 
+#### Amendment (2026-12-15): a fourth mode, and it is the default
+
+**The rejection above was right about the trade and wrong that the trade had
+to be made.** It weighed two fixed settings against each other — `passthrough`
+loses the drag, `artm` loses `vim`'s mouse — and the maintainer, asked to use
+artm, reported the one the default produces: a selection that splices the
+sidebar into every line, and no copy-on-select of artm's own. A hint naming a
+setting is not an answer to that; it is a note telling the user the default is
+wrong for them.
+
+What the original decision missed is that **the conflict is not simultaneous**.
+A shell at a prompt has asked for no mouse, and that is exactly when somebody
+selects text. A full-screen program has asked, and that is exactly when they do
+not. The pane's own mode flags already say which it is — `follow_modes` has
+mirrored them since it was written — so the question can be answered **per
+frame** instead of per configuration.
+
+So `ui.mouse` has a fourth value, `auto`, and it is the default: artm takes
+click and drag while the focused pane's child has asked for neither, and hands
+them back the instant one asks. `passthrough` and `artm` both remain, because
+`auto`'s real cost is that the gesture changes meaning with the pane, and
+somebody who wants one meaning should be able to say so.
+
+Two things fell out of implementing it, both of which were latent bugs rather
+than consequences:
+
+- **Decoding has to follow the same per-frame decision tracking does.** A
+  decoder left on while the child holds the mouse swallows every report,
+  because an event artm declines to act on is an event nobody forwards. The
+  pane's mouse would have silently stopped working.
+- **A press outside the view started a selection inside it.** `view_pos`
+  clamped *every* report into the view's rect, so pressing in the sidebar and
+  dragging selected shell output the pointer had never been over. Clamping is
+  right during a drag — leaving the pane means "keep going to the edge" — and
+  wrong at the press, where it invents a gesture nobody made. There are two
+  functions now, and the requirement that a selection never crosses a pane is
+  true at the *start* of a gesture rather than only at its end.
+
+The status-row hint and the block-selection documentation are unaffected and
+still apply to `passthrough`.
+
 ### ADR-0045 — artm-agent opens before it can fail
 
-**Status: proposed** (2026-12-14).
+**Status: accepted and implemented** (2026-12-15). The error variant it asks
+for is `artm_core::Error::Missing`; the interface is
+[artm-agent's](crates/artm-agent/SPEC.md#the-interface).
 
 **The problem.** `artm-agent` is an agent CLI whose interface is a chat, and it
 currently resolves its configuration, its credential, its provider settings, its
@@ -1567,6 +1611,19 @@ one — raised by `resolve_credential` and by every other pre-flight check whose
 failure is about the machine rather than about the file. The rule that follows
 it: **a caller routes on the variant, never on the text of the message**, which
 is why this cannot be fixed by rewording the sentence.
+
+**Implemented.** `Error::Missing` exists, with `Error::is_missing` as the
+predicate callers route on — a function rather than a `matches!` repeated at
+each site, so the next variant of this kind is added in one place instead of
+some. `resolve_credential` raises it for every failure where the configuration
+was right and the machine was not, and keeps `Config` for the one genuinely
+malformed file (a `command` source with no argv). `artm-agent` routes on it and
+carries the result into the chat as `facts::Credential::Missing`. Three more
+pre-flight facts moved to the same side of the line: a worktree that cannot be
+made is a note and the agent works in the session's folder, a missing `bwrap` is
+the degraded sandbox the status row already shows, and a task given on the
+command line with no credential is **kept** rather than refused, so that the one
+thing the user had already said is not thrown away.
 
 **And the interface is an agent CLI, not a transcript.** The requirements are in
 [artm-agent's SPEC](crates/artm-agent/SPEC.md#the-interface): its own commands
@@ -1692,6 +1749,128 @@ attach-then-detach as a read (cheap, wrong when the user attached to a different
 tab), and a grace period (which ends the session on a clock, the one input that
 has nothing to do with whether anybody looked). Named in
 [artmd's open decisions](crates/artmd/SPEC.md#open-decisions).
+
+### ADR-0048 — a model id is open, and a vendor is a base URL
+
+**Status: accepted** (2026-12-15). Numbers 0048 and 0049 were allocated in one
+pass by one session; `AGENT.md`'s rule about shared number spaces applies and
+nobody else was holding them.
+
+**The problem.** `provider.kind = "openai-compatible"` had been in the schema
+since the pivot, refused at load with a message telling the user to put a
+gateway in front of their endpoint. That is a workable answer and it is not the
+one a product that calls itself a harness should give: every vendor worth
+reaching speaks the OpenAI chat-completions shape, and artm spoke one wire.
+
+The obstacle was not the HTTP. It was that **`Model` was a closed enum of four
+Anthropic ids**, and the `Provider` trait returns one. There is no variant that
+holds `deepseek-reasoner`. A closed set of model ids is a closed set of vendors,
+and no amount of backend code gets around a type that cannot name the thing it
+is calling.
+
+**Decision, in three parts.**
+
+1. **`Model` is an open identifier**: any non-empty id up to 64 bytes, still
+   `Copy` (a fixed inline buffer), with the four Anthropic ids kept as
+   associated constants so every `Model::Opus55` in the workspace kept
+   compiling and kept meaning what it meant. What an open set threatened to
+   lose is the check the type existed for — a near-miss like `claude-opus-5.5`
+   is a 404 whose message says nothing — so that check moved to
+   `Model::anthropic_checked`, which fires on an unrecognised `claude-*` id and
+   is silent about everything else. artm is not the authority on anybody else's
+   catalogue, and a new model release must not need an artm release.
+2. **Cost is `Option<Cost>`.** artm has price lists for four models and cannot
+   maintain one for every vendor's catalogue — it would be wrong within a month
+   and wrong *silently*. So an unpriced turn reports its **tokens**, which the
+   response carried, and declines to turn them into money. `Ledger` counts
+   `unpriced_turns` separately and `total_cost()` is `None` as soon as one turn
+   is unpriced, because a partial total presented as a total is the lie. This
+   also removed a quieter bug: `interpret` used to bill a model id it could not
+   parse at the rates of the model that was *asked for*.
+3. **A vendor is a base URL, a wire and an environment variable** —
+   `artm_provider::vendor`, and `provider.vendor = "groq"` is the whole
+   configuration. Explicit settings beat the vendor's; the vendor beats the
+   default. Deliberately a catalogue of **endpoints**, not of models: a vendor's
+   base URL and the variable its SDK reads are effectively permanent, and its
+   model list turns over every few weeks, so there is one `example_model` per
+   entry shown as an example and never used silently.
+
+**The backend translates the wire and reuses the interpreter.** `artm-provider`'s
+turn decision — which tool was called, whether exactly one was, what the stop
+reason means — is the most carefully tested thing in the crate. A second backend
+could have grown its own copy; it would have drifted, and in the direction
+nobody notices. So `openai.rs` turns a conversation into the OpenAI shape,
+assembles the stream, and turns the result back into the Anthropic-shaped
+`MessagesResponse` the existing interpreter already consumes. Every decision is
+made once, by the same code, for both vendors. **A vendor not in the catalogue
+is not unsupported** — it is one `base_url` away, which is what "vendor
+agnostic" has to mean to be worth claiming.
+
+**What it costs.** Two wires is two things to keep working against real
+services, and artm has never called either. The translation has four places
+that are easy to get wrong and each has a test naming it: `prompt_tokens`
+includes cached tokens where Anthropic's `input_tokens` does not; tool
+arguments are a JSON *string*; a tool result is its own message with role
+`tool`; and the bash tool, which is a server-side tool type with no schema on
+the Anthropic wire, has to have one written out here.
+
+### ADR-0049 — the drawing is a cell grid, and that is a choice with a boundary
+
+**Status: accepted** (2026-12-15), and mostly a **record of what is already
+true**, written because the question was asked directly: is artm restricting
+itself by drawing into a terminal?
+
+**The answer is that the seam is already in the right place, and the limit is
+one layer below where it looks.**
+
+`artm-term`'s [`RenderOp`] is a draw list over a **grid of styled cells** —
+move, write a run of cells, clear, scroll a region, place a cursor — and
+`RenderBackend` is the trait that consumes it. `AnsiBackend` is *one*
+implementation; `NullBackend` is another, and the whole test suite draws into
+it. Nothing above that seam emits an escape sequence. A GPU or GUI renderer
+would implement `RenderBackend`, consume the same ops, and need no change
+anywhere in the compositor, the client or the agent.
+
+So the honest statement of the boundary is:
+
+| Bound to a terminal | Not bound |
+|---|---|
+| `AnsiBackend`, `TtyGuard`, `InputDecoder`, `appearance` — one crate, named modules | `Compositor`, `Screen`, `RenderOp`, `StyledLine`, every layout in `artm` and `artm-agent` |
+| Colour as **SGR indices**, so the user's theme picks hues | the *decision* to let the theme pick, which any renderer can honour |
+| The cell's 16-byte packing, tuned for a pane's scrollback | the idea of a cell |
+
+**The real constraint is the cell grid itself, and it is forced rather than
+chosen.** artm's panes contain other people's terminal programs on real PTYs. A
+pane's content *is* a grid of character cells, because that is what the program
+in it writes. No renderer changes that: a prettier artm would still be showing
+`vim` a `TERM`, and `vim` would still be addressing cells. Sub-cell graphics,
+proportional text and per-glyph positioning are available to artm's **own
+chrome** and not to a pane, and a design that used them for chrome would make
+the chrome and the content look like two different programs — which is the
+actual reason not to, and it is a design reason rather than a technical one.
+
+**What this decision commits to**, so that the boundary does not erode:
+
+- **Nothing above `RenderBackend` learns what a terminal is.** No module outside
+  `artm-term` emits an escape sequence or reasons about one. `StyledLine` is the
+  type that holds this line: a span says *bold*, *dim*, *colour 4* — never SGR,
+  never bytes.
+- **`TermCaps` is the capability channel**, and a non-terminal backend answers
+  it like any other. `unicode` is the interesting one: it already exists, and
+  `artm-agent`'s `Glyphs` is the pattern — every glyph artm spells has a
+  stand-in, walked by a test.
+- **The grid is not negotiable for pane content and is not a ceiling for
+  chrome.** A future backend may draw chrome however it likes, as long as it
+  occupies the cells the compositor allocated, because the layout arithmetic
+  everything else does is in cells.
+
+**Not decided**, and named rather than left implied: whether artm ever ships a
+second backend. Nothing here argues it should. What this ADR fixes is that the
+cost of finding out is one crate, and that the answer to "are we restricting
+ourselves" is *no, except where the panes restrict us, and that part is not
+ours to choose*.
+
+[`RenderOp`]: crates/artm-term/SPEC.md
 
 ## Open decisions at workspace level
 

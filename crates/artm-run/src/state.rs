@@ -297,6 +297,91 @@ impl Run {
         matches!(self.state, TaskState::AwaitingInput | TaskState::Finished)
     }
 
+    /// Replace this run's conversation, keeping its identity and its budget.
+    ///
+    /// The one way a run's conversation changes without the run ending, and
+    /// therefore the thing `/clear` and `/retry` are both built out of.
+    /// `/clear` hands it a fresh conversation carrying a new objective;
+    /// `/retry` hands it the same conversation truncated to just before the
+    /// last turn.
+    ///
+    /// **A prefix is safe where an edit is not**, which is why `/retry` is
+    /// expressible at all. `Conversation` is append-only by construction and
+    /// deliberately has no `truncate`: editing an earlier turn invalidates
+    /// every signed thinking block after it. Dropping a *suffix* leaves every
+    /// surviving message untouched, so the signatures that remain are still
+    /// bound to the conversation they were issued for.
+    ///
+    /// **The turn count is not reset, and that is deliberate.** `turns` is what
+    /// the per-run ceilings are checked against, so resetting it would make
+    /// `/clear` a way to spend past a limit the user set. It counts model calls
+    /// this run has made, which is what a budget should bound; a new
+    /// conversation is not a new budget.
+    ///
+    /// The transcript is rotated rather than appended to, so that the file on
+    /// disk agrees with the conversation in memory: see
+    /// [`RunTranscript::restart`]. A run that was not being written down stays
+    /// that way — nobody asked for a transcript, so none is started here.
+    pub fn restart(
+        &mut self,
+        conversation: Conversation,
+        model: artm_provider::Model,
+        now: Instant,
+    ) -> artm_core::Result<()> {
+        conversation.validate().map_err(artm_core::Error::Protocol)?;
+        if let Some(existing) = self.transcript.as_ref() {
+            let dir = existing
+                .path()
+                .parent()
+                .ok_or_else(|| {
+                    artm_core::Error::Config(format!(
+                        "the transcript at {} has no directory to rotate within",
+                        existing.path().display()
+                    ))
+                })?
+                .to_path_buf();
+            // Dropped before the rename, so the old file is closed when it
+            // moves and the new one is the only thing this run holds open.
+            self.transcript = None;
+            self.transcript = Some(RunTranscript::restart(&dir, model, &conversation)?);
+        }
+        self.conversation = conversation;
+        self.question = None;
+        self.summary = None;
+        self.outcome = None;
+        self.stop_reason = None;
+        self.pending.clear();
+        self.turn_started = Some(now);
+        self.enter(TaskState::Working);
+        tracing::info!(run = %self.id, turns = self.turns, "the conversation was replaced");
+        Ok(())
+    }
+
+    /// How many messages this run's conversation holds.
+    ///
+    /// The number `/retry` records before a turn and rewinds to afterwards.
+    /// Exposed as a count rather than as the messages themselves because a
+    /// caller that held the messages would be holding a second copy of the
+    /// conversation, which is the thing this type exists to be the only one of.
+    #[must_use]
+    pub fn conversation_len(&self) -> usize {
+        self.conversation.len()
+    }
+
+    /// This run's conversation truncated to its first `len` messages.
+    ///
+    /// `None` when `len` is not a prefix this run has, or when the prefix
+    /// would not be a conversation the API accepts — it has to end on a user
+    /// message, which the point just before a turn always does.
+    #[must_use]
+    pub fn conversation_prefix(&self, len: usize) -> Option<Conversation> {
+        if len == 0 || len > self.conversation.len() {
+            return None;
+        }
+        let messages = self.conversation.messages().get(..len)?.to_vec();
+        Conversation::restore(self.conversation.system().clone(), messages).ok()
+    }
+
     // --------------------------------------------------------------- turns
 
     /// Check the ceilings and open a turn, or say which ceiling stopped the run.
@@ -587,6 +672,97 @@ mod tests {
         let convo =
             Conversation::new(SystemPrompt::harness(ToolSet::full(), brief), "fix the build");
         Run::new(<RunId as artm_core::Key>::from_parts(0, 1), settings, convo, Instant::now())
+    }
+
+    /// `/clear`: a new conversation, the same run. The budget is the part
+    /// people would get wrong — resetting it would make `/clear` a way to
+    /// spend past a limit the user set.
+    #[test]
+    fn restarting_replaces_the_conversation_and_keeps_the_budget() {
+        let mut r = run();
+        r.record_decision(
+            &decision(
+                Decision::Act(TurnIntent::Done { summary: "done".into() }),
+                Vec::new(),
+                &["t1"],
+            ),
+            Instant::now(),
+        );
+        let turns_before = r.turns();
+        let id_before = r.id();
+
+        let fresh = Conversation::new(r.conversation().system().clone(), "something else");
+        r.restart(fresh, artm_provider::Model::default(), Instant::now()).expect("restarted");
+
+        assert_eq!(r.conversation().len(), 1, "one message: the new objective");
+        assert_eq!(r.turns(), turns_before, "the budget is not refilled by clearing");
+        assert_eq!(r.id(), id_before, "and it is the same run");
+        assert_eq!(r.state(), TaskState::Working);
+        assert_eq!(r.question(), None);
+        assert_eq!(r.summary(), None);
+        assert!(r.pending_tool_results().is_empty(), "nothing is owed to the old turn");
+    }
+
+    /// `/retry`: a prefix is safe where an edit is not. Dropping a suffix
+    /// leaves every surviving message untouched, so the signed blocks that
+    /// remain are still bound to the conversation they were issued for.
+    #[test]
+    fn a_conversation_can_be_rewound_to_a_prefix_but_not_past_its_end() {
+        let mut r = run();
+        let before = r.conversation_len();
+        assert_eq!(before, 1);
+        r.record_decision(
+            &decision(
+                Decision::Act(TurnIntent::Question { text: "which one?".into() }),
+                Vec::new(),
+                &["t1"],
+            ),
+            Instant::now(),
+        );
+        assert!(r.conversation_len() > before, "the turn was appended");
+
+        let rewound = r.conversation_prefix(before).expect("a prefix is a conversation");
+        assert_eq!(rewound.len(), before);
+
+        assert_eq!(r.conversation_prefix(0), None, "an empty conversation is not one");
+        assert_eq!(r.conversation_prefix(r.conversation_len() + 1), None, "past the end");
+
+        r.restart(rewound, artm_provider::Model::default(), Instant::now()).expect("rewound");
+        assert_eq!(r.conversation_len(), before, "back to just before the turn");
+        assert_eq!(r.state(), TaskState::Working, "and ready to ask again");
+    }
+
+    /// A run that was being written down still is afterwards, and the old file
+    /// is kept: see `RunTranscript::restart`.
+    #[test]
+    fn restarting_rotates_the_transcript_rather_than_appending_to_it() {
+        let s = Scratch::new("state-restart");
+        let mut r = run();
+        let t = transcript::RunTranscript::begin(
+            &s.0,
+            artm_provider::Model::default(),
+            r.conversation(),
+        )
+        .expect("a transcript");
+        r.attach_transcript(t);
+
+        let fresh = Conversation::new(r.conversation().system().clone(), "something else");
+        r.restart(fresh, artm_provider::Model::default(), Instant::now()).expect("restarted");
+
+        assert!(s.0.join("conversation.1.jsonl").exists(), "the old one is kept");
+        assert_eq!(r.transcript_fault(), None, "and the run is still being written down");
+        let restored = transcript::read(&s.0).expect("readable").expect("present");
+        assert_eq!(restored.conversation.len(), 1, "the new file holds the new conversation");
+    }
+
+    /// A run nobody asked to persist stays that way: a restart does not quietly
+    /// start writing one.
+    #[test]
+    fn restarting_a_run_with_no_transcript_starts_none() {
+        let mut r = run();
+        let fresh = Conversation::new(r.conversation().system().clone(), "x");
+        r.restart(fresh, artm_provider::Model::default(), Instant::now()).expect("restarted");
+        assert_eq!(r.transcript_fault(), None);
     }
 
     fn decision(d: Decision, derivations: Vec<Derivation>, ids: &[&str]) -> TurnDecision {

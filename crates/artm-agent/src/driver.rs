@@ -28,6 +28,7 @@ use std::time::Instant;
 
 use artm_core::TaskState;
 use artm_provider::Provider;
+use artm_provider::conv::Conversation;
 use artm_run::{Run, Shape, ShellSide, Step, TurnReport};
 use tokio::sync::mpsc;
 
@@ -96,14 +97,46 @@ pub async fn drive<P: Provider, S: ShellSide>(
     let mut announced: Option<TaskState> = None;
     // Whether the person has been told the transcript stopped being written.
     let mut fault_told = false;
+    // `/clear` has been asked for and the next message typed is the new
+    // objective. Held here rather than in `Run` because it is a fact about the
+    // *conversation with the person*, not about the run: the run still has its
+    // identity, its budget and its shell.
+    let mut awaiting_new_task = false;
+    // Where the conversation stood before the last turn opened, so `/retry`
+    // can rewind to exactly there. `None` until a turn has been taken.
+    let mut before_last_turn: Option<usize> = None;
     for _ in 0..MAX_STEPS {
         // Waiting on a person: the one state where nothing is spent and the
         // loop blocks outright. A run that has finished is here too, because
         // `Finished` is not terminal — answering it puts it back to work.
-        while run.is_suspended() || run.state().is_terminal() {
+        while run.is_suspended() || run.state().is_terminal() || awaiting_new_task {
             announce(updates, reporter, &mut announced, run.state(), question_of(&run));
             match control.recv().await {
                 Some(Control::Answer(text)) => {
+                    // A cleared conversation has no objective, and the first
+                    // message typed is it -- the same idiom the agent starts
+                    // with, which is why it needs no explaining the second
+                    // time.
+                    if awaiting_new_task {
+                        say(updates, Update::Entry(Entry::You { text: text.clone() }));
+                        let conversation = Conversation::new(
+                            run.conversation().system().clone(),
+                            text,
+                        );
+                        match run.restart(conversation, provider.model(), Instant::now()) {
+                            Ok(()) => {
+                                awaiting_new_task = false;
+                                before_last_turn = None;
+                            }
+                            Err(e) => say(
+                                updates,
+                                Update::Entry(Entry::Note {
+                                    text: format!("the conversation was not replaced: {e}"),
+                                }),
+                            ),
+                        }
+                        continue;
+                    }
                     if run.state().is_terminal() {
                         say(
                             updates,
@@ -132,9 +165,12 @@ pub async fn drive<P: Provider, S: ShellSide>(
                     &argument,
                     &mut run,
                     &mut shell,
+                    &provider,
                     updates,
                     reporter,
                     &mut announced,
+                    &mut awaiting_new_task,
+                    &mut before_last_turn,
                 ),
                 Some(Control::Stop) | None => {
                     say(updates, Update::Ended);
@@ -172,9 +208,12 @@ pub async fn drive<P: Provider, S: ShellSide>(
                 &argument,
                 &mut run,
                 &mut shell,
+                &provider,
                 updates,
                 reporter,
                 &mut announced,
+                &mut awaiting_new_task,
+                &mut before_last_turn,
             ),
             Err(mpsc::error::TryRecvError::Empty) => {}
             Err(mpsc::error::TryRecvError::Disconnected) => {
@@ -183,7 +222,14 @@ pub async fn drive<P: Provider, S: ShellSide>(
             }
         }
 
+        if awaiting_new_task {
+            continue;
+        }
         announce(updates, reporter, &mut announced, run.state(), None);
+        // Recorded before the turn opens, which is the only moment the
+        // conversation is in a shape `/retry` can rewind to: it ends on a user
+        // message, and nothing of this turn has been appended yet.
+        before_last_turn = Some(run.conversation_len());
         let step = match artm_run::step(&mut run, &mut provider, &mut shell, shape, Instant::now())
             .await
         {
@@ -294,14 +340,17 @@ fn announce(
 /// itself is in [`crate::command`], one table that both halves read, so the
 /// user still has one place to look.
 #[allow(clippy::too_many_arguments)]
-fn run_command<S: ShellSide>(
+fn run_command<P: Provider, S: ShellSide>(
     command: &crate::command::Command,
     argument: &str,
     run: &mut Run,
     shell: &mut S,
+    provider: &P,
     updates: &mpsc::UnboundedSender<Update>,
     reporter: &Reporter,
     announced: &mut Option<TaskState>,
+    awaiting_new_task: &mut bool,
+    before_last_turn: &mut Option<usize>,
 ) {
     use crate::command::Command;
     let _ = argument;
@@ -323,36 +372,67 @@ fn run_command<S: ShellSide>(
             let _ = shell.interrupt(artm_shell::InterruptLevel::Int);
             say(updates, Update::Entry(Entry::Note { text: "interrupted".to_owned() }));
         }
-        // Both of these need something this crate does not have yet, and the
-        // honest answer is to say which rather than to pretend. `/clear` needs
-        // a way to start a second conversation against the same shell and
-        // worktree, and `Run` is built once from one `Conversation` with no
-        // path that replaces it. `/retry` needs the last turn's prompt kept
-        // after the turn ended, and the loop keeps no such thing.
-        //
-        // Named in artm-agent's SPEC under *Open decisions* rather than left as
-        // a command that quietly does nothing, which is the failure mode this
-        // whole module is arranged against.
         Command::Clear => {
-            say(
+            if *awaiting_new_task {
+                say(
+                    updates,
+                    Update::Entry(Entry::Note {
+                        text: "already cleared - type what this agent should do now".to_owned(),
+                    }),
+                );
+            } else {
+                // The conversation is not replaced here, because there is
+                // nothing to replace it with yet: a `Conversation` needs an
+                // objective and the person has not given one. So the loop is
+                // told to wait, and the next message typed becomes the new
+                // conversation's first message.
+                *awaiting_new_task = true;
+                say(
+                    updates,
+                    Update::Entry(Entry::Note {
+                        text: "cleared. The worktree, the shell and the turn budget are kept; \
+                               the old transcript is put aside rather than deleted. Type what \
+                               this agent should do now."
+                            .to_owned(),
+                    }),
+                );
+            }
+        }
+        Command::Retry => match before_last_turn.and_then(|len| {
+            // Only a real rewind counts. If nothing was appended since the
+            // turn opened there is nothing to take back, and re-asking would
+            // be an ordinary turn wearing a command's name.
+            (len < run.conversation_len()).then(|| run.conversation_prefix(len))?
+        }) {
+            None => say(
                 updates,
                 Update::Entry(Entry::Note {
-                    text: "/clear is not built yet: a second conversation in one run has no \
-                           path through `Run`. Leave this agent and start another for now."
-                        .to_owned(),
+                    text: "there is no turn to take again yet".to_owned(),
                 }),
-            );
-        }
-        Command::Retry => {
-            say(
-                updates,
-                Update::Entry(Entry::Note {
-                    text: "/retry is not built yet: the loop does not keep the last turn's \
-                           prompt once the turn has ended."
-                        .to_owned(),
-                }),
-            );
-        }
+            ),
+            Some(rewound) => match run.restart(rewound, provider.model(), Instant::now()) {
+                Ok(()) => {
+                    // The point rewound to is now the end of the conversation,
+                    // so a second `/retry` before the next turn has nothing to
+                    // take back rather than rewinding twice.
+                    *before_last_turn = None;
+                    say(
+                        updates,
+                        Update::Entry(Entry::Note {
+                            text: "rewound to just before the last turn; asking again. What \
+                                   was thrown away is in the put-aside transcript."
+                                .to_owned(),
+                        }),
+                    );
+                }
+                Err(e) => say(
+                    updates,
+                    Update::Entry(Entry::Note {
+                        text: format!("the last turn could not be taken back: {e}"),
+                    }),
+                ),
+            },
+        },
         // Answered in the interface; forwarded here only if the split ever
         // moves, and harmless to ignore.
         _ => {}

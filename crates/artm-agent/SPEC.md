@@ -176,7 +176,7 @@ what the program can do.
 | `/transcript` | where `conversation.jsonl` is, and how many turns are in it | no |
 | `/clear` | start a new conversation in the same worktree, keeping the old transcript | no |
 | `/vendor` | which vendors artm can reach, and which have a key | no |
-| `/retry` | the last turn again | yes |
+| `/retry` | rewind to just before the last turn and ask again | yes |
 | `/stop` | interrupt the turn in flight, the same rung as the multiplexer's | no |
 | `/quit` | end the agent, writing the transcript | no |
 
@@ -195,6 +195,39 @@ Requirements on the set, which matter more than the set:
 - **Commands are not the keymap.** This program is not the multiplexer and has
   no modes; `<C-c>` interrupts, `<C-d>` on an empty composer quits, and both
   say so on the status row rather than being discovered.
+
+### Replacing a conversation without replacing the run
+
+`/clear` and `/retry` are the same mechanism — `Run::restart`, which swaps the
+conversation and keeps the run — pointed at two different conversations. Four
+things about it are decisions rather than details.
+
+**A prefix is safe where an edit is not, which is the only reason `/retry`
+exists.** `Conversation` is append-only by construction and deliberately has no
+`truncate`: editing an earlier turn invalidates every signed thinking block
+after it, and the API reports that as a 400 about a block bound to a different
+conversation. Dropping a *suffix* is a different operation. Every surviving
+message is untouched, so the signatures that remain are still bound to the
+conversation they were issued for. `Conversation::restore` is the named
+constructor that was already there for exactly this class of rebuild.
+
+**The turn budget is not reset.** `turns` is what the per-run ceilings are
+checked against, so clearing a conversation to refill it would make `/clear` a
+way to spend past a limit the user set. It counts model calls this run has
+made, which is what a budget should bound. **A new conversation is not a new
+budget.**
+
+**The transcript is rotated, not appended to and not deleted.** The file on
+disk has to agree with the conversation in memory, or a restart recovers the
+turn the user had just thrown away — which is worse than no recovery at all. So
+the old file is renamed to `conversation.N.jsonl`, taking the first free
+number, and a new one begins. A command named `clear` should clear the
+*context*, not the evidence.
+
+**`/clear` does not take the new objective as an argument.** A `Conversation`
+needs a first user message and the person has not given one yet, so the loop
+waits and **the next message typed is the new objective** — the same idiom the
+agent starts with, which is why it needs no explaining the second time.
 
 ### It renders a kind, not a stream
 
@@ -402,14 +435,6 @@ made the worktree. The rules, in the order they matter:
 - **One line of input.** `Enter` submits, so a multi-line message needs a key
   this does not bind yet. The composer deliberately does not grow history
   browsing: `Up` belongs to the transcript.
-- **`/clear` and `/retry` are listed, answered, and not built.** Both need
-  something this crate does not have: `/clear` needs a second conversation
-  against the same shell and worktree, and `Run` is built once from one
-  `Conversation` with no path that replaces it; `/retry` needs the last turn's
-  prompt kept after the turn ended, and the loop keeps no such thing. They say
-  which when invoked, rather than being commands that quietly do nothing —
-  which is the failure the command table is arranged against — but a command
-  that explains why it cannot work is still a command that does not work.
 - **A credential cannot be supplied from inside the interface.** The setup view
   names the variable and lists the alternatives; setting one means exporting it
   and starting the agent again. Taking a pasted key would mean artm writing a

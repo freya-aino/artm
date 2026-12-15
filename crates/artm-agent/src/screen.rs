@@ -1159,6 +1159,23 @@ mod tests {
         }
     }
 
+    /// The four commands that act on the run are forwarded rather than
+    /// answered, because this type does not own the run: it has no transcript
+    /// path, no conversation and no turn to take again.
+    #[test]
+    fn the_commands_that_act_on_the_run_are_forwarded_to_the_loop() {
+        for command in [Command::Transcript, Command::Clear, Command::Retry, Command::Stop] {
+            let mut ui = ui();
+            let action = ui.key_for(&format!("/{}", command.name()));
+            assert_eq!(
+                action,
+                Action::Send(Control::Command(command, String::new())),
+                "/{} must reach the loop",
+                command.name()
+            );
+        }
+    }
+
     #[test]
     fn tab_completes_a_command_as_far_as_it_unambiguously_goes() {
         let mut one = ui();

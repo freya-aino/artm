@@ -56,6 +56,25 @@ pub fn transcript_path(run_dir: &Path) -> PathBuf {
     run_dir.join(TRANSCRIPT_FILE)
 }
 
+/// The first `conversation.N.jsonl` in `run_dir` that does not exist.
+///
+/// Probed rather than counted, so a directory somebody has tidied does not
+/// make this overwrite the one file it was asked to preserve. The ceiling is
+/// arbitrary and generous; a run that has been cleared a thousand times has a
+/// different problem.
+fn next_free_rotation(run_dir: &Path) -> Result<PathBuf> {
+    for n in 1..=1000u32 {
+        let candidate = run_dir.join(format!("conversation.{n}.jsonl"));
+        if !candidate.exists() {
+            return Ok(candidate);
+        }
+    }
+    Err(Error::Capacity(format!(
+        "{} already holds a thousand put-aside transcripts",
+        run_dir.display()
+    )))
+}
+
 /// An open transcript, appended to as the conversation grows.
 ///
 /// Holds the file rather than a path, so an append cannot silently land in a
@@ -109,6 +128,49 @@ impl RunTranscript {
             t.append(m)?;
         }
         Ok(t)
+    }
+
+    /// Put the existing transcript aside and start a new one.
+    ///
+    /// For the two commands that replace a run's conversation without replacing
+    /// the run: `/clear`, which starts a new conversation in the same worktree,
+    /// and `/retry`, which rewinds to just before the last turn. Both need the
+    /// file on disk to agree with the conversation in memory afterwards —
+    /// otherwise a restart would recover a conversation containing the turn the
+    /// user had just thrown away, which is worse than no recovery at all.
+    ///
+    /// **The old transcript is kept, not deleted.** It is renamed to
+    /// `conversation.1.jsonl`, `conversation.2.jsonl` and so on, taking the
+    /// first free number, because the whole value of a transcript is that it
+    /// records what happened and a command named `clear` should clear the
+    /// *context* rather than the evidence. The numbering is found by probing
+    /// rather than stored, so it survives anything else having removed one.
+    ///
+    /// A rotation that cannot be done is an error and not a silent overwrite:
+    /// `create` refuses an existing file by design, and this is the one caller
+    /// allowed to get past that refusal — by moving the file, never by
+    /// truncating it.
+    pub fn restart(run_dir: &Path, model: Model, conversation: &Conversation) -> Result<Self> {
+        let path = transcript_path(run_dir);
+        if path.exists() {
+            let put_aside = next_free_rotation(run_dir)?;
+            std::fs::rename(&path, &put_aside).map_err(|e| {
+                Error::Io(std::io::Error::new(
+                    e.kind(),
+                    format!(
+                        "could not put {} aside as {}: {e}",
+                        path.display(),
+                        put_aside.display()
+                    ),
+                ))
+            })?;
+            tracing::info!(
+                from = %path.display(),
+                to = %put_aside.display(),
+                "the transcript was put aside; a new conversation starts here"
+            );
+        }
+        Self::begin(run_dir, model, conversation)
     }
 
     /// Continue an existing transcript after a restart.
@@ -311,6 +373,60 @@ pub(crate) mod tests {
     fn a_run_directory_with_no_transcript_reads_as_none_not_an_error() {
         let s = Scratch::new("absent");
         assert!(read(&s.0).expect("not an error").is_none());
+    }
+
+    /// `/clear` and `/retry` both land here: the file on disk has to agree with
+    /// the conversation in memory afterwards, or a restart recovers the turn
+    /// the user had just thrown away.
+    #[test]
+    fn a_restart_puts_the_old_transcript_aside_rather_than_deleting_it() {
+        let s = Scratch::new("restart");
+        let first = RunTranscript::begin(&s.0, Model::default(), &conversation())
+            .expect("the first transcript");
+        assert_eq!(first.path(), transcript_path(&s.0));
+        drop(first);
+
+        let fresh = Conversation::new(system(), "a different objective");
+        let second =
+            RunTranscript::restart(&s.0, Model::default(), &fresh).expect("the second");
+        assert_eq!(second.path(), transcript_path(&s.0), "the live one keeps the name");
+
+        let aside = s.0.join("conversation.1.jsonl");
+        assert!(aside.exists(), "the old one is kept: {:?}", std::fs::read_dir(&s.0));
+
+        // And what each file holds is the conversation it belongs to.
+        let now = read(&s.0).expect("readable").expect("present");
+        assert_eq!(now.conversation.len(), 1);
+        assert_eq!(now.conversation.messages()[0].content[0]["text"], "a different objective");
+    }
+
+    /// Cleared twice, two files put aside, neither overwriting the other.
+    #[test]
+    fn a_second_restart_takes_the_next_free_number() {
+        let s = Scratch::new("restart-twice");
+        drop(RunTranscript::begin(&s.0, Model::default(), &conversation()).expect("first"));
+        drop(
+            RunTranscript::restart(&s.0, Model::default(), &Conversation::new(system(), "two"))
+                .expect("second"),
+        );
+        drop(
+            RunTranscript::restart(&s.0, Model::default(), &Conversation::new(system(), "three"))
+                .expect("third"),
+        );
+        assert!(s.0.join("conversation.1.jsonl").exists());
+        assert!(s.0.join("conversation.2.jsonl").exists());
+        assert!(transcript_path(&s.0).exists());
+    }
+
+    /// A run directory with no transcript yet is not an error to restart: it is
+    /// the ordinary case for a run nobody asked to persist.
+    #[test]
+    fn a_restart_with_nothing_to_put_aside_simply_begins() {
+        let s = Scratch::new("restart-empty");
+        let t = RunTranscript::restart(&s.0, Model::default(), &conversation())
+            .expect("nothing to rotate is not a failure");
+        assert_eq!(t.path(), transcript_path(&s.0));
+        assert!(!s.0.join("conversation.1.jsonl").exists(), "nothing was put aside");
     }
 
     /// A `create` that got no further is an absence with a different shape, not

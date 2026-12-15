@@ -231,6 +231,20 @@ pub struct Daemon {
     /// timeout and this struct does no I/O: `serve` drains it and runs each one
     /// on a blocking thread.
     pending_hooks: Vec<crate::hooks::Dispatch>,
+    /// Notification commands to run, drained by `serve` like the hooks.
+    ///
+    /// **The half of `[notify]` that survives detachment**, which is the half
+    /// that matters most: a notification you get when no client is attached is
+    /// the whole reason `notify.command` is a command and not an escape
+    /// sequence. The client's half -- the bell and an OSC to the terminal the
+    /// user is in front of -- is in `artm::attach`, and the two are wanted
+    /// together rather than one instead of the other.
+    pending_notifications: Vec<crate::notify::Job>,
+    /// When the last notification command was started, for `min_interval`.
+    notified_ms: u64,
+    /// Transitions swallowed by `min_interval` since the last one that was not,
+    /// for `notify.coalesce`.
+    coalesced: u32,
     /// Restarts whose old child has not been reaped yet. See
     /// [`PendingRestart`]. At most one per pane, because a second restart of a
     /// pane that is already restarting is the same request said twice.
@@ -365,6 +379,9 @@ impl Daemon {
             cgroups: Box::new(crate::cgroup::NoLeaves::default()),
             cgroup_reclaim: Vec::new(),
             pending_hooks: Vec::new(),
+            pending_notifications: Vec::new(),
+            notified_ms: 0,
+            coalesced: 0,
             pending_restarts: Vec::new(),
             git,
             epoch: 1,
@@ -1098,6 +1115,74 @@ impl Daemon {
     /// wake.
     pub fn take_hooks(&mut self) -> Vec<crate::hooks::Dispatch> {
         std::mem::take(&mut self.pending_hooks)
+    }
+
+    /// Notification commands queued since this was last called.
+    ///
+    /// Taken rather than borrowed, for [`Self::take_hooks`]'s reason: a
+    /// notification that ran twice because two messages arrived in one wake is
+    /// two desktop notifications the user has to dismiss.
+    pub fn take_notifications(&mut self) -> Vec<crate::notify::Job> {
+        std::mem::take(&mut self.pending_notifications)
+    }
+
+    /// The configured notification, for a thread that cannot borrow this
+    /// struct. A copy, like [`Self::hook_specs`], and refreshed on reload.
+    #[must_use]
+    pub fn notify_config(&self) -> artm_config::schema::NotifyConfig {
+        self.cfg.config.notify.clone()
+    }
+
+    /// Queue a notification command for a transition the user asked about.
+    ///
+    /// Called from [`Self::change_state`], which is the one place every
+    /// transition passes through -- so this cannot be bypassed by a new caller
+    /// the way a per-call-site check could.
+    ///
+    /// **`coalesce` is what `min_interval` needs to be honest.** Dropping the
+    /// swallowed transitions outright would mean a user who stepped away for a
+    /// minute learned about the first agent and none of the four behind it.
+    /// Instead the count rides the next notification that *is* sent, as
+    /// `${coalesced}`, so one notification can say "and three others".
+    fn queue_notification(&mut self, ev: &artm_proto::RunEvent, now_ms: u64) {
+        let artm_proto::RunEvent::StateChanged { run, to, duration_in_prev_ms, .. } = ev else {
+            return;
+        };
+        let cfg = &self.cfg.config.notify;
+        if cfg.command.is_empty() || !cfg.on.contains(to) {
+            return;
+        }
+        let since = now_ms.saturating_sub(self.notified_ms);
+        if self.notified_ms != 0 && since < cfg.min_interval.0 {
+            // Counted whether or not `coalesce` is set: the count costs a `u32`
+            // and a configuration reloaded to turn coalescing on mid-session
+            // should not report zero for the minute before it.
+            self.coalesced = self.coalesced.saturating_add(1);
+            return;
+        }
+        let record = self.runs.get(*run);
+        let label = record.and_then(|r| r.label.clone()).unwrap_or_else(|| run.to_string());
+        let session = record
+            .map(|r| r.session)
+            .and_then(|s| self.reg.get(s).map(|s| s.name.clone()))
+            .unwrap_or_default();
+        let pane = record.map_or_else(String::new, |r| r.pane.to_string());
+        let coalesced = if cfg.coalesce { std::mem::take(&mut self.coalesced) } else { 0 };
+        self.coalesced = 0;
+        self.notified_ms = now_ms;
+        self.pending_notifications.push(crate::notify::Job {
+            argv: cfg.command.clone(),
+            vars: crate::notify::Vars {
+                session,
+                pane,
+                state: (*to).as_str().to_owned(),
+                label,
+                duration: crate::notify::human_ms(*duration_in_prev_ms),
+                coalesced,
+            },
+            title: cfg.title.clone(),
+            body: cfg.body.clone(),
+        });
     }
 
     /// Fork a login shell onto a pty for one pane.
@@ -3166,6 +3251,10 @@ impl Daemon {
         let Some(ev) = self.runs.change_state(run, to, confidence, reason, now_ms) else {
             return Vec::new();
         };
+        // Before the publish, because the publish moves `ev`, and queued rather
+        // than run because a `notify-send` on this thread is the thirty-second
+        // stall `crate::hooks` exists to avoid.
+        self.queue_notification(&ev, now_ms);
         let mut out = self.publish(Payload::Run(ev), now_ms);
         out.extend(self.settle_waits(now_ms));
         out
@@ -7575,6 +7664,119 @@ pub(crate) mod tests {
             })
             .expect("the batch arrives once the window closes");
         assert!(batch.len() >= 2, "a window's worth of events arrives as one message: {batch:?}");
+    }
+
+    // --------------------------------------------- the notification command
+
+    /// Spawn one harness and hand back its run id.
+    fn spawn_run(d: &mut Daemon, c: ClientId, session: SessionId) -> artm_core::RunId {
+        let out = d.handle(
+            c,
+            &ClientMsg::SpawnHarness {
+                session,
+                harness: "claude".to_owned(),
+                label: Some("fix-parser".to_owned()),
+                branch: None,
+            },
+            20,
+        );
+        assert!(
+            !only(&out, c).iter().any(|m| matches!(m, DaemonMsg::Error { .. })),
+            "the fixture must spawn: {:?}",
+            only(&out, c)
+        );
+        d.runs.iter().map(|r| r.id).last().expect("a run was made")
+    }
+
+    /// **The half of the product's promise that survives detachment.**
+    /// `notify.command` was fully specified in the schema, with a considered
+    /// default argv, and had no consumer anywhere in the workspace.
+    #[test]
+    fn a_run_that_starts_waiting_queues_the_notification_command() {
+        let mut d = daemon_with_harness(harness_spec("claude", false), ScriptedGit::default());
+        let c = join(&mut d);
+        let session = create(&mut d, c, "work");
+        let run = spawn_run(&mut d, c, session);
+        let _ = d.take_notifications();
+
+        let _ = d.change_state(
+            run,
+            TaskState::AwaitingInput,
+            Confidence::Certain,
+            Reason::ModelAsked,
+            1_000,
+        );
+
+        let jobs = d.take_notifications();
+        assert_eq!(jobs.len(), 1, "one transition, one notification: {jobs:?}");
+        let argv = jobs[0].argv();
+        assert_eq!(argv.first().map(String::as_str), Some("notify-send"));
+        assert!(
+            argv.iter().any(|a| a.contains("awaiting_input")),
+            "and it says what happened: {argv:?}"
+        );
+        assert!(argv.iter().any(|a| a.contains("work")), "and where: {argv:?}");
+    }
+
+    /// A state nobody asked about queues nothing. The default `on` list is
+    /// three states and a daemon that ran the command on every transition would
+    /// be a desktop notification per keystroke of agent output.
+    #[test]
+    fn an_uninteresting_transition_queues_no_command() {
+        let mut d = daemon_with_harness(harness_spec("claude", false), ScriptedGit::default());
+        let c = join(&mut d);
+        let session = create(&mut d, c, "work");
+        let run = spawn_run(&mut d, c, session);
+        let _ = d.take_notifications();
+
+        let _ =
+            d.change_state(run, TaskState::Working, Confidence::Certain, Reason::Starting, 1_000);
+        assert!(d.take_notifications().is_empty());
+    }
+
+    /// `min_interval` holds the second one, and `coalesce` makes the holding
+    /// honest: the count rides the next notification that *is* sent, so a user
+    /// who stepped away does not hear about the first agent and none of the
+    /// others.
+    #[test]
+    fn a_burst_is_one_notification_that_counts_the_rest() {
+        let mut d = daemon_with_harness(harness_spec("claude", false), ScriptedGit::default());
+        let c = join(&mut d);
+        let session = create(&mut d, c, "work");
+        let first = spawn_run(&mut d, c, session);
+        let second = spawn_run(&mut d, c, session);
+        let _ = d.take_notifications();
+
+        let _ = d.change_state(
+            first,
+            TaskState::AwaitingInput,
+            Confidence::Certain,
+            Reason::ModelAsked,
+            1_000,
+        );
+        assert_eq!(d.take_notifications().len(), 1, "the first goes out at once");
+
+        // Inside the default ten-second interval.
+        let _ = d.change_state(
+            second,
+            TaskState::AwaitingInput,
+            Confidence::Certain,
+            Reason::ModelAsked,
+            2_000,
+        );
+        assert!(d.take_notifications().is_empty(), "the second is held");
+
+        // Past it: the held one is counted onto this.
+        let _ = d.change_state(
+            first,
+            TaskState::Failed,
+            Confidence::Certain,
+            Reason::ModelAsked,
+            20_000,
+        );
+        let jobs = d.take_notifications();
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].vars.coalesced, 1, "and says there was another: {:?}", jobs[0].vars);
     }
 
     #[test]

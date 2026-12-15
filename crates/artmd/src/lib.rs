@@ -57,6 +57,7 @@ pub mod frames;
 pub mod hooks;
 pub mod lanes;
 pub mod lock;
+pub mod notify;
 pub mod persist;
 pub mod provider;
 pub mod remove;

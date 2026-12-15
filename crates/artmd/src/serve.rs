@@ -422,6 +422,17 @@ fn set_socket_private(path: &std::path::Path) -> Result<()> {
 ///
 /// `allow_exec` is `true` for the reason given in [`crate::hooks::run`]: a
 /// `[[hook]]` that survived configuration layering is one the user permitted.
+/// Run each queued notification on a blocking thread.
+///
+/// Spawned and not awaited, for exactly [`run_hooks`]'s reason: `notify-send`
+/// on a machine with no notification daemon blocks until its D-Bus call times
+/// out, and the loop that queued it serves every other client.
+fn run_notifications(jobs: Vec<crate::notify::Job>) {
+    for job in jobs {
+        tokio::task::spawn_blocking(move || crate::notify::run(&job));
+    }
+}
+
 fn run_hooks(dispatches: Vec<crate::hooks::Dispatch>, specs: &[artm_config::schema::HookSpec]) {
     for dispatch in dispatches {
         let specs = specs.to_vec();
@@ -448,6 +459,13 @@ fn run_hooks(dispatches: Vec<crate::hooks::Dispatch>, specs: &[artm_config::sche
 /// follows a delta replaces the baseline that delta advanced, which is what the
 /// client's mirror does with them.
 fn dispatch(daemon: &mut Daemon, handles: &mut HashMap<ClientId, Handle>, out: Vec<Out>) {
+    // **Here rather than beside `run_hooks`, because every path reaches here.**
+    // `run_hooks` is called after `Incoming::Request` only, which is right for
+    // hooks -- every point they attach to is a thing a client asked for. A run
+    // reaching `AwaitingInput` is not: it comes from pty output or a harness
+    // report, neither of which is a request, and a notification queued on those
+    // paths would have sat in the queue until the user happened to press a key.
+    run_notifications(daemon.take_notifications());
     let mut gone = Vec::new();
     for o in out {
         let Some(handle) = handles.get(&o.to) else { continue };

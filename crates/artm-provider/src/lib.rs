@@ -67,12 +67,14 @@ pub mod cost;
 pub mod decision;
 pub mod interpret;
 pub mod model;
+pub mod openai;
 pub mod probe;
 pub mod provider;
 pub mod replay;
 pub mod retry;
 pub mod sse;
 pub mod transcript;
+pub mod vendor;
 
 pub use anthropic::{AnthropicConfig, AnthropicProvider, Credential};
 pub use conv::{Conversation, Message, OutputBrief, Role, SystemPrompt, ToolSet};
@@ -82,9 +84,11 @@ pub use decision::{
 };
 pub use interpret::{CallFacts, CommandPolicy, interpret};
 pub use model::{Effort, Model, Price, Pricing};
+pub use openai::{OpenAiConfig, OpenAiProvider};
 pub use probe::{ProbeOutcome, classify as classify_probe, probe_body};
 pub use provider::{Provider, TurnFuture, TurnPrompt};
 pub use replay::{Recording, ReplayProvider};
 pub use retry::{Attempt, RetryPolicy, WireFailure};
 pub use sse::{Assembler, MessagesResponse, SseDecoder, SseEvent};
 pub use transcript::{Header, Restored, TRANSCRIPT_VERSION, TranscriptError, Writer};
+pub use vendor::{VENDORS, Vendor, Wire};

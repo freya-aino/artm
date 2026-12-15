@@ -38,17 +38,20 @@ pub(crate) enum Scene {
     /// The agent with no credential: the vendor list, which is what the
     /// interface shows instead of refusing to open.
     AgentSetup,
+    /// A credential being typed at the masked prompt.
+    AgentKey,
 }
 
 impl Scene {
     /// Every scene, for `--all` and for the test that draws all of them.
-    pub(crate) const ALL: [Self; 6] = [
+    pub(crate) const ALL: [Self; 7] = [
         Self::Specimen,
         Self::AgentWorking,
         Self::AgentAsking,
         Self::AgentFailed,
         Self::AgentEmpty,
         Self::AgentSetup,
+        Self::AgentKey,
     ];
 
     /// The name a caller types.
@@ -61,6 +64,7 @@ impl Scene {
             Self::AgentFailed => "agent-failed",
             Self::AgentEmpty => "agent-empty",
             Self::AgentSetup => "agent-setup",
+            Self::AgentKey => "agent-key",
         }
     }
 
@@ -82,6 +86,7 @@ impl Scene {
             Self::AgentFailed => agent(size, Fixture::Failed),
             Self::AgentEmpty => agent(size, Fixture::Empty),
             Self::AgentSetup => agent(size, Fixture::Setup),
+            Self::AgentKey => agent(size, Fixture::Key),
         }
     }
 }
@@ -94,6 +99,7 @@ enum Fixture {
     Failed,
     Empty,
     Setup,
+    Key,
 }
 
 /// Drive the real [`Ui`] and take what it composed.
@@ -101,7 +107,7 @@ fn agent(size: Size, fixture: Fixture) -> Result<Screen, String> {
     let caps = TermCaps { unicode: true, truecolor: true, ..TermCaps::minimal() };
     // A fully configured agent for every scene but the setup one, which is
     // about what the interface does when it is *not* configured.
-    let facts = if matches!(fixture, Fixture::Setup) {
+    let facts = if matches!(fixture, Fixture::Setup | Fixture::Key) {
         Facts::default()
     } else {
         Facts {
@@ -128,6 +134,18 @@ fn agent(size: Size, fixture: Fixture) -> Result<Screen, String> {
         }
         Fixture::Setup => {
             ui.set_task("");
+        }
+        Fixture::Key => {
+            use artm_config::{Key, KeyCode};
+            ui.set_task("");
+            for c in "/key save".chars() {
+                ui.key(Key::plain(KeyCode::Char(c)));
+            }
+            ui.key(Key::plain(KeyCode::Enter));
+            // A plausible key length, typed. Nothing of it may be drawn.
+            for c in "sk-ant-api03-not-a-real-key".chars() {
+                ui.key(Key::plain(KeyCode::Char(c)));
+            }
         }
         Fixture::Working => {
             for entry in working_transcript() {

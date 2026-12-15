@@ -20,6 +20,7 @@ path = "src/main.rs"
 workspace = true
 
 [dependencies]
+artm-config.workspace = true
 artm-core.workspace = true
 artm-grid.workspace = true
 artm-term.workspace = true

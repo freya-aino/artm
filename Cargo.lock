@@ -103,6 +103,7 @@ name = "artm-paint"
 version = "0.1.3"
 dependencies = [
  "artm-agent",
+ "artm-config",
  "artm-core",
  "artm-grid",
  "artm-provider",

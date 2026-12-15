@@ -40,11 +40,13 @@ pub(crate) enum Scene {
     AgentSetup,
     /// A credential being typed at the masked prompt.
     AgentKey,
+    /// A run carried on from its transcript, as the chat shows it.
+    AgentResumed,
 }
 
 impl Scene {
     /// Every scene, for `--all` and for the test that draws all of them.
-    pub(crate) const ALL: [Self; 7] = [
+    pub(crate) const ALL: [Self; 8] = [
         Self::Specimen,
         Self::AgentWorking,
         Self::AgentAsking,
@@ -52,6 +54,7 @@ impl Scene {
         Self::AgentEmpty,
         Self::AgentSetup,
         Self::AgentKey,
+        Self::AgentResumed,
     ];
 
     /// The name a caller types.
@@ -65,6 +68,7 @@ impl Scene {
             Self::AgentEmpty => "agent-empty",
             Self::AgentSetup => "agent-setup",
             Self::AgentKey => "agent-key",
+            Self::AgentResumed => "agent-resumed",
         }
     }
 
@@ -87,6 +91,7 @@ impl Scene {
             Self::AgentEmpty => agent(size, Fixture::Empty),
             Self::AgentSetup => agent(size, Fixture::Setup),
             Self::AgentKey => agent(size, Fixture::Key),
+            Self::AgentResumed => agent(size, Fixture::Resumed),
         }
     }
 }
@@ -100,6 +105,7 @@ enum Fixture {
     Empty,
     Setup,
     Key,
+    Resumed,
 }
 
 /// Drive the real [`Ui`] and take what it composed.
@@ -134,6 +140,47 @@ fn agent(size: Size, fixture: Fixture) -> Result<Screen, String> {
         }
         Fixture::Setup => {
             ui.set_task("");
+        }
+        Fixture::Resumed => {
+            // Exactly what `--resume` puts on the screen: artm's own notes
+            // about the recovery, then the conversation replayed out of the
+            // transcript, then a run owing an answer to the call it was
+            // making when it died.
+            use artm_provider::conv::{Conversation, Message, SystemPrompt, ToolSet};
+            for note in [
+                "carried on from ~/.local/state/artm/runs/4242/conversation.jsonl - 5 message(s)",
+                "it was interrupted mid-turn; the call it was making is still outstanding and \
+                 your next message answers it",
+                "the shell is a new one: nothing the previous shell exported, changed directory \
+                 to, or left running has survived, and the agent has been told so",
+            ] {
+                ui.push(Entry::Note { text: note.to_owned() });
+            }
+            let mut c = Conversation::new(
+                SystemPrompt::harness(ToolSet::full(), artm_shell::Budget::default().into()),
+                "the artm-term suite is failing on main, find out why",
+            );
+            c.push_assistant(vec![
+                serde_json::json!({"type": "text",
+                    "text": "Looking at the failure first rather than the code."}),
+                serde_json::json!({"type": "tool_use", "id": "t1", "name": "bash",
+                    "input": {"command": "./scripts/test.sh artm-term"}}),
+            ]);
+            c.push(Message::tool_result(
+                "t1",
+                "test result: FAILED. 89 passed; 1 failed\n\nfailures:\n    \
+                 compositor::tests::a_single_edit_on_a_blank_row_terminates",
+                true,
+            ));
+            c.push_assistant(vec![serde_json::json!({
+                "type": "tool_use", "id": "t2", "name": "ask_user",
+                "input": {"question": "The fix touches `Compositor::diff`. Shall I change it?"}
+            })]);
+            for entry in artm_agent::chat::replay(&c) {
+                ui.push(entry);
+            }
+            ui.apply(artm_agent::driver::Update::State(TaskState::AwaitingInput));
+            ui.apply(artm_agent::driver::Update::Spent(18_600_000));
         }
         Fixture::Key => {
             use artm_config::{Key, KeyCode};

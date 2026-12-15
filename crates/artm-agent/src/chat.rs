@@ -93,6 +93,142 @@ impl Entry {
     }
 }
 
+/// A stored conversation, as transcript entries.
+///
+/// What a resumed agent shows you so that you can read what happened before
+/// reading what happens next. It is a **rendering of the record**, not a
+/// replay of the run: nothing here re-executes anything, and the outcomes
+/// shown are the ones the model was shown at the time.
+///
+/// The mapping is the inverse of the one the loop writes, and the only part
+/// that is not one-to-one is a command: a `tool_use` says what was run and the
+/// `tool_result` in the *next* message says how it went, so the two are paired
+/// here. A call whose result never arrived -- the process died between them --
+/// is rendered with its outcome missing and said so, because that is exactly
+/// the turn that was in flight.
+#[must_use]
+pub fn replay(conversation: &artm_provider::Conversation) -> Vec<Entry> {
+    use artm_provider::Role;
+
+    let messages = conversation.messages();
+    let mut out = Vec::new();
+    for (i, message) in messages.iter().enumerate() {
+        match message.role {
+            Role::User => {
+                // A user message is either something the person said or the
+                // results of the calls in the turn before it. The results are
+                // folded into those calls, so only the text is an entry.
+                for block in &message.content {
+                    if block.get("type").and_then(serde_json::Value::as_str) == Some("text")
+                        && let Some(text) = block.get("text").and_then(serde_json::Value::as_str)
+                        && !text.trim().is_empty()
+                    {
+                        out.push(Entry::You { text: text.to_owned() });
+                    }
+                }
+            }
+            Role::Assistant => {
+                let results = messages.get(i + 1).filter(|m| m.role == Role::User);
+                for block in &message.content {
+                    match block.get("type").and_then(serde_json::Value::as_str) {
+                        Some("text") => {
+                            if let Some(text) =
+                                block.get("text").and_then(serde_json::Value::as_str)
+                                && !text.trim().is_empty()
+                            {
+                                out.push(Entry::Said { text: text.to_owned() });
+                            }
+                        }
+                        Some("tool_use") => {
+                            if let Some(entry) = tool_entry(block, results) {
+                                out.push(entry);
+                            }
+                        }
+                        // `thinking` and anything else: not shown. A thinking
+                        // block is the model's working, it is not addressed to
+                        // the person, and artm has never drawn one.
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// One `tool_use` block, with the result that answered it if there was one.
+fn tool_entry(
+    block: &serde_json::Value,
+    results: Option<&artm_provider::Message>,
+) -> Option<Entry> {
+    use serde_json::Value;
+    let name = block.get("name").and_then(Value::as_str)?;
+    let id = block.get("id").and_then(Value::as_str).unwrap_or_default();
+    let input = block.get("input");
+    match name {
+        "ask_user" => Some(Entry::Asked {
+            question: input
+                .and_then(|i| i.get("question"))
+                .and_then(Value::as_str)
+                .unwrap_or("(the question was not recorded)")
+                .to_owned(),
+        }),
+        "finish" => Some(Entry::Done {
+            summary: input
+                .and_then(|i| i.get("summary"))
+                .and_then(Value::as_str)
+                .unwrap_or("(the summary was not recorded)")
+                .to_owned(),
+        }),
+        "bash" => {
+            let command = input
+                .and_then(|i| i.get("command"))
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            let found = results.and_then(|m| result_for(m, id));
+            match found {
+                Some((outcome, failed)) => Some(Entry::Ran { command, outcome, failed }),
+                // The call is in the record and its result is not: this is the
+                // turn that was in flight when the process died. Saying so is
+                // the point -- an empty outcome would read as a command that
+                // printed nothing.
+                None => Some(Entry::Ran {
+                    command,
+                    outcome: "(interrupted: this command's result was never recorded)".to_owned(),
+                    failed: false,
+                }),
+            }
+        }
+        // A tool this build does not know. Named rather than dropped: a
+        // transcript written by a newer artm must not come back looking like a
+        // conversation with holes in it.
+        other => Some(Entry::Note { text: format!("a {other} call, which this build cannot show") }),
+    }
+}
+
+/// The `tool_result` in `message` answering `id`, as text and whether it failed.
+fn result_for(message: &artm_provider::Message, id: &str) -> Option<(String, bool)> {
+    use serde_json::Value;
+    message.content.iter().find_map(|b| {
+        if b.get("type").and_then(Value::as_str) != Some("tool_result")
+            || b.get("tool_use_id").and_then(Value::as_str) != Some(id)
+        {
+            return None;
+        }
+        let text = match b.get("content") {
+            Some(Value::String(s)) => s.clone(),
+            Some(Value::Array(items)) => items
+                .iter()
+                .filter_map(|c| c.get("text").and_then(Value::as_str))
+                .collect::<Vec<_>>()
+                .join("\n"),
+            other => other.map(ToString::to_string).unwrap_or_default(),
+        };
+        Some((text, b.get("is_error").and_then(Value::as_bool).unwrap_or(false)))
+    })
+}
+
 /// How many lines of a command's output are kept at each end.
 ///
 /// Head and tail rather than head alone, and weighted to the tail: what went
@@ -366,6 +502,127 @@ mod tests {
             .iter()
             .map(StyledLine::text)
             .collect()
+    }
+
+    // ---- replaying a stored conversation ----
+
+    fn conv() -> artm_provider::Conversation {
+        use artm_provider::conv::{SystemPrompt, ToolSet};
+        artm_provider::Conversation::new(
+            SystemPrompt::harness(ToolSet::full(), artm_shell::Budget::default().into()),
+            "fix the build",
+        )
+    }
+
+    /// The whole mapping, in the order a run writes it. A resumed agent shows
+    /// this so that you can read what happened before reading what happens
+    /// next.
+    #[test]
+    fn a_stored_conversation_comes_back_as_the_entries_that_made_it() {
+        let mut c = conv();
+        c.push_assistant(vec![
+            serde_json::json!({"type": "text", "text": "Running the tests."}),
+            serde_json::json!({"type": "tool_use", "id": "t1", "name": "bash",
+                               "input": {"command": "cargo test"}}),
+        ]);
+        c.push(artm_provider::Message::tool_result("t1", "ok. 1355 passed", false));
+        c.push_assistant(vec![serde_json::json!({
+            "type": "tool_use", "id": "t2", "name": "ask_user",
+            "input": {"question": "May I commit?"}
+        })]);
+
+        let entries = replay(&c);
+        assert_eq!(entries.len(), 4, "{entries:#?}");
+        assert!(matches!(&entries[0], Entry::You { text } if text == "fix the build"));
+        assert!(matches!(&entries[1], Entry::Said { text } if text == "Running the tests."));
+        match &entries[2] {
+            Entry::Ran { command, outcome, failed } => {
+                assert_eq!(command, "cargo test");
+                // The pairing: the call says what ran, the result in the NEXT
+                // message says how it went.
+                assert_eq!(outcome, "ok. 1355 passed");
+                assert!(!failed);
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(matches!(&entries[3], Entry::Asked { question } if question == "May I commit?"));
+    }
+
+    /// A failed command keeps saying so: `is_error` is what the model was
+    /// shown, and the replay must not quietly turn it into a success.
+    #[test]
+    fn a_failed_command_comes_back_failed() {
+        let mut c = conv();
+        c.push_assistant(vec![serde_json::json!({
+            "type": "tool_use", "id": "t1", "name": "bash", "input": {"command": "false"}
+        })]);
+        c.push(artm_provider::Message::tool_result("t1", "[exit 1]", true));
+        let entries = replay(&c);
+        assert!(matches!(entries.last(), Some(Entry::Ran { failed: true, .. })), "{entries:#?}");
+    }
+
+    /// The turn that was in flight: a call with no result. An empty outcome
+    /// would read as a command that printed nothing, so it says what it is.
+    #[test]
+    fn a_call_whose_result_never_arrived_says_it_was_interrupted() {
+        let mut c = conv();
+        c.push_assistant(vec![serde_json::json!({
+            "type": "tool_use", "id": "t1", "name": "bash",
+            "input": {"command": "cargo build"}
+        })]);
+        let entries = replay(&c);
+        match entries.last().expect("an entry") {
+            Entry::Ran { command, outcome, .. } => {
+                assert_eq!(command, "cargo build");
+                assert!(outcome.contains("interrupted"), "{outcome}");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// Thinking is the model's working and is not addressed to the person.
+    /// artm has never drawn one and a replay must not start.
+    #[test]
+    fn a_thinking_block_is_not_replayed() {
+        let mut c = conv();
+        c.push_assistant(vec![
+            serde_json::json!({"type": "thinking", "thinking": "a plan", "signature": "s"}),
+            serde_json::json!({"type": "text", "text": "Here goes."}),
+        ]);
+        let entries = replay(&c);
+        assert_eq!(entries.len(), 2, "{entries:#?}");
+        assert!(!format!("{entries:?}").contains("a plan"));
+    }
+
+    /// A transcript written by a newer artm must not come back looking like a
+    /// conversation with holes in it.
+    #[test]
+    fn a_tool_this_build_does_not_know_is_named_rather_than_dropped() {
+        let mut c = conv();
+        c.push_assistant(vec![serde_json::json!({
+            "type": "tool_use", "id": "t1", "name": "web_search", "input": {"q": "x"}
+        })]);
+        let entries = replay(&c);
+        assert!(
+            matches!(entries.last(), Some(Entry::Note { text }) if text.contains("web_search")),
+            "{entries:#?}"
+        );
+    }
+
+    /// Tool results are folded into the calls they answered, so they do not
+    /// also appear as something the person said.
+    #[test]
+    fn a_tool_result_is_not_replayed_as_a_message_from_the_person() {
+        let mut c = conv();
+        c.push_assistant(vec![serde_json::json!({
+            "type": "tool_use", "id": "t1", "name": "bash", "input": {"command": "ls"}
+        })]);
+        c.push(artm_provider::Message::tool_result("t1", "a b c", false));
+        let entries = replay(&c);
+        let from_the_person =
+            entries.iter().filter(|e| matches!(e, Entry::You { .. })).count();
+        assert_eq!(from_the_person, 1, "only the task, not the result: {entries:#?}");
+        assert!(matches!(entries.last(), Some(Entry::Ran { .. })), "{entries:#?}");
     }
 
     /// The rule a reader in a hurry depends on: who said it is the first thing

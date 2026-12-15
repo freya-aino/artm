@@ -1048,16 +1048,37 @@ bounds nothing. Named in
 
 ### ADR-0040 — a run is recoverable, and the transcript is what makes it so
 
-**Status: accepted. The writing half is implemented; the recovering half is
-not.** A real `artm-agent` run creates `conversation.jsonl` in its run
-directory before the first turn and appends every message as the turn happens
-— `artm_run::state::Run` holds the transcript, so there is no code path that
-grows the conversation and leaves the file behind. What no code does yet is
-read one back into a live run: that is the daemon's eager spawn, which is
-blocked on separating `spawn_harness`'s spawning half from its reporting half,
-and the `run.retain` sweep, whose predicate exists and has no caller. So the
-file is evidence today and recovery tomorrow, and the honesty rule below is
-what keeps the difference visible.
+**Status: accepted. Both halves are implemented for a standalone agent; the
+daemon's eager spawn is not.** A run creates `conversation.jsonl` in its run
+directory before the first turn and appends every message as it happens —
+`artm_run::state::Run` holds the transcript, so there is no code path that
+grows the conversation and leaves the file behind. `artm-agent --resume` reads
+one back into a live run, and `--list-resumable` says what there is.
+
+**Walking the path turned up two things that were wrong rather than missing**,
+which is the argument for walking it:
+
+1. **A run killed mid-turn could not be read at all** — the one case recovery
+   exists for. `artm_provider::transcript::read` validated through
+   `Conversation::restore`, and validation is a *sendability* check: this model
+   generation rejects a conversation ending on an assistant message as a
+   prefill. But a suspended run legitimately holds that shape, and a process
+   killed between the model answering and its tool results being appended
+   leaves exactly it. `restore` was therefore stricter than the type's own
+   invariant. It now reads through `restore_suspended`, which permits the shape
+   and reports the unanswered `tool_use` ids — so a question asked a moment
+   before the crash survives, and the person's next message answers it rather
+   than arriving as a reply to nothing.
+2. **The transcript does not say which tree the commands ran in.** It records
+   the conversation, the model and the system prompt — everything the *model*
+   needs — and nothing about the machine. A conversation about one worktree
+   replayed against another is worse than refusing to resume, so a run now
+   writes `run.json` beside its transcript, and resuming without it is refused
+   rather than guessed at.
+
+What remains is the daemon's half: eager spawn, blocked on separating
+`spawn_harness`'s spawning half from its reporting half, and the `run.retain`
+sweep, whose predicate exists and has no caller.
 
 **Decision.** An agent survives the daemon that spawned it and the machine it
 ran on. Its conversation is **appended to a file in the run directory as it
@@ -1155,6 +1176,18 @@ the run directory — the ephemeral root took that by design. A recovered agent
 has its conversation and a *new* shell. That is a real discontinuity and the
 transcript should say where it happened, because an agent that believes it is
 still in `/tmp/build` is worse than one that knows it was restarted.
+
+**Where that sentence ended up, which is not where it was expected to.** It
+cannot be a message: a restored conversation ends on a user message and roles
+must alternate, so there is nowhere to append one, and it cannot be merged into
+the last message either because `Conversation` is append-only by construction
+and that property is load-bearing elsewhere. So it goes in the **system
+prompt's volatile half**, which is where per-run facts already live and which
+the model reads on the very next turn. The honest limit, recorded at
+`artm_run::resume` rather than left to be discovered: `RunTranscript::resume`
+appends and writes no second header, so the *file's* header keeps the original
+volatile text and a later reader of the file alone would not see the restart.
+The live run has it and the chat shows it.
 
 ### ADR-0041 — a view is the client's; a window of history rides `Snapshot`
 
@@ -1895,11 +1928,14 @@ span the workspace:
   dead vocabulary with good tests and the honest action is to delete it rather
   than to keep it on the strength of an ADR. A test suite is not a consumer.
 
-  Two smaller things in the same shape, now that the transcript has a writer:
-  `artm_run::transcript::read` has no caller (nothing resumes from a
-  transcript) and `is_sweepable` has no caller (nothing sweeps). Both are
-  halves of modules that are otherwise used, which is a weaker version of this
-  problem rather than a new one.
+  One smaller thing in the same shape: `is_sweepable` still has no caller,
+  because nothing sweeps. `artm_run::transcript::read` **has one** now —
+  `artm_run::resume`, behind `artm-agent --resume` — which is what closed the
+  recovering half of [ADR-0040](#adr-0040--a-run-is-recoverable-and-the-transcript-is-what-makes-it-so)
+  for a standalone agent, and which found two bugs in the written-but-unwalked
+  path on the way. That is the argument for this entry restated as evidence: a
+  module with good tests and no consumer is not merely unused, it is
+  *unchecked against the thing it was written for*.
 
 - **The isolation stack is one layer built and two specified.** Layered
   enforcement, the ephemeral root and the run's cgroup were written in one pass

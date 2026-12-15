@@ -72,6 +72,16 @@ struct Cli {
     /// Where to write logs. Never the terminal: the chat is on it.
     #[arg(long)]
     log: Option<PathBuf>,
+    /// Carry on a run that was interrupted, by its run directory's name.
+    ///
+    /// With no value, the most recently written transcript on this machine.
+    /// The conversation comes back; the shell does not, and the agent is told
+    /// so -- see ADR-0040.
+    #[arg(long, num_args = 0..=1, default_missing_value = "")]
+    resume: Option<String>,
+    /// List the runs `--resume` could carry on, newest first, and exit.
+    #[arg(long)]
+    list_resumable: bool,
 }
 
 fn main() -> std::process::ExitCode {
@@ -90,7 +100,30 @@ fn main() -> std::process::ExitCode {
 }
 
 fn run(cli: Cli) -> Result<()> {
-    // First, and not as an afterthought: this program's interface is a chat, so
+    // Answered before the terminal check, because a listing is not the chat.
+    // This is the one thing here somebody will pipe into `grep`, and refusing
+    // it for want of a tty would be refusing it for a reason that does not
+    // apply to it.
+    if cli.list_resumable {
+        let paths = artm_config::Paths::from_env();
+        let mut out = String::new();
+        for dir in artm_run::resumable(&paths.runs_dir()) {
+            let name = dir.file_name().map_or_else(String::new, |n| n.to_string_lossy().into());
+            let facts = artm_run::RunFacts::read(&dir).ok().flatten();
+            let where_it_was = facts.map_or_else(
+                || "no run.json: this one cannot be resumed".to_owned(),
+                |f| format!("{} on {}", f.worktree.display(), f.branch),
+            );
+            out.push_str(&format!("{name}\t{where_it_was}\n"));
+        }
+        if out.is_empty() {
+            out.push_str("no run on this machine has a transcript to carry on\n");
+        }
+        let _ = rustix::io::write(rustix::stdio::stdout(), out.as_bytes());
+        return Ok(());
+    }
+
+    // Not an afterthought: this program's interface is a chat, so
     // a terminal is not optional. Said here rather than discovered three
     // syscalls later as "inappropriate ioctl for device", which is true and
     // useless.
@@ -162,12 +195,81 @@ fn run(cli: Cli) -> Result<()> {
     // One process is one agent, so the pid is the run — there is no table to
     // mint from here, and a `${run_id}` a hook prints is the pid a user can
     // find in `ps`.
+    // Which run this process is. A resumed run adopts the directory it is
+    // carrying on -- that is where its transcript is, and appending to it is
+    // what makes the resumed conversation recoverable in turn.
+    let resuming = match &cli.resume {
+        None => None,
+        Some(name) if name.is_empty() => {
+            artm_run::resumable(&loaded.paths.runs_dir()).into_iter().next().ok_or_else(|| {
+                Error::NotFound(
+                    "no run on this machine has a transcript to carry on. \
+                     `artm-agent --list-resumable` says what there is."
+                        .to_owned(),
+                )
+            })?
+            .into()
+        }
+        Some(name) => {
+            let dir = loaded.paths.run_dir(name);
+            if !artm_run::transcript_path(&dir).exists() {
+                return Err(Error::NotFound(format!(
+                    "{} has no transcript to carry on. \
+                     `artm-agent --list-resumable` says what there is.",
+                    dir.display()
+                )));
+            }
+            Some(dir)
+        }
+    };
+
     let run_id: artm_core::RunId = artm_core::Key::from_parts(std::process::id(), 1);
-    let run_dir = loaded.paths.run_dir(&format!("{}", std::process::id()));
+    // A resumed run keeps the directory it is carrying on, because that is
+    // where its transcript is and appending to it is what keeps the resumed
+    // conversation recoverable in turn. A fresh one is named by this pid.
+    let run_dir = resuming
+        .clone()
+        .unwrap_or_else(|| loaded.paths.run_dir(&format!("{}", std::process::id())));
 
     let here = cli.cwd.clone().unwrap_or(std::env::current_dir().map_err(Error::Io)?);
     let mut notes = Vec::new();
-    let (worktree, branch) = if cli.no_worktree && cli.branch.is_none() {
+
+    // A resumed run's worktree is the one it had, read from the facts beside
+    // its transcript. Not the one the flags would choose: a conversation about
+    // one tree replayed against another is worse than refusing to resume, and
+    // the default branch is derived from a pid that is no longer this one.
+    let prior = match &resuming {
+        Some(dir) => Some(artm_run::RunFacts::read(dir)?.ok_or_else(|| {
+            Error::Config(format!(
+                "{} has a transcript and no {}, so artm does not know which tree its commands \
+                 ran in. The transcript is intact and can be read; it cannot be carried on.",
+                dir.display(),
+                artm_run::FACTS_FILE
+            ))
+        })?),
+        None => None,
+    };
+
+    let (worktree, branch) = if let Some(prior) = &prior {
+        notes.push(format!(
+            "carrying on the run in {}{}",
+            prior.worktree.display(),
+            if prior.branch.is_empty() {
+                String::new()
+            } else {
+                format!(" on {}", prior.branch)
+            }
+        ));
+        if !prior.worktree.exists() {
+            return Err(Error::NotFound(format!(
+                "{} is gone, so there is nothing to carry on in. The conversation is still in \
+                 {}.",
+                prior.worktree.display(),
+                artm_run::transcript_path(&run_dir).display()
+            )));
+        }
+        (prior.worktree.clone(), prior.branch.clone())
+    } else if cli.no_worktree && cli.branch.is_none() {
         notes.push(format!("working in {} — no worktree of its own", here.display()));
         // No branch name is reported rather than guessed: this agent did not
         // choose one, and `${branch}` in a hook's argv must not quietly become
@@ -255,6 +357,22 @@ fn run(cli: Cli) -> Result<()> {
         notes.push(format!("{ran} run.pre_start hook(s) ran"));
     }
 
+    // Written beside the transcript, so a later process can tell which tree
+    // this run's commands were in. Written for a resumed run too: the facts
+    // are the same ones, and rewriting them is how a run directory stays
+    // self-describing if the file was ever lost.
+    //
+    // A failure here costs recoverability and not the run, which is the same
+    // trade the transcript makes: it is said in the chat and the agent carries
+    // on.
+    if let Err(e) =
+        artm_run::RunFacts::new(worktree.clone(), branch.clone(), worktree != here).write(&run_dir)
+    {
+        notes.push(format!(
+            "this run's worktree is not written down, so it cannot be carried on later: {e}"
+        ));
+    }
+
     let reporter = Reporter::from_env(&loaded.paths.runtime, &cli.socket);
     if reporter.is_inside_artm() {
         notes.push("inside artm: this agent will report what it is doing".to_owned());
@@ -263,11 +381,64 @@ fn run(cli: Cli) -> Result<()> {
     let task = cli.task.join(" ");
     let task = (!task.trim().is_empty()).then_some(task);
 
+    // Read the run back, if this is a resume. Here rather than in `start`
+    // because it is fallible and everything fallible belongs on this side of
+    // the line: a transcript that cannot be read should say so on an ordinary
+    // terminal, not inside an alternate screen.
+    let resumed = match &resuming {
+        None => None,
+        Some(dir) => {
+            if task.is_some() {
+                return Err(Error::Unsupported(
+                    "--resume carries on a conversation that already has an objective, so a \
+                     task on the command line would be a second one. Resume, then say what \
+                     to do next in the chat."
+                        .to_owned(),
+                ));
+            }
+            let r = artm_run::resume(dir, run_id, settings.clone(), std::time::Instant::now())?
+                .ok_or_else(|| {
+                    Error::NotFound(format!("{} has no transcript to carry on", dir.display()))
+                })?;
+            notes.push(format!(
+                "carried on from {} - {} message(s){}",
+                artm_run::transcript_path(dir).display(),
+                r.messages,
+                if r.dropped_partial_tail {
+                    ", and the turn that was in flight was lost to a partial write"
+                } else {
+                    ""
+                }
+            ));
+            if r.owes_an_answer {
+                notes.push(
+                    "it was interrupted mid-turn; the call it was making is still outstanding \
+                     and your next message answers it"
+                        .to_owned(),
+                );
+            }
+            notes.push(
+                "the shell is a new one: nothing the previous shell exported, changed \
+                 directory to, or left running has survived, and the agent has been told so"
+                    .to_owned(),
+            );
+            Some(r)
+        }
+    };
+    // What the person reads before they read what happens next.
+    let restored: Vec<Entry> =
+        resumed.as_ref().map(|r| artm_agent::chat::replay(r.run.conversation())).unwrap_or_default();
+    let resumed_model = resumed.as_ref().map(|r| r.model);
+
     // Everything the status row and the setup view draw, assembled once from
     // the facts gathered above. Built here rather than inside the interface
     // because this is the only place that has all of them.
     let facts = artm_agent::Facts {
-        model: resolved.model,
+        // A resumed run shows the model its conversation was written against,
+        // because that is what priced the turns already in it. Which model the
+        // *next* turn asks is still the configuration's, and `/model` changes
+        // it.
+        model: resumed_model.unwrap_or(resolved.model),
         vendor: resolved.vendor,
         endpoint: resolved.base_url.clone(),
         credential: credential_fact,
@@ -302,8 +473,10 @@ fn run(cli: Cli) -> Result<()> {
                 caps,
                 notes,
                 task,
+                restored,
                 facts,
                 Assembly {
+                    resumed,
                     settings,
                     provider: loaded.config.provider.clone(),
                     credential,
@@ -452,6 +625,13 @@ struct Assembly {
     run_id: artm_core::RunId,
     /// This run's directory, which is where its transcript goes (ADR-0040).
     run_dir: PathBuf,
+    /// A run read back off disk, taken when the agent starts.
+    ///
+    /// An `Option` that is `take`n for the same reason `ctl` is: there is one
+    /// of it and one agent per process. A resumed run already holds its
+    /// conversation and an open transcript, so `start` uses it instead of
+    /// building either.
+    resumed: Option<artm_run::Resumed>,
     size: Size,
 }
 
@@ -470,6 +650,7 @@ async fn chat<B: artm_term::RenderBackend>(
     caps: artm_term::TermCaps,
     notes: Vec<String>,
     task: Option<String>,
+    restored: Vec<Entry>,
     facts: artm_agent::Facts,
     mut assembly: Assembly,
     reporter: Reporter,
@@ -494,7 +675,27 @@ async fn chat<B: artm_term::RenderBackend>(
 
     // A run needs an objective, so the loop starts when there is one: either
     // the command line gave it or the first message typed is it.
-    if let Some(task) = task {
+    let resuming = !restored.is_empty() || assembly.resumed.is_some();
+    for entry in restored {
+        ui.push(entry);
+    }
+
+    if resuming {
+        // A resumed run already has an objective, so it does not wait to be
+        // given one. Whether it then takes a turn or blocks is the run's own
+        // business: `Run::resumed` is `AwaitingInput` when it owes an answer
+        // to a call interrupted mid-flight, and ready otherwise.
+        if can_take_a_turn {
+            agent = Some(start(&mut assembly, &reporter, "")?);
+            ever_started = true;
+        } else {
+            ui.push(Entry::Note {
+                text: "this conversation is back and there is no credential, so no turn has \
+                       been taken. `/key` accepts one."
+                    .to_owned(),
+            });
+        }
+    } else if let Some(task) = task {
         ui.set_task(task.clone());
         ui.push(Entry::You { text: task.clone() });
         if can_take_a_turn {
@@ -687,6 +888,7 @@ fn start(assembly: &mut Assembly, reporter: &Reporter, task: &str) -> Result<Age
     let spec = assembly.spec.clone();
     let run_id = assembly.run_id;
     let run_dir = assembly.run_dir.clone();
+    let resumed = assembly.resumed.take();
     let size = assembly.size;
 
     tokio::task::spawn_local(async move {
@@ -713,7 +915,14 @@ fn start(assembly: &mut Assembly, reporter: &Reporter, task: &str) -> Result<Age
             // cannot disagree about what a configuration means.
             let provider =
                 artm_run::settings::build_provider(&provider_config, credential, run_id.raw())?;
-            let mut run = artm_agent::driver::run_for(run_id, settings, &task, shape);
+            // A resumed run arrives with its conversation and its transcript
+            // already open, so neither is built here. `run_for` is for a run
+            // that is starting; this one is carrying on.
+            let resuming = resumed.is_some();
+            let mut run = match resumed {
+                Some(r) => r.run,
+                None => artm_agent::driver::run_for(run_id, settings, &task, shape),
+            };
 
             // ADR-0040: the conversation is written down as it grows, in the
             // run directory, and the run appends to it on every push. The
@@ -724,8 +933,18 @@ fn start(assembly: &mut Assembly, reporter: &Reporter, task: &str) -> Result<Age
             // run would work; what it would lose is the ability to come back
             // after a restart, and that is a sentence in the chat rather than a
             // reason to refuse a task the person just typed.
-            match artm_run::RunTranscript::begin(&run_dir, provider.model(), run.conversation()) {
-                Ok(transcript) => run.attach_transcript(transcript),
+            //
+            // Only for a fresh run: a resumed one already has its transcript
+            // open for append, and `begin` would refuse an existing file
+            // anyway -- `create_new` is what stops two runs sharing one.
+            match if resuming {
+                Ok(None)
+            } else {
+                artm_run::RunTranscript::begin(&run_dir, provider.model(), run.conversation())
+                    .map(Some)
+            } {
+                Ok(None) => {}
+                Ok(Some(transcript)) => run.attach_transcript(transcript),
                 Err(e) => {
                     let _ = updates.send(Update::Entry(Entry::Note {
                         text: format!(

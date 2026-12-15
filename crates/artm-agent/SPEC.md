@@ -197,6 +197,40 @@ Requirements on the set, which matter more than the set:
   no modes; `<C-c>` interrupts, `<C-d>` on an empty composer quits, and both
   say so on the status row rather than being discovered.
 
+### Carrying on an interrupted run
+
+`--resume [<run>]` reads a run back off disk; `--list-resumable` says what
+there is, newest first. The conversation comes back, the shell does not, and
+the rules are about being exact on that difference.
+
+- **It never comes back as `Working`.** ADR-0040's honesty rule, and the whole
+  difficulty of the recovering half: nothing is working on it yet. Which state
+  it *does* come back as is read off the conversation's shape, because the
+  shape is what says where the process died — `AwaitingInput` when it owes an
+  answer to a call interrupted mid-flight, and `Starting` when the transcript
+  ends between turns and everything the model needs is already there.
+- **A question asked a moment before the crash survives.** The transcript's
+  trailing assistant turn is kept and its `tool_use` ids come back with the
+  run, so the person's next message becomes the tool results. The alternative
+  — dropping that turn, which is safe because a prefix is not an edit — would
+  have the person answer a question no longer in the conversation and the
+  model read a reply to nothing.
+- **The worktree is read from `run.json`, never from the flags.** A
+  conversation about one tree replayed against another is worse than refusing
+  to resume, and the default branch is derived from a pid that is no longer
+  this process's. A transcript with no facts beside it is refused with the
+  reason, and says that the transcript itself is intact.
+- **A task on the command line with `--resume` is refused.** The conversation
+  already has an objective; a second one is ambiguous rather than additive.
+- **The transcript is appended to, not begun.** A second header would make the
+  file two transcripts in one and `read` takes the first.
+- **What the person sees is the conversation replayed**, rendered by
+  `chat::replay`: artm's own notes about the recovery, then the entries that
+  made the run. It is a rendering of the record and not a replay of the run —
+  nothing re-executes, and a command whose result never arrived says it was
+  interrupted rather than showing an empty outcome, because an empty outcome
+  reads as a command that printed nothing.
+
 ### Taking a credential, which is the one secret this program holds
 
 The interface opens without a key and lists the vendors; `/key` is how one gets

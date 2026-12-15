@@ -80,6 +80,8 @@
 //! it.
 
 pub mod credential;
+pub mod facts;
+pub mod resume;
 #[cfg(feature = "tokio")]
 pub mod driver;
 pub mod floor;
@@ -103,5 +105,7 @@ pub use lifecycle::{
 pub use limits::{LimitStop, Limits, Spent};
 pub use settings::{LeasePolicy, RunSettings, TurnPolicy};
 pub use state::{Run, ToolResult};
+pub use facts::{FACTS_FILE, RunFacts, resumable};
+pub use resume::{Resumed, resume};
 pub use transcript::{RunTranscript, TRANSCRIPT_FILE, is_sweepable, transcript_path};
 pub use turn::{DispatchFuture, Shape, ShellSide, Step, TurnReport, drive, render_outcome, step};

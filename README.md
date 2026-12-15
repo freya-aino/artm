@@ -15,7 +15,7 @@ called `ask_user`; when it says a command failed, it is because artm read the
 exit status out of band. There is no screen-scraping and no heuristic anywhere
 in the tree.
 
-Linux, Rust, 17 crates, 2,190 tests.
+Linux, Rust, 17 crates, 2,216 tests.
 
 > **Status: it runs, you can attach to it, and it has never called a model.**
 > `artmd` serves clients, owns PTYs and streams frames; `artm` talks to it; and
@@ -307,6 +307,12 @@ locking anywhere in `artmd`, and every crate below it owns its state behind
    the chat beside the list of vendors artm can reach
    ([ADR-0045](SPEC.md#adr-0045--artm-agent-opens-before-it-can-fail)).
    Everything past the request is untried.
+
+   **A run can be carried on now.** `artm-agent --resume` reads a transcript
+   back into a live run and `--list-resumable` says what there is, which closes
+   the recovering half of
+   [ADR-0040](SPEC.md#adr-0040--a-run-is-recoverable-and-the-transcript-is-what-makes-it-so)
+   for a standalone agent. The daemon's eager spawn is still unbuilt.
 2. **`artm attach` has no `SIGWINCH`.** What stood here — "serves twelve chords"
    — stopped being true on 2026-12-13: the loop has an arm for 159 of the
    keymap's 160 chords, nine of them refusals that name what is missing, and the

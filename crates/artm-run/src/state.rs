@@ -154,6 +154,48 @@ impl Run {
         }
     }
 
+    /// A run recovered from a transcript.
+    ///
+    /// **It does not come back as `Working`**, which is
+    /// [ADR-0040](../../../SPEC.md)'s honesty rule and the whole difficulty of
+    /// the recovering half: nothing is working on it yet.
+    ///
+    /// Which state it *does* come back as is read off the conversation's
+    /// shape, because the shape is what says where the process died:
+    ///
+    /// - **It owes an answer** — the transcript ends on an assistant turn
+    ///   whose `tool_use` nothing answered, so the process died *mid-turn*.
+    ///   The run is `AwaitingInput`, and the person's next message becomes the
+    ///   tool results. This is what keeps a question asked a moment before the
+    ///   crash from being discarded.
+    /// - **It is ready to send** — the transcript ends on a user message, so
+    ///   the process died *between* turns with everything the model needs. The
+    ///   run is `Starting`: artm started it and no turn has happened yet, which
+    ///   is exactly what was observed and is not a claim that one is in flight.
+    ///
+    /// The discontinuity — a new shell, an environment the old one's commands
+    /// are not in — is **not** a message. It cannot be: a restored
+    /// conversation ends on a user message and roles must alternate, so there
+    /// is nowhere to put one. It goes in the system prompt's volatile half,
+    /// which the caller rebuilds before restoring; see [`crate::resume`].
+    #[must_use]
+    pub fn resumed(
+        id: RunId,
+        settings: RunSettings,
+        conversation: Conversation,
+        pending: Vec<String>,
+        now: Instant,
+    ) -> Self {
+        let owes_an_answer = !pending.is_empty();
+        let mut run = Self::new(id, settings, conversation, now);
+        run.pending = pending;
+        run.description = "recovered from its transcript".to_owned();
+        if owes_an_answer {
+            run.enter(TaskState::AwaitingInput);
+        }
+        run
+    }
+
     /// Write this run's conversation to `transcript` from here on.
     ///
     /// `transcript` must already hold every message this run holds: that is
@@ -672,6 +714,70 @@ mod tests {
         let convo =
             Conversation::new(SystemPrompt::harness(ToolSet::full(), brief), "fix the build");
         Run::new(<RunId as artm_core::Key>::from_parts(0, 1), settings, convo, Instant::now())
+    }
+
+    /// ADR-0040's honesty rule, which is the whole difficulty of recovery: a
+    /// re-spawned agent must **not** come back as `Working`, because nothing
+    /// is working on it yet.
+    #[test]
+    fn a_resumed_run_never_comes_back_working() {
+        let conversation = Conversation::new(
+            SystemPrompt::harness(ToolSet::full(), Budget::default().into()),
+            "fix the build",
+        );
+        // Ready to send: it died between turns.
+        let ready = Run::resumed(
+            <RunId as artm_core::Key>::from_parts(0, 1),
+            RunSettings::default(),
+            conversation.clone(),
+            Vec::new(),
+            Instant::now(),
+        );
+        assert_eq!(ready.state(), TaskState::Starting, "artm started it; no turn has happened");
+        assert_ne!(ready.state(), TaskState::Working);
+        assert_eq!(ready.turns(), 0);
+
+        // Owes an answer: it died mid-turn.
+        let owing = Run::resumed(
+            <RunId as artm_core::Key>::from_parts(0, 1),
+            RunSettings::default(),
+            conversation,
+            vec!["toolu_1".to_owned()],
+            Instant::now(),
+        );
+        assert_eq!(owing.state(), TaskState::AwaitingInput, "the loop blocks on the person");
+        assert!(owing.is_suspended());
+        assert_ne!(owing.state(), TaskState::Working);
+    }
+
+    /// A question asked just before the crash is answered properly rather than
+    /// arriving as a reply to nothing: the unanswered `tool_use` ids come back
+    /// with the run and `answer` supplies their results.
+    #[test]
+    fn a_resumed_run_answers_the_call_that_was_outstanding() {
+        let mut conversation = Conversation::new(
+            SystemPrompt::harness(ToolSet::full(), Budget::default().into()),
+            "fix the build",
+        );
+        conversation.push_assistant(vec![json!({
+            "type": "tool_use", "id": "toolu_9", "name": "ask_user",
+            "input": {"question": "May I force-push?"}
+        })]);
+        let mut r = Run::resumed(
+            <RunId as artm_core::Key>::from_parts(0, 1),
+            RunSettings::default(),
+            conversation,
+            vec!["toolu_9".to_owned()],
+            Instant::now(),
+        );
+        assert_eq!(r.pending_tool_results(), ["toolu_9"]);
+        r.answer("yes", Instant::now()).expect("answered");
+
+        let last = r.conversation().messages().last().expect("a message");
+        assert_eq!(last.content[0]["type"], "tool_result");
+        assert_eq!(last.content[0]["tool_use_id"], "toolu_9");
+        // And the conversation is sendable again, which it was not on disk.
+        assert!(r.conversation().validate().is_ok());
     }
 
     /// `/clear`: a new conversation, the same run. The budget is the part

@@ -434,6 +434,79 @@ impl Conversation {
         self.messages.push(message);
     }
 
+    /// Rebuild a conversation that was **suspended**, which may end on an
+    /// assistant turn nobody has answered yet.
+    ///
+    /// [`Self::restore`] validates, and validation is a *sendability* check:
+    /// this generation rejects a conversation ending on an assistant message
+    /// as a prefill. That is the right door for a conversation about to be
+    /// sent and the wrong one for a conversation being recovered, because a
+    /// suspended run legitimately holds exactly that shape — `record_decision`
+    /// appends the assistant turn, and the conversation stays un-sendable
+    /// until [`crate::conv::Message::tool_result`]s arrive through `answer`.
+    ///
+    /// So `restore` was stricter than the type's own invariant, and the
+    /// consequence was that a run killed **mid-turn** — the case recovery
+    /// exists for — could not be read back at all. The alternative considered
+    /// was to drop the trailing assistant turn, which is safe (a prefix is not
+    /// an edit) and loses the question: a model that had just called
+    /// `ask_user` would have its question discarded, the person would answer a
+    /// question no longer in the conversation, and the model would see a bare
+    /// reply to nothing.
+    ///
+    /// Returns the conversation and the `tool_use` ids of that trailing turn,
+    /// which are what the resumed run owes an answer to. An empty list means
+    /// the conversation ends on a user message and is sendable as it stands.
+    pub fn restore_suspended(
+        system: SystemPrompt,
+        messages: Vec<Message>,
+    ) -> std::result::Result<(Self, Vec<String>), String> {
+        let conv = Self { system, messages };
+        conv.validate_shape()?;
+        let pending = conv.unanswered_tool_use_ids();
+        Ok((conv, pending))
+    }
+
+    /// The structural half of [`Self::validate`]: a first user message and
+    /// alternating roles, with no opinion about what the last one is.
+    fn validate_shape(&self) -> std::result::Result<(), String> {
+        let Some(first) = self.messages.first() else {
+            return Err("a conversation with no messages cannot be recovered".into());
+        };
+        if first.role != Role::User {
+            return Err("a conversation must begin with a user message".into());
+        }
+        for (i, pair) in self.messages.windows(2).enumerate() {
+            if pair[0].role == pair[1].role {
+                return Err(format!(
+                    "messages {i} and {} are both {:?}: roles must alternate",
+                    i + 1,
+                    pair[0].role
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// The `tool_use` ids of a trailing assistant turn, which nothing has
+    /// answered.
+    ///
+    /// Empty unless the conversation ends on an assistant message, because a
+    /// `tool_use` in any earlier turn was answered by the user message after
+    /// it — that pairing is what the API requires and what `answer` maintains.
+    fn unanswered_tool_use_ids(&self) -> Vec<String> {
+        let Some(last) = self.messages.last() else { return Vec::new() };
+        if last.role != Role::Assistant {
+            return Vec::new();
+        }
+        last.content
+            .iter()
+            .filter(|b| b.get("type").and_then(Value::as_str) == Some("tool_use"))
+            .filter_map(|b| b.get("id").and_then(Value::as_str))
+            .map(ToOwned::to_owned)
+            .collect()
+    }
+
     /// Whether the conversation is in a shape the API will accept: it ends on a
     /// user message, and no two adjacent messages share a role.
     ///

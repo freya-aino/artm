@@ -138,6 +138,13 @@ impl From<io::Error> for TranscriptError {
 pub struct Restored {
     pub conversation: Conversation,
     pub model: Model,
+    /// `tool_use` ids from a trailing assistant turn that nothing answered.
+    ///
+    /// Non-empty when the process died **mid-turn**: the model had answered
+    /// and the tool results had not been appended. A resumed run owes these an
+    /// answer, which is what keeps a question asked just before a crash from
+    /// being discarded — see [`Conversation::restore_suspended`].
+    pub pending: Vec<String>,
     /// True when the final line was a partial write that was dropped.
     ///
     /// Surfaced rather than swallowed: the caller is the only thing that knows
@@ -263,9 +270,12 @@ pub fn read<R: BufRead>(mut reader: R) -> std::result::Result<Restored, Transcri
         messages.push(m);
     }
 
-    let conversation =
-        Conversation::restore(header.system(), messages).map_err(TranscriptError::NotSendable)?;
-    Ok(Restored { conversation, model: header.model, dropped_partial_tail })
+    // `restore_suspended` rather than `restore`: a transcript may legitimately
+    // end on an assistant turn, and refusing one meant a run killed mid-turn
+    // could not be recovered at all.
+    let (conversation, pending) = Conversation::restore_suspended(header.system(), messages)
+        .map_err(TranscriptError::NotSendable)?;
+    Ok(Restored { conversation, model: header.model, pending, dropped_partial_tail })
 }
 
 #[cfg(test)]
@@ -280,6 +290,64 @@ mod tests {
             static_part: "the contract".to_owned(),
             volatile_part: "this run".to_owned(),
         }
+    }
+
+    /// The case recovery exists for, and the one that could not be read back
+    /// at all: the process died after the model answered and before the tool
+    /// results were appended, so the transcript ends on an assistant turn.
+    #[test]
+    fn a_transcript_that_ends_mid_turn_is_recovered_with_its_question_intact() {
+        let mut out = Vec::new();
+        let mut w = Writer::create(&mut out, &Header::new(Model::default(), &system()))
+            .expect("created");
+        w.append(&Message::user_text("fix the build")).expect("appended");
+        w.append(&Message::assistant(vec![
+            json!({"type": "text", "text": "I need a decision."}),
+            json!({"type": "tool_use", "id": "toolu_9", "name": "ask_user",
+                   "input": {"question": "May I force-push?"}}),
+        ]))
+        .expect("appended");
+        // and then the process died.
+
+        let restored = read(std::io::Cursor::new(out)).expect("a mid-turn transcript recovers");
+        assert_eq!(restored.conversation.len(), 2, "both messages survive");
+        assert_eq!(
+            restored.pending,
+            vec!["toolu_9".to_owned()],
+            "the unanswered call is reported, so the resumed run can answer it"
+        );
+        assert!(!restored.dropped_partial_tail, "nothing was torn");
+        // The question itself is still there to be shown to the person.
+        let last = restored.conversation.messages().last().expect("a message");
+        assert_eq!(last.content[1]["input"]["question"], "May I force-push?");
+        // And it is not sendable as it stands, which is exactly right: it is
+        // suspended until somebody answers.
+        assert!(restored.conversation.validate().is_err());
+    }
+
+    /// A conversation that ends on a user message owes nothing.
+    #[test]
+    fn a_transcript_that_ends_between_turns_has_nothing_pending() {
+        let mut out = Vec::new();
+        let mut w = Writer::create(&mut out, &Header::new(Model::default(), &system()))
+            .expect("created");
+        w.append(&Message::user_text("fix the build")).expect("appended");
+        let restored = read(std::io::Cursor::new(out)).expect("recovered");
+        assert!(restored.pending.is_empty());
+        assert!(restored.conversation.validate().is_ok(), "and it can be sent as it stands");
+    }
+
+    /// Damage is still damage. Recovering a suspended conversation must not
+    /// become a way to accept a conversation with holes in it.
+    #[test]
+    fn a_transcript_whose_roles_do_not_alternate_is_still_refused() {
+        let mut out = Vec::new();
+        let mut w = Writer::create(&mut out, &Header::new(Model::default(), &system()))
+            .expect("created");
+        w.append(&Message::user_text("one")).expect("appended");
+        w.append(&Message::user_text("two")).expect("appended");
+        let e = read(std::io::Cursor::new(out)).expect_err("two user messages in a row");
+        assert!(matches!(e, TranscriptError::NotSendable(_)), "{e:?}");
     }
 
     /// A thinking block's signature is bound to the conversation, so a

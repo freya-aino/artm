@@ -107,8 +107,10 @@ dependencies = [
  "artm-core",
  "artm-grid",
  "artm-provider",
+ "artm-shell",
  "artm-term",
  "clap",
+ "serde_json",
 ]
 
 [[package]]

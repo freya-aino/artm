@@ -780,10 +780,18 @@ impl Ui {
             // A placeholder rather than a bare prompt: an empty composer with
             // no hint is the state in which a new user does not know a slash
             // means anything.
-            let hint = if self.facts.can_take_a_turn() {
+            // The placeholder is the one line that tells a new reader what to
+            // do, so it has to be true of the state actually on the screen. It
+            // used to say "say what this agent is for" to a resumed run that
+            // was waiting on an answer to a question already above it.
+            let hint = if !self.facts.can_take_a_turn() {
+                "set a key to start a turn - /vendor lists them, /help for the rest"
+            } else if self.state == TaskState::AwaitingInput {
+                "answer, or /help"
+            } else if self.chat.is_empty() {
                 "say what this agent is for, or /help"
             } else {
-                "set a key to start a turn - /vendor lists them, /help for the rest"
+                "say something, or /help"
             };
             line.push(Span::plain(clip(hint, room, self.glyphs)).with(Attrs::DIM));
         } else {
@@ -1384,6 +1392,33 @@ mod tests {
         for c in Command::ALL {
             assert!(text.contains(c.name()), "/{} is missing from /help", c.name());
         }
+    }
+
+    /// The placeholder is the one line telling a new reader what to do, so it
+    /// has to be true of the state on the screen rather than of the state the
+    /// program starts in.
+    #[test]
+    fn the_composers_placeholder_says_what_this_screen_wants() {
+        let mut fresh = ui();
+        assert!(texts(&fresh)[SIZE.rows as usize - 2].contains("what this agent is for"));
+
+        fresh.apply(Update::State(TaskState::AwaitingInput));
+        fresh.push(Entry::Asked { question: "May I commit?".to_owned() });
+        assert!(
+            texts(&fresh)[SIZE.rows as usize - 2].contains("answer"),
+            "a run waiting on an answer must not ask for an objective: {:?}",
+            texts(&fresh)[SIZE.rows as usize - 2]
+        );
+
+        let mut going = ui();
+        going.push(Entry::Said { text: "working".to_owned() });
+        let line = texts(&going)[SIZE.rows as usize - 2].clone();
+        assert!(line.contains("say something"), "{line}");
+
+        // And a missing credential outranks all of it, because nothing else is
+        // possible until it is dealt with.
+        let blocked = Ui::new(SIZE, caps());
+        assert!(texts(&blocked)[SIZE.rows as usize - 2].contains("set a key"));
     }
 
     /// The four commands that act on the run are forwarded rather than

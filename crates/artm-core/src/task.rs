@@ -100,6 +100,38 @@ impl TaskState {
         }
     }
 
+    /// The same vocabulary in ASCII, for a terminal that cannot draw the other
+    /// one.
+    ///
+    /// **Here rather than in the client, for the reason [`Self::glyph`] is
+    /// here**: two tables for one closed set is how the status bar and the row
+    /// beside it came to draw the same run differently, and a second ASCII
+    /// table somewhere else would be the same mistake with an extra step.
+    ///
+    /// Reached on a Linux VT (`TERM=linux`), in a non-UTF-8 locale, or in a
+    /// terminal whose font lacks the geometric shapes block -- where the
+    /// product's central signal otherwise degrades to replacement boxes. The
+    /// project already holds that the sidebar must be legible with **colour**
+    /// stripped, by test; this is the same argument one layer down.
+    ///
+    /// Ten distinct characters, and the two that mean *this row wants you* come
+    /// first in the design: `!` for a run asking, `*` for one working. The rest
+    /// are chosen so that no two are confusable in a monospaced font.
+    #[must_use]
+    pub const fn ascii_glyph(self) -> char {
+        match self {
+            Self::AwaitingInput => '!',
+            Self::Working => '*',
+            Self::Starting => '>',
+            Self::Idle => '.',
+            Self::Stalled => '~',
+            Self::Finished => 'v',
+            Self::Failed => 'x',
+            Self::Killed => 'k',
+            Self::Unknown => '?',
+        }
+    }
+
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -271,5 +303,20 @@ mod tests {
         glyphs.sort_unstable();
         glyphs.dedup();
         assert_eq!(glyphs.len(), all.len(), "glyphs must be distinguishable at a glance");
+
+        // **The same property over the ASCII table**, which is what makes the
+        // fallback a fallback rather than a degradation: a Linux VT or a
+        // non-UTF-8 locale gets a different vocabulary, not a worse one.
+        let mut ascii: Vec<char> = all.iter().map(|s| s.ascii_glyph()).collect();
+        ascii.sort_unstable();
+        ascii.dedup();
+        assert_eq!(ascii.len(), all.len(), "and so must the ASCII ones");
+        for s in all {
+            assert!(s.ascii_glyph().is_ascii(), "{s:?} must be drawable without UTF-8");
+            assert!(!s.ascii_glyph().is_control(), "{s:?}");
+        }
+        // The two that mean *this row wants you* keep the loudest characters.
+        assert_eq!(TaskState::AwaitingInput.ascii_glyph(), '!');
+        assert_eq!(TaskState::Working.ascii_glyph(), '*');
     }
 }

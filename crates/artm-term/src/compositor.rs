@@ -65,16 +65,49 @@ impl Screen {
     }
 
     /// Write a string at a position with a given style, clipped to the screen.
+    ///
+    /// **By grapheme cluster, and two columns for a double-width one**, which
+    /// is what [`artm_grid::Grid::print`] does for a pane's own content and
+    /// what [`crate::ansi`] already advances by. This counted `char`s and
+    /// advanced one column each, so a status row containing a CJK session name
+    /// or an emoji in an agent label was one column out from that point on --
+    /// and the glyph it wrote was then re-encoded as two columns by the
+    /// backend, overwriting the cell after it on the real terminal.
+    ///
+    /// A wide cluster with one column left at the right edge is dropped rather
+    /// than halved: half a double-width glyph is not a glyph.
     pub fn write_str(&mut self, col: u16, row: u16, text: &str, style: Cell) {
+        use unicode_segmentation::UnicodeSegmentation as _;
+        use unicode_width::UnicodeWidthChar as _;
         let mut c = col;
-        for ch in text.chars() {
-            if c >= self.size.cols {
+        for g in text.graphemes(true) {
+            let Some(base) = g.chars().find(|ch| ch.width().unwrap_or(0) > 0) else { continue };
+            // Variation selectors decide the presentation and therefore the
+            // width; see `artm::paint::cluster_width`, which this mirrors.
+            let w = if g.contains('\u{fe0f}') {
+                2
+            } else if g.contains('\u{fe0e}') {
+                1
+            } else {
+                base.width().unwrap_or(0)
+            };
+            if c.saturating_add(u16::try_from(w).unwrap_or(1)) > self.size.cols {
                 break;
             }
             let mut cell = style;
-            cell.text = artm_grid::CellText::from_char(ch);
+            cell.text = artm_grid::CellText::from_char(base);
+            if w == 2 {
+                cell.attrs |= artm_grid::Attrs::WIDE;
+            }
             self.set(c, row, cell);
-            c = c.saturating_add(1);
+            if w == 2 {
+                self.set(
+                    c.saturating_add(1),
+                    row,
+                    Cell { text: artm_grid::CellText::SPACER, ..style },
+                );
+            }
+            c = c.saturating_add(u16::try_from(w).unwrap_or(1));
         }
     }
 }
@@ -232,6 +265,30 @@ impl Arms {
     /// twins — and the one-armed stubs live together at U+2574. A single arm
     /// is a real case here and not a defensive one: it is what a frame drawn
     /// beside the screen's own edge leaves behind.
+    /// The same junction in ASCII, for a terminal that cannot draw the box
+    /// drawing block.
+    ///
+    /// **Three characters for sixteen junctions**, and that is the honest
+    /// answer rather than a poor one: `-`, `|` and `+` is what every ASCII box
+    /// has ever been drawn with, the weight distinction goes (there is no bold
+    /// `-`), and a reader gets a frame instead of a row of replacement boxes.
+    /// Focus is still carried, by colour, which `Arms::weight` already decides.
+    const fn ascii_glyph(self) -> char {
+        match (self.up, self.down, self.left, self.right) {
+            (false, false, false, false) => ' ',
+            // A vertical run, and a stub of one.
+            (true, true, false, false)
+            | (true, false, false, false)
+            | (false, true, false, false) => '|',
+            // A horizontal run, and a stub of one.
+            (false, false, true, true)
+            | (false, false, true, false)
+            | (false, false, false, true) => '-',
+            // Everything that turns or meets.
+            _ => '+',
+        }
+    }
+
     const fn glyph(self) -> char {
         let (light, heavy) = match (self.up, self.down, self.left, self.right) {
             (false, false, false, false) => (' ', ' '),
@@ -418,9 +475,14 @@ impl Compositor {
         for frame in frames {
             Self::map_frame(frame, &mut arms);
         }
+        let unicode = self.caps.unicode;
         for ((col, row), a) in &arms {
             let mut cell = Cell::BLANK;
-            cell.text = artm_grid::CellText::from_char(a.glyph());
+            // ASCII where the terminal cannot draw the other one: the frame is
+            // the second thing after the status glyphs that degrades to
+            // replacement boxes on a Linux VT. See `TermCaps::unicode`.
+            cell.text =
+                artm_grid::CellText::from_char(if unicode { a.glyph() } else { a.ascii_glyph() });
             cell.fg = a.weight().colour();
             self.back.set(*col, *row, cell);
         }

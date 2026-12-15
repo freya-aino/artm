@@ -550,6 +550,7 @@ mod tests {
             mouse: true,
             kitty_kbd: true,
             scroll_region: true,
+            unicode: true,
         };
         let f = features_for(good);
         assert!(f.contains(Features::TRUECOLOR | Features::SYNC_OUTPUT | Features::MOUSE_SGR));

@@ -317,6 +317,37 @@ impl<W: Write + std::fmt::Debug> RenderBackend for AnsiBackend<W> {
         Ok(verdict)
     }
 
+    fn notify(
+        &mut self,
+        protocol: crate::notify::Protocol,
+        title: &str,
+        body: &str,
+        bell: bool,
+    ) -> Result<crate::notify::Notified> {
+        let seq = crate::notify::sequence(protocol, title, body);
+        if seq.is_none() && !bell {
+            return Ok(match protocol {
+                crate::notify::Protocol::None => crate::notify::Notified::Disabled,
+                _ => crate::notify::Notified::Nothing,
+            });
+        }
+        // Straight out rather than into the frame buffer, and the bell first:
+        // this is not part of the picture, and a pane with nothing happening in
+        // it may not present a frame for seconds.
+        if bell {
+            self.out.write_all(crate::notify::BEL).map_err(artm_core::Error::Io)?;
+        }
+        if let Some(seq) = &seq {
+            self.out.write_all(seq).map_err(artm_core::Error::Io)?;
+        }
+        self.out.flush().map_err(artm_core::Error::Io)?;
+        Ok(match (seq, protocol) {
+            (Some(_), p) => crate::notify::Notified::Sent(p),
+            (None, crate::notify::Protocol::None) => crate::notify::Notified::Disabled,
+            (None, _) => crate::notify::Notified::Nothing,
+        })
+    }
+
     fn begin_frame(&mut self) -> Result<()> {
         self.buf.clear();
         self.in_frame = true;

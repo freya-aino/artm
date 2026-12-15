@@ -37,6 +37,9 @@ rustix = { workspace = true, features = ["std", "termios", "stdio", "event", "pi
 tracing.workspace = true
 smallvec.workspace = true
 unicode-width.workspace = true
+# `Screen::write_str` advances by grapheme cluster, so chrome composed here
+# occupies the same columns the grid gives the same text.
+unicode-segmentation.workspace = true
 
 [dev-dependencies]
 artm-pty.workspace = true

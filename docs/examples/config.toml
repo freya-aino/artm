@@ -17,6 +17,10 @@ idle_shutdown = "never"
 log_level = "info"
 
 [ui]
+# "detect" (the default) reads $TERM and the locale; "ascii" forces the ASCII
+# vocabulary (`! * > . ~ v x k ? +`, and `- | +` for frames) for a Linux VT or a
+# font without the geometric shapes block, and "unicode" forces the other.
+glyphs = "detect"
 scrollback_lines = 100_000
 # The status row is composed in code and reads none of `status_left`,
 # `status_center`, `status_right`, `status_position` or `status_interval` yet.
@@ -120,15 +124,28 @@ delete_branch_on_remove = false
 
 # ---------------------------------------------------------------- notification
 
-# Not implemented. Nothing reads `on`, runs `command`, rings `bell` or
-# substitutes `${title}`: artm reports these states on screen and has no channel
-# off it. Every key here is in `schema::INERT_KEYS`, so setting one loads and
-# warns rather than going quiet. The shape is settled and shown here on purpose
-# -- `command` is an argv template rather than a D-Bus dependency, so it works
-# under any notification daemon or none -- but it is a promise, not a feature,
-# and this example does not set it.
+# **Half implemented, and the half that works is the half that reaches you.**
 #
-#   [notify]
-#   on = ["awaiting_input", "failed", "stalled"]
-#   min_interval = "10s"
-#   bell = "awaiting_input"
+# An attached client rings the bell and sends a notification sequence to your
+# own terminal, which is what makes it work over ssh: artm is routinely a client
+# at the far end of one, and the notification you want is on the machine in
+# front of you. `protocol` picks the sequence -- OSC 99 for kitty and ghostty,
+# OSC 777 elsewhere -- and is detected from $TERM when unset. Nothing replies to
+# any of these, so artm reports what it sent rather than claiming you were told.
+#
+# Still inert, and warned about when set: `command` and `coalesce`. Those need
+# the daemon, because a notification you get when *no client is attached* is the
+# whole point of them. `command` stays an argv template rather than a D-Bus
+# dependency so it will work under any notification daemon or none.
+#
+# This example sets `on` and `bell` to the defaults, so a reader can see the
+# shape of both.
+
+[notify]
+on = ["awaiting_input", "failed", "stalled"]
+bell = "awaiting_input"
+min_interval = "10s"
+# "detect" (the default), "kitty", "osc777", or "none" to send no sequence.
+protocol = "detect"
+title = "artm: ${session}/${pane} ${state}"
+body = "${label} (${duration})"

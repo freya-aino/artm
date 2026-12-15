@@ -660,7 +660,7 @@ impl Keymap {
         };
 
         if cfg.base != "replace" {
-            for (mode, keys, action, when) in DEFAULT_BINDINGS {
+            for (mode, keys, action, when, desc) in DEFAULT_BINDINGS {
                 let chord = Chord::parse(keys, Some(&leader))?;
                 let m = Mode::parse(mode)?;
                 map.bindings.insert(
@@ -669,7 +669,19 @@ impl Keymap {
                         action: (*action).to_owned(),
                         args: toml::Table::new(),
                         when: *when,
-                        desc: None,
+                        // **The description is the same row as the binding**,
+                        // which is the whole of why it cannot drift: a new
+                        // binding without one does not compile. The module doc
+                        // objected to "a table of prose per action" on the
+                        // grounds that it "would be stale the first time
+                        // somebody adds an action without remembering it
+                        // exists" -- right about a *separate* table, and the
+                        // argument for putting it here rather than nowhere.
+                        //
+                        // A user's own `desc` still wins: `Keymap::resolve`
+                        // overwrites these entries from the configuration, so
+                        // this is the default and not a ceiling.
+                        desc: Some((*desc).to_owned()),
                     },
                 );
             }
@@ -903,19 +915,19 @@ pub fn mode_destination(action: &str) -> Option<Mode> {
 /// one of these: `d` is live only with the sidebar focused. It is a column
 /// rather than a second table because a default whose condition lived
 /// somewhere else would be a default `artm keys list` could not print.
-pub const DEFAULT_BINDINGS: &[(&str, &str, &str, When)] = &[
+pub const DEFAULT_BINDINGS: &[(&str, &str, &str, When, &str)] = &[
     // --- modes ---
-    ("normal", "i", "mode.insert", When::EVERYWHERE),
-    ("normal", "a", "mode.insert", When::EVERYWHERE),
-    ("normal", "<Esc>", "mode.insert", When::EVERYWHERE),
-    ("normal", "[", "mode.copy", When::EVERYWHERE),
-    ("normal", ":", "mode.command", When::EVERYWHERE),
-    ("normal", "r", "mode.pane_resize", When::EVERYWHERE),
-    ("copy", "q", "mode.insert", When::EVERYWHERE),
-    ("copy", "<Esc>", "mode.insert", When::EVERYWHERE),
-    ("copy", "v", "mode.visual", When::EVERYWHERE),
-    ("copy", "V", "mode.visual_line", When::EVERYWHERE),
-    ("copy", "<C-v>", "mode.visual_block", When::EVERYWHERE),
+    ("normal", "i", "mode.insert", When::EVERYWHERE, "type into the pane again"),
+    ("normal", "a", "mode.insert", When::EVERYWHERE, "type into the pane again"),
+    ("normal", "<Esc>", "mode.insert", When::EVERYWHERE, "type into the pane again"),
+    ("normal", "[", "mode.copy", When::EVERYWHERE, "read back what has scrolled past"),
+    ("normal", ":", "mode.command", When::EVERYWHERE, "type an artm command"),
+    ("normal", "r", "mode.pane_resize", When::EVERYWHERE, "resize panes with the arrow keys"),
+    ("copy", "q", "mode.insert", When::EVERYWHERE, "type into the pane again"),
+    ("copy", "<Esc>", "mode.insert", When::EVERYWHERE, "type into the pane again"),
+    ("copy", "v", "mode.visual", When::EVERYWHERE, "start a selection you extend by moving"),
+    ("copy", "V", "mode.visual_line", When::EVERYWHERE, "start a selection of whole lines"),
+    ("copy", "<C-v>", "mode.visual_block", When::EVERYWHERE, "start a rectangular selection"),
     // Every mode a binding above can enter needs a binding that leaves it.
     // Copy mode had one from the start and the other five did not, which made
     // `:` and `r` one-way doors: a mode with no bindings swallows every key
@@ -924,47 +936,71 @@ pub const DEFAULT_BINDINGS: &[(&str, &str, &str, When)] = &[
     // insert — and `q` leaves outright, which is what copy mode already meant
     // by it. `is_escapable` is the test that keeps this true for modes nobody
     // has invented yet.
-    ("command", "<Esc>", "mode.insert", When::EVERYWHERE),
-    ("pane-resize", "<Esc>", "mode.insert", When::EVERYWHERE),
-    ("pane-resize", "q", "mode.insert", When::EVERYWHERE),
-    ("pane-resize", "<CR>", "mode.insert", When::EVERYWHERE),
-    ("visual", "<Esc>", "mode.copy", When::EVERYWHERE),
-    ("visual", "q", "mode.insert", When::EVERYWHERE),
-    ("visual-line", "<Esc>", "mode.copy", When::EVERYWHERE),
-    ("visual-line", "q", "mode.insert", When::EVERYWHERE),
-    ("visual-block", "<Esc>", "mode.copy", When::EVERYWHERE),
-    ("visual-block", "q", "mode.insert", When::EVERYWHERE),
+    ("command", "<Esc>", "mode.insert", When::EVERYWHERE, "type into the pane again"),
+    ("pane-resize", "<Esc>", "mode.insert", When::EVERYWHERE, "type into the pane again"),
+    ("pane-resize", "q", "mode.insert", When::EVERYWHERE, "type into the pane again"),
+    ("pane-resize", "<CR>", "mode.insert", When::EVERYWHERE, "type into the pane again"),
+    ("visual", "<Esc>", "mode.copy", When::EVERYWHERE, "read back what has scrolled past"),
+    ("visual", "q", "mode.insert", When::EVERYWHERE, "type into the pane again"),
+    ("visual-line", "<Esc>", "mode.copy", When::EVERYWHERE, "read back what has scrolled past"),
+    ("visual-line", "q", "mode.insert", When::EVERYWHERE, "type into the pane again"),
+    ("visual-block", "<Esc>", "mode.copy", When::EVERYWHERE, "read back what has scrolled past"),
+    ("visual-block", "q", "mode.insert", When::EVERYWHERE, "type into the pane again"),
     // --- pane focus and layout ---
-    ("normal", "h", "pane.focus_left", When::EVERYWHERE),
-    ("normal", "j", "pane.focus_down", When::EVERYWHERE),
-    ("normal", "k", "pane.focus_up", When::EVERYWHERE),
-    ("normal", "l", "pane.focus_right", When::EVERYWHERE),
-    ("normal", "H", "pane.swap_left", When::EVERYWHERE),
-    ("normal", "J", "pane.swap_down", When::EVERYWHERE),
-    ("normal", "K", "pane.swap_up", When::EVERYWHERE),
-    ("normal", "L", "pane.swap_right", When::EVERYWHERE),
-    ("normal", "<C-w> h", "pane.focus_left", When::EVERYWHERE),
-    ("normal", "<C-w> j", "pane.focus_down", When::EVERYWHERE),
-    ("normal", "<C-w> k", "pane.focus_up", When::EVERYWHERE),
-    ("normal", "<C-w> l", "pane.focus_right", When::EVERYWHERE),
-    ("normal", "w", "pane.next", When::EVERYWHERE),
-    ("normal", "W", "pane.prev", When::EVERYWHERE),
-    ("normal", "s", "pane.split_rows", When::EVERYWHERE),
-    ("normal", "v", "pane.split_cols", When::EVERYWHERE),
-    ("normal", "S", "pane.split_rows_agent", When::EVERYWHERE),
-    ("normal", "V", "pane.split_cols_agent", When::EVERYWHERE),
-    ("normal", "z", "pane.zoom_toggle", When::EVERYWHERE),
-    ("normal", "x", "pane.close", When::EVERYWHERE),
-    ("normal", "o", "pane.close_others", When::EVERYWHERE),
-    ("normal", "=", "pane.equalize", When::EVERYWHERE),
-    ("normal", "<C-w> >", "pane.resize_right", When::EVERYWHERE),
-    ("normal", "<C-w> <lt>", "pane.resize_left", When::EVERYWHERE),
-    ("normal", "<C-w> +", "pane.resize_up", When::EVERYWHERE),
-    ("normal", "<C-w> -", "pane.resize_down", When::EVERYWHERE),
+    ("normal", "h", "pane.focus_left", When::EVERYWHERE, "move to the pane on the left"),
+    ("normal", "j", "pane.focus_down", When::EVERYWHERE, "move to the pane below"),
+    ("normal", "k", "pane.focus_up", When::EVERYWHERE, "move to the pane above"),
+    ("normal", "l", "pane.focus_right", When::EVERYWHERE, "move to the pane on the right"),
+    ("normal", "H", "pane.swap_left", When::EVERYWHERE, "swap this pane with the one on its left"),
+    ("normal", "J", "pane.swap_down", When::EVERYWHERE, "swap this pane with the one below"),
+    ("normal", "K", "pane.swap_up", When::EVERYWHERE, "swap this pane with the one above"),
+    (
+        "normal",
+        "L",
+        "pane.swap_right",
+        When::EVERYWHERE,
+        "swap this pane with the one on its right",
+    ),
+    ("normal", "<C-w> h", "pane.focus_left", When::EVERYWHERE, "move to the pane on the left"),
+    ("normal", "<C-w> j", "pane.focus_down", When::EVERYWHERE, "move to the pane below"),
+    ("normal", "<C-w> k", "pane.focus_up", When::EVERYWHERE, "move to the pane above"),
+    ("normal", "<C-w> l", "pane.focus_right", When::EVERYWHERE, "move to the pane on the right"),
+    ("normal", "w", "pane.next", When::EVERYWHERE, "move the cursor to the next pane"),
+    ("normal", "W", "pane.prev", When::EVERYWHERE, "move the cursor to the previous pane"),
+    ("normal", "s", "pane.split_rows", When::EVERYWHERE, "split this pane left and right"),
+    ("normal", "v", "pane.split_cols", When::EVERYWHERE, "split this pane top and bottom"),
+    (
+        "normal",
+        "S",
+        "pane.split_rows_agent",
+        When::EVERYWHERE,
+        "split left and right, with an agent in the new pane",
+    ),
+    (
+        "normal",
+        "V",
+        "pane.split_cols_agent",
+        When::EVERYWHERE,
+        "split top and bottom, with an agent in the new pane",
+    ),
+    (
+        "normal",
+        "z",
+        "pane.zoom_toggle",
+        When::EVERYWHERE,
+        "make this pane the whole tab, or put it back",
+    ),
+    ("normal", "x", "pane.close", When::EVERYWHERE, "close this pane"),
+    ("normal", "o", "pane.close_others", When::EVERYWHERE, "close every other pane in this tab"),
+    ("normal", "=", "pane.equalize", When::EVERYWHERE, "give every pane the same size"),
+    ("normal", "<C-w> >", "pane.resize_right", When::EVERYWHERE, "make this pane wider"),
+    ("normal", "<C-w> <lt>", "pane.resize_left", When::EVERYWHERE, "make this pane narrower"),
+    ("normal", "<C-w> +", "pane.resize_up", When::EVERYWHERE, "make this pane shorter"),
+    ("normal", "<C-w> -", "pane.resize_down", When::EVERYWHERE, "make this pane taller"),
     // --- tabs and sessions ---
-    ("normal", "t", "tab.new", When::EVERYWHERE),
-    ("normal", "g t", "tab.next", When::EVERYWHERE),
-    ("normal", "g T", "tab.prev", When::EVERYWHERE),
+    ("normal", "t", "tab.new", When::EVERYWHERE, "open a new tab"),
+    ("normal", "g t", "tab.next", When::EVERYWHERE, "go to the next tab"),
+    ("normal", "g T", "tab.prev", When::EVERYWHERE, "go to the previous tab"),
     // **Detaching takes two keys, and neither of them is `d`.**
     //
     // `d` used to be `client.detach`: one keystroke, no confirmation, and it
@@ -986,47 +1022,53 @@ pub const DEFAULT_BINDINGS: &[(&str, &str, &str, When)] = &[
     // This replaces the *detach*, and only that. `Q` still kills the session
     // and `artm kill-server` still ends the daemon; those are the other two
     // endings and neither moved.
-    ("normal", "<C-d> <C-d>", "client.detach", When::EVERYWHERE),
-    ("normal", "Q", "session.kill", When::EVERYWHERE),
+    ("normal", "<C-d> <C-d>", "client.detach", When::EVERYWHERE, "leave artm; the runs keep going"),
+    ("normal", "Q", "session.kill", When::EVERYWHERE, "end this project and everything in it"),
     // `d` in the **sidebar**: close the element the cursor is on, whatever kind
     // it is — a project, a tab, an agent or a shell. The letter was free the
     // moment detach stopped using it, and this is `when`'s first consumer: the
     // one default in this table with a condition on it. In the view the chord
     // resolves to nothing and is swallowed, which is what every unbound key
     // outside insert mode does.
-    ("normal", "d", "tree.close", When::on(Focus::Tree)),
+    (
+        "normal",
+        "d",
+        "tree.close",
+        When::on(Focus::Tree),
+        "close what the cursor is on, asking first",
+    ),
     // The tree is the picker, so the three keys that used to promise one
     // focus it; `<CR>` is what commits to the project the cursor is in, which
     // is the one gesture that costs something — attaching re-sends a size, and
     // the daemon applies it to the whole session.
-    ("normal", "<CR>", "tree.enter", When::EVERYWHERE),
-    ("normal", "<leader> s", "session.picker", When::EVERYWHERE),
-    ("normal", "<leader> S", "session.new", When::EVERYWHERE),
-    ("normal", "<leader> w", "workspace.picker", When::EVERYWHERE),
+    ("normal", "<CR>", "tree.enter", When::EVERYWHERE, "open what the cursor is on"),
+    ("normal", "<leader> s", "session.picker", When::EVERYWHERE, "switch to another project"),
+    ("normal", "<leader> S", "session.new", When::EVERYWHERE, "start a new project"),
+    ("normal", "<leader> w", "workspace.picker", When::EVERYWHERE, "switch to another workspace"),
     // --- copy mode motions ---
-    ("copy", "h", "copy.left", When::EVERYWHERE),
-    ("copy", "j", "copy.down", When::EVERYWHERE),
-    ("copy", "k", "copy.up", When::EVERYWHERE),
-    ("copy", "l", "copy.right", When::EVERYWHERE),
-    ("copy", "w", "copy.word_forward", When::EVERYWHERE),
-    ("copy", "b", "copy.word_back", When::EVERYWHERE),
-    ("copy", "e", "copy.word_end", When::EVERYWHERE),
-    ("copy", "0", "copy.line_start", When::EVERYWHERE),
-    ("copy", "^", "copy.line_first_nonblank", When::EVERYWHERE),
-    ("copy", "$", "copy.line_end", When::EVERYWHERE),
-    ("copy", "g g", "copy.top", When::EVERYWHERE),
-    ("copy", "G", "copy.bottom", When::EVERYWHERE),
-    ("copy", "<C-u>", "copy.half_page_up", When::EVERYWHERE),
-    ("copy", "<C-d>", "copy.half_page_down", When::EVERYWHERE),
-    ("copy", "/", "search.forward", When::EVERYWHERE),
-    ("copy", "?", "search.backward", When::EVERYWHERE),
-    ("copy", "n", "search.next", When::EVERYWHERE),
-    ("copy", "N", "search.prev", When::EVERYWHERE),
-    ("copy", "y", "copy.yank", When::EVERYWHERE),
-    ("copy", "Y", "copy.yank_line", When::EVERYWHERE),
-    ("copy", "g p", "copy.prev_prompt", When::EVERYWHERE),
-    ("copy", "g n", "copy.next_prompt", When::EVERYWHERE),
-    ("copy", "g o", "copy.open_under_cursor", When::EVERYWHERE),
+    ("copy", "h", "copy.left", When::EVERYWHERE, "left one column"),
+    ("copy", "j", "copy.down", When::EVERYWHERE, "down one line"),
+    ("copy", "k", "copy.up", When::EVERYWHERE, "up one line"),
+    ("copy", "l", "copy.right", When::EVERYWHERE, "right one column"),
+    ("copy", "w", "copy.word_forward", When::EVERYWHERE, "forward one word"),
+    ("copy", "b", "copy.word_back", When::EVERYWHERE, "back one word"),
+    ("copy", "e", "copy.word_end", When::EVERYWHERE, "to the end of this word"),
+    ("copy", "0", "copy.line_start", When::EVERYWHERE, "to the start of the line"),
+    ("copy", "^", "copy.line_first_nonblank", When::EVERYWHERE, "to the first thing on the line"),
+    ("copy", "$", "copy.line_end", When::EVERYWHERE, "to the end of the line"),
+    ("copy", "g g", "copy.top", When::EVERYWHERE, "to the oldest line kept"),
+    ("copy", "G", "copy.bottom", When::EVERYWHERE, "back to the live screen"),
+    ("copy", "<C-u>", "copy.half_page_up", When::EVERYWHERE, "up half a screen"),
+    ("copy", "<C-d>", "copy.half_page_down", When::EVERYWHERE, "down half a screen"),
+    ("copy", "/", "search.forward", When::EVERYWHERE, "search forward through the history"),
+    ("copy", "?", "search.backward", When::EVERYWHERE, "search back through the history"),
+    ("copy", "n", "search.next", When::EVERYWHERE, "go to the next match"),
+    ("copy", "N", "search.prev", When::EVERYWHERE, "go to the previous match"),
+    ("copy", "y", "copy.yank", When::EVERYWHERE, "copy the selection"),
+    ("copy", "Y", "copy.yank_line", When::EVERYWHERE, "copy this line"),
+    ("copy", "g p", "copy.prev_prompt", When::EVERYWHERE, "to the previous shell prompt"),
+    ("copy", "g n", "copy.next_prompt", When::EVERYWHERE, "to the next shell prompt"),
+    ("copy", "g o", "copy.open_under_cursor", When::EVERYWHERE, "open what is under the cursor"),
     // --- the visual modes, which are copy mode with a selection ---
     //
     // The same motions again, in each of the three. They were *missing* rather
@@ -1040,87 +1082,153 @@ pub const DEFAULT_BINDINGS: &[(&str, &str, &str, When)] = &[
     // and this file is the one place that answer comes from. The cost is three
     // copies of one list, which `motions_are_bound_in_every_mode_that_selects`
     // holds in step.
-    ("visual", "h", "copy.left", When::EVERYWHERE),
-    ("visual", "j", "copy.down", When::EVERYWHERE),
-    ("visual", "k", "copy.up", When::EVERYWHERE),
-    ("visual", "l", "copy.right", When::EVERYWHERE),
-    ("visual", "w", "copy.word_forward", When::EVERYWHERE),
-    ("visual", "b", "copy.word_back", When::EVERYWHERE),
-    ("visual", "e", "copy.word_end", When::EVERYWHERE),
-    ("visual", "0", "copy.line_start", When::EVERYWHERE),
-    ("visual", "^", "copy.line_first_nonblank", When::EVERYWHERE),
-    ("visual", "$", "copy.line_end", When::EVERYWHERE),
-    ("visual", "g g", "copy.top", When::EVERYWHERE),
-    ("visual", "G", "copy.bottom", When::EVERYWHERE),
-    ("visual", "<C-u>", "copy.half_page_up", When::EVERYWHERE),
-    ("visual", "<C-d>", "copy.half_page_down", When::EVERYWHERE),
-    ("visual", "y", "copy.yank", When::EVERYWHERE),
-    ("visual", "/", "search.forward", When::EVERYWHERE),
-    ("visual", "?", "search.backward", When::EVERYWHERE),
-    ("visual", "n", "search.next", When::EVERYWHERE),
-    ("visual", "N", "search.prev", When::EVERYWHERE),
-    ("visual-line", "h", "copy.left", When::EVERYWHERE),
-    ("visual-line", "j", "copy.down", When::EVERYWHERE),
-    ("visual-line", "k", "copy.up", When::EVERYWHERE),
-    ("visual-line", "l", "copy.right", When::EVERYWHERE),
-    ("visual-line", "w", "copy.word_forward", When::EVERYWHERE),
-    ("visual-line", "b", "copy.word_back", When::EVERYWHERE),
-    ("visual-line", "e", "copy.word_end", When::EVERYWHERE),
-    ("visual-line", "0", "copy.line_start", When::EVERYWHERE),
-    ("visual-line", "^", "copy.line_first_nonblank", When::EVERYWHERE),
-    ("visual-line", "$", "copy.line_end", When::EVERYWHERE),
-    ("visual-line", "g g", "copy.top", When::EVERYWHERE),
-    ("visual-line", "G", "copy.bottom", When::EVERYWHERE),
-    ("visual-line", "<C-u>", "copy.half_page_up", When::EVERYWHERE),
-    ("visual-line", "<C-d>", "copy.half_page_down", When::EVERYWHERE),
-    ("visual-line", "y", "copy.yank", When::EVERYWHERE),
-    ("visual-line", "/", "search.forward", When::EVERYWHERE),
-    ("visual-line", "?", "search.backward", When::EVERYWHERE),
-    ("visual-line", "n", "search.next", When::EVERYWHERE),
-    ("visual-line", "N", "search.prev", When::EVERYWHERE),
-    ("visual-block", "h", "copy.left", When::EVERYWHERE),
-    ("visual-block", "j", "copy.down", When::EVERYWHERE),
-    ("visual-block", "k", "copy.up", When::EVERYWHERE),
-    ("visual-block", "l", "copy.right", When::EVERYWHERE),
-    ("visual-block", "w", "copy.word_forward", When::EVERYWHERE),
-    ("visual-block", "b", "copy.word_back", When::EVERYWHERE),
-    ("visual-block", "e", "copy.word_end", When::EVERYWHERE),
-    ("visual-block", "0", "copy.line_start", When::EVERYWHERE),
-    ("visual-block", "^", "copy.line_first_nonblank", When::EVERYWHERE),
-    ("visual-block", "$", "copy.line_end", When::EVERYWHERE),
-    ("visual-block", "g g", "copy.top", When::EVERYWHERE),
-    ("visual-block", "G", "copy.bottom", When::EVERYWHERE),
-    ("visual-block", "<C-u>", "copy.half_page_up", When::EVERYWHERE),
-    ("visual-block", "<C-d>", "copy.half_page_down", When::EVERYWHERE),
-    ("visual-block", "y", "copy.yank", When::EVERYWHERE),
-    ("visual-block", "/", "search.forward", When::EVERYWHERE),
-    ("visual-block", "?", "search.backward", When::EVERYWHERE),
-    ("visual-block", "n", "search.next", When::EVERYWHERE),
-    ("visual-block", "N", "search.prev", When::EVERYWHERE),
+    ("visual", "h", "copy.left", When::EVERYWHERE, "left one column"),
+    ("visual", "j", "copy.down", When::EVERYWHERE, "down one line"),
+    ("visual", "k", "copy.up", When::EVERYWHERE, "up one line"),
+    ("visual", "l", "copy.right", When::EVERYWHERE, "right one column"),
+    ("visual", "w", "copy.word_forward", When::EVERYWHERE, "forward one word"),
+    ("visual", "b", "copy.word_back", When::EVERYWHERE, "back one word"),
+    ("visual", "e", "copy.word_end", When::EVERYWHERE, "to the end of this word"),
+    ("visual", "0", "copy.line_start", When::EVERYWHERE, "to the start of the line"),
+    ("visual", "^", "copy.line_first_nonblank", When::EVERYWHERE, "to the first thing on the line"),
+    ("visual", "$", "copy.line_end", When::EVERYWHERE, "to the end of the line"),
+    ("visual", "g g", "copy.top", When::EVERYWHERE, "to the oldest line kept"),
+    ("visual", "G", "copy.bottom", When::EVERYWHERE, "back to the live screen"),
+    ("visual", "<C-u>", "copy.half_page_up", When::EVERYWHERE, "up half a screen"),
+    ("visual", "<C-d>", "copy.half_page_down", When::EVERYWHERE, "down half a screen"),
+    ("visual", "y", "copy.yank", When::EVERYWHERE, "copy the selection"),
+    ("visual", "/", "search.forward", When::EVERYWHERE, "search forward through the history"),
+    ("visual", "?", "search.backward", When::EVERYWHERE, "search back through the history"),
+    ("visual", "n", "search.next", When::EVERYWHERE, "go to the next match"),
+    ("visual", "N", "search.prev", When::EVERYWHERE, "go to the previous match"),
+    ("visual-line", "h", "copy.left", When::EVERYWHERE, "left one column"),
+    ("visual-line", "j", "copy.down", When::EVERYWHERE, "down one line"),
+    ("visual-line", "k", "copy.up", When::EVERYWHERE, "up one line"),
+    ("visual-line", "l", "copy.right", When::EVERYWHERE, "right one column"),
+    ("visual-line", "w", "copy.word_forward", When::EVERYWHERE, "forward one word"),
+    ("visual-line", "b", "copy.word_back", When::EVERYWHERE, "back one word"),
+    ("visual-line", "e", "copy.word_end", When::EVERYWHERE, "to the end of this word"),
+    ("visual-line", "0", "copy.line_start", When::EVERYWHERE, "to the start of the line"),
+    (
+        "visual-line",
+        "^",
+        "copy.line_first_nonblank",
+        When::EVERYWHERE,
+        "to the first thing on the line",
+    ),
+    ("visual-line", "$", "copy.line_end", When::EVERYWHERE, "to the end of the line"),
+    ("visual-line", "g g", "copy.top", When::EVERYWHERE, "to the oldest line kept"),
+    ("visual-line", "G", "copy.bottom", When::EVERYWHERE, "back to the live screen"),
+    ("visual-line", "<C-u>", "copy.half_page_up", When::EVERYWHERE, "up half a screen"),
+    ("visual-line", "<C-d>", "copy.half_page_down", When::EVERYWHERE, "down half a screen"),
+    ("visual-line", "y", "copy.yank", When::EVERYWHERE, "copy the selection"),
+    ("visual-line", "/", "search.forward", When::EVERYWHERE, "search forward through the history"),
+    ("visual-line", "?", "search.backward", When::EVERYWHERE, "search back through the history"),
+    ("visual-line", "n", "search.next", When::EVERYWHERE, "go to the next match"),
+    ("visual-line", "N", "search.prev", When::EVERYWHERE, "go to the previous match"),
+    ("visual-block", "h", "copy.left", When::EVERYWHERE, "left one column"),
+    ("visual-block", "j", "copy.down", When::EVERYWHERE, "down one line"),
+    ("visual-block", "k", "copy.up", When::EVERYWHERE, "up one line"),
+    ("visual-block", "l", "copy.right", When::EVERYWHERE, "right one column"),
+    ("visual-block", "w", "copy.word_forward", When::EVERYWHERE, "forward one word"),
+    ("visual-block", "b", "copy.word_back", When::EVERYWHERE, "back one word"),
+    ("visual-block", "e", "copy.word_end", When::EVERYWHERE, "to the end of this word"),
+    ("visual-block", "0", "copy.line_start", When::EVERYWHERE, "to the start of the line"),
+    (
+        "visual-block",
+        "^",
+        "copy.line_first_nonblank",
+        When::EVERYWHERE,
+        "to the first thing on the line",
+    ),
+    ("visual-block", "$", "copy.line_end", When::EVERYWHERE, "to the end of the line"),
+    ("visual-block", "g g", "copy.top", When::EVERYWHERE, "to the oldest line kept"),
+    ("visual-block", "G", "copy.bottom", When::EVERYWHERE, "back to the live screen"),
+    ("visual-block", "<C-u>", "copy.half_page_up", When::EVERYWHERE, "up half a screen"),
+    ("visual-block", "<C-d>", "copy.half_page_down", When::EVERYWHERE, "down half a screen"),
+    ("visual-block", "y", "copy.yank", When::EVERYWHERE, "copy the selection"),
+    ("visual-block", "/", "search.forward", When::EVERYWHERE, "search forward through the history"),
+    ("visual-block", "?", "search.backward", When::EVERYWHERE, "search back through the history"),
+    ("visual-block", "n", "search.next", When::EVERYWHERE, "go to the next match"),
+    ("visual-block", "N", "search.prev", When::EVERYWHERE, "go to the previous match"),
     // --- the agentic bindings, which are the point of the product ---
-    ("normal", "<leader> a", "agent.picker", When::EVERYWHERE),
-    ("normal", "<leader> d", "view.dashboard", When::EVERYWHERE),
-    ("normal", "<leader> n", "agent.focus_next_awaiting", When::EVERYWHERE),
-    ("normal", "<leader> N", "agent.focus_prev_awaiting", When::EVERYWHERE),
-    ("normal", "] a", "agent.next_pane", When::EVERYWHERE),
-    ("normal", "[ a", "agent.prev_pane", When::EVERYWHERE),
-    ("normal", "] w", "agent.next_changed", When::EVERYWHERE),
-    ("normal", "[ w", "agent.prev_changed", When::EVERYWHERE),
-    ("normal", "<leader> g", "agent.spawn", When::EVERYWHERE),
-    ("normal", "<leader> G", "agent.spawn_in_new_worktree", When::EVERYWHERE),
-    ("normal", "<leader> r", "run.restart", When::EVERYWHERE),
-    ("normal", "<leader> i", "run.interrupt", When::EVERYWHERE),
-    ("normal", "<leader> K", "run.kill", When::EVERYWHERE),
-    ("normal", "<leader> l", "run.set_label", When::EVERYWHERE),
-    ("normal", "<leader> p", "run.send_prompt", When::EVERYWHERE),
-    ("normal", "<leader> b", "agent.broadcast", When::EVERYWHERE),
-    ("normal", "<leader> t", "view.transcript", When::EVERYWHERE),
-    ("normal", "<leader> e", "view.event_log", When::EVERYWHERE),
-    ("normal", "<leader> f", "worktree.picker", When::EVERYWHERE),
-    ("normal", "<leader> F", "worktree.new_session", When::EVERYWHERE),
-    ("normal", "<leader> c", "run.cancel", When::EVERYWHERE),
-    ("normal", "<leader> ?", "view.which_key", When::EVERYWHERE),
-    ("normal", "<leader> :", "mode.command", When::EVERYWHERE),
+    ("normal", "<leader> a", "agent.picker", When::EVERYWHERE, "pick an agent from a list"),
+    (
+        "normal",
+        "<leader> d",
+        "view.dashboard",
+        When::EVERYWHERE,
+        "show every run and what it is doing",
+    ),
+    (
+        "normal",
+        "<leader> n",
+        "agent.focus_next_awaiting",
+        When::EVERYWHERE,
+        "jump to the next agent waiting on you",
+    ),
+    (
+        "normal",
+        "<leader> N",
+        "agent.focus_prev_awaiting",
+        When::EVERYWHERE,
+        "jump back to the previous agent waiting on you",
+    ),
+    ("normal", "] a", "agent.next_pane", When::EVERYWHERE, "show the next agent's screen"),
+    ("normal", "[ a", "agent.prev_pane", When::EVERYWHERE, "show the previous agent's screen"),
+    (
+        "normal",
+        "] w",
+        "agent.next_changed",
+        When::EVERYWHERE,
+        "jump to the next worktree with changes in it",
+    ),
+    (
+        "normal",
+        "[ w",
+        "agent.prev_changed",
+        When::EVERYWHERE,
+        "jump back to the previous worktree with changes",
+    ),
+    ("normal", "<leader> g", "agent.spawn", When::EVERYWHERE, "start an agent"),
+    (
+        "normal",
+        "<leader> G",
+        "agent.spawn_in_new_worktree",
+        When::EVERYWHERE,
+        "start an agent on a branch of its own",
+    ),
+    ("normal", "<leader> r", "run.restart", When::EVERYWHERE, "start this agent again"),
+    ("normal", "<leader> i", "run.interrupt", When::EVERYWHERE, "interrupt this agent's turn"),
+    ("normal", "<leader> K", "run.kill", When::EVERYWHERE, "end this agent"),
+    ("normal", "<leader> l", "run.set_label", When::EVERYWHERE, "rename this agent"),
+    ("normal", "<leader> p", "run.send_prompt", When::EVERYWHERE, "type a prompt to this agent"),
+    ("normal", "<leader> b", "agent.broadcast", When::EVERYWHERE, "send one prompt to every agent"),
+    (
+        "normal",
+        "<leader> t",
+        "view.transcript",
+        When::EVERYWHERE,
+        "show this agent's turn, as artm recorded it",
+    ),
+    (
+        "normal",
+        "<leader> e",
+        "view.event_log",
+        When::EVERYWHERE,
+        "show what has happened since you attached",
+    ),
+    ("normal", "<leader> f", "worktree.picker", When::EVERYWHERE, "go to a worktree artm made"),
+    (
+        "normal",
+        "<leader> F",
+        "worktree.new_session",
+        When::EVERYWHERE,
+        "start a project on a new branch",
+    ),
+    ("normal", "<leader> c", "run.cancel", When::EVERYWHERE, "cancel what this agent is doing"),
+    ("normal", "<leader> ?", "view.which_key", When::EVERYWHERE, "show these keys"),
+    ("normal", "<leader> :", "mode.command", When::EVERYWHERE, "type an artm command"),
 ];
 
 #[cfg(test)]
@@ -1510,7 +1618,7 @@ mod tests {
             "`d` must not be the detach"
         );
         assert!(
-            !DEFAULT_BINDINGS.iter().any(|(mode, keys, action, _)| *mode == "normal"
+            !DEFAULT_BINDINGS.iter().any(|(mode, keys, action, _, _)| *mode == "normal"
                 && *keys == "d"
                 && *action == "client.detach"),
             "and the table must not carry it either"
@@ -1627,7 +1735,7 @@ mod tests {
 
     #[test]
     fn every_default_action_is_in_a_known_namespace() {
-        for (_, keys, action, _) in DEFAULT_BINDINGS {
+        for (_, keys, action, _, _) in DEFAULT_BINDINGS {
             validate_action(action)
                 .unwrap_or_else(|e| panic!("default binding {keys:?} -> {action:?}: {e}"));
         }
@@ -1757,7 +1865,7 @@ mod tests {
     fn no_chord_is_listed_twice_for_the_same_mode_and_clause() {
         let mut seen: BTreeMap<(&str, &str, When), &str> = BTreeMap::new();
         let mut clashes = Vec::new();
-        for (mode, keys, action, when) in DEFAULT_BINDINGS {
+        for (mode, keys, action, when, _desc) in DEFAULT_BINDINGS {
             if let Some(first) = seen.insert((mode, keys, *when), action) {
                 clashes.push(format!(
                     "{mode} mode binds {keys} to both {first} and {action}; \
@@ -1766,5 +1874,62 @@ mod tests {
             }
         }
         assert!(clashes.is_empty(), "{}", clashes.join("\n"));
+    }
+
+    /// **The test that makes the description a requirement rather than a
+    /// field.** A binding whose description merely restates its action with the
+    /// punctuation taken out is the lazy fill-in, and it is exactly what
+    /// `help::describe` already produces for free -- so a row doing that has
+    /// added nothing and should say something instead.
+    #[test]
+    fn every_default_binding_describes_itself_in_words() {
+        let mut thin: Vec<&str> = Vec::new();
+        for (mode, keys, action, _when, desc) in DEFAULT_BINDINGS {
+            assert!(!desc.is_empty(), "{mode} {keys} ({action}) has no description");
+            let depunctuated = action.replace(['.', '_'], " ");
+            if desc.eq_ignore_ascii_case(depunctuated.trim()) {
+                thin.push(action);
+            }
+            assert!(
+                desc.chars().next().is_some_and(|c| !c.is_uppercase()),
+                "{action}: a menu row is a phrase, not a sentence: {desc:?}"
+            );
+            assert!(!desc.ends_with('.'), "{action}: and it does not end in a full stop: {desc:?}");
+        }
+        assert!(
+            thin.is_empty(),
+            "these say no more than `help::describe` would say for free: {thin:?}"
+        );
+    }
+
+    /// Two bindings for one action say the same thing, because they *do* the
+    /// same thing -- `i`, `a` and `<Esc>` all return to insert, and three
+    /// different sentences for that would be three things to keep in step.
+    #[test]
+    fn one_action_has_one_description_however_many_keys_reach_it() {
+        let mut by_action: BTreeMap<&str, &str> = BTreeMap::new();
+        for (_mode, keys, action, _when, desc) in DEFAULT_BINDINGS {
+            if let Some(first) = by_action.insert(action, desc) {
+                assert_eq!(
+                    first, *desc,
+                    "`{action}` is described two ways, and `{keys}` is the second"
+                );
+            }
+        }
+    }
+
+    /// The resolved map carries them, which is what the which-key panel reads.
+    #[test]
+    fn a_resolved_binding_carries_its_description() {
+        let map = Keymap::resolve(&crate::KeymapConfig::default()).expect("the defaults resolve");
+        let (_, _, binding) = map
+            .iter()
+            .find(|(_, _, b)| b.action == "agent.focus_next_awaiting")
+            .expect("the default keymap binds it");
+        assert_eq!(
+            binding.desc.as_deref(),
+            Some("jump to the next agent waiting on you"),
+            "which is worth a great deal more than `agent focus next awaiting`"
+        );
     }
 }

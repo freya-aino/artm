@@ -308,6 +308,15 @@ pub struct UiConfig {
     pub status_right: String,
     pub status_interval: Millis,
     pub true_color: bool,
+    /// Which glyph vocabulary the client draws with.
+    ///
+    /// `"detect"` reads `$TERM` and the locale, which is all the evidence there
+    /// is -- nothing replies to a query about a font. Overridable in both
+    /// directions because detection can only ever be a guess: a user on a
+    /// terminal artm reads as a Linux VT may have a font that draws everything,
+    /// and a user whose `$TERM` says `xterm-256color` may be looking at a
+    /// console that draws none of it.
+    pub glyphs: GlyphSet,
     /// Milliseconds between frames. Floored at 8 ms by the daemon.
     pub frame_interval: Millis,
 }
@@ -326,6 +335,7 @@ impl Default for UiConfig {
             status_right: "{runs} {worktree}{dirty} {time:%H:%M}".into(),
             status_interval: Millis(1000),
             true_color: true,
+            glyphs: GlyphSet::Detect,
             frame_interval: Millis(16),
         }
     }
@@ -709,23 +719,18 @@ pub const INERT_KEYS: &[(&str, &str)] = &[
     // `TermCaps::from_env` decides colour depth from `$COLORTERM`, and a
     // terminal's own answer is better evidence than a config file's.
     ("ui.true_color", "colour depth is detected from $COLORTERM instead"),
-    // The whole subsystem. Nothing reads `on`, runs `command`, rings `bell`, or
-    // substitutes `${title}`; `artm` reports these states on screen only.
-    ("notify.on", NOTIFY_UNIMPLEMENTED),
-    ("notify.command", NOTIFY_UNIMPLEMENTED),
-    ("notify.min_interval", NOTIFY_UNIMPLEMENTED),
-    ("notify.coalesce", NOTIFY_UNIMPLEMENTED),
-    ("notify.bell", NOTIFY_UNIMPLEMENTED),
-    ("notify.title", NOTIFY_UNIMPLEMENTED),
-    ("notify.body", NOTIFY_UNIMPLEMENTED),
+    // `[notify]` came off this list entirely. The client rings the bell and
+    // sends the notification sequence (`artm_term::notify`, `artm::attach`) and
+    // the daemon runs `command`, honouring `min_interval` and `coalesce`
+    // (`artmd::notify`). Kept as a comment rather than deleted silently,
+    // because the point of this list is that each row is a debt and this is
+    // what paying one looks like.
 ];
 
 /// Shared reasons, so [`INERT_KEYS`] groups into one warning per cause rather
 /// than fifteen lines that each say the same thing.
 const STATUS_HARDCODED: &str = "the status row's segments are composed in code";
 const FRAME_HARDCODED: &str = "the pane frame and title are drawn in code";
-const NOTIFY_UNIMPLEMENTED: &str = "nothing delivers notifications yet, on screen or off, so these describe a \
-     notification artm will not send";
 
 /// How hard the model is told to think, and the only quality-for-spend knob this
 /// model generation has.
@@ -1385,6 +1390,18 @@ impl Default for WorktreeConfig {
 #[serde(default, deny_unknown_fields)]
 pub struct NotifyConfig {
     pub on: Vec<TaskState>,
+    /// Which escape sequence the *client* notifies with, or `"none"`.
+    ///
+    /// Separate from [`Self::command`] because the two reach different
+    /// machines, and that is the whole point: artm is routinely a client at the
+    /// far end of an ssh connection, so a sequence the terminal interprets
+    /// lands in front of the user while a command run by the daemon lands on
+    /// the host the agents are on. Both are wanted; neither replaces the other.
+    ///
+    /// Detected from `$TERM` and `$TERM_PROGRAM` when unset, which is the only
+    /// evidence there is -- nothing replies to a notification sequence, so
+    /// there is nothing to probe with. See `artm_term::notify`.
+    pub protocol: NotifyProtocol,
     /// Argv template. A command rather than a D-Bus dependency, so artm stays
     /// nimble and works under any notification daemon or none. An exec key.
     pub command: Vec<String>,
@@ -1399,6 +1416,7 @@ impl Default for NotifyConfig {
     fn default() -> Self {
         Self {
             on: vec![TaskState::AwaitingInput, TaskState::Failed, TaskState::Stalled],
+            protocol: NotifyProtocol::Detect,
             command: vec![
                 "notify-send".into(),
                 "-a".into(),
@@ -1413,6 +1431,43 @@ impl Default for NotifyConfig {
             body: "${label} (${duration})".into(),
         }
     }
+}
+
+/// Which glyph vocabulary the client's own chrome is drawn with.
+///
+/// See `artm_core::TaskState::ascii_glyph`, which holds the ASCII table, and
+/// `artm_term::TermCaps::unicode`, which is what `Detect` resolves to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GlyphSet {
+    /// Read `$TERM`, `$LC_ALL`, `$LC_CTYPE` and `$LANG`.
+    #[default]
+    Detect,
+    /// `◐ ◆ ● ○ ✓ ✗ ⊘ ◌ ◍` and the box drawing block.
+    Unicode,
+    /// `! * > . ~ v x k ? +`, and `- | +` for frames.
+    Ascii,
+}
+
+/// Which notification sequence the client emits.
+///
+/// Mirrors `artm_term::notify::Protocol` rather than importing it, the way
+/// [`Effort`] mirrors `artm_provider::Effort`: this crate is below artm-term
+/// and a configuration schema that depended on a rendering crate would invert
+/// the dependency. The `Detect` variant is the one that does not exist there,
+/// because detection is a client-startup question and not a wire value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NotifyProtocol {
+    /// Read `$TERM` and `$TERM_PROGRAM` at startup.
+    #[default]
+    Detect,
+    /// OSC 99, kitty's own.
+    Kitty,
+    /// OSC 777, the broadest answer elsewhere.
+    Osc777,
+    /// Send no sequence. The bell and `notify.command` are unaffected.
+    None,
 }
 
 // ---------------------------------------------------------------- hooks

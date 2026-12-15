@@ -18,7 +18,11 @@ log_level = "info"
 
 [ui]
 scrollback_lines = 100_000
-status_right = "{runs} {worktree}{dirty} {time:%H:%M}"
+# The status row is composed in code and reads none of `status_left`,
+# `status_center`, `status_right`, `status_position` or `status_interval` yet.
+# Setting one loads, and warns: see `schema::INERT_KEYS`. Left commented so this
+# example shows what artm does rather than what it will.
+# status_right = "{runs} {worktree}{dirty} {time:%H:%M}"
 # What the mouse is for. `passthrough` is the default and now means what it
 # says: tracking is enabled on the real terminal only while the program in the
 # pane has asked for it, and the reports reach that program byte for byte. At a
@@ -116,7 +120,15 @@ delete_branch_on_remove = false
 
 # ---------------------------------------------------------------- notification
 
-[notify]
-on = ["awaiting_input", "failed", "stalled"]
-min_interval = "10s"
-bell = "awaiting_input"
+# Not implemented. Nothing reads `on`, runs `command`, rings `bell` or
+# substitutes `${title}`: artm reports these states on screen and has no channel
+# off it. Every key here is in `schema::INERT_KEYS`, so setting one loads and
+# warns rather than going quiet. The shape is settled and shown here on purpose
+# -- `command` is an argv template rather than a D-Bus dependency, so it works
+# under any notification daemon or none -- but it is a promise, not a feature,
+# and this example does not set it.
+#
+#   [notify]
+#   on = ["awaiting_input", "failed", "stalled"]
+#   min_interval = "10s"
+#   bell = "awaiting_input"

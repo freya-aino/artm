@@ -248,13 +248,14 @@ with no `base_url`, an empty credential reference); a retired sampling key
 `provider.effort` rather than serde's "unknown field"; a sandbox bind onto a
 credential path; a budget that keeps no output or a line cap too small to split; a run with a zero ceiling or a zero resource bound; `cwd = "fixed"`
 with no `cwd_fixed`; a zero scrollback limit, which the grid cannot honour; a
-hook on a point artm never reaches.
+hook on a point that does not exist.
 
 **Warned, load continues** — an untrusted project config; a stripped exec key; a
 model this build has not heard of; a sandbox turned off or opened to the
 network; `run.max_wall = "never"`; a swap bound with no memory bound; a scrollback byte
-budget that makes `scrollback_lines` unreachable; hooks configured
-while no executor exists.
+budget that makes `scrollback_lines` unreachable; a hook on a point artm does
+not reach yet; **a key the user set that this build accepts and does not
+honour**.
 Warnings are collected into `Loaded::warnings` and surfaced by the caller, never
 printed from this crate.
 
@@ -262,6 +263,22 @@ printed from this crate.
 credential and prompt enums, so an extra key next to `kind` cannot hide there.
 A typo'd key is an error with a line number, not a setting that silently does
 nothing.
+
+Which leaves the harder case: a key spelled **right** that does nothing. It
+passes the schema, `artm config dump --origin` attributes it to the user's own
+file, and the behaviour never changes — indistinguishable, from the outside,
+from artm being broken. `schema::INERT_KEYS` pairs every such key with why it is
+inert, and a load warns about the ones the *user* set, grouped by cause so that
+fifteen keys are not fifteen lines. Every leaf has an origin, defaults included,
+which is what makes "the user set it" answerable at all. Currently inert: the
+five `ui.status_*` keys and `ui.pane_border` / `ui.pane_title` (the status row
+and the frame are composed in code), `ui.true_color` (`$COLORTERM` is better
+evidence), and all seven `notify.*` keys (nothing delivers a notification yet,
+on screen or off). A warning and not a refusal, for the reason the trust gate
+gives: a configuration written for a later artm must still load. `docs/examples`
+keeps every one of them commented out, asserted by
+`the_shipped_example_layers_load_as_a_real_configuration` — an example that
+warns on load teaches a user to skip warnings.
 
 Every field has a default, so an empty config file is valid and a layer may set
 one key. Durations accept units or bare milliseconds; sizes accept binary and

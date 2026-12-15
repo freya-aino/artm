@@ -675,6 +675,58 @@ pub const RETIRED_KEYS: &[(&str, &str)] = &[
     ),
 ];
 
+/// Keys this build accepts, documents, and does not yet honour, each paired
+/// with why it is inert.
+///
+/// The counterpart to [`RETIRED_KEYS`] and the sibling of
+/// [`crate::UNREACHED_HOOK_POINTS`], and the quietest of the three failures.
+/// `deny_unknown_fields` catches a key that is spelled wrong. Nothing catches a
+/// key that is spelled *right* and does nothing: it survives the schema, it
+/// round-trips through `artm config dump`, `--origin` names the user's own file
+/// for it, and the behaviour never changes. A user cannot tell that case from a
+/// setting that is working, and the natural conclusion is that artm is broken
+/// rather than that the key is unimplemented.
+///
+/// A warning rather than a refusal, for the reason the trust gate's is: a
+/// configuration written for a later artm must still load. The promise here is
+/// only that artm will not pretend.
+///
+/// **Each entry is a debt, and the test that guards this list is the one that
+/// pays it down**: the day a key is honoured, its row comes out, and
+/// `every_inert_key_exists_in_the_schema` makes sure no row outlives the key it
+/// names.
+pub const INERT_KEYS: &[(&str, &str)] = &[
+    // The status row is assembled in `Attachment::status_line`, which composes
+    // its segments in code and consults none of these.
+    ("ui.status_left", STATUS_HARDCODED),
+    ("ui.status_center", STATUS_HARDCODED),
+    ("ui.status_right", STATUS_HARDCODED),
+    ("ui.status_position", STATUS_HARDCODED),
+    ("ui.status_interval", STATUS_HARDCODED),
+    // `paint.rs` draws one frame style and one title layout.
+    ("ui.pane_border", FRAME_HARDCODED),
+    ("ui.pane_title", FRAME_HARDCODED),
+    // `TermCaps::from_env` decides colour depth from `$COLORTERM`, and a
+    // terminal's own answer is better evidence than a config file's.
+    ("ui.true_color", "colour depth is detected from $COLORTERM instead"),
+    // The whole subsystem. Nothing reads `on`, runs `command`, rings `bell`, or
+    // substitutes `${title}`; `artm` reports these states on screen only.
+    ("notify.on", NOTIFY_UNIMPLEMENTED),
+    ("notify.command", NOTIFY_UNIMPLEMENTED),
+    ("notify.min_interval", NOTIFY_UNIMPLEMENTED),
+    ("notify.coalesce", NOTIFY_UNIMPLEMENTED),
+    ("notify.bell", NOTIFY_UNIMPLEMENTED),
+    ("notify.title", NOTIFY_UNIMPLEMENTED),
+    ("notify.body", NOTIFY_UNIMPLEMENTED),
+];
+
+/// Shared reasons, so [`INERT_KEYS`] groups into one warning per cause rather
+/// than fifteen lines that each say the same thing.
+const STATUS_HARDCODED: &str = "the status row's segments are composed in code";
+const FRAME_HARDCODED: &str = "the pane frame and title are drawn in code";
+const NOTIFY_UNIMPLEMENTED: &str = "nothing delivers notifications yet, on screen or off, so these describe a \
+     notification artm will not send";
+
 /// How hard the model is told to think, and the only quality-for-spend knob this
 /// model generation has.
 ///

@@ -22,6 +22,13 @@ directory and being loaded by the same test the paragraph below boasts about —
 a table of files that omits a file is the one kind of staleness the loading test
 cannot catch, because the test reads the directory and the table is prose.
 
+`config.toml` has since lost two more lines to the same honesty: a
+`status_right` and a `[notify]` block that this build accepts and ignores. They
+are commented out with the reason beside them, and `schema::INERT_KEYS` is what
+turns setting one into a load-time warning instead of a mystery. The loading
+test now also asserts these examples warn about nothing, because an example that
+warns teaches a reader to skip warnings.
+
 Every root also has an environment override — `ARTM_CONFIG_DIR`,
 `ARTM_STATE_DIR`, `ARTM_CACHE_DIR` — so trying these out need not touch your
 real configuration:

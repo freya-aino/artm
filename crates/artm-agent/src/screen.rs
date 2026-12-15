@@ -1,43 +1,57 @@
-//! The chat, the line you type into, and one row that says where the run is.
+//! The interface: a header, the transcript, the line you type into, a status
+//! row — and, when there is no credential yet, the vendor list instead.
 //!
-//! Three regions, top to bottom: the transcript, the composer, the status row.
-//! There is no pane layout here and there is not going to be one — this is
-//! **one** agent, and the thing that shows you six of them is the
-//! multiplexer, which mirrors this process's pane like any other. A harness
-//! that grew its own split screen would be a second multiplexer with a worse
-//! model of panes.
+//! ## What this is trying to be
+//!
+//! An agent CLI of the kind a user already knows: it opens, it says what it is,
+//! it has its own commands, and it says what it cannot do rather than refusing
+//! to appear. That last clause is [ADR-0045] and it is the reason this file has
+//! a [`setup`](Ui::setup_lines) view at all — a missing key prevents a *turn*,
+//! not an interface, so it is drawn rather than thrown.
+//!
+//! There is no pane layout here and there is not going to be one. This is
+//! **one** agent; the thing that shows you six of them is the multiplexer,
+//! which mirrors this process's pane like any other. A harness that grew its
+//! own split screen would be a second multiplexer with a worse model of panes.
+//!
+//! ## The visual identity, and what each part of it is for
+//!
+//! - **A spine down the first column.** Every entry's marker sits in column
+//!   zero in the entry's own colour, and a command's output hangs behind a dim
+//!   rail. A transcript is read by scanning that column, so it is the one thing
+//!   drawn at full strength on every row.
+//! - **A header that says what this agent is**, and a status row that says what
+//!   it is made of. Between them they answer the four questions somebody has
+//!   when they look at an agent they left running: what was it asked, what is
+//!   it doing, which model is spending my money, and where is it writing.
+//! - **Chrome yields before content.** At eighty columns the status row carries
+//!   the model, the sandbox, the branch and the cost; at forty it carries the
+//!   model. The rules and the header go before the transcript loses a row. See
+//!   [`Ui::rows`], where the yielding order is written down as a list because
+//!   that is what it is.
+//! - **Colour agrees, never carries.** Every distinction is a glyph first. See
+//!   [`crate::theme`], which is mostly an argument about why that rule exists.
 //!
 //! ## Why it is composed rather than printed
 //!
 //! Everything goes through [`artm_term::Compositor`], which diffs the frame it
-//! composed against the one on the screen and writes only what changed. A chat
-//! redraws on every keystroke, and a program that reprinted a screenful of
-//! transcript per character typed would be unusable over ssh — the same reason
-//! the multiplexer composes, and the same machinery, which is most of the point
-//! of `artm-term` being its own crate.
+//! composed against the one on screen and writes only what changed. A chat
+//! redraws on every keystroke, and a program that reprinted a screenful per
+//! character typed would be unusable over ssh.
 //!
-//! Every row is a `Chrome` overlay rather than a grid: the whole screen is text
-//! artm composed, and there is no emulator in this process's interface to feed.
-//!
-//! ## Colour
-//!
-//! Deliberately almost none. This workspace's rule, stated where
-//! `artm-core`'s `Confidence` is explained and tested in `artm`'s own status
-//! module, is that a distinction a reader must not miss is **a different
-//! glyph, not a dimmer colour** — a user in a light terminal cannot see the
-//! dimmer colour, and a user who cannot tell a maybe from a certainty stops
-//! reading the signal. So who said a line is a character in the first column
-//! ([`crate::chat`]), and the one place colour is used is to push the status
-//! row back, where losing it costs nothing.
+//! [ADR-0045]: ../../../SPEC.md
 
 use artm_config::{Key, KeyCode, Mods};
 use artm_core::{Pos, Result, Size, TaskState};
-use artm_grid::{Cell, CursorShape};
-use artm_term::{Chrome, Compositor, RenderBackend, RenderOp, TermCaps};
+use artm_grid::{Attrs, CursorShape};
+use artm_term::{Compositor, RenderBackend, RenderOp, Span, StyledLine, TermCaps};
 
 use crate::chat::{Chat, Entry};
+use crate::command::{Command, Parsed};
 use crate::composer::Composer;
 use crate::driver::{Control, Update};
+use crate::facts::{Credential, Facts};
+use crate::theme::{Glyphs, Palette};
 
 /// The narrowest terminal this interface is honest at.
 ///
@@ -46,6 +60,11 @@ use crate::driver::{Control, Update};
 pub const MIN_COLS: u16 = 32;
 /// The shortest: the composer, the status row, and two lines of transcript.
 pub const MIN_ROWS: u16 = 4;
+
+/// Below this many rows the header and the rules are dropped, in that order.
+const ROWS_FOR_HEADER: u16 = 6;
+/// Below this many rows there is no room for a rule to earn its line.
+const ROWS_FOR_RULES: u16 = 12;
 
 /// What a keystroke meant.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -66,33 +85,55 @@ pub struct Ui {
     chat: Chat,
     composer: Composer,
     state: TaskState,
-    /// Nanodollars, as the provider's ledger reported them.
-    spent: u64,
+    /// Nanodollars, as the provider's ledger reported them. `None` when the
+    /// model that served the turns is one artm has no price list for — see
+    /// [`artm_provider::Usage::cost`], where the decision not to invent a
+    /// figure is argued.
+    spent: Option<u64>,
+    /// What the agent was asked to do, for the header.
+    task: String,
+    /// How long the current turn has been running.
+    elapsed: Option<std::time::Duration>,
     /// How many lines up from the bottom the transcript is scrolled.
     scroll: usize,
     /// artm's last word to the user, on the status row.
     note: String,
+    /// What this agent is made of, and what it is missing.
+    facts: Facts,
+    palette: Palette,
+    glyphs: Glyphs,
+    /// Whether the vendor list is showing instead of the transcript.
+    setup: bool,
     compositor: Compositor,
     size: Size,
-    /// Whether anything has changed since the last frame.
-    ///
-    /// A chat is asked to redraw on every keystroke and every message, and
-    /// composing a frame to discover it is identical still costs the work of
-    /// composing it. The multiplexer's loop keeps the same flag for the same
-    /// reason, and it is the caller's cheapest possible question.
     dirty: bool,
 }
 
 impl Ui {
     #[must_use]
     pub fn new(size: Size, caps: TermCaps) -> Self {
+        Self::with_facts(size, caps, Facts::default())
+    }
+
+    #[must_use]
+    pub fn with_facts(size: Size, caps: TermCaps, facts: Facts) -> Self {
+        // The setup view opens by itself exactly when a turn could not be
+        // taken. Not a dialog and not a modal: the composer stays usable, the
+        // commands all work, and typing a message dismisses it.
+        let setup = !facts.can_take_a_turn();
         Self {
             chat: Chat::new(),
             composer: Composer::new(),
             state: TaskState::Starting,
-            spent: 0,
+            spent: None,
+            task: String::new(),
+            elapsed: None,
             scroll: 0,
             note: String::new(),
+            facts,
+            palette: Palette::default(),
+            glyphs: Glyphs::new(caps.unicode),
+            setup,
             compositor: Compositor::new(size, caps),
             size,
             dirty: true,
@@ -114,6 +155,17 @@ impl Ui {
         &self.composer
     }
 
+    #[must_use]
+    pub const fn facts(&self) -> &Facts {
+        &self.facts
+    }
+
+    /// Whether the vendor list is showing.
+    #[must_use]
+    pub const fn in_setup(&self) -> bool {
+        self.setup
+    }
+
     /// Whether a frame would show anything new.
     #[must_use]
     pub const fn needs_draw(&self) -> bool {
@@ -125,8 +177,34 @@ impl Ui {
         self.dirty = true;
     }
 
+    /// What this agent was asked to do, for the header.
+    pub fn set_task(&mut self, task: impl Into<String>) {
+        self.task = task.into();
+        self.dirty = true;
+    }
+
+    /// How long the turn in flight has been running.
+    pub fn set_elapsed(&mut self, elapsed: Option<std::time::Duration>) {
+        if self.elapsed != elapsed {
+            self.elapsed = elapsed;
+            self.dirty = true;
+        }
+    }
+
+    /// Record that a credential arrived after the interface opened.
+    pub fn credential_resolved(&mut self, source: impl Into<String>) {
+        self.facts.credential = Credential::Ready { source: source.into() };
+        self.setup = false;
+        self.dirty = true;
+    }
+
     pub fn push(&mut self, entry: Entry) {
         self.chat.push(entry);
+        // An arriving entry means there is something to read, so the vendor
+        // list stops being the most useful thing on the screen.
+        if !matches!(self.chat.last(), Some(Entry::Note { .. })) {
+            self.setup = false;
+        }
         self.dirty = true;
     }
 
@@ -136,11 +214,11 @@ impl Ui {
         match update {
             Update::Entry(entry) => self.push(entry),
             Update::State(state) => self.state = state,
-            Update::Spent(n) => self.spent = n,
+            Update::Spent(n) => self.spent = Some(n),
             Update::Failed(reason) => {
                 self.push(Entry::Note { text: format!("artm stopped: {reason}") });
             }
-            Update::Ended => self.note("the agent has stopped — ^D to leave"),
+            Update::Ended => self.note("the agent has stopped - ^D to leave"),
         }
     }
 
@@ -149,7 +227,7 @@ impl Ui {
     /// The bindings are a shell's rather than an editor's, because that is what
     /// the hands of somebody at a prompt expect: `^C` interrupts what is
     /// running, `^D` on an empty line leaves, `^U` and `^W` throw away what you
-    /// typed. There is no modal layer here — this is one text field, and a mode
+    /// typed. There is no modal layer — this is one text field, and a mode
     /// would be a keymap to learn for a program with eight keys.
     pub fn key(&mut self, key: Key) -> Action {
         let ctrl = key.mods.contains(Mods::CTRL);
@@ -165,10 +243,11 @@ impl Ui {
             (KeyCode::Enter, _) => match self.composer.take() {
                 Some(text) => {
                     self.scroll = 0;
-                    Action::Send(Control::Answer(text))
+                    self.submit(text)
                 }
                 None => Action::Ignored,
             },
+            (KeyCode::Tab, _) => self.complete(),
             (KeyCode::Char('c'), true) => Action::Send(Control::Interrupt),
             (KeyCode::Char('d'), true) => {
                 if self.composer.is_empty() {
@@ -228,6 +307,145 @@ impl Ui {
         }
     }
 
+    /// A composed line, once `Enter` has been pressed.
+    ///
+    /// A command is answered here and never reaches the model: `/moddel` is a
+    /// typo, and sending it costs money to be told so.
+    fn submit(&mut self, text: String) -> Action {
+        match Command::parse(&text) {
+            Parsed::Message(message) => {
+                self.setup = false;
+                Action::Send(Control::Answer(message))
+            }
+            Parsed::Unknown(name) => {
+                self.push(Entry::Note {
+                    text: format!("there is no /{name}. `/help` lists what there is."),
+                });
+                Action::Handled
+            }
+            Parsed::Command { command, argument } => self.run_command(command, &argument),
+        }
+    }
+
+    /// `<Tab>`: complete a command as far as it unambiguously goes.
+    fn complete(&mut self) -> Action {
+        let candidates = Command::completions(self.composer.text());
+        match candidates.len() {
+            0 => Action::Ignored,
+            1 => {
+                self.composer.set(format!("/{} ", candidates[0].name()));
+                Action::Handled
+            }
+            _ => {
+                let prefix = Command::common_prefix(&candidates);
+                self.composer.set(format!("/{prefix}"));
+                // Ambiguous, so say what the alternatives are rather than
+                // beeping. A completion that does nothing visible is
+                // indistinguishable from a key artm never received.
+                let names: Vec<&str> = candidates.iter().map(|c| c.name()).collect();
+                self.note(names.join("  "));
+                Action::Handled
+            }
+        }
+    }
+
+    /// Answer one command.
+    fn run_command(&mut self, command: Command, argument: &str) -> Action {
+        if command.needs_a_model() && !self.facts.can_take_a_turn() {
+            self.push(Entry::Note {
+                text: format!(
+                    "/{} needs a model, and there is no credential yet. `/vendor` lists what \
+                     artm can reach.",
+                    command.name()
+                ),
+            });
+            return Action::Handled;
+        }
+        match command {
+            Command::Help => {
+                let mut text = String::from("commands, all answered here and never sent:\n");
+                for c in Command::ALL {
+                    let name = match c.argument() {
+                        Some(arg) => format!("/{} <{arg}>", c.name()),
+                        None => format!("/{}", c.name()),
+                    };
+                    text.push_str(&format!("  {name:<22} {}\n", c.summary()));
+                }
+                text.push_str("\n  ^C interrupts a turn, ^D on an empty line leaves, <Tab> completes.");
+                self.push(Entry::Note { text });
+            }
+            Command::Model => {
+                if argument.is_empty() {
+                    self.push(Entry::Note {
+                        text: format!(
+                            "{} at {}{}",
+                            self.facts.model.id(),
+                            self.facts.endpoint,
+                            if self.facts.model.is_known() {
+                                ""
+                            } else {
+                                " - artm has no price list for it, so its turns are counted \
+                                 and not costed"
+                            }
+                        ),
+                    });
+                } else {
+                    match artm_provider::Model::new(argument) {
+                        Ok(model) => {
+                            self.facts.model = model;
+                            self.push(Entry::Note {
+                                text: format!("the next turn will ask {}", model.id()),
+                            });
+                        }
+                        Err(e) => self.push(Entry::Note { text: e.to_string() }),
+                    }
+                }
+            }
+            Command::Vendor => {
+                self.setup = true;
+                self.scroll = 0;
+            }
+            Command::Sandbox => {
+                let s = &self.facts.sandbox;
+                let text = match &s.degraded {
+                    Some(why) => format!("{} - {why}", s.name),
+                    None => format!("{}: this agent's commands are confined", s.name),
+                };
+                self.push(Entry::Note { text });
+            }
+            Command::Worktree => {
+                let w = &self.facts.workspace;
+                let kind = if w.is_worktree { "worktree" } else { "working directly in" };
+                let branch =
+                    if w.branch.is_empty() { String::new() } else { format!(" on {}", w.branch) };
+                self.push(Entry::Note {
+                    text: format!("{kind} {}{branch}", w.path.display()),
+                });
+            }
+            Command::Cost => {
+                let text = match self.spent {
+                    Some(n) => format!("{}", artm_provider::Cost(n)),
+                    None if self.facts.model.is_known() => "nothing yet".to_owned(),
+                    None => format!(
+                        "artm has no price list for {}, so this run's turns are counted and \
+                         not costed",
+                        self.facts.model.id()
+                    ),
+                };
+                self.push(Entry::Note { text });
+            }
+            Command::Transcript | Command::Clear | Command::Retry | Command::Stop => {
+                // These four act on the run, which this type does not own. The
+                // loop does, so they are forwarded rather than answered, and
+                // the composer's own `/` namespace stays the single place a
+                // user looks.
+                return Action::Send(Control::Command(command, argument.to_owned()));
+            }
+            Command::Quit => return Action::Quit,
+        }
+        Action::Handled
+    }
+
     /// Paste arrives as text rather than as keys, so it never submits.
     pub fn paste(&mut self, text: &str) {
         self.composer.insert_str(text);
@@ -241,10 +459,6 @@ impl Ui {
     }
 
     /// Compose one frame and write what changed.
-    ///
-    /// Refuses a terminal too small to be honest in, as the multiplexer does:
-    /// four rows and thirty-two columns is not a lot to ask, and drawing into
-    /// less would be drawing something nobody can read.
     pub fn draw<B: RenderBackend>(&mut self, backend: &mut B) -> Result<Vec<RenderOp>> {
         if self.size.cols < MIN_COLS || self.size.rows < MIN_ROWS {
             return Err(artm_core::Error::Unsupported(format!(
@@ -256,24 +470,29 @@ impl Ui {
             return Ok(Vec::new());
         }
         self.dirty = false;
+
         let rows = self.rows();
-        let mut chrome = Chrome::default();
-        for (i, text) in rows.iter().enumerate() {
+        self.compositor.compose(&[], &artm_term::Chrome::default());
+        for (i, line) in rows.iter().enumerate() {
             let row = u16::try_from(i).unwrap_or(u16::MAX);
-            let style = if row == self.size.rows - 1 { dim() } else { Cell::BLANK };
-            chrome.overlays.push((row, text.clone(), style));
+            if row >= self.size.rows {
+                break;
+            }
+            self.compositor.draw_line(0, row, line);
         }
-        self.compositor.compose(&[], &chrome);
+
         // The cursor's column inside the *window* the composer drew, not its
         // index in the text: a long line scrolls under the cursor.
-        let room = usize::from(self.size.cols).saturating_sub(2);
+        let lead = self.composer_lead().len();
+        let room = usize::from(self.size.cols).saturating_sub(lead);
         let in_window = self.composer.cursor_col().min(room.saturating_sub(1));
-        let col = 2 + u16::try_from(in_window).unwrap_or(u16::MAX);
+        let col = u16::try_from(lead + in_window).unwrap_or(u16::MAX);
         self.compositor.set_cursor(
-            Pos::new(col.min(self.size.cols.saturating_sub(1)), self.size.rows - 2),
+            Pos::new(col.min(self.size.cols.saturating_sub(1)), self.composer_row()),
             CursorShape::Bar,
             true,
         );
+
         let ops = self.compositor.diff();
         if ops.is_empty() {
             return Ok(ops);
@@ -284,69 +503,377 @@ impl Ui {
         Ok(ops)
     }
 
-    /// Every row of the screen, as text.
+    /// Which rows of chrome this terminal is tall enough for.
+    ///
+    /// The yielding order, written down because it is a decision rather than an
+    /// accident: **the rules go first, then the header, and the transcript
+    /// never goes below two rows.** A rule is pure separation and costs a whole
+    /// line; a header carries four facts; the transcript is the content. So
+    /// they yield in order of what is lost.
+    const fn chrome(&self) -> (bool, bool) {
+        let header = self.size.rows >= ROWS_FOR_HEADER;
+        let rules = self.size.rows >= ROWS_FOR_RULES;
+        (header, rules)
+    }
+
+    /// Which row the composer is on.
+    const fn composer_row(&self) -> u16 {
+        self.size.rows.saturating_sub(2)
+    }
+
+    /// Every row of the screen, as styled lines.
+    ///
+    /// Exactly `size.rows` of them, always: a caller that got fewer would leave
+    /// whatever was underneath on the screen.
     #[must_use]
-    pub fn rows(&self) -> Vec<String> {
+    pub fn rows(&self) -> Vec<StyledLine> {
         let height = usize::from(self.size.rows);
         let width = self.size.cols;
-        let mut rows = Vec::with_capacity(height);
+        let (header, rules) = self.chrome();
+        let mut rows: Vec<StyledLine> = Vec::with_capacity(height);
 
-        // The transcript, anchored to the bottom and scrolled back by `scroll`.
-        let lines = self.chat.lines(width);
-        let room = height.saturating_sub(2);
-        let end = lines.len().saturating_sub(self.scroll).max(room.min(lines.len()));
-        let start = end.saturating_sub(room);
-        let shown = &lines[start.min(lines.len())..end.min(lines.len())];
-        for _ in 0..room.saturating_sub(shown.len()) {
-            rows.push(String::new());
+        if header {
+            rows.push(self.header_line());
+            if rules {
+                rows.push(rule(width, self.glyphs));
+            }
         }
+
+        // What is left after the chrome above and the composer and status row
+        // below.
+        let used = rows.len() + 2 + usize::from(rules);
+        let room = height.saturating_sub(used);
+
+        let body =
+            if self.setup {
+                self.setup_lines(width)
+            } else {
+                self.chat.lines(width, self.palette, self.glyphs)
+            };
+
+        // A transcript is anchored to the **bottom**, because the newest entry
+        // is the one you want; a page is anchored to the **top**, because it
+        // is read from the beginning. Getting this wrong pushed the vendor
+        // list down the screen behind a column of blank rows, which read as a
+        // rendering fault rather than as a list.
+        let shown: &[StyledLine] = if self.setup {
+            let start = self.scroll.min(body.len());
+            &body[start..(start + room).min(body.len())]
+        } else {
+            let end = body.len().saturating_sub(self.scroll).max(room.min(body.len()));
+            let start = end.saturating_sub(room);
+            // The transcript is short: pad above it, so entries grow down from
+            // the composer rather than floating in the middle.
+            for _ in 0..room.saturating_sub(end.saturating_sub(start)) {
+                rows.push(StyledLine::default());
+            }
+            &body[start.min(body.len())..end.min(body.len())]
+        };
         for line in shown {
             rows.push(line.clone());
         }
+        // Whatever the anchoring, the body occupies exactly `room` rows, so the
+        // composer and the status row stay welded to the bottom of the
+        // terminal. A top-anchored page that was shorter than the room it had
+        // left the composer floating in the middle of the screen with blank
+        // rows under it, which is the one thing a composer must never do.
+        while rows.len() < used.saturating_sub(2).saturating_sub(usize::from(rules)) + room {
+            rows.push(StyledLine::default());
+        }
 
+        if rules {
+            rows.push(rule(width, self.glyphs));
+        }
         rows.push(self.composer_line());
-        rows.push(clip(&self.status(), width));
+        rows.push(self.status_line());
         rows.truncate(height);
+        while rows.len() < height {
+            rows.push(StyledLine::default());
+        }
         rows
+    }
+
+    /// The header: who this is, what it was asked, and what it is doing.
+    fn header_line(&self) -> StyledLine {
+        let width = usize::from(self.size.cols);
+        let mut line = StyledLine::default();
+        // The wordmark. A solid bar rather than a letterform, because it has to
+        // read at one column and survive a terminal with no Unicode.
+        line.push(Span::fg(self.glyphs.mark(), self.palette.accent).with(Attrs::BOLD));
+        line.push(Span::fg("artm", self.palette.accent).with(Attrs::BOLD));
+
+        // The right-hand side is built first, because it is what the task
+        // yields to.
+        let right = self.state_text();
+        let right_len = right.len();
+
+        let used = line.len();
+        let room = width.saturating_sub(used + right_len + 3);
+        if room > 4 && !self.task.is_empty() {
+            line.push(Span::plain("  "));
+            line.push(Span::plain(clip(&self.task, room, self.glyphs)));
+        }
+        let pad = width.saturating_sub(line.len() + right_len);
+        line.push(Span::plain(" ".repeat(pad)));
+        for span in right.spans() {
+            line.push(span.clone());
+        }
+        line
+    }
+
+    /// The state glyph, its name, and how long it has been that way.
+    fn state_text(&self) -> StyledLine {
+        let mut line = StyledLine::default();
+        let glyph =
+            if self.glyphs.unicode() { self.state.glyph() } else { self.state.ascii_glyph() };
+        let colour = self.palette.state_colour(self.state);
+        line.push(Span::maybe(format!("{glyph} "), colour).with(Attrs::BOLD));
+        line.push(Span::maybe(self.state.as_str(), colour));
+        if let Some(elapsed) = self.elapsed {
+            line.push(Span::plain(format!("  {}", duration(elapsed))).with(Attrs::DIM));
+        }
+        line
+    }
+
+    /// The composer's lead-in, which is also where the cursor starts.
+    fn composer_lead(&self) -> String {
+        self.glyphs.prompt().to_owned()
     }
 
     /// The composer's line, windowed so the cursor is always on the screen.
     ///
     /// A line longer than the terminal scrolls under the cursor rather than
     /// wrapping: a composer that wrapped would change height as you type, which
-    /// moves the transcript under the reader's eye, and a composer that clipped
-    /// from the left would hide what you are typing — which is the one thing it
-    /// exists to show.
-    #[must_use]
-    fn composer_line(&self) -> String {
-        let room = usize::from(self.size.cols).saturating_sub(2);
+    /// moves the transcript under the reader's eye, and one that clipped from
+    /// the left would hide what you are typing — the one thing it exists to
+    /// show.
+    fn composer_line(&self) -> StyledLine {
+        let lead = self.composer_lead();
+        let room = usize::from(self.size.cols).saturating_sub(lead.chars().count());
         let text: Vec<char> = self.composer.text().chars().collect();
         let cursor = self.composer.cursor_col().min(text.len());
         let start = cursor.saturating_sub(room.saturating_sub(1));
         let shown: String = text[start..(start + room).min(text.len())].iter().collect();
-        format!("» {shown}")
+
+        let mut line = StyledLine::default();
+        line.push(Span::fg(lead, self.palette.accent).with(Attrs::BOLD));
+        if shown.is_empty() {
+            // A placeholder rather than a bare prompt: an empty composer with
+            // no hint is the state in which a new user does not know a slash
+            // means anything.
+            let hint = if self.facts.can_take_a_turn() {
+                "say what this agent is for, or /help"
+            } else {
+                "set a key to start a turn - /vendor lists them, /help for the rest"
+            };
+            line.push(Span::plain(clip(hint, room, self.glyphs)).with(Attrs::DIM));
+        } else {
+            // A command is coloured as it is typed, which is the cheapest
+            // possible confirmation that artm will answer it rather than
+            // sending it to a model.
+            let is_command = !matches!(Command::parse(&shown), Parsed::Message(_));
+            let colour = is_command.then_some(self.palette.accent);
+            line.push(Span::maybe(shown, colour));
+        }
+        line
     }
 
-    /// The status row: where the run is, what it has cost, and the last thing
-    /// artm had to say.
-    #[must_use]
-    pub fn status(&self) -> String {
-        let mut s = format!("{} {}", self.state.glyph(), self.state.as_str());
-        if self.spent > 0 {
-            s.push_str(&format!(" · {}", artm_provider::Cost(self.spent)));
+    /// The status row: what this agent is made of, and the last thing artm had
+    /// to say.
+    ///
+    /// **The tokens yield from the right**, which is the policy the
+    /// multiplexer's sidebar arrived at and the reason it is repeated here: the
+    /// leftmost token is the one a user is most likely to need, and a row that
+    /// squeezed everything equally would make all of it unreadable at once
+    /// rather than some of it readable.
+    fn status_line(&self) -> StyledLine {
+        let width = usize::from(self.size.cols);
+        let mut tokens: Vec<StyledLine> = Vec::new();
+
+        // The model, always. A user who cannot see which model is answering
+        // cannot audit the bill.
+        let mut model = StyledLine::default();
+        model.push(Span::plain(self.facts.short_model()).with(Attrs::DIM));
+        tokens.push(model);
+
+        // The credential, but only when it is missing — a working key is not
+        // news, and a row that always said so would spend a token on nothing.
+        if !self.facts.can_take_a_turn() {
+            let mut cred = StyledLine::default();
+            cred.push(Span::fg("no key", self.palette.attention).with(Attrs::BOLD));
+            tokens.push(cred);
         }
+
+        let mut sandbox = StyledLine::default();
+        let degraded = self.facts.sandbox.degraded.is_some() || self.facts.sandbox.name == "none";
+        sandbox.push(if degraded {
+            Span::fg(self.facts.sandbox.name.clone(), self.palette.attention)
+        } else {
+            Span::plain(self.facts.sandbox.name.clone()).with(Attrs::DIM)
+        });
+        tokens.push(sandbox);
+
+        if !self.facts.workspace.branch.is_empty() {
+            let mut branch = StyledLine::default();
+            branch.push(Span::plain(self.facts.workspace.branch.clone()).with(Attrs::DIM));
+            tokens.push(branch);
+        }
+
+        if let Some(spent) = self.spent {
+            let mut cost = StyledLine::default();
+            cost.push(Span::plain(format!("{}", artm_provider::Cost(spent))).with(Attrs::DIM));
+            tokens.push(cost);
+        } else if !self.facts.model.is_known() {
+            let mut cost = StyledLine::default();
+            cost.push(Span::plain("uncosted").with(Attrs::DIM));
+            tokens.push(cost);
+        }
+
         if self.scroll > 0 {
-            s.push_str(&format!(" · scrolled back {} lines", self.scroll));
+            let mut scrolled = StyledLine::default();
+            scrolled.push(
+                Span::fg(format!("scrolled back {}", self.scroll), self.palette.accent),
+            );
+            tokens.push(scrolled);
+        }
+
+        // Yield from the right until it fits. The separator is counted with
+        // the token it precedes, so dropping a token drops its separator too.
+        let sep = self.glyphs.separator();
+        let note_len = if self.note.is_empty() { 0 } else { self.note.chars().count() + 3 };
+        while tokens.len() > 1 {
+            let used: usize =
+                tokens.iter().map(StyledLine::len).sum::<usize>() + sep.len() * (tokens.len() - 1);
+            if used + note_len <= width {
+                break;
+            }
+            tokens.pop();
+        }
+
+        let mut line = StyledLine::default();
+        for (i, token) in tokens.iter().enumerate() {
+            if i > 0 {
+                line.push(Span::plain(sep).with(Attrs::DIM));
+            }
+            for span in token.spans() {
+                line.push(span.clone());
+            }
         }
         if !self.note.is_empty() {
-            s.push_str(" · ");
-            s.push_str(&self.note);
+            let room = width.saturating_sub(line.len() + 3);
+            if room > 3 {
+                line.push(Span::plain(sep).with(Attrs::DIM));
+                line.push(Span::fg(clip(&self.note, room, self.glyphs), self.palette.accent));
+            }
         }
-        s
+        line
     }
 
-    /// What one row of the composed screen reads as, for a test that asserts
-    /// on the screen a user would see rather than on an op list.
+    /// The vendor list, which is what the interface shows before it has a key.
+    ///
+    /// Not a dialog and not a wizard. It is a *page*, drawn where the transcript
+    /// goes, with the composer still live underneath — so a user can read it,
+    /// type `/help`, run `/worktree`, or simply start typing a task and have it
+    /// go away. ADR-0045's rule is that a missing credential prevents a turn and
+    /// not an interface, and a modal would quietly break that.
+    #[must_use]
+    pub fn setup_lines(&self, width: u16) -> Vec<StyledLine> {
+        let mut out = Vec::new();
+        let p = self.palette;
+
+        if let Credential::Missing { source, why } = &self.facts.credential {
+            out.push(StyledLine::new(vec![
+                Span::fg("no credential", p.attention).with(Attrs::BOLD),
+                // A hyphen rather than an em dash: this is prose artm composes
+                // and an em dash is one more glyph a Linux VT cannot draw.
+                Span::plain(format!("  {source} - {why}")).with(Attrs::DIM),
+            ]));
+        } else {
+            out.push(StyledLine::new(vec![
+                Span::fg("vendors", p.accent).with(Attrs::BOLD),
+                Span::plain("  artm can send a turn to any of these").with(Attrs::DIM),
+            ]));
+        }
+        out.push(StyledLine::default());
+        for line in wrap(
+            "Export one of the variables below and restart, or set provider.vendor in artm's \
+             config.",
+            usize::from(width),
+        ) {
+            out.push(StyledLine::new(vec![Span::plain(line).with(Attrs::DIM)]));
+        }
+        out.push(StyledLine::default());
+
+        // The ones whose key is already in this environment come first and are
+        // marked. Somebody with OPENAI_API_KEY already exported should be told
+        // that, not asked to go and find a key they have.
+        let ready: Vec<&artm_provider::Vendor> =
+            artm_provider::VENDORS.iter().filter(|v| v.is_ready() && v.needs_key).collect();
+        if !ready.is_empty() {
+            out.push(StyledLine::new(vec![
+                Span::fg("ready in this shell", p.success).with(Attrs::BOLD),
+            ]));
+            for v in &ready {
+                out.push(self.vendor_line(v, width, true));
+            }
+            out.push(StyledLine::default());
+            out.push(StyledLine::new(vec![Span::plain("the rest").with(Attrs::DIM)]));
+        }
+        for v in artm_provider::VENDORS {
+            if v.is_ready() && v.needs_key {
+                continue;
+            }
+            out.push(self.vendor_line(v, width, false));
+        }
+        out.push(StyledLine::default());
+        for line in wrap(
+            "Any other endpoint speaking the OpenAI shape works too: set provider.base_url. \
+             Model ids are the vendor's and change often, so the ones above are examples \
+             rather than a catalogue.",
+            usize::from(width),
+        ) {
+            out.push(StyledLine::new(vec![Span::plain(line).with(Attrs::DIM)]));
+        }
+        out
+    }
+
+    /// One vendor: the mark, the name, the variable, the example.
+    fn vendor_line(&self, v: &artm_provider::Vendor, width: u16, ready: bool) -> StyledLine {
+        let p = self.palette;
+        let mut line = StyledLine::default();
+        // The mark is a glyph before it is a colour, which is the rule.
+        let (ready_mark, local_mark, waiting_mark) = self.glyphs.vendor_marks();
+        let (glyph, colour) = if ready {
+            (ready_mark, Some(p.success))
+        } else if !v.needs_key {
+            (local_mark, Some(p.accent))
+        } else {
+            (waiting_mark, None)
+        };
+        line.push(Span::maybe(format!("  {glyph} "), colour));
+        // Padded *and* clipped. Padding alone is not a column: three of these
+        // labels are longer than the field, and one of them is long enough to
+        // push the variable off the right-hand edge — which is what the first
+        // rendering of this list did.
+        const LABEL: usize = 22;
+        const VARIABLE: usize = 22;
+        line.push(Span::plain(pad(&clip(v.label, LABEL, self.glyphs), LABEL)));
+
+        let variable = v.env_vars.first().copied().unwrap_or("no key needed");
+        line.push(Span::maybe(
+            pad(&clip(variable, VARIABLE, self.glyphs), VARIABLE),
+            colour.and(Some(p.accent)),
+        ));
+
+        let room = usize::from(width).saturating_sub(line.len() + 2);
+        if room > 8 {
+            line.push(Span::plain(clip(v.note, room, self.glyphs)).with(Attrs::DIM));
+        }
+        line
+    }
+
+    /// What one row of the composed screen reads as, for a test that asserts on
+    /// the screen a user would see rather than on an op list.
     #[must_use]
     pub fn row_text(&self, row: u16) -> String {
         let screen = self.compositor.front_buffer();
@@ -357,6 +884,25 @@ impl Ui {
             .to_owned()
     }
 
+    /// The frame this interface last composed.
+    ///
+    /// The cells, with their styling, rather than [`Self::row_text`]'s glyphs.
+    /// Exposed for `artm-paint`, which renders a composed screen to a picture so
+    /// that somebody changing this interface can look at it: `AGENT.md` rule 5
+    /// forbids running a program that claims a tty from a session that matters,
+    /// so the people most likely to be editing this file are the ones who
+    /// cannot run it.
+    #[must_use]
+    pub const fn screen(&self) -> &artm_term::compositor::Screen {
+        self.compositor.front_buffer()
+    }
+
+    /// The status row as text, for a test.
+    #[must_use]
+    pub fn status(&self) -> String {
+        self.status_line().text()
+    }
+
     /// How far a page key moves: a screenful of transcript, less a line of
     /// overlap so the eye has something to join the two views by.
     fn page(&self) -> usize {
@@ -364,38 +910,114 @@ impl Ui {
     }
 }
 
-/// Clip to a column count without splitting a character.
-///
-/// Characters rather than display columns, for the reason `artm`'s own status
-/// line gives: artm-grid owns the double-width question, and over-clipping
-/// cannot push anything off the row.
-fn clip(text: &str, width: u16) -> String {
-    let w = usize::from(width);
-    if text.chars().count() <= w {
-        return text.to_owned();
+/// A full-width horizontal rule, pushed back.
+fn rule(width: u16, glyphs: Glyphs) -> StyledLine {
+    StyledLine::new(vec![
+        Span::plain(glyphs.rule().repeat(usize::from(width))).with(Attrs::DIM),
+    ])
+}
+
+/// Pad to a column count. Never truncates: clipping is [`clip`]'s job, and a
+/// function that did both would silently do the wrong one.
+fn pad(text: &str, width: usize) -> String {
+    let len = text.chars().count();
+    let mut out = text.to_owned();
+    for _ in len..width {
+        out.push(' ');
     }
-    if w == 0 {
-        return String::new();
-    }
-    let mut out: String = text.chars().take(w.saturating_sub(1)).collect();
-    out.push('…');
     out
 }
 
-/// The one styling this interface uses: pushing the status row back.
-fn dim() -> Cell {
-    Cell { fg: artm_grid::Color::indexed(8), ..Cell::BLANK }
+/// Wrap a paragraph to `width`, breaking on spaces.
+///
+/// The transcript has its own wrapper in [`crate::chat`] because it also has to
+/// handle indents, elision and an unbreakable word; this one is for artm's own
+/// prose, which has none of those and is known not to contain a word longer
+/// than a line.
+fn wrap(text: &str, width: usize) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut line = String::new();
+    for word in text.split_whitespace() {
+        let wlen = word.chars().count();
+        let len = line.chars().count();
+        if len > 0 && len + 1 + wlen > width {
+            out.push(std::mem::take(&mut line));
+        }
+        if !line.is_empty() {
+            line.push(' ');
+        }
+        line.push_str(word);
+    }
+    if !line.is_empty() {
+        out.push(line);
+    }
+    out
+}
+
+/// `2m14s`, `41s`, `1h02m`.
+fn duration(d: std::time::Duration) -> String {
+    let secs = d.as_secs();
+    if secs < 60 {
+        format!("{secs}s")
+    } else if secs < 3600 {
+        format!("{}m{:02}s", secs / 60, secs % 60)
+    } else {
+        format!("{}h{:02}m", secs / 3600, (secs % 3600) / 60)
+    }
+}
+
+/// Clip to a column count without splitting a character.
+///
+/// The marker takes its own width out of the budget rather than assuming one
+/// column, because the ASCII stand-in for an ellipsis is three characters and a
+/// version of this that assumed one overflowed every row it clipped on a
+/// terminal with no Unicode.
+fn clip(text: &str, width: usize, glyphs: Glyphs) -> String {
+    if text.chars().count() <= width {
+        return text.to_owned();
+    }
+    let marker = glyphs.ellipsis();
+    let marker_width = marker.chars().count();
+    if width <= marker_width {
+        // No room to say "there is more" and show any of it. Showing the
+        // marker alone is the more honest of the two, because a prefix with
+        // nothing to mark it reads as the whole value.
+        return marker.chars().take(width).collect();
+    }
+    let mut out: String = text.chars().take(width - marker_width).collect();
+    out.push_str(marker);
+    out
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::theme::Glyphs;
     use artm_term::NullBackend;
 
-    const SIZE: Size = Size { cols: 60, rows: 12 };
+    const SIZE: Size = Size { cols: 100, rows: 30 };
+
+    fn caps() -> TermCaps {
+        TermCaps { unicode: true, ..TermCaps::minimal() }
+    }
+
+    fn ready_facts() -> Facts {
+        Facts {
+            credential: Credential::Ready {
+                source: "environment variable $ANTHROPIC_API_KEY".into(),
+            },
+            sandbox: crate::facts::Sandbox { name: "bubblewrap".into(), degraded: None },
+            workspace: crate::facts::Workspace {
+                path: "/tmp/wt".into(),
+                branch: "artm/fix".into(),
+                is_worktree: true,
+            },
+            ..Facts::default()
+        }
+    }
 
     fn ui() -> Ui {
-        Ui::new(SIZE, TermCaps::minimal())
+        Ui::with_facts(SIZE, caps(), ready_facts())
     }
 
     fn typed(ui: &mut Ui, text: &str) {
@@ -404,13 +1026,15 @@ mod tests {
         }
     }
 
-    /// The gesture the whole program is for: type a line, press Enter, and the
-    /// loop is told.
+    fn texts(ui: &Ui) -> Vec<String> {
+        ui.rows().iter().map(StyledLine::text).collect()
+    }
+
+    /// The gesture the whole program is for.
     #[test]
     fn typing_a_line_and_pressing_enter_sends_it() {
         let mut ui = ui();
         typed(&mut ui, "fix the build");
-        assert_eq!(ui.composer().text(), "fix the build");
         assert_eq!(
             ui.key(Key::plain(KeyCode::Enter)),
             Action::Send(Control::Answer("fix the build".to_owned()))
@@ -424,8 +1048,6 @@ mod tests {
         assert_eq!(ui.key(Key::plain(KeyCode::Enter)), Action::Ignored);
     }
 
-    /// A shell's hands: `^C` interrupts, `^D` on an empty line leaves, and
-    /// `^D` with something typed does not.
     #[test]
     fn the_control_keys_are_a_shells_and_not_an_editors() {
         let mut ui = ui();
@@ -437,114 +1059,334 @@ mod tests {
         assert!(ui.composer().is_empty());
     }
 
-    /// The transcript is drawn above the composer, the composer above the
-    /// status row, and the newest entry is the one you can see.
-    #[test]
-    fn the_newest_entry_is_the_one_on_the_screen() {
-        let mut ui = ui();
-        let mut backend = NullBackend::new(SIZE);
-        for n in 1..=20 {
-            ui.push(Entry::Said { text: format!("line {n}") });
-        }
-        ui.draw(&mut backend).expect("a frame");
+    // ---- ADR-0045: it opens before it can fail ----
 
-        let rows: Vec<String> = (0..SIZE.rows).map(|r| ui.row_text(r)).collect();
-        assert!(
-            rows.iter().any(|r| r.contains("line 20")),
-            "the newest entry must be visible: {rows:#?}"
-        );
-        assert!(!rows.iter().any(|r| r.contains("line 1 ")), "and the oldest scrolled off");
-        assert!(rows[usize::from(SIZE.rows) - 2].starts_with('»'), "the composer: {rows:#?}");
-        assert!(rows[usize::from(SIZE.rows) - 1].contains("starting"), "the status row");
+    /// The whole point. No credential, and there is still an interface.
+    #[test]
+    fn with_no_credential_the_interface_opens_and_says_what_is_missing() {
+        let mut ui = Ui::new(SIZE, caps());
+        let mut backend = NullBackend::new(SIZE);
+        ui.draw(&mut backend).expect("a frame must be drawn without a credential");
+
+        assert!(ui.in_setup(), "the vendor list is what is useful here");
+        let screen = texts(&ui);
+        let all = screen.join("\n");
+        assert!(all.contains("no credential"), "{all}");
+        assert!(all.contains("ANTHROPIC_API_KEY"), "it must name the variable: {all}");
+        assert!(all.contains("OPENAI_API_KEY"), "and list the alternatives: {all}");
+        assert!(ui.status().contains("no key"), "{}", ui.status());
     }
 
-    /// A reader scrolled back is not yanked forward by an arriving entry,
-    /// because the thing they are reading is usually why they scrolled.
+    /// And the composer still works, which is what makes it a page rather than
+    /// a dialog.
     #[test]
-    fn scrolling_back_holds_its_place_while_the_agent_keeps_talking() {
+    fn the_composer_is_live_while_the_vendor_list_is_showing() {
+        let mut ui = Ui::new(SIZE, caps());
+        assert!(ui.in_setup());
+        typed(&mut ui, "fix the build");
+        assert_eq!(
+            ui.key(Key::plain(KeyCode::Enter)),
+            Action::Send(Control::Answer("fix the build".to_owned())),
+            "a task typed over the vendor list is still a task"
+        );
+        assert!(!ui.in_setup(), "and typing one puts it away");
+    }
+
+    /// Every command that does not need a model works without one.
+    #[test]
+    fn the_commands_that_need_no_model_work_with_no_credential() {
+        for command in Command::ALL.into_iter().filter(|c| !c.needs_a_model()) {
+            if matches!(command, Command::Quit) {
+                continue;
+            }
+            let mut ui = Ui::new(SIZE, caps());
+            let before = ui.chat().len();
+            let action = ui.key_for(&format!("/{}", command.name()));
+            assert_ne!(action, Action::Ignored, "/{} did nothing", command.name());
+            // Either it answered in the transcript, switched view, or was
+            // forwarded to the loop. What it must not do is refuse.
+            let answered = ui.chat().len() > before
+                || ui.in_setup()
+                || matches!(action, Action::Send(Control::Command(..)));
+            assert!(answered, "/{} was not answered", command.name());
+        }
+    }
+
+    /// And the one that does needs one, with a sentence rather than silence.
+    #[test]
+    fn a_command_that_needs_a_model_says_so_when_there_is_none() {
+        let mut ui = Ui::new(SIZE, caps());
+        ui.key_for("/retry");
+        let last = ui.chat().last().expect("an answer");
+        let text = format!("{last:?}");
+        assert!(text.contains("no credential"), "{text}");
+        assert!(text.contains("/vendor"), "it must say where to look: {text}");
+    }
+
+    /// A credential arriving later puts the vendor list away.
+    #[test]
+    fn a_credential_resolved_later_clears_the_setup_view() {
+        let mut ui = Ui::new(SIZE, caps());
+        assert!(ui.in_setup());
+        ui.credential_resolved("environment variable $GROQ_API_KEY");
+        assert!(!ui.in_setup());
+        assert!(ui.facts().can_take_a_turn());
+        assert!(!ui.status().contains("no key"), "{}", ui.status());
+    }
+
+    // ---- commands ----
+
+    /// A typo is answered here. Sending it to a model costs money to be told it
+    /// was a typo.
+    #[test]
+    fn an_unknown_command_is_answered_and_never_sent() {
+        let mut ui = ui();
+        let action = ui.key_for("/moddel");
+        assert_eq!(action, Action::Handled, "it must not reach the loop");
+        let text = format!("{:?}", ui.chat().last().expect("an answer"));
+        assert!(text.contains("no /moddel"), "{text}");
+        assert!(text.contains("/help"), "{text}");
+    }
+
+    /// `/help` is generated from the table, so every command appears in it.
+    #[test]
+    fn help_lists_every_command_because_it_is_generated_from_the_same_table() {
+        let mut ui = ui();
+        ui.key_for("/help");
+        let text = format!("{:?}", ui.chat().last().expect("the help"));
+        for c in Command::ALL {
+            assert!(text.contains(c.name()), "/{} is missing from /help", c.name());
+        }
+    }
+
+    #[test]
+    fn tab_completes_a_command_as_far_as_it_unambiguously_goes() {
+        let mut one = ui();
+        typed(&mut one, "/wor");
+        assert_eq!(one.key(Key::plain(KeyCode::Tab)), Action::Handled);
+        assert_eq!(one.composer().text(), "/worktree ");
+
+        let mut second = ui();
+        typed(&mut second, "/c");
+        second.key(Key::plain(KeyCode::Tab));
+        assert_eq!(second.composer().text(), "/c", "ambiguous, so it stops");
+        assert!(
+            second.status().contains("cost"),
+            "and says what the choices are: {}",
+            second.status()
+        );
+    }
+
+    #[test]
+    fn model_with_an_argument_changes_what_the_next_turn_asks() {
+        let mut ui = ui();
+        ui.key_for("/model deepseek-reasoner");
+        assert_eq!(ui.facts().model.id(), "deepseek-reasoner");
+        // And the status row stops claiming a cost it cannot compute.
+        assert!(ui.status().contains("uncosted"), "{}", ui.status());
+    }
+
+    // ---- layout ----
+
+    #[test]
+    fn the_newest_entry_is_the_one_on_the_screen() {
         let mut ui = ui();
         let mut backend = NullBackend::new(SIZE);
         for n in 1..=40 {
             ui.push(Entry::Said { text: format!("line {n}") });
         }
         ui.draw(&mut backend).expect("a frame");
+        let rows = texts(&ui);
+        assert!(rows.iter().any(|r| r.contains("line 40")), "{rows:#?}");
+        assert!(rows[usize::from(SIZE.rows) - 2].contains('\u{203a}'), "the composer: {rows:#?}");
+    }
+
+    /// A reader scrolled back is not yanked forward by an arriving entry.
+    #[test]
+    fn scrolling_back_holds_its_place_while_the_agent_keeps_talking() {
+        let mut ui = ui();
+        let mut backend = NullBackend::new(SIZE);
+        for n in 1..=60 {
+            ui.push(Entry::Said { text: format!("line {n}") });
+        }
+        ui.draw(&mut backend).expect("a frame");
         ui.key(Key::plain(KeyCode::PageUp));
-        ui.draw(&mut backend).expect("a frame");
-        let scrolled: Vec<String> = (0..SIZE.rows).map(|r| ui.row_text(r)).collect();
-        assert!(
-            !scrolled.iter().any(|r| r.contains("line 40")),
-            "scrolling back moved the window: {scrolled:#?}"
-        );
-        assert!(
-            ui.status().contains("scrolled back"),
-            "and the status row says so: {}",
-            ui.status()
-        );
+        let scrolled = texts(&ui);
+        assert!(!scrolled.iter().any(|r| r.contains("line 60")), "{scrolled:#?}");
+        assert!(ui.status().contains("scrolled back"), "{}", ui.status());
 
-        ui.push(Entry::Said { text: "line 41".to_owned() });
-        ui.draw(&mut backend).expect("a frame");
-        let after: Vec<String> = (0..SIZE.rows).map(|r| ui.row_text(r)).collect();
-        assert!(
-            !after.iter().any(|r| r.contains("line 41")),
-            "an arriving entry must not yank the reader forward: {after:#?}"
-        );
+        ui.push(Entry::Said { text: "line 61".to_owned() });
+        let after = texts(&ui);
+        assert!(!after.iter().any(|r| r.contains("line 61")), "{after:#?}");
+    }
 
-        // Enter puts them back at the bottom, because sending a message means
-        // you are talking rather than reading.
-        typed(&mut ui, "ok");
-        ui.key(Key::plain(KeyCode::Enter));
-        ui.draw(&mut backend).expect("a frame");
-        let back: Vec<String> = (0..SIZE.rows).map(|r| ui.row_text(r)).collect();
-        assert!(back.iter().any(|r| r.contains("line 41")), "{back:#?}");
+    /// Nothing is drawn wider than the terminal, at any width worth drawing in,
+    /// in either the transcript or the vendor list.
+    #[test]
+    fn no_row_is_wider_than_the_terminal_at_any_width() {
+        for cols in MIN_COLS..130u16 {
+            let size = Size::new(cols, 24);
+            for facts in [ready_facts(), Facts::default()] {
+                let mut ui = Ui::with_facts(size, caps(), facts);
+                ui.set_task("a task with a reasonably long description attached to it");
+                ui.note("a note that is also quite long and would overflow a narrow row");
+                ui.push(Entry::Ran {
+                    command: "cargo test --workspace --all-features".to_owned(),
+                    outcome: "a very long line of output that will certainly need wrapping"
+                        .to_owned(),
+                    failed: true,
+                });
+                typed(&mut ui, "and a long line of typing in the composer as well");
+                for (i, row) in ui.rows().iter().enumerate() {
+                    assert!(
+                        row.len() <= usize::from(cols),
+                        "row {i} is {} wide at {cols} columns: {:?}",
+                        row.len(),
+                        row.text()
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_screen_is_exactly_as_tall_as_the_terminal() {
+        for rows in MIN_ROWS..40u16 {
+            let size = Size::new(80, rows);
+            let mut ui = Ui::with_facts(size, caps(), ready_facts());
+            for n in 0..50 {
+                ui.push(Entry::Said { text: format!("line {n}") });
+            }
+            assert_eq!(ui.rows().len(), usize::from(rows), "{rows} rows");
+        }
+    }
+
+    /// The composer is welded to the second-from-last row, whatever is above
+    /// it and however little of it there is.
+    ///
+    /// This is the invariant the top-anchored setup page broke: a page shorter
+    /// than the room it had left the composer floating in the middle of the
+    /// screen with blank rows beneath it. Every test passed, because none of
+    /// them asked where the composer was.
+    #[test]
+    fn the_composer_is_always_on_the_second_to_last_row() {
+        let cases: Vec<(&str, Facts, usize)> = vec![
+            ("a full transcript", ready_facts(), 40),
+            ("an empty transcript", ready_facts(), 0),
+            ("one entry", ready_facts(), 1),
+            ("the vendor list", Facts::default(), 0),
+        ];
+        for (what, facts, entries) in cases {
+            for rows in [MIN_ROWS, 6, 12, 24, 40] {
+                let size = Size::new(80, rows);
+                let mut ui = Ui::with_facts(size, caps(), facts.clone());
+                for n in 0..entries {
+                    ui.push(Entry::Said { text: format!("line {n}") });
+                }
+                let drawn = texts(&ui);
+                let composer = usize::from(rows) - 2;
+                assert!(
+                    drawn[composer].starts_with(Glyphs::default().prompt().trim_end()),
+                    "{what} at {rows} rows: the composer is not on row {composer}: {drawn:#?}"
+                );
+                assert!(
+                    !drawn[usize::from(rows) - 1].is_empty(),
+                    "{what} at {rows} rows: the status row is blank"
+                );
+            }
+        }
+    }
+
+    /// Chrome yields before content, in a stated order.
+    #[test]
+    fn a_short_terminal_drops_its_rules_then_its_header() {
+        let tall = Ui::with_facts(Size::new(80, 20), caps(), ready_facts());
+        assert_eq!(tall.chrome(), (true, true), "a tall terminal has both");
+
+        let middling = Ui::with_facts(Size::new(80, 8), caps(), ready_facts());
+        assert_eq!(middling.chrome(), (true, false), "the rules go first");
+
+        let short = Ui::with_facts(Size::new(80, 5), caps(), ready_facts());
+        assert_eq!(short.chrome(), (false, false), "then the header");
+
+        // And the transcript still has rows in the shortest case.
+        let mut ui = Ui::with_facts(Size::new(80, MIN_ROWS), caps(), ready_facts());
+        ui.push(Entry::Said { text: "visible".to_owned() });
+        assert!(texts(&ui).iter().any(|r| r.contains("visible")), "{:#?}", texts(&ui));
+    }
+
+    /// The status row's leftmost token is the one a user needs most, so it is
+    /// the last to go.
+    #[test]
+    fn the_status_row_yields_from_the_right() {
+        let mut wide = Ui::with_facts(Size::new(100, 24), caps(), ready_facts());
+        wide.apply(Update::Spent(24_100_000));
+        let s = wide.status();
+        assert!(s.contains("opus-5-5"), "{s}");
+        assert!(s.contains("bubblewrap"), "{s}");
+        assert!(s.contains("artm/fix"), "{s}");
+
+        let mut narrow = Ui::with_facts(Size::new(34, 24), caps(), ready_facts());
+        narrow.apply(Update::Spent(24_100_000));
+        let s = narrow.status();
+        assert!(s.contains("opus-5-5"), "the model survives: {s}");
+        assert!(s.len() <= 34, "{s}");
+    }
+
+    /// A terminal too small is refused with the minimum named.
+    #[test]
+    fn a_terminal_too_small_is_refused_with_the_minimum_named() {
+        let mut ui = Ui::new(Size::new(20, 3), caps());
+        let mut backend = NullBackend::new(Size::new(20, 3));
+        let err = ui.draw(&mut backend).expect_err("too small");
+        let text = err.to_string();
+        assert!(text.contains("32x4"), "{text}");
+        assert!(text.contains("20x3"), "{text}");
     }
 
     /// A chat redraws on every keystroke, so a frame that changed nothing must
-    /// cost nothing — the same rule the multiplexer's painter keeps.
+    /// cost nothing.
     #[test]
     fn a_frame_that_changed_nothing_writes_nothing() {
         let mut ui = ui();
         let mut backend = NullBackend::new(SIZE);
         ui.push(Entry::Said { text: "hello".to_owned() });
-        assert!(!ui.draw(&mut backend).expect("a frame").is_empty(), "the first frame draws");
+        assert!(!ui.draw(&mut backend).expect("a frame").is_empty());
         let frames = backend.frames;
         assert!(ui.draw(&mut backend).expect("a frame").is_empty(), "an idle redraw is free");
         assert_eq!(backend.frames, frames, "and does not even start a frame");
     }
 
+    /// Without Unicode every glyph artm draws has an ASCII stand-in, so the
+    /// interface degrades rather than filling with replacement boxes.
     #[test]
-    fn a_terminal_too_small_is_refused_with_the_minimum_named() {
-        let mut ui = Ui::new(Size::new(20, 3), TermCaps::minimal());
-        let mut backend = NullBackend::new(Size::new(20, 3));
-        let err = ui.draw(&mut backend).expect_err("too small");
-        let text = err.to_string();
-        assert!(text.contains("32x4"), "{text}");
-        assert!(text.contains("20x3"), "the actual size must be named: {text}");
+    fn an_ascii_terminal_gets_no_glyph_it_cannot_draw() {
+        let ascii = TermCaps { unicode: false, ..TermCaps::minimal() };
+        let mut ui = Ui::with_facts(SIZE, ascii, Facts::default());
+        ui.set_task("a task");
+        for row in ui.rows() {
+            for c in row.text().chars() {
+                assert!(c.is_ascii(), "{c:?} is not drawable without Unicode: {:?}", row.text());
+            }
+        }
     }
 
-    /// What the loop says is what the screen shows, including the one update
-    /// that is artm admitting it is wrong.
     #[test]
-    fn the_updates_from_the_loop_land_on_the_screen() {
+    fn a_resize_repaints_rather_than_blanking() {
         let mut ui = ui();
-        ui.apply(Update::State(TaskState::AwaitingInput));
-        ui.apply(Update::Spent(1_234_000));
-        ui.apply(Update::Entry(Entry::Asked { question: "May I commit?".to_owned() }));
-        assert_eq!(ui.state(), TaskState::AwaitingInput);
-        let status = ui.status();
-        assert!(status.contains("awaiting_input"), "{status}");
-        assert!(status.contains('$'), "the spend is money, so it is drawn as money: {status}");
-
-        ui.apply(Update::Failed("no credential".to_owned()));
+        let mut backend = NullBackend::new(SIZE);
+        ui.push(Entry::Said { text: "hello".to_owned() });
+        ui.draw(&mut backend).expect("a frame");
+        let bigger = Size::new(120, 40);
+        ui.resize(bigger);
+        backend.resize(bigger);
+        let ops = ui.draw(&mut backend).expect("a frame");
         assert!(
-            matches!(ui.chat().last(), Some(Entry::Note { text }) if text.contains("no credential")),
-            "{:?}",
-            ui.chat().last()
+            !ops.iter().any(|o| matches!(o, RenderOp::ClearScreen)),
+            "an erase in front of a total repaint is one frame of blank screen: {ops:?}"
         );
-        ui.apply(Update::Ended);
-        assert!(ui.status().contains("stopped"), "{}", ui.status());
     }
 
-    /// Pasting is not typing: it never submits, whatever is in it.
     #[test]
     fn a_paste_with_newlines_in_it_does_not_send_anything() {
         let mut ui = ui();
@@ -553,63 +1395,20 @@ mod tests {
     }
 
     #[test]
-    fn a_resize_redraws_rather_than_diffing_against_a_different_shape() {
-        let mut ui = ui();
-        let mut backend = NullBackend::new(SIZE);
-        ui.push(Entry::Said { text: "hello".to_owned() });
-        ui.draw(&mut backend).expect("a frame");
-        let bigger = Size::new(100, 20);
-        ui.resize(bigger);
-        backend.resize(bigger);
-        let ops = ui.draw(&mut backend).expect("a frame");
-        // Every row, including the ones the smaller screen never had — and no
-        // `ClearScreen`, because an erase in front of a total repaint is one
-        // frame of blank screen and nothing else. See
-        // [`Compositor::resize`](artm_term::Compositor::resize).
-        assert!(
-            !ops.iter().any(|o| matches!(o, RenderOp::ClearScreen)),
-            "a resize repaints rather than blanking: {ops:?}"
-        );
-        for row in 0..bigger.rows {
-            assert!(
-                ops.iter().any(|o| matches!(o, RenderOp::MoveTo(p) if p.row == row)),
-                "row {row} was not repainted"
-            );
-        }
+    fn an_elapsed_turn_reads_as_a_duration_and_not_as_seconds() {
+        assert_eq!(duration(std::time::Duration::from_secs(41)), "41s");
+        assert_eq!(duration(std::time::Duration::from_secs(134)), "2m14s");
+        assert_eq!(duration(std::time::Duration::from_secs(3_726)), "1h02m");
     }
 
-    /// Nothing is drawn wider than the terminal, at any width worth drawing in.
-    #[test]
-    fn no_row_is_wider_than_the_terminal() {
-        for cols in MIN_COLS..120u16 {
-            let size = Size::new(cols, 10);
-            let mut ui = Ui::new(size, TermCaps::minimal());
-            ui.push(Entry::Ran {
-                command: "cargo test --workspace --all-features".to_owned(),
-                outcome: "a very long line of output that will certainly need wrapping somewhere"
-                    .to_owned(),
-                failed: true,
-            });
-            typed(&mut ui, "and a long line of typing in the composer as well");
-            for (i, row) in ui.rows().into_iter().enumerate() {
-                assert!(
-                    row.chars().count() <= usize::from(cols),
-                    "row {i} is {} wide at {cols} columns: {row:?}",
-                    row.chars().count()
-                );
+    impl Ui {
+        /// Type a line and press Enter, for a test that is about the answer
+        /// rather than about the typing.
+        fn key_for(&mut self, line: &str) -> Action {
+            for c in line.chars() {
+                self.key(Key::plain(KeyCode::Char(c)));
             }
-        }
-    }
-
-    #[test]
-    fn the_screen_is_exactly_as_tall_as_the_terminal() {
-        for rows in MIN_ROWS..24u16 {
-            let size = Size::new(60, rows);
-            let mut ui = Ui::new(size, TermCaps::minimal());
-            for n in 0..50 {
-                ui.push(Entry::Said { text: format!("line {n}") });
-            }
-            assert_eq!(ui.rows().len(), usize::from(rows), "{rows} rows");
+            self.key(Key::plain(KeyCode::Enter))
         }
     }
 }

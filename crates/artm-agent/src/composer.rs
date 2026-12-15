@@ -87,6 +87,17 @@ impl Composer {
     }
 
     /// Throw the line away, as `^U` does.
+    /// Replace what is typed, putting the cursor at the end.
+    ///
+    /// For `<Tab>` completion, which is the only thing that writes into the
+    /// composer on the user's behalf. Deliberately not a general setter: a
+    /// composer whose contents could be rewritten from anywhere is a composer
+    /// a user watches change under their hands.
+    pub fn set(&mut self, text: impl Into<String>) {
+        self.clear();
+        self.insert_str(&text.into());
+    }
+
     pub fn clear(&mut self) {
         self.text.clear();
         self.cursor = 0;

@@ -34,7 +34,7 @@ use artm_agent::driver::{Control, Harness, Update};
 use artm_agent::report::Reporter;
 use artm_agent::screen::{Action, Ui};
 use artm_core::{Error, Result, Size, TaskState};
-use artm_provider::{AnthropicProvider, Provider as _};
+use artm_provider::Provider as _;
 use artm_run::{RunSettings, Shape};
 use clap::Parser;
 use tokio::sync::mpsc;
@@ -111,8 +111,35 @@ fn run(cli: Cli) -> Result<()> {
     let loaded =
         artm_config::Loader::new(artm_config::Paths::from_env()).with_trust_store()?.load()?;
     let settings = RunSettings::from_config(&loaded.config);
-    let credential = artm_run::resolve_credential(&loaded.config.provider.credential)?;
-    let anthropic = artm_run::settings::anthropic_config(&loaded.config.provider)?;
+
+    // ADR-0045, and the whole reason this block looks the way it does.
+    //
+    // `resolve_provider` is a *configuration* question — which wire, which
+    // endpoint, which variable — so it still fails the program: a configuration
+    // artm cannot read means artm does not know what it is supposed to be.
+    // Resolving the credential is a question about this **machine**, and the
+    // answer "it is not there" prevents a turn rather than an interface. So it
+    // is routed on the error's variant and carried into the chat.
+    let resolved = artm_run::settings::resolve_provider(&loaded.config.provider)?;
+    let (credential, credential_fact) =
+        match artm_run::resolve_credential(&resolved.credential) {
+            Ok(credential) => (
+                Some(credential),
+                artm_agent::facts::Credential::Ready {
+                    source: resolved.credential.describe(),
+                },
+            ),
+            // The category, not the wording. `Error::Missing` means the
+            // configuration was right and the machine was not.
+            Err(e) if e.is_missing() => (
+                None,
+                artm_agent::facts::Credential::Missing {
+                    source: resolved.credential.describe(),
+                    why: strip_prefix_of(&e.to_string(), &resolved.credential.describe()),
+                },
+            ),
+            Err(e) => return Err(e),
+        };
 
     // Hooks, and why this process may run them on the host.
     //
@@ -144,8 +171,24 @@ fn run(cli: Cli) -> Result<()> {
         (here.clone(), String::new())
     } else {
         let branch = cli.branch.clone().unwrap_or_else(|| default_branch(&loaded));
-        let path = make_worktree(&loaded, &here, &branch)?;
-        notes.push(format!("worktree {} on {branch}", path.display()));
+        // A worktree that cannot be made prevents a worktree, not an
+        // interface: the agent can still work here, saying so, which is what
+        // `--no-worktree` would have asked for anyway. ADR-0045's table lists
+        // this on the "only a turn" side of the line, and it is less than that
+        // -- it does not even prevent a turn.
+        match make_worktree(&loaded, &here, &branch) {
+            Err(e) => {
+                notes.push(format!(
+                    "no worktree on {branch}: {e} -- working in {} instead",
+                    here.display()
+                ));
+                // No branch is reported, for the same reason as above: this
+                // agent did not get the branch it asked for, and a hook's
+                // `${branch}` must not claim one it is not on.
+                (here.clone(), String::new())
+            }
+            Ok(path) => {
+                notes.push(format!("worktree {} on {branch}", path.display()));
         // On the host, not in a sandbox: the point of a `worktree.post_create`
         // hook is to touch the worktree that was just made — `direnv allow`,
         // `npm ci`, a symlink into a shared cache — and a sandbox whose whole
@@ -153,13 +196,20 @@ fn run(cli: Cli) -> Result<()> {
         // hook is for. That is why these points are gated on exec trust rather
         // than merely sandboxed, which `artm-config`'s SPEC says in as many
         // words.
-        let vars = hook_vars(run_id, &run_dir, &path, &branch, "starting");
-        let ran =
-            hooks.run_point("worktree.post_create", &loaded.config.hook, &vars, None, None)?;
-        if ran > 0 {
-            notes.push(format!("{ran} worktree.post_create hook(s) ran"));
+                let vars = hook_vars(run_id, &run_dir, &path, &branch, "starting");
+                let ran = hooks.run_point(
+                    "worktree.post_create",
+                    &loaded.config.hook,
+                    &vars,
+                    None,
+                    None,
+                )?;
+                if ran > 0 {
+                    notes.push(format!("{ran} worktree.post_create hook(s) ran"));
+                }
+                (path, branch)
+            }
         }
-        (path, branch)
     };
 
     let requirement = if cli.no_sandbox {
@@ -173,6 +223,11 @@ fn run(cli: Cli) -> Result<()> {
     };
     let sandbox = artm_sandbox::detect(requirement)?;
     notes.push(format!("sandbox: {}", sandbox.name()));
+    let sandbox_fact = artm_agent::facts::Sandbox {
+        name: sandbox.name().to_owned(),
+        degraded: (sandbox.name() == "none" && !cli.no_sandbox)
+            .then(|| "bwrap was not found, so this agent's commands reach your machine".to_owned()),
+    };
 
     let size = measure()?;
     let launched =
@@ -204,6 +259,22 @@ fn run(cli: Cli) -> Result<()> {
     let task = cli.task.join(" ");
     let task = (!task.trim().is_empty()).then_some(task);
 
+    // Everything the status row and the setup view draw, assembled once from
+    // the facts gathered above. Built here rather than inside the interface
+    // because this is the only place that has all of them.
+    let facts = artm_agent::Facts {
+        model: resolved.model,
+        vendor: resolved.vendor,
+        endpoint: resolved.base_url.clone(),
+        credential: credential_fact,
+        sandbox: sandbox_fact,
+        workspace: artm_agent::facts::Workspace {
+            path: worktree.clone(),
+            branch: branch.clone(),
+            is_worktree: worktree != here,
+        },
+    };
+
     // ---- the terminal is ours from here, and must be given back ----
     let _permission = artm_term::RealTerminal::claim_from_main();
     let guard = artm_term::TtyGuard::enter_raw(dup(rustix::stdio::stdin())?)?;
@@ -227,9 +298,10 @@ fn run(cli: Cli) -> Result<()> {
                 caps,
                 notes,
                 task,
+                facts,
                 Assembly {
                     settings,
-                    anthropic,
+                    provider: loaded.config.provider.clone(),
                     credential,
                     plan: launched.plan,
                     spec: launched.spec,
@@ -272,6 +344,25 @@ fn run(cli: Cli) -> Result<()> {
     finish.map(|_| ())
 }
 
+/// The part of a `Missing` error that is not the source it already names.
+///
+/// `resolve_credential` produces one sentence naming both the source and what
+/// was wrong with it, and the interface draws those in two places: the source
+/// in its own column, the reason beside it. Splitting the sentence here rather
+/// than asking the error for two fields keeps the error one sentence for every
+/// other caller — including the one that prints it to a shell, where a single
+/// line is what is wanted.
+fn strip_prefix_of(message: &str, source: &str) -> String {
+    let trimmed = message.trim_start_matches("missing: ");
+    match trimmed.find(source) {
+        Some(at) => {
+            let rest = trimmed[at + source.len()..].trim_start_matches([',', ' ']);
+            if rest.is_empty() { trimmed.to_owned() } else { rest.to_owned() }
+        }
+        None => trimmed.to_owned(),
+    }
+}
+
 /// The facts a hook's argv may name, for this process's one run.
 ///
 /// A function rather than a struct built inline at four call sites: every point
@@ -304,8 +395,14 @@ fn hook_vars(
 /// "one agent per process" is enforced by the types rather than by a comment.
 struct Assembly {
     settings: RunSettings,
-    anthropic: artm_provider::AnthropicConfig,
-    credential: artm_provider::Credential,
+    /// The provider section, so the backend is chosen the same way `artmd`
+    /// chooses it -- by `artm_run::settings::build_provider` rather than by
+    /// this file assuming a wire.
+    provider: artm_config::schema::ProviderConfig,
+    /// `None` when this machine had no credential. The interface is open
+    /// anyway; what is refused is a *turn*, and that refusal happens where the
+    /// turn would have been started.
+    credential: Option<artm_provider::Credential>,
     plan: artm_shell::ShellPlan,
     spec: artm_sandbox::LaunchSpec,
     ctl: Option<std::os::fd::OwnedFd>,
@@ -330,10 +427,12 @@ async fn chat<B: artm_term::RenderBackend>(
     caps: artm_term::TermCaps,
     notes: Vec<String>,
     task: Option<String>,
+    facts: artm_agent::Facts,
     mut assembly: Assembly,
     reporter: Reporter,
 ) -> Result<TaskState> {
-    let mut ui = Ui::new(size, caps);
+    let can_take_a_turn = facts.can_take_a_turn();
+    let mut ui = Ui::with_facts(size, caps, facts);
     // What this loop will answer with, and what a `run.post_finish` hook will
     // be told. It is the last state the loop *saw*, never a verdict of its own:
     // `Unknown` until a run starts is the honest value for a chat nobody has
@@ -349,9 +448,21 @@ async fn chat<B: artm_term::RenderBackend>(
     // A run needs an objective, so the loop starts when there is one: either
     // the command line gave it or the first message typed is it.
     if let Some(task) = task {
+        ui.set_task(task.clone());
         ui.push(Entry::You { text: task.clone() });
-        agent = Some(start(&mut assembly, &reporter, &task)?);
-        ever_started = true;
+        if can_take_a_turn {
+            agent = Some(start(&mut assembly, &reporter, &task)?);
+            ever_started = true;
+        } else {
+            // The objective is kept, and the moment a credential exists the
+            // run can start from it. Refusing the task outright would throw
+            // away the one thing the user had already said.
+            ui.push(Entry::Note {
+                text: "this agent has its objective and no credential, so no turn has been \
+                       taken. Set a key and start it again."
+                    .to_owned(),
+            });
+        }
     } else {
         ui.note("type what this agent is for");
     }
@@ -407,7 +518,17 @@ async fn chat<B: artm_term::RenderBackend>(
                                         None if ever_started => ui.push(Entry::Note {
                                             text: "this agent has stopped; ^D to leave".to_owned(),
                                         }),
+                                        None if !can_take_a_turn => {
+                                            ui.push(Entry::You { text: text.clone() });
+                                            ui.push(Entry::Note {
+                                                text: "there is no credential, so there is no \
+                                                       turn to take. `/vendor` lists what artm \
+                                                       can reach."
+                                                    .to_owned(),
+                                            });
+                                        }
                                         None => {
+                                            ui.set_task(text.clone());
                                             ui.push(Entry::You { text: text.clone() });
                                             agent =
                                                 Some(start(&mut assembly, &reporter, &text)?);
@@ -463,8 +584,12 @@ fn start(assembly: &mut Assembly, reporter: &Reporter, task: &str) -> Result<Age
     let reporter = reporter.clone();
     let task = task.to_owned();
     let settings = assembly.settings.clone();
-    let anthropic = assembly.anthropic.clone();
-    let credential = assembly.credential.clone();
+    let provider_config = assembly.provider.clone();
+    let credential = assembly.credential.clone().ok_or_else(|| {
+        artm_core::Error::Missing(
+            "this agent has no credential, so it cannot take a turn".to_owned(),
+        )
+    })?;
     let plan = assembly.plan.clone();
     let spec = assembly.spec.clone();
     let run_id = assembly.run_id;
@@ -491,7 +616,10 @@ fn start(assembly: &mut Assembly, reporter: &Reporter, task: &str) -> Result<Age
             side.wait_until_ready(READY_TIMEOUT).await?;
 
             let shape = Shape::default();
-            let provider = AnthropicProvider::new(anthropic, credential, run_id.raw())?;
+            // The same chooser `artmd` uses, so a daemon and a bare agent
+            // cannot disagree about what a configuration means.
+            let provider =
+                artm_run::settings::build_provider(&provider_config, credential, run_id.raw())?;
             let mut run = artm_agent::driver::run_for(run_id, settings, &task, shape);
 
             // ADR-0040: the conversation is written down as it grows, in the

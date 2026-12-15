@@ -44,6 +44,15 @@ pub enum Control {
     Interrupt,
     /// Stop the run and end the loop.
     Stop,
+    /// One of the composer's `/` commands that acts on the run rather than on
+    /// the interface — `/transcript`, `/clear`, `/retry`, `/stop`.
+    ///
+    /// Forwarded rather than answered because the interface does not own the
+    /// run: it has no transcript path, no conversation and no turn to retry.
+    /// The alternative was for the loop to grow its own command vocabulary,
+    /// which would put half of `/` in one file and half in another and leave
+    /// the user with no single place to look.
+    Command(crate::command::Command, String),
 }
 
 /// What the loop tells the interface.
@@ -118,6 +127,15 @@ pub async fn drive<P: Provider, S: ShellSide>(
                         }),
                     );
                 }
+                Some(Control::Command(command, argument)) => run_command(
+                    &command,
+                    &argument,
+                    &mut run,
+                    &mut shell,
+                    updates,
+                    reporter,
+                    &mut announced,
+                ),
                 Some(Control::Stop) | None => {
                     say(updates, Update::Ended);
                     return;
@@ -149,6 +167,15 @@ pub async fn drive<P: Provider, S: ShellSide>(
                     }),
                 );
             }
+            Ok(Control::Command(command, argument)) => run_command(
+                &command,
+                &argument,
+                &mut run,
+                &mut shell,
+                updates,
+                reporter,
+                &mut announced,
+            ),
             Err(mpsc::error::TryRecvError::Empty) => {}
             Err(mpsc::error::TryRecvError::Disconnected) => {
                 say(updates, Update::Ended);
@@ -256,6 +283,81 @@ fn announce(
             }),
         );
     }
+}
+
+/// Answer one of the four commands that act on the run.
+///
+/// These live here rather than in the interface because the interface does not
+/// own the run: it has no transcript path, no conversation and no turn to take
+/// again. The other seven are answered in [`crate::screen`], and the division
+/// is exactly "does answering this need the run" — which is why the vocabulary
+/// itself is in [`crate::command`], one table that both halves read, so the
+/// user still has one place to look.
+#[allow(clippy::too_many_arguments)]
+fn run_command<S: ShellSide>(
+    command: &crate::command::Command,
+    argument: &str,
+    run: &mut Run,
+    shell: &mut S,
+    updates: &mpsc::UnboundedSender<Update>,
+    reporter: &Reporter,
+    announced: &mut Option<TaskState>,
+) {
+    use crate::command::Command;
+    let _ = argument;
+    match command {
+        Command::Transcript => {
+            let text = match run.transcript_fault() {
+                Some(fault) => format!(
+                    "this run is NOT being written down, so it cannot be recovered: {fault}"
+                ),
+                None => format!(
+                    "{} turn(s) written to the run directory as {}",
+                    run.turns(),
+                    artm_run::transcript::TRANSCRIPT_FILE
+                ),
+            };
+            say(updates, Update::Entry(Entry::Note { text }));
+        }
+        Command::Stop => {
+            let _ = shell.interrupt(artm_shell::InterruptLevel::Int);
+            say(updates, Update::Entry(Entry::Note { text: "interrupted".to_owned() }));
+        }
+        // Both of these need something this crate does not have yet, and the
+        // honest answer is to say which rather than to pretend. `/clear` needs
+        // a way to start a second conversation against the same shell and
+        // worktree, and `Run` is built once from one `Conversation` with no
+        // path that replaces it. `/retry` needs the last turn's prompt kept
+        // after the turn ended, and the loop keeps no such thing.
+        //
+        // Named in artm-agent's SPEC under *Open decisions* rather than left as
+        // a command that quietly does nothing, which is the failure mode this
+        // whole module is arranged against.
+        Command::Clear => {
+            say(
+                updates,
+                Update::Entry(Entry::Note {
+                    text: "/clear is not built yet: a second conversation in one run has no \
+                           path through `Run`. Leave this agent and start another for now."
+                        .to_owned(),
+                }),
+            );
+        }
+        Command::Retry => {
+            say(
+                updates,
+                Update::Entry(Entry::Note {
+                    text: "/retry is not built yet: the loop does not keep the last turn's \
+                           prompt once the turn has ended."
+                        .to_owned(),
+                }),
+            );
+        }
+        // Answered in the interface; forwarded here only if the split ever
+        // moves, and harmless to ignore.
+        _ => {}
+    }
+    announce(updates, reporter, announced, run.state(), question_of(run));
 }
 
 /// What the run is waiting on, if it is waiting.

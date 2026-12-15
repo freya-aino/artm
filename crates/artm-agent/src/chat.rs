@@ -23,6 +23,11 @@
 //!   `cat`. Control characters are dropped rather than escaped, because there is
 //!   no legitimate reason for one to be in a line of a transcript.
 
+use artm_grid::Attrs;
+use artm_term::{Span, StyledLine};
+
+use crate::theme::{Glyphs, Palette};
+
 /// One thing that happened.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Entry {
@@ -56,6 +61,27 @@ impl Entry {
             Self::Asked { .. } => '?',
             Self::Done { .. } => '✓',
             Self::Stopped { .. } => '✗',
+            Self::Note { .. } => '~',
+        }
+    }
+
+    /// The same, for a terminal that cannot draw the glyphs above.
+    ///
+    /// Each stand-in keeps whatever the real glyph was *saying*: `>` is still
+    /// somebody speaking, `$` is still a shell, `?` is still a question, and
+    /// `+`/`!` keep the ended-well and ended-badly pair apart. The one that
+    /// cannot be preserved is the model's own prose, which drops from a middle
+    /// dot to a full stop — still the quietest mark available, which is the
+    /// property that mattered.
+    #[must_use]
+    pub const fn ascii_marker(&self) -> char {
+        match self {
+            Self::You { .. } => '>',
+            Self::Said { .. } => '.',
+            Self::Ran { .. } => '$',
+            Self::Asked { .. } => '?',
+            Self::Done { .. } => '+',
+            Self::Stopped { .. } => '!',
             Self::Note { .. } => '~',
         }
     }
@@ -114,73 +140,109 @@ impl Chat {
         self.entries.last()
     }
 
-    /// The whole transcript, wrapped to `width`.
+    /// The whole transcript, wrapped to `width` and styled.
     ///
     /// Every entry is separated by a blank line, which costs a row per entry
     /// and buys the only thing that makes a wall of text readable at a glance.
+    ///
+    /// Styled rather than plain, because the marker in the first column is the
+    /// thing a reader in a hurry navigates by and a colour behind it is the
+    /// cheapest possible reinforcement. The *distinction* is still the glyph —
+    /// that is this workspace's rule, and a user whose terminal artm cannot see
+    /// the colours of is the reason for it — so every assertion about what a
+    /// transcript says can still be made against [`StyledLine::text`].
     #[must_use]
-    pub fn lines(&self, width: u16) -> Vec<String> {
+    pub fn lines(&self, width: u16, palette: Palette, glyphs: Glyphs) -> Vec<StyledLine> {
         let mut out = Vec::new();
         for (i, entry) in self.entries.iter().enumerate() {
             if i > 0 {
-                out.push(String::new());
+                out.push(StyledLine::default());
             }
-            out.extend(render(entry, width));
+            out.extend(render(entry, width, palette, glyphs));
         }
         out
     }
 }
 
-/// One entry as lines.
-fn render(entry: &Entry, width: u16) -> Vec<String> {
-    let marker = entry.marker();
+/// One entry as styled lines.
+fn render(entry: &Entry, width: u16, palette: Palette, glyphs: Glyphs) -> Vec<StyledLine> {
+    let marker = glyphs.marker(entry);
+    let colour = palette.entry_colour(entry);
     match entry {
-        Entry::You { text }
-        | Entry::Said { text }
-        | Entry::Note { text }
-        | Entry::Asked { question: text }
-        | Entry::Done { summary: text }
-        | Entry::Stopped { reason: text } => marked(marker, text, width),
+        Entry::You { text } => marked(marker, text, width, colour, Attrs::BOLD),
+        Entry::Said { text } => marked(marker, text, width, colour, Attrs::empty()),
+        Entry::Note { text } => marked(marker, text, width, colour, Attrs::DIM),
+        // A question is the state the whole product exists to surface, so it is
+        // the one entry drawn in a weight of its own as well as a colour.
+        Entry::Asked { question: text } => marked(marker, text, width, colour, Attrs::BOLD),
+        Entry::Done { summary: text } => marked(marker, text, width, colour, Attrs::empty()),
+        Entry::Stopped { reason: text } => marked(marker, text, width, colour, Attrs::BOLD),
         Entry::Ran { command, outcome, failed } => {
-            let mut lines = marked(marker, command, width);
+            let mut lines = marked(marker, command, width, colour, Attrs::empty());
             if *failed {
                 // Said once, where the eye already is, rather than left for the
                 // reader to infer from an exit status buried in the output.
-                lines.extend(marked(' ', "(failed)", width));
+                lines.push(StyledLine::new(vec![
+                    Span::plain("  "),
+                    Span::fg("(failed)", palette.failure).with(Attrs::BOLD),
+                ]));
             }
-            lines.extend(output_lines(outcome, width));
+            lines.extend(output_lines(outcome, width, palette, glyphs));
             lines
         }
     }
 }
 
 /// A marker, a space, and wrapped text indented under it.
-fn marked(marker: char, text: &str, width: u16) -> Vec<String> {
+///
+/// The marker is drawn in the entry's colour, so the first column reads as a
+/// spine down the transcript. Continuation lines carry a blank where the marker
+/// was rather than repeating it: a repeated marker reads as a new entry each
+/// time, which is exactly what wrapping must not look like.
+fn marked(
+    marker: char,
+    text: &str,
+    width: u16,
+    colour: Option<u8>,
+    attrs: Attrs,
+) -> Vec<StyledLine> {
     let indent = 2;
     let body = usize::from(width).saturating_sub(indent).max(1);
     let mut out = Vec::new();
     for (i, para) in sanitize(text).lines().enumerate() {
         for (j, line) in wrap(para, body).into_iter().enumerate() {
-            let lead = if i == 0 && j == 0 { marker } else { ' ' };
-            out.push(format!("{lead} {line}"));
+            let first = i == 0 && j == 0;
+            let lead = if first {
+                Span::maybe(format!("{marker} "), colour).with(Attrs::BOLD)
+            } else {
+                Span::plain("  ")
+            };
+            out.push(StyledLine::new(vec![lead, Span::plain(line).with(attrs)]));
         }
     }
     if out.is_empty() {
-        out.push(format!("{marker} "));
+        out.push(StyledLine::new(vec![Span::maybe(format!("{marker} "), colour)]));
     }
     out
 }
 
-/// A command's output, elided in the middle and indented under its command.
-fn output_lines(outcome: &str, width: u16) -> Vec<String> {
+/// A command's output, elided in the middle and railed under its command.
+///
+/// The rail — a dim vertical bar in the second column — is what makes a block
+/// of output read as belonging to the command above it rather than as more
+/// transcript. It is a glyph rather than only an indent because an indent is
+/// invisible against output that is itself indented, which build logs
+/// invariably are.
+fn output_lines(outcome: &str, width: u16, palette: Palette, glyphs: Glyphs) -> Vec<StyledLine> {
     let indent = 4;
     let body = usize::from(width).saturating_sub(indent).max(1);
     let clean = sanitize(outcome);
     let all: Vec<&str> = clean.lines().collect();
     let mut out = Vec::new();
-    let push = |text: &str, out: &mut Vec<String>| {
+    let rail = || Span::plain(glyphs.rail()).with(Attrs::DIM);
+    let push = |text: &str, out: &mut Vec<StyledLine>| {
         for line in wrap(text, body) {
-            out.push(format!("    {line}"));
+            out.push(StyledLine::new(vec![rail(), Span::plain(line).with(Attrs::DIM)]));
         }
     };
     if all.len() <= HEAD_LINES + TAIL_LINES + 1 {
@@ -193,7 +255,12 @@ fn output_lines(outcome: &str, width: u16) -> Vec<String> {
         push(line, &mut out);
     }
     let elided = all.len() - HEAD_LINES - TAIL_LINES;
-    out.push(format!("    … {elided} lines elided"));
+    out.push(StyledLine::new(vec![
+        rail(),
+        // Not dim: an elision is a fact about what is missing, and a fact the
+        // reader must not miss cannot be the quietest thing on the row.
+        Span::fg(format!("{} {elided} lines elided", glyphs.ellipsis()), palette.elision),
+    ]));
     for line in &all[all.len() - TAIL_LINES..] {
         push(line, &mut out);
     }
@@ -287,11 +354,25 @@ mod tests {
         c
     }
 
+    /// The transcript as plain strings.
+    ///
+    /// Every assertion in this module is about what a transcript *says*, and
+    /// says it against text with no colour in it — which is the point rather
+    /// than a convenience: if these tests needed the styling to pass, the
+    /// styling would be carrying meaning, and this workspace's rule is that it
+    /// must not.
+    fn rendered(chat: &Chat, width: u16) -> Vec<String> {
+        chat.lines(width, Palette::default(), Glyphs::default())
+            .iter()
+            .map(StyledLine::text)
+            .collect()
+    }
+
     /// The rule a reader in a hurry depends on: who said it is the first thing
     /// on the line.
     #[test]
     fn every_entry_says_who_it_came_from_in_one_column() {
-        let lines = chat().lines(60);
+        let lines = rendered(&chat(), 60);
         let leading: Vec<char> =
             lines.iter().filter(|l| !l.is_empty()).filter_map(|l| l.chars().next()).collect();
         assert!(leading.contains(&'~'), "artm's own voice: {leading:?}");
@@ -302,12 +383,16 @@ mod tests {
         // And a command's output is indented under it rather than marked, so it
         // cannot be mistaken for something somebody said.
         let out = lines.iter().find(|l| l.contains("1355 passed")).expect("the output");
-        assert!(out.starts_with("    "), "{out:?}");
+        assert!(
+            out.starts_with(Glyphs::default().rail()),
+            "a command's output hangs behind a rail so it cannot be mistaken for something \
+             somebody said: {out:?}"
+        );
     }
 
     #[test]
     fn entries_are_separated_by_a_blank_line() {
-        let lines = chat().lines(60);
+        let lines = rendered(&chat(), 60);
         let blanks = lines.iter().filter(|l| l.is_empty()).count();
         assert_eq!(blanks, chat().len() - 1, "one between each pair: {lines:?}");
     }
@@ -318,7 +403,7 @@ mod tests {
         let body: String = (1..=100).map(|n| format!("line {n}\n")).collect::<Vec<_>>().concat();
         let mut c = Chat::new();
         c.push(Entry::Ran { command: "seq 100".to_owned(), outcome: body, failed: false });
-        let lines = c.lines(40);
+        let lines = rendered(&c, 40);
 
         let marker = lines.iter().find(|l| l.contains("elided")).expect("an elision marker");
         assert!(marker.contains(&format!("{}", 100 - HEAD_LINES - TAIL_LINES)), "{marker:?}");
@@ -336,10 +421,14 @@ mod tests {
             outcome: "a\nb\nc".to_owned(),
             failed: false,
         });
-        let lines = c.lines(40);
+        let lines = rendered(&c, 40);
         assert!(!lines.iter().any(|l| l.contains("elided")), "{lines:?}");
+        let rail = Glyphs::default().rail();
         for want in ["a", "b", "c"] {
-            assert!(lines.iter().any(|l| l.trim() == want), "{want} is missing: {lines:?}");
+            assert!(
+                lines.iter().any(|l| l == &format!("{rail}{want}")),
+                "{want} is missing: {lines:?}"
+            );
         }
     }
 
@@ -352,7 +441,7 @@ mod tests {
             outcome: "[exit 101]\nerror: could not compile".to_owned(),
             failed: true,
         });
-        let lines = c.lines(40);
+        let lines = rendered(&c, 40);
         let at = lines.iter().position(|l| l.contains("cargo build")).expect("the command");
         assert!(lines[at + 1].contains("failed"), "{lines:?}");
     }
@@ -367,7 +456,7 @@ mod tests {
             outcome: "before\x1b[2J\x07after\ttabbed".to_owned(),
             failed: false,
         });
-        let text = c.lines(60).join("\n");
+        let text = rendered(&c, 60).join("\n");
         assert!(!text.contains('\x1b'), "{text:?}");
         assert!(!text.contains('\x07'), "{text:?}");
         // The escape byte is gone, so the sequence is inert; what is left of it
@@ -387,7 +476,7 @@ mod tests {
                 .to_owned(),
         });
         for width in 12..80u16 {
-            for line in c.lines(width) {
+            for line in rendered(&c, width) {
                 assert!(
                     line.chars().count() <= usize::from(width),
                     "{width} columns, {} drawn: {line:?}",
@@ -403,7 +492,7 @@ mod tests {
     fn wrapped_text_is_indented_under_its_marker() {
         let mut c = Chat::new();
         c.push(Entry::You { text: "a ".repeat(40) });
-        let lines = c.lines(20);
+        let lines = rendered(&c, 20);
         assert!(lines.len() > 1, "it wrapped");
         assert!(lines[0].starts_with('»'));
         for line in &lines[1..] {
@@ -421,7 +510,7 @@ mod tests {
 
     #[test]
     fn an_empty_chat_draws_nothing() {
-        assert!(Chat::new().lines(40).is_empty());
+        assert!(rendered(&Chat::new(), 40).is_empty());
         assert!(Chat::new().is_empty());
         assert_eq!(Chat::new().last(), None);
     }

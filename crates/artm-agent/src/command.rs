@@ -1,0 +1,272 @@
+//! The commands the composer answers itself.
+//!
+//! An agent CLI whose whole surface is a text stream makes the user guess what
+//! it can do. These are the discoverable part, and `/help` is the one that must
+//! exist.
+//!
+//! Three requirements shape the module, and they are requirements rather than
+//! preferences because each has a failure mode that has already happened to
+//! somebody:
+//!
+//! - **`/help` is generated from the same table the parser reads.** A
+//!   hand-written help text is a second source of truth, and this tree has
+//!   learned what those are worth. The table is [`Command::ALL`]; a command
+//!   that exists is listed, and a listed command exists, by construction.
+//! - **An unknown command is answered, not sent.** `/moddel` is a typo, and
+//!   forwarding it to a model spends money to be told so.
+//! - **A command that needs no model works with no credential.** That is the
+//!   entire point of the interface opening before it can fail: `/worktree` and
+//!   `/sandbox` are exactly what somebody wants when something is wrong.
+
+/// One thing a user can type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Command {
+    Help,
+    Model,
+    Vendor,
+    Sandbox,
+    Worktree,
+    Cost,
+    Transcript,
+    Clear,
+    Retry,
+    Stop,
+    Quit,
+}
+
+/// What a parsed line turned out to be.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Parsed {
+    /// Not a command at all: a message for the model.
+    Message(String),
+    /// A command, with whatever followed it.
+    Command { command: Command, argument: String },
+    /// Something beginning with `/` that is not a command.
+    Unknown(String),
+}
+
+impl Command {
+    /// Every command, in the order `/help` lists them.
+    ///
+    /// The order is by what a user reaches for, not alphabetical: `/help`
+    /// first because it is how the rest are found, then the four questions
+    /// about the current state, then the three that act, then the two that
+    /// end things.
+    pub const ALL: [Self; 11] = [
+        Self::Help,
+        Self::Model,
+        Self::Vendor,
+        Self::Sandbox,
+        Self::Worktree,
+        Self::Cost,
+        Self::Transcript,
+        Self::Clear,
+        Self::Retry,
+        Self::Stop,
+        Self::Quit,
+    ];
+
+    /// What the user types, without the slash.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Help => "help",
+            Self::Model => "model",
+            Self::Vendor => "vendor",
+            Self::Sandbox => "sandbox",
+            Self::Worktree => "worktree",
+            Self::Cost => "cost",
+            Self::Transcript => "transcript",
+            Self::Clear => "clear",
+            Self::Retry => "retry",
+            Self::Stop => "stop",
+            Self::Quit => "quit",
+        }
+    }
+
+    /// One line, for `/help`.
+    #[must_use]
+    pub const fn summary(self) -> &'static str {
+        match self {
+            Self::Help => "every command, one line each",
+            Self::Model => "which model answers; with an argument, change it",
+            Self::Vendor => "which vendors artm can reach, and which have a key",
+            Self::Sandbox => "the sandbox in force, and what degraded it",
+            Self::Worktree => "where this agent is working, and on what branch",
+            Self::Cost => "what this conversation has spent",
+            Self::Transcript => "where the conversation is written down",
+            Self::Clear => "start a new conversation, keeping the old transcript",
+            Self::Retry => "take the last turn again",
+            Self::Stop => "interrupt the turn in flight",
+            Self::Quit => "end the agent",
+        }
+    }
+
+    /// Whether running this needs a model, and therefore a credential.
+    ///
+    /// Read by the interface to answer a command that cannot work yet with a
+    /// sentence rather than with silence — and, more importantly, to *not*
+    /// refuse the nine that work perfectly well without one.
+    #[must_use]
+    pub const fn needs_a_model(self) -> bool {
+        matches!(self, Self::Retry)
+    }
+
+    /// What follows the command, when it takes something.
+    #[must_use]
+    pub const fn argument(self) -> Option<&'static str> {
+        match self {
+            Self::Model => Some("model-id"),
+            _ => None,
+        }
+    }
+
+    /// Parse one composed line.
+    ///
+    /// A line that does not begin with `/` is a message, including one that
+    /// merely contains a slash. A bare `/` is a message too: somebody typing a
+    /// path is not typing a command.
+    #[must_use]
+    pub fn parse(line: &str) -> Parsed {
+        let trimmed = line.trim_start();
+        let Some(rest) = trimmed.strip_prefix('/') else {
+            return Parsed::Message(line.to_owned());
+        };
+        let (name, argument) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
+        if name.is_empty() {
+            return Parsed::Message(line.to_owned());
+        }
+        match Self::ALL.into_iter().find(|c| c.name() == name) {
+            Some(command) => {
+                Parsed::Command { command, argument: argument.trim().to_owned() }
+            }
+            None => Parsed::Unknown(name.to_owned()),
+        }
+    }
+
+    /// The commands a partial word could become, for `<Tab>`.
+    ///
+    /// Over the same table, because a command nobody can find is a command
+    /// nobody uses.
+    #[must_use]
+    pub fn completions(prefix: &str) -> Vec<Self> {
+        let Some(name) = prefix.trim_start().strip_prefix('/') else { return Vec::new() };
+        // Only while the command itself is being typed: once there is a space,
+        // the user is writing an argument and completing the verb would
+        // overwrite it.
+        if name.contains(char::is_whitespace) {
+            return Vec::new();
+        }
+        Self::ALL.into_iter().filter(|c| c.name().starts_with(name)).collect()
+    }
+
+    /// The longest prefix every candidate shares, for a `<Tab>` that completes
+    /// as far as it unambiguously can.
+    #[must_use]
+    pub fn common_prefix(candidates: &[Self]) -> String {
+        let Some(first) = candidates.first() else { return String::new() };
+        let mut prefix = first.name().to_owned();
+        for c in candidates.iter().skip(1) {
+            while !c.name().starts_with(&prefix) {
+                prefix.pop();
+            }
+        }
+        prefix
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_plain_line_is_a_message_and_a_slash_line_is_a_command() {
+        assert_eq!(Command::parse("fix the build"), Parsed::Message("fix the build".into()));
+        assert_eq!(
+            Command::parse("/help"),
+            Parsed::Command { command: Command::Help, argument: String::new() }
+        );
+        assert_eq!(
+            Command::parse("/model claude-opus-5-5"),
+            Parsed::Command {
+                command: Command::Model,
+                argument: "claude-opus-5-5".into()
+            }
+        );
+    }
+
+    /// A path is not a command, and neither is a sentence with a slash in it.
+    #[test]
+    fn a_line_that_merely_contains_a_slash_is_still_a_message() {
+        for line in ["look at src/main.rs", "/", "   ", "and/or"] {
+            assert!(
+                matches!(Command::parse(line), Parsed::Message(_)),
+                "{line:?} must be a message"
+            );
+        }
+    }
+
+    /// The requirement with a price attached: sending a typo to a model spends
+    /// money to be told it was a typo.
+    #[test]
+    fn an_unknown_command_is_reported_and_never_becomes_a_message() {
+        assert_eq!(Command::parse("/moddel"), Parsed::Unknown("moddel".into()));
+        assert_eq!(Command::parse("/quti x"), Parsed::Unknown("quti".into()));
+    }
+
+    /// `/help` is generated from this table, so the table has to be complete
+    /// and self-consistent: no duplicate names, every one with a summary.
+    #[test]
+    fn every_command_is_listable_and_no_two_share_a_name() {
+        let mut seen = std::collections::BTreeSet::new();
+        for c in Command::ALL {
+            assert!(seen.insert(c.name()), "{} appears twice", c.name());
+            assert!(!c.summary().is_empty(), "{} has no summary", c.name());
+            assert!(!c.name().contains(char::is_whitespace));
+            // And every listed command parses back to itself, which is what
+            // makes "a listed command exists" true rather than hoped for.
+            assert_eq!(
+                Command::parse(&format!("/{}", c.name())),
+                Parsed::Command { command: c, argument: String::new() }
+            );
+        }
+    }
+
+    /// The whole point of opening before it can fail: almost everything works
+    /// without a credential, and exactly one thing does not.
+    #[test]
+    fn only_the_command_that_calls_a_model_needs_one() {
+        let needing: Vec<&str> =
+            Command::ALL.into_iter().filter(|c| c.needs_a_model()).map(Command::name).collect();
+        assert_eq!(needing, vec!["retry"]);
+    }
+
+    #[test]
+    fn completion_is_over_the_same_table() {
+        let c = Command::completions("/c");
+        assert_eq!(c, vec![Command::Cost, Command::Clear]);
+        assert_eq!(Command::common_prefix(&c), "c", "they diverge immediately");
+
+        let s = Command::completions("/s");
+        assert_eq!(s, vec![Command::Sandbox, Command::Stop]);
+
+        let one = Command::completions("/wor");
+        assert_eq!(one, vec![Command::Worktree]);
+        assert_eq!(Command::common_prefix(&one), "worktree");
+
+        assert!(Command::completions("/zzz").is_empty());
+        assert!(Command::completions("hello").is_empty(), "a message completes to nothing");
+    }
+
+    /// Completing the verb once an argument is being typed would overwrite the
+    /// argument.
+    #[test]
+    fn completion_stops_once_an_argument_is_being_typed() {
+        assert!(Command::completions("/model gpt").is_empty());
+    }
+
+    #[test]
+    fn the_common_prefix_of_nothing_is_nothing() {
+        assert_eq!(Command::common_prefix(&[]), "");
+    }
+}

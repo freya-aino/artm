@@ -49,13 +49,19 @@
 //! say that is to say it.
 
 pub mod chat;
+pub mod command;
 pub mod composer;
 pub mod driver;
+pub mod facts;
 pub mod report;
 pub mod screen;
+pub mod theme;
 
 pub use chat::{Chat, Entry};
+pub use command::{Command, Parsed};
+pub use facts::Facts;
 pub use composer::Composer;
 pub use driver::{Control, Harness, Update};
 pub use report::Reporter;
 pub use screen::{Action, Ui};
+pub use theme::Palette;

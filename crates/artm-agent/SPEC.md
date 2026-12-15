@@ -176,6 +176,7 @@ what the program can do.
 | `/transcript` | where `conversation.jsonl` is, and how many turns are in it | no |
 | `/clear` | start a new conversation in the same worktree, keeping the old transcript | no |
 | `/vendor` | which vendors artm can reach, and which have a key | no |
+| `/key` | type a credential; `/key save` also writes it, 0600 | no |
 | `/retry` | rewind to just before the last turn and ask again | yes |
 | `/stop` | interrupt the turn in flight, the same rung as the multiplexer's | no |
 | `/quit` | end the agent, writing the transcript | no |
@@ -195,6 +196,52 @@ Requirements on the set, which matter more than the set:
 - **Commands are not the keymap.** This program is not the multiplexer and has
   no modes; `<C-c>` interrupts, `<C-d>` on an empty composer quits, and both
   say so on the status row rather than being discovered.
+
+### Taking a credential, which is the one secret this program holds
+
+The interface opens without a key and lists the vendors; `/key` is how one gets
+in without leaving. The rules are all about where the secret is allowed to be.
+
+- **It is typed at a masked prompt, never as an argument.** `/key sk-...` is
+  refused and says why: a key on the command line is echoed, and it lands in
+  the transcript the composer feeds. The prompt reuses the composer rather than
+  growing a second buffer, so there is one place a typed line can be and one
+  place it is cleared from; what changes is that it draws as dots and that
+  submitting produces an `Action::Credential` instead of an entry.
+- **The character count is shown and the characters are not.** A paste that
+  silently truncated is otherwise invisible, and a length cannot be used to
+  recover a secret — the same argument `Credential::describe` already makes for
+  reporting a key as "108 characters".
+- **The secret reaches exactly one function.** `accept_credential` in the
+  binary takes it and returns a *description* of where it came from. It is
+  never an `Entry`, never a note, never logged, and not left in the composer.
+  A test asserts that no row of the screen contains it at any point.
+- **`^C` cancels the prompt rather than interrupting a turn** while one is up,
+  because the hand reaching for it is cancelling the thing in front of it.
+- **`<Tab>` does not complete inside the prompt.** A key beginning with `/`
+  must not be rewritten under the user's hands.
+- **Saving is opt-in and says so while you type.** `/key` alone keeps the
+  credential in the process; `/key save` writes it to
+  `<config>/credentials/<vendor>` at 0600, in a directory at 0700, with the
+  mode set in the `OpenOptions` rather than afterwards — a `chmod` after the
+  write is a race, and the thing racing it is every other process on the
+  machine. The composer says "will be saved" the whole time it is being typed,
+  because writing a secret to disk is not a thing to discover afterwards.
+- **The config file never holds the value.**
+  [ADR-0021](../artm-config/SPEC.md#adr-0021--a-credential-is-a-reference-never-a-value)
+  says a credential in a configuration is a reference, and `config.toml` is a
+  thing people commit and paste into issues. A separate per-vendor file keeps
+  that rule intact while giving the reference somewhere to point.
+- **A saved key is reached last.** `resolve_provider_in` uses it only when the
+  configuration named no source *and* the vendor's variable is unset, so it can
+  shadow neither. That ordering is what makes the file a convenience rather
+  than a surprise.
+
+What is **not** solved: a secret in a `String` cannot be reliably zeroed in
+safe Rust, so the value lives in this process's memory until it is dropped and
+may persist in freed pages. For a key the user already has in their shell
+history or their password manager this is not the weak link, but it is a real
+limit and not a thing to leave implied.
 
 ### Replacing a conversation without replacing the run
 
@@ -435,11 +482,6 @@ made the worktree. The rules, in the order they matter:
 - **One line of input.** `Enter` submits, so a multi-line message needs a key
   this does not bind yet. The composer deliberately does not grow history
   browsing: `Up` belongs to the transcript.
-- **A credential cannot be supplied from inside the interface.** The setup view
-  names the variable and lists the alternatives; setting one means exporting it
-  and starting the agent again. Taking a pasted key would mean artm writing a
-  secret to disk, which is a decision with a blast radius and is deliberately
-  not taken in the same pass that made the interface open.
 - **No per-turn streaming.** `artm-provider` assembles a whole response before
   returning it, so prose appears a turn at a time rather than a word at a time.
   Changing that is a provider decision, not an interface one.

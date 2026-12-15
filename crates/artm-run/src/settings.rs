@@ -248,6 +248,20 @@ pub struct ResolvedProvider {
 
 /// Resolve the provider settings, or say which one is wrong.
 pub fn resolve_provider(cfg: &ProviderConfig) -> artm_core::Result<ResolvedProvider> {
+    resolve_provider_in(cfg, None)
+}
+
+/// [`resolve_provider`], told where artm keeps its own files.
+///
+/// `paths` is `Some` for a process that may fall back to a credential artm
+/// wrote itself -- see the credential rule below. `None` keeps the resolution
+/// to the configuration and the environment alone, which is what a caller
+/// wants when it is answering "what does this file say" rather than "what
+/// would a run use".
+pub fn resolve_provider_in(
+    cfg: &ProviderConfig,
+    paths: Option<&artm_config::Paths>,
+) -> artm_core::Result<ResolvedProvider> {
     use artm_config::schema::ProviderKind;
 
     let vendor = match cfg.vendor.as_deref() {
@@ -305,18 +319,45 @@ pub fn resolve_provider(cfg: &ProviderConfig) -> artm_core::Result<ResolvedProvi
         artm_provider::Wire::OpenAi => artm_provider::Model::new(&cfg.model)?,
     };
 
-    // The credential. A vendor's preferred variable is used only when the
-    // configured source is still the untouched default, so a user who wrote a
-    // credential down always gets the one they wrote.
+    // The credential, in three steps, and the precedence is the same one every
+    // other field here follows: what the user wrote beats what is implied.
+    //
+    // 1. A source written in the configuration is always used.
+    // 2. Otherwise the vendor's own variable, if it is set in this environment.
+    // 3. Otherwise a credential artm wrote itself, if one exists for this
+    //    vendor.
+    //
+    // Step 3 is the half that makes `/key save` worth having: a key the
+    // interface accepted and wrote down has to still be there after a restart,
+    // or the command is a way to retype a secret every morning. It is not
+    // magic -- the file is one documented path per vendor under the user's own
+    // config directory, mode 0600, written by nothing but that command -- and
+    // it is reached only when the configuration said nothing and the
+    // environment held nothing, so it can never shadow either.
     let default = artm_config::CredentialSource::default();
-    let credential = match vendor {
-        Some(v) if cfg.credential == default => match v.env_vars.first() {
-            Some(var) => artm_config::CredentialSource::Env { var: (*var).to_owned() },
-            // A local server needs none. The default source is kept so the
-            // error, if the endpoint does want a key, still names something.
-            None => cfg.credential.clone(),
-        },
-        _ => cfg.credential.clone(),
+    let configured = cfg.credential != default;
+    let credential = if configured {
+        cfg.credential.clone()
+    } else {
+        let from_env = vendor
+            .and_then(|v| v.env_vars.first().copied())
+            .map(|var| artm_config::CredentialSource::Env { var: var.to_owned() });
+        let is_set = |source: &artm_config::CredentialSource| match source {
+            artm_config::CredentialSource::Env { var } => {
+                std::env::var(var).is_ok_and(|v| !v.trim().is_empty())
+            }
+            _ => true,
+        };
+        let saved = paths
+            .zip(vendor)
+            .map(|(p, v)| p.credential_file(v.id))
+            .filter(|path| path.exists())
+            .map(|path| artm_config::CredentialSource::File { path });
+
+        match from_env {
+            Some(env) if is_set(&env) => env,
+            other => saved.or(other).unwrap_or_else(|| cfg.credential.clone()),
+        }
     };
 
     Ok(ResolvedProvider { wire, base_url, model, credential, vendor })
@@ -682,6 +723,62 @@ mod tests {
             ..provider()
         };
         assert_eq!(resolve_provider(&cfg).expect("resolved").credential, mine);
+    }
+
+    /// The saved-credential fallback, and the precedence that keeps it from
+    /// shadowing anything. A key artm wrote is reached only when the
+    /// configuration said nothing and the environment held nothing.
+    #[test]
+    fn a_saved_credential_is_reached_last_and_shadows_nothing() {
+        let root = std::env::temp_dir().join(format!(
+            "artm-settings-cred-{}-{:?}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos())
+        ));
+        let paths = artm_config::Paths::rooted(&root);
+        let cfg = ProviderConfig {
+            vendor: Some("groq".into()),
+            model: "llama-3.3-70b-versatile".into(),
+            ..provider()
+        };
+
+        // Nothing saved: the vendor's variable is named, whether or not it is
+        // set, so the error a user gets still tells them what to export.
+        let r = resolve_provider_in(&cfg, Some(&paths)).expect("resolved");
+        assert_eq!(
+            r.credential,
+            artm_config::CredentialSource::Env { var: "GROQ_API_KEY".into() },
+            "with nothing saved it is the vendor's variable"
+        );
+
+        // Saved, and the variable unset in this process: the file is used.
+        let saved = paths.credential_file("groq");
+        crate::credential::save(&saved, "sk-saved").expect("saved");
+        if std::env::var("GROQ_API_KEY").is_err() {
+            let r = resolve_provider_in(&cfg, Some(&paths)).expect("resolved");
+            assert_eq!(
+                r.credential,
+                artm_config::CredentialSource::File { path: saved.clone() },
+                "a saved key is used when the environment has none"
+            );
+        }
+
+        // A credential written in the configuration always wins.
+        let mine = artm_config::CredentialSource::File { path: "/home/u/.key".into() };
+        let explicit = ProviderConfig { credential: mine.clone(), ..cfg.clone() };
+        assert_eq!(
+            resolve_provider_in(&explicit, Some(&paths)).expect("resolved").credential,
+            mine,
+            "what the user wrote beats what artm saved"
+        );
+
+        // And a caller that did not ask about saved credentials never sees one.
+        assert_eq!(
+            resolve_provider(&cfg).expect("resolved").credential,
+            artm_config::CredentialSource::Env { var: "GROQ_API_KEY".into() },
+            "the plain form answers from the file and the environment alone"
+        );
+        std::fs::remove_dir_all(&root).ok();
     }
 
     /// The one vendor with no shared endpoint has to say so rather than be

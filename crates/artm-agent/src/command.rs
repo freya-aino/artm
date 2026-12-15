@@ -24,6 +24,7 @@ pub enum Command {
     Help,
     Model,
     Vendor,
+    Key,
     Sandbox,
     Worktree,
     Cost,
@@ -52,10 +53,11 @@ impl Command {
     /// first because it is how the rest are found, then the four questions
     /// about the current state, then the three that act, then the two that
     /// end things.
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 12] = [
         Self::Help,
         Self::Model,
         Self::Vendor,
+        Self::Key,
         Self::Sandbox,
         Self::Worktree,
         Self::Cost,
@@ -73,6 +75,7 @@ impl Command {
             Self::Help => "help",
             Self::Model => "model",
             Self::Vendor => "vendor",
+            Self::Key => "key",
             Self::Sandbox => "sandbox",
             Self::Worktree => "worktree",
             Self::Cost => "cost",
@@ -91,6 +94,7 @@ impl Command {
             Self::Help => "every command, one line each",
             Self::Model => "which model answers; with an argument, change it",
             Self::Vendor => "which vendors artm can reach, and which have a key",
+            Self::Key => "type a credential; `/key save` also writes it, 0600",
             Self::Sandbox => "the sandbox in force, and what degraded it",
             Self::Worktree => "where this agent is working, and on what branch",
             Self::Cost => "what this conversation has spent",
@@ -117,6 +121,7 @@ impl Command {
     pub const fn argument(self) -> Option<&'static str> {
         match self {
             Self::Model => Some("model-id"),
+            Self::Key => Some("save"),
             _ => None,
         }
     }

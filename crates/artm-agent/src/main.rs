@@ -120,7 +120,11 @@ fn run(cli: Cli) -> Result<()> {
     // Resolving the credential is a question about this **machine**, and the
     // answer "it is not there" prevents a turn rather than an interface. So it
     // is routed on the error's variant and carried into the chat.
-    let resolved = artm_run::settings::resolve_provider(&loaded.config.provider)?;
+    // `_in` rather than the plain form: this process may use a credential artm
+    // wrote itself with `/key save`, which is what makes that command worth
+    // more than a way to retype a secret every morning.
+    let resolved =
+        artm_run::settings::resolve_provider_in(&loaded.config.provider, Some(&loaded.paths))?;
     let (credential, credential_fact) =
         match artm_run::resolve_credential(&resolved.credential) {
             Ok(credential) => (
@@ -311,6 +315,7 @@ fn run(cli: Cli) -> Result<()> {
                     size,
                 },
                 reporter,
+                loaded.paths.clone(),
             ),
         )
     })();
@@ -342,6 +347,44 @@ fn run(cli: Cli) -> Result<()> {
     restored?;
     result?;
     finish.map(|_| ())
+}
+
+/// Take a credential the person typed and make it this run's.
+///
+/// The only function in this binary that holds a secret, which is why it is one
+/// function: a caller passes it in and gets back a *description* of where it
+/// came from, so there is one place to check that nothing else ever sees the
+/// value. It is not logged, not returned, and not put anywhere the interface
+/// can draw.
+///
+/// `save` writes it to artm's own credential file for this vendor, 0600, which
+/// is what makes the key survive a restart -- `resolve_provider_in` reaches for
+/// that file when the configuration said nothing and the environment held
+/// nothing. Without `save` the key lives in this process and dies with it.
+fn accept_credential(
+    assembly: &mut Assembly,
+    paths: &artm_config::Paths,
+    vendor: &str,
+    secret: &str,
+    save: bool,
+) -> Result<String> {
+    let trimmed = artm_run::credential::first_line(secret);
+    if trimmed.is_empty() {
+        return Err(Error::Config(
+            "an empty key is a 401 that blames the key rather than the configuration".to_owned(),
+        ));
+    }
+    let described = if save {
+        let path = paths.credential_file(vendor);
+        artm_run::credential::save(&path, &trimmed)?;
+        format!("file {}", path.display())
+    } else {
+        "typed in this session, not written down".to_owned()
+    };
+    // The form is chosen the way `artm-run` chooses it everywhere else: by the
+    // name of the thing it came from, never by guessing at the value's shape.
+    assembly.credential = Some(artm_provider::Credential::ApiKey(trimmed));
+    Ok(described)
 }
 
 /// The part of a `Missing` error that is not the source it already names.
@@ -430,8 +473,12 @@ async fn chat<B: artm_term::RenderBackend>(
     facts: artm_agent::Facts,
     mut assembly: Assembly,
     reporter: Reporter,
+    paths: artm_config::Paths,
 ) -> Result<TaskState> {
-    let can_take_a_turn = facts.can_take_a_turn();
+    // Mutable, because `/key` can make it true after the interface has opened.
+    // That is the whole point of opening first.
+    let mut can_take_a_turn = facts.can_take_a_turn();
+    let vendor_id = facts.vendor.map_or("default", |v| v.id);
     let mut ui = Ui::with_facts(size, caps, facts);
     // What this loop will answer with, and what a `run.post_finish` hook will
     // be told. It is the last state the loop *saw*, never a verdict of its own:
@@ -538,6 +585,33 @@ async fn chat<B: artm_term::RenderBackend>(
                                     Action::Send(c) => {
                                         if let Some(a) = &agent {
                                             let _ = a.control.send(c);
+                                        }
+                                    }
+                                    Action::Credential { secret, save } => {
+                                        let note = accept_credential(
+                                            &mut assembly,
+                                            &paths,
+                                            vendor_id,
+                                            &secret,
+                                            save,
+                                        );
+                                        // `secret` is dropped here and is in
+                                        // nothing else: not an entry, not the
+                                        // note, not the composer, not a log.
+                                        drop(secret);
+                                        match note {
+                                            Ok(where_it_went) => {
+                                                can_take_a_turn = true;
+                                                ui.credential_resolved(where_it_went);
+                                                ui.push(Entry::Note {
+                                                    text: "credential accepted - say what \
+                                                           this agent should do"
+                                                        .to_owned(),
+                                                });
+                                            }
+                                            Err(e) => ui.push(Entry::Note {
+                                                text: format!("that credential was not used: {e}"),
+                                            }),
                                         }
                                     }
                                     Action::Quit => return Ok(last),

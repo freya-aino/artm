@@ -34,6 +34,7 @@
 //!    to read, so it is an API key unless `oauth` appears in the path or the
 //!    program — stated here rather than discovered at the 401.
 
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
@@ -98,6 +99,67 @@ pub fn resolve(source: &CredentialSource) -> Result<Credential> {
     Ok(if oauth { Credential::OAuthToken(secret) } else { Credential::ApiKey(secret) })
 }
 
+/// Write a credential artm was handed interactively, readable only by its
+/// owner.
+///
+/// The one place in artm that puts a secret on disk, and it exists because the
+/// alternative was worse: a key you must export and restart for is a key the
+/// interface can describe and not accept, which is most of the way back to the
+/// diagnostic ADR-0045 removed.
+///
+/// Four rules, each of which is the whole reason a line of this function looks
+/// the way it does:
+///
+/// 1. **0600 from the moment it exists, not afterwards.** The mode goes in the
+///    `OpenOptions`, so there is no window in which the file is on disk and
+///    world-readable. A `chmod` after the write is a race, and the thing
+///    racing it is every other process on the machine.
+/// 2. **The directory is 0700**, for the same reason one level up.
+/// 3. **Replaced, not appended.** A credential file with two keys in it
+///    resolves to whichever is first, which is a stale key nobody can see.
+/// 4. **Nothing here logs the value**, and the returned path is what a caller
+///    reports. Every `tracing` call in this module names a source and never a
+///    secret, and that is enforced by the test below rather than by care.
+///
+/// Not atomic, deliberately: a temp-file-and-rename would leave the temp file
+/// with the secret in it if the rename failed, and this file is written once by
+/// hand rather than on a hot path.
+pub fn save(path: &Path, secret: &str) -> Result<()> {
+    use std::io::Write as _;
+    use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
+
+    let secret = first_line(secret);
+    if secret.is_empty() {
+        return Err(Error::Config("an empty credential is not a credential".into()));
+    }
+    if let Some(parent) = path.parent() {
+        if !parent.exists() {
+            std::fs::DirBuilder::new().recursive(true).mode(0o700).create(parent).map_err(
+                |e| Error::Io(std::io::Error::new(e.kind(), format!("{}: {e}", parent.display()))),
+            )?;
+        }
+        // An existing directory may have been made by something else with a
+        // looser mode, so it is tightened rather than trusted.
+        let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+    }
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)
+        .map_err(|e| {
+            Error::Io(std::io::Error::new(e.kind(), format!("{}: {e}", path.display())))
+        })?;
+    // An existing file keeps its old mode through `create`, so it is set
+    // explicitly too.
+    let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
+    writeln!(file, "{secret}")
+        .map_err(|e| Error::Io(std::io::Error::new(e.kind(), format!("{}: {e}", path.display()))))?;
+    tracing::info!(path = %path.display(), "a credential was written");
+    Ok(())
+}
+
 /// The first line, trimmed.
 ///
 /// Public because it is the rule, and a rule worth being able to test on its own
@@ -159,6 +221,51 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos());
         std::env::temp_dir().join(format!("artm-cred-{tag}-{}-{n}", std::process::id()))
+    }
+
+    /// The claim this function makes, checked rather than asserted in a
+    /// comment: the file and its directory are readable by their owner and
+    /// nobody else, from the moment they exist.
+    #[test]
+    fn a_saved_credential_is_readable_only_by_its_owner() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = scratch("save");
+        let path = dir.join("credentials").join("anthropic");
+        save(&path, "sk-ant-secret\n").expect("saved");
+
+        let mode = |p: &std::path::Path| {
+            std::fs::metadata(p).expect("metadata").permissions().mode() & 0o777
+        };
+        assert_eq!(mode(&path), 0o600, "the file");
+        assert_eq!(mode(path.parent().expect("parent")), 0o700, "and the directory");
+
+        // And it round-trips through the resolver that will read it.
+        let c = resolve(&CredentialSource::File { path: path.clone() }).expect("resolved");
+        assert!(matches!(c, Credential::ApiKey(ref k) if k == "sk-ant-secret"), "{c:?}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Replaced, not appended: a file with two keys in it resolves to the
+    /// first, which is a stale key nobody can see.
+    #[test]
+    fn saving_twice_replaces_rather_than_appends() {
+        let dir = scratch("save-twice");
+        let path = dir.join("credentials").join("openai");
+        save(&path, "first").expect("saved");
+        save(&path, "second").expect("saved again");
+        let text = std::fs::read_to_string(&path).expect("read");
+        assert_eq!(text.lines().count(), 1, "{text:?}");
+        assert_eq!(first_line(&text), "second");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn an_empty_credential_is_not_written_at_all() {
+        let dir = scratch("save-empty");
+        let path = dir.join("credentials").join("x");
+        assert!(save(&path, "   \n").is_err());
+        assert!(!path.exists(), "nothing was created");
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

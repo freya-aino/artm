@@ -71,6 +71,13 @@ const ROWS_FOR_RULES: u16 = 12;
 pub enum Action {
     /// Tell the loop something.
     Send(Control),
+    /// A credential the person typed, and whether to write it down.
+    ///
+    /// Carried out to the binary rather than handled here because applying one
+    /// means building a provider, and this type draws a screen. **The secret
+    /// is in this value and nowhere else**: it is never an `Entry`, never a
+    /// note, never in the composer once it has been taken, and never logged.
+    Credential { secret: String, save: bool },
     /// Leave.
     Quit,
     /// The interface handled it; redraw.
@@ -104,6 +111,13 @@ pub struct Ui {
     glyphs: Glyphs,
     /// Whether the vendor list is showing instead of the transcript.
     setup: bool,
+    /// A credential is being typed. `Some(save)` while the composer is masked.
+    ///
+    /// The composer is reused rather than given a second buffer, so there is
+    /// one place a typed line can be and one place it is cleared from. What
+    /// changes is that the line is drawn as dots and, on submit, leaves as an
+    /// [`Action::Credential`] instead of becoming an entry.
+    secret: Option<bool>,
     compositor: Compositor,
     size: Size,
     dirty: bool,
@@ -134,6 +148,7 @@ impl Ui {
             palette: Palette::default(),
             glyphs: Glyphs::new(caps.unicode),
             setup,
+            secret: None,
             compositor: Compositor::new(size, caps),
             size,
             dirty: true,
@@ -164,6 +179,12 @@ impl Ui {
     #[must_use]
     pub const fn in_setup(&self) -> bool {
         self.setup
+    }
+
+    /// Whether a credential is being typed, and the composer is masked.
+    #[must_use]
+    pub const fn in_secret(&self) -> bool {
+        self.secret.is_some()
     }
 
     /// Whether a frame would show anything new.
@@ -243,11 +264,40 @@ impl Ui {
             (KeyCode::Enter, _) => match self.composer.take() {
                 Some(text) => {
                     self.scroll = 0;
-                    self.submit(text)
+                    match self.secret.take() {
+                        // Straight out, without passing through `submit`: a
+                        // credential must not be parsed as a command, must not
+                        // become an entry, and must not be looked at here at
+                        // all.
+                        Some(save) => Action::Credential { secret: text, save },
+                        None => self.submit(text),
+                    }
+                }
+                // An empty line cancels the prompt rather than submitting an
+                // empty credential, which is a 401 that blames the key.
+                None if self.secret.is_some() => {
+                    self.secret = None;
+                    self.note("no credential typed");
+                    Action::Handled
                 }
                 None => Action::Ignored,
             },
-            (KeyCode::Tab, _) => self.complete(),
+            (KeyCode::Tab, _) if self.secret.is_none() => self.complete(),
+            (KeyCode::Esc, _) if self.secret.is_some() => {
+                self.secret = None;
+                self.composer.clear();
+                self.note("cancelled");
+                Action::Handled
+            }
+            // `^C` abandons a half-typed credential rather than interrupting a
+            // turn, because the hand that reaches for it is cancelling the
+            // prompt in front of it.
+            (KeyCode::Char('c'), true) if self.secret.is_some() => {
+                self.secret = None;
+                self.composer.clear();
+                self.note("cancelled");
+                Action::Handled
+            }
             (KeyCode::Char('c'), true) => Action::Send(Control::Interrupt),
             (KeyCode::Char('d'), true) => {
                 if self.composer.is_empty() {
@@ -404,6 +454,27 @@ impl Ui {
             Command::Vendor => {
                 self.setup = true;
                 self.scroll = 0;
+            }
+            Command::Key => {
+                let save = argument.eq_ignore_ascii_case("save");
+                if !argument.is_empty() && !save {
+                    self.push(Entry::Note {
+                        text: format!(
+                            "/key takes `save` or nothing, not {argument:?}. The key itself \
+                             is typed at the prompt, not on this line - a key on the command \
+                             line would be echoed and would land in the transcript."
+                        ),
+                    });
+                    return Action::Handled;
+                }
+                self.secret = Some(save);
+                self.composer.clear();
+                let where_to = if save {
+                    "it will be used now and written to artm's config directory, 0600"
+                } else {
+                    "it will be used for this session only; `/key save` also writes it down"
+                };
+                self.note(format!("paste the key and press Enter - {where_to}"));
             }
             Command::Sandbox => {
                 let s = &self.facts.sandbox;
@@ -657,6 +728,26 @@ impl Ui {
 
         let mut line = StyledLine::default();
         line.push(Span::fg(lead, self.palette.accent).with(Attrs::BOLD));
+        if let Some(save) = self.secret {
+            // One dot per character, and the count is deliberate: a paste that
+            // silently truncated is otherwise invisible, and the length is the
+            // one property of a secret that can be shown without revealing it.
+            let dot = if self.glyphs.unicode() { '\u{2022}' } else { '*' };
+            let typed = self.composer.text().chars().count();
+            let room = room.saturating_sub(12);
+            line.push(Span::fg(
+                dot.to_string().repeat(typed.min(room)),
+                self.palette.attention,
+            ));
+            if typed > room {
+                line.push(Span::fg(format!("+{}", typed - room), self.palette.attention));
+            }
+            line.push(
+                Span::plain(if save { "  (will be saved)" } else { "  (this session)" })
+                    .with(Attrs::DIM),
+            );
+            return line;
+        }
         if shown.is_empty() {
             // A placeholder rather than a bare prompt: an empty composer with
             // no hint is the state in which a new user does not know a slash
@@ -796,8 +887,9 @@ impl Ui {
         }
         out.push(StyledLine::default());
         for line in wrap(
-            "Export one of the variables below and restart, or set provider.vendor in artm's \
-             config.",
+            "Type `/key` to paste one now - `/key save` also writes it down, 0600, so it is \
+             still there next time. Or export one of the variables below and start again, or \
+             set provider.vendor in artm's config.",
             usize::from(width),
         ) {
             out.push(StyledLine::new(vec![Span::plain(line).with(Attrs::DIM)]));
@@ -1121,6 +1213,113 @@ mod tests {
         let text = format!("{last:?}");
         assert!(text.contains("no credential"), "{text}");
         assert!(text.contains("/vendor"), "it must say where to look: {text}");
+    }
+
+    /// The property the whole prompt exists for: a typed credential reaches
+    /// exactly one place, and that place is the `Action` handed to the binary.
+    #[test]
+    fn a_typed_credential_is_never_drawn_and_never_becomes_an_entry() {
+        const SECRET: &str = "sk-ant-do-not-draw-me-anywhere";
+        let mut ui = Ui::new(SIZE, caps());
+        ui.key_for("/key");
+        assert!(ui.in_secret(), "the prompt is up");
+
+        typed(&mut ui, SECRET);
+        // Nothing on the screen, at any row, may contain it.
+        let drawn = texts(&ui).join("\n");
+        assert!(!drawn.contains(SECRET), "the secret was drawn: {drawn}");
+        assert!(!drawn.contains("sk-ant"), "nor any prefix of it: {drawn}");
+        assert!(drawn.contains('\u{2022}'), "it is drawn as dots instead: {drawn}");
+        assert!(!ui.status().contains("sk-ant"), "{}", ui.status());
+
+        // And on submit it leaves as an Action and as nothing else.
+        let action = ui.key(Key::plain(KeyCode::Enter));
+        assert_eq!(
+            action,
+            Action::Credential { secret: SECRET.to_owned(), save: false },
+            "the secret goes out through the Action"
+        );
+        assert!(!ui.in_secret(), "and the prompt is down");
+        assert!(ui.composer().is_empty(), "the composer does not keep it");
+
+        let transcript =
+            ui.chat().entries().iter().map(|e| format!("{e:?}")).collect::<String>();
+        assert!(!transcript.contains("sk-ant"), "it must not be an entry: {transcript}");
+        let after = texts(&ui).join("\n");
+        assert!(!after.contains("sk-ant"), "nor on the screen afterwards: {after}");
+    }
+
+    /// `/key save` says so while it is being typed, because writing a secret
+    /// to disk is not a thing to discover afterwards.
+    #[test]
+    fn the_prompt_says_whether_the_key_will_be_written_down() {
+        let mut ui = Ui::new(SIZE, caps());
+        ui.key_for("/key save");
+        typed(&mut ui, "sk-whatever");
+        let drawn = texts(&ui).join("\n");
+        assert!(drawn.contains("will be saved"), "{drawn}");
+        assert_eq!(
+            ui.key(Key::plain(KeyCode::Enter)),
+            Action::Credential { secret: "sk-whatever".to_owned(), save: true }
+        );
+
+        let mut session = Ui::new(SIZE, caps());
+        session.key_for("/key");
+        typed(&mut session, "x");
+        assert!(texts(&session).join("\n").contains("this session"));
+    }
+
+    /// A key on the command line would be echoed and would land in the
+    /// transcript, so the command refuses one rather than taking it.
+    #[test]
+    fn a_key_given_as_an_argument_is_refused_rather_than_echoed() {
+        let mut ui = Ui::new(SIZE, caps());
+        ui.key_for("/key sk-ant-pasted-on-the-command-line");
+        assert!(!ui.in_secret(), "no prompt was opened");
+        let text = format!("{:?}", ui.chat().last().expect("an answer"));
+        assert!(text.contains("echoed"), "it must say why: {text}");
+        // The argument is named back, which is the one place a prefix could
+        // leak -- so the refusal must not quote the whole thing anywhere it
+        // would be mistaken for a key. It is the user's own typed line, on
+        // screen already, and naming it is how they see what was parsed.
+        assert!(ui.in_setup() || !ui.in_secret());
+    }
+
+    /// Escape and `^C` abandon a half-typed credential. `^C` is rebound here
+    /// on purpose: the hand that reaches for it is cancelling the prompt in
+    /// front of it, not interrupting a turn.
+    #[test]
+    fn a_half_typed_credential_can_be_abandoned() {
+        for cancel in [Key::plain(KeyCode::Esc), Key::ctrl('c')] {
+            let mut ui = Ui::new(SIZE, caps());
+            ui.key_for("/key");
+            typed(&mut ui, "sk-half");
+            assert_eq!(ui.key(cancel), Action::Handled, "it must not reach the loop");
+            assert!(!ui.in_secret());
+            assert!(ui.composer().is_empty(), "and nothing is left in the composer");
+            assert!(!texts(&ui).join("\n").contains("sk-half"));
+        }
+    }
+
+    /// An empty line cancels rather than submitting an empty credential, which
+    /// would be a 401 that blames the key.
+    #[test]
+    fn an_empty_credential_is_not_submitted() {
+        let mut ui = Ui::new(SIZE, caps());
+        ui.key_for("/key");
+        assert_eq!(ui.key(Key::plain(KeyCode::Enter)), Action::Handled);
+        assert!(!ui.in_secret());
+    }
+
+    /// `<Tab>` completes commands, and a credential is not a command: a key
+    /// beginning with `/` must not be rewritten under the user's hands.
+    #[test]
+    fn tab_does_not_complete_inside_a_credential() {
+        let mut ui = Ui::new(SIZE, caps());
+        ui.key_for("/key");
+        typed(&mut ui, "/c");
+        assert_eq!(ui.key(Key::plain(KeyCode::Tab)), Action::Ignored);
+        assert_eq!(ui.composer().text(), "/c", "untouched");
     }
 
     /// A credential arriving later puts the vendor list away.

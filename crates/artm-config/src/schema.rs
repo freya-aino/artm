@@ -448,20 +448,19 @@ pub enum ProviderKind {
 impl ProviderKind {
     /// Whether this build has a backend behind this kind.
     ///
-    /// Only `Anthropic` does. `artm-provider` ships one backend and
-    /// `artmd`'s `launch.rs` builds it unconditionally, so a configuration
-    /// naming another kind used to be *accepted and then ignored* — which is
-    /// the worst of the three possible behaviours. Pointing artm's Anthropic
-    /// wire format at an OpenAI endpoint produces a 400 that says nothing
-    /// about the real cause, and `kind = "mock"` would have made live calls
-    /// while reading as a dry run.
+    /// `Anthropic` and `OpenAiCompatible` both do now. The second one is the
+    /// reason this function was written: a kind the schema accepted and the
+    /// launcher ignored was the worst of the three possible behaviours, so the
+    /// check lives here and fires at load, and the comment here said that the
+    /// day a second backend existed this is where it would be admitted. It
+    /// exists — [`artm_provider::openai`] — so it is.
     ///
-    /// So the check lives here, in the schema, and fires at load. The day a
-    /// second backend exists this function is where it is admitted, and
-    /// `launch.rs` will have to choose rather than assume.
+    /// `Mock` is still refused, and for a sharper reason than being unbuilt:
+    /// a configuration reading as a dry run while making live calls is the one
+    /// failure mode here that costs money.
     #[must_use]
     pub const fn is_implemented(self) -> bool {
-        matches!(self, Self::Anthropic)
+        matches!(self, Self::Anthropic | Self::OpenAiCompatible)
     }
 
     /// Why a kind this build cannot serve was refused, and what to do instead.
@@ -469,14 +468,7 @@ impl ProviderKind {
     pub const fn why_unimplemented(self) -> &'static str {
         match self {
             Self::Anthropic => "",
-            Self::OpenAiCompatible => {
-                "provider.kind = \"openai-compatible\" is not implemented in this build: \
-                 artm speaks the Anthropic Messages API and nothing else, so this setting \
-                 would have sent Anthropic-shaped requests to your endpoint and reported \
-                 whatever 400 came back. To use another model today, put a gateway that \
-                 speaks the Anthropic Messages API in front of it and keep \
-                 kind = \"anthropic\" with provider.base_url pointed at the gateway."
-            }
+            Self::OpenAiCompatible => "",
             Self::Mock => {
                 "provider.kind = \"mock\" is not reachable from a configuration: the \
                  scripted provider exists for this workspace's own tests, and a daemon \
@@ -617,6 +609,21 @@ pub const KNOWN_MODELS: &[&str] =
 #[serde(default, deny_unknown_fields)]
 pub struct ProviderConfig {
     pub kind: ProviderKind,
+    /// A named vendor from `artm-provider`'s catalogue, which supplies the
+    /// endpoint, the wire and the credential variable in one word.
+    ///
+    /// The key exists because the alternative is three. "Use Groq" otherwise
+    /// means setting `kind`, `base_url` and `credential` consistently, and the
+    /// failure mode of getting one of them wrong is a 404 or a 401 that names
+    /// none of the three. With this key `vendor = "groq"` is the whole
+    /// configuration, and every field it implies can still be overridden
+    /// individually — an explicit `base_url` beats the vendor's, which is what
+    /// makes a self-hosted gateway or an Azure deployment expressible.
+    ///
+    /// `None` means the vendor is whatever `kind` already says, which keeps
+    /// every configuration written before this key existed meaning exactly
+    /// what it meant.
+    pub vendor: Option<String>,
     pub model: String,
     /// Cap on one response. The turn decision is small; a large value here only
     /// buys longer rationales.
@@ -635,6 +642,7 @@ impl Default for ProviderConfig {
     fn default() -> Self {
         Self {
             kind: ProviderKind::Anthropic,
+            vendor: None,
             // Opus, and deliberately. The earlier default here was Sonnet, on the
             // argument that a turn loop makes a provider call per command and the
             // default should not be the expensive one. That argument has been
@@ -786,6 +794,22 @@ impl ProviderConfig {
         }
         if !self.kind.is_implemented() {
             return Err(self.kind.why_unimplemented().to_owned());
+        }
+        // An OpenAI-compatible provider has to be pointed somewhere. There is
+        // no default endpoint and inventing one would send a conversation to a
+        // host nobody chose, so the requirement is checked at load rather than
+        // discovered as a connection refused mid-run. `vendor` satisfies it,
+        // because the catalogue carries the endpoint.
+        if self.kind == ProviderKind::OpenAiCompatible
+            && self.base_url.as_ref().is_none_or(|u| u.trim().is_empty())
+            && self.vendor.is_none()
+        {
+            return Err(
+                "provider.kind = \"openai-compatible\" needs provider.base_url or \
+                 provider.vendor: there is no default endpoint, and guessing one would send \
+                 this conversation somewhere nobody chose."
+                    .to_owned(),
+            );
         }
         if self.retry.max_attempts == 0 {
             return Err("provider.retry.max_attempts = 0 would never call the provider".into());
@@ -2187,25 +2211,47 @@ run = ["pass", "show", "anthropic"]"#,
     /// fail before a daemon starts, and both messages say what to do instead.
     #[test]
     fn a_provider_kind_this_build_cannot_serve_is_refused_with_what_to_do_instead() {
-        for (kind, must_mention) in
-            [(ProviderKind::OpenAiCompatible, "base_url"), (ProviderKind::Mock, "--no-runs")]
-        {
-            let c = ProviderConfig {
-                kind,
-                // Set, so this cannot pass or fail for the old reason.
-                base_url: Some("https://example.invalid/v1".into()),
-                ..ProviderConfig::default()
-            };
-            let e = c.validate().expect_err("a kind with no backend must be refused");
-            assert!(e.starts_with("provider.kind"), "the message must name the key: {e}");
-            assert!(e.contains(must_mention), "the message must say what to do instead: {e}");
-            assert!(!kind.is_implemented());
-        }
+        // `mock` is the only kind left with no backend, and it is refused for a
+        // sharper reason than being unbuilt: a configuration that reads as a
+        // dry run while making live calls is the one failure here that costs
+        // money.
+        let c = ProviderConfig {
+            kind: ProviderKind::Mock,
+            base_url: Some("https://example.invalid/v1".into()),
+            ..ProviderConfig::default()
+        };
+        let e = c.validate().expect_err("mock must be refused");
+        assert!(e.starts_with("provider.kind"), "the message must name the key: {e}");
+        assert!(e.contains("--no-runs"), "the message must say what to do instead: {e}");
+        assert!(!ProviderKind::Mock.is_implemented());
+
         assert!(ProviderKind::Anthropic.is_implemented());
+        assert!(ProviderKind::OpenAiCompatible.is_implemented(), "there is a backend now");
         assert!(
             ProviderConfig::default().validate().is_ok(),
-            "and the one kind that works must still load"
+            "and the default must still load"
         );
+    }
+
+    /// The one thing an OpenAI-compatible provider cannot be given a default
+    /// for, checked at load rather than discovered as a connection refused.
+    #[test]
+    fn an_openai_provider_must_be_pointed_at_an_endpoint() {
+        let bare = ProviderConfig {
+            kind: ProviderKind::OpenAiCompatible,
+            model: "gpt-5".into(),
+            ..ProviderConfig::default()
+        };
+        let e = bare.validate().expect_err("there is no default endpoint");
+        assert!(e.contains("base_url"), "{e}");
+        assert!(e.contains("nobody chose"), "it must say why there is no default: {e}");
+
+        // Either key satisfies it.
+        let with_url =
+            ProviderConfig { base_url: Some("http://localhost:8080/v1".into()), ..bare.clone() };
+        assert!(with_url.validate().is_ok(), "an explicit endpoint is enough");
+        let with_vendor = ProviderConfig { vendor: Some("groq".into()), ..bare };
+        assert!(with_vendor.validate().is_ok(), "so is a vendor, which carries one");
     }
 
     // ------------------------------------------------------------ sandbox

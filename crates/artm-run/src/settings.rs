@@ -227,8 +227,158 @@ pub const fn effort_of(level: EffortLevel) -> Effort {
     }
 }
 
+/// Everything about *where* a turn is sent, resolved from the configuration.
+///
+/// One function answers it, because the question has three settings in it that
+/// have to agree — the wire, the endpoint and the credential — and three
+/// settings that have to agree are three chances to disagree. The precedence
+/// is the same in every field and is the obvious one: **what the user wrote
+/// explicitly beats what the vendor implies, and the vendor beats the
+/// default.** A gateway on `localhost` serving Anthropic's shape is then
+/// expressible, and so is Azure, which has no shared endpoint at all.
+#[derive(Debug, Clone)]
+pub struct ResolvedProvider {
+    pub wire: artm_provider::Wire,
+    pub base_url: String,
+    pub model: artm_provider::Model,
+    pub credential: artm_config::CredentialSource,
+    /// The catalogue entry this came from, if a vendor was named.
+    pub vendor: Option<&'static artm_provider::Vendor>,
+}
+
+/// Resolve the provider settings, or say which one is wrong.
+pub fn resolve_provider(cfg: &ProviderConfig) -> artm_core::Result<ResolvedProvider> {
+    use artm_config::schema::ProviderKind;
+
+    let vendor = match cfg.vendor.as_deref() {
+        None => None,
+        Some(name) => Some(artm_provider::vendor::find(name).ok_or_else(|| {
+            artm_core::Error::Config(format!(
+                "provider.vendor = {name:?} is not a vendor artm knows: expected one of {}. \
+                 Any other endpoint speaking the OpenAI shape works without this key — set \
+                 provider.kind = \"openai-compatible\" and provider.base_url.",
+                artm_provider::vendor::ids().join(", ")
+            ))
+        })?),
+    };
+
+    // The wire. An explicit `kind` wins, and a vendor is only consulted when
+    // the kind is still the default -- otherwise naming a vendor would
+    // silently override a kind the user wrote down.
+    let wire = match (cfg.kind, vendor) {
+        (ProviderKind::OpenAiCompatible, _) => artm_provider::Wire::OpenAi,
+        (ProviderKind::Anthropic, Some(v)) => v.wire,
+        (ProviderKind::Anthropic, None) => artm_provider::Wire::Anthropic,
+        (ProviderKind::Mock, _) => {
+            return Err(artm_core::Error::Config(cfg.kind.why_unimplemented().to_owned()));
+        }
+    };
+
+    let base_url = match (&cfg.base_url, vendor) {
+        (Some(url), _) => url.clone(),
+        (None, Some(v)) if !v.base_url.is_empty() => v.base_url.to_owned(),
+        (None, Some(v)) => {
+            return Err(artm_core::Error::Config(format!(
+                "provider.vendor = {:?} has no shared endpoint, so provider.base_url is \
+                 required: {}",
+                v.id, v.note
+            )));
+        }
+        (None, None) => match wire {
+            artm_provider::Wire::Anthropic => AnthropicConfig::default().base_url,
+            artm_provider::Wire::OpenAi => {
+                return Err(artm_core::Error::Config(
+                    "provider.kind = \"openai-compatible\" needs provider.base_url or \
+                     provider.vendor: there is no default endpoint, and guessing one would \
+                     send this conversation somewhere nobody chose."
+                        .to_owned(),
+                ));
+            }
+        },
+    };
+
+    // The model id is checked against Anthropic's published set only when the
+    // Anthropic wire is in use. Elsewhere artm is not the authority on the
+    // vendor's catalogue and must not refuse an id it merely has not heard of.
+    let model = match wire {
+        artm_provider::Wire::Anthropic => artm_provider::Model::anthropic_checked(&cfg.model)?,
+        artm_provider::Wire::OpenAi => artm_provider::Model::new(&cfg.model)?,
+    };
+
+    // The credential. A vendor's preferred variable is used only when the
+    // configured source is still the untouched default, so a user who wrote a
+    // credential down always gets the one they wrote.
+    let default = artm_config::CredentialSource::default();
+    let credential = match vendor {
+        Some(v) if cfg.credential == default => match v.env_vars.first() {
+            Some(var) => artm_config::CredentialSource::Env { var: (*var).to_owned() },
+            // A local server needs none. The default source is kept so the
+            // error, if the endpoint does want a key, still names something.
+            None => cfg.credential.clone(),
+        },
+        _ => cfg.credential.clone(),
+    };
+
+    Ok(ResolvedProvider { wire, base_url, model, credential, vendor })
+}
+
+/// Build the provider a configuration asks for.
+///
+/// The one place that chooses a backend. `artmd` and `artm-agent` both call it,
+/// because a daemon and a bare agent picking their provider by different routes
+/// is how the two start disagreeing about what a configuration means.
+pub fn build_provider(
+    cfg: &ProviderConfig,
+    credential: artm_provider::Credential,
+    seed: u64,
+) -> artm_core::Result<Box<dyn artm_provider::Provider>> {
+    let resolved = resolve_provider(cfg)?;
+    match resolved.wire {
+        artm_provider::Wire::Anthropic => {
+            let mut config = anthropic_config(cfg)?;
+            config.base_url = resolved.base_url;
+            config.model = resolved.model;
+            Ok(Box::new(artm_provider::AnthropicProvider::new(config, credential, seed)?))
+        }
+        artm_provider::Wire::OpenAi => {
+            let config = openai_config(cfg, &resolved)?;
+            Ok(Box::new(artm_provider::OpenAiProvider::new(config, Some(credential), seed)?))
+        }
+    }
+}
+
+/// `ProviderConfig` -> `OpenAiConfig`.
+pub fn openai_config(
+    cfg: &ProviderConfig,
+    resolved: &ResolvedProvider,
+) -> artm_core::Result<artm_provider::OpenAiConfig> {
+    let mut out = artm_provider::OpenAiConfig {
+        model: resolved.model,
+        effort: Some(effort(cfg)),
+        max_tokens: cfg.max_tokens,
+        retry: retry_policy(&cfg.retry),
+        base_url: resolved.base_url.clone(),
+        // `reasoning_effort` is sent only to vendors known to take it. An
+        // unknown endpoint gets nothing, because a parameter a server does not
+        // recognise is a 400 on the strict implementations and silently
+        // ignored on the lenient ones, and artm cannot tell which it has.
+        send_effort: matches!(
+            resolved.vendor.map(|v| v.id),
+            Some("openai" | "xai" | "deepseek" | "openrouter")
+        ),
+        ..artm_provider::OpenAiConfig::default()
+    };
+    out.inactivity_timeout = cfg.retry.request_timeout.to_duration();
+    out.connect_timeout = out.connect_timeout.min(out.inactivity_timeout);
+    out.validate().map_err(artm_core::Error::Config)?;
+    Ok(out)
+}
+
 pub fn anthropic_config(cfg: &ProviderConfig) -> artm_core::Result<AnthropicConfig> {
-    let model: Model = cfg.model.parse()?;
+    // Checked rather than merely parsed: on this wire a `claude-*` id artm does
+    // not recognise is a typo, and the API answers one with a 404 that does not
+    // say the id was wrong. See `Model::anthropic_checked`.
+    let model: Model = Model::anthropic_checked(&cfg.model)?;
     let mut out = AnthropicConfig {
         model,
         // The user's choice, pinned explicitly rather than left to the server.
@@ -461,5 +611,155 @@ mod tests {
         assert_eq!(s.limits.max_tokens, Some(2_000_000));
         assert_eq!(s.turn.interrupt_ceiling, InterruptLevel::Kill);
         assert_eq!(s.turn.deadline, Some(Duration::from_secs(600)));
+    }
+
+    // ---- provider resolution ----
+    //
+    // Three settings that have to agree, so the tests are about precedence
+    // rather than about any one field.
+
+    fn provider() -> ProviderConfig {
+        ProviderConfig::default()
+    }
+
+    /// The configuration everybody had before any of this existed still means
+    /// exactly what it meant.
+    #[test]
+    fn a_configuration_with_no_vendor_is_anthropic_as_before() {
+        let r = resolve_provider(&provider()).expect("resolved");
+        assert_eq!(r.wire, artm_provider::Wire::Anthropic);
+        assert_eq!(r.model, artm_provider::Model::Opus55);
+        assert!(r.base_url.contains("api.anthropic.com"));
+        assert_eq!(
+            r.credential,
+            artm_config::CredentialSource::Env { var: "ANTHROPIC_API_KEY".into() }
+        );
+        assert!(r.vendor.is_none());
+    }
+
+    /// One word configures a vendor: the wire, the endpoint and the credential
+    /// variable all come from the catalogue.
+    #[test]
+    fn naming_a_vendor_supplies_the_wire_the_endpoint_and_the_variable() {
+        let cfg = ProviderConfig {
+            vendor: Some("groq".into()),
+            model: "llama-3.3-70b-versatile".into(),
+            ..provider()
+        };
+        let r = resolve_provider(&cfg).expect("resolved");
+        assert_eq!(r.wire, artm_provider::Wire::OpenAi);
+        assert_eq!(r.base_url, "https://api.groq.com/openai/v1");
+        assert_eq!(
+            r.credential,
+            artm_config::CredentialSource::Env { var: "GROQ_API_KEY".into() }
+        );
+        assert_eq!(r.model.id(), "llama-3.3-70b-versatile");
+    }
+
+    /// The precedence rule, in the field where getting it wrong is worst: a
+    /// user who wrote an endpoint down must reach that endpoint.
+    #[test]
+    fn an_explicit_base_url_beats_the_vendors_own() {
+        let cfg = ProviderConfig {
+            vendor: Some("openai".into()),
+            base_url: Some("http://localhost:8080/v1".into()),
+            model: "local".into(),
+            ..provider()
+        };
+        let r = resolve_provider(&cfg).expect("resolved");
+        assert_eq!(r.base_url, "http://localhost:8080/v1");
+    }
+
+    /// And a credential the user wrote down is never replaced by a vendor's
+    /// preferred variable.
+    #[test]
+    fn an_explicit_credential_beats_the_vendors_own() {
+        let mine = artm_config::CredentialSource::File { path: "/home/u/.key".into() };
+        let cfg = ProviderConfig {
+            vendor: Some("groq".into()),
+            credential: mine.clone(),
+            model: "llama-3.3-70b-versatile".into(),
+            ..provider()
+        };
+        assert_eq!(resolve_provider(&cfg).expect("resolved").credential, mine);
+    }
+
+    /// The one vendor with no shared endpoint has to say so rather than be
+    /// given a plausible wrong one.
+    #[test]
+    fn a_vendor_with_no_shared_endpoint_requires_a_base_url() {
+        let cfg = ProviderConfig { vendor: Some("azure".into()), ..provider() };
+        let e = resolve_provider(&cfg).expect_err("azure has no shared endpoint");
+        assert!(e.to_string().contains("base_url"), "{e}");
+    }
+
+    /// An OpenAI-compatible kind with nothing to point at must refuse rather
+    /// than default to somebody's endpoint.
+    #[test]
+    fn the_openai_kind_refuses_to_guess_an_endpoint() {
+        let cfg = ProviderConfig {
+            kind: artm_config::schema::ProviderKind::OpenAiCompatible,
+            ..provider()
+        };
+        let e = resolve_provider(&cfg).expect_err("there is no default endpoint");
+        assert!(e.to_string().contains("base_url"), "{e}");
+        assert!(e.to_string().contains("nobody chose"), "it must say why: {e}");
+    }
+
+    #[test]
+    fn an_unknown_vendor_names_the_ones_that_exist_and_the_way_round_it() {
+        let cfg = ProviderConfig { vendor: Some("nope".into()), ..provider() };
+        let e = resolve_provider(&cfg).expect_err("unknown");
+        let msg = e.to_string();
+        assert!(msg.contains("groq"), "{msg}");
+        assert!(msg.contains("openai-compatible"), "a vendor not listed is still usable: {msg}");
+    }
+
+    /// The near-miss check is scoped to the wire where it is true. A typo'd
+    /// Claude id is refused; another vendor's id is artm's business to carry,
+    /// not to validate.
+    #[test]
+    fn a_model_id_is_checked_on_the_anthropic_wire_and_carried_on_the_other() {
+        let typo = ProviderConfig { model: "claude-opus-5.5".into(), ..provider() };
+        assert!(resolve_provider(&typo).is_err(), "a near-miss claude id is a typo");
+
+        let other = ProviderConfig {
+            vendor: Some("deepseek".into()),
+            model: "deepseek-reasoner".into(),
+            ..provider()
+        };
+        let r = resolve_provider(&other).expect("another vendor's id is not artm's to judge");
+        assert_eq!(r.model.id(), "deepseek-reasoner");
+        assert!(!r.model.is_known());
+    }
+
+    /// `reasoning_effort` goes only to endpoints known to take it, because a
+    /// parameter a strict server does not recognise is a 400.
+    #[test]
+    fn the_effort_knob_is_sent_only_where_it_is_known_to_be_understood() {
+        let on = ProviderConfig {
+            vendor: Some("openai".into()),
+            model: "gpt-5".into(),
+            ..provider()
+        };
+        let r = resolve_provider(&on).expect("resolved");
+        assert!(openai_config(&on, &r).expect("config").send_effort);
+
+        let off = ProviderConfig {
+            vendor: Some("ollama".into()),
+            model: "qwen3:32b".into(),
+            ..provider()
+        };
+        let r = resolve_provider(&off).expect("resolved");
+        assert!(!openai_config(&off, &r).expect("config").send_effort);
+    }
+
+    /// `mock` is still refused, and the message says what to use instead.
+    #[test]
+    fn the_mock_kind_is_still_not_reachable_from_a_configuration() {
+        let cfg =
+            ProviderConfig { kind: artm_config::schema::ProviderKind::Mock, ..provider() };
+        let e = resolve_provider(&cfg).expect_err("mock is not configurable");
+        assert!(e.to_string().contains("--no-runs"), "{e}");
     }
 }

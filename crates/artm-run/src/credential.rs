@@ -47,16 +47,26 @@ pub const OAUTH_ENV_VAR: &str = "ANTHROPIC_AUTH_TOKEN";
 
 /// Resolve a configured source into a usable credential.
 ///
-/// `Err` is always [`Error::Config`] naming the source and what was wrong with
-/// it, because every failure here is artm being unable to start rather than a
-/// fact about a turn.
+/// **`Err` is [`Error::Missing`] whenever the configuration was right and the
+/// machine was not**, which is every failure here except one: a `command`
+/// source with no argv is a malformed *file* and stays [`Error::Config`].
+///
+/// That split is the point rather than a detail. A caller routes on the variant
+/// — `artm-agent` opens its interface and reports a `Missing` credential in the
+/// chat, because a missing key prevents a turn and not an interface, while a
+/// `Config` error means artm does not know what it is supposed to be and
+/// refuses before anything opens. The sentence used to say "invalid
+/// configuration" for an unset environment variable, which was accurate about
+/// the cause and wrong about the category, and no amount of rewording would
+/// have fixed it because the routing reads the category. See `SPEC.md`,
+/// ADR-0045.
 pub fn resolve(source: &CredentialSource) -> Result<Credential> {
     let described = source.describe();
     tracing::debug!(source = %described, "resolving the provider credential");
     let (secret, oauth) = match source {
         CredentialSource::Env { var } => {
             let value = std::env::var(var).map_err(|_| {
-                Error::Config(format!(
+                Error::Missing(format!(
                     // "this process" rather than "the daemon": the daemon is no
                     // longer the only thing that resolves a credential —
                     // `artm-agent` does it in its own process, and a message
@@ -79,7 +89,7 @@ pub fn resolve(source: &CredentialSource) -> Result<Credential> {
 
     let secret = first_line(&secret);
     if secret.is_empty() {
-        return Err(Error::Config(format!(
+        return Err(Error::Missing(format!(
             "the provider credential is {described}, which produced nothing. An empty key is \
              a 401 that blames the key rather than the configuration."
         )));
@@ -99,7 +109,7 @@ pub fn first_line(raw: &str) -> String {
 
 fn read_file(path: &Path) -> Result<String> {
     std::fs::read_to_string(path).map_err(|e| {
-        Error::Config(format!(
+        Error::Missing(format!(
             "the provider credential is file {}, which could not be read: {e}",
             path.display()
         ))
@@ -119,7 +129,7 @@ fn run_command(program: &str, args: &[String]) -> Result<String> {
         .stderr(Stdio::piped())
         .output()
         .map_err(|e| {
-            Error::Config(format!(
+            Error::Missing(format!(
                 "the provider credential names command {program:?}, which could not be run: {e}"
             ))
         })?;
@@ -176,7 +186,7 @@ mod tests {
         let path = scratch("empty");
         std::fs::write(&path, "\n").expect("write");
         let e = resolve(&CredentialSource::File { path: path.clone() }).expect_err("empty");
-        assert!(matches!(e, Error::Config(_)), "{e:?}");
+        assert!(e.is_missing(), "an empty key is a fact about the machine: {e:?}");
         assert!(e.to_string().contains("produced nothing"), "{e}");
         std::fs::remove_file(&path).ok();
     }
@@ -223,6 +233,31 @@ mod tests {
         let d = CredentialSource::Env { var: "ANTHROPIC_API_KEY".into() }.describe();
         assert!(d.contains("ANTHROPIC_API_KEY"), "{d}");
         assert!(!d.contains("sk-"), "{d}");
+    }
+
+    /// The split ADR-0045 asks for, asserted as a rule rather than as four
+    /// separate expectations: everything the *machine* failed to provide is
+    /// `Missing`, and the one malformed *file* is `Config`. A caller routes on
+    /// this, so it is the test that fails if somebody folds the variants back
+    /// together.
+    #[test]
+    fn a_missing_thing_and_a_malformed_file_are_different_categories() {
+        let unset = resolve(&CredentialSource::Env {
+            var: "ARTM_RUN_TEST_CREDENTIAL_THAT_IS_NOT_SET".into(),
+        })
+        .expect_err("not set");
+        assert!(unset.is_missing(), "an unset variable is the machine's fault: {unset:?}");
+
+        let absent = resolve(&CredentialSource::File { path: scratch("category") })
+            .expect_err("absent");
+        assert!(absent.is_missing(), "an unreadable file is the machine's fault: {absent:?}");
+
+        // The one that is genuinely a bad file: no argv at all is not something
+        // the machine could have provided.
+        let malformed =
+            resolve(&CredentialSource::Command { run: Vec::new() }).expect_err("no argv");
+        assert!(!malformed.is_missing(), "an empty argv is a bad file: {malformed:?}");
+        assert!(matches!(malformed, Error::Config(_)), "{malformed:?}");
     }
 
     #[test]

@@ -47,6 +47,13 @@ serde_json = { version = "1.0.157", features = ["std"], default-features = false
 # tree forbids `unsafe` outside `artm-pty`" was a true premise with a false
 # conclusion -- at the cost of one dependency and no `unsafe` in this tree.
 signal-hook = { version = "0.3.18", default-features = false, features = ["iterator"] }
+# Shell completions and a man page, both generated from the `Parser` that
+# already exists, so neither can drift from the verbs. `unstable-dynamic` is
+# what makes the *live* completions possible -- the sessions this daemon has,
+# the harnesses this config defines -- which is where the value is: artm's
+# arguments are names a user cannot be expected to remember.
+clap_complete = { version = "4.6.5", default-features = false, features = ["unstable-dynamic"] }
+clap_mangen = { version = "0.2.32", default-features = false }
 smallvec = { version = "1.16.6", features = ["union", "const_generics"], default-features = false }
 thiserror = { version = "2.0.21", default-features = false, features = ["std"] }
 toml = { version = "1.2.3", default-features = false, features = ["parse", "display", "serde"] }

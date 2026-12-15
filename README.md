@@ -300,10 +300,15 @@ locking anywhere in `artmd`, and every crate below it owns its state behind
    — stopped being true on 2026-12-13: the loop has an arm for 159 of the
    keymap's 160 chords, nine of them refusals that name what is missing, and the
    one chord with no arm is `<leader> t`, whose transcript no message carries.
-   Copy mode is served, search included; see gap 3. And a resize
-   is noticed by re-measuring on a 100 ms tick rather than by `SIGWINCH`, because
-   `rustix`'s `sigaction` is `unsafe` and this tree forbids `unsafe` outside
-   `artm-pty` — so a resize reaches the daemon within a tick instead of at once.
+   Copy mode is served, search included; see gap 3. **The `SIGWINCH` half of
+   this heading is closed** as of 2026-12-15: what stood here — that a resize is
+   noticed on a 100 ms tick "because `rustix`'s `sigaction` is `unsafe` and this
+   tree forbids `unsafe` outside `artm-pty`" — was a true premise with a false
+   conclusion. `signal_hook::flag::register` is a *safe* function; the unsafety
+   is encapsulated in the lower registry layer, the handler only sets an
+   `AtomicBool`, and the guard unregisters on drop. The client registers one, so
+   a resize interrupts the poll instead of waiting out up to 100 ms of
+   wrong-sized screen, and the tick remains as the backstop.
    The lease a client shows is also still local: nothing on the wire carries
    artm-shell's holder, so attaching to a *run's* pane is read-only by
    construction rather than by choice.

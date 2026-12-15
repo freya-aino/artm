@@ -49,10 +49,64 @@ pub struct Cli {
     #[arg(long, global = true, value_name = "PATH")]
     pub log_file: Option<std::path::PathBuf>,
 
+    /// Print the reply as JSON instead of as columns.
+    ///
+    /// **The stable contract.** Human output stays free to evolve -- a column
+    /// added to `artm ls` is an improvement -- and that freedom is only
+    /// defensible if a script has something else to read. Which it did not: the
+    /// listings were tab-separated, space-separated and header-less by turns,
+    /// and `artm agent ls | awk '{print $3}'` broke on the first label with a
+    /// space in it, labels being free text from `--label` and `run.set_label`.
+    #[arg(long, global = true)]
+    pub json: bool,
+
+    /// When to colour the output.
+    ///
+    /// `NO_COLOR` is honoured whatever this says is `auto`, which is the
+    /// convention: an environment variable the user set once must not need
+    /// repeating per command. Nothing in this tree read it, and this codebase
+    /// had already done the harder half of the work -- `RowStatus` is legible
+    /// with colour stripped, by test.
+    #[arg(long, global = true, value_name = "WHEN", default_value = "auto")]
+    pub color: ColorWhen,
+
     /// `None` when no verb was given, which is the common case for a
     /// multiplexer: see [`Cli::verb`].
     #[command(subcommand)]
     pub command: Option<Verb>,
+}
+
+/// When to colour.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, clap::ValueEnum)]
+pub enum ColorWhen {
+    /// Colour a terminal, and nothing else. Honours `NO_COLOR`.
+    #[default]
+    Auto,
+    Always,
+    Never,
+}
+
+impl Cli {
+    /// Whether this invocation should emit colour.
+    ///
+    /// `--json` forces it off: a JSON document with SGR bytes in it is not
+    /// JSON. `NO_COLOR` is checked for presence rather than value, which is
+    /// what the convention specifies -- `NO_COLOR=0` still means no colour,
+    /// because the variable's presence is the signal.
+    #[must_use]
+    pub fn colour(&self) -> bool {
+        if self.json {
+            return false;
+        }
+        match self.color {
+            ColorWhen::Always => true,
+            ColorWhen::Never => false,
+            ColorWhen::Auto => {
+                std::env::var_os("NO_COLOR").is_none()
+                    && rustix::termios::isatty(rustix::stdio::stdout())
+            }
+        }
+    }
 }
 
 /// What `artm` does when it is given no verb at all.
@@ -109,15 +163,9 @@ pub enum Verb {
     Dash,
     /// Block until a run reaches a state, for scripting.
     Wait(WaitArgs),
-    /// Approve a project configuration.
-    Trust {
-        /// The project's `.artm/config.toml`, or the project root.
-        path: std::path::PathBuf,
-        /// Also allow this layer's `exec` keys. A separate grant on purpose:
-        /// trusting a file's settings is not trusting it to run commands.
-        #[arg(long)]
-        allow_exec: bool,
-    },
+    /// Project configurations: approving one, listing them, taking one back.
+    #[command(subcommand)]
+    Trust(TrustVerb),
     /// Agents: what they are doing, and starting one.
     #[command(subcommand)]
     Agent(AgentVerb),
@@ -127,6 +175,23 @@ pub enum Verb {
     /// The model provider: what a run would use, and whether it works.
     #[command(subcommand)]
     Provider(ProviderVerb),
+    /// Print a shell completion script, or a man page.
+    ///
+    /// **Generated from the `Parser` that already exists**, so neither can
+    /// drift from the verbs. artm has 13 verbs, 6 of them with subcommands, and
+    /// arguments that are *names a user cannot be expected to remember*:
+    /// session names, `[[harness]]` entry names, worktree ids in a `wt:3` form,
+    /// and nine run-state words for `--state`.
+    #[command(subcommand)]
+    Generate(GenerateVerb),
+    /// This build's version, and the protocol it speaks.
+    ///
+    /// `--version` says the same thing about the binary; this says it about the
+    /// **wire** as well, which is the fact a user needs when a client and a
+    /// daemon disagree. `git`, `cargo`, `docker`, `kubectl` and `tmux` all take
+    /// the bare word, and this module's own doc claimed artm did for longer
+    /// than it was true.
+    Version,
     /// Configuration, merged.
     #[command(subcommand)]
     Config(ConfigVerb),
@@ -182,7 +247,16 @@ pub struct WaitArgs {
     #[arg(long)]
     pub label: Option<String>,
     /// The state to wait for.
-    #[arg(long, value_parser = parse_state)]
+    ///
+    /// Completed from the closed set, so the nine words are not nine things to
+    /// remember. `ALL_STATES` is the same list `parse_state` accepts, which is
+    /// what stops the two drifting.
+    #[arg(long, value_parser = parse_state, add = clap_complete::ArgValueCompleter::new(|_current: &std::ffi::OsStr| {
+        crate::status::ALL_STATES
+            .iter()
+            .map(|s| clap_complete::CompletionCandidate::new(s.as_str()))
+            .collect::<Vec<_>>()
+    }))]
     pub state: Option<artm_core::TaskState>,
     /// Give up after this many milliseconds. The client then exits 124, as
     /// `timeout(1)` does, so a script can tell a timeout from a failure.
@@ -351,6 +425,13 @@ pub struct ReleaseArgs {
 #[derive(Debug, Args)]
 pub struct SpawnArgs {
     /// A `[[harness]]` entry's name.
+    ///
+    /// Completed from the user's own configuration, which is the point of the
+    /// dynamic half: a `[[harness]]` name is a name they chose and nothing else
+    /// in the world knows.
+    #[arg(add = clap_complete::ArgValueCompleter::new(|_current: &std::ffi::OsStr| {
+        harness_names().into_iter().map(clap_complete::CompletionCandidate::new).collect::<Vec<_>>()
+    }))]
     pub harness: String,
     /// A label, so the tree and `artm ls` show something you chose.
     #[arg(long)]
@@ -384,6 +465,102 @@ pub enum ProviderVerb {
     },
 }
 
+/// Serve a completion request and exit, if this invocation is one.
+///
+/// **Called before `Cli::parse`**, which is what `clap_complete`'s env mode
+/// requires: the shell runs `COMPLETE=<shell> artm <words so far>`, and those
+/// words are not a valid command line. Returns `true` when it handled the
+/// request, and the caller exits.
+///
+/// Costs nothing on an ordinary run -- one environment read -- which is the
+/// property that matters, because this is on the path of every `artm` the user
+/// types. And it must **not** need a running daemon: a completion that hangs
+/// when `artmd` is down is worse than no completion, so the dynamic candidates
+/// below come from the configuration and from a connection that is allowed to
+/// fail, never from one that is started.
+#[must_use]
+pub fn maybe_complete() -> bool {
+    use clap::CommandFactory as _;
+    // A failure here is a malformed completion request, which is the shell's
+    // problem and not something to fail an `artm` over: it is reported as "this
+    // was a completion request and it did not work", and the process exits
+    // rather than going on to parse words that are not a command line.
+    clap_complete::CompleteEnv::with_factory(Cli::command)
+        .try_complete(std::env::args_os(), None)
+        .unwrap_or(true)
+}
+
+/// The `[[harness]]` names this configuration defines.
+///
+/// For `artm agent spawn <harness>`, which is a name out of the user's own
+/// config file and so the first thing a completion should know. From the
+/// configuration rather than the daemon: it is on disk, reading it cannot hang,
+/// and it is the same list the daemon would answer with.
+#[must_use]
+pub fn harness_names() -> Vec<String> {
+    load_config()
+        .map(|l| l.config.harness.iter().map(|h| h.name.clone()).collect())
+        .unwrap_or_default()
+}
+
+/// What `artm generate` can produce.
+///
+/// A verb rather than a build script, because the valuable completions are the
+/// **live** ones and those need the binary: the sessions this daemon actually
+/// has, the harnesses this config actually defines. The static scripts these
+/// print are what a package installs; `COMPLETE=<shell> artm` is what serves
+/// the live ones, through `clap_complete`'s env mode (see [`maybe_complete`]).
+#[derive(Debug, Subcommand)]
+pub enum GenerateVerb {
+    /// A completion script for one shell.
+    Completions {
+        /// The shell to generate for.
+        shell: clap_complete::Shell,
+    },
+    /// A `man artm` page, on stdout.
+    ///
+    /// The release tarball ships no `artm.1`, and for a daemon-plus-client pair
+    /// people will run under systemd, a man page is the documentation they look
+    /// for first.
+    Man,
+}
+
+/// What `artm trust` can do.
+///
+/// A subcommand rather than a pile of flags, matching `agent`, `worktree` and
+/// `provider` -- and because the gate needed a way **out** at all. `Verb::Trust`
+/// was the only trust verb: `TrustStore::revoke` existed, was tested, and was
+/// unreachable from the command line, so the only way to undo a grant was to
+/// hand-edit a file nothing told the user the location of.
+#[derive(Debug, Subcommand)]
+pub enum TrustVerb {
+    /// Show a project configuration and approve it.
+    Approve {
+        /// The project's `.artm/config.toml`, or the project root.
+        path: std::path::PathBuf,
+        /// Also allow this layer's `exec` keys. A separate grant on purpose:
+        /// trusting a file's settings is not trusting it to run commands.
+        #[arg(long)]
+        allow_exec: bool,
+        /// Approve without asking. For scripts and CI.
+        ///
+        /// **The interactive ask is the default and this is the exception**,
+        /// which is the opposite of how this verb started: `artm trust
+        /// /some/cloned/repo --allow-exec` was a single non-interactive command
+        /// that handed a repository the credential command and the sandbox
+        /// profile, and the only output was `trusted …`.
+        #[arg(long, short = 'y')]
+        yes: bool,
+    },
+    /// List what has been approved, and whether it still matches.
+    Ls,
+    /// Take an approval back.
+    Rm {
+        /// The project's `.artm/config.toml`, or the project root.
+        path: std::path::PathBuf,
+    },
+}
+
 #[derive(Debug, Subcommand)]
 pub enum ConfigVerb {
     /// Print every merged value.
@@ -392,12 +569,31 @@ pub enum ConfigVerb {
         #[arg(long)]
         origin: bool,
     },
+    /// Write a starting configuration, commented, and refuse to clobber one.
+    ///
+    /// The documented example lives in the repository, which is the one place
+    /// a user who installed a binary does not have. This is how the
+    /// documentation ships with the binary instead.
+    Init {
+        /// Write here instead of the user configuration path.
+        #[arg(long)]
+        path: Option<std::path::PathBuf>,
+    },
 }
 
 #[derive(Debug, Subcommand)]
 pub enum KeysVerb {
     /// Report ambiguous chords and keys that will not reach the pane.
-    Check,
+    Check {
+        /// Also print the keys artm always lets through to a pane's child.
+        ///
+        /// What a user actually wants to know is whether their editor will get
+        /// its keys. A clean `check` answers only half of that -- a pane's own
+        /// reserve list arrives at run time and there is no pane here -- so
+        /// this prints the half that *is* knowable without one.
+        #[arg(long)]
+        passthrough: bool,
+    },
     /// List every binding.
     List,
 }
@@ -434,7 +630,9 @@ pub const fn needs_daemon(verb: &Verb) -> bool {
         | Verb::Agent(_)
         | Verb::Worktree(_)
         | Verb::Provider(_) => true,
-        Verb::Trust { .. } | Verb::Config(_) | Verb::Keys(_) => false,
+        Verb::Trust(_) | Verb::Config(_) | Verb::Keys(_) | Verb::Version | Verb::Generate(_) => {
+            false
+        }
     }
 }
 
@@ -496,7 +694,12 @@ pub fn request(verb: &Verb, session: Option<artm_core::SessionId>) -> Option<Cli
             worktree: a.worktree,
             include_adopted: a.include_adopted,
         }),
-        Verb::Attach { .. } | Verb::Trust { .. } | Verb::Config(_) | Verb::Keys(_) => None,
+        Verb::Attach { .. }
+        | Verb::Trust(_)
+        | Verb::Config(_)
+        | Verb::Keys(_)
+        | Verb::Version
+        | Verb::Generate(_) => None,
     }
 }
 
@@ -520,6 +723,22 @@ fn spawn_run(session: artm_core::SessionId, a: &RunArgs) -> ClientMsg {
 /// Tab-separated with a header, because the thing a user does with `artm ls` is
 /// pipe it at `awk`. A box-drawn table would be prettier and worse.
 pub fn render_sessions(out: &mut Output, sessions: &[SessionSummary], mem: bool) -> Result<()> {
+    render_sessions_in(out, sessions, mem, true)
+}
+
+/// The same, choosing the glyph vocabulary for the `STATES` column.
+///
+/// **The column was glyphs and nothing else**, which no script can usefully
+/// match and no `TERM=linux` console can draw -- a listing whose most
+/// interesting column rendered as replacement boxes on a Linux VT. `--json` is
+/// the answer for a script; this is the answer for that console. See
+/// `artm_core::TaskState::ascii_glyph`.
+pub fn render_sessions_in(
+    out: &mut Output,
+    sessions: &[SessionSummary],
+    mem: bool,
+    unicode: bool,
+) -> Result<()> {
     if sessions.is_empty() {
         return out.line("no sessions");
     }
@@ -534,7 +753,9 @@ pub fn render_sessions(out: &mut Output, sessions: &[SessionSummary], mem: bool)
         } else {
             s.run_states
                 .iter()
-                .map(|(state, n)| format!("{}{n}", state.glyph()))
+                .map(|(state, n)| {
+                    format!("{}{n}", if unicode { state.glyph() } else { state.ascii_glyph() })
+                })
                 .collect::<Vec<_>>()
                 .join(" ")
         };
@@ -558,12 +779,29 @@ pub fn render_sessions(out: &mut Output, sessions: &[SessionSummary], mem: bool)
 pub fn human_bytes(n: u64) -> String {
     const UNITS: [&str; 7] = ["B", "KiB", "MiB", "GiB", "TiB", "PiB", "EiB"];
     let mut value = n;
+    let mut rem = 0u64;
     let mut unit = 0;
     while value >= 1024 && unit + 1 < UNITS.len() {
+        rem = value % 1024;
         value /= 1024;
         unit += 1;
     }
-    format!("{value}{}", UNITS[unit])
+    // **One decimal below ten units.** Flooring to a whole unit is right -- a
+    // figure a user acts on must never be overstated -- but it was coarse
+    // enough to hide the thing the column is for: a session growing from 1.0
+    // MiB to 1.9 MiB read as `1MiB` throughout, so the number only ever moved
+    // after it had doubled. Bytes keep no decimal, having none to show, and ten
+    // units and up keep none either, where the tenth is noise and the width is
+    // worth more.
+    if unit == 0 || value >= 10 {
+        return format!("{value}{}", UNITS[unit]);
+    }
+    let tenths = rem * 10 / 1024;
+    if tenths == 0 {
+        format!("{value}{}", UNITS[unit])
+    } else {
+        format!("{value}.{tenths}{}", UNITS[unit])
+    }
 }
 
 /// Render whatever a daemon verb's reply turned out to be.
@@ -571,11 +809,109 @@ pub fn human_bytes(n: u64) -> String {
 /// An unexpected message is an error naming what arrived rather than something
 /// printed hopefully, because a client that prints a `Pong` where a session
 /// list belongs has a protocol bug it is hiding.
-pub fn render_reply(out: &mut Output, verb: &Verb, reply: &DaemonMsg) -> Result<()> {
+pub fn render_reply(out: &mut Output, verb: &Verb, reply: &DaemonMsg) -> Result<Outcome> {
+    render_reply_as(out, verb, reply, false)
+}
+
+/// The same, choosing the form.
+///
+/// `json` is the **stable** half of the contract and the columns are the half
+/// that stays free to evolve: a column added to `artm ls` is an improvement
+/// and must not be a breaking change, which is only defensible once a script
+/// has something else to read.
+///
+/// ISO-8601 is not synthesised here: the wire carries epoch milliseconds and
+/// this crate has no date dependency to format them with, so `--json` carries
+/// the same `*_ms` integers the daemon sent. A number a consumer can convert
+/// beats a string artm guessed at.
+pub fn render_reply_as(
+    out: &mut Output,
+    verb: &Verb,
+    reply: &DaemonMsg,
+    json: bool,
+) -> Result<Outcome> {
+    if json {
+        return render_json(out, verb, reply);
+    }
+    // The one reply whose *content* decides the exit code, carried as a typed
+    // outcome rather than inferred from the sentence printed above. See
+    // [`Outcome`].
+    if let (Verb::Wait(_), DaemonMsg::WaitResult { run, state, code, timed_out: true }) =
+        (verb, reply)
+    {
+        let suffix = code.map_or_else(String::new, |c| format!(" ({c})"));
+        out.line(&format!("{run} {}{suffix} [timed out]", state.as_str()))?;
+        return Ok(Outcome::TimedOut);
+    }
+    render_message(out, verb, reply).map(|()| Outcome::Done)
+}
+
+/// One reply as a JSON document.
+///
+/// **One object per reply, never a bare array**, so a field can be added beside
+/// the list without changing the shape a consumer parses -- the same reason the
+/// human form is allowed to evolve and this one is not. `artm wait` carries its
+/// `timed_out` here as well as in the exit code, because a script that already
+/// has the document should not have to consult `$?` to read it.
+fn render_json(out: &mut Output, verb: &Verb, reply: &DaemonMsg) -> Result<Outcome> {
+    let (value, outcome) = match (verb, reply) {
+        (Verb::Ls(_), DaemonMsg::SessionList(list)) => {
+            (serde_json::json!({ "sessions": list }), Outcome::Done)
+        }
+        (Verb::Agent(_), DaemonMsg::AgentList(agents)) => {
+            (serde_json::json!({ "agents": agents }), Outcome::Done)
+        }
+        (Verb::Worktree(_), DaemonMsg::WorktreeList { worktrees, removal }) => {
+            (serde_json::json!({ "worktrees": worktrees, "removal": removal }), Outcome::Done)
+        }
+        (Verb::Provider(_), DaemonMsg::ProviderStatus(status)) => {
+            (serde_json::json!({ "provider": status }), Outcome::Done)
+        }
+        (Verb::Wait(_), DaemonMsg::WaitResult { run, state, code, timed_out }) => (
+            serde_json::json!({
+                "run": run.to_string(),
+                "state": state.as_str(),
+                "exit_code": code,
+                "timed_out": timed_out,
+            }),
+            if *timed_out { Outcome::TimedOut } else { Outcome::Done },
+        ),
+        (Verb::New(_), DaemonMsg::Attached { session, .. }) => (
+            serde_json::json!({ "created": session.summary.name, "session": session.summary }),
+            Outcome::Done,
+        ),
+        (_, DaemonMsg::Error { code, text }) => {
+            return Err(Error::Unsupported(format!("the daemon refused: {text} ({code:?})")));
+        }
+        // Everything else has no document defined for it, and inventing one
+        // per verb as it is reached is how a contract becomes a guess. The
+        // refusal names the verb so the gap is reportable.
+        (v, _) => {
+            return Err(Error::Unsupported(format!(
+                "`{} --json` is not served yet; its human form is",
+                verb_name(v)
+            )));
+        }
+    };
+    out.line(&serde_json::to_string(&value).map_err(|e| Error::Protocol(e.to_string()))?)?;
+    Ok(outcome)
+}
+
+/// What a reply prints, with no opinion about the exit code.
+fn render_message(out: &mut Output, verb: &Verb, reply: &DaemonMsg) -> Result<()> {
     match (verb, reply) {
-        (Verb::Ls(a), DaemonMsg::SessionList(list)) => render_sessions(out, list, a.mem),
+        (Verb::Ls(a), DaemonMsg::SessionList(list)) => {
+            // The capability, not the configuration: `artm ls` has no attached
+            // client and so no `ui.glyphs` resolved for it, and the terminal it
+            // prints to is the one in front of the user either way.
+            render_sessions_in(out, list, a.mem, artm_term::TermCaps::from_env().unicode)
+        }
+        // The name *and* the verb that uses it. A first-run user has just been
+        // handed a name and no way to spend it, and `created work` is the last
+        // line artm prints before they have to guess.
         (Verb::New(_), DaemonMsg::Attached { session, .. }) => {
-            out.line(&format!("created {}", session.summary.name))
+            let name = &session.summary.name;
+            out.line(&format!("created {name} (artm attach {name})"))
         }
         (Verb::Kill { target }, DaemonMsg::Detached) => out.line(&format!("killed {target}")),
         (Verb::KillServer, DaemonMsg::Detached) => out.line("the daemon is stopping"),
@@ -636,6 +972,9 @@ fn render_worktrees(
     if worktrees.is_empty() {
         return out.line("no worktrees");
     }
+    // A header and tabs, for `render_agents`'s reason: a branch name and a path
+    // are both free text, and a path with a space in it is ordinary.
+    out.line("ID\tORIGIN\tUSE\tBRANCH\tPATH")?;
     for w in worktrees {
         let origin = if w.created_by_artm { "artm" } else { "adopted" };
         let used = match w.in_use_by {
@@ -644,7 +983,7 @@ fn render_worktrees(
             n => format!("{n} sessions"),
         };
         out.line(&format!(
-            "{} {} {} {} {}",
+            "{}\t{}\t{}\t{}\t{}",
             w.id,
             origin,
             used,
@@ -718,16 +1057,22 @@ fn render_agents(out: &mut Output, agents: &[artm_proto::AgentSummary]) -> Resul
     if agents.is_empty() {
         return out.line("no agents");
     }
+    // **A header and tabs, so the three listings agree.** This was space
+    // separated with no header while `artm ls` was tab separated with one, and
+    // `a.label` is free text from `--label` and `run.set_label`: `artm agent ls
+    // | awk '{print $3}'` broke on the first label containing a space, which is
+    // the first label anybody writes a sentence into.
+    out.line("RUN\tSTATE\tHARNESS\tLABEL\tSESSION")?;
     for a in agents {
-        let glyph = crate::status::StateGlyph::of(a.state, a.confidence);
-        // "-" rather than a guess: an agent artm did not start has no name to
-        // print, and the pane's title would be whatever its program last set.
+        // The glyph comes out of the machine-readable column: it is two
+        // characters no script can match and no `TERM=linux` console can draw,
+        // and `state` beside it says the same thing in words. See `--json` for
+        // the form a script should actually read.
         let host = a.harness.clone().unwrap_or_else(|| "-".to_owned());
         out.line(&format!(
-            "{} {} {} {} {} {}",
+            "{}\t{}\t{}\t{}\t{}",
             a.run,
-            glyph.render(),
-            a.state.as_str(),
+            crate::status::StateGlyph::describe(a.state, a.confidence),
             host,
             a.label.as_deref().unwrap_or("-"),
             a.session
@@ -787,14 +1132,60 @@ pub const REPLY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10
 /// The slack is for the round trip and the credential command.
 pub const PROBE_REPLY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(25);
 
+/// The commented example configuration, compiled in.
+///
+/// The same file `docs/examples/config.toml` ships in the repository, which is
+/// the one place a user who installed a binary does not have. `include_str!`
+/// rather than a second copy written here: artm-config's
+/// `the_shipped_example_layers_load_as_a_real_configuration` already asserts
+/// that this text loads, so embedding the same bytes means `artm config init`
+/// cannot write a file artm would then refuse.
+const DEFAULT_CONFIG: &str = include_str!("../../../docs/examples/config.toml");
+
 /// How long this verb waits for its reply.
+///
+/// **`wait` is bounded by its own `--timeout-ms`, not by [`REPLY_TIMEOUT`].**
+/// It was not, and the consequence was that `artm wait --timeout-ms 60000` gave
+/// up after ten seconds on a daemon that was going to answer in sixty -- a
+/// client timeout reported as a failure, about a run that was still working.
+/// The slack is the round trip; a `wait` with no timeout of its own still gets
+/// the flat ceiling, because then there is nothing to be longer than.
 #[must_use]
-pub const fn reply_timeout(verb: &Verb) -> std::time::Duration {
+pub fn reply_timeout(verb: &Verb) -> std::time::Duration {
     match verb {
         Verb::Provider(ProviderVerb::Check { probe: true }) => PROBE_REPLY_TIMEOUT,
+        Verb::Wait(a) => match a.timeout_ms {
+            Some(ms) => std::time::Duration::from_millis(ms).saturating_add(REPLY_TIMEOUT),
+            None => REPLY_TIMEOUT,
+        },
         _ => REPLY_TIMEOUT,
     }
 }
+
+/// How a verb finished, for the process exit code.
+///
+/// **The thing this replaces was a substring match.** `main` decided on 124 with
+/// `e.to_string().contains("timed out")`, which made `artm wait`'s contract with
+/// the shell -- its whole purpose being to be waited on by one -- a function of
+/// the wording of a human-readable error message. Any rewording anywhere on that
+/// path silently turned a timeout into exit 1 and a correctly-polling script
+/// into a failing one.
+///
+/// It was also simply wrong. A timed-out wait is not an error at all: the daemon
+/// answers `WaitResult { timed_out: true }`, `render_reply` printed it and
+/// returned `Ok`, and the process exited **0** -- so the 124 the flag's own help
+/// promises was unreachable, and a script checking for it saw success.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Outcome {
+    /// Print what was asked for and exit 0.
+    Done,
+    /// `artm wait` gave up before the run reached the state. Exit 124, as
+    /// `timeout(1)` does, so a script can tell "still working" from "failed".
+    TimedOut,
+}
+
+/// The exit code `timeout(1)` uses for a command it gave up on.
+pub const EXIT_TIMED_OUT: u8 = 124;
 
 /// Resolve a session *name* to the id the wire carries.
 ///
@@ -842,7 +1233,11 @@ pub fn resolve_session<D: crate::transport::Duplex>(
 /// reporting that the daemon had said nothing. Every part of that was working
 /// as written, which is why the guard is explicit here instead of being a
 /// comment about where `dash` is supposed to go.
-pub fn run_remote(out: &mut Output, cli: &Cli, start: Option<DaemonStarter<'_>>) -> Result<()> {
+pub fn run_remote(
+    out: &mut Output,
+    cli: &Cli,
+    start: Option<DaemonStarter<'_>>,
+) -> Result<Outcome> {
     if matches!(cli.verb(), Verb::Dash) {
         return Err(Error::Unsupported(
             "`artm dash` is a stream, not a request and a reply; it is served by dash::watch"
@@ -908,7 +1303,7 @@ pub fn run_remote(out: &mut Output, cli: &Cli, start: Option<DaemonStarter<'_>>)
         }
     };
     let reply = client.exchange(&msg)?;
-    render_reply(out, cli.verb(), &reply)
+    render_reply_as(out, cli.verb(), &reply, cli.json)
 }
 
 /// The request a report verb sends: `CheckedAgentReport` where the daemon
@@ -1142,7 +1537,27 @@ pub fn run_local(out: &mut Output, cli: &Cli) -> Result<()> {
                 Ok(())
             }
         }
-        Verb::Keys(KeysVerb::Check) => {
+        Verb::Config(ConfigVerb::Init { path }) => {
+            let paths = artm_config::Paths::from_env();
+            let file = path.clone().unwrap_or_else(|| paths.config_file());
+            // **Refuse rather than merge or clobber.** A config file is a thing
+            // the user wrote; the one failure this verb must not have is
+            // replacing it. The refusal names the file and the verb that reads
+            // it, so the next thing to try is on the screen.
+            if file.exists() {
+                return Err(Error::Refused(format!(
+                    "{} already exists; artm will not overwrite a configuration you wrote \
+                     (`artm config dump --origin` shows what is in effect)",
+                    file.display()
+                )));
+            }
+            if let Some(dir) = file.parent() {
+                std::fs::create_dir_all(dir)?;
+            }
+            std::fs::write(&file, DEFAULT_CONFIG)?;
+            out.line(&format!("wrote {}", file.display()))
+        }
+        Verb::Keys(KeysVerb::Check { passthrough }) => {
             let loaded = load_config_announcing(out)?;
             // The reserve list is supplied by the pane at run time, and there
             // is no pane here, so this checks the keymap against itself and
@@ -1151,10 +1566,18 @@ pub fn run_local(out: &mut Output, cli: &Cli) -> Result<()> {
             // "no key will ever be stolen from a pane".
             let problems = loaded.keymap.check(&std::collections::BTreeMap::new());
             if problems.is_empty() {
-                return out.line("no problems (no pane attached, so no reserve list was checked)");
+                out.line("no problems (no pane attached, so no reserve list was checked)")?;
+            } else {
+                for p in &problems {
+                    out.line(&p.to_string())?;
+                }
             }
-            for p in &problems {
-                out.line(&p.to_string())?;
+            if *passthrough {
+                // After the verdict, so the verdict stays the first line a
+                // script reads.
+                for key in &loaded.keymap.passthrough {
+                    out.line(&format!("passthrough\t{key}"))?;
+                }
             }
             Ok(())
         }
@@ -1167,9 +1590,18 @@ pub fn run_local(out: &mut Output, cli: &Cli) -> Result<()> {
                 // is live only somewhere is a different binding from one that
                 // is live everywhere, and this listing is the answer to "what
                 // is `d` bound to".
+                // The description comes for free now that it rides the
+                // binding (see `DEFAULT_BINDINGS`), and it is the column that
+                // makes this listing answer "what does `n` do" rather than only
+                // "what is `n` bound to".
                 .map(|(mode, chord, b)| {
                     use std::fmt::Write as _;
-                    let mut line = format!("{}\t{chord}\t{}", mode.name(), b.action);
+                    let mut line = format!(
+                        "{}\t{chord}\t{}\t{}",
+                        mode.name(),
+                        b.action,
+                        crate::help::describe(b)
+                    );
                     if let Some(when) = b.when.describe() {
                         let _ = write!(&mut line, "\t{when}");
                     }
@@ -1177,21 +1609,35 @@ pub fn run_local(out: &mut Output, cli: &Cli) -> Result<()> {
                 })
                 .collect();
             lines.sort();
+            // A header, so this listing agrees with the other three. `WHEN` is
+            // last because it is the only optional column.
+            out.line("MODE\tKEYS\tACTION\tDOES\tWHEN")?;
             out.lines(lines.iter().map(String::as_str))
         }
-        Verb::Trust { path, allow_exec } => {
-            let file = trust_target(path);
-            let contents = std::fs::read(&file)?;
-            let paths = artm_config::Paths::from_env();
-            let mut store = artm_config::TrustStore::load(&paths.trust_file())?;
-            store.approve(&file, &contents, *allow_exec, now_ms());
-            store.save(&paths.trust_file())?;
-            out.line(&format!(
-                "trusted {}{}",
-                file.display(),
-                if *allow_exec { " (exec allowed)" } else { "" }
-            ))
+        // Two facts, because they fail independently: a client and a daemon
+        // built from different commits is an ordinary situation, and the one
+        // that explains a refused handshake is the protocol pair, not the
+        // package version. See `artm_proto::PROTO_MAJOR`.
+        Verb::Version => out.lines([
+            format!("artm {}", env!("CARGO_PKG_VERSION")).as_str(),
+            format!("protocol {}.{}", artm_proto::PROTO_MAJOR, artm_proto::PROTO_MINOR).as_str(),
+        ]),
+        Verb::Generate(GenerateVerb::Completions { shell }) => {
+            use clap::CommandFactory as _;
+            let mut cmd = Cli::command();
+            let mut buf: Vec<u8> = Vec::new();
+            clap_complete::generate(*shell, &mut cmd, "artm", &mut buf);
+            out.line(String::from_utf8_lossy(&buf).trim_end())
         }
+        Verb::Generate(GenerateVerb::Man) => {
+            use clap::CommandFactory as _;
+            let mut buf: Vec<u8> = Vec::new();
+            clap_mangen::Man::new(Cli::command())
+                .render(&mut buf)
+                .map_err(|e| Error::Io(std::io::Error::other(e)))?;
+            out.line(String::from_utf8_lossy(&buf).trim_end())
+        }
+        Verb::Trust(v) => run_trust(out, v, &artm_config::Paths::from_env().trust_file()),
         // Not reached through `main.rs`, which routes a daemon verb to
         // `run_remote`. Kept as the honest answer for a caller that reaches
         // here anyway, naming the function that does serve it.
@@ -1200,6 +1646,161 @@ pub fn run_local(out: &mut Output, cli: &Cli) -> Result<()> {
             verb_name(other)
         ))),
     }
+}
+
+/// `artm trust`, all three of it.
+///
+/// **Show, then ask, then approve** -- in that order, which is the order the
+/// gate's own doc comment implies and the order the verb did not have. It read
+/// the bytes, hashed them, wrote the grant and printed one line: the user was
+/// never shown what they approved and never asked. Compare `direnv allow`,
+/// which at least tells you to look, VS Code's workspace trust, which shows the
+/// folder and what trust grants, and `mise trust`, which prints the file.
+/// `store_path` is a parameter rather than read here, for the reason every seam
+/// in this crate exists: `std::env::set_var` is `unsafe` in this edition and
+/// forbidden outside artm-pty, so a function that resolved the store itself
+/// could not be tested at all -- and a test that approved a config in the
+/// user's real store would change the machine it runs on. The verb-coverage
+/// test used to exclude `trust` from being *run* for exactly that reason.
+pub fn run_trust(out: &mut Output, verb: &TrustVerb, store_path: &std::path::Path) -> Result<()> {
+    match verb {
+        TrustVerb::Ls => {
+            let store = artm_config::TrustStore::load(store_path)?;
+            if store.entries.is_empty() {
+                // The path, because "nothing is trusted" leaves a user who
+                // expected something with nowhere to look.
+                return out.line(&format!("nothing is trusted ({})", store_path.display()));
+            }
+            out.line("PATH\tEXEC\tSTATE")?;
+            let mut lines: Vec<String> = Vec::new();
+            for (path, entry) in &store.entries {
+                // **The state column is the one that answers "why is my config
+                // being ignored".** A digest that no longer matches is the
+                // interesting case and the one a user cannot see any other way.
+                let state = match std::fs::read(path) {
+                    Ok(contents) if artm_config::trust::digest(&contents) == entry.digest => {
+                        "matches"
+                    }
+                    Ok(_) => "changed since approval",
+                    Err(_) => "file is gone",
+                };
+                lines.push(format!(
+                    "{path}\t{}\t{state}",
+                    if entry.allow_exec { "exec" } else { "-" }
+                ));
+            }
+            out.lines(lines.iter().map(String::as_str))
+        }
+        TrustVerb::Rm { path } => {
+            let file = trust_target(path);
+            let mut store = artm_config::TrustStore::load(store_path)?;
+            if store.revoke(&file) {
+                store.save(store_path)?;
+                out.line(&format!("revoked {}", file.display()))
+            } else {
+                Err(Error::NotFound(format!(
+                    "{} was not trusted; `artm trust ls` lists what is",
+                    file.display()
+                )))
+            }
+        }
+        TrustVerb::Approve { path, allow_exec, yes } => {
+            let file = trust_target(path);
+            let contents = std::fs::read(&file)?;
+            let mut store = artm_config::TrustStore::load(store_path)?;
+
+            // **Shown before it is approved**, and to stdout, because it is the
+            // thing the user asked to see. The question goes to stderr so a
+            // piped `artm trust` does not put a prompt in the file.
+            show_trust_subject(out, &file, &contents, &store, *allow_exec);
+
+            if !*yes && !confirm_on_tty(out)? {
+                return Err(Error::Refused(format!(
+                    "{} was not approved; nothing was written",
+                    file.display()
+                )));
+            }
+            store.approve(&file, &contents, *allow_exec, now_ms());
+            store.save(store_path)?;
+            out.line(&format!(
+                "trusted {}{}",
+                file.display(),
+                if *allow_exec { " (exec allowed)" } else { "" }
+            ))
+        }
+    }
+}
+
+/// Print the file being approved and what approving it grants.
+///
+/// The `EXEC_KEYS` rows that **apply to this document**, not the whole table: a
+/// config that sets `provider` and nothing else should be approved against one
+/// sentence rather than twelve. The table itself is excellent and lived only in
+/// `artm-config`'s source until now.
+fn show_trust_subject(
+    out: &mut Output,
+    file: &std::path::Path,
+    contents: &[u8],
+    store: &artm_config::TrustStore,
+    allow_exec: bool,
+) {
+    let previous = store.entries.get(&file.display().to_string());
+    out.warn(&format!("--- {} ---", file.display()));
+    for line in String::from_utf8_lossy(contents).lines() {
+        out.warn(&format!("  {line}"));
+    }
+    out.warn("---");
+
+    // **A re-approval is the interesting moment and used to get the least
+    // information.** There is no stored copy of the old text -- only its digest
+    // -- so artm says that plainly rather than pretending to a diff it cannot
+    // produce. Storing the approved bytes would mean a new place for a
+    // project's secrets to live, which is a worse trade than this sentence.
+    if let Some(prev) = previous {
+        if prev.digest == artm_config::trust::digest(contents) {
+            out.warn("this is already trusted, and the file has not changed since");
+        } else {
+            out.warn(
+                "this file CHANGED since it was approved. artm keeps only its digest, not its                  text, so the whole of the current file is above rather than a diff",
+            );
+        }
+    }
+
+    let gated = artm_config::trust::exec_keys_set(contents);
+    if gated.is_empty() {
+        out.warn("it sets no keys that need --allow-exec");
+    } else if allow_exec {
+        out.warn("--allow-exec would grant this repository:");
+        for key in &gated {
+            out.warn(&format!("  {key}: {}", artm_config::trust::exec_key_stakes(key)));
+        }
+    } else {
+        out.warn("it sets keys that will be STRIPPED without --allow-exec:");
+        for key in &gated {
+            out.warn(&format!("  {key}: {}", artm_config::trust::exec_key_stakes(key)));
+        }
+    }
+}
+
+/// Ask, when there is somebody to ask.
+///
+/// **Gated on the tty rather than on `--yes`**, so a script with no flag fails
+/// loudly instead of hanging on a prompt nobody will answer. `y` only, and
+/// anything else is no: the default on a destructive-by-omission question is
+/// the safe one.
+fn confirm_on_tty(out: &mut Output) -> Result<bool> {
+    use std::io::BufRead as _;
+    if !rustix::termios::isatty(rustix::stdio::stdin()) {
+        return Err(Error::Refused(
+            "stdin is not a terminal, so artm cannot ask; pass --yes to approve without being \
+             asked"
+                .to_owned(),
+        ));
+    }
+    out.warn("approve this configuration? [y/N]");
+    let mut answer = String::new();
+    std::io::stdin().lock().read_line(&mut answer).map_err(Error::Io)?;
+    Ok(matches!(answer.trim(), "y" | "Y"))
 }
 
 /// Resolve `artm trust <path>` to the file that is actually trusted.
@@ -1308,9 +1909,11 @@ pub const fn verb_name(verb: &Verb) -> &'static str {
         Verb::Run(_) => "artm run",
         Verb::Dash => "artm dash",
         Verb::Wait(_) => "artm wait",
-        Verb::Trust { .. } => "artm trust",
+        Verb::Trust(_) => "artm trust",
         Verb::Config(_) => "artm config",
         Verb::Keys(_) => "artm keys",
+        Verb::Version => "artm version",
+        Verb::Generate(_) => "artm generate",
     }
 }
 
@@ -1601,9 +2204,17 @@ mod tests {
         let text = captured.text();
         assert!(text.contains("review"), "{text}");
         assert!(text.contains("claude"), "the harness must be named: {text}");
+        // **In words, not as the `~` qualifier.** This column is the one a
+        // script reads, and a glyph is two characters no `awk` can match and no
+        // `TERM=linux` console can draw. `StateGlyph::describe` is the same
+        // spelling `artm ls` and the kill dialog use.
         assert!(
-            text.contains(crate::status::DERIVED),
-            "a second-hand state must be marked: {text}"
+            text.contains("awaiting_input (derived)"),
+            "a second-hand state must be marked, in words: {text}"
+        );
+        assert!(
+            text.lines().next().unwrap_or_default().starts_with("RUN\tSTATE"),
+            "and the listing has a header and tabs, like `artm ls`: {text}"
         );
 
         let (mut out, captured) = Output::buffer();
@@ -1638,8 +2249,8 @@ mod tests {
             vec!["run", "make it green", "--label", "fix-tests"],
             vec!["dash"],
             vec!["wait", "--label", "fix-tests", "--state", "awaiting_input"],
-            vec!["trust", "."],
-            vec!["trust", "--allow-exec", "."],
+            vec!["trust", "approve", "."],
+            vec!["trust", "approve", "--allow-exec", "."],
             vec!["config", "dump"],
             vec!["config", "dump", "--origin"],
             vec!["keys", "check"],
@@ -1700,7 +2311,7 @@ mod tests {
             vec!["run", "bash"],
             vec!["dash"],
             vec!["wait"],
-            vec!["trust", "."],
+            vec!["trust", "approve", "."],
             vec!["config", "dump"],
             vec!["keys", "check"],
         ] {
@@ -1711,7 +2322,7 @@ mod tests {
 
     #[test]
     fn the_local_verbs_are_exactly_the_ones_that_work_without_a_daemon() {
-        for args in [vec!["trust", "."], vec!["config", "dump"], vec!["keys", "check"]] {
+        for args in [vec!["trust", "approve", "."], vec!["config", "dump"], vec!["keys", "check"]] {
             assert!(!needs_daemon(&verb(&args)), "{args:?}");
         }
         for args in [vec!["ls"], vec!["attach"], vec!["run", "bash"], vec!["dash"]] {
@@ -2169,6 +2780,78 @@ mod tests {
         assert!(cap.text().contains("timed out"), "{}", cap.text());
     }
 
+    /// **The exit code is the contract, and it was decided by a string match.**
+    /// `artm wait` exists to be waited on by a shell. Two things were wrong at
+    /// once: a timed-out wait returned `Ok` and so exited 0, which is the
+    /// opposite of what the flag's help promises; and the 124 that was supposed
+    /// to be produced was gated on an error message containing "timed out", so
+    /// any rewording broke a correct script silently.
+    #[test]
+    fn a_timed_out_wait_is_a_typed_outcome_rather_than_a_sentence() {
+        let (mut out, cap) = Output::buffer();
+        let outcome = render_reply(
+            &mut out,
+            &verb(&["wait"]),
+            &DaemonMsg::WaitResult {
+                run: artm_core::RunId::from_parts(0, 1),
+                state: artm_core::TaskState::Working,
+                code: None,
+                timed_out: true,
+            },
+        )
+        .expect("a timeout is an outcome, not a failure");
+        assert_eq!(outcome, Outcome::TimedOut, "which is what becomes exit {EXIT_TIMED_OUT}");
+        assert!(cap.text().contains("timed out"), "and it still says so: {}", cap.text());
+    }
+
+    /// The same reply without the flag is an ordinary success, so a script that
+    /// checks the code learns something from it.
+    #[test]
+    fn a_wait_that_reached_its_state_is_done() {
+        let (mut out, cap) = Output::buffer();
+        let outcome = render_reply(
+            &mut out,
+            &verb(&["wait"]),
+            &DaemonMsg::WaitResult {
+                run: artm_core::RunId::from_parts(0, 1),
+                state: artm_core::TaskState::Finished,
+                code: Some(0),
+                timed_out: false,
+            },
+        )
+        .expect("a reached state is a success");
+        assert_eq!(outcome, Outcome::Done);
+        assert!(!cap.text().contains("timed out"), "{}", cap.text());
+    }
+
+    /// Every other verb is `Done`, whatever it printed: the outcome is about
+    /// the exit code and only `wait` has anything to say about it.
+    #[test]
+    fn an_ordinary_reply_is_done() {
+        let (mut out, _cap) = Output::buffer();
+        let outcome =
+            render_reply(&mut out, &verb(&["ls"]), &DaemonMsg::SessionList(vec![summary()]))
+                .expect("a listing is a success");
+        assert_eq!(outcome, Outcome::Done);
+    }
+
+    /// A client that gave up before the daemon it is waiting on would report a
+    /// failure about a run that was still working. `--timeout-ms` therefore
+    /// moves the *reply* deadline out with it.
+    #[test]
+    fn waits_reply_deadline_outlasts_its_own_timeout() {
+        let long = reply_timeout(&verb(&["wait", "--timeout-ms", "60000"]));
+        assert!(
+            long > std::time::Duration::from_millis(60_000),
+            "the client must outlast the daemon it is asking: {long:?}"
+        );
+        assert_eq!(
+            reply_timeout(&verb(&["wait"])),
+            REPLY_TIMEOUT,
+            "with no timeout of its own there is nothing to be longer than"
+        );
+    }
+
     #[test]
     fn creating_a_session_reports_the_name_the_daemon_chose() {
         let (mut out, cap) = Output::buffer();
@@ -2186,7 +2869,12 @@ mod tests {
             },
         )
         .unwrap();
-        assert_eq!(cap.lines(), vec!["created topic-branch"]);
+        assert_eq!(
+            cap.lines(),
+            vec!["created topic-branch (artm attach topic-branch)"],
+            "the name and the verb that spends it: a first-run user has just been handed a \
+             name and nothing to do with it"
+        );
     }
 
     // ---- local verbs ----
@@ -2297,9 +2985,11 @@ mod tests {
             vec!["dash"],
             vec!["wait"],
             vec!["attach"],
-            vec!["trust", "."],
+            vec!["trust", "approve", "."],
             vec!["config", "dump"],
             vec!["keys", "check"],
+            vec!["version"],
+            vec!["generate", "man"],
         ] {
             let parsed = verb(&args);
             let tty = needs_tty(&parsed);
@@ -2310,10 +3000,12 @@ mod tests {
             );
             // A verb needing no daemon must be answerable by `run_local`.
             // `trust` is excluded from being *run* here rather than from the
-            // check: it writes to the user's real trust store, and a test that
-            // approves a config file as a side effect is a test that changes
-            // the machine it runs on.
-            if !daemon && !matches!(parsed, Verb::Trust { .. }) {
+            // check: `run_local` resolves the store from the environment, and a
+            // test that approved a config file as a side effect is a test that
+            // changes the machine it runs on. The verb itself is covered
+            // against a temp store through `run_trust`, which takes the path --
+            // see `a_grant_can_be_listed_and_taken_back`.
+            if !daemon && !matches!(parsed, Verb::Trust(_)) {
                 let (mut out, _) = Output::buffer();
                 assert!(
                     run_local(&mut out, &parse(&args)).is_ok(),
@@ -2321,6 +3013,391 @@ mod tests {
                 );
             }
         }
+    }
+
+    // ----------------------------------------------- completions and a man page
+
+    /// **The highest ratio of usability gained to work done in the report**:
+    /// artm has 13 verbs, 6 with subcommands, and arguments that are names
+    /// nobody can be expected to remember. Generated from the `Parser`, so a
+    /// verb added without a completion is impossible.
+    #[test]
+    fn a_completion_script_is_generated_for_every_shell_we_claim() {
+        for shell in [
+            clap_complete::Shell::Bash,
+            clap_complete::Shell::Zsh,
+            clap_complete::Shell::Fish,
+            clap_complete::Shell::Elvish,
+            clap_complete::Shell::PowerShell,
+        ] {
+            let (mut out, cap) = Output::buffer();
+            run_local(&mut out, &parse(&["generate", "completions", &shell.to_string()]))
+                .unwrap_or_else(|e| panic!("{shell} must generate: {e}"));
+            let text = cap.text();
+            assert!(!text.trim().is_empty(), "{shell} produced nothing");
+            assert!(text.contains("artm"), "{shell} must name the binary");
+        }
+    }
+
+    /// Every verb reaches the completion script, which is what makes this
+    /// generated rather than written.
+    #[test]
+    fn the_completion_script_names_every_verb() {
+        let (mut out, cap) = Output::buffer();
+        run_local(&mut out, &parse(&["generate", "completions", "bash"])).expect("generate");
+        let text = cap.text();
+        for verb in [
+            "attach", "new", "kill", "ls", "run", "dash", "wait", "trust", "agent", "worktree",
+            "provider", "config", "keys", "version", "generate",
+        ] {
+            assert!(text.contains(verb), "`{verb}` is missing from the completions");
+        }
+    }
+
+    /// The tarball ships no `artm.1`, and for a daemon-plus-client pair people
+    /// run under systemd a man page is the documentation they look for first.
+    #[test]
+    fn a_man_page_is_generated_from_the_same_parser() {
+        let (mut out, cap) = Output::buffer();
+        run_local(&mut out, &parse(&["generate", "man"])).expect("generate");
+        let text = cap.text();
+        assert!(text.contains(".TH"), "a roff header: {}", &text[..text.len().min(120)]);
+        assert!(text.contains("artm"), "naming the binary");
+        assert!(text.to_lowercase().contains("session"), "and describing what it does");
+    }
+
+    /// A completion must not need a daemon: one that hangs when `artmd` is down
+    /// is worse than none. The harness list comes off disk for that reason.
+    #[test]
+    fn the_live_candidates_need_no_daemon() {
+        // No daemon is running in this test, and this must still return rather
+        // than connect, start one, or block.
+        let names = harness_names();
+        assert!(names.len() < 1000, "a sane list, whatever it is: {names:?}");
+    }
+
+    // ------------------------------------------------------ machine output
+
+    /// **The stable contract.** Human output stays free to evolve -- a column
+    /// added to `artm ls` is an improvement, not a breaking change -- and that
+    /// freedom is only defensible once a script has something else to read.
+    #[test]
+    fn json_carries_the_listing_as_one_object_per_reply() {
+        let (mut out, cap) = Output::buffer();
+        let outcome = render_reply_as(
+            &mut out,
+            &verb(&["ls"]),
+            &DaemonMsg::SessionList(vec![summary()]),
+            true,
+        )
+        .expect("render");
+        assert_eq!(outcome, Outcome::Done);
+        let v: serde_json::Value = serde_json::from_str(cap.text().trim()).expect("valid JSON");
+        // An object, never a bare array, so a field can be added beside the
+        // list without changing the shape a consumer parses.
+        assert!(v.is_object(), "{v}");
+        assert_eq!(v["sessions"].as_array().map(Vec::len), Some(1), "{v}");
+        assert!(v["sessions"][0]["name"].is_string(), "{v}");
+    }
+
+    /// `artm wait` is the scripting verb, so its document carries the fact its
+    /// exit code carries -- a script that already has the JSON should not have
+    /// to consult `$?` to read it.
+    #[test]
+    fn json_for_a_timed_out_wait_says_so_and_still_exits_124() {
+        let (mut out, cap) = Output::buffer();
+        let outcome = render_reply_as(
+            &mut out,
+            &verb(&["wait"]),
+            &DaemonMsg::WaitResult {
+                run: artm_core::RunId::from_parts(0, 1),
+                state: artm_core::TaskState::Working,
+                code: None,
+                timed_out: true,
+            },
+            true,
+        )
+        .expect("render");
+        assert_eq!(outcome, Outcome::TimedOut, "which becomes exit {EXIT_TIMED_OUT}");
+        let v: serde_json::Value = serde_json::from_str(cap.text().trim()).expect("valid JSON");
+        assert_eq!(v["timed_out"], serde_json::Value::Bool(true), "{v}");
+        assert_eq!(v["state"], serde_json::Value::String("working".to_owned()), "{v}");
+    }
+
+    /// A label with a space in it is the case the columns could not carry:
+    /// labels are free text from `--label` and `run.set_label`, and
+    /// `artm agent ls | awk '{print $3}'` broke on the first one.
+    #[test]
+    fn json_survives_a_label_the_columns_could_not_carry() {
+        let agent = artm_proto::AgentSummary {
+            session: session_id(),
+            pane: artm_core::PaneId::from_parts(0, 1),
+            run: artm_core::RunId::from_parts(2, 1),
+            label: Some("fix the parser, then the tests".to_owned()),
+            harness: Some("claude".to_owned()),
+            state: artm_core::TaskState::Working,
+            confidence: artm_core::Confidence::Certain,
+            exit_code: None,
+            worktree: None,
+        };
+        let (mut out, cap) = Output::buffer();
+        render_reply_as(
+            &mut out,
+            &verb(&["agent", "ls"]),
+            &DaemonMsg::AgentList(vec![agent]),
+            true,
+        )
+        .expect("render");
+        let v: serde_json::Value = serde_json::from_str(cap.text().trim()).expect("valid JSON");
+        assert_eq!(v["agents"][0]["label"], "fix the parser, then the tests", "{v}");
+    }
+
+    /// A verb with no document defined refuses by name, rather than inventing a
+    /// shape per verb as it is reached -- which is how a contract becomes a
+    /// guess.
+    #[test]
+    fn json_for_a_verb_with_no_document_refuses_and_names_it() {
+        let (mut out, _cap) = Output::buffer();
+        let err = render_reply_as(&mut out, &verb(&["kill-server"]), &DaemonMsg::Detached, true)
+            .expect_err("no document for this one");
+        assert!(err.to_string().contains("artm kill-server"), "{err}");
+    }
+
+    /// The three listings agree on separator and header, which is the thing a
+    /// script can rely on short of `--json`.
+    #[test]
+    fn the_three_listings_agree_on_tabs_and_a_header() {
+        let (mut out, sessions) = Output::buffer();
+        render_sessions(&mut out, &[summary()], false).expect("render");
+
+        let (mut out, worktrees) = Output::buffer();
+        render_worktrees(
+            &mut out,
+            &[artm_proto::WorktreeSummary {
+                id: artm_core::WorktreeId::from_parts(1, 1),
+                // A path with a space in it is ordinary, and is exactly what a
+                // space-separated listing could not carry.
+                path: "/tmp/with a space/wt".to_owned(),
+                repo: "/src/artm".to_owned(),
+                branch: Some("topic".to_owned()),
+                created_by_artm: true,
+                in_use_by: 0,
+            }],
+            None,
+        )
+        .expect("render");
+
+        for (what, text) in [("ls", sessions.text()), ("worktree ls", worktrees.text())] {
+            let header = text.lines().next().unwrap_or_default();
+            assert!(header.contains('\t'), "`artm {what}`'s header must be tab separated: {text}");
+            assert_eq!(
+                header.to_uppercase(),
+                header,
+                "and a header is upper case in all three: {text}"
+            );
+            let row = text.lines().nth(1).unwrap_or_default();
+            assert_eq!(
+                row.matches('\t').count(),
+                header.matches('\t').count(),
+                "every row has the header's fields: {text}"
+            );
+        }
+    }
+
+    /// `NO_COLOR` is checked for **presence**, which is what the convention
+    /// specifies: `NO_COLOR=0` still means no colour.
+    #[test]
+    fn colour_is_off_for_json_and_off_when_asked() {
+        let mut cli = parse(&["ls"]);
+        cli.color = ColorWhen::Always;
+        assert!(cli.colour(), "--color=always is a terminal-independent yes");
+
+        cli.json = true;
+        assert!(!cli.colour(), "a JSON document with SGR bytes in it is not JSON");
+
+        let mut cli = parse(&["ls"]);
+        cli.color = ColorWhen::Never;
+        assert!(!cli.colour());
+
+        // `auto` with no terminal is off, which is what a pipe gets.
+        let mut cli = parse(&["ls"]);
+        cli.color = ColorWhen::Auto;
+        assert!(!cli.colour(), "the test harness has no tty on stdout");
+    }
+
+    // ------------------------------------------------------- the trust gate
+
+    /// A scratch directory and a project config in it.
+    fn trust_fixture(name: &str, body: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("artm-trust-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("a scratch directory");
+        let file = dir.join("config.toml");
+        std::fs::write(&file, body).expect("write");
+        (dir.join("trust.json"), file)
+    }
+
+    /// **The failure this verb had.** It read the bytes, hashed them, wrote the
+    /// grant and printed one line: the user was never shown what they approved
+    /// and never asked. `artm trust /some/cloned/repo --allow-exec` handed a
+    /// repository the credential command and the sandbox profile on one
+    /// non-interactive command.
+    #[test]
+    fn approving_shows_the_file_and_what_the_exec_keys_would_grant() {
+        let (store, file) = trust_fixture(
+            "shows",
+            "[ui]\nmouse = \"off\"\n\n[provider]\nmodel = \"claude-opus-5\"\n",
+        );
+        let (mut out, stdout, stderr) = Output::buffer_both();
+        run_trust(
+            &mut out,
+            &TrustVerb::Approve { path: file.clone(), allow_exec: true, yes: true },
+            &store,
+        )
+        .expect("--yes approves");
+
+        let shown = stderr.text();
+        assert!(shown.contains("mouse = \"off\""), "the file itself: {shown}");
+        assert!(shown.contains("model = \"claude-opus-5\""), "all of it: {shown}");
+        assert!(shown.contains("provider:"), "and the row that applies: {shown}");
+        assert!(
+            shown.contains("where the credential is read from"),
+            "with what it grants, from the gate's own table: {shown}"
+        );
+        assert!(
+            !shown.contains("the binds, the network switch"),
+            "but not the rows that do not apply: {shown}"
+        );
+        assert!(stdout.text().contains("trusted"), "stdout stays the machine contract");
+        let _ = std::fs::remove_dir_all(file.parent().expect("a parent"));
+    }
+
+    /// A config that sets nothing gated says so, rather than listing a table of
+    /// things it cannot do.
+    #[test]
+    fn approving_a_harmless_config_says_it_grants_nothing() {
+        let (store, file) = trust_fixture("harmless", "[ui]\nmouse = \"off\"\n");
+        let (mut out, _stdout, stderr) = Output::buffer_both();
+        run_trust(
+            &mut out,
+            &TrustVerb::Approve { path: file.clone(), allow_exec: false, yes: true },
+            &store,
+        )
+        .expect("approve");
+        assert!(stderr.text().contains("sets no keys that need --allow-exec"), "{}", stderr.text());
+        let _ = std::fs::remove_dir_all(file.parent().expect("a parent"));
+    }
+
+    /// Without `--allow-exec` the gated keys are **stripped**, and the user is
+    /// told which -- otherwise a project config that looks approved silently
+    /// does less than it says.
+    #[test]
+    fn approving_without_exec_says_which_keys_will_be_stripped() {
+        let (store, file) = trust_fixture("stripped", "[sandbox]\nnetwork = true\n");
+        let (mut out, _stdout, stderr) = Output::buffer_both();
+        run_trust(
+            &mut out,
+            &TrustVerb::Approve { path: file.clone(), allow_exec: false, yes: true },
+            &store,
+        )
+        .expect("approve");
+        let shown = stderr.text();
+        assert!(shown.contains("STRIPPED"), "{shown}");
+        assert!(shown.contains("sandbox:"), "{shown}");
+        let _ = std::fs::remove_dir_all(file.parent().expect("a parent"));
+    }
+
+    /// **The way out the gate did not have.** `TrustStore::revoke` existed, was
+    /// tested, and was unreachable from the command line: the only way to undo
+    /// a grant was to hand-edit a file nothing named.
+    #[test]
+    fn a_grant_can_be_listed_and_taken_back() {
+        let (store, file) = trust_fixture("revoke", "[ui]\nmouse = \"off\"\n");
+        let (mut out, _s, _e) = Output::buffer_both();
+        run_trust(
+            &mut out,
+            &TrustVerb::Approve { path: file.clone(), allow_exec: false, yes: true },
+            &store,
+        )
+        .expect("approve");
+
+        let (mut out, listed) = Output::buffer();
+        run_trust(&mut out, &TrustVerb::Ls, &store).expect("ls");
+        let text = listed.text();
+        assert!(text.starts_with("PATH\tEXEC\tSTATE"), "a header and tabs, like `artm ls`: {text}");
+        assert!(text.contains(&file.display().to_string()), "{text}");
+        assert!(text.contains("matches"), "the state column: {text}");
+
+        let (mut out, revoked) = Output::buffer();
+        run_trust(&mut out, &TrustVerb::Rm { path: file.clone() }, &store).expect("rm");
+        assert!(revoked.text().contains("revoked"), "{}", revoked.text());
+
+        let (mut out, after) = Output::buffer();
+        run_trust(&mut out, &TrustVerb::Ls, &store).expect("ls");
+        assert!(after.text().contains("nothing is trusted"), "{}", after.text());
+        assert!(after.text().contains("trust.json"), "and says where to look: {}", after.text());
+        let _ = std::fs::remove_dir_all(file.parent().expect("a parent"));
+    }
+
+    /// Revoking something that was never trusted is an error naming the verb
+    /// that would have told them, not a silent success.
+    #[test]
+    fn revoking_what_was_never_trusted_says_so() {
+        let (store, file) = trust_fixture("never", "[ui]\nmouse = \"off\"\n");
+        let (mut out, _cap) = Output::buffer();
+        let err = run_trust(&mut out, &TrustVerb::Rm { path: file.clone() }, &store)
+            .expect_err("nothing to revoke");
+        assert!(err.to_string().contains("artm trust ls"), "{err}");
+        let _ = std::fs::remove_dir_all(file.parent().expect("a parent"));
+    }
+
+    /// **A re-approval is the interesting moment and used to get the least
+    /// information**: the digest moved and the user was told nothing about it.
+    #[test]
+    fn a_changed_file_says_it_changed_and_why_there_is_no_diff() {
+        let (store, file) = trust_fixture("changed", "[ui]\nmouse = \"off\"\n");
+        let (mut out, _s, _e) = Output::buffer_both();
+        run_trust(
+            &mut out,
+            &TrustVerb::Approve { path: file.clone(), allow_exec: false, yes: true },
+            &store,
+        )
+        .expect("approve");
+
+        std::fs::write(&file, "[ui]\nmouse = \"on\"\n").expect("edit it");
+        let (mut out, _stdout, stderr) = Output::buffer_both();
+        run_trust(
+            &mut out,
+            &TrustVerb::Approve { path: file.clone(), allow_exec: false, yes: true },
+            &store,
+        )
+        .expect("re-approve");
+        let shown = stderr.text();
+        assert!(shown.contains("CHANGED since it was approved"), "{shown}");
+        assert!(shown.contains("keeps only its digest"), "and why there is no diff: {shown}");
+        assert!(shown.contains("mouse = \"on\""), "with the current text in full: {shown}");
+
+        // And `ls` reports the mismatch before a re-approval, which is the
+        // answer to "why is my project config being ignored".
+        std::fs::write(&file, "[ui]\nmouse = \"off\"\n").expect("edit again");
+        let (mut out, listed) = Output::buffer();
+        run_trust(&mut out, &TrustVerb::Ls, &store).expect("ls");
+        assert!(listed.text().contains("changed since approval"), "{}", listed.text());
+        let _ = std::fs::remove_dir_all(file.parent().expect("a parent"));
+    }
+
+    /// The bare word, which every tool a user reaches for first accepts, and
+    /// which this module's own doc claimed artm accepted while it did not.
+    #[test]
+    fn version_names_the_build_and_the_protocol() {
+        let (mut out, cap) = Output::buffer();
+        run_local(&mut out, &parse(&["version"])).expect("version needs nothing");
+        let text = cap.text();
+        assert!(text.contains(env!("CARGO_PKG_VERSION")), "the build: {text:?}");
+        assert!(
+            text.contains(&format!("{}.{}", artm_proto::PROTO_MAJOR, artm_proto::PROTO_MINOR)),
+            "and the wire, which is the fact a mismatched pair needs: {text:?}"
+        );
     }
 
     #[test]
@@ -2334,9 +3411,11 @@ mod tests {
             vec!["run", "b"],
             vec!["dash"],
             vec!["wait"],
-            vec!["trust", "."],
+            vec!["trust", "approve", "."],
             vec!["config", "dump"],
             vec!["keys", "check"],
+            vec!["version"],
+            vec!["generate", "man"],
         ] {
             let name = verb_name(&verb(&args));
             assert!(name.starts_with("artm "), "{name}");
@@ -2354,6 +3433,74 @@ mod tests {
         assert_eq!(trust_target(file), file);
     }
 
+    /// The documented example ships in the repository, which is the one place
+    /// a user who installed a binary does not have.
+    ///
+    /// `--path` rather than the real config directory: `ARTM_CONFIG_DIR` would
+    /// mean `std::env::set_var`, which is `unsafe` in this edition and
+    /// forbidden outside artm-pty, and a test that wrote to the user's actual
+    /// `~/.config/artm` would change the machine it runs on.
+    #[test]
+    fn config_init_writes_the_documented_example_and_refuses_to_clobber() {
+        let dir = std::env::temp_dir().join(format!("artm-cfg-init-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let file = dir.join("config.toml");
+        let path = file.display().to_string();
+
+        let (mut out, cap) = Output::buffer();
+        run_local(&mut out, &parse(&["config", "init", "--path", &path]))
+            .expect("a path that does not exist yet is the ordinary case");
+        assert!(cap.text().contains(&path), "it names what it wrote: {}", cap.text());
+        let written = std::fs::read_to_string(&file).expect("the file is there");
+        assert_eq!(written, DEFAULT_CONFIG, "the same bytes artm-config's own suite loads");
+        assert!(written.contains('#'), "and it is the commented one, not a dump");
+
+        // **The failure this verb must not have.** A config file is a thing the
+        // user wrote.
+        let (mut out, _cap) = Output::buffer();
+        let err = run_local(&mut out, &parse(&["config", "init", "--path", &path]))
+            .expect_err("a second init must not overwrite the first");
+        assert!(matches!(err, Error::Refused(_)), "{err:?}");
+        assert!(err.to_string().contains("already exists"), "{err}");
+        assert_eq!(
+            std::fs::read_to_string(&file).expect("still there"),
+            DEFAULT_CONFIG,
+            "and the file is untouched"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A clean `keys check` cannot promise a pane will get its keys, and says
+    /// so. `--passthrough` prints the half of the answer that is knowable with
+    /// no pane attached.
+    #[test]
+    fn keys_check_can_print_the_passthrough_list_it_checked_against() {
+        let (mut out, cap) = Output::buffer();
+        run_local(&mut out, &parse(&["keys", "check", "--passthrough"])).expect("check");
+        let lines = cap.lines();
+        let first_pass = lines
+            .iter()
+            .position(|l| l.starts_with("passthrough\t"))
+            .expect("the flag prints the list");
+        assert!(first_pass > 0, "the verdict comes first, whatever it is: {lines:?}");
+        assert!(
+            lines[..first_pass].iter().all(|l| !l.starts_with("passthrough\t")),
+            "and the list is one block at the end: {lines:?}"
+        );
+    }
+
+    /// Without the flag, nothing changes: this is the output a script reads.
+    #[test]
+    fn keys_check_without_the_flag_prints_no_passthrough_rows() {
+        let (mut out, cap) = Output::buffer();
+        run_local(&mut out, &parse(&["keys", "check"])).expect("check");
+        assert!(
+            cap.lines().iter().all(|l| !l.starts_with("passthrough")),
+            "the flag is opt-in: {:?}",
+            cap.lines()
+        );
+    }
+
     #[test]
     fn human_bytes_stays_short_enough_for_a_column() {
         assert_eq!(human_bytes(0), "0B");
@@ -2361,8 +3508,27 @@ mod tests {
         assert_eq!(human_bytes(12 * 1024 * 1024), "12MiB");
         assert_eq!(human_bytes(3 * 1024 * 1024 * 1024), "3GiB");
         assert_eq!(human_bytes(1023), "1023B", "a unit is not left early");
-        assert_eq!(human_bytes(2047 * 1024 * 1024), "1GiB", "floored, never overstated");
         assert_eq!(human_bytes(u64::MAX), "15EiB");
+
+        // **One decimal below ten units**, which is the whole reason this is
+        // not a plain floor: `1MiB` for everything from 1.0 to 1.9 meant the
+        // column only moved after a session had doubled.
+        assert_eq!(human_bytes(2047 * 1024 * 1024), "1.9GiB", "floored to the tenth, not the unit");
+        assert_eq!(human_bytes(1024 * 1024 + 512 * 1024), "1.5MiB");
+        assert_eq!(human_bytes(1024 * 1024), "1MiB", "an exact unit shows no pointless .0");
+        // Never overstated: 2047 MiB is a hair under 2 GiB and must not read
+        // as 2. Floored at the tenth, so 1.9 is the honest answer.
+        assert!(
+            human_bytes(2047 * 1024 * 1024).starts_with("1."),
+            "a figure a user acts on is never rounded up: {}",
+            human_bytes(2047 * 1024 * 1024)
+        );
+        assert_eq!(human_bytes(1024 * 1024 * 2 - 1), "1.9MiB", "and the tenth is floored too");
+        assert_eq!(
+            human_bytes(12 * 1024 * 1024 + 900 * 1024),
+            "12MiB",
+            "ten units and up stay whole"
+        );
         for n in [0u64, 1, 1023, 1024, (1 << 20) - 1, 1 << 20, 1 << 40, u64::MAX] {
             assert!(human_bytes(n).len() <= 8, "{} is too wide", human_bytes(n));
         }

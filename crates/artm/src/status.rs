@@ -540,6 +540,32 @@ pub(crate) fn clip(s: &str, width: u16) -> String {
 /// is the tab's **position**, which is what `g t` moves through, and not the
 /// window id — an id is a slot and a generation, and "window 7 of 3" is not a
 /// thing a user can act on.
+/// A session's windows in tab order, as a client can infer it from its panes.
+///
+/// Inferred, and the inference is worth stating: a snapshot carries a `window`
+/// per pane and the id of the active one, and nothing else about windows. Ids
+/// come from one monotonic allocator and a window is appended to its session,
+/// so id order **is** tab order — the invariant `artm_session::Session::new_window`
+/// documents and `Registry::new_window_id` exists to keep. A session whose tabs
+/// drew in the wrong order would be this assumption breaking, which is why it is
+/// named here rather than left in a sort call.
+///
+/// **One function, two views.** The status row's `tabs 1 [2] 3` and the
+/// sidebar's tab rows are two pictures of one fact, and they are allowed to be
+/// — the status row is the only one that survives a collapsed or very narrow
+/// sidebar, and it costs no rows at all. They cannot *disagree*, because both
+/// of them order the windows here and both read the same adopted snapshot.
+pub(crate) fn window_order(panes: &[artm_proto::PaneSummary]) -> Vec<artm_core::WindowId> {
+    let mut out: Vec<artm_core::WindowId> = Vec::new();
+    for p in panes {
+        if !out.contains(&p.window) {
+            out.push(p.window);
+        }
+    }
+    out.sort_by_key(|w| artm_core::Key::slot(*w));
+    out
+}
+
 pub(crate) fn tabs(windows: &[artm_core::WindowId], active: Option<artm_core::WindowId>) -> String {
     let mut s = String::from("tabs");
     for (i, w) in windows.iter().enumerate() {

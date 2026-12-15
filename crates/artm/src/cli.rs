@@ -1163,7 +1163,18 @@ pub fn run_local(out: &mut Output, cli: &Cli) -> Result<()> {
             let mut lines: Vec<String> = loaded
                 .keymap
                 .iter()
-                .map(|(mode, chord, b)| format!("{}\t{chord}\t{}", mode.name(), b.action))
+                // The `when` clause goes on the line, because a binding that
+                // is live only somewhere is a different binding from one that
+                // is live everywhere, and this listing is the answer to "what
+                // is `d` bound to".
+                .map(|(mode, chord, b)| {
+                    use std::fmt::Write as _;
+                    let mut line = format!("{}\t{chord}\t{}", mode.name(), b.action);
+                    if let Some(when) = b.when.describe() {
+                        let _ = write!(&mut line, "\t{when}");
+                    }
+                    line
+                })
                 .collect();
             lines.sort();
             out.lines(lines.iter().map(String::as_str))

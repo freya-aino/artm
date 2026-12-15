@@ -1604,7 +1604,15 @@ pub struct BindSpec {
     pub keys: String,
     pub action: String,
     pub args: toml::Table,
-    /// Only active when these hold, e.g. `{ pane_kind = "run" }`.
+    /// Where this binding is live, e.g. `{ focus = "tree" }`.
+    ///
+    /// Validated at load against a **closed list** of keys
+    /// ([`WHEN_KEYS`](crate::keymap::WHEN_KEYS)) and parsed into
+    /// [`When`](crate::keymap::When): an unknown key fails the load the way an
+    /// unknown action does, because a condition artm cannot evaluate is a
+    /// binding that is silently never live. Kept as a `toml::Table` here so the
+    /// layer merge stays a table merge and the schema has one shape for every
+    /// free-form clause.
     pub when: toml::Table,
     pub desc: Option<String>,
 }

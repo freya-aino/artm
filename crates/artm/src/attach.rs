@@ -82,7 +82,7 @@
 
 use std::time::{Duration, Instant};
 
-use artm_core::{Dir, Error, Pos, Result, RunId, SessionId, Size, WindowId};
+use artm_core::{Dir, Error, Pos, Result, RunId, SessionId, Size, TaskState, WindowId};
 use artm_proto::{
     ClientMsg, DaemonMsg, LayoutOp, PaneSummary, RunAction, ScrollTarget, SessionSnapshot,
 };
@@ -96,7 +96,7 @@ use crate::keys::{Dispatch, InputRouter};
 use crate::mirror::Mirror;
 use crate::paint::Painter;
 use crate::picker::{Choice, Picked, Picker};
-use crate::prompt::Prompt;
+use crate::prompt::{Answer, Confirm, Prompt};
 use crate::select::{Phase, Selection};
 use crate::spaces::Spaces;
 use crate::status::{Roster, StateGlyph, tabs};
@@ -256,6 +256,14 @@ pub enum Overlay {
     /// A line being typed, and what the finished line is for; see
     /// [`crate::prompt`].
     Prompt { prompt: Prompt, intent: Intent },
+    /// A yes-or-no question, and what a yes would do; see
+    /// [`crate::prompt::Confirm`].
+    ///
+    /// Beside `Prompt` rather than an `Intent` of it, and the argument for that
+    /// is on [`Confirm`] itself: a question is not a
+    /// line of text, and a line editor would let the user answer one with a
+    /// sentence. `doom` is what has not been sent yet.
+    Confirm { confirm: Confirm, doom: Doom },
     /// A list being chosen from; see [`crate::picker`].
     Picker(Picker),
 }
@@ -271,7 +279,7 @@ impl Overlay {
     /// anybody.
     #[must_use]
     pub const fn captures(&self) -> bool {
-        matches!(self, Self::Prompt { .. } | Self::Picker(_))
+        matches!(self, Self::Prompt { .. } | Self::Confirm { .. } | Self::Picker(_))
     }
 }
 
@@ -551,6 +559,12 @@ pub fn session_to_attach<D: Duplex>(
     }
 }
 
+/// `n thing` or `n things`, because "1 agents" reads as a bug in the sentence
+/// the user is being asked to trust.
+fn plural(n: usize, thing: &str) -> String {
+    if n == 1 { format!("1 {thing}") } else { format!("{n} {thing}s") }
+}
+
 /// What a finished line of text is for.
 ///
 /// The intent is the loop's and not the editor's: [`crate::prompt`] knows how
@@ -587,7 +601,27 @@ pub enum Intent {
 /// while it answers and the thing it asks for needs all of `self`.
 enum Asked {
     Line(Intent, String),
+    /// A confirmation answered yes.
+    Doom(Doom),
     Choice(Choice),
+}
+
+/// What `d` in the sidebar would close, held while the user is asked.
+///
+/// One value per kind the cursor can be on, resolved **before** the question is
+/// drawn and sent only if the answer is yes. Resolved first on purpose: the
+/// question names a run id or a tab number, and a `d` that looked the cursor up
+/// again on the way out could act on a row the roster moved underneath it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Doom {
+    /// Kill a session, and with it every agent and every shell in it.
+    Project(SessionId),
+    /// Close one window of the attached session, and every pane in it.
+    Tab(WindowId),
+    /// End one run.
+    Agent(RunId),
+    /// Close one pane of a window.
+    Pane { window: WindowId, pane: artm_core::PaneId },
 }
 
 /// An attached client: the panes, the mirror, the roster and the loop.
@@ -865,6 +899,7 @@ impl<D: Duplex> Attachment<D> {
             roster: &self.roster,
             panes: &self.panes,
             attached: self.session,
+            active_window: self.active_window,
             appearance: self.appearance,
         }
     }
@@ -1144,6 +1179,7 @@ impl<D: Duplex> Attachment<D> {
         if started.elapsed() < self.decoder_timeout {
             return Ok(());
         }
+        self.router.set_focus(self.bench.focus().focus());
         for d in self.router.flush_timeout() {
             self.dispatch(d)?;
         }
@@ -1551,6 +1587,14 @@ impl<D: Duplex> Attachment<D> {
             self.exit = Some(Exit::Detached);
             return Ok(());
         }
+        // Where the focus is decides which bindings are live, so it is pushed
+        // into the router **before** the bytes are read rather than after a
+        // focus move: a `when` clause evaluated against last frame's focus
+        // would be a key that worked one keystroke late. One assignment per
+        // read, which is cheaper than noticing every path that moves the focus
+        // — `h`, `l`, a click, `<leader> n`, an attach — and impossible to
+        // forget from one of them.
+        self.router.set_focus(self.bench.focus().focus());
         for d in self.router.feed(&buf[..n]) {
             self.dispatch(d)?;
         }
@@ -1747,6 +1791,19 @@ impl<D: Duplex> Attachment<D> {
                     false
                 }
             },
+            Overlay::Confirm { confirm, doom } => match confirm.key(key) {
+                Answer::Open => true,
+                // The default, and every key that means it. **Nothing has been
+                // sent**: `doom` is dropped with the overlay, which is the
+                // whole mechanism behind "nothing is sent until the answer is
+                // yes" — there is no half-applied state to undo because there
+                // was never any state but this value.
+                Answer::No => false,
+                Answer::Yes => {
+                    asked = Some(Asked::Doom(*doom));
+                    false
+                }
+            },
             Overlay::Picker(picker) => match picker.key(key) {
                 Picked::Open => true,
                 Picked::Cancelled => false,
@@ -1766,6 +1823,7 @@ impl<D: Duplex> Attachment<D> {
         self.close_overlay();
         match asked {
             Some(Asked::Line(intent, text)) => self.perform(&intent, &text),
+            Some(Asked::Doom(doom)) => self.doom(doom),
             Some(Asked::Choice(choice)) => self.take(choice),
             None => Ok(()),
         }
@@ -2541,6 +2599,11 @@ impl<D: Duplex> Attachment<D> {
                              run instead."
                     .to_owned();
             }
+            // `d` with the sidebar focused. The binding carries
+            // `when = { focus = "tree" }`, so this never arrives from the view
+            // — but the guard is cheap and a user's own `keymap.toml` can bind
+            // `tree.close` anywhere it likes.
+            "tree.close" => self.close_selected()?,
             "view.which_key" => self.toggle_overlay(was_open, Overlay::WhichKey),
             "view.event_log" => self.toggle_overlay(was_open, Overlay::EventLog),
             "view.dashboard" => self.toggle_overlay(was_open, Overlay::Dashboard),
@@ -2916,25 +2979,14 @@ impl<D: Duplex> Attachment<D> {
         Ok(())
     }
 
-    /// This session's windows in tab order, as the client can infer it.
+    /// This session's windows in tab order.
     ///
-    /// Inferred, and the inference is worth stating: a snapshot carries a
-    /// `window` per pane and the id of the active one, and nothing else about
-    /// windows. Ids come from one monotonic allocator and a window is appended
-    /// to its session, so id order **is** tab order — the invariant
-    /// [`artm_session::Session::new_window`] documents and
-    /// `Registry::new_window_id` exists to keep. A session whose tabs drew in
-    /// the wrong order would be this assumption breaking, which is why it is
-    /// named here rather than left in a sort call.
+    /// [`crate::status::window_order`] does the ordering and holds the
+    /// argument for why id order is tab order. One function, because the
+    /// status row's `tabs 1 [2] 3` and the sidebar's tab rows are two pictures
+    /// of one fact and must not be able to disagree about which tab is third.
     fn window_order(&self) -> Vec<WindowId> {
-        let mut out: Vec<WindowId> = Vec::new();
-        for p in &self.panes {
-            if !out.contains(&p.window) {
-                out.push(p.window);
-            }
-        }
-        out.sort_by_key(|w| artm_core::Key::slot(*w));
-        out
+        crate::status::window_order(&self.panes)
     }
 
     /// Ask the daemon for a window change, if this connection has the bit.
@@ -3025,6 +3077,7 @@ impl<D: Duplex> Attachment<D> {
             roster: &self.roster,
             panes: &self.panes,
             attached: self.session,
+            active_window: self.active_window,
             appearance: self.appearance,
         };
         let mut tree = std::mem::take(&mut self.tree);
@@ -3213,12 +3266,19 @@ impl<D: Duplex> Attachment<D> {
     /// forty it would not be.
     ///
     /// **A pane with a run in it is left alone**, which is the one piece of
-    /// policy here. Closing a pane kills its child, `o` is one keystroke next
-    /// to `x` on the home row, and this client has no confirmation prompt to
-    /// put in front of it — so an `o` that killed three agents mid-turn would
-    /// be unrecoverable in a way that losing three idle shells is not. The row
-    /// says how many were spared and names the key that does end one, because
-    /// a key that quietly did less than it said would be the worse failure.
+    /// policy here. Closing a pane kills its child and `o` is one keystroke
+    /// next to `x` on the home row, so an `o` that killed three agents mid-turn
+    /// would be unrecoverable in a way that losing three idle shells is not.
+    /// The row says how many were spared and names the key that does end one,
+    /// because a key that quietly did less than it said would be the worse
+    /// failure.
+    ///
+    /// There **is** a confirmation in this client now ([`Confirm`], which `d`
+    /// in the sidebar puts in front of anything still running), and it does not
+    /// change this: a question listing three agents would still be one question
+    /// standing in for three decisions, and the user would be answering it
+    /// about panes they are not looking at. `d` asks about one thing at a time
+    /// because the cursor is on one thing at a time.
     fn close_others(&mut self) -> Result<()> {
         let Some((window, keep)) = self.layout_target() else { return Ok(()) };
         let others = || self.panes.iter().filter(|p| p.window == window && p.id != keep);
@@ -3283,6 +3343,26 @@ impl<D: Duplex> Attachment<D> {
     /// it passed would reflow every other client's geometry on the way. `<CR>`
     /// is the key that means you meant it.
     fn attach_selected(&mut self) -> Result<()> {
+        // A **tab** row commits to the tab, not to the project it is under:
+        // `<CR>` means "go to what the cursor is on", and the cursor is on a
+        // window. The project is already the attached one — a tab row is only
+        // ever drawn under it — so attaching would be the no-op branch of
+        // `attach_to` and the key would look dead.
+        //
+        // The active window is the **session's** and not this client's
+        // (`artmd/SPEC.md` § "Tabs: whose window is active"), so this moves
+        // every attached client's screen. That is the documented trade and the
+        // same one `g t` already makes; the cursor-follow on the next
+        // `Attached` whose `active_window` differs does the rest.
+        if let Some(window) = self.tree.selected_tab() {
+            if !self.agreed(artm_proto::Features::TABS) {
+                self.note = "this daemon does not serve tabs".to_owned();
+                return Ok(());
+            }
+            return self
+                .client
+                .request(&ClientMsg::SetLayout { window, op: LayoutOp::SelectWindow });
+        }
         let Some(session) = self.tree.selected_project(&self.tree_view()) else {
             self.note = "the cursor is not on a project".to_owned();
             return Ok(());
@@ -3375,6 +3455,255 @@ impl<D: Duplex> Attachment<D> {
             branch,
         })?;
         Ok(true)
+    }
+
+    /// `d` in the sidebar: close whatever the cursor is on.
+    ///
+    /// The cursor can be on exactly four kinds of thing, and each of them has
+    /// one honest ending:
+    ///
+    /// - a **project** is a session, and `KillSession` ends it along with every
+    ///   agent and every shell under it;
+    /// - a **tab** is a window, and `LayoutOp::CloseWindow` ends it along with
+    ///   every pane in it;
+    /// - an **agent** is a run, and `RunAction::Kill` ends it;
+    /// - a **shell** is a pane, and `LayoutOp::Close` closes it — the pane
+    ///   under the *cursor*, which `pane.close` cannot do because that key acts
+    ///   on the pane the view is showing and the two come apart the moment the
+    ///   cursor moves without the view following.
+    ///
+    /// Nothing is sent from here when the thing is **alive**: see
+    /// [`Self::liveness`] for what that means per kind, and [`Doom`] for what
+    /// is held while the question is up. A dead thing closes with no question,
+    /// because a confirmation on a finished agent is the friction that teaches
+    /// people to answer yes without reading.
+    fn close_selected(&mut self) -> Result<()> {
+        let Some(node) = self.tree.cursor() else {
+            self.note = "the cursor is not on anything to close".to_owned();
+            return Ok(());
+        };
+        let (doom, what) = match node {
+            crate::tree::Node::Project(session) => {
+                (Doom::Project(session), self.describe_project(session))
+            }
+            crate::tree::Node::Tab(window) => {
+                // The last window of a session is refused by the daemon
+                // (`close_tab` refuses when there is one tab left), so this is
+                // a **cannot** and not a confirm: a question whose yes cannot
+                // be honoured is a question that should not be asked. The rule
+                // is named instead, which is what this loop does with every
+                // other impossible request.
+                if self.window_order().len() <= 1 {
+                    self.note = "this is the session's only tab, and a session with no windows \
+                                 is not a thing the daemon will make; Q kills the session"
+                        .to_owned();
+                    return Ok(());
+                }
+                (Doom::Tab(window), self.describe_tab(window))
+            }
+            crate::tree::Node::Agent(run) => (Doom::Agent(run), self.describe_agent(run)),
+            crate::tree::Node::Terminal(pane) => {
+                let Some(window) = self.panes.iter().find(|p| p.id == pane).map(|p| p.window)
+                else {
+                    self.note = format!("pane {pane} is not in this client's snapshot");
+                    return Ok(());
+                };
+                (Doom::Pane { window, pane }, self.describe_pane(pane))
+            }
+            crate::tree::Node::Elsewhere => {
+                self.note = "the elsewhere group is not a thing that can be closed".to_owned();
+                return Ok(());
+            }
+        };
+        match what {
+            // Alive: ask, and send nothing yet.
+            Some(question) => {
+                self.open_confirm(Confirm::new(question), doom);
+                Ok(())
+            }
+            // Dead: close it outright.
+            None => self.doom(doom),
+        }
+    }
+
+    /// Put a confirmation up and give it the keyboard.
+    fn open_confirm(&mut self, confirm: Confirm, doom: Doom) {
+        self.router.set_capture(true);
+        self.overlay = Some(Overlay::Confirm { confirm, doom });
+        self.pending.clear();
+        self.note.clear();
+        self.needs_paint = true;
+    }
+
+    /// Send what a confirmation confirmed, or what was dead enough not to need
+    /// one.
+    ///
+    /// The one place any of these four messages leaves [`Self::close_selected`],
+    /// so "nothing is sent until the answer is yes" is a property of the code's
+    /// shape rather than of four handlers remembering it.
+    fn doom(&mut self, doom: Doom) -> Result<()> {
+        match doom {
+            Doom::Project(session) => {
+                self.note = format!("killing session {session}");
+                // **Not an exit.** `Q` kills the session this client is
+                // attached to and leaves, because there is nothing left to
+                // look at; `d` on a project row may be killing some *other*
+                // project, and a client that detached because the user closed
+                // a neighbouring project would be a key that did two things.
+                // The daemon's `SessionClosed` is what takes the row away, and
+                // if it was this client's own session the attachment ends on
+                // the daemon's terms rather than on a guess here.
+                self.client.request(&ClientMsg::KillSession { session })
+            }
+            Doom::Tab(window) => {
+                if !self.agreed(artm_proto::Features::TABS) {
+                    // The bit is checked before the send, not after: postcard
+                    // cannot skip a variant tag an old peer has never heard
+                    // of, so sending one would corrupt the stream rather than
+                    // be ignored. A sentence on the status row instead, and
+                    // the attachment survives it.
+                    self.note = "this daemon does not serve tabs, so it has no window to \
+                                 close; `x` closes a pane"
+                        .to_owned();
+                    return Ok(());
+                }
+                self.note = "closing a tab".to_owned();
+                self.client.request(&ClientMsg::SetLayout { window, op: LayoutOp::CloseWindow })
+            }
+            Doom::Agent(run) => {
+                self.last_run = Some(run);
+                self.note = format!("killing {run}");
+                self.client.request(&ClientMsg::RunControl { run, action: RunAction::Kill })
+            }
+            Doom::Pane { window, pane } => {
+                if self.panes.len() == 1 {
+                    // The same refusal `close_pane` makes, and for the same
+                    // reason: the daemon would answer "`Close` did not apply to
+                    // this layout", which names neither the reason nor the key
+                    // that does what was meant.
+                    self.note = format!(
+                        "pane {pane} is this session's only one, and a session with no panes is \
+                         not a thing the daemon will make; Q kills the session"
+                    );
+                    return Ok(());
+                }
+                self.zoomed = None;
+                self.note = format!("closing pane {pane}");
+                self.client.request(&ClientMsg::SetLayout { window, op: LayoutOp::Close { pane } })
+            }
+        }
+    }
+
+    /// Whether an agent is still going.
+    ///
+    /// **Alive is everything that is not over.** `Finished`, `Failed` and
+    /// `Killed` are the three states from which no further transition is
+    /// expected and whose process is gone; everything else is alive, including
+    /// the three that are obviously so (`Working`, `Starting`, `AwaitingInput`)
+    /// and the three that are less so. `Idle` is between turns with the process
+    /// still there. `Stalled` is a turn running far past a deadline, which is
+    /// running. And `Unknown` is artm *declining to assert* a state — a shell
+    /// whose framing broke — which is not evidence of death, so it asks. The
+    /// expensive mistake here is in one direction only: a question about a dead
+    /// agent is friction, a silent kill of a working one is lost work.
+    fn agent_is_alive(&self, run: RunId) -> bool {
+        self.roster.get(run).is_none_or(|e| {
+            !matches!(e.state, TaskState::Finished | TaskState::Failed | TaskState::Killed)
+        })
+    }
+
+    /// Whether a pane's child is still going.
+    ///
+    /// `PaneSummary::exited` is the whole of it: a pane with an exit code in it
+    /// has nothing left to kill. A pane this client does not hold is treated as
+    /// alive, for the same reason an `Unknown` agent is.
+    fn pane_is_alive(&self, pane: artm_core::PaneId) -> bool {
+        self.panes.iter().find(|p| p.id == pane).is_none_or(|p| p.exited.is_none())
+    }
+
+    /// The question to ask before killing a project, or `None` if there is
+    /// nothing alive in it.
+    ///
+    /// **A project this client is not attached to always asks.** Its agents are
+    /// in the roster, but its *panes* are not — `PaneSummary` arrives only for
+    /// the attached session — so there is no way to know whether its shells
+    /// have exited, and a session always has at least one pane. Assuming they
+    /// are alive is the conservative direction, and the question says how many
+    /// agents there are so the user is not asked to trust a bare "are you
+    /// sure".
+    fn describe_project(&self, session: SessionId) -> Option<String> {
+        let name = self
+            .spaces
+            .entries()
+            .find(|s| s.session == session)
+            .map_or_else(|| session.to_string(), |s| s.label().to_owned());
+        let agents: Vec<RunId> = self
+            .roster
+            .entries()
+            .filter(|e| e.session == Some(session))
+            .filter(|e| self.agent_is_alive(e.run))
+            .map(|e| e.run)
+            .collect();
+        let here = self.session == Some(session);
+        let shells = if here {
+            self.panes.iter().filter(|p| p.run.is_none() && p.exited.is_none()).count()
+        } else {
+            // Not visible. One is the floor — a session has at least one pane
+            // — and the sentence says "at least" rather than claiming a count
+            // this client cannot have.
+            1
+        };
+        if agents.is_empty() && shells == 0 {
+            return None;
+        }
+        Some(format!(
+            "kill project {name} — {}, {}?",
+            plural(agents.len(), "agent"),
+            if here { plural(shells, "shell") } else { "its shells".to_owned() }
+        ))
+    }
+
+    /// The question to ask before closing a tab, or `None` if everything in it
+    /// has exited.
+    fn describe_tab(&self, window: WindowId) -> Option<String> {
+        let position = self.window_order().iter().position(|w| *w == window).map_or(0, |i| i + 1);
+        let in_tab = || self.panes.iter().filter(|p| p.window == window);
+        let agents = in_tab().filter_map(|p| p.run).filter(|run| self.agent_is_alive(*run)).count();
+        let shells = in_tab().filter(|p| p.run.is_none() && p.exited.is_none()).count();
+        if agents == 0 && shells == 0 {
+            return None;
+        }
+        Some(format!(
+            "close tab {position} — {}, {}?",
+            plural(agents, "agent"),
+            plural(shells, "shell")
+        ))
+    }
+
+    /// The question to ask before killing a run, or `None` if it is over.
+    fn describe_agent(&self, run: RunId) -> Option<String> {
+        if !self.agent_is_alive(run) {
+            return None;
+        }
+        let e = self.roster.get(run);
+        let name = e.map_or_else(|| run.to_string(), |e| e.name().to_owned());
+        let state = e.map_or(TaskState::Unknown, |e| e.state);
+        Some(format!("kill agent {name} — {state:?}?"))
+    }
+
+    /// The question to ask before closing a pane, or `None` if its child has
+    /// exited.
+    fn describe_pane(&self, pane: artm_core::PaneId) -> Option<String> {
+        if !self.pane_is_alive(pane) {
+            return None;
+        }
+        let title =
+            self.panes.iter().find(|p| p.id == pane).map_or_else(String::new, |p| p.title.clone());
+        Some(if title.is_empty() {
+            format!("close shell {pane}?")
+        } else {
+            format!("close shell {title} ({pane})?")
+        })
     }
 
     /// Send a run control for the selected run.
@@ -3543,6 +3872,7 @@ impl<D: Duplex> Attachment<D> {
             roster: &self.roster,
             panes: &self.panes,
             attached: self.session,
+            active_window: self.active_window,
             appearance: self.appearance,
         };
         let content =
@@ -3628,6 +3958,7 @@ impl<D: Duplex> Attachment<D> {
                         self.router.keymap(),
                         self.router.mode(),
                         area,
+                        self.bench.focus().focus(),
                     );
                 }
                 // A one-shot chord resolves against normal mode's bindings
@@ -3635,7 +3966,12 @@ impl<D: Duplex> Attachment<D> {
                 // looked up there too or `<C-Space> g` at a shell prompt would
                 // draw an empty box.
                 let mode = if self.router.in_oneshot() { Mode::Normal } else { self.router.mode() };
-                let mut rows = crate::help::menu(self.router.keymap(), mode, &keys);
+                let mut rows = crate::help::menu(
+                    self.router.keymap(),
+                    mode,
+                    &keys,
+                    self.bench.focus().focus(),
+                );
                 // A prefix that is *also* a binding has something to say that
                 // no continuation lists: what happens if you stop here. `[` is
                 // the case — `mode.copy`, and the front of `[ a` and `[ w` —
@@ -3659,6 +3995,7 @@ impl<D: Duplex> Attachment<D> {
             Overlay::EventLog => self.events.panel(area),
             Overlay::Dashboard => crate::views::dashboard(&self.roster, area),
             Overlay::Prompt { prompt, .. } => prompt.panel(area),
+            Overlay::Confirm { confirm, .. } => confirm.panel(area),
             Overlay::Picker(picker) => picker.panel(area),
         }
     }
@@ -5839,6 +6176,369 @@ mod tests {
             a.status_line()
         );
         assert_eq!(a.router.mode(), artm_config::Mode::Insert, "and typing resumes");
+    }
+
+    // ------------------------------------- `d` in the sidebar, and the endings
+
+    /// A run in the roster, in whatever state, so a test can ask whether it is
+    /// alive without replaying a transition into it.
+    fn run_in_state(
+        a: &mut Attachment<Loopback>,
+        run: artm_core::RunId,
+        pane: PaneId,
+        state: TaskState,
+    ) {
+        a.roster.apply(&Event {
+            seq: 1,
+            ts_ms: 0,
+            payload: Payload::Run(RunEvent::Started { run, pane, label: None, worktree: None }),
+        });
+        a.roster.apply(&Event {
+            seq: 2,
+            ts_ms: 0,
+            payload: Payload::Run(RunEvent::StateChanged {
+                run,
+                from: TaskState::Working,
+                to: state,
+                confidence: Confidence::Certain,
+                reason: artm_proto::Reason::HarnessReported { detail: None },
+                duration_in_prev_ms: 0,
+                urgency: artm_core::Urgency::Low,
+            }),
+        });
+        a.roster.attribute(SessionId::from_parts(1, 1), &[pane]);
+    }
+
+    fn in_sidebar(a: &mut Attachment<Loopback>, node: crate::tree::Node) {
+        a.bench.focus_role(PaneRole::Tree);
+        a.tree.select(node);
+    }
+
+    fn question(a: &Attachment<Loopback>) -> Option<String> {
+        match a.overlay() {
+            Some(Overlay::Confirm { confirm, .. }) => Some(confirm.question().to_owned()),
+            _ => None,
+        }
+    }
+
+    /// The trap this whole change exists to remove: `d` ended the session you
+    /// were looking at in one keystroke, one letter from `<leader> d`'s
+    /// dashboard. If this regresses, a slip of a finger detaches again.
+    #[test]
+    fn d_in_normal_mode_with_the_view_focused_no_longer_detaches_and_does_nothing() {
+        let (mut a, mut peer, _g) = plain_shell();
+        let _ = peer.received();
+        assert_eq!(a.workbench().focus(), PaneRole::View, "this test is about the view");
+
+        let mut backend = NullBackend::new(SCREEN);
+        let mut driver = Scripted::new(&[b"\x00\x00", b"d"]);
+        let exit = a.step(&mut driver, &mut backend).expect("step");
+        let exit = exit.or(a.step(&mut driver, &mut backend).expect("step"));
+        assert_eq!(exit, None, "`d` must not end the client");
+
+        let sent = peer.received().expect("decode");
+        assert!(
+            !sent.iter().any(|m| matches!(m, ClientMsg::Detach)),
+            "and it must not have asked to detach either: {sent:?}"
+        );
+        assert!(
+            a.status_line().contains('d'),
+            "an unbound key says so on the status row rather than doing nothing silently: {}",
+            a.status_line()
+        );
+    }
+
+    /// `<C-d> <C-d>` is the closing sequence, and one `<C-d>` is not. The
+    /// doubling is what makes it deliberate; a single one firing would be the
+    /// old trap under a new key.
+    #[test]
+    fn c_d_twice_detaches_and_one_c_d_in_normal_mode_does_not() {
+        let (mut a, mut peer, _g) = plain_shell();
+        let _ = peer.received();
+
+        let mut backend = NullBackend::new(SCREEN);
+        let mut driver = Scripted::new(&[b"\x00\x00", b"\x04"]);
+        let mut exit = None;
+        for _ in 0..2 {
+            exit = exit.or(a.step(&mut driver, &mut backend).expect("step"));
+        }
+        assert_eq!(exit, None, "one <C-d> must not detach");
+        assert!(a.router.is_pending(), "it must be holding a chord open instead");
+        assert!(
+            !peer.received().expect("decode").iter().any(|m| matches!(m, ClientMsg::Detach)),
+            "and nothing was sent"
+        );
+
+        // The second one closes it.
+        let (exit, _b) = drive(&mut a, &[b"\x04"]);
+        assert_eq!(exit, Exit::Detached);
+    }
+
+    /// **The one that must not change.** `<C-d>` at a shell prompt is how a
+    /// user ends their shell, and the passthrough list exists so artm never
+    /// takes it. Binding a `<C-d>` *chord* in normal mode must not reach into
+    /// insert mode, because that list is checked before the keymap and only
+    /// there.
+    #[test]
+    fn c_d_in_insert_mode_still_reaches_the_pane_as_an_eof() {
+        let (mut a, mut peer, _g) = plain_shell();
+        let _ = peer.received();
+        assert_eq!(a.router.mode(), Mode::Insert, "insert is where a shell is typed at");
+
+        // Stepped rather than driven to exit: an exhausted script is itself a
+        // detach, so a loop run to the end would send one whatever the key did.
+        let mut backend = NullBackend::new(SCREEN);
+        let mut driver = Scripted::new(&[b"\x04"]);
+        let exit = a.step(&mut driver, &mut backend).expect("step");
+        assert_eq!(exit, None, "an EOF to the pane is not an ending for the client");
+
+        let sent = peer.received().expect("decode");
+        assert!(
+            sent.iter().any(|m| matches!(m, ClientMsg::Input { bytes, .. } if bytes == b"\x04")),
+            "the EOF must arrive at the pane's child, byte for byte: {sent:?}"
+        );
+        assert!(
+            !sent.iter().any(|m| matches!(m, ClientMsg::Detach)),
+            "and it must not have been read as the front of the detach chord"
+        );
+        assert!(!a.router.is_pending(), "nor have opened one");
+    }
+
+    /// `d` with the sidebar focused is live, and it is the same keystroke that
+    /// does nothing in the view. The whole point of the `when` clause, through
+    /// the real router rather than by calling the action.
+    #[test]
+    fn d_with_the_sidebar_focused_closes_what_the_cursor_is_on() {
+        let run = artm_core::RunId::from_parts(7, 1);
+        let (mut a, mut peer) = attached(vec![pane(0, None), pane(1, Some(run))], &[]);
+        run_in_state(&mut a, run, pane_id(1), TaskState::Finished);
+        in_sidebar(&mut a, crate::tree::Node::Agent(run));
+        let _ = peer.received();
+
+        let mut backend = NullBackend::new(SCREEN);
+        let mut driver = Scripted::new(&[b"\x00\x00", b"d"]);
+        for _ in 0..2 {
+            assert_eq!(a.step(&mut driver, &mut backend).expect("step"), None);
+        }
+        let sent = peer.received().expect("decode");
+        assert!(
+            sent.iter().any(|m| matches!(
+                m,
+                ClientMsg::RunControl { run: r, action: RunAction::Kill } if *r == run
+            )),
+            "a finished agent closes outright: {sent:?}"
+        );
+    }
+
+    /// Each of the kinds the cursor can be on has exactly one ending, and `d`
+    /// sends that one. A kind wired to the wrong message would close something
+    /// the user was not looking at.
+    #[test]
+    fn d_sends_the_right_message_for_each_kind_of_row() {
+        // A project: the session, and everything in it.
+        let (mut a, mut peer, _g) = plain_shell();
+        let session = SessionId::from_parts(1, 1);
+        a.set_spaces(&[SessionSummary { name: "work".to_owned(), ..snapshot(Vec::new()).summary }]);
+        in_sidebar(&mut a, crate::tree::Node::Project(session));
+        let _ = peer.received();
+        a.action("tree.close", 1).expect("the action must not fail");
+        assert!(question(&a).is_some(), "a project with a live shell in it asks first");
+        a.overlay_key(artm_config::Key::char('y')).expect("yes");
+        assert!(
+            peer.received()
+                .expect("decode")
+                .iter()
+                .any(|m| matches!(m, ClientMsg::KillSession { session: s } if *s == session)),
+            "a project is a session, and KillSession is what ends one"
+        );
+
+        // An agent: the run.
+        let run = artm_core::RunId::from_parts(7, 1);
+        let (mut a, mut peer) = attached(vec![pane(0, None), pane(1, Some(run))], &[]);
+        run_in_state(&mut a, run, pane_id(1), TaskState::Killed);
+        in_sidebar(&mut a, crate::tree::Node::Agent(run));
+        let _ = peer.received();
+        a.action("tree.close", 1).expect("the action must not fail");
+        assert!(
+            peer.received().expect("decode").iter().any(|m| matches!(
+                m,
+                ClientMsg::RunControl { run: r, action: RunAction::Kill } if *r == run
+            )),
+            "an agent is a run"
+        );
+
+        // A shell: the pane under the *cursor*, which need not be the one the
+        // view is on — which is the whole difference from `x`.
+        let (mut a, mut peer) = attached(vec![pane(0, None), pane(1, None)], &[]);
+        a.panes[1].exited = Some(0);
+        in_sidebar(&mut a, crate::tree::Node::Terminal(pane_id(1)));
+        let _ = peer.received();
+        a.action("tree.close", 1).expect("the action must not fail");
+        assert_eq!(
+            layout_ops(&mut peer),
+            vec![(WindowId::from_parts(0, 1), LayoutOp::Close { pane: pane_id(1) })],
+            "and it closes pane 1, not the pane the view happens to be showing"
+        );
+    }
+
+    /// **A dead thing closes without a question.** A confirmation on a finished
+    /// agent is the friction that teaches people to answer yes without reading,
+    /// and then the one that mattered goes through too.
+    #[test]
+    fn a_dead_agent_and_an_exited_pane_close_with_no_question_at_all() {
+        for state in [TaskState::Finished, TaskState::Failed, TaskState::Killed] {
+            let run = artm_core::RunId::from_parts(7, 1);
+            let (mut a, mut peer) = attached(vec![pane(0, None), pane(1, Some(run))], &[]);
+            run_in_state(&mut a, run, pane_id(1), state);
+            in_sidebar(&mut a, crate::tree::Node::Agent(run));
+            let _ = peer.received();
+            a.action("tree.close", 1).expect("the action must not fail");
+            assert_eq!(question(&a), None, "{state:?} is over; there is nothing to confirm");
+            assert!(
+                peer.received()
+                    .expect("decode")
+                    .iter()
+                    .any(|m| matches!(m, ClientMsg::RunControl { action: RunAction::Kill, .. })),
+                "and it went straight out: {state:?}"
+            );
+        }
+
+        let (mut a, mut peer) = attached(vec![pane(0, None), pane(1, None)], &[]);
+        a.panes[1].exited = Some(1);
+        in_sidebar(&mut a, crate::tree::Node::Terminal(pane_id(1)));
+        let _ = peer.received();
+        a.action("tree.close", 1).expect("the action must not fail");
+        assert_eq!(question(&a), None, "a pane with an exit code has nothing left to kill");
+        assert!(!layout_ops(&mut peer).is_empty(), "and it closed");
+    }
+
+    /// A live one asks, the question says what will be closed and what is in
+    /// it, and **nothing is sent until the answer is yes**. If the send moved
+    /// ahead of the answer, `<Esc>` would stop being an answer at all.
+    #[test]
+    fn a_live_agent_asks_a_question_that_names_it_and_sends_nothing_until_yes() {
+        let run = artm_core::RunId::from_parts(7, 1);
+        let (mut a, mut peer) = attached(vec![pane(0, None), pane(1, Some(run))], &[]);
+        run_in_state(&mut a, run, pane_id(1), TaskState::Working);
+        in_sidebar(&mut a, crate::tree::Node::Agent(run));
+        let _ = peer.received();
+
+        a.action("tree.close", 1).expect("the action must not fail");
+        let q = question(&a).expect("a working agent must be asked about");
+        assert!(q.contains("kill agent"), "{q}");
+        assert!(q.contains("Working"), "the question must say what state it is in: {q}");
+        assert!(
+            peer.received().expect("decode").is_empty(),
+            "and the kill must not have been sent yet"
+        );
+        assert!(a.router.is_capturing(), "the question has the keyboard while it is up");
+
+        a.overlay_key(artm_config::Key::char('y')).expect("yes");
+        assert!(a.overlay().is_none(), "answering takes the box down");
+        assert!(
+            peer.received()
+                .expect("decode")
+                .iter()
+                .any(|m| matches!(m, ClientMsg::RunControl { action: RunAction::Kill, .. })),
+            "and only now is it sent"
+        );
+    }
+
+    /// `<Esc>` is no, `n` is no, and so is `<CR>` — because the default is no
+    /// and `<CR>` is the key people hit to get a box off the screen. If `<CR>`
+    /// ever became yes, every confirmation in this client would be a formality.
+    #[test]
+    fn escape_n_and_the_default_all_answer_no_and_send_nothing() {
+        for key in [
+            artm_config::Key::plain(artm_config::KeyCode::Esc),
+            artm_config::Key::char('n'),
+            artm_config::Key::plain(artm_config::KeyCode::Enter),
+            artm_config::Key::ctrl('c'),
+        ] {
+            let run = artm_core::RunId::from_parts(7, 1);
+            let (mut a, mut peer) = attached(vec![pane(0, None), pane(1, Some(run))], &[]);
+            run_in_state(&mut a, run, pane_id(1), TaskState::AwaitingInput);
+            in_sidebar(&mut a, crate::tree::Node::Agent(run));
+            let _ = peer.received();
+
+            a.action("tree.close", 1).expect("the action must not fail");
+            assert!(question(&a).is_some(), "{key:?}: the question must be up first");
+            a.overlay_key(key).expect("an answer");
+            assert!(a.overlay().is_none(), "{key:?} must take the box down");
+            assert!(
+                peer.received().expect("decode").is_empty(),
+                "{key:?} is no, and no sends nothing"
+            );
+            assert!(!a.router.is_capturing(), "{key:?}: and the keyboard comes back");
+        }
+    }
+
+    /// A tab holding something alive asks, and a tab of exited panes does not —
+    /// the same rule as everywhere else, applied to the fourth kind.
+    #[test]
+    fn d_on_a_tab_closes_the_window_and_asks_only_when_something_in_it_is_alive() {
+        let (mut a, mut peer) = attached(vec![pane_in(0, 0), pane_in(1, 1)], &[]);
+        peer.say(&DaemonMsg::Attached { session: Box::new(two_tabs()), epoch: 1 }).expect("say");
+        let mut backend = NullBackend::new(SCREEN);
+        let _ = a.step(&mut Scripted::empty(), &mut backend).expect("step");
+        in_sidebar(&mut a, crate::tree::Node::Tab(WindowId::from_parts(1, 1)));
+        let _ = peer.received();
+
+        a.action("tree.close", 1).expect("the action must not fail");
+        let q = question(&a).expect("a tab with a live shell in it asks");
+        assert!(q.contains("close tab 2"), "the question names the tab by position: {q}");
+        assert!(q.contains("shell"), "and what is in it: {q}");
+        assert!(peer.received().expect("decode").is_empty(), "nothing sent yet");
+        a.overlay_key(artm_config::Key::char('y')).expect("yes");
+        assert_eq!(
+            layout_ops(&mut peer),
+            vec![(WindowId::from_parts(1, 1), LayoutOp::CloseWindow)],
+            "a tab is a window, and CloseWindow is what ends one"
+        );
+
+        // With everything in it exited, no question.
+        a.panes[1].exited = Some(0);
+        in_sidebar(&mut a, crate::tree::Node::Tab(WindowId::from_parts(1, 1)));
+        let _ = peer.received();
+        a.action("tree.close", 1).expect("the action must not fail");
+        assert_eq!(question(&a), None, "a tab of dead panes closes outright");
+        assert_eq!(
+            layout_ops(&mut peer),
+            vec![(WindowId::from_parts(1, 1), LayoutOp::CloseWindow)]
+        );
+    }
+
+    /// The daemon refuses a session's last window, so this is a **cannot** and
+    /// not a confirm: a question whose yes cannot be honoured is a question
+    /// that should not be asked. The rule gets a sentence instead.
+    #[test]
+    fn d_on_the_only_tab_says_why_rather_than_asking_a_question_it_cannot_honour() {
+        let (mut a, mut peer, _g) = plain_shell();
+        in_sidebar(&mut a, crate::tree::Node::Tab(WindowId::from_parts(0, 1)));
+        let _ = peer.received();
+
+        a.action("tree.close", 1).expect("the action must not fail");
+        assert_eq!(question(&a), None, "there is nothing to ask about");
+        assert!(a.note.contains("only tab"), "{}", a.note);
+        assert!(a.note.contains('Q'), "and it names the key that does end a session: {}", a.note);
+        assert!(layout_ops(&mut peer).is_empty(), "and sent nothing");
+    }
+
+    /// `<CR>` on a tab commits to the tab. The active window is the session's,
+    /// so this moves every attached client's screen — the documented trade,
+    /// and the same one `g t` already makes.
+    #[test]
+    fn enter_on_a_tab_row_makes_it_the_sessions_active_window() {
+        let (mut a, mut peer) = attached(vec![pane_in(0, 0), pane_in(1, 1)], &[]);
+        in_sidebar(&mut a, crate::tree::Node::Tab(WindowId::from_parts(1, 1)));
+        let _ = peer.received();
+
+        a.action("session.attach_selected", 1).expect("the action must not fail");
+        assert_eq!(
+            layout_ops(&mut peer),
+            vec![(WindowId::from_parts(1, 1), LayoutOp::SelectWindow)],
+            "and it must not have re-attached to the project it is under"
+        );
     }
 
     // ------------------------------------------- copy mode, from the keyboard

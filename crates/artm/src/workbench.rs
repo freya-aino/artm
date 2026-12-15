@@ -125,6 +125,21 @@ impl PaneRole {
     pub fn local_id(self) -> PaneId {
         PaneId::from_parts(self.slot(), LOCAL_GENERATION)
     }
+
+    /// The same role as a keymap `when` clause spells it.
+    ///
+    /// Two types for one idea, converted here and nowhere else:
+    /// [`artm_config::Focus`] is what a config file can write and `artm-config`
+    /// must not know what this client draws, while this enum carries a slot, a
+    /// title and a layout. The translation is the one place that could drift,
+    /// and `every_pane_role_is_a_focus_a_config_can_name` holds it.
+    #[must_use]
+    pub const fn focus(self) -> artm_config::Focus {
+        match self {
+            Self::Tree => artm_config::Focus::Tree,
+            Self::View => artm_config::Focus::View,
+        }
+    }
 }
 
 /// The generation client-local pane ids use.
@@ -575,6 +590,28 @@ mod tests {
 
     fn at(w: &Workbench, screen: Size, role: PaneRole) -> Rect {
         w.rects(screen).unwrap().into_iter().find(|(r, _)| *r == role).unwrap().1
+    }
+
+    /// A `when = { focus = … }` clause is evaluated against this translation,
+    /// so a role that mapped to the wrong name — or to nothing — would be a
+    /// binding live in the wrong pane. Two types for one idea, and this is the
+    /// one place they could drift.
+    #[test]
+    fn every_pane_role_is_a_focus_a_config_can_name() {
+        for role in PaneRole::ALL {
+            let focus = role.focus();
+            assert!(
+                artm_config::keymap::FOCUS_ROLES.contains(&focus.name()),
+                "{role:?} maps to {focus:?}, which no config file can write"
+            );
+            assert_eq!(
+                artm_config::Focus::parse(focus.name()).expect("it must parse back"),
+                focus,
+                "{role:?} must round-trip through the spelling a config file uses"
+            );
+        }
+        assert_eq!(PaneRole::Tree.focus(), artm_config::Focus::Tree);
+        assert_eq!(PaneRole::View.focus(), artm_config::Focus::View);
     }
 
     #[test]

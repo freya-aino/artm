@@ -56,7 +56,7 @@
 
 use std::collections::BTreeMap;
 
-use artm_config::{Chord, Key, KeyCode, Keymap, Mode};
+use artm_config::{Chord, Focus, Key, KeyCode, Keymap, Mode};
 use artm_term::{Appearance, AppearanceProbe, InputDecoder, InputEvent, MouseEvent};
 
 /// What the client should do about some input.
@@ -151,6 +151,9 @@ pub struct InputRouter {
     /// An overlay has the keyboard: every key is handed back as
     /// [`Dispatch::Typed`]. See [`InputRouter::set_capture`].
     capture: bool,
+    /// Where the focus is, which is what a binding's `when` clause is
+    /// evaluated against. See [`InputRouter::set_focus`].
+    focus: Focus,
     /// What the terminal has said about being light or dark.
     ///
     /// The replies arrive interleaved with the user's typing, so they arrive
@@ -185,6 +188,10 @@ impl InputRouter {
             count_enabled,
             app_cursor_keys: false,
             capture: false,
+            // The workbench opens with the view focused, so that is what a
+            // fresh router believes. A client that told it otherwise would be
+            // one whose first keystroke resolved against the wrong pane.
+            focus: Focus::View,
             appearance: AppearanceProbe::new(),
         }
     }
@@ -329,6 +336,31 @@ impl InputRouter {
         self.capture
     }
 
+    /// Say which pane has the focus, so `when` clauses can be evaluated.
+    ///
+    /// **This is `keymap.bind`'s `when` clause getting its consumer.**
+    /// `BindSpec::when` has been parsed, merged and validated since the schema
+    /// was written and read by nothing; this is the fact it is read against.
+    ///
+    /// A *fact*, not a mode. The focus moves on its own — `h`, `l`, a mouse
+    /// click, and `<leader> n` landing on an agent — so a `Mode::Sidebar` tied
+    /// to it would have an indicator that lies, which is why
+    /// [artm-config's SPEC](../../artm-config/SPEC.md) rejected one. Nothing
+    /// about the mode, the chord in progress or the count changes when the
+    /// focus does: a binding that was live a moment ago is simply not found
+    /// now, and a key that is not found outside insert mode is swallowed and
+    /// reported as unbound. A half-typed chord is deliberately *not* cleared,
+    /// because nothing in this client moves the focus mid-chord.
+    pub fn set_focus(&mut self, focus: Focus) {
+        self.focus = focus;
+    }
+
+    /// Where this router believes the focus is.
+    #[must_use]
+    pub const fn focus(&self) -> Focus {
+        self.focus
+    }
+
     /// Resolve the keys typed after the prefix, which are the leader's chords.
     fn oneshot_key(&mut self, key: Key) -> KeyOutcome {
         // `<Esc>` abandons it, the same as any other chord, and leaves insert
@@ -356,7 +388,7 @@ impl InputRouter {
         keys.extend(self.pending.iter().copied());
         let chord = Chord(keys);
 
-        if let Some(binding) = self.keymap.get(Mode::Normal, &chord) {
+        if let Some(binding) = self.keymap.live(Mode::Normal, &chord, self.focus) {
             let action = binding.action.clone();
             self.oneshot = false;
             self.pending.clear();
@@ -369,7 +401,7 @@ impl InputRouter {
             }
             return KeyOutcome::Consumed(Some(Dispatch::Action { action, count: 1 }));
         }
-        if self.keymap.is_partial(Mode::Normal, &chord.0) {
+        if self.keymap.is_partial_live(Mode::Normal, &chord.0, self.focus) {
             return KeyOutcome::Consumed(Some(Dispatch::Pending(self.pending_chord())));
         }
         let text = self.pending_chord();
@@ -600,8 +632,8 @@ impl InputRouter {
             return KeyOutcome::Consumed(None);
         } else if key == self.keymap.mode_switch
             && self.pending.is_empty()
-            && self.keymap.get(self.mode, &Chord(vec![key])).is_none()
-            && !self.keymap.is_partial(self.mode, &[key])
+            && self.keymap.live(self.mode, &Chord(vec![key]), self.focus).is_none()
+            && !self.keymap.is_partial_live(self.mode, &[key], self.focus)
         {
             // The way out of a mode that has nothing bound to get out of it.
             //
@@ -680,12 +712,12 @@ impl InputRouter {
         self.pending.push(key);
         let chord = Chord(self.pending.clone());
 
-        if let Some(binding) = self.keymap.get(self.mode, &chord) {
+        if let Some(binding) = self.keymap.live(self.mode, &chord, self.focus) {
             // Complete, but also the front of something longer: hold the answer
             // rather than spending it, or the longer chord can never be typed.
             // `self.count` is read and **not taken**, because the chord is not
             // over and a count belongs to whichever binding finally fires.
-            if self.keymap.is_partial(self.mode, &self.pending) {
+            if self.keymap.is_partial_live(self.mode, &self.pending, self.focus) {
                 self.fallback = Some((binding.action.clone(), self.count.unwrap_or(1)));
                 return KeyOutcome::Consumed(Some(Dispatch::Pending(chord.to_string())));
             }
@@ -702,7 +734,7 @@ impl InputRouter {
             return KeyOutcome::Consumed(Some(Dispatch::Action { action, count }));
         }
 
-        if self.keymap.is_partial(self.mode, &self.pending) {
+        if self.keymap.is_partial_live(self.mode, &self.pending, self.focus) {
             return KeyOutcome::Consumed(Some(Dispatch::Pending(chord.to_string())));
         }
 
@@ -793,6 +825,60 @@ mod tests {
             [Dispatch::ToPane(b)] => b.clone(),
             other => panic!("expected exactly one ToPane, got {other:?}"),
         }
+    }
+
+    // ------------------------------------------------------- the when clause
+
+    /// `when = { focus = "tree" }`, through the router: the same keystroke is
+    /// an action in the sidebar and nothing at all in the view. If this
+    /// regresses, either `d` closes something from the view or it stops
+    /// working where the cursor is.
+    #[test]
+    fn a_focus_scoped_binding_fires_in_its_pane_and_is_swallowed_in_the_other() {
+        let mut r = normal();
+        r.set_focus(Focus::Tree);
+        assert_eq!(
+            r.feed(b"d"),
+            vec![Dispatch::Action { action: "tree.close".to_owned(), count: 1 }],
+            "live with the sidebar focused"
+        );
+
+        r.set_focus(Focus::View);
+        assert_eq!(
+            r.feed(b"d"),
+            vec![Dispatch::Unbound("d".to_owned())],
+            "and in the view it is swallowed and reported, not forwarded to the pane"
+        );
+    }
+
+    /// The closing sequence, and the one key that must not change with it.
+    /// `<C-d>` at a shell prompt is how a user ends their shell, and the
+    /// passthrough list is checked before the keymap *in insert mode only* —
+    /// which is what lets a `<C-d>` chord exist in normal mode at all.
+    #[test]
+    fn c_d_twice_detaches_in_normal_mode_and_a_single_c_d_in_insert_is_still_an_eof() {
+        let mut r = normal();
+        assert_eq!(
+            r.feed(b"\x04"),
+            vec![Dispatch::Pending("<C-d>".to_owned())],
+            "one <C-d> opens a chord rather than detaching"
+        );
+        assert_eq!(
+            r.feed(b"\x04"),
+            vec![Dispatch::Action { action: "client.detach".to_owned(), count: 1 }]
+        );
+
+        // A single one that is not continued resolves to nothing, because the
+        // chord is not a binding of its own.
+        let mut r = normal();
+        let _ = r.feed(b"\x04");
+        assert_eq!(r.feed(b"z"), vec![Dispatch::Unbound("<C-d> z".to_owned())]);
+
+        // And insert mode, which is the half that must not move.
+        let mut r = router();
+        assert_eq!(r.mode(), Mode::Insert);
+        assert_eq!(only_pane(&r.feed(b"\x04")), b"\x04", "the EOF reaches the pane untouched");
+        assert_eq!(only_pane(&r.feed(b"\x04\x04")), b"\x04\x04", "twice over, too");
     }
 
     // ------------------------------------------------- the terminal's replies

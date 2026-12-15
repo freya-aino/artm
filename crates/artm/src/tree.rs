@@ -37,7 +37,7 @@
 //!   project holding a certainly-waiting agent sorts first, which is the same
 //!   rule `Roster::sorted` applies inside one.
 
-use artm_core::{PaneId, RunId, SessionId};
+use artm_core::{PaneId, RunId, SessionId, WindowId};
 use artm_proto::PaneSummary;
 use artm_term::Appearance;
 
@@ -53,6 +53,16 @@ pub const ELSEWHERE: &str = "elsewhere";
 pub enum Node {
     /// A project: one of this daemon's sessions.
     Project(SessionId),
+    /// A tab: one window of the attached project.
+    ///
+    /// Drawn **only** when the attached project has more than one window, and
+    /// only for the attached project, because a window is a fact the client
+    /// learns from `PaneSummary::window` and it holds panes for one session at
+    /// a time. With one window the sidebar keeps the flat shape it has always
+    /// had: a lone tab row is a row of pane spent saying nothing, which is the
+    /// same argument `Spaces::spans_workspaces` already made about a workspace
+    /// header and which transfers unchanged.
+    Tab(WindowId),
     /// An agent, wherever it is running.
     Agent(RunId),
     /// A pane of the attached project with no agent in it.
@@ -101,6 +111,12 @@ pub struct View<'a> {
     pub panes: &'a [PaneSummary],
     /// Which project this client is attached to, if any.
     pub attached: Option<SessionId>,
+    /// The attached session's active window, as the last `Attached` said.
+    ///
+    /// Beside `panes` because it is the same kind of thing — a fact about the
+    /// snapshot this frame draws from — and because the tab rows and the status
+    /// row's `tabs 1 [2] 3` must mark the same tab. Both read this.
+    pub active_window: Option<WindowId>,
     /// Whether this terminal is light, dark, or would not say.
     ///
     /// In the view rather than an argument to [`AgentTree::rows`] because it is
@@ -360,7 +376,19 @@ impl AgentTree {
                 Some((e.session?, e.pane))
             }
             Node::Terminal(pane) => Some((view.attached?, pane)),
-            Node::Project(_) | Node::Elsewhere => None,
+            // A tab has no pane of its own any more than a project does. The
+            // view says so rather than going on showing whichever pane the
+            // cursor last passed over.
+            Node::Project(_) | Node::Tab(_) | Node::Elsewhere => None,
+        }
+    }
+
+    /// The tab the cursor is on, if it is on one.
+    #[must_use]
+    pub const fn selected_tab(&self) -> Option<WindowId> {
+        match self.cursor {
+            Some(Node::Tab(window)) => Some(window),
+            _ => None,
         }
     }
 
@@ -379,7 +407,9 @@ impl AgentTree {
         match self.cursor? {
             Node::Project(session) => Some(session),
             Node::Agent(run) => view.roster.get(run).and_then(|e| e.session),
-            Node::Terminal(_) => view.attached,
+            // A tab is only ever drawn under the attached project, so that is
+            // the project it is in.
+            Node::Tab(_) | Node::Terminal(_) => view.attached,
             Node::Elsewhere => None,
         }
     }
@@ -520,15 +550,75 @@ impl AgentTree {
             } else {
                 Vec::new()
             };
+            // The tabs, when there is more than one of them. A project with a
+            // single window keeps the flat shape it has always had — see
+            // [`Node::Tab`] for why a lone tab row is not worth a row — and a
+            // project this client is not attached to has no windows it can see
+            // at all, because a window is only known from the panes of the
+            // attached session.
+            let windows = if here { crate::status::window_order(view.panes) } else { Vec::new() };
+            if windows.len() > 1 {
+                for (wi, window) in windows.iter().enumerate() {
+                    let in_tab: Vec<&PaneSummary> =
+                        view.panes.iter().filter(|p| p.window == *window).collect();
+                    let tab_agents: Vec<&crate::status::RosterEntry> = agents
+                        .iter()
+                        .copied()
+                        .filter(|e| in_tab.iter().any(|p| p.id == e.pane))
+                        .collect();
+                    let tab_shells: Vec<&PaneSummary> =
+                        in_tab.iter().copied().filter(|p| p.run.is_none()).collect();
+                    let last_tab = wi + 1 == windows.len();
+                    let lines =
+                        self.tab_lines(view, *window, wi + 1, &tab_agents, &tab_shells, last_tab);
+                    if !push(Node::Tab(*window), 1, lines, &mut out) {
+                        return out;
+                    }
+                    // Under the tab, the trunk of the tab itself continues past
+                    // its children unless it was the last one.
+                    let lead = if last_tab { TRUNK_OFF } else { TRUNK_ON };
+                    let last = tab_agents.len() + tab_shells.len();
+                    for (i, e) in tab_agents.iter().enumerate() {
+                        let lines = self.agent_lines(view, e, lead, i + 1 == last);
+                        if !push(Node::Agent(e.run), 2, lines, &mut out) {
+                            return out;
+                        }
+                    }
+                    for (i, p) in tab_shells.iter().enumerate() {
+                        let lines =
+                            vec![self.terminal_line(p, lead, tab_agents.len() + i + 1 == last)];
+                        if !push(Node::Terminal(p.id), 2, lines, &mut out) {
+                            return out;
+                        }
+                    }
+                }
+                // An agent of this project whose pane is in no window this
+                // client holds. It must still be drawn, and under the project
+                // rather than under a tab it cannot be placed in: a row that
+                // vanished because its pane had not arrived yet would be an
+                // agent the sidebar stopped reporting.
+                let homeless: Vec<&crate::status::RosterEntry> = agents
+                    .iter()
+                    .copied()
+                    .filter(|e| !view.panes.iter().any(|p| p.id == e.pane))
+                    .collect();
+                for (i, e) in homeless.iter().enumerate() {
+                    let lines = self.agent_lines(view, e, "", i + 1 == homeless.len());
+                    if !push(Node::Agent(e.run), 1, lines, &mut out) {
+                        return out;
+                    }
+                }
+                continue;
+            }
             let last = agents.len() + shells.len();
             for (i, e) in agents.iter().enumerate() {
-                let lines = self.agent_lines(view, e, i + 1 == last);
+                let lines = self.agent_lines(view, e, "", i + 1 == last);
                 if !push(Node::Agent(e.run), 1, lines, &mut out) {
                     return out;
                 }
             }
             for (i, p) in shells.iter().enumerate() {
-                let lines = vec![self.terminal_line(p, agents.len() + i + 1 == last)];
+                let lines = vec![self.terminal_line(p, "", agents.len() + i + 1 == last)];
                 if !push(Node::Terminal(p.id), 1, lines, &mut out) {
                     return out;
                 }
@@ -548,7 +638,7 @@ impl AgentTree {
             }
             let last = orphans.len();
             for (i, e) in orphans.iter().enumerate() {
-                let lines = self.agent_lines(view, e, i + 1 == last);
+                let lines = self.agent_lines(view, e, "", i + 1 == last);
                 if !push(Node::Agent(e.run), 1, lines, &mut out) {
                     return out;
                 }
@@ -727,14 +817,21 @@ impl AgentTree {
     /// accident, and the name is what the row is identified by — which is why
     /// the reference defaults its rows to exactly this shape. A row whose agent
     /// is in the session's own folder has no branch, so it stays one line.
+    /// `lead` is the trunk of whatever this row is *inside*: empty when an
+    /// agent hangs straight off its project, and the tab's own continuation
+    /// when the project has tabs drawn. One parameter rather than a depth,
+    /// because what the columns have to show is whether the parent's trunk runs
+    /// on past this child — a number would have to be turned back into that
+    /// here anyway.
     fn agent_lines(
         &self,
         view: &View<'_>,
         e: &crate::status::RosterEntry,
+        lead: &str,
         last: bool,
     ) -> Vec<Line> {
         let cursor = self.marker(Node::Agent(e.run));
-        let trunk = if last { TRUNK_END } else { TRUNK_MID };
+        let trunk = format!("{lead}{}", if last { TRUNK_END } else { TRUNK_MID });
         let status = view.roster.row_status(e);
         let glyph = StateGlyph::for_row(status, e.confidence);
         let urgent = if e.urgency == artm_core::Urgency::High { "!" } else { " " };
@@ -768,16 +865,72 @@ impl AgentTree {
         // Indented to the name's own column, under a trunk that runs unbroken
         // past the child it belongs to.
         let cont = if last { TRUNK_OFF } else { TRUNK_ON };
-        let mut second = Line::new(format!(" {cont}   "), "", work).name_first();
+        let mut second = Line::new(format!(" {lead}{cont}   "), "", work).name_first();
         if let Some(c) = changed {
             second = second.then(c);
         }
         vec![first, second]
     }
 
-    fn terminal_line(&self, pane: &PaneSummary, last: bool) -> Line {
-        let cursor = self.marker(Node::Terminal(pane.id));
+    /// A tab's row: how many panes and agents are in it, and whether it is the
+    /// one the session is showing.
+    ///
+    /// The number is the tab's **position**, which is what `g t` moves through
+    /// and what the status row's `tabs 1 [2] 3` prints — not the window id. An
+    /// id is a slot and a generation, and "window 7 of 3" is not a thing a user
+    /// can act on. `crate::status::tabs` has the rest of that argument,
+    /// including why no wire type carries a window's name.
+    fn tab_lines(
+        &self,
+        view: &View<'_>,
+        window: WindowId,
+        position: usize,
+        agents: &[&crate::status::RosterEntry],
+        shells: &[&PaneSummary],
+        last: bool,
+    ) -> Vec<Line> {
+        let cursor = self.marker(Node::Tab(window));
         let trunk = if last { TRUNK_END } else { TRUNK_MID };
+        let mut name = format!("tab {position}");
+        if view.active_window == Some(window) {
+            // The same brackets the status row uses, and for the same reason:
+            // a sidebar drawn in one style cannot mark the active tab with a
+            // colour a light terminal will not show.
+            name = format!("[{name}]");
+        }
+        // The state the tab borrows from the agents in it, by the same claim
+        // order a project row uses — a tab hiding a waiting agent is the
+        // failure a nested sidebar would otherwise introduce.
+        let mut best: Option<(RowStatus, artm_core::Confidence)> = None;
+        for e in agents {
+            let status = view.roster.row_status(e);
+            let better = match best {
+                None => true,
+                Some((cur, _)) => RowStatus::worst([status, cur]) == Some(status) && cur != status,
+            };
+            if better {
+                best = Some((status, e.confidence));
+            }
+        }
+        let mark = match best {
+            Some((status, confidence)) => StateGlyph::for_row(status, confidence).render(),
+            // Nothing with a state in it. Two blanks rather than a dot, the
+            // same rule a project with no agents follows.
+            None => "  ".to_owned(),
+        };
+        let mut line = Line::new(format!("{cursor}{trunk}"), format!("{mark} "), name);
+        if let Some((status, _)) = best {
+            line = line.coloured(status, view.appearance);
+        }
+        if !shells.is_empty() {
+            line = line.then(format!("{SHELL}{}", shells.len()));
+        }
+        vec![line]
+    }
+
+    fn terminal_line(&self, pane: &PaneSummary, lead: &str, last: bool) -> Line {
+        let cursor = self.marker(Node::Terminal(pane.id));
+        let trunk = format!("{lead}{}", if last { TRUNK_END } else { TRUNK_MID });
         // Two spaces after the glyph, not one, so a shell's `▫` lands in the
         // same column as an agent's dot: the qualifier column an agent spends
         // on its confidence is a column a shell has no use for, and a sidebar
@@ -888,7 +1041,14 @@ mod tests {
     fn view<'a>(spaces: &'a Spaces, roster: &'a Roster, panes: &'a [PaneSummary]) -> View<'a> {
         // Dark, so the colours in the table are the ones these tests see; the
         // appearance-specific assertions pick their own.
-        View { spaces, roster, panes, attached: Some(session(1)), appearance: Appearance::Dark }
+        View {
+            spaces,
+            roster,
+            panes,
+            attached: Some(session(1)),
+            active_window: None,
+            appearance: Appearance::Dark,
+        }
     }
 
     /// The shape the sidebar exists to draw.
@@ -1006,6 +1166,104 @@ mod tests {
         );
     }
 
+    // ----------------------------------------------------------- the tabs
+
+    fn pane_in(n: u32, window: u32, run_of: Option<RunId>) -> PaneSummary {
+        PaneSummary {
+            id: pane(n),
+            window: WindowId::from_parts(window, 1),
+            title: format!("pane {n}"),
+            size: artm_core::Size::new(80, 24),
+            rect: artm_core::Rect::new(0, 0, 80, 24),
+            run: run_of,
+            state: None,
+            exited: None,
+        }
+    }
+
+    fn with_active(v: View<'_>, window: u32) -> View<'_> {
+        View { active_window: Some(WindowId::from_parts(window, 1)), ..v }
+    }
+
+    /// **The common case must look exactly as it did.** One window is one tab,
+    /// and a lone tab row is a row of pane spent saying nothing — the same
+    /// argument `Spaces::spans_workspaces` already made about a workspace
+    /// header. If this regresses, every single-tab user has to re-learn the
+    /// sidebar for no information at all.
+    #[test]
+    fn a_project_with_one_window_draws_no_tab_row_and_keeps_the_flat_shape() {
+        let (spaces, roster) = populated();
+        let panes = vec![pane_in(1, 0, None), pane_in(10, 0, Some(run(10)))];
+        let tree = AgentTree::new();
+        let rows = tree.rows(&with_active(view(&spaces, &roster, &panes), 0), 40, 20);
+        assert!(!rows.iter().any(|r| matches!(r.node, Node::Tab(_))), "{rows:?}");
+        let shell = rows.iter().find(|r| r.node == Node::Terminal(pane(1))).expect("the shell");
+        assert_eq!(shell.depth, 1, "and it still hangs straight off its project");
+    }
+
+    /// With two tabs the hierarchy is project → tab → {agents, shells}, and
+    /// each child is under the tab its *pane* is in. A child under the wrong
+    /// tab would be a sidebar that disagrees with `g t`.
+    #[test]
+    fn a_project_with_two_windows_nests_its_agents_and_shells_under_the_right_tabs() {
+        let (spaces, roster) = populated();
+        // run(10) is in session 1, the attached one; its pane is pane(10).
+        let panes = vec![pane_in(1, 0, None), pane_in(10, 1, Some(run(10))), pane_in(2, 1, None)];
+        let tree = AgentTree::new();
+        let rows = tree.rows(&with_active(view(&spaces, &roster, &panes), 1), 40, 30);
+
+        let at = |node: Node| rows.iter().position(|r| r.node == node).expect("the row");
+        let project = at(Node::Project(session(1)));
+        let tab1 = at(Node::Tab(WindowId::from_parts(0, 1)));
+        let tab2 = at(Node::Tab(WindowId::from_parts(1, 1)));
+        assert!(project < tab1 && tab1 < tab2, "tabs in id order, under the project: {rows:?}");
+        assert_eq!(rows[tab1].depth, 1, "a tab is under its project");
+        assert_eq!(rows[tab2].depth, 1);
+
+        // Tab 1 holds only the plain shell; tab 2 holds the agent and a shell.
+        assert_eq!(rows[tab1 + 1].node, Node::Terminal(pane(1)));
+        assert_eq!(rows[tab1 + 1].depth, 2, "and a child of a tab is under the tab");
+        assert!(at(Node::Agent(run(10))) > tab2, "the agent is in tab 2: {rows:?}");
+        assert!(at(Node::Terminal(pane(2))) > tab2);
+        assert_eq!(rows[at(Node::Agent(run(10)))].depth, 2);
+
+        // The active tab is marked the way the status row marks it, because a
+        // sidebar drawn in one style cannot mark it with a colour.
+        assert!(rows[tab2].text.contains("[tab 2]"), "{:?}", rows[tab2].text);
+        assert!(rows[tab1].text.contains("tab 1"), "{:?}", rows[tab1].text);
+        assert!(!rows[tab1].text.contains("[tab 1]"), "only one tab is active");
+    }
+
+    /// The cursor walks tab rows like any other row, because `d` and `<CR>` on
+    /// a tab are keys a user has to be able to reach.
+    #[test]
+    fn the_cursor_reaches_a_tab_row() {
+        let (spaces, roster) = populated();
+        let panes = vec![pane_in(1, 0, None), pane_in(2, 1, None)];
+        let v = with_active(view(&spaces, &roster, &panes), 0);
+        let mut tree = AgentTree::new();
+        let mut seen = Vec::new();
+        for _ in 0..12 {
+            tree.move_by(&v, 1);
+            if let Some(node) = tree.cursor() {
+                seen.push(node);
+            }
+        }
+        assert!(
+            seen.contains(&Node::Tab(WindowId::from_parts(0, 1)))
+                && seen.contains(&Node::Tab(WindowId::from_parts(1, 1))),
+            "both tabs must be reachable with `j`: {seen:?}"
+        );
+        tree.select(Node::Tab(WindowId::from_parts(1, 1)));
+        assert_eq!(tree.selected_tab(), Some(WindowId::from_parts(1, 1)));
+        assert_eq!(tree.selected_pane(&v), None, "a tab has no pane of its own");
+        assert_eq!(
+            tree.selected_project(&v),
+            Some(session(1)),
+            "but it is in the attached project, which is the only one with tabs"
+        );
+    }
+
     #[test]
     fn the_cursor_moves_through_every_selectable_row_and_stops_at_the_ends() {
         let (spaces, roster) = populated();
@@ -1095,6 +1353,7 @@ mod tests {
             roster: &roster,
             panes: &[],
             attached: None,
+            active_window: None,
             appearance: Appearance::Dark,
         };
         let rows = AgentTree::new().rows(&v, 20, 10);

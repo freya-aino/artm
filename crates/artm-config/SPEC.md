@@ -584,27 +584,65 @@ Requirements on the keymap itself:
   a mode does. `motions_are_bound_in_every_mode_that_selects` holds the three
   lists in step with copy mode's.
 - **`when` decides where a binding is live, and `focus` is its first key.**
-  `BindSpec::when` has been parsed, merged and validated since the schema was
-  written and read by nothing. Its first consumer is the sidebar: the
-  run-scoped chords are bound a second time without their leader, under
-  `when = { focus = "tree" }`, so `r`, `i`, `K`, `l` and `p` act on the element
-  the cursor is on while the sidebar has focus and mean what they always meant
-  everywhere else. See
+  **Built 2026-12-15.** `BindSpec::when` was parsed, merged and validated from
+  the first commit and read by nothing; it is now parsed into `keymap::When` at
+  load and evaluated by the client against the focused pane role
+  (`InputRouter::set_focus`, and `Keymap::live` / `is_partial_live` /
+  `iter_live` are the three lookups that take it). Its first consumer is the
+  sidebar's `d`: `when = { focus = "tree" }` makes it close the element the
+  cursor is on, and in the view it resolves to nothing. See
   [artm's SPEC](../artm/SPEC.md#with-the-cursor-in-the-sidebar-the-leader-is-implied).
 
   Requirements on the clause itself, because an unevaluated condition is worse
   than no condition: **a `when` key this crate does not know fails the load**,
   the way an unknown action does — a binding that is silently never live is
   indistinguishable from one that is never pressed. The known keys are a closed
-  list in the schema with a test that fails when it grows one the documentation
-  does not name. `focus` takes the pane roles the client draws (`tree`, `view`).
-  A binding with no `when` is live everywhere, which is every default but
-  these.
+  list (`keymap::WHEN_KEYS`) with a test that fails when it grows one the
+  documentation does not name. `focus` takes the pane roles the client draws
+  (`focus::FOCUS_ROLES`: `tree`, `view`), and a value of the wrong type or a
+  role nobody draws fails the load too. A binding with no `when` is live
+  everywhere, which is every default but `d`.
+
+  This requirement bit on the day it was built: `docs/examples/keymap.toml`
+  shipped `when = { pane_kind = "run" }`, a key no version of artm has ever
+  had, and it loaded for three months because nothing read the clause. It now
+  fails the load, which is the whole point, and the example was corrected.
+
+  **`when` narrows a binding; it does not overload a chord.** The resolved map
+  is keyed by `(Mode, Chord)`, so one chord in one mode has exactly one
+  binding, conditional or not. The consequence, stated because it is a
+  limitation and not a subtlety: `r`, `i`, `K`, `l` and `p` **cannot** be bound
+  to run controls in the sidebar *and* to their global meanings in the view —
+  one of the two would replace the other. The same applies to `<CR>`. Those
+  keys are served inside the client's own action handlers instead, which
+  already dispatch on the focus (`pane.focus_up` is the cursor in the sidebar
+  and a geometric move in the view). Keying the map by `(Mode, Chord, When)`
+  would allow both, at the cost of making a user's unconditional `keys = "d"`
+  sit *beside* the default rather than replace it — an override that silently
+  does not override. That is a decision with a cost, not a tidy-up, and it is
+  not taken here.
 
   The alternative — a `Mode::Sidebar` — was rejected in the client's SPEC and
   the reason belongs here too: a mode is something the user enters, and the
   focus moves on its own with `h`, `l` and a mouse click, so a mode tied to it
   would have an indicator that lies.
+- **The default keymap has two endings under the keyboard, and neither is one
+  letter.** `d` was `client.detach`: one keystroke, no confirmation, and it
+  ended the session the user was looking at — one letter from `<leader> d`,
+  which opens the dashboard. The closing sequence is `<C-d> <C-d>`, and the
+  doubling is what makes it deliberate: a chord waits for the user rather than
+  for a clock, so one `<C-d>` in normal mode opens a chord and the next key
+  that cannot continue it leaves the chord bound to nothing.
+
+  `<C-d>` is in `keymap.passthrough.always` and that costs nothing here,
+  because **the passthrough list is insert mode's**: it is consulted only in
+  the insert branch of `InputRouter::key`, and `Keymap::check` reports a
+  `PassthroughConflict` only for insert. A shell still gets its EOF byte for
+  byte. Copy mode's `<C-d>` is a half page and stays — a different mode is a
+  different keyboard.
+
+  This replaced the *detach* and nothing else. `Q` is still `session.kill` and
+  `artm kill-server` still ends the daemon.
 - Actions are validated against a **namespace list**; an unknown action in a
   user binding fails the load. Every default action must be in a known
   namespace.

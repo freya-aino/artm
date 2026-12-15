@@ -127,8 +127,8 @@ project this daemon holds with the agents in each one and what they are doing,
 and beside it whatever the cursor is on, at terminal width. One poll over the
 terminal and the socket drives the mirror, the compositor, the key router and
 the pane layout; the daemon's deltas arrive and are drawn, typing reaches the
-pane the cursor is on, `<C-Space>` leaves insert mode and `d` detaches without
-touching a run. It is driven
+pane the cursor is on, `<C-Space>` leaves insert mode and `<C-d> <C-d>` detaches
+without touching a run. It is driven
 against the real daemon by a test that types `echo` into a real bash and asserts
 the shell's own echo reaches the composed screen.
 
@@ -139,8 +139,13 @@ against the leader bindings and returns you to the shell when it resolves, so
 `<C-Space> n` jumps to whichever agent is waiting on you; **two taps** enter
 the sticky normal mode, where `h j k l` move focus — and `j`/`k` move the
 sidebar's cursor when the sidebar has it — `<CR>` attaches to the project the
-cursor is in, `=` puts the layout back, `d` detaches and `Q` kills the
-session. `<C-Space>` is the leader too, so that same `<C-Space>
+cursor is in, `=` puts the layout back, `<C-d> <C-d>` detaches and `Q` kills the
+session. **`d` closes what the sidebar's cursor is on** — a project, a tab, an
+agent or a shell — and asks first if the thing is still running, naming what
+will go with it; a dead one closes without a question. `d` used to be the
+detach, one keystroke and no confirmation, one letter from the `<C-Space> d`
+that opens the dashboard, which is why it is two keys now and why the letter
+went to the key that needs it. `<C-Space>` is the leader too, so that same `<C-Space>
 n` is what a leader binding costs in normal mode — one sequence to learn, not
 one per mode. **`<C-Space> ?` draws the keys themselves**: a box over the panes
 listing what is under the leader, read out of the keymap the client is actually

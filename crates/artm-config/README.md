@@ -27,7 +27,7 @@ yet, because `artm-run`, `artmd` and `artm` are empty. The rules are in
 | `layer` | `Document`, `Layer`, `Merged`, `Origin` — TOML-level merging | 13 |
 | `discover` | `Paths` — XDG roots with per-root env overrides | 3 |
 | `trust` | `TrustStore`, `Verdict`, `strip_exec_keys`, `EXEC_KEYS` | 14 |
-| `keymap` | `Keymap`, `Chord`, `Key`, `Mode`, `Mods`, `KeyProblem` | 24 |
+| `keymap` | `Keymap`, `Chord`, `Key`, `Mode`, `Mods`, `KeyProblem`, `When`, `Focus` | 24 |
 | `lib` | `Loader`, `Loaded`, `LAYER_FILES` — assembling the layers | 31 |
 
 **128 tests, all passing** (was 63 before the rework). Every row above is from
@@ -148,6 +148,28 @@ the sibling of that bug, found the same way: the three visual modes bound their
 way out and nothing else, so a selection could be started and never extended,
 and they now carry copy mode's motions, `y` and the search keys.
 
+`when` has tests of its own now that something reads it:
+`an_unknown_when_key_fails_the_load_the_way_an_unknown_action_does` and
+`a_focus_no_pane_role_names_fails_the_load` are the refusals — an unevaluated
+condition is worse than no condition, because a binding that is silently never
+live is indistinguishable from one nobody presses — and
+`when_keys_are_the_ones_the_documentation_names` fails when the closed list
+grows a key this document does not. `a_focus_scoped_binding_is_live_in_that_pane_and_inert_in_the_other`
+is the clause doing its job, and
+`a_binding_with_no_when_clause_is_live_in_every_pane` is the other half: `when`
+*narrows*, it does not require.
+
+The two endings have tests too.
+`plain_d_in_normal_mode_no_longer_detaches` is the trap being gone —
+`d` was `client.detach`, one keystroke and no confirmation, a letter from
+`<leader> d`'s dashboard — and
+`the_closing_sequence_is_c_d_twice_and_the_other_endings_are_unchanged` is what
+replaced it, together with the two endings that did not move (`Q` and
+`artm kill-server`).
+`the_detach_chord_is_not_a_passthrough_conflict_because_that_list_is_insert_modes`
+is why binding `<C-d>` in normal mode is allowed at all: the passthrough list
+is consulted only in insert mode, so a shell still gets its EOF.
+
 ## Known gaps
 
 - **Hooks still go nowhere.** `HookSpec` is parsed, its attachment point is now
@@ -156,6 +178,15 @@ and they now carry copy mode's motions, `y` and the search keys.
   the load *says so*: a configuration with hooks emits a warning naming
   `artm-run` as the owner of the missing executor. See
   [SPEC.md § Hooks](SPEC.md#hooks).
+- **`BindSpec::when` has a consumer** as of 2026-12-15, which is a gap closing
+  rather than one standing: it is parsed into `When` at load, an unknown key
+  fails that load, and the client evaluates it against the focused pane role.
+  What it still cannot do is let **two** bindings share one chord in one mode —
+  the map is keyed by `(Mode, Chord)` — so the sidebar's `r`/`i`/`K`/`l`/`p` and
+  a focus-dependent `<CR>` are served inside the client's action handlers
+  instead of by the keymap. See
+  [SPEC.md § ADR-0007](SPEC.md#adr-0007--modal-not-prefix-bound) for the cost of
+  the alternative.
 - **`keymap.rs`'s 959 lines have a consumer that nothing drives**: the client's
   `keys::InputRouter` dispatches chords and honours `PassthroughConfig`, but the
   attach loop that would hand it keystrokes is not written. `UiConfig` is partly

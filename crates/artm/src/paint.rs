@@ -666,6 +666,7 @@ mod tests {
             roster: &roster,
             panes: &[],
             attached: None,
+            active_window: None,
             appearance: Appearance::Unknown,
         };
         compose_panes(bench, mirror, &AgentTree::new(), &view, screen)
@@ -911,6 +912,7 @@ mod tests {
             roster: &roster,
             panes: &[],
             attached: Some(SessionId::from_parts(1, 1)),
+            active_window: None,
             appearance: Appearance::Unknown,
         };
         let panes = compose_panes(&bench, &empty, &AgentTree::new(), &view, SCREEN);
@@ -1154,6 +1156,7 @@ mod tests {
             roster: &roster,
             panes: &[],
             attached: Some(SessionId::from_parts(1, 1)),
+            active_window: None,
             appearance: Appearance::Unknown,
         };
 
@@ -1344,8 +1347,13 @@ mod tests {
         let keymap =
             artm_config::Keymap::resolve(&artm_config::schema::KeymapConfig::default()).unwrap();
         let (area, _) = Workbench::split_status(SCREEN).unwrap();
-        let panel = crate::help::Panel::for_mode(&keymap, artm_config::Mode::Normal, area)
-            .expect("120x24 holds a panel");
+        let panel = crate::help::Panel::for_mode(
+            &keymap,
+            artm_config::Mode::Normal,
+            area,
+            artm_config::Focus::View,
+        )
+        .expect("120x24 holds a panel");
 
         let mut painter = Painter::new(SCREEN, caps());
         let mut backend = NullBackend::with_caps(SCREEN, caps());
@@ -1534,6 +1542,7 @@ mod tests {
             roster: &roster,
             panes: &[],
             attached: Some(sid),
+            active_window: None,
             appearance,
         };
         let panes = compose_panes(&bench, &empty, &AgentTree::new(), &view, SCREEN);

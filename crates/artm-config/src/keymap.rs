@@ -359,10 +359,149 @@ pub const ACTION_NAMESPACES: &[&str] = &[
     "mode",
     "client",
     "daemon",
+    // The sidebar. `tree.close` acts on the element the cursor is on, which
+    // spans a session, a window, a run and a pane — so no existing namespace
+    // fits it: `pane.*` would be a lie on a project row and `session.*` one on
+    // a shell. The namespace names *where the key is pressed*, which is the one
+    // thing every one of those rows has in common.
+    "tree",
 ];
 
 /// Actions with no namespace prefix.
 pub const BARE_ACTIONS: &[&str] = &["sequence", "command", "shell", "nop"];
+
+/// The keys a `when` clause may carry, as a closed list.
+///
+/// Closed on purpose, and the reason is the same one `validate_action` exists
+/// for: a binding whose condition artm does not understand is a binding that is
+/// *silently never live*, which is indistinguishable from one nobody ever
+/// presses. An unknown key here fails the load.
+///
+/// `when_keys_are_the_ones_the_documentation_names` fails if this list grows a
+/// key that [`crates/artm-config/SPEC.md`](../SPEC.md) does not name.
+pub const WHEN_KEYS: &[&str] = &["focus"];
+
+/// The values `when = { focus = … }` takes: the pane roles the client draws.
+pub const FOCUS_ROLES: &[&str] = &["tree", "view"];
+
+/// Which pane the focus is in, as a `when` clause spells it.
+///
+/// The client's own `PaneRole` by another name, and deliberately a second type
+/// rather than a dependency: `artm-config` must not know what the client draws,
+/// and the client must not be able to invent a role a config file cannot name.
+/// The two are converted at one call site.
+///
+/// **Not a [`Mode`].** A mode is something the user *enters*; the focus moves on
+/// its own with `h`, `l` and a mouse click, so a mode tied to it would have an
+/// indicator that lies. See this crate's SPEC.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Focus {
+    /// The sidebar: projects, their tabs, agents and shells.
+    Tree,
+    /// Whatever the sidebar's cursor is on.
+    View,
+}
+
+impl Focus {
+    pub fn parse(s: &str) -> Result<Self> {
+        Ok(match s {
+            "tree" => Self::Tree,
+            "view" => Self::View,
+            other => {
+                return Err(Error::Config(format!(
+                    "unknown focus {other:?} in a when clause; expected one of {}",
+                    FOCUS_ROLES.join(", ")
+                )));
+            }
+        })
+    }
+
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Tree => "tree",
+            Self::View => "view",
+        }
+    }
+}
+
+/// Where a binding is live.
+///
+/// A parsed [`BindSpec::when`](crate::schema::BindSpec::when), and the parsing
+/// is the point: the table is validated once, at load, so nothing downstream
+/// ever has to decide what an unrecognised key meant. A `When` with every field
+/// unset is live everywhere, which is every default but one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub struct When {
+    /// Live only while the focus is here. `None` is "anywhere".
+    pub focus: Option<Focus>,
+}
+
+impl When {
+    /// Live wherever the mode is.
+    pub const EVERYWHERE: Self = Self { focus: None };
+
+    /// Live only with the focus in one pane.
+    #[must_use]
+    pub const fn on(focus: Focus) -> Self {
+        Self { focus: Some(focus) }
+    }
+
+    /// Parse and **validate** a `when` table.
+    ///
+    /// Every key is checked against [`WHEN_KEYS`] and every value against the
+    /// type that key takes, so an unknown key and a misspelled role both fail
+    /// the load rather than producing a condition that never holds.
+    pub fn parse(table: &toml::Table) -> Result<Self> {
+        let mut out = Self::EVERYWHERE;
+        for (key, value) in table {
+            match key.as_str() {
+                "focus" => {
+                    let name = value.as_str().ok_or_else(|| {
+                        Error::Config(format!(
+                            "when.focus must be one of {}, not {}",
+                            FOCUS_ROLES.join(", "),
+                            value.type_str()
+                        ))
+                    })?;
+                    out.focus = Some(Focus::parse(name)?);
+                }
+                other => {
+                    return Err(Error::Config(format!(
+                        "unknown when key {other:?}; expected one of {}",
+                        WHEN_KEYS.join(", ")
+                    )));
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Whether this binding is live with the focus in `focus`.
+    #[must_use]
+    pub const fn holds(self, focus: Focus) -> bool {
+        match self.focus {
+            None => true,
+            Some(want) => {
+                matches!((want, focus), (Focus::Tree, Focus::Tree) | (Focus::View, Focus::View))
+            }
+        }
+    }
+
+    /// Whether this binding is live everywhere its mode is.
+    #[must_use]
+    pub const fn is_everywhere(self) -> bool {
+        self.focus.is_none()
+    }
+
+    /// The clause as a config file would write it, for `artm keys list` and
+    /// the which-key panel. `None` when there is no condition to show.
+    #[must_use]
+    pub fn describe(self) -> Option<String> {
+        self.focus.map(|f| format!("focus={}", f.name()))
+    }
+}
 
 /// Check an action name is in a known namespace.
 pub fn validate_action(action: &str) -> Result<()> {
@@ -403,7 +542,8 @@ pub fn validate_action(action: &str) -> Result<()> {
 pub struct Binding {
     pub action: String,
     pub args: toml::Table,
-    pub when: toml::Table,
+    /// Where this binding is live. Parsed and validated at load; see [`When`].
+    pub when: When,
     pub desc: Option<String>,
 }
 
@@ -520,7 +660,7 @@ impl Keymap {
         };
 
         if cfg.base != "replace" {
-            for (mode, keys, action) in DEFAULT_BINDINGS {
+            for (mode, keys, action, when) in DEFAULT_BINDINGS {
                 let chord = Chord::parse(keys, Some(&leader))?;
                 let m = Mode::parse(mode)?;
                 map.bindings.insert(
@@ -528,7 +668,7 @@ impl Keymap {
                     Binding {
                         action: (*action).to_owned(),
                         args: toml::Table::new(),
-                        when: toml::Table::new(),
+                        when: *when,
                         desc: None,
                     },
                 );
@@ -537,6 +677,11 @@ impl Keymap {
 
         for bind in &cfg.bind {
             validate_action(&bind.action)?;
+            // Validated here, beside the action, and for the same reason: a
+            // condition artm cannot evaluate is a binding that never fires,
+            // which is worse than one that fires on the wrong key because
+            // nothing on the screen says so.
+            let when = When::parse(&bind.when)?;
             let chord = Chord::parse(&bind.keys, Some(&leader))?;
             for mode_name in &bind.mode {
                 let mode = Mode::parse(mode_name)?;
@@ -545,7 +690,7 @@ impl Keymap {
                     Binding {
                         action: bind.action.clone(),
                         args: bind.args.clone(),
-                        when: bind.when.clone(),
+                        when,
                         desc: bind.desc.clone(),
                     },
                 );
@@ -572,9 +717,33 @@ impl Keymap {
         self.bindings.is_empty()
     }
 
+    /// The binding on `chord`, whatever its condition.
+    ///
+    /// The *keymap's* answer rather than the client's: what `artm keys list`
+    /// prints, what the ambiguity check walks, and what a test asserts a chord
+    /// is bound to. A client deciding whether a key fires right now wants
+    /// [`Self::live`], which is this filtered by where the focus is.
     #[must_use]
     pub fn get(&self, mode: Mode, chord: &Chord) -> Option<&Binding> {
         self.bindings.get(&(mode, chord.clone()))
+    }
+
+    /// The binding on `chord` **that is live with the focus in `focus`**.
+    ///
+    /// `when`'s consumer. A binding whose condition does not hold is `None`
+    /// here, which is the same answer as a chord bound to nothing — and that
+    /// is deliberate: the key must then be swallowed and reported as unbound,
+    /// not fall through to something else.
+    ///
+    /// **One binding per `(mode, chord)`, narrowed rather than overloaded.**
+    /// `when` says *where* a binding is live; it does not let two bindings
+    /// share one chord in one mode. The map is keyed by the mode and the
+    /// chord, so a conditional binding replaces the unconditional one rather
+    /// than sitting beside it, and a user's `keymap.toml` overriding a chord
+    /// still overrides all of it. See this crate's SPEC for what that costs.
+    #[must_use]
+    pub fn live(&self, mode: Mode, chord: &Chord, focus: Focus) -> Option<&Binding> {
+        self.get(mode, chord).filter(|b| b.when.holds(focus))
     }
 
     /// Whether `keys` could still grow into a binding, so the input layer knows
@@ -584,6 +753,25 @@ impl Keymap {
         self.bindings
             .keys()
             .any(|(m, c)| *m == mode && c.0.len() > keys.len() && c.0.starts_with(keys))
+    }
+
+    /// [`Self::is_partial`], counting only bindings live in `focus`.
+    ///
+    /// A chord held open for a binding that cannot fire where the focus is
+    /// would be a key that does nothing and then eats the next one.
+    #[must_use]
+    pub fn is_partial_live(&self, mode: Mode, keys: &[Key], focus: Focus) -> bool {
+        self.bindings.iter().any(|((m, c), b)| {
+            *m == mode && c.0.len() > keys.len() && c.0.starts_with(keys) && b.when.holds(focus)
+        })
+    }
+
+    /// Every binding live in `focus`, in the keymap's own order.
+    ///
+    /// What the which-key panel draws from, so the panel and the keyboard
+    /// cannot disagree about which keys are live where the user is looking.
+    pub fn iter_live(&self, focus: Focus) -> impl Iterator<Item = (Mode, &Chord, &Binding)> + '_ {
+        self.iter().filter(move |(_, _, b)| b.when.holds(focus))
     }
 
     pub fn iter(&self) -> impl Iterator<Item = (Mode, &Chord, &Binding)> + '_ {
@@ -690,24 +878,29 @@ pub fn mode_destination(action: &str) -> Option<Mode> {
     Mode::parse(&action.strip_prefix("mode.")?.replace('_', "-")).ok()
 }
 
-/// The default keymap: `(mode, keys, action)`.
+/// The default keymap: `(mode, keys, action, when)`.
 ///
 /// Deliberately `<C-w>`-flavoured so vim knowledge transfers, with the agentic
 /// bindings under `<leader>` where they are discoverable via which-key.
-pub const DEFAULT_BINDINGS: &[(&str, &str, &str)] = &[
+///
+/// The fourth element is [`When`], which is [`When::EVERYWHERE`] for all but
+/// one of these: `d` is live only with the sidebar focused. It is a column
+/// rather than a second table because a default whose condition lived
+/// somewhere else would be a default `artm keys list` could not print.
+pub const DEFAULT_BINDINGS: &[(&str, &str, &str, When)] = &[
     // --- modes ---
-    ("normal", "i", "mode.insert"),
-    ("normal", "a", "mode.insert"),
-    ("normal", "<CR>", "mode.insert"),
-    ("normal", "<Esc>", "mode.insert"),
-    ("normal", "[", "mode.copy"),
-    ("normal", ":", "mode.command"),
-    ("normal", "r", "mode.pane_resize"),
-    ("copy", "q", "mode.insert"),
-    ("copy", "<Esc>", "mode.insert"),
-    ("copy", "v", "mode.visual"),
-    ("copy", "V", "mode.visual_line"),
-    ("copy", "<C-v>", "mode.visual_block"),
+    ("normal", "i", "mode.insert", When::EVERYWHERE),
+    ("normal", "a", "mode.insert", When::EVERYWHERE),
+    ("normal", "<CR>", "mode.insert", When::EVERYWHERE),
+    ("normal", "<Esc>", "mode.insert", When::EVERYWHERE),
+    ("normal", "[", "mode.copy", When::EVERYWHERE),
+    ("normal", ":", "mode.command", When::EVERYWHERE),
+    ("normal", "r", "mode.pane_resize", When::EVERYWHERE),
+    ("copy", "q", "mode.insert", When::EVERYWHERE),
+    ("copy", "<Esc>", "mode.insert", When::EVERYWHERE),
+    ("copy", "v", "mode.visual", When::EVERYWHERE),
+    ("copy", "V", "mode.visual_line", When::EVERYWHERE),
+    ("copy", "<C-v>", "mode.visual_block", When::EVERYWHERE),
     // Every mode a binding above can enter needs a binding that leaves it.
     // Copy mode had one from the start and the other five did not, which made
     // `:` and `r` one-way doors: a mode with no bindings swallows every key
@@ -716,81 +909,109 @@ pub const DEFAULT_BINDINGS: &[(&str, &str, &str)] = &[
     // insert — and `q` leaves outright, which is what copy mode already meant
     // by it. `is_escapable` is the test that keeps this true for modes nobody
     // has invented yet.
-    ("command", "<Esc>", "mode.insert"),
-    ("pane-resize", "<Esc>", "mode.insert"),
-    ("pane-resize", "q", "mode.insert"),
-    ("pane-resize", "<CR>", "mode.insert"),
-    ("visual", "<Esc>", "mode.copy"),
-    ("visual", "q", "mode.insert"),
-    ("visual-line", "<Esc>", "mode.copy"),
-    ("visual-line", "q", "mode.insert"),
-    ("visual-block", "<Esc>", "mode.copy"),
-    ("visual-block", "q", "mode.insert"),
+    ("command", "<Esc>", "mode.insert", When::EVERYWHERE),
+    ("pane-resize", "<Esc>", "mode.insert", When::EVERYWHERE),
+    ("pane-resize", "q", "mode.insert", When::EVERYWHERE),
+    ("pane-resize", "<CR>", "mode.insert", When::EVERYWHERE),
+    ("visual", "<Esc>", "mode.copy", When::EVERYWHERE),
+    ("visual", "q", "mode.insert", When::EVERYWHERE),
+    ("visual-line", "<Esc>", "mode.copy", When::EVERYWHERE),
+    ("visual-line", "q", "mode.insert", When::EVERYWHERE),
+    ("visual-block", "<Esc>", "mode.copy", When::EVERYWHERE),
+    ("visual-block", "q", "mode.insert", When::EVERYWHERE),
     // --- pane focus and layout ---
-    ("normal", "h", "pane.focus_left"),
-    ("normal", "j", "pane.focus_down"),
-    ("normal", "k", "pane.focus_up"),
-    ("normal", "l", "pane.focus_right"),
-    ("normal", "H", "pane.swap_left"),
-    ("normal", "J", "pane.swap_down"),
-    ("normal", "K", "pane.swap_up"),
-    ("normal", "L", "pane.swap_right"),
-    ("normal", "<C-w> h", "pane.focus_left"),
-    ("normal", "<C-w> j", "pane.focus_down"),
-    ("normal", "<C-w> k", "pane.focus_up"),
-    ("normal", "<C-w> l", "pane.focus_right"),
-    ("normal", "w", "pane.next"),
-    ("normal", "W", "pane.prev"),
-    ("normal", "s", "pane.split_rows"),
-    ("normal", "v", "pane.split_cols"),
-    ("normal", "S", "pane.split_rows_agent"),
-    ("normal", "V", "pane.split_cols_agent"),
-    ("normal", "z", "pane.zoom_toggle"),
-    ("normal", "x", "pane.close"),
-    ("normal", "o", "pane.close_others"),
-    ("normal", "=", "pane.equalize"),
-    ("normal", "<C-w> >", "pane.resize_right"),
-    ("normal", "<C-w> <lt>", "pane.resize_left"),
-    ("normal", "<C-w> +", "pane.resize_up"),
-    ("normal", "<C-w> -", "pane.resize_down"),
+    ("normal", "h", "pane.focus_left", When::EVERYWHERE),
+    ("normal", "j", "pane.focus_down", When::EVERYWHERE),
+    ("normal", "k", "pane.focus_up", When::EVERYWHERE),
+    ("normal", "l", "pane.focus_right", When::EVERYWHERE),
+    ("normal", "H", "pane.swap_left", When::EVERYWHERE),
+    ("normal", "J", "pane.swap_down", When::EVERYWHERE),
+    ("normal", "K", "pane.swap_up", When::EVERYWHERE),
+    ("normal", "L", "pane.swap_right", When::EVERYWHERE),
+    ("normal", "<C-w> h", "pane.focus_left", When::EVERYWHERE),
+    ("normal", "<C-w> j", "pane.focus_down", When::EVERYWHERE),
+    ("normal", "<C-w> k", "pane.focus_up", When::EVERYWHERE),
+    ("normal", "<C-w> l", "pane.focus_right", When::EVERYWHERE),
+    ("normal", "w", "pane.next", When::EVERYWHERE),
+    ("normal", "W", "pane.prev", When::EVERYWHERE),
+    ("normal", "s", "pane.split_rows", When::EVERYWHERE),
+    ("normal", "v", "pane.split_cols", When::EVERYWHERE),
+    ("normal", "S", "pane.split_rows_agent", When::EVERYWHERE),
+    ("normal", "V", "pane.split_cols_agent", When::EVERYWHERE),
+    ("normal", "z", "pane.zoom_toggle", When::EVERYWHERE),
+    ("normal", "x", "pane.close", When::EVERYWHERE),
+    ("normal", "o", "pane.close_others", When::EVERYWHERE),
+    ("normal", "=", "pane.equalize", When::EVERYWHERE),
+    ("normal", "<C-w> >", "pane.resize_right", When::EVERYWHERE),
+    ("normal", "<C-w> <lt>", "pane.resize_left", When::EVERYWHERE),
+    ("normal", "<C-w> +", "pane.resize_up", When::EVERYWHERE),
+    ("normal", "<C-w> -", "pane.resize_down", When::EVERYWHERE),
     // --- tabs and sessions ---
-    ("normal", "t", "tab.new"),
-    ("normal", "g t", "tab.next"),
-    ("normal", "g T", "tab.prev"),
-    ("normal", "d", "client.detach"),
-    ("normal", "Q", "session.kill"),
+    ("normal", "t", "tab.new", When::EVERYWHERE),
+    ("normal", "g t", "tab.next", When::EVERYWHERE),
+    ("normal", "g T", "tab.prev", When::EVERYWHERE),
+    // **Detaching takes two keys, and neither of them is `d`.**
+    //
+    // `d` used to be `client.detach`: one keystroke, no confirmation, and it
+    // ended the session the user was looking at — one letter from
+    // `<leader> d`, which opens the dashboard. Two keys a letter apart, one of
+    // them destructive, is a trap whichever way round you learn them.
+    //
+    // `<C-d> <C-d>` is the closing sequence now, and the doubling is what makes
+    // it deliberate: a chord waits for the user rather than for a clock, so a
+    // single `<C-d>` in normal mode is reported as pending and the next key
+    // that cannot continue it leaves the chord bound to nothing. `<C-d>` being
+    // in `keymap.passthrough.always` costs nothing here — that list is
+    // consulted **only in insert mode** (`InputRouter::key`, and
+    // `Keymap::check` reports a `PassthroughConflict` only for insert), so a
+    // shell still gets its EOF and a chord in normal mode is unaffected. Copy
+    // mode's `<C-d>` is a half page and stays: a different mode is a different
+    // keyboard.
+    //
+    // This replaces the *detach*, and only that. `Q` still kills the session
+    // and `artm kill-server` still ends the daemon; those are the other two
+    // endings and neither moved.
+    ("normal", "<C-d> <C-d>", "client.detach", When::EVERYWHERE),
+    ("normal", "Q", "session.kill", When::EVERYWHERE),
+    // `d` in the **sidebar**: close the element the cursor is on, whatever kind
+    // it is — a project, a tab, an agent or a shell. The letter was free the
+    // moment detach stopped using it, and this is `when`'s first consumer: the
+    // one default in this table with a condition on it. In the view the chord
+    // resolves to nothing and is swallowed, which is what every unbound key
+    // outside insert mode does.
+    ("normal", "d", "tree.close", When::on(Focus::Tree)),
     // The tree is the picker, so the three keys that used to promise one
     // focus it; `<CR>` is what commits to the project the cursor is in, which
     // is the one gesture that costs something — attaching re-sends a size, and
     // the daemon applies it to the whole session.
-    ("normal", "<CR>", "session.attach_selected"),
-    ("normal", "<leader> s", "session.picker"),
-    ("normal", "<leader> S", "session.new"),
-    ("normal", "<leader> w", "workspace.picker"),
+    ("normal", "<CR>", "session.attach_selected", When::EVERYWHERE),
+    ("normal", "<leader> s", "session.picker", When::EVERYWHERE),
+    ("normal", "<leader> S", "session.new", When::EVERYWHERE),
+    ("normal", "<leader> w", "workspace.picker", When::EVERYWHERE),
     // --- copy mode motions ---
-    ("copy", "h", "copy.left"),
-    ("copy", "j", "copy.down"),
-    ("copy", "k", "copy.up"),
-    ("copy", "l", "copy.right"),
-    ("copy", "w", "copy.word_forward"),
-    ("copy", "b", "copy.word_back"),
-    ("copy", "e", "copy.word_end"),
-    ("copy", "0", "copy.line_start"),
-    ("copy", "^", "copy.line_first_nonblank"),
-    ("copy", "$", "copy.line_end"),
-    ("copy", "g g", "copy.top"),
-    ("copy", "G", "copy.bottom"),
-    ("copy", "<C-u>", "copy.half_page_up"),
-    ("copy", "<C-d>", "copy.half_page_down"),
-    ("copy", "/", "search.forward"),
-    ("copy", "?", "search.backward"),
-    ("copy", "n", "search.next"),
-    ("copy", "N", "search.prev"),
-    ("copy", "y", "copy.yank"),
-    ("copy", "Y", "copy.yank_line"),
-    ("copy", "g p", "copy.prev_prompt"),
-    ("copy", "g n", "copy.next_prompt"),
-    ("copy", "g o", "copy.open_under_cursor"),
+    ("copy", "h", "copy.left", When::EVERYWHERE),
+    ("copy", "j", "copy.down", When::EVERYWHERE),
+    ("copy", "k", "copy.up", When::EVERYWHERE),
+    ("copy", "l", "copy.right", When::EVERYWHERE),
+    ("copy", "w", "copy.word_forward", When::EVERYWHERE),
+    ("copy", "b", "copy.word_back", When::EVERYWHERE),
+    ("copy", "e", "copy.word_end", When::EVERYWHERE),
+    ("copy", "0", "copy.line_start", When::EVERYWHERE),
+    ("copy", "^", "copy.line_first_nonblank", When::EVERYWHERE),
+    ("copy", "$", "copy.line_end", When::EVERYWHERE),
+    ("copy", "g g", "copy.top", When::EVERYWHERE),
+    ("copy", "G", "copy.bottom", When::EVERYWHERE),
+    ("copy", "<C-u>", "copy.half_page_up", When::EVERYWHERE),
+    ("copy", "<C-d>", "copy.half_page_down", When::EVERYWHERE),
+    ("copy", "/", "search.forward", When::EVERYWHERE),
+    ("copy", "?", "search.backward", When::EVERYWHERE),
+    ("copy", "n", "search.next", When::EVERYWHERE),
+    ("copy", "N", "search.prev", When::EVERYWHERE),
+    ("copy", "y", "copy.yank", When::EVERYWHERE),
+    ("copy", "Y", "copy.yank_line", When::EVERYWHERE),
+    ("copy", "g p", "copy.prev_prompt", When::EVERYWHERE),
+    ("copy", "g n", "copy.next_prompt", When::EVERYWHERE),
+    ("copy", "g o", "copy.open_under_cursor", When::EVERYWHERE),
     // --- the visual modes, which are copy mode with a selection ---
     //
     // The same motions again, in each of the three. They were *missing* rather
@@ -804,87 +1025,87 @@ pub const DEFAULT_BINDINGS: &[(&str, &str, &str)] = &[
     // and this file is the one place that answer comes from. The cost is three
     // copies of one list, which `motions_are_bound_in_every_mode_that_selects`
     // holds in step.
-    ("visual", "h", "copy.left"),
-    ("visual", "j", "copy.down"),
-    ("visual", "k", "copy.up"),
-    ("visual", "l", "copy.right"),
-    ("visual", "w", "copy.word_forward"),
-    ("visual", "b", "copy.word_back"),
-    ("visual", "e", "copy.word_end"),
-    ("visual", "0", "copy.line_start"),
-    ("visual", "^", "copy.line_first_nonblank"),
-    ("visual", "$", "copy.line_end"),
-    ("visual", "g g", "copy.top"),
-    ("visual", "G", "copy.bottom"),
-    ("visual", "<C-u>", "copy.half_page_up"),
-    ("visual", "<C-d>", "copy.half_page_down"),
-    ("visual", "y", "copy.yank"),
-    ("visual", "/", "search.forward"),
-    ("visual", "?", "search.backward"),
-    ("visual", "n", "search.next"),
-    ("visual", "N", "search.prev"),
-    ("visual-line", "h", "copy.left"),
-    ("visual-line", "j", "copy.down"),
-    ("visual-line", "k", "copy.up"),
-    ("visual-line", "l", "copy.right"),
-    ("visual-line", "w", "copy.word_forward"),
-    ("visual-line", "b", "copy.word_back"),
-    ("visual-line", "e", "copy.word_end"),
-    ("visual-line", "0", "copy.line_start"),
-    ("visual-line", "^", "copy.line_first_nonblank"),
-    ("visual-line", "$", "copy.line_end"),
-    ("visual-line", "g g", "copy.top"),
-    ("visual-line", "G", "copy.bottom"),
-    ("visual-line", "<C-u>", "copy.half_page_up"),
-    ("visual-line", "<C-d>", "copy.half_page_down"),
-    ("visual-line", "y", "copy.yank"),
-    ("visual-line", "/", "search.forward"),
-    ("visual-line", "?", "search.backward"),
-    ("visual-line", "n", "search.next"),
-    ("visual-line", "N", "search.prev"),
-    ("visual-block", "h", "copy.left"),
-    ("visual-block", "j", "copy.down"),
-    ("visual-block", "k", "copy.up"),
-    ("visual-block", "l", "copy.right"),
-    ("visual-block", "w", "copy.word_forward"),
-    ("visual-block", "b", "copy.word_back"),
-    ("visual-block", "e", "copy.word_end"),
-    ("visual-block", "0", "copy.line_start"),
-    ("visual-block", "^", "copy.line_first_nonblank"),
-    ("visual-block", "$", "copy.line_end"),
-    ("visual-block", "g g", "copy.top"),
-    ("visual-block", "G", "copy.bottom"),
-    ("visual-block", "<C-u>", "copy.half_page_up"),
-    ("visual-block", "<C-d>", "copy.half_page_down"),
-    ("visual-block", "y", "copy.yank"),
-    ("visual-block", "/", "search.forward"),
-    ("visual-block", "?", "search.backward"),
-    ("visual-block", "n", "search.next"),
-    ("visual-block", "N", "search.prev"),
+    ("visual", "h", "copy.left", When::EVERYWHERE),
+    ("visual", "j", "copy.down", When::EVERYWHERE),
+    ("visual", "k", "copy.up", When::EVERYWHERE),
+    ("visual", "l", "copy.right", When::EVERYWHERE),
+    ("visual", "w", "copy.word_forward", When::EVERYWHERE),
+    ("visual", "b", "copy.word_back", When::EVERYWHERE),
+    ("visual", "e", "copy.word_end", When::EVERYWHERE),
+    ("visual", "0", "copy.line_start", When::EVERYWHERE),
+    ("visual", "^", "copy.line_first_nonblank", When::EVERYWHERE),
+    ("visual", "$", "copy.line_end", When::EVERYWHERE),
+    ("visual", "g g", "copy.top", When::EVERYWHERE),
+    ("visual", "G", "copy.bottom", When::EVERYWHERE),
+    ("visual", "<C-u>", "copy.half_page_up", When::EVERYWHERE),
+    ("visual", "<C-d>", "copy.half_page_down", When::EVERYWHERE),
+    ("visual", "y", "copy.yank", When::EVERYWHERE),
+    ("visual", "/", "search.forward", When::EVERYWHERE),
+    ("visual", "?", "search.backward", When::EVERYWHERE),
+    ("visual", "n", "search.next", When::EVERYWHERE),
+    ("visual", "N", "search.prev", When::EVERYWHERE),
+    ("visual-line", "h", "copy.left", When::EVERYWHERE),
+    ("visual-line", "j", "copy.down", When::EVERYWHERE),
+    ("visual-line", "k", "copy.up", When::EVERYWHERE),
+    ("visual-line", "l", "copy.right", When::EVERYWHERE),
+    ("visual-line", "w", "copy.word_forward", When::EVERYWHERE),
+    ("visual-line", "b", "copy.word_back", When::EVERYWHERE),
+    ("visual-line", "e", "copy.word_end", When::EVERYWHERE),
+    ("visual-line", "0", "copy.line_start", When::EVERYWHERE),
+    ("visual-line", "^", "copy.line_first_nonblank", When::EVERYWHERE),
+    ("visual-line", "$", "copy.line_end", When::EVERYWHERE),
+    ("visual-line", "g g", "copy.top", When::EVERYWHERE),
+    ("visual-line", "G", "copy.bottom", When::EVERYWHERE),
+    ("visual-line", "<C-u>", "copy.half_page_up", When::EVERYWHERE),
+    ("visual-line", "<C-d>", "copy.half_page_down", When::EVERYWHERE),
+    ("visual-line", "y", "copy.yank", When::EVERYWHERE),
+    ("visual-line", "/", "search.forward", When::EVERYWHERE),
+    ("visual-line", "?", "search.backward", When::EVERYWHERE),
+    ("visual-line", "n", "search.next", When::EVERYWHERE),
+    ("visual-line", "N", "search.prev", When::EVERYWHERE),
+    ("visual-block", "h", "copy.left", When::EVERYWHERE),
+    ("visual-block", "j", "copy.down", When::EVERYWHERE),
+    ("visual-block", "k", "copy.up", When::EVERYWHERE),
+    ("visual-block", "l", "copy.right", When::EVERYWHERE),
+    ("visual-block", "w", "copy.word_forward", When::EVERYWHERE),
+    ("visual-block", "b", "copy.word_back", When::EVERYWHERE),
+    ("visual-block", "e", "copy.word_end", When::EVERYWHERE),
+    ("visual-block", "0", "copy.line_start", When::EVERYWHERE),
+    ("visual-block", "^", "copy.line_first_nonblank", When::EVERYWHERE),
+    ("visual-block", "$", "copy.line_end", When::EVERYWHERE),
+    ("visual-block", "g g", "copy.top", When::EVERYWHERE),
+    ("visual-block", "G", "copy.bottom", When::EVERYWHERE),
+    ("visual-block", "<C-u>", "copy.half_page_up", When::EVERYWHERE),
+    ("visual-block", "<C-d>", "copy.half_page_down", When::EVERYWHERE),
+    ("visual-block", "y", "copy.yank", When::EVERYWHERE),
+    ("visual-block", "/", "search.forward", When::EVERYWHERE),
+    ("visual-block", "?", "search.backward", When::EVERYWHERE),
+    ("visual-block", "n", "search.next", When::EVERYWHERE),
+    ("visual-block", "N", "search.prev", When::EVERYWHERE),
     // --- the agentic bindings, which are the point of the product ---
-    ("normal", "<leader> a", "agent.picker"),
-    ("normal", "<leader> d", "view.dashboard"),
-    ("normal", "<leader> n", "agent.focus_next_awaiting"),
-    ("normal", "<leader> N", "agent.focus_prev_awaiting"),
-    ("normal", "] a", "agent.next_pane"),
-    ("normal", "[ a", "agent.prev_pane"),
-    ("normal", "] w", "agent.next_changed"),
-    ("normal", "[ w", "agent.prev_changed"),
-    ("normal", "<leader> g", "agent.spawn"),
-    ("normal", "<leader> G", "agent.spawn_in_new_worktree"),
-    ("normal", "<leader> r", "run.restart"),
-    ("normal", "<leader> i", "run.interrupt"),
-    ("normal", "<leader> K", "run.kill"),
-    ("normal", "<leader> l", "run.set_label"),
-    ("normal", "<leader> p", "run.send_prompt"),
-    ("normal", "<leader> b", "agent.broadcast"),
-    ("normal", "<leader> t", "view.transcript"),
-    ("normal", "<leader> e", "view.event_log"),
-    ("normal", "<leader> f", "worktree.picker"),
-    ("normal", "<leader> F", "worktree.new_session"),
-    ("normal", "<leader> c", "run.cancel"),
-    ("normal", "<leader> ?", "view.which_key"),
-    ("normal", "<leader> :", "mode.command"),
+    ("normal", "<leader> a", "agent.picker", When::EVERYWHERE),
+    ("normal", "<leader> d", "view.dashboard", When::EVERYWHERE),
+    ("normal", "<leader> n", "agent.focus_next_awaiting", When::EVERYWHERE),
+    ("normal", "<leader> N", "agent.focus_prev_awaiting", When::EVERYWHERE),
+    ("normal", "] a", "agent.next_pane", When::EVERYWHERE),
+    ("normal", "[ a", "agent.prev_pane", When::EVERYWHERE),
+    ("normal", "] w", "agent.next_changed", When::EVERYWHERE),
+    ("normal", "[ w", "agent.prev_changed", When::EVERYWHERE),
+    ("normal", "<leader> g", "agent.spawn", When::EVERYWHERE),
+    ("normal", "<leader> G", "agent.spawn_in_new_worktree", When::EVERYWHERE),
+    ("normal", "<leader> r", "run.restart", When::EVERYWHERE),
+    ("normal", "<leader> i", "run.interrupt", When::EVERYWHERE),
+    ("normal", "<leader> K", "run.kill", When::EVERYWHERE),
+    ("normal", "<leader> l", "run.set_label", When::EVERYWHERE),
+    ("normal", "<leader> p", "run.send_prompt", When::EVERYWHERE),
+    ("normal", "<leader> b", "agent.broadcast", When::EVERYWHERE),
+    ("normal", "<leader> t", "view.transcript", When::EVERYWHERE),
+    ("normal", "<leader> e", "view.event_log", When::EVERYWHERE),
+    ("normal", "<leader> f", "worktree.picker", When::EVERYWHERE),
+    ("normal", "<leader> F", "worktree.new_session", When::EVERYWHERE),
+    ("normal", "<leader> c", "run.cancel", When::EVERYWHERE),
+    ("normal", "<leader> ?", "view.which_key", When::EVERYWHERE),
+    ("normal", "<leader> :", "mode.command", When::EVERYWHERE),
 ];
 
 #[cfg(test)]
@@ -1142,6 +1363,200 @@ mod tests {
         assert!(map.is_partial(Mode::Normal, &[Key::char('[')]), "input must wait for more");
     }
 
+    // ------------------------------------------------------- the when clause
+
+    /// An unevaluated condition is worse than no condition: a binding artm
+    /// cannot place is one that silently never fires, which is
+    /// indistinguishable from one nobody presses. If this regresses, a typo in
+    /// a `when` clause becomes a key that does nothing for ever, with nothing
+    /// on screen to say so.
+    #[test]
+    fn an_unknown_when_key_fails_the_load_the_way_an_unknown_action_does() {
+        let mut cfg = KeymapConfig::default();
+        let mut when = toml::Table::new();
+        when.insert("pane_kind".to_owned(), toml::Value::String("run".to_owned()));
+        cfg.bind.push(BindSpec {
+            mode: vec!["normal".to_owned()],
+            keys: "g x".to_owned(),
+            action: "run.interrupt".to_owned(),
+            when,
+            ..BindSpec::default()
+        });
+        let err = Keymap::resolve(&cfg).expect_err("an unknown when key must not load");
+        let text = err.to_string();
+        assert!(text.contains("pane_kind"), "the refusal must name the key: {text}");
+        assert!(text.contains("focus"), "and what was expected instead: {text}");
+    }
+
+    /// `focus` takes the pane roles the client draws and nothing else. A role
+    /// nobody draws is the same failure as an unknown key, one level down.
+    #[test]
+    fn a_focus_no_pane_role_names_fails_the_load() {
+        let mut cfg = KeymapConfig::default();
+        let mut when = toml::Table::new();
+        when.insert("focus".to_owned(), toml::Value::String("sidebar".to_owned()));
+        cfg.bind.push(BindSpec {
+            mode: vec!["normal".to_owned()],
+            keys: "g x".to_owned(),
+            action: "run.interrupt".to_owned(),
+            when,
+            ..BindSpec::default()
+        });
+        let err = Keymap::resolve(&cfg).expect_err("an unknown focus must not load");
+        assert!(err.to_string().contains("sidebar"), "{err}");
+
+        // And a value of the wrong *type*, which is the other way a hand-written
+        // clause goes wrong.
+        let mut cfg = KeymapConfig::default();
+        let mut when = toml::Table::new();
+        when.insert("focus".to_owned(), toml::Value::Integer(1));
+        cfg.bind.push(BindSpec {
+            mode: vec!["normal".to_owned()],
+            keys: "g x".to_owned(),
+            action: "run.interrupt".to_owned(),
+            when,
+            ..BindSpec::default()
+        });
+        assert!(Keymap::resolve(&cfg).is_err(), "when.focus is a string or it is a mistake");
+    }
+
+    /// The closed list and the documentation must say the same thing. If this
+    /// fails somebody added a `when` key without writing down what it means,
+    /// which is how a config option becomes folklore.
+    #[test]
+    fn when_keys_are_the_ones_the_documentation_names() {
+        assert_eq!(WHEN_KEYS, &["focus"], "artm-config/SPEC.md names exactly these");
+        assert_eq!(FOCUS_ROLES, &["tree", "view"], "and exactly these roles");
+        for role in FOCUS_ROLES {
+            assert_eq!(Focus::parse(role).unwrap().name(), *role, "{role} must round-trip");
+        }
+    }
+
+    /// `when = { focus = "tree" }` makes a binding live in the sidebar and
+    /// inert in the view. This is the clause's whole purpose; if it regresses,
+    /// either `d` kills something from the view or it stops working in the
+    /// sidebar.
+    #[test]
+    fn a_focus_scoped_binding_is_live_in_that_pane_and_inert_in_the_other() {
+        let map = Keymap::resolve(&KeymapConfig::default()).unwrap();
+        let d = Chord::parse("d", Some(&map.leader)).unwrap();
+        assert_eq!(
+            map.get(Mode::Normal, &d).map(|b| b.action.as_str()),
+            Some("tree.close"),
+            "the keymap holds it whatever the focus is: `artm keys list` must print it"
+        );
+        assert_eq!(
+            map.live(Mode::Normal, &d, Focus::Tree).map(|b| b.action.as_str()),
+            Some("tree.close"),
+            "live with the sidebar focused"
+        );
+        assert!(
+            map.live(Mode::Normal, &d, Focus::View).is_none(),
+            "and not live in the view, where `d` must mean nothing at all"
+        );
+        assert_eq!(
+            map.get(Mode::Normal, &d).unwrap().when.describe().as_deref(),
+            Some("focus=tree"),
+            "and it says where it is live"
+        );
+    }
+
+    /// A binding with no `when` is live everywhere, which is every default but
+    /// one. If this regresses the clause has stopped meaning "narrow" and
+    /// started meaning "require".
+    #[test]
+    fn a_binding_with_no_when_clause_is_live_in_every_pane() {
+        let map = Keymap::resolve(&KeymapConfig::default()).unwrap();
+        let q = Chord::parse("Q", Some(&map.leader)).unwrap();
+        for focus in [Focus::Tree, Focus::View] {
+            assert_eq!(
+                map.live(Mode::Normal, &q, focus).map(|b| b.action.as_str()),
+                Some("session.kill"),
+                "{focus:?}"
+            );
+        }
+        assert!(
+            map.iter().filter(|(_, _, b)| !b.when.is_everywhere()).count() == 1,
+            "exactly one default carries a condition; adding another is a decision, not a tweak"
+        );
+    }
+
+    // ------------------------------------------------------ the two endings
+
+    /// `d` detached in one keystroke, with no confirmation, a letter away from
+    /// `<leader> d`'s dashboard. If this regresses the trap is back.
+    #[test]
+    fn plain_d_in_normal_mode_no_longer_detaches() {
+        let map = Keymap::resolve(&KeymapConfig::default()).unwrap();
+        let d = Chord::parse("d", Some(&map.leader)).unwrap();
+        assert_ne!(
+            map.get(Mode::Normal, &d).map(|b| b.action.as_str()),
+            Some("client.detach"),
+            "`d` must not be the detach"
+        );
+        assert!(
+            !DEFAULT_BINDINGS.iter().any(|(mode, keys, action, _)| *mode == "normal"
+                && *keys == "d"
+                && *action == "client.detach"),
+            "and the table must not carry it either"
+        );
+    }
+
+    /// The closing sequence, and the three things it is not. `Q` still kills
+    /// the session and `artm kill-server` still ends the daemon; this replaced
+    /// the *detach* and nothing else.
+    #[test]
+    fn the_closing_sequence_is_c_d_twice_and_the_other_endings_are_unchanged() {
+        let map = Keymap::resolve(&KeymapConfig::default()).unwrap();
+        let pair = Chord::parse("<C-d> <C-d>", Some(&map.leader)).unwrap();
+        assert_eq!(map.get(Mode::Normal, &pair).map(|b| b.action.as_str()), Some("client.detach"));
+        let single = Chord::parse("<C-d>", Some(&map.leader)).unwrap();
+        assert!(
+            map.get(Mode::Normal, &single).is_none(),
+            "one <C-d> must do nothing; the doubling is what makes it deliberate"
+        );
+        assert!(
+            map.is_partial(Mode::Normal, &[Key::ctrl('d')]),
+            "and the first one must open a chord rather than be swallowed"
+        );
+        let q = Chord::parse("Q", Some(&map.leader)).unwrap();
+        assert_eq!(map.get(Mode::Normal, &q).map(|b| b.action.as_str()), Some("session.kill"));
+    }
+
+    /// `<C-d>` is in `keymap.passthrough.always`, and that list is **insert
+    /// mode's**: a chord in normal mode is unaffected, and `Keymap::check`
+    /// reports a `PassthroughConflict` only for insert. If this regresses,
+    /// either the detach chord is reported as a conflict it is not, or a shell
+    /// stops getting its EOF.
+    #[test]
+    fn the_detach_chord_is_not_a_passthrough_conflict_because_that_list_is_insert_modes() {
+        let cfg = KeymapConfig::default();
+        assert!(
+            cfg.passthrough.always.iter().any(|k| k == "<C-d>"),
+            "this test is about <C-d> being in that list: {:?}",
+            cfg.passthrough.always
+        );
+        let map = Keymap::resolve(&cfg).unwrap();
+        assert!(
+            map.passthrough.contains(&Key::ctrl('d')),
+            "the resolved keymap must still pass <C-d> to the pane in insert mode"
+        );
+        let conflicts: Vec<_> = map
+            .check(&BTreeMap::new())
+            .into_iter()
+            .filter(|p| matches!(p, KeyProblem::PassthroughConflict { .. }))
+            .collect();
+        assert!(conflicts.is_empty(), "{conflicts:?}");
+
+        // Copy mode's own `<C-d>` is a half page, in a different mode, and
+        // stays: a different mode is a different keyboard.
+        let single = Chord::parse("<C-d>", Some(&map.leader)).unwrap();
+        assert_eq!(
+            map.get(Mode::Copy, &single).map(|b| b.action.as_str()),
+            Some("copy.half_page_down")
+        );
+    }
+
     /// The whole reason `Esc` is not the mode switch.
     #[test]
     fn insert_mode_has_no_default_bindings_at_all() {
@@ -1197,7 +1612,7 @@ mod tests {
 
     #[test]
     fn every_default_action_is_in_a_known_namespace() {
-        for (_, keys, action) in DEFAULT_BINDINGS {
+        for (_, keys, action, _) in DEFAULT_BINDINGS {
             validate_action(action)
                 .unwrap_or_else(|e| panic!("default binding {keys:?} -> {action:?}: {e}"));
         }

@@ -259,6 +259,108 @@ impl Prompt {
     }
 }
 
+/// What a keystroke did to a confirmation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Answer {
+    /// Still up: the key was not one of the two answers.
+    Open,
+    /// `y`: do it.
+    Yes,
+    /// Anything that means no — `n`, `<Esc>`, `<C-c>`, and `<CR>`, which is
+    /// the default.
+    No,
+}
+
+/// A yes-or-no question, whose default is no.
+///
+/// **Its own overlay rather than an [`Intent`](crate::attach::Intent) on
+/// [`Prompt`].** A prompt is a *line editor*: it has a buffer, a cursor, a
+/// readline keymap and an `Accepted(String)` that callers read as text. A
+/// confirmation has two answers and no text at all, and riding it on the prompt
+/// would mean a user could type `maybe` and press `<CR>`, and that the handler
+/// would have to decide what an empty accepted line meant — which for
+/// `Intent::NewSession` already means "let the daemon name it". The cost of a
+/// second type is one `key` function and one `panel`; both are short, and the
+/// box they draw is [`Panel::boxed`]'s, so there is no second set of
+/// off-by-ones.
+///
+/// Three rules, and each of them is the kind of thing a confirmation gets wrong:
+///
+/// - **The question names what will be closed and what is in it.** "kill
+///   project artm — 2 agents, 1 shell?" and not "are you sure?". A
+///   confirmation that does not say what it is about is one the user answers
+///   from memory of what they pressed.
+/// - **The default is no.** `<CR>` — the key a user hits to get a box off the
+///   screen — answers no, and so do `<Esc>`, `<C-c>` and `n`. Only `y` is yes.
+/// - **Nothing is sent until the answer is yes.** The caller holds what it
+///   would do and asks first; see `Attachment::confirm`.
+///
+/// `<Esc>` is answered here rather than through the keymap, for the same reason
+/// [`Prompt`] answers it here: no `keymap.toml` can take the way out away. See
+/// this module's doc.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Confirm {
+    question: String,
+    hint: String,
+}
+
+impl Confirm {
+    /// A question, which must name what it is about.
+    #[must_use]
+    pub fn new(question: impl Into<String>) -> Self {
+        Self {
+            question: question.into(),
+            // `y` first because it is the only key that does anything, and the
+            // two that do not are named together because they are one answer.
+            hint: "y confirms · <CR>/<Esc> cancels".to_owned(),
+        }
+    }
+
+    #[must_use]
+    pub fn question(&self) -> &str {
+        &self.question
+    }
+
+    /// One keystroke.
+    ///
+    /// Every key that is not an answer leaves the question up, which is the
+    /// same stance [`Prompt::key`] takes: the box is on the screen and a key
+    /// that fell through would reach the pane behind it.
+    pub fn key(&self, key: Key) -> Answer {
+        if key.mods.contains(Mods::ALT) {
+            return Answer::Open;
+        }
+        let ctrl = key.mods.contains(Mods::CTRL);
+        match (key.code, ctrl) {
+            (KeyCode::Char('y' | 'Y'), false) => Answer::Yes,
+            (KeyCode::Char('n' | 'N'), false)
+            | (KeyCode::Enter, false)
+            | (KeyCode::Esc, _)
+            | (KeyCode::Char('c' | 'g'), true) => Answer::No,
+            _ => Answer::Open,
+        }
+    }
+
+    /// Lay the question out as a box centred in `area`.
+    ///
+    /// No cursor: there is nothing to type into, and a cursor in a box that
+    /// takes one letter would be an invitation to type a word. `None` on a
+    /// screen too small for a box, which [`Panel::boxed`] decides.
+    #[must_use]
+    pub fn panel(&self, area: Rect) -> Option<Panel> {
+        let width = usize::from(area.w).saturating_sub(4).clamp(1, FIELD_COLS);
+        // Clipped to the box rather than wrapped: a question that reflowed
+        // would change how many rows the box is, and the caller composes the
+        // text short enough to read.
+        let mut line: String = self.question.chars().take(width).collect();
+        let used = line.chars().count();
+        if used < width {
+            line.push_str(&" ".repeat(width - used));
+        }
+        Panel::boxed("confirm", &[line], &self.hint, area)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -414,6 +516,58 @@ mod tests {
         assert_eq!(p.cursor(), 6, "the cursor is after the text, ready to add a word");
         typed(&mut p, " fix");
         assert_eq!(p.key(Key::plain(KeyCode::Enter)), Outcome::Accepted("parser fix".to_owned()));
+    }
+
+    /// A confirmation is a question, and the box has to say what is being
+    /// asked and which keys answer it. A box that said "are you sure?" would be
+    /// one the user answers from memory of what they pressed.
+    #[test]
+    fn a_confirmation_draws_its_question_and_the_keys_that_answer_it() {
+        let c = Confirm::new("kill project artm — 2 agents, 1 shell?");
+        let panel = c.panel(AREA).expect("80x23 holds a box");
+        let text = panel.lines.join("\n");
+        assert!(text.contains("2 agents, 1 shell"), "{text}");
+        assert!(text.contains('y') && text.contains("<Esc>"), "both answers named: {text}");
+        assert!(panel.cursor.is_none(), "there is nothing to type into");
+        for line in &panel.lines {
+            assert_eq!(
+                line.chars().count(),
+                usize::from(panel.rect.w),
+                "the painter patches a rect: {line:?}"
+            );
+        }
+    }
+
+    /// **The default is no**, and `<CR>` is the key people press to get a box
+    /// off the screen. If `<CR>` ever answered yes, every confirmation in this
+    /// client would be a formality.
+    #[test]
+    fn only_y_is_yes_and_everything_else_that_answers_at_all_is_no() {
+        let c = Confirm::new("kill agent fix — Working?");
+        for key in [Key::char('y'), Key::char('Y')] {
+            assert_eq!(c.key(key), Answer::Yes, "{key:?}");
+        }
+        for key in [
+            Key::char('n'),
+            Key::char('N'),
+            Key::plain(KeyCode::Enter),
+            Key::plain(KeyCode::Esc),
+            Key::ctrl('c'),
+            Key::ctrl('g'),
+        ] {
+            assert_eq!(c.key(key), Answer::No, "{key:?}");
+        }
+        // Everything else leaves the question up rather than falling through to
+        // the pane behind the box.
+        for key in [
+            Key::plain(KeyCode::Tab),
+            Key::plain(KeyCode::F(5)),
+            Key::char('q'),
+            Key::ctrl('d'),
+            Key::new(KeyCode::Char('y'), Mods::ALT),
+        ] {
+            assert_eq!(c.key(key), Answer::Open, "{key:?}");
+        }
     }
 
     #[test]

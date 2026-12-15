@@ -35,7 +35,7 @@
 //!   footer, which is honest and costs one line.
 
 use artm_config::keymap::Binding;
-use artm_config::{Chord, Key, Keymap, Mode};
+use artm_config::{Chord, Focus, Key, Keymap, Mode};
 use artm_core::{Pos, Rect};
 
 /// One row: the keys still to press, and what they do.
@@ -69,10 +69,16 @@ const GAP: usize = 2;
 ///
 /// A continuation only: a chord equal to `prefix` is not a menu item, and a
 /// chord that does not start with it belongs to a different menu.
+///
+/// `focus` is where the focus is, which is what a binding's `when` clause is
+/// evaluated against: the panel lists what the **keyboard would do right now**,
+/// so a binding that is not live where the user is looking must not be in it.
+/// A panel that advertised `d` in the view would be a panel that lied about one
+/// row and was therefore worth less on all of them.
 #[must_use]
-pub fn menu(keymap: &Keymap, mode: Mode, prefix: &[Key]) -> Vec<Entry> {
+pub fn menu(keymap: &Keymap, mode: Mode, prefix: &[Key], focus: Focus) -> Vec<Entry> {
     let mut rows: Vec<Entry> = keymap
-        .iter()
+        .iter_live(focus)
         .filter(|(m, chord, _)| {
             *m == mode && chord.0.len() > prefix.len() && chord.0.starts_with(prefix)
         })
@@ -90,9 +96,9 @@ pub fn menu(keymap: &Keymap, mode: Mode, prefix: &[Key]) -> Vec<Entry> {
 /// What the panel falls back to when the leader has nothing under it, which is
 /// every mode but normal in the default keymap.
 #[must_use]
-pub fn all_of(keymap: &Keymap, mode: Mode) -> Vec<Entry> {
+pub fn all_of(keymap: &Keymap, mode: Mode, focus: Focus) -> Vec<Entry> {
     let mut rows: Vec<Entry> = keymap
-        .iter()
+        .iter_live(focus)
         .filter(|(m, _, _)| *m == mode)
         .map(|(_, chord, binding)| Entry { keys: chord.to_string(), what: describe(binding) })
         .collect();
@@ -174,15 +180,15 @@ impl Panel {
     /// The order is: this mode's leader menu, else everything this mode binds,
     /// else the leader menu that a one-shot chord from here would reach.
     #[must_use]
-    pub fn for_mode(keymap: &Keymap, mode: Mode, area: Rect) -> Option<Self> {
+    pub fn for_mode(keymap: &Keymap, mode: Mode, area: Rect, focus: Focus) -> Option<Self> {
         let leader = [keymap.leader];
-        let rows = menu(keymap, mode, &leader);
+        let rows = menu(keymap, mode, &leader, focus);
         let (title, rows) = if !rows.is_empty() {
             (format!("keys · {} …", keymap.leader), rows)
         } else {
-            let own = all_of(keymap, mode);
+            let own = all_of(keymap, mode, focus);
             if own.is_empty() {
-                (format!("keys · {} …", keymap.leader), menu(keymap, Mode::Normal, &leader))
+                (format!("keys · {} …", keymap.leader), menu(keymap, Mode::Normal, &leader, focus))
             } else {
                 (format!("keys · {} mode", mode.name()), own)
             }
@@ -371,7 +377,7 @@ mod tests {
     #[test]
     fn the_menu_is_the_leader_bindings_with_the_leader_taken_off() {
         let km = keymap();
-        let rows = menu(&km, Mode::Normal, &[km.leader]);
+        let rows = menu(&km, Mode::Normal, &[km.leader], Focus::View);
         assert!(rows.iter().any(|e| e.keys == "n" && e.what == "agent focus next awaiting"));
         assert!(
             rows.iter().all(|e| !e.keys.contains("C-Space")),
@@ -389,13 +395,13 @@ mod tests {
     fn a_rebound_leader_moves_the_whole_menu() {
         let cfg = KeymapConfig { leader: "<C-a>".to_owned(), ..KeymapConfig::default() };
         let km = Keymap::resolve(&cfg).unwrap();
-        let rows = menu(&km, Mode::Normal, &[km.leader]);
+        let rows = menu(&km, Mode::Normal, &[km.leader], Focus::View);
         assert!(rows.iter().any(|e| e.what == "agent focus next awaiting"));
         assert!(
-            menu(&km, Mode::Normal, &[Key::parse("<C-Space>").unwrap()]).is_empty(),
+            menu(&km, Mode::Normal, &[Key::parse("<C-Space>").unwrap()], Focus::View).is_empty(),
             "nothing is under the old leader once it is not the leader"
         );
-        let panel = Panel::for_mode(&km, Mode::Normal, AREA).unwrap();
+        let panel = Panel::for_mode(&km, Mode::Normal, AREA, Focus::View).unwrap();
         assert!(
             panel.lines[1].contains("<C-a>"),
             "the title names the leader: {:?}",
@@ -416,7 +422,7 @@ mod tests {
             ..KeymapConfig::default()
         };
         let km = Keymap::resolve(&cfg).unwrap();
-        let rows = menu(&km, Mode::Normal, &[km.leader]);
+        let rows = menu(&km, Mode::Normal, &[km.leader], Focus::View);
         let z = rows.iter().find(|e| e.keys == "z").expect("the bound key is in the menu");
         assert_eq!(z.what, "start this run again");
         let r = rows.iter().find(|e| e.keys == "r").expect("the default is still there");
@@ -432,7 +438,7 @@ mod tests {
         for cols in [24u16, 40, 60, 80, 132, 300] {
             for rows in [7u16, 8, 12, 24, 60] {
                 let area = Rect::new(0, 0, cols, rows);
-                let panel = Panel::for_mode(&km, Mode::Normal, area).expect("fits");
+                let panel = Panel::for_mode(&km, Mode::Normal, area, Focus::View).expect("fits");
                 assert!(panel.rect.w <= cols && panel.rect.h <= rows, "{cols}x{rows}: {panel:?}");
                 assert_eq!(
                     panel.lines.len(),
@@ -452,7 +458,9 @@ mod tests {
 
     #[test]
     fn the_panel_is_centred_in_the_area_it_was_given() {
-        let panel = Panel::for_mode(&keymap(), Mode::Normal, Rect::new(10, 3, 100, 25)).unwrap();
+        let panel =
+            Panel::for_mode(&keymap(), Mode::Normal, Rect::new(10, 3, 100, 25), Focus::View)
+                .unwrap();
         let left = panel.rect.x - 10;
         let right = (10 + 100) - (panel.rect.x + panel.rect.w);
         assert!(left.abs_diff(right) <= 1, "{panel:?}");
@@ -464,16 +472,17 @@ mod tests {
     #[test]
     fn a_terminal_too_small_for_a_box_gets_none_rather_than_a_broken_one() {
         let km = keymap();
-        assert!(Panel::for_mode(&km, Mode::Normal, Rect::new(0, 0, 23, 20)).is_none());
-        assert!(Panel::for_mode(&km, Mode::Normal, Rect::new(0, 0, 80, 6)).is_none());
-        assert!(Panel::for_mode(&km, Mode::Normal, Rect::new(0, 0, 0, 0)).is_none());
+        assert!(Panel::for_mode(&km, Mode::Normal, Rect::new(0, 0, 23, 20), Focus::View).is_none());
+        assert!(Panel::for_mode(&km, Mode::Normal, Rect::new(0, 0, 80, 6), Focus::View).is_none());
+        assert!(Panel::for_mode(&km, Mode::Normal, Rect::new(0, 0, 0, 0), Focus::View).is_none());
     }
 
     #[test]
     fn what_does_not_fit_is_counted_rather_than_dropped_silently() {
         let km = keymap();
-        let all = menu(&km, Mode::Normal, &[km.leader]).len();
-        let short = Panel::for_mode(&km, Mode::Normal, Rect::new(0, 0, 60, 8)).unwrap();
+        let all = menu(&km, Mode::Normal, &[km.leader], Focus::View).len();
+        let short =
+            Panel::for_mode(&km, Mode::Normal, Rect::new(0, 0, 60, 8), Focus::View).unwrap();
         let footer = &short.lines[short.lines.len() - 2];
         assert!(footer.contains("more"), "{footer:?}");
         let shown = short.lines.len() - 5;
@@ -485,7 +494,8 @@ mod tests {
             .expect("the count leads the footer");
         assert_eq!(shown + hidden, all, "every row is either drawn or counted");
 
-        let roomy = Panel::for_mode(&km, Mode::Normal, Rect::new(0, 0, 120, 40)).unwrap();
+        let roomy =
+            Panel::for_mode(&km, Mode::Normal, Rect::new(0, 0, 120, 40), Focus::View).unwrap();
         assert!(
             roomy.lines[roomy.lines.len() - 2].contains("any key closes"),
             "with room for every row there is nothing to count"
@@ -498,8 +508,8 @@ mod tests {
     #[test]
     fn insert_mode_shows_the_menu_a_one_shot_chord_would_reach() {
         let km = keymap();
-        assert!(all_of(&km, Mode::Insert).is_empty(), "insert mode binds nothing");
-        let panel = Panel::for_mode(&km, Mode::Insert, AREA).unwrap();
+        assert!(all_of(&km, Mode::Insert, Focus::View).is_empty(), "insert mode binds nothing");
+        let panel = Panel::for_mode(&km, Mode::Insert, AREA, Focus::View).unwrap();
         let text = panel.lines.join("\n");
         assert!(text.contains("agent focus next awaiting"), "{text}");
         assert!(panel.lines[1].contains(&km.leader.to_string()));
@@ -509,7 +519,8 @@ mod tests {
     /// it binds. The motions are the keys somebody in copy mode needs.
     #[test]
     fn a_mode_with_no_leader_menu_shows_what_it_does_bind() {
-        let panel = Panel::for_mode(&keymap(), Mode::Copy, Rect::new(0, 0, 120, 40)).unwrap();
+        let panel =
+            Panel::for_mode(&keymap(), Mode::Copy, Rect::new(0, 0, 120, 40), Focus::View).unwrap();
         assert!(panel.lines[1].contains("copy mode"), "{:?}", panel.lines[1]);
         let text = panel.lines.join("\n");
         assert!(text.contains("copy word forward"), "{text}");
@@ -519,7 +530,7 @@ mod tests {
     #[test]
     fn rows_are_ordered_by_key_with_the_unshifted_one_first() {
         let km = keymap();
-        let rows = menu(&km, Mode::Normal, &[km.leader]);
+        let rows = menu(&km, Mode::Normal, &[km.leader], Focus::View);
         let keys: Vec<&str> = rows.iter().map(|e| e.keys.as_str()).collect();
         let n = keys.iter().position(|k| *k == "n").unwrap();
         assert_eq!(keys[n + 1], "N", "a key and its shifted twin sit together, lowercase first");
@@ -527,7 +538,7 @@ mod tests {
 
     #[test]
     fn the_frame_characters_are_the_ones_the_painter_dims() {
-        let panel = Panel::for_mode(&keymap(), Mode::Normal, AREA).unwrap();
+        let panel = Panel::for_mode(&keymap(), Mode::Normal, AREA, Focus::View).unwrap();
         let first = &panel.lines[0];
         assert!(first.chars().all(is_frame), "the top row is all frame: {first:?}");
         assert!(!is_frame('a'), "a letter is not frame");

@@ -55,13 +55,19 @@ mode = ["normal"]
 keys = "<C-w> |"
 action = "pane.split_vertical"
 
-# Only active where it makes sense.
+# Only live where it makes sense. `when` takes a closed list of keys — `focus`
+# is the only one — and an unknown key fails the load, because a binding whose
+# condition artm cannot evaluate is one that silently never fires. `focus` takes
+# the pane roles the client draws: `tree` (the sidebar) and `view`.
+#
+# This example used to read `when = { pane_kind = "run" }`, a key no version of
+# artm has ever had; it loaded because nothing read the clause at all.
 [[keymap.bind]]
 mode = ["normal"]
-keys = "<leader> s"
+keys = "p"
 action = "run.send_prompt"
-when = { pane_kind = "run" }
-desc = "type a prompt into the focused run"
+when = { focus = "tree" }
+desc = "type a prompt into the agent the cursor is on"
 
 # Remove a default you dislike.
 [[keymap.unbind]]

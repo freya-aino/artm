@@ -939,17 +939,18 @@ fn the_attach_loop_draws_what_the_shell_echoes_and_detaches_without_killing_it()
 
     // `<C-Space> <C-Space>` is the sticky mode switch -- one tap would open a
     // one-shot chord and `<leader> d` is `view.dashboard`, not detach -- and
-    // then `d` is `client.detach`. The user's own gesture rather than a method
-    // call, which is why this test is the one that notices when the gesture
-    // changes.
-    std::io::Write::write_all(&mut { &keyboard }, b"\x00\x00d")
+    // then `<C-d> <C-d>` is `client.detach`. The user's own gesture rather than
+    // a method call, which is why this test is the one that notices when the
+    // gesture changes — and it noticed on 2026-12-15, when `d` stopped
+    // detaching and the closing sequence became two keys.
+    std::io::Write::write_all(&mut { &keyboard }, b"\x00\x00\x04\x04")
         .expect("the detach keystrokes must reach the stand-in terminal");
     let mut exit = None;
     let deadline = Instant::now() + Duration::from_secs(10);
     while Instant::now() < deadline && exit.is_none() {
         exit = attached.step(&mut driver, &mut backend).expect("a step must not fail");
     }
-    assert_eq!(exit, Some(artm::Exit::Detached), "`d` in normal mode must detach");
+    assert_eq!(exit, Some(artm::Exit::Detached), "`<C-d> <C-d>` in normal mode must detach");
 
     // The session outlived the client, which is the whole reason the daemon
     // exists.

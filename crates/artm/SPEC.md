@@ -229,6 +229,50 @@ is the argument; these are the rules.
    ~/src/koki
 ```
 
+**Tabs are rows too, when there is more than one.** The hierarchy is project →
+tab → {agents, shells}: panes carry their window in `PaneSummary::window` and an
+agent is in a pane, so both group under the window they are in.
+
+```
+ ◐ artm ◀                      ±16
+   ~/src/artm
+ ├─   tab 1                     ▫1
+ │ └─▫  shell
+ └─◐  [tab 2]                   ▫1
+   ├─◐ !review-docs     artm-agent
+   │    artm/docs
+   ├─◆  write-specs         claude
+   │    artm/specs             ±12
+   └─▫  shell
+```
+
+- **A project with one window draws no tab row at all**, and the flat shape
+  above is what it keeps. A lone tab row is a row of pane spent saying nothing,
+  which is the same argument `Spaces::spans_workspaces` already made about a
+  workspace header, and it transfers unchanged: the common case must look
+  exactly as it did, and the nesting has to appear without the user re-learning
+  the sidebar.
+- **Only the attached project has tab rows.** A window is a fact this client
+  learns from the panes of the session it is attached to; another project's
+  windows are not in any snapshot it holds. Its agents stay directly under it,
+  as they always have.
+- **A tab is numbered by its position, not by its window id**, and the active
+  one is in brackets — the same spelling the status row uses, because a sidebar
+  drawn in one style cannot mark it with a colour a light terminal will not
+  show. `crates/artm/src/status.rs`'s `tabs` has the rest of that argument,
+  including why no wire type carries a window's *name*.
+- **The status row keeps its `tabs 1 [2] 3`.** Two views of one fact, on
+  purpose: the status row is the only one that survives a narrow or collapsed
+  sidebar and it costs no rows at all. They cannot **disagree**, because both
+  order the windows through `status::window_order` and both read the same
+  adopted snapshot — so do not "fix" one of them by deleting it.
+- **A tab borrows its dot from the agents in it**, by the same claim order a
+  project row uses. A tab hiding a waiting agent is the failure a nested
+  sidebar would otherwise introduce.
+- **An agent whose pane is in no window this client holds is drawn under the
+  project**, not dropped. A row that vanished because its pane had not arrived
+  yet would be an agent the sidebar stopped reporting.
+
 A row is **one line, or two when there is work to name**. The second line is the
 branch and what is in it, indented under the name. The reference this was taken
 from defaults its rows to exactly that shape —
@@ -814,12 +858,88 @@ the user is looking straight at it. The requirement:
   view, `i` is insert and `r` is `mode.pane_resize`, unchanged, because a key
   that moved with the focus would be a key nobody could learn.
 
-**This is `keymap.bind`'s `when` clause getting its first consumer.**
-`BindSpec::when` is parsed, validated and read by nothing; the default bindings
-above are written as `when = { focus = "tree" }`, which the client evaluates
-against the focused pane role. Inventing a `Mode::Sidebar` was rejected: the
-sidebar is not a mode, it is *where the focus is*, and a mode that the focus
-enters and leaves on its own is a mode whose indicator lies.
+**This is `keymap.bind`'s `when` clause getting its first consumer, and as of
+2026-12-15 it is built.** `BindSpec::when` was parsed, validated and read by
+nothing; it is now parsed into `artm_config::When` at load and evaluated against
+the focused pane role, which `Attachment` pushes into the router
+(`InputRouter::set_focus`) once per read of the terminal — before the bytes are
+decoded, so a `when` clause is never evaluated against the previous frame's
+focus. Inventing a `Mode::Sidebar` was rejected: the sidebar is not a mode, it
+is *where the focus is*, and a mode that the focus enters and leaves on its own
+is a mode whose indicator lies.
+
+**What the clause can and cannot express.** The resolved keymap is keyed by
+`(Mode, Chord)`, so one chord in one mode has exactly one binding. `when`
+therefore *narrows* a binding rather than overloading a chord, and the
+consequence is a real limitation: `d` is bound under `when = { focus = "tree" }`
+because `d` is bound to nothing else, while `r`, `i`, `K`, `l`, `p` and `<CR>`
+**cannot** be expressed this way — binding them in the sidebar would take away
+their meaning in the view, which is exactly what the third bullet above forbids.
+Those keys are served inside the client's own action handlers, which already
+dispatch on the focus: `pane.focus_up` is the cursor in the sidebar and a
+geometric move in the view, and `session.attach_selected` is an attach on a
+project row and a `SelectWindow` on a tab row. The cost of the alternative — a
+map keyed by `(Mode, Chord, When)` — is booked in
+[artm-config's SPEC](../artm-config/SPEC.md#adr-0007--modal-not-prefix-bound): a
+user's unconditional `keys = "d"` would sit beside the default rather than
+replace it, which is an override that silently does not override.
+
+**`d` closes what the cursor is on**, which is the one element-scoped key that
+*is* a keymap binding (`tree.close`). The cursor can be on four kinds of thing
+and each has one honest ending: a **project** is a session, so `KillSession`; a
+**tab** is a window, so `LayoutOp::CloseWindow`; an **agent** is a run, so
+`RunAction::Kill`; a **shell** is a pane, so `LayoutOp::Close` — on the pane
+under the *cursor*, which is what `x` cannot do, because `x` acts on the pane
+the view is showing and the two come apart the moment the cursor moves without
+the view following.
+
+**A confirmation when it is running, and only then.** What *running* means is
+written down per kind rather than guessed:
+
+| Kind | Alive when | Source |
+|---|---|---|
+| agent | its `TaskState` is **not** `Finished`, `Failed` or `Killed` | the roster |
+| shell | `PaneSummary::exited` is `None` | the snapshot |
+| tab | any pane in it is alive, or any agent in it is | the snapshot and the roster |
+| project | any agent under it is alive, or any of its shells is | the roster; see below |
+
+`Idle`, `Stalled` and `Unknown` count as alive, which is the one judgement
+here. `Idle` is between turns with the process still there and `Stalled` is a
+turn running past a deadline, which is running. `Unknown` is artm **declining to
+assert** a state — a shell whose framing broke — and that is not evidence of
+death. The mistake is expensive in one direction only: a question about a dead
+agent is friction, a silent kill of a working one is lost work.
+
+**A project this client is not attached to always asks**, because its panes are
+not in any snapshot this client holds — `PaneSummary` arrives for the attached
+session only — so there is no way to know whether its shells have exited, and a
+session always has at least one pane. The question says "its shells" rather
+than a count, so the sentence does not claim a number the client cannot have.
+
+**A dead thing closes without a question.** A confirmation on a finished agent is
+the friction that teaches people to answer yes without reading, and then the one
+that mattered goes through too.
+
+The question is [`Overlay::Confirm`](src/attach.rs), not an `Intent` on the
+prompt, and the argument is on `prompt::Confirm`: a prompt is a line editor with
+a buffer and a readline keymap, so riding a confirmation on it would let a user
+answer `maybe` and press `<CR>`, and the handler would have to decide what an
+empty accepted line meant — which for `Intent::NewSession` already means "let
+the daemon name it". The requirements either way: the question **names what will
+be closed and what is in it** ("kill project artm — 2 agents, 1 shell?"), the
+**default is no** so `<CR>` and `<Esc>` both answer no and only `y` is yes, and
+**nothing is sent until the answer is yes** — the `Doom` value is dropped with
+the overlay, so there is no half-applied state to undo because there was never
+any state but that value.
+
+**Two keys end the client, and neither is one letter.** `d` was
+`client.detach`, one keystroke away from `<leader> d`'s dashboard; the closing
+sequence is `<C-d> <C-d>`. `<C-d>` is in `keymap.passthrough.always`, which
+costs nothing because that list is checked **only in insert mode** — a shell
+still gets its EOF byte for byte, and `artm keys check` reports a
+`PassthroughConflict` only for insert. Copy mode's `<C-d>` is a half page and is
+a different mode. This replaced the detach and nothing else: `Q` still kills the
+session and `artm kill-server` still ends the daemon.
 
 The risk, stated because it is real: `i` means interrupt in the sidebar and
 insert everywhere else, and someone will press it meaning insert. The mitigation
@@ -1285,24 +1405,38 @@ What each key means on each kind of row, which is the table
 refers to and which the panel must agree with because it is drawn from the same
 keymap:
 
-| Key | On a project | On an agent | On a terminal |
-|---|---|---|---|
-| `<CR>` | attach to it | focus its pane, insert mode | focus its pane, insert mode |
-| `r` | — | restart the run | — |
-| `i` | — | interrupt it | — |
-| `K` | — | kill it | — |
-| `l` | — | label it | — |
-| `p` | — | send it a prompt | — |
-| `x` | — | close the pane | close the pane |
-| `Q` | kill the session | — | — |
-| `t` | new tab in it | — | — |
-| `j` / `k` | move the cursor | move the cursor | move the cursor |
+| Key | On a project | On a tab | On an agent | On a terminal |
+|---|---|---|---|---|
+| `<CR>` | attach to it | make it the active window | focus its pane, insert mode | focus its pane, insert mode |
+| `d` | kill the session | close the window | kill the run | close the pane |
+| `r` | — | — | restart the run | — |
+| `i` | — | — | interrupt it | — |
+| `K` | — | — | kill it | — |
+| `l` | — | — | label it | — |
+| `p` | — | — | send it a prompt | — |
+| `x` | — | — | close the pane | close the pane |
+| `Q` | kill the session | — | — | — |
+| `t` | new tab in it | new tab in it | — | — |
+| `j` / `k` | move the cursor | move the cursor | move the cursor | move the cursor |
 
 A dash is a key that is **not bound on that row**, and an unbound key in the
 sidebar says so on the status row rather than falling through to a global
 action: `K` on a project must not kill a run the cursor is not on. The panel
 draws the rows for what the cursor is on, so a user holding the cursor over a
 project never reads about `interrupt`.
+
+**`d` and `Q` on a project row are the same ending reached two ways**, and the
+difference is which session: `Q` kills the one this client is attached to and
+leaves, because there is nothing left to look at, while `d` kills the one the
+cursor is on — which may be a neighbouring project — and does *not* detach. A
+client that detached because the user closed somebody else's project would be a
+key that did two things.
+
+**`d` on a session's last tab is refused with a sentence**, not a question. The
+daemon refuses `CloseWindow` for the last window of a session (`close_tab`,
+[artmd's SPEC](../artmd/SPEC.md)), so a confirmation there would be a question
+whose yes cannot be honoured. It names the rule and `Q` instead, which is what
+the rest of this loop does with an impossible request.
 
 - **The rows are the keymap's, not a written-down list.** Every row comes out
   of `Keymap::iter`, so a binding added in a user's `keymap.toml` appears, an

@@ -42,8 +42,11 @@ and two of them are implemented, so `SPEC.md` is ahead of `src/` in three
 places and this is the list: panes are still divided by a one-column rule rather than
 outlined with their titles in the top edge ([SPEC](SPEC.md#the-panes),
 requirement 7); the run-scoped chords still want
-their leader with the cursor in the sidebar, `<CR>` on an agent attaches instead
-of entering its pane, and `keymap.bind`'s `when` clause still has no consumer
+their leader with the cursor in the sidebar and `<CR>` on an agent attaches
+instead of entering its pane — `keymap.bind`'s `when` clause **does** have a
+consumer now, and the reason those five letters are still not bound under it is
+that the resolved keymap holds one binding per `(mode, chord)`, so binding `r`
+in the sidebar would take `mode.pane_resize` away from the view
 ([SPEC](SPEC.md#with-the-cursor-in-the-sidebar-the-leader-is-implied)); and a
 drag under `ui.mouse = "passthrough"` still splices the sidebar into the view's
 lines with nothing said about it
@@ -66,8 +69,10 @@ client; and artm starts no processes), and `S`/`V`, which do the agent half of
 What the rest serve: the mode switches and the
 one-shot prefix (which [`keys`](src/keys.rs) handles on its own),
 `h`/`j`/`k`/`l` focus, `w`/`W` to move the cursor, `=` and `<C-w>`-flavoured
-resize, `s`/`v` split, `x` close, `o` close-others, `z` zoom, `d` detach, `Q`
-session kill, `<leader> n`/`<leader> N` to jump to whatever is waiting,
+resize, `s`/`v` split, `x` close, `o` close-others, `z` zoom, `<C-d> <C-d>` detach
+(`d` was the detach until 2026-12-15 — one keystroke, no confirmation, and one
+letter from `<leader> d`'s dashboard — and `d` now closes what the sidebar's
+cursor is on), `Q` session kill, `<leader> n`/`<leader> N` to jump to whatever is waiting,
 `<leader> i`/`<leader> K` to interrupt or kill the selected run, `<leader> r`
 to restart it — same pane, same harness, same label — `<leader> ?`
 which draws the keys themselves (see [`help`](src/help.rs)), `<leader> e` and
@@ -128,17 +133,33 @@ but **this daemon refuses it** — `CreateSession { branch }` is answered with
 is not wired to session creation — so the key works as far as this crate's half
 goes and the refusal arrives on the status row.
 
-**Tabs exist and tab *names* do not.** `t`, `g t` and `g T` send
+**Tabs exist in two places and tab *names* do not.** `t`, `g t` and `g T` send
 `LayoutOp::NewWindow` and `LayoutOp::CycleWindow` to the daemon — the active
 window is the session's, so a tab change is a request and not a local move — and
 the tabs are drawn on the status row as `tabs 1 [2] 3`, numbered by position
 with the active one bracketed. They are numbers because no wire type carries a
-window's name, and they are on the status row rather than on a row of their own
-because the view is the pane this product exists to show; both arguments are in
-[SPEC.md](SPEC.md#tabs-and-the-cursor). There is no key for closing a tab:
-`LayoutOp::CloseWindow` is served by the daemon and bound by nothing, because
-`DEFAULT_BINDINGS` has `t`, `g t` and `g T` and no `tab.close` — closing the
-last pane of a window already takes the window with it.
+window's name; that argument is in
+[SPEC.md](SPEC.md#tabs-and-the-cursor).
+
+Since 2026-12-15 they are **also rows in the sidebar**, as
+`Node::Tab(WindowId)`, and the hierarchy under a project with more than one
+window is project → tab → {agents, shells}. A project with **one** window draws
+no tab row, which keeps the common case exactly as it was — a lone tab row is a
+row of pane spent saying nothing, the same argument `Spaces::spans_workspaces`
+already made about a workspace header. Only the **attached** project has tab
+rows, because a window is a fact this client learns from that session's panes.
+Two views of one fact is deliberate: the status row is the only one that
+survives a narrow or collapsed sidebar, and they cannot disagree because both
+order the windows through `status::window_order` and read the same snapshot.
+
+On a tab row `<CR>` sends `LayoutOp::SelectWindow` and `d` sends
+`LayoutOp::CloseWindow`, which is the key for closing a tab that this document
+said did not exist. The daemon refuses the **last** window of a session, so `d`
+there is answered with that rule and `Q` rather than with a confirmation whose
+yes cannot be honoured. All four window ops ride `Features::TABS`, and the bit
+is checked before the send: postcard cannot skip a variant tag an old peer has
+never heard of, so an ungated send would corrupt the stream rather than be
+ignored.
 
 **A resize is noticed on a tick, not on a signal.** `SIGWINCH` is the obvious
 mechanism and `rustix`'s `sigaction` is `unsafe`, which this workspace forbids

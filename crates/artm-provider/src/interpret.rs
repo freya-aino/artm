@@ -70,13 +70,30 @@ pub fn interpret(
 ) -> std::result::Result<TurnDecision, WireFailure> {
     // The model that served the turn is what prices it: a server-side fallback
     // re-runs the request elsewhere and bills at the other model's rates.
+    //
+    // A model id this build has no price list for is **recorded as itself and
+    // left unpriced**, which is a change from the fallback that used to bill it
+    // at the rates of the model that was asked for. That fallback existed
+    // because `Model` was a closed enum and an unrecognised id had nowhere to
+    // live; now it has one. Billing an unknown model at a known model's rates
+    // is a number that looks authoritative and is invented, and this module's
+    // whole premise is that nothing in a ledger is estimated — see
+    // [`crate::cost`]. An empty `model` field is the one case with nothing to
+    // record, and there the asked-for model is the best available fact.
     let served_by = response.model.parse::<Model>().unwrap_or_else(|_| {
         tracing::warn!(
             model = %response.model,
-            "the response names a model this build does not price; billing it as the one asked for"
+            "the response named no usable model; attributing the turn to the one asked for"
         );
         asked_for
     });
+    if !served_by.is_known() {
+        tracing::debug!(
+            model = %served_by,
+            "no price list for the model that served this turn; the ledger will count its tokens \
+             and not its cost"
+        );
+    }
     let spend = TurnSpend::new(served_by, response.usage);
 
     let narration = narration(&response.content);
@@ -581,13 +598,39 @@ mod tests {
         assert_eq!(d.spend.cost, d.spend.usage.cost(Model::Haiku55));
     }
 
+    /// A model this build has no price list for is recorded **as itself**, with
+    /// its tokens counted and its cost absent. The turn is not lost and the
+    /// bill is not invented, which are the two ways this could go wrong.
     #[test]
-    fn a_model_id_this_build_cannot_price_falls_back_to_the_one_asked_for() {
+    fn a_model_this_build_cannot_price_is_recorded_unpriced_rather_than_mis_billed() {
         let mut r =
             response(vec![tool(FINISH_TOOL, json!({"summary": "done"}))], StopReason::ToolUse);
         r.model = "claude-opus-6".into();
+        r.usage = Usage { input_tokens: 1_000, output_tokens: 1_000, ..Usage::default() };
         let d = run(&r).expect("an unknown model must not lose the turn");
-        assert_eq!(d.spend.model, Model::Opus55);
+        assert_eq!(d.spend.model.id(), "claude-opus-6", "recorded as what served it");
+        assert_eq!(d.spend.cost, None, "and not billed at Opus 5.5's rates");
+        assert_eq!(d.spend.usage.output_tokens, 1_000, "the tokens are still a fact");
+    }
+
+    /// The same, for a vendor artm has never heard of, which is the case the
+    /// open model id exists for.
+    #[test]
+    fn a_turn_served_by_another_vendors_model_is_counted_and_not_priced() {
+        let mut r =
+            response(vec![tool(FINISH_TOOL, json!({"summary": "done"}))], StopReason::ToolUse);
+        r.model = "deepseek-reasoner".into();
+        r.usage = Usage { input_tokens: 10, output_tokens: 20, ..Usage::default() };
+        let d = run(&r).expect("decision");
+        assert_eq!(d.spend.model.id(), "deepseek-reasoner");
+        assert_eq!(d.spend.cost, None);
+
+        let mut ledger = crate::cost::Ledger::default();
+        ledger.record(d.spend);
+        assert_eq!(ledger.turns, 1);
+        assert_eq!(ledger.unpriced_turns, 1);
+        assert_eq!(ledger.total_cost(), None, "a partial total must not present as a total");
+        assert!(ledger.summary().contains("cost unknown"), "{}", ledger.summary());
     }
 
     #[test]

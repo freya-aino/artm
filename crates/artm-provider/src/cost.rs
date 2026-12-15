@@ -107,7 +107,8 @@ impl Usage {
             .saturating_add(self.cache_read_input_tokens)
     }
 
-    /// What this usage costs under `model`'s price list.
+    /// What this usage costs under `model`'s price list, or `None` when artm
+    /// has no price list for it.
     ///
     /// The tier is chosen from the prompt's size, then every component is
     /// priced at that tier — which is how the published long-context pricing
@@ -116,15 +117,24 @@ impl Usage {
     /// Cache writes are billed at the 5-minute premium. artm does not use the
     /// 1-hour TTL (see `SPEC.md`), so tabulating the figure would be recording
     /// a rate nothing can produce.
+    ///
+    /// **`None` is the honest answer and not a gap to fill in.** artm calls any
+    /// OpenAI-compatible endpoint now, and nobody can maintain a price table
+    /// for every vendor's catalogue — the table would be wrong within a month
+    /// and wrong silently, which is worse than absent. A run against an
+    /// unpriced model reports its *tokens*, which are a fact the response
+    /// carried, and declines to turn them into money it would be guessing at.
     #[must_use]
-    pub fn cost(&self, model: Model) -> Cost {
-        let tier = model.pricing().tier_for(self.prompt_tokens());
+    pub fn cost(&self, model: Model) -> Option<Cost> {
+        let tier = model.pricing()?.tier_for(self.prompt_tokens());
         let Price { input, output, cache_read } = tier;
         let write = tier.cache_write_5m();
-        Cost::of(self.input_tokens, input)
-            + Cost::of(self.output_tokens, output)
-            + Cost::of(self.cache_read_input_tokens, cache_read)
-            + Cost::of(self.cache_creation_input_tokens, write)
+        Some(
+            Cost::of(self.input_tokens, input)
+                + Cost::of(self.output_tokens, output)
+                + Cost::of(self.cache_read_input_tokens, cache_read)
+                + Cost::of(self.cache_creation_input_tokens, write),
+        )
     }
 
     /// The fraction of the prompt that was served from cache, in percent.
@@ -160,7 +170,9 @@ pub struct TurnSpend {
     /// bills at the fallback's rates.
     pub model: Model,
     pub usage: Usage,
-    pub cost: Cost,
+    /// `None` when artm has no price list for [`Self::model`]. See
+    /// [`Usage::cost`].
+    pub cost: Option<Cost>,
 }
 
 impl TurnSpend {
@@ -184,7 +196,17 @@ pub struct Ledger {
     /// Calls that never produced a usage object at all.
     pub failed_turns: u32,
     pub usage: Usage,
+    /// The money this run has spent **on turns artm could price**. Read it
+    /// beside [`Self::unpriced_turns`], which says how much of the run it
+    /// leaves out.
     pub cost: Cost,
+    /// Turns served by a model artm has no price list for.
+    ///
+    /// Counted rather than folded into `cost`, because a zero added to a total
+    /// is indistinguishable from a turn that was free — and a ledger that
+    /// quietly under-reports a bill is the one failure this module exists to
+    /// prevent.
+    pub unpriced_turns: u32,
     /// The most recent turn, for a roster that wants to show the last turn's
     /// cost beside the total.
     pub last: Option<TurnSpend>,
@@ -195,8 +217,20 @@ impl Ledger {
     pub fn record(&mut self, spend: TurnSpend) {
         self.turns = self.turns.saturating_add(1);
         self.usage += spend.usage;
-        self.cost += spend.cost;
+        match spend.cost {
+            Some(cost) => self.cost += cost,
+            None => self.unpriced_turns = self.unpriced_turns.saturating_add(1),
+        }
         self.last = Some(spend);
+    }
+
+    /// What this run has spent, when artm could price all of it.
+    ///
+    /// `None` as soon as one turn was served by a model with no price list: a
+    /// partial total presented as a total is the lie, not the absence.
+    #[must_use]
+    pub const fn total_cost(&self) -> Option<Cost> {
+        if self.unpriced_turns > 0 { None } else { Some(self.cost) }
     }
 
     /// Note a call that produced no usage at all, so the turn count and the
@@ -212,9 +246,15 @@ impl Ledger {
             .usage
             .cache_hit_percent()
             .map_or_else(|| "no prompt".to_string(), |pct| format!("{pct}% cached"));
+        let money = match self.total_cost() {
+            Some(cost) => cost.to_string(),
+            None if self.unpriced_turns == self.turns => "cost unknown".to_owned(),
+            // Some of it is priced and some is not, so say both rather than
+            // presenting the priced part as the bill.
+            None => format!("{} plus {} unpriced turn(s)", self.cost, self.unpriced_turns),
+        };
         format!(
-            "{} over {} turn(s), {} in / {} out, {cache}",
-            self.cost,
+            "{money} over {} turn(s), {} in / {} out, {cache}",
             self.turns,
             self.usage.prompt_tokens(),
             self.usage.output_tokens
@@ -257,8 +297,8 @@ mod tests {
         // 1_000 * 20_000 = 20_000_000
         // 100_000 * 200 = 20_000_000
         // 20_000 * 5000 = 100_000_000   (1.25x the 4000 input rate)
-        assert_eq!(u.cost(Model::Opus55), Cost(180_000_000));
-        assert_eq!(u.cost(Model::Opus55).to_string(), "$0.1800");
+        assert_eq!(u.cost(Model::Opus55), Some(Cost(180_000_000)));
+        assert_eq!(u.cost(Model::Opus55).expect("priced").to_string(), "$0.1800");
     }
 
     /// The reason the long-context tier is modelled at all: a prompt one token
@@ -268,11 +308,12 @@ mod tests {
         let under = Usage { input_tokens: 100_000, output_tokens: 1_000, ..Usage::default() };
         let over = Usage { input_tokens: 100_001, output_tokens: 1_000, ..Usage::default() };
         // 100_000 * 100 + 1_000 * 500 = 10_500_000
-        assert_eq!(under.cost(Model::Haiku55), Cost(10_500_000));
+        assert_eq!(under.cost(Model::Haiku55), Some(Cost(10_500_000)));
         // 100_001 * 500 + 1_000 * 2_500 = 52_500_500
-        assert_eq!(over.cost(Model::Haiku55), Cost(52_500_500));
+        assert_eq!(over.cost(Model::Haiku55), Some(Cost(52_500_500)));
         assert!(
-            over.cost(Model::Haiku55).nanodollars() > under.cost(Model::Haiku55).nanodollars() * 4,
+            over.cost(Model::Haiku55).expect("priced").nanodollars()
+                > under.cost(Model::Haiku55).expect("priced").nanodollars() * 4,
             "one extra token must not be a rounding difference"
         );
     }
@@ -291,7 +332,7 @@ mod tests {
         assert_eq!(l.turns, 2);
         assert_eq!(l.usage.output_tokens, 2_000);
         // Priced once at the last model's rates it would have been 48_000_000.
-        assert_ne!(l.cost, l.usage.cost(Model::Opus55));
+        assert_ne!(Some(l.cost), l.usage.cost(Model::Opus55));
     }
 
     #[test]

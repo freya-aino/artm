@@ -416,7 +416,7 @@ impl AnthropicProvider {
                             tracing::debug!(
                                 state = %decision.task_state(),
                                 confidence = ?decision.confidence,
-                                cost = %decision.spend.cost,
+                                cost = ?decision.spend.cost,
                                 request_id = ?decision.request_id,
                                 "turn decided"
                             );
@@ -480,7 +480,14 @@ impl Provider for AnthropicProvider {
     }
 }
 
-fn failure_error(failure: WireFailure, what: &str) -> Error {
+/// Shared with [`crate::openai`], which is why these three are `pub(crate)`.
+///
+/// They turn an HTTP outcome into a [`WireFailure`], and nothing in them is
+/// Anthropic-specific: a 429 is a 429 and a connect timeout is a connect
+/// timeout on every endpoint artm talks to. They stayed here rather than moving
+/// to `retry` because this is where they were written and where their tests
+/// are; the day a third wire needs them is the day to move all three together.
+pub(crate) fn failure_error(failure: WireFailure, what: &str) -> Error {
     tracing::error!(failure = what, "the provider rejected the request");
     failure.into_error()
 }
@@ -493,7 +500,7 @@ fn header(response: &reqwest::Response, name: &str) -> Option<String> {
 ///
 /// A connect timeout and a read timeout are both `is_timeout()`, and both
 /// belong on the retryable rail, so they are folded together.
-fn transport_failure(e: &reqwest::Error, connect_timeout: Duration) -> WireFailure {
+pub(crate) fn transport_failure(e: &reqwest::Error, connect_timeout: Duration) -> WireFailure {
     if e.is_timeout() {
         WireFailure::Timeout { after: connect_timeout }
     } else {
@@ -506,7 +513,7 @@ fn transport_failure(e: &reqwest::Error, connect_timeout: Duration) -> WireFailu
 /// A body that is not the documented shape — a gateway's HTML error page, say —
 /// still has to produce a usable failure, so the raw text becomes the message
 /// rather than the parse failing.
-fn status_failure(code: u16, retry_after: Option<Duration>, body: &str) -> WireFailure {
+pub(crate) fn status_failure(code: u16, retry_after: Option<Duration>, body: &str) -> WireFailure {
     let parsed: Option<Value> = serde_json::from_str(body).ok();
     let error = parsed.as_ref().and_then(|v| v.get("error"));
     let kind = error.and_then(|e| e.get("type")).and_then(Value::as_str).map(ToString::to_string);

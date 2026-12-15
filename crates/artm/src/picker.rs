@@ -71,14 +71,47 @@ pub enum Picked {
 pub struct Picker {
     caption: String,
     rows: Vec<Row>,
+    /// An index into [`Self::shown`], **not** into `rows`.
+    ///
+    /// Which is the whole reason a filter is cheap here: a `Choice` is an id
+    /// rather than an index (see [`Row::choice`]), so narrowing the list cannot
+    /// make the cursor point at a different agent than it did a keystroke ago.
     cursor: usize,
+    /// What the user has typed to narrow the list.
+    ///
+    /// **Plain substring, case-insensitively, and not a fuzzy match.** A
+    /// subsequence matcher is a second ranking system to explain -- why is
+    /// `fix-parser` above `prefix` for `fx`? -- and the rows here are short
+    /// names rather than file paths, which is the case fuzzy matching is for.
+    filter: String,
 }
 
 impl Picker {
     /// A picker over `rows`, with the cursor on the first.
     #[must_use]
     pub fn new(caption: impl Into<String>, rows: Vec<Row>) -> Self {
-        Self { caption: caption.into(), rows, cursor: 0 }
+        Self { caption: caption.into(), rows, cursor: 0, filter: String::new() }
+    }
+
+    /// The rows the filter admits, in the order they were given.
+    ///
+    /// Order preserved rather than ranked: the caller chose it -- `<leader> a`
+    /// lists agents in roster order so the list matches the sidebar -- and a
+    /// filter that reordered the rows would make the list jump under the user
+    /// as they type.
+    #[must_use]
+    pub fn shown(&self) -> Vec<&Row> {
+        if self.filter.is_empty() {
+            return self.rows.iter().collect();
+        }
+        let needle = self.filter.to_lowercase();
+        self.rows.iter().filter(|r| r.label.to_lowercase().contains(&needle)).collect()
+    }
+
+    /// What the user has typed to narrow the list.
+    #[must_use]
+    pub fn filter(&self) -> &str {
+        &self.filter
     }
 
     /// Put the cursor on the row about `choice`, if there is one.
@@ -112,7 +145,7 @@ impl Picker {
     /// What `<CR>` would take.
     #[must_use]
     pub fn selected(&self) -> Option<Choice> {
-        self.rows.get(self.cursor).map(|r| r.choice)
+        self.shown().get(self.cursor).map(|r| r.choice)
     }
 
     /// One keystroke.
@@ -131,24 +164,55 @@ impl Picker {
             (KeyCode::Enter, false) => {
                 return self.selected().map_or(Picked::Cancelled, Picked::Taken);
             }
-            // `q` as well, which is what copy mode already means by it and what
-            // every other list in a terminal answers to.
-            (KeyCode::Esc, _) | (KeyCode::Char('q'), false) | (KeyCode::Char('c'), true) => {
-                return Picked::Cancelled;
+            // **`<Esc>` only, once there is a filter to clear.** `q` and `j`
+            // are letters, and a list you can type into cannot keep them as
+            // commands: a user filtering for `jq` would have closed the box on
+            // its first letter. So the motion letters answer only while the
+            // filter is empty, and `<Esc>` clears a filter before it closes the
+            // box -- one key, two steps, which is what every other filtered
+            // list does.
+            (KeyCode::Esc, _) if !self.filter.is_empty() => {
+                self.filter.clear();
+                self.cursor = 0;
             }
-            (KeyCode::Down, false) | (KeyCode::Char('j'), false) | (KeyCode::Char('n'), true) => {
-                self.move_by(1);
+            (KeyCode::Esc, _) | (KeyCode::Char('c'), true) => return Picked::Cancelled,
+            (KeyCode::Char('q'), false) if self.filter.is_empty() => return Picked::Cancelled,
+            (KeyCode::Down, false) | (KeyCode::Char('n'), true) => self.move_by(1),
+            (KeyCode::Up, false) | (KeyCode::Char('p'), true) => self.move_by(-1),
+            (KeyCode::Char('j'), false) if self.filter.is_empty() => self.move_by(1),
+            (KeyCode::Char('k'), false) if self.filter.is_empty() => self.move_by(-1),
+            (KeyCode::Home, false) => self.cursor = 0,
+            (KeyCode::Char('g'), false) if self.filter.is_empty() => self.cursor = 0,
+            (KeyCode::End, false) => self.cursor = self.shown().len().saturating_sub(1),
+            (KeyCode::Char('G'), false) if self.filter.is_empty() => {
+                self.cursor = self.shown().len().saturating_sub(1);
             }
-            (KeyCode::Up, false) | (KeyCode::Char('k'), false) | (KeyCode::Char('p'), true) => {
-                self.move_by(-1);
+            // The typing. `<C-u>` clears the whole filter, which is the one
+            // line-editing key worth having in a box with no line editor.
+            (KeyCode::Backspace, false) => {
+                self.filter.pop();
+                self.clamp_cursor();
             }
-            (KeyCode::Home, false) | (KeyCode::Char('g'), false) => self.cursor = 0,
-            (KeyCode::End, false) | (KeyCode::Char('G'), false) => {
-                self.cursor = self.rows.len().saturating_sub(1);
+            (KeyCode::Char('u'), true) => {
+                self.filter.clear();
+                self.cursor = 0;
+            }
+            (KeyCode::Char(c), false) if !c.is_control() => {
+                self.filter.push(c);
+                // To the top on every keystroke: the row that was current may
+                // not be in the list any more, and the first match is what a
+                // user who has just typed a letter is looking at.
+                self.cursor = 0;
             }
             _ => {}
         }
         Picked::Open
+    }
+
+    /// Keep the cursor inside the filtered list.
+    fn clamp_cursor(&mut self) {
+        let last = self.shown().len().saturating_sub(1);
+        self.cursor = self.cursor.min(last);
     }
 
     /// Move the cursor, stopping at the ends.
@@ -157,10 +221,11 @@ impl Picker {
     /// reappeared at the top would make "is that all of them?" a question the
     /// user cannot answer by holding `j`.
     pub fn move_by(&mut self, delta: i32) {
-        if self.rows.is_empty() {
+        let shown = self.shown().len();
+        if shown == 0 {
             return;
         }
-        let last = self.rows.len() - 1;
+        let last = shown - 1;
         let next = i64::try_from(self.cursor).unwrap_or(0) + i64::from(delta);
         self.cursor = usize::try_from(next.max(0)).unwrap_or(0).min(last);
     }
@@ -177,33 +242,50 @@ impl Picker {
         // the alternative to deriving it twice is a box that highlights a row
         // it did not draw.
         let height = usize::from(area.h).saturating_sub(7).max(1);
+        let matching = self.shown();
         let page = self.cursor / height;
         let start = page * height;
-        let shown: Vec<&Row> = self.rows.iter().skip(start).take(height).collect();
+        let shown: Vec<&&Row> = matching.iter().skip(start).take(height).collect();
 
         let width = usize::from(area.w).saturating_sub(4).clamp(1, WIDEST);
         let body: Vec<String> = if shown.is_empty() {
-            vec![pad_to(EMPTY, width)]
+            vec![pad_to(if self.filter.is_empty() { EMPTY } else { NO_MATCH }, width)]
         } else {
             shown.iter().map(|r| pad_to(&r.label, width)).collect()
         };
 
-        let pages = self.rows.len().div_ceil(height).max(1);
-        let footer = if self.rows.is_empty() {
-            "<Esc> closes".to_owned()
+        // The filter goes in the caption, where the user is looking, rather
+        // than on a row of its own: a box that grew a row the moment you typed
+        // into it would move the list under the cursor.
+        let caption = if self.filter.is_empty() {
+            self.caption.clone()
+        } else {
+            format!("{} · /{}", self.caption, self.filter)
+        };
+
+        let pages = matching.len().div_ceil(height).max(1);
+        // `3 of 47 (12 shown)` -- the total is what the user is choosing from
+        // and the filtered count is what they are looking at, and a footer that
+        // printed only the second would hide how much the filter had hidden.
+        let of = if self.filter.is_empty() {
+            format!("{}", self.rows.len())
+        } else {
+            format!("{} of {} shown", matching.len(), self.rows.len())
+        };
+        let footer = if matching.is_empty() {
+            "<Esc> clears the filter · <Esc> again closes".to_owned()
         } else if pages > 1 {
             format!(
-                "{} of {} · page {} of {pages} · <CR> takes · <Esc> abandons",
+                "{} of {of} · page {} of {pages} · <CR> takes · <Esc> abandons",
                 self.cursor + 1,
-                self.rows.len(),
                 page + 1
             )
         } else {
-            format!("{} of {} · <CR> takes · <Esc> abandons", self.cursor + 1, self.rows.len())
+            format!("{} of {of} · <CR> takes · <Esc> abandons", self.cursor + 1)
         };
 
-        let mut panel = Panel::boxed(&self.caption, &body, &footer, area)?;
-        if !self.rows.is_empty() {
+        let mut panel = Panel::boxed(&caption, &body, &footer, area)?;
+        if !matching.is_empty() {
             let row = u16::try_from(self.cursor - start).unwrap_or(0) + Panel::BODY_TOP;
             if row < panel.rect.h {
                 panel.highlight = Some(Rect::new(1, row, panel.rect.w.saturating_sub(2), 1));
@@ -219,18 +301,21 @@ const WIDEST: usize = 64;
 /// What an empty picker says, which is a sentence rather than a blank row.
 const EMPTY: &str = "nothing to choose from";
 
-/// Clip or pad `s` to exactly `width` characters.
+/// What a picker whose filter matches nothing says, which is a different fact
+/// from an empty one: there *are* rows, and the user has typed past them.
+const NO_MATCH: &str = "nothing matches";
+
+/// Clip or pad `s` to exactly `width` display **columns**.
 ///
 /// Padded so that the highlight covers the whole row rather than the word on
 /// it: a reverse-video label with plain space beside it reads as a different
-/// row for every length of label.
+/// row for every length of label. In columns rather than `char`s because that
+/// is the bug this padding exists to avoid, one layer down -- a label with a
+/// combining mark in it counted two `char`s for one column and came up a column
+/// short, so the highlight stopped before the row ended. See
+/// [`crate::paint::fit`].
 fn pad_to(s: &str, width: usize) -> String {
-    let mut out: String = s.chars().take(width).collect();
-    let have = out.chars().count();
-    if have < width {
-        out.push_str(&" ".repeat(width - have));
-    }
-    out
+    crate::paint::fit(s, width)
 }
 
 #[cfg(test)]
@@ -268,7 +353,13 @@ mod tests {
         assert_eq!(hl.h, 1);
         assert_eq!(hl.w, panel.rect.w - 2, "the whole row, not the word on it");
         for line in &panel.lines {
-            assert_eq!(line.chars().count(), usize::from(panel.rect.w), "{line:?}");
+            assert_eq!(
+                crate::paint::width_of(line),
+                usize::from(panel.rect.w),
+                "columns, not characters: this is the invariant `paint::draw_panel` writes \
+                 cells against -- see `paint::fit` -- and it used to be asserted in `char`s by \
+                 code that padded in `char`s, so both agreed and both were wrong: {line:?}"
+            );
         }
     }
 
@@ -361,5 +452,156 @@ mod tests {
         let p = picker(3);
         assert!(p.panel(Rect::new(0, 0, 23, 20)).is_none());
         assert!(p.panel(Rect::new(0, 0, 80, 6)).is_none());
+    }
+
+    // ------------------------------------------------------------ filtering
+
+    fn many(n: usize) -> Picker {
+        let rows = (0..n)
+            .map(|i| {
+                Row::new(
+                    format!("agent-{i}"),
+                    Choice::Agent(RunId::from_parts(u32::try_from(i).unwrap_or(0), 1)),
+                )
+            })
+            .collect();
+        Picker::new("agents", rows)
+    }
+
+    /// **The thing 47 rows needed.** Paging worked and `j` worked; neither is
+    /// an answer to a list with forty things in it, and typeahead is the
+    /// affordance every list picker has now.
+    #[test]
+    fn typing_narrows_the_list_and_the_caption_says_what_was_typed() {
+        let mut p = many(30);
+        assert_eq!(p.shown().len(), 30);
+
+        for c in "agent-1".chars() {
+            assert_eq!(p.key(Key::char(c)), Picked::Open, "typing never answers the box");
+        }
+        // agent-1, and agent-10..19.
+        assert_eq!(
+            p.shown().len(),
+            11,
+            "{:?}",
+            p.shown().iter().map(|r| &r.label).collect::<Vec<_>>()
+        );
+        assert_eq!(p.filter(), "agent-1");
+
+        let panel = p.panel(AREA).expect("fits");
+        let text = panel.lines.join("\n");
+        assert!(text.contains("/agent-1"), "the caption carries the filter: {text}");
+        assert!(text.contains("11 of 30 shown"), "and the footer both counts: {text}");
+    }
+
+    /// A filter that matches nothing says so, and says a different thing from
+    /// an empty picker: there *are* rows, and the user has typed past them.
+    #[test]
+    fn a_filter_that_matches_nothing_says_nothing_matches() {
+        let mut p = many(5);
+        for c in "zzz".chars() {
+            let _ = p.key(Key::char(c));
+        }
+        assert!(p.shown().is_empty());
+        let text = p.panel(AREA).expect("fits").lines.join("\n");
+        assert!(text.contains("nothing matches"), "{text}");
+        assert!(!text.contains("nothing to choose from"), "which is the other fact: {text}");
+        assert_eq!(p.selected(), None, "and `<CR>` has nothing to take");
+    }
+
+    /// **The letters stop being commands once there is a filter.** `j`, `k`,
+    /// `q`, `g` and `G` are letters, and a user filtering for `jq` would have
+    /// closed the box on its first keystroke.
+    #[test]
+    fn the_motion_letters_are_typing_once_a_filter_has_started() {
+        let mut p = many(5);
+        assert_eq!(p.key(Key::char('q')), Picked::Cancelled, "with no filter, q still closes");
+
+        let mut p = many(5);
+        let _ = p.key(Key::char('a'));
+        assert_eq!(p.key(Key::char('q')), Picked::Open, "with one, it is a letter");
+        assert_eq!(p.filter(), "aq");
+
+        // The arrows and <C-n>/<C-p> keep working, which is why losing the
+        // letters costs nothing.
+        let mut p = many(5);
+        let _ = p.key(Key::char('a'));
+        let _ = p.key(Key::plain(KeyCode::Down));
+        assert_eq!(p.selected(), Some(Choice::Agent(RunId::from_parts(1, 1))));
+        let _ = p.key(Key::ctrl('p'));
+        assert_eq!(p.selected(), Some(Choice::Agent(RunId::from_parts(0, 1))));
+    }
+
+    /// `<Esc>` clears a filter before it closes the box: one key, two steps,
+    /// which is what every other filtered list does.
+    #[test]
+    fn escape_clears_the_filter_first_and_closes_second() {
+        let mut p = many(5);
+        let _ = p.key(Key::char('a'));
+        assert_eq!(p.key(Key::plain(KeyCode::Esc)), Picked::Open, "the first clears");
+        assert_eq!(p.filter(), "");
+        assert_eq!(p.shown().len(), 5, "and the whole list is back");
+        assert_eq!(p.key(Key::plain(KeyCode::Esc)), Picked::Cancelled, "the second closes");
+    }
+
+    /// Backspace walks it back, one character at a time.
+    #[test]
+    fn backspace_widens_the_filter_again() {
+        let mut p = many(30);
+        for c in "agent-12".chars() {
+            let _ = p.key(Key::char(c));
+        }
+        assert_eq!(p.shown().len(), 1);
+        let _ = p.key(Key::plain(KeyCode::Backspace));
+        assert_eq!(p.filter(), "agent-1");
+        assert_eq!(p.shown().len(), 11);
+        let _ = p.key(Key::ctrl('u'));
+        assert_eq!(p.filter(), "", "<C-u> clears the lot");
+        assert_eq!(p.shown().len(), 30);
+    }
+
+    /// **The property the filter rests on.** `Choice` is an id rather than an
+    /// index, so `<CR>` takes the row the user is looking at however much the
+    /// list has narrowed -- which is what makes this feature a small change
+    /// rather than a rework of what a selection means.
+    #[test]
+    fn the_filtered_selection_is_the_row_on_screen_and_not_an_index() {
+        let mut p = many(30);
+        for c in "agent-25".chars() {
+            let _ = p.key(Key::char(c));
+        }
+        let rows = p.shown();
+        assert_eq!(rows.len(), 1);
+        let expected = rows[0].choice;
+        assert_eq!(p.key(Key::plain(KeyCode::Enter)), Picked::Taken(expected));
+        assert_eq!(expected, Choice::Agent(RunId::from_parts(25, 1)));
+    }
+
+    /// The case insensitivity is the whole of the matching rule, so it is
+    /// asserted rather than assumed.
+    #[test]
+    fn the_match_is_a_case_insensitive_substring_and_not_a_subsequence() {
+        let rows = vec![
+            Row::new("Fix-Parser", Choice::Agent(RunId::from_parts(1, 1))),
+            Row::new("prefix", Choice::Agent(RunId::from_parts(2, 1))),
+        ];
+        let mut p = Picker::new("agents", rows);
+        for c in "fix".chars() {
+            let _ = p.key(Key::char(c));
+        }
+        assert_eq!(p.shown().len(), 2, "case is ignored, and `fix` is inside `prefix`");
+
+        let mut p = Picker::new(
+            "agents",
+            vec![Row::new("fix-parser", Choice::Agent(RunId::from_parts(1, 1)))],
+        );
+        for c in "fxp".chars() {
+            let _ = p.key(Key::char(c));
+        }
+        assert!(
+            p.shown().is_empty(),
+            "a subsequence is not a match: that is a second ranking \
+             system to explain and these rows are short names"
+        );
     }
 }

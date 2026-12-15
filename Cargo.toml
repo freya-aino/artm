@@ -40,6 +40,13 @@ postcard = { version = "1.2.0", features = ["use-std"], default-features = false
 rustix = { version = "1.1.6", default-features = false }
 serde = { version = "1.0.230", features = ["derive", "std"], default-features = false }
 serde_json = { version = "1.0.157", features = ["std"], default-features = false }
+# SIGWINCH, and nothing else. `flag::register` is a **safe** function: the
+# unsafety is encapsulated in the lower `signal-hook-registry` layer, the
+# handler only sets an `AtomicBool`, and the returned guard unregisters on drop.
+# So this closes README gap 2 -- "`rustix`'s `sigaction` is `unsafe` and this
+# tree forbids `unsafe` outside `artm-pty`" was a true premise with a false
+# conclusion -- at the cost of one dependency and no `unsafe` in this tree.
+signal-hook = { version = "0.3.18", default-features = false, features = ["iterator"] }
 smallvec = { version = "1.16.6", features = ["union", "const_generics"], default-features = false }
 thiserror = { version = "2.0.21", default-features = false, features = ["std"] }
 toml = { version = "1.2.3", default-features = false, features = ["parse", "display", "serde"] }

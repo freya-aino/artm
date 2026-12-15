@@ -84,7 +84,8 @@ use std::time::{Duration, Instant};
 
 use artm_core::{Dir, Error, Pos, Result, RunId, SessionId, Size, TaskState, WindowId};
 use artm_proto::{
-    ClientMsg, DaemonMsg, LayoutOp, PaneSummary, RunAction, ScrollTarget, SessionSnapshot,
+    ClientMsg, DaemonMsg, Event, LayoutOp, PaneSummary, Payload, RunAction, RunEvent, ScrollTarget,
+    SessionSnapshot,
 };
 use artm_term::{RenderBackend, TermCaps};
 
@@ -196,6 +197,15 @@ impl Timer {
 /// the screen, and a quarter of a second is invisible.
 pub const LOOP_READ_TIMEOUT: Duration = Duration::from_millis(250);
 
+/// How long a note stays on the status row before it expires.
+///
+/// Five seconds: long enough to read a sentence the user did not expect, short
+/// enough that one they have already acted on is gone before it can be mistaken
+/// for a fresh one. Served by [`Timer`] rather than by the idle tick, so a note
+/// on an otherwise silent client disappears when it said it would rather than
+/// up to [`IDLE_TICK`] later.
+pub const NOTE_TTL: Duration = Duration::from_secs(5);
+
 /// How much terminal input is read at a time.
 ///
 /// A read size and not a cap: a larger paste simply takes more reads, and the
@@ -236,8 +246,21 @@ impl Exit {
     pub fn describe(self) -> String {
         match self {
             Self::Detached => "detached; the runs keep going (`artm ls` to see them)".to_owned(),
-            Self::SessionKilled => "the session was killed".to_owned(),
-            Self::DaemonStopped => "the daemon stopped".to_owned(),
+            // The same treatment `Detached` gets, and for the same reason:
+            // what ended, and what survived. A bare "the session was killed"
+            // leaves a user who has just lost a screenful of agents with no
+            // answer to the only question they have -- whether anything else
+            // is still running.
+            Self::SessionKilled => {
+                "the project was killed; its agents and shells went with it (`artm ls` for \
+                 anything still running)"
+                    .to_owned()
+            }
+            Self::DaemonStopped => {
+                "the daemon stopped, so every project it served ended with it (`artm ls` \
+                 will start a new one and find nothing)"
+                    .to_owned()
+            }
             Self::LastPaneExited { pane, code } => format!(
                 "{pane} exited{}; it was the last pane, so the project ended with it",
                 match code {
@@ -334,13 +357,29 @@ pub struct Wake {
     pub input: bool,
     /// The socket has bytes to read, or has hung up.
     pub wire: bool,
+    /// The terminal changed size and said so.
+    ///
+    /// **What the 100 ms tick used to be the only answer to.** The README said
+    /// a resize is noticed by re-measuring on the tick "because `rustix`'s
+    /// `sigaction` is `unsafe` and this tree forbids `unsafe` outside
+    /// `artm-pty`" -- a true premise with a false conclusion.
+    /// `signal_hook::flag::register` is a **safe** function: the unsafety lives
+    /// in the lower registry layer, the handler only sets an `AtomicBool`,
+    /// which is what makes it sound, and the guard unregisters on drop. The
+    /// user-visible cost of the tick was up to 100 ms of wrong-sized, wrapped,
+    /// misaligned screen on every resize -- continuous while a window edge is
+    /// being dragged.
+    ///
+    /// The tick stays as the backstop, so a terminal that resizes without
+    /// signalling is still noticed, just later.
+    pub resized: bool,
 }
 
 impl Wake {
     /// Nothing happened; the timeout expired.
     #[must_use]
     pub const fn is_idle(self) -> bool {
-        !self.input && !self.wire
+        !self.input && !self.wire && !self.resized
     }
 }
 
@@ -374,13 +413,39 @@ pub trait Driver: std::fmt::Debug {
 pub struct Terminal {
     tty: std::os::fd::OwnedFd,
     wire: std::os::fd::OwnedFd,
+    /// Set by the `SIGWINCH` handler. See [`Wake::resized`].
+    ///
+    /// `None` when the registration failed, which is not worth refusing an
+    /// attachment over: the tick is the backstop and a client that re-measures
+    /// within 100 ms is the behaviour this tree shipped for its whole life.
+    winch: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    /// Unregisters on drop, which is why it is held rather than discarded: a
+    /// handler that outlived the flag it writes to would be writing into a
+    /// freed allocation.
+    _winch_guard: Option<signal_hook::SigId>,
 }
 
 impl Terminal {
     /// Wrap a duplicate of the terminal and a duplicate of the socket.
+    ///
+    /// Registers a `SIGWINCH` flag, so a resize interrupts the poll rather than
+    /// waiting out the tick. **No `unsafe` at this call site or anywhere below
+    /// it in this tree**: `flag::register` encapsulates it, and the handler
+    /// does nothing but store `true`.
     #[must_use]
-    pub const fn new(tty: std::os::fd::OwnedFd, wire: std::os::fd::OwnedFd) -> Self {
-        Self { tty, wire }
+    pub fn new(tty: std::os::fd::OwnedFd, wire: std::os::fd::OwnedFd) -> Self {
+        let winch = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let guard = signal_hook::flag::register(
+            signal_hook::consts::SIGWINCH,
+            std::sync::Arc::clone(&winch),
+        )
+        .ok();
+        Self { tty, wire, winch: guard.is_some().then_some(winch), _winch_guard: guard }
+    }
+
+    /// Take the resize flag, if a resize was signalled since it was last read.
+    fn took_winch(&self) -> bool {
+        self.winch.as_ref().is_some_and(|f| f.swap(false, std::sync::atomic::Ordering::Relaxed))
     }
 }
 
@@ -393,14 +458,23 @@ impl Driver for Terminal {
             tv_sec: i64::try_from(timeout.as_secs()).unwrap_or(i64::MAX),
             tv_nsec: i64::from(timeout.subsec_nanos()),
         };
+        // Before the poll as well as after it: a `SIGWINCH` that arrived while
+        // the loop was drawing is one the poll will never see, because the
+        // handler had already run by the time the wait started.
+        let early = self.took_winch();
         match poll(&mut fds, Some(&ts)) {
-            Ok(0) => Ok(Wake::default()),
-            Ok(_) => {
-                Ok(Wake { input: !fds[0].revents().is_empty(), wire: !fds[1].revents().is_empty() })
+            Ok(0) => Ok(Wake { resized: early || self.took_winch(), ..Wake::default() }),
+            Ok(_) => Ok(Wake {
+                input: !fds[0].revents().is_empty(),
+                wire: !fds[1].revents().is_empty(),
+                resized: early || self.took_winch(),
+            }),
+            // A signal interrupted the wait -- `SIGWINCH` itself, most often,
+            // now that one is handled. Not an error, and the flag says whether
+            // it was the one worth re-measuring for.
+            Err(rustix::io::Errno::INTR) => {
+                Ok(Wake { resized: early || self.took_winch(), ..Wake::default() })
             }
-            // A signal interrupted the wait. Not an error, and not an event
-            // either: the loop re-measures and waits again.
-            Err(rustix::io::Errno::INTR) => Ok(Wake::default()),
             Err(e) => Err(Error::Io(std::io::Error::from(e))),
         }
     }
@@ -643,6 +717,116 @@ pub enum Doom {
     Pane { window: WindowId, pane: artm_core::PaneId },
 }
 
+/// How badly the status row wants to keep a segment.
+///
+/// **The inverse of durability.** A segment that is a standing fact about the
+/// session -- which tabs exist, what the project is called -- is cheap to lose,
+/// because the screen says it anyway and it will still be true next frame. A
+/// segment that is a one-off message is expensive to lose, because the status
+/// row is the only place it was ever going to appear.
+///
+/// Ordered lowest-priority first, so `Ord` sorts the droppable ones to the
+/// front and [`Segment::compose`] can drop from there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Priority {
+    /// The selected run and its state. Re-derivable: it is the row the cursor
+    /// is on, which the sidebar is already showing.
+    Turn,
+    /// The session's name, which the sidebar shows as a project row.
+    Session,
+    /// The tab ring. A fact about the session that is true all the time.
+    Tabs,
+    /// Which pane has the keyboard, and on what terms.
+    Lease,
+    /// How far back a scrolled pane is. Above the standing facts because
+    /// without it a scrolled pane is indistinguishable from a hung one.
+    Scrolled,
+    /// The roster's counts, which are the product's whole signal.
+    Roster,
+    /// The input mode, which decides what the next keystroke does.
+    Mode,
+    /// That events were dropped, so every count above is understated.
+    Lagged,
+    /// The half-typed chord. The user is mid-gesture and this is the only
+    /// evidence of it.
+    Pending,
+    /// What just happened. The only copy of a sentence the user needs now.
+    Note,
+}
+
+impl Priority {
+    /// The onboarding hint, which is the one segment that is furniture until
+    /// it has done its job and then is not wanted at all. Below everything.
+    const HINT: Self = Self::Turn;
+}
+
+/// One piece of the status row, with how badly it wants to be there.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Segment {
+    pub priority: Priority,
+    pub text: String,
+}
+
+impl Segment {
+    fn new(priority: Priority, text: impl Into<String>) -> Self {
+        Self { priority, text: text.into() }
+    }
+
+    /// Join what fits into `cols` display columns, dropping whole segments
+    /// lowest-priority first.
+    ///
+    /// **Whole segments, and never a cut word.** A row clipped mid-sentence is
+    /// worse than one sentence short: the user cannot tell whether the rest
+    /// said something that changes its meaning, and
+    /// `"the agents pane takes no typ"` reads as a bug rather than as a
+    /// refusal. What was dropped is marked with a trailing `…` so that a short
+    /// row is visibly short.
+    ///
+    /// **A note that will not fit beside anything gets the whole row.** A user
+    /// who has just pressed a key cares about nothing else that frame, and the
+    /// mode indicator is two letters they can rediscover by pressing `<Esc>`.
+    #[must_use]
+    pub fn compose(segments: &[Self], cols: usize) -> String {
+        const SEP: &str = " · ";
+        if cols == 0 || segments.is_empty() {
+            return String::new();
+        }
+        // `None` once a segment has been dropped, so the surviving ones keep
+        // their composed order without being re-sorted back into it.
+        let mut keep: Vec<Option<&Self>> = segments.iter().map(Some).collect();
+        // Lowest priority first, so the cheapest segment is the first to go.
+        // Stable, so two segments of one priority go in composed order.
+        let mut order: Vec<usize> = (0..segments.len()).collect();
+        order.sort_by_key(|&i| segments[i].priority);
+
+        let width = |keep: &[Option<&Self>]| -> usize {
+            let live = keep.iter().flatten().count();
+            let text: usize = keep.iter().flatten().map(|s| crate::paint::width_of(&s.text)).sum();
+            text + live.saturating_sub(1) * crate::paint::width_of(SEP)
+        };
+
+        let mut dropped = 0usize;
+        for &i in &order {
+            if width(&keep) <= cols || keep.iter().flatten().count() <= 1 {
+                break;
+            }
+            keep[i] = None;
+            dropped += 1;
+        }
+
+        let marker = if dropped > 0 { "…" } else { "" };
+        let budget = cols.saturating_sub(crate::paint::width_of(marker));
+        // Still too wide with one segment left: that one segment is a sentence
+        // longer than the terminal, so it is clipped rather than dropped --
+        // half a refusal beats none, and `clip` marks the cut itself.
+        let joined = keep.iter().flatten().map(|s| s.text.as_str()).collect::<Vec<_>>().join(SEP);
+        if crate::paint::width_of(&joined) > budget {
+            return crate::status::clip(&joined, u16::try_from(cols).unwrap_or(u16::MAX));
+        }
+        format!("{joined}{marker}")
+    }
+}
+
 /// An attached client: the panes, the mirror, the roster and the loop.
 #[derive(Debug)]
 pub struct Attachment<D: Duplex> {
@@ -768,10 +952,52 @@ pub struct Attachment<D: Duplex> {
     /// it made and does **not** move this client's attachment, so the client
     /// has to ask for that itself once it knows the id.
     follow_new_session: bool,
-    /// The last thing worth saying on the status row.
-    note: String,
+    /// The last thing worth saying on the status row, and when it was said.
+    ///
+    /// **The timestamp is what makes it a message rather than furniture.** This
+    /// was a plain `String`, cleared on some paths and overwritten on others
+    /// and expired by nothing, so `"bell in pane 4"` from ten minutes ago sat
+    /// on the row looking exactly like an answer to the key just pressed. The
+    /// user had no way to tell the two apart, and this row is the client's only
+    /// channel for *what just happened*.
+    ///
+    /// Expiry rather than a rendered age: an age (`"4m ago"`) keeps a stale
+    /// sentence on screen and merely annotates it, when the sentence had
+    /// already stopped being worth the width. It also hands that width back to
+    /// [`Attachment::status_line`] most of the time. See [`NOTE_TTL`] and
+    /// [`Attachment::expire_note`].
+    note: Option<(String, Instant)>,
     /// What `ui.mouse` says the mouse is for. See [`Attachment::follow_modes`].
     mouse: artm_config::schema::MouseMode,
+    /// `[notify]`, which nothing read until this client did.
+    ///
+    /// See [`Attachment::queue_notification`]. The half served here is the half
+    /// that reaches **the terminal the user is in front of** -- the bell and an
+    /// escape sequence -- which is the half that works over ssh. `command` and
+    /// `coalesce` still need the daemon, because a notification you get when no
+    /// client is attached is the whole point of them and this loop is not
+    /// running then.
+    notify: artm_config::schema::NotifyConfig,
+    /// Which sequence to emit, resolved once at startup.
+    notify_protocol: artm_term::notify::Protocol,
+    /// When the last notification went out, for `notify.min_interval`.
+    ///
+    /// One clock for the client rather than one per run: the interval exists to
+    /// stop a burst of transitions becoming a burst of notifications, and five
+    /// runs finishing together is exactly that burst.
+    notified_at: Option<Instant>,
+    /// Whether the which-key panel has been opened in this attachment.
+    ///
+    /// What turns [`Priority::HINT`] off. One attachment and not one install:
+    /// a user who has just learned the keyboard does not need telling again
+    /// this session, and one who attaches next week may well have forgotten.
+    help_seen: bool,
+    /// Notifications waiting for a backend to write them.
+    ///
+    /// Queued rather than sent where the transition is noticed, because
+    /// [`Self::absorb`] has no backend -- the same shape as
+    /// [`Self::copy_request`], flushed in the same place for the same reason.
+    pending_notifications: Vec<(String, String, bool)>,
     /// What is selected in the shell pane, by either hand. See [`Marked`].
     marked: Option<Marked>,
     /// Copy mode's cursor, as an absolute line of the pane's transcript.
@@ -863,8 +1089,20 @@ impl<D: Duplex> Attachment<D> {
             events: Self::seeded_log(loaded),
             chord_hint_after: Duration::from_millis(loaded.config.keymap.which_key_delay.0),
             follow_new_session: false,
-            note: Self::opening_note(loaded),
+            note: Self::opening_note(loaded).map(|n| (n, Instant::now())),
             mouse: loaded.config.ui.mouse,
+            notify_protocol: match loaded.config.notify.protocol {
+                artm_config::schema::NotifyProtocol::Detect => {
+                    artm_term::notify::Protocol::from_env()
+                }
+                artm_config::schema::NotifyProtocol::Kitty => artm_term::notify::Protocol::Kitty,
+                artm_config::schema::NotifyProtocol::Osc777 => artm_term::notify::Protocol::Osc777,
+                artm_config::schema::NotifyProtocol::None => artm_term::notify::Protocol::None,
+            },
+            notify: loaded.config.notify.clone(),
+            notified_at: None,
+            help_seen: false,
+            pending_notifications: Vec::new(),
             marked: None,
             copy_cursor: None,
             pattern: None,
@@ -920,15 +1158,82 @@ impl<D: Duplex> Attachment<D> {
     /// Cleared by the first prompt or picker, like every other note. That is
     /// the right lifetime for the *pointer*; the warnings themselves are in the
     /// overlay and stay.
-    fn opening_note(loaded: &artm_config::Loaded) -> String {
-        let (first, rest) = match loaded.warnings.split_first() {
-            Some((first, rest)) => (first, rest),
-            None => return String::new(),
-        };
+    fn opening_note(loaded: &artm_config::Loaded) -> Option<String> {
+        let (first, rest) = loaded.warnings.split_first()?;
         let more = if rest.is_empty() { String::new() } else { format!(" (+{} more)", rest.len()) };
-        match loaded.keymap.chord_for(artm_config::Mode::Normal, "view.event_log") {
+        Some(match loaded.keymap.chord_for(artm_config::Mode::Normal, "view.event_log") {
             Some(chord) => format!("{first}{more} — {chord}"),
             None => format!("{first}{more}"),
+        })
+    }
+
+    /// Say something on the status row, starting its clock.
+    ///
+    /// Every refusal, every confirmation and every piece of news in the attach
+    /// loop goes through here, which is what gives them one lifetime instead of
+    /// each call site's. An empty string clears rather than drawing a bare
+    /// separator: several callers compose their text conditionally and
+    /// `unwrap_or_default` is the idiom they reach for.
+    fn note(&mut self, text: impl Into<String>) {
+        let text = text.into();
+        if text.is_empty() {
+            self.clear_note();
+            return;
+        }
+        self.note = Some((text, Instant::now()));
+        self.needs_paint = true;
+    }
+
+    /// What the row is saying, or `""`.
+    ///
+    /// The whole of what a reader needs: expiry is [`Self::expire_note`]'s job
+    /// and runs once per pass before the paint, so anything still here is
+    /// current by construction and no caller has to ask the clock twice.
+    #[must_use]
+    pub fn note_text(&self) -> &str {
+        self.note.as_ref().map_or("", |(text, _)| text.as_str())
+    }
+
+    /// Add to what the row is already saying, keeping the original clock.
+    ///
+    /// For the one caller with a second sentence about the *same* event —
+    /// [`Self::split_agent`], whose footnote is about the spawn it has just
+    /// reported. Restarting the clock would give a two-part message a longer
+    /// life than a one-part one for no reason the user could see.
+    fn amend_note(&mut self, text: &str) {
+        match &mut self.note {
+            Some((note, _)) => {
+                note.push_str(text);
+                self.needs_paint = true;
+            }
+            // Nothing to amend means the spawn said nothing, which cannot
+            // happen today — `spawn_harness` returning `true` has always set a
+            // note first. Saying the footnote alone beats dropping it.
+            None => self.note(text.trim_start_matches([' ', '—']).trim()),
+        }
+    }
+
+    /// Take the row's message down.
+    fn clear_note(&mut self) {
+        if self.note.take().is_some() {
+            self.needs_paint = true;
+        }
+    }
+
+    /// Drop a note that has outlived [`NOTE_TTL`], and ask to be woken for one
+    /// that has not.
+    ///
+    /// Called from [`Self::settle_states`], which runs once per pass after the
+    /// wake and before the next paint, so an expiry becomes a repaint on the
+    /// pass it happens on rather than on the next keystroke.
+    fn expire_note(&mut self, now: Instant) {
+        let Some((_, at)) = &self.note else { return };
+        let deadline = *at + NOTE_TTL;
+        if now >= deadline {
+            self.note = None;
+            self.needs_paint = true;
+        } else {
+            self.wake.request(deadline);
         }
     }
 
@@ -973,6 +1278,8 @@ impl<D: Duplex> Attachment<D> {
             attached: self.session,
             active_window: self.active_window,
             appearance: self.appearance,
+            keys: self.router.keymap(),
+            unicode: self.caps.unicode,
         }
     }
 
@@ -1181,6 +1488,7 @@ impl<D: Duplex> Attachment<D> {
             self.poll_changes()?;
         }
         self.flush_copy(backend)?;
+        self.flush_notifications(backend)?;
         self.follow_modes(backend)?;
         self.check_size(driver, backend)?;
         Ok(self.exit)
@@ -1223,6 +1531,10 @@ impl<D: Duplex> Attachment<D> {
         if let Some(at) = self.roster.next_deadline() {
             self.wake.request(at);
         }
+        // After the clear, for the same reason the roster's deadline is after
+        // it: this is the one place the loop decides when it next wants waking,
+        // and a note that had asked earlier would have its request dropped here.
+        self.expire_note(now);
     }
 
     /// Release a byte the decoder is holding, and **never** a chord.
@@ -1405,6 +1717,9 @@ impl<D: Duplex> Attachment<D> {
                 for ev in events {
                     self.roster.apply(ev);
                     self.events.absorb(ev, &self.roster);
+                    // After the fold, so the notification reports the state the
+                    // roster now holds rather than the one it is leaving.
+                    self.queue_notification(ev);
                 }
                 self.spaces.apply_all(events);
                 // A project or an agent that turned up while attached is
@@ -1431,11 +1746,11 @@ impl<D: Duplex> Attachment<D> {
                 self.needs_paint = true;
             }
             DaemonMsg::PaneExit { pane, code, signal } => {
-                self.note = match (code, signal) {
+                self.note(match (code, signal) {
                     (Some(c), _) => format!("pane {pane} exited ({c})"),
                     (None, Some(s)) => format!("pane {pane} was signalled ({s})"),
                     (None, None) => format!("pane {pane} exited"),
-                };
+                });
                 // Recorded on the summary too, not just said once. The daemon
                 // refuses input for a pane with no child, and the only other
                 // place this client learns that a pane has died is the next
@@ -1450,7 +1765,7 @@ impl<D: Duplex> Attachment<D> {
             }
             DaemonMsg::PaneTitle { .. } => self.needs_paint = true,
             DaemonMsg::PaneBell { pane } => {
-                self.note = format!("bell in pane {pane}");
+                self.note(format!("bell in pane {pane}"));
                 self.needs_paint = true;
             }
             DaemonMsg::Detached => self.exit = Some(Exit::Detached),
@@ -1470,7 +1785,7 @@ impl<D: Duplex> Attachment<D> {
             // run that has gone — and dropping the session over one would lose
             // the screen the user came to read.
             DaemonMsg::Error { code, text } => {
-                self.note = format!("{text} ({code:?})");
+                self.note(format!("{text} ({code:?})"));
                 // Whatever was refused, a session that was not made is not one
                 // to follow. Left armed, the next rebuild's `Attached` would be
                 // answered with an attach to the session this client is already
@@ -1761,7 +2076,7 @@ impl<D: Duplex> Attachment<D> {
             Dispatch::Action { action, count } => self.action(&action, count)?,
             Dispatch::ModeChanged(mode) => {
                 self.pending.clear();
-                self.note = unserved_mode(mode).unwrap_or_default();
+                self.note(unserved_mode(mode).unwrap_or_default());
                 // Leaving the modes that read history puts the view back on the
                 // live pane. A client left scrolled back with every key going
                 // to the shell again would be typing into a screen it is not
@@ -1779,8 +2094,7 @@ impl<D: Duplex> Attachment<D> {
                     Some(shape) => {
                         if let Some(at) = self.copy_cursor {
                             self.marked = Some(Marked::Keys(Visual::begin(shape, at)));
-                            self.note =
-                                format!("{} — motions extend it, y copies it", shape.name());
+                            self.note(format!("{} — motions extend it, y copies it", shape.name()));
                         }
                     }
                     None => {
@@ -1817,16 +2131,16 @@ impl<D: Duplex> Attachment<D> {
                 if self.overlay == Some(Overlay::WhichKey) {
                     self.overlay = None;
                 }
-                self.note = if chord.is_empty() {
+                self.note(if chord.is_empty() {
                     "cancelled".to_owned()
                 } else {
                     format!("{chord} cancelled")
-                };
+                });
                 self.needs_paint = true;
             }
             Dispatch::Unbound(chord) => {
                 self.pending.clear();
-                self.note = format!("{chord} is bound to nothing here");
+                self.note(format!("{chord} is bound to nothing here"));
                 self.needs_paint = true;
             }
             Dispatch::Mouse(m) => self.mouse(m),
@@ -1917,7 +2231,7 @@ impl<D: Duplex> Attachment<D> {
         self.router.set_capture(true);
         self.overlay = Some(Overlay::Prompt { prompt, intent });
         self.pending.clear();
-        self.note.clear();
+        self.clear_note();
         self.needs_paint = true;
     }
 
@@ -1926,7 +2240,7 @@ impl<D: Duplex> Attachment<D> {
         self.router.set_capture(true);
         self.overlay = Some(Overlay::Picker(picker));
         self.pending.clear();
-        self.note.clear();
+        self.clear_note();
         self.needs_paint = true;
     }
 
@@ -1954,10 +2268,10 @@ impl<D: Duplex> Attachment<D> {
                     // Not sent as an empty label: the roster falls back to the
                     // run's id when there is no label, and clearing one is a
                     // different request from setting one.
-                    self.note = "a label cannot be empty".to_owned();
+                    self.note("a label cannot be empty".to_owned());
                     return Ok(());
                 }
-                self.note = format!("{run} is now {text:?}");
+                self.note(format!("{run} is now {text:?}"));
                 self.client.request(&ClientMsg::RunControl {
                     run: *run,
                     action: RunAction::SetLabel { label: text.to_owned() },
@@ -1969,14 +2283,14 @@ impl<D: Duplex> Attachment<D> {
             }
             Intent::NewWorktreeSession => {
                 if text.is_empty() {
-                    self.note = "a worktree needs a branch name".to_owned();
+                    self.note("a worktree needs a branch name".to_owned());
                     return Ok(());
                 }
                 self.create_session(None, Some(text.to_owned()))
             }
             Intent::SpawnOnBranch => {
                 if text.is_empty() {
-                    self.note = "a worktree needs a branch name".to_owned();
+                    self.note("a worktree needs a branch name".to_owned());
                     return Ok(());
                 }
                 self.spawn_harness(None, Some(text.to_owned()))?;
@@ -2008,27 +2322,27 @@ impl<D: Duplex> Attachment<D> {
     /// is exactly what typing into its pane would have done.
     fn send_to_run(&mut self, run: RunId, text: &str) -> Result<()> {
         if text.is_empty() {
-            self.note = "nothing to send".to_owned();
+            self.note("nothing to send".to_owned());
             return Ok(());
         }
         let Some(pane) = self.roster.get(run).map(|e| e.pane) else {
-            self.note = format!("{run} is not in the roster any more");
+            self.note(format!("{run} is not in the roster any more"));
             return Ok(());
         };
         let Some(summary) = self.panes.iter().find(|s| s.id == pane) else {
-            self.note = format!(
+            self.note(format!(
                 "{run} is not in this session; put the cursor on its project and press <CR> to \
                  attach there first"
-            );
+            ));
             return Ok(());
         };
         if let Some(code) = summary.exited {
-            self.note = format!("pane {pane} exited ({code}); there is nothing in it to type into");
+            self.note(format!("pane {pane} exited ({code}); there is nothing in it to type into"));
             return Ok(());
         }
         let mut bytes = text.as_bytes().to_vec();
         bytes.push(b'\r');
-        self.note = format!("sent to {run}");
+        self.note(format!("sent to {run}"));
         self.client.request(&ClientMsg::Input { pane, bytes })
     }
 
@@ -2065,11 +2379,11 @@ impl<D: Duplex> Attachment<D> {
             .find(|s| Some(s.session) == self.session)
             .and_then(|s| s.cwd.clone());
         self.follow_new_session = true;
-        self.note = match (&name, &branch) {
+        self.note(match (&name, &branch) {
             (_, Some(b)) => format!("making a session on {b}"),
             (Some(n), None) => format!("making {n}"),
             (None, None) => "making a session".to_owned(),
-        };
+        });
         self.client.request(&ClientMsg::CreateSession { name, cwd, size, branch, from_ref: None })
     }
 
@@ -2104,16 +2418,16 @@ impl<D: Duplex> Attachment<D> {
             "label" => match self.selected_run() {
                 Some(run) if !rest.is_empty() => self.perform(&Intent::Label(run), &rest),
                 Some(_) => {
-                    self.note = "`:label <text>` renames the selected agent".to_owned();
+                    self.note("`:label <text>` renames the selected agent".to_owned());
                     Ok(())
                 }
                 None => {
-                    self.note = "no agent is selected".to_owned();
+                    self.note("no agent is selected".to_owned());
                     Ok(())
                 }
             },
             other => {
-                self.note = format!("`:{other}` is not a command; artm's are {COMMANDS}");
+                self.note(format!("`:{other}` is not a command; artm's are {COMMANDS}"));
                 Ok(())
             }
         }
@@ -2309,7 +2623,7 @@ impl<D: Duplex> Attachment<D> {
     /// Hand text to the clipboard hop, or say there was none.
     fn copy_text(&mut self, text: String) {
         if text.is_empty() {
-            self.note = artm_term::Copied::Nothing.describe();
+            self.note(artm_term::Copied::Nothing.describe());
             self.needs_paint = true;
             return;
         }
@@ -2326,8 +2640,96 @@ impl<D: Duplex> Attachment<D> {
     /// nothing in this process is in a position to make.
     fn flush_copy<B: RenderBackend>(&mut self, backend: &mut B) -> Result<()> {
         let Some(text) = self.copy_request.take() else { return Ok(()) };
-        self.note = backend.set_clipboard(&text)?.describe();
+        self.note(backend.set_clipboard(&text)?.describe());
         self.needs_paint = true;
+        Ok(())
+    }
+
+    /// Queue a notification for a transition the user asked to be told about.
+    ///
+    /// **The product's reason to exist, off-screen.** `AwaitingInput` is the
+    /// state `crate::workbench` calls "the state the whole product exists to
+    /// surface", and until now artm surfaced it on screen and nowhere else: a
+    /// user looking at another window had no channel at all. `[notify]` was
+    /// fully specified, had considered defaults, and had no consumer anywhere
+    /// in the workspace.
+    ///
+    /// Only a `StateChanged` *into* a state in `notify.on`, and only when the
+    /// state actually moved -- the daemon's `change_state` already refuses a
+    /// no-op transition, so this is a second guard against a resend rather than
+    /// the only one.
+    ///
+    /// `min_interval` is enforced here rather than at the write, so a burst of
+    /// transitions costs one notification and not one suppressed write per
+    /// event. The **bell is not rate-limited**: it is one byte, it is the
+    /// signal a user with notifications switched off is relying on, and a
+    /// suppressed bell is a missed agent.
+    fn queue_notification(&mut self, ev: &Event) {
+        let Payload::Run(RunEvent::StateChanged { run, from, to, duration_in_prev_ms, .. }) =
+            &ev.payload
+        else {
+            return;
+        };
+        if from == to {
+            return;
+        }
+        let bell = self.notify.bell == Some(*to);
+        let wanted = self.notify.on.contains(to);
+        if !bell && !wanted {
+            return;
+        }
+        // **The bell and the sequence are rate-limited separately, and only one
+        // of them is.** `min_interval` exists so that five runs finishing
+        // together cost one notification rather than five, which is a real
+        // problem for a desktop notification that stacks and has to be
+        // dismissed. A bell is one byte, it leaves nothing behind, and it is
+        // the signal a user with notifications switched off is relying on -- so
+        // a suppressed bell is a missed agent and nothing is gained.
+        let interval = Duration::from_millis(self.notify.min_interval.0);
+        let too_soon = self
+            .notified_at
+            .is_some_and(|at| Instant::now().saturating_duration_since(at) < interval);
+        let sending = wanted && !too_soon;
+        if !sending && !bell {
+            return;
+        }
+        let (title, body) = if sending {
+            let entry = self.roster.get(*run);
+            let label = entry.map_or_else(|| run.to_string(), |e| e.name().to_owned());
+            let pane = entry.map_or_else(String::new, |e| e.pane.to_string());
+            let vars = |template: &str| -> String {
+                template
+                    .replace("${session}", &self.session_name)
+                    .replace("${pane}", &pane)
+                    .replace("${state}", to.as_str())
+                    .replace("${label}", &label)
+                    .replace("${duration}", &crate::dash::human_ms(*duration_in_prev_ms))
+            };
+            self.notified_at = Some(Instant::now());
+            (vars(&self.notify.title), vars(&self.notify.body))
+        } else {
+            // Bell only, because either the user asked to be *rung* for this
+            // state without being told about it, or the interval has swallowed
+            // the telling. Empty text means `notify::sequence` writes nothing.
+            (String::new(), String::new())
+        };
+        self.pending_notifications.push((title, body, bell));
+    }
+
+    /// Write whatever [`Self::queue_notification`] queued.
+    ///
+    /// Beside [`Self::flush_copy`] in [`Self::step`], for the same reason: this
+    /// is not part of the picture, and the case it exists for is precisely a
+    /// client that is not drawing frames because nothing on its screen moved.
+    ///
+    /// The status row is **not** told. A notification is for a user who is
+    /// looking somewhere else; one who is looking at artm can already see the
+    /// row change colour, and a note saying "notification sent" would spend the
+    /// one line of feedback the client has on news the screen already carries.
+    fn flush_notifications<B: RenderBackend>(&mut self, backend: &mut B) -> Result<()> {
+        for (title, body, bell) in std::mem::take(&mut self.pending_notifications) {
+            backend.notify(self.notify_protocol, &title, &body, bell)?;
+        }
         Ok(())
     }
 
@@ -2357,18 +2759,20 @@ impl<D: Duplex> Attachment<D> {
     fn forward_to_pane(&mut self, bytes: Vec<u8>) -> Result<()> {
         let role = self.bench.focus();
         if !role.is_mirrored() {
-            self.note =
-                format!("the {} pane takes no typing; press l to focus the view", role.title());
+            self.note(format!(
+                "the {} pane takes no typing; press l to focus the view",
+                role.title()
+            ));
             self.needs_paint = true;
             return Ok(());
         }
         let Some(pane) = self.bench.bound_pane(role) else {
-            self.note = match self.tree.cursor() {
+            self.note(match self.tree.cursor() {
                 None => {
                     "nothing is selected; <leader> n jumps to an agent that is waiting".to_owned()
                 }
                 Some(_) => "the view is not on something you can type into".to_owned(),
-            };
+            });
             self.needs_paint = true;
             return Ok(());
         };
@@ -2379,7 +2783,7 @@ impl<D: Duplex> Attachment<D> {
         // `PaneSummary::exited` and knows what the user can do about it, so it
         // says that instead and sends nothing.
         if let Some(code) = self.panes.iter().find(|s| s.id == pane).and_then(|s| s.exited) {
-            self.note = format!("pane {pane} exited ({code}); there is nothing in it to type into");
+            self.note(format!("pane {pane} exited ({code}); there is nothing in it to type into"));
             self.needs_paint = true;
             return Ok(());
         }
@@ -2388,7 +2792,7 @@ impl<D: Duplex> Attachment<D> {
             self.needs_paint = true;
         }
         if !self.bench.lease_of(role).may_type() {
-            self.note = self.bench.lease_of(role).describe().to_owned();
+            self.note(self.bench.lease_of(role).describe().to_owned());
             self.needs_paint = true;
             return Ok(());
         }
@@ -2423,12 +2827,29 @@ impl<D: Duplex> Attachment<D> {
                 self.client.request(&ClientMsg::Detach)?;
                 self.exit = Some(Exit::Detached);
             }
+            // **Through the same question `d` asks, and for the same
+            // reason.** `Q` used to kill every agent and every shell in the
+            // project on one keystroke with nothing in between. That is worse
+            // than the `d`-next-to-the-detach trap this tree already reasoned
+            // its way out of ("two keys a letter apart, one of them
+            // destructive, is a trap whichever way round you learn them"),
+            // because `q` leaves the mode in five modes -- `copy`, `visual`,
+            // `visual-line`, `visual-block` and `pane-resize` -- so the muscle
+            // memory being trained is *press q to get out*, and the shifted
+            // neighbour of that key ended the project.
+            //
+            // The case for a confirmation does not depend on which key asked
+            // it, and `describe_project` returning `None` for a project with
+            // nothing alive in it means a user with nothing running still pays
+            // nothing. Same path, same sentence, same `Doom`.
             "session.kill" => match self.session {
-                Some(session) => {
-                    self.client.request(&ClientMsg::KillSession { session })?;
-                    self.exit = Some(Exit::SessionKilled);
-                }
-                None => self.note = "this client is not attached to a session".to_owned(),
+                Some(session) => match self.describe_project(session) {
+                    Some(question) => {
+                        self.open_confirm(Confirm::new(question), Doom::Project(session))
+                    }
+                    None => self.doom(Doom::Project(session))?,
+                },
+                None => self.note("this client is not attached to a session".to_owned()),
             },
             // `j` and `k` in a list move the cursor, which is what everybody
             // will try first; with the view focused they are what they always
@@ -2442,7 +2863,7 @@ impl<D: Duplex> Attachment<D> {
                     && let Some(dir) = focus_dir(action)
                     && !self.bench.focus_dir(area, dir)
                 {
-                    self.note = format!("nothing to the {} of here", dir_name(dir));
+                    self.note(format!("nothing to the {} of here", dir_name(dir)));
                 }
             }
             "pane.equalize" => {
@@ -2463,7 +2884,7 @@ impl<D: Duplex> Attachment<D> {
                         if self.bench.resize_focus(dir, delta) {
                             self.resize_view()?;
                         } else {
-                            self.note = "the sidebar is already as wide as it goes".to_owned();
+                            self.note("the sidebar is already as wide as it goes".to_owned());
                         }
                     } else {
                         self.resize_session(dir, delta)?;
@@ -2535,7 +2956,7 @@ impl<D: Duplex> Attachment<D> {
                 if self.tree.cursor().is_none() {
                     self.move_cursor(1);
                 }
-                self.note = match action {
+                self.note(match action {
                     "workspace.picker" => {
                         "the sidebar is the chooser; nothing on the wire names a workspace yet"
                             .to_owned()
@@ -2543,7 +2964,7 @@ impl<D: Duplex> Attachment<D> {
                     _ => "the sidebar is the chooser; `artm worktree ls` lists worktrees, and \
                           nothing on the wire takes one but a removal"
                         .to_owned(),
-                };
+                });
             }
             "session.attach_selected" => self.attach_selected()?,
             // `<CR>`: go into whatever you are pointing at.
@@ -2574,16 +2995,16 @@ impl<D: Duplex> Attachment<D> {
                         Intent::Label(run),
                     );
                 }
-                None => self.note = "there is no agent to rename".to_owned(),
+                None => self.note("there is no agent to rename".to_owned()),
             },
             "run.send_prompt" => match self.selected_run() {
                 Some(run) => {
                     self.open_prompt(Prompt::new(format!("send to {run}")), Intent::Send(run))
                 }
-                None => self.note = "there is no agent to send to".to_owned(),
+                None => self.note("there is no agent to send to".to_owned()),
             },
             // Refused rather than half-done. See [`BROADCAST_REFUSAL`].
-            "agent.broadcast" => self.note = BROADCAST_REFUSAL.to_owned(),
+            "agent.broadcast" => self.note(BROADCAST_REFUSAL.to_owned()),
             "session.new" => self.open_prompt(
                 Prompt::new("name for a new session")
                     .with_hint("<CR> accepts · empty lets the daemon name it · <Esc> abandons"),
@@ -2645,11 +3066,13 @@ impl<D: Duplex> Attachment<D> {
             // rather than being right about bash and wrong about everything
             // else.
             "copy.prev_prompt" | "copy.next_prompt" => {
-                self.note = "nothing in a client's rows says which of them is a prompt: \
+                self.note(
+                    "nothing in a client's rows says which of them is a prompt: \
                              artm-shell marks prompts with OSC 133, artm-grid keeps no per-row \
                              mark for it and the snapshot carries none, and matching $ against \
                              the screen would be the screen-scraping ADR-0030 removed"
-                    .to_owned();
+                        .to_owned(),
+                );
             }
             // Bound, and the refusal is the decision.
             //
@@ -2664,10 +3087,12 @@ impl<D: Duplex> Attachment<D> {
             // URL shape would be the same guess by another name. Yanking the
             // line (`Y`) is what there is, and it says so.
             "copy.open_under_cursor" => {
-                self.note = "artm never spawns a program a key chose from text on a screen, and \
+                self.note(
+                    "artm never spawns a program a key chose from text on a screen, and \
                              nothing marks what is under the cursor: OSC 8 hyperlinks are not \
                              retained per cell. Y yanks the line and your own tools open it"
-                    .to_owned();
+                        .to_owned(),
+                );
             }
             "search.forward" => self.begin_search(Toward::Newer),
             "search.backward" => self.begin_search(Toward::Older),
@@ -2689,21 +3114,28 @@ impl<D: Duplex> Attachment<D> {
             // it. A key that says why is the cheaper honesty. See
             // artm-proto's SPEC.
             "run.cancel" => {
-                self.note = "there is no cancel rung: an agent's turn loop runs in its own \
+                self.note(
+                    "there is no cancel rung: an agent's turn loop runs in its own \
                              process and a signal is all the daemon can send it, so cancelling a \
                              turn is <leader> i (run.interrupt). <leader> K (run.kill) ends the \
                              run instead."
-                    .to_owned();
+                        .to_owned(),
+                );
             }
             // `d` with the sidebar focused. The binding carries
             // `when = { focus = "tree" }`, so this never arrives from the view
             // — but the guard is cheap and a user's own `keymap.toml` can bind
             // `tree.close` anywhere it likes.
             "tree.close" => self.close_selected()?,
-            "view.which_key" => self.toggle_overlay(was_open, Overlay::WhichKey),
+            "view.which_key" => {
+                // Before the toggle, because closing the panel counts as having
+                // seen it just as much as opening it does.
+                self.help_seen = true;
+                self.toggle_overlay(was_open, Overlay::WhichKey);
+            }
             "view.event_log" => self.toggle_overlay(was_open, Overlay::EventLog),
             "view.dashboard" => self.toggle_overlay(was_open, Overlay::Dashboard),
-            other => self.note = format!("{other} is not wired into the attach loop yet"),
+            other => self.note(format!("{other} is not wired into the attach loop yet")),
         }
         Ok(())
     }
@@ -2773,11 +3205,11 @@ impl<D: Duplex> Attachment<D> {
             self.enter_copy();
             self.copy_cursor
         }) else {
-            self.note = "copy mode has nothing to put a cursor in".to_owned();
+            self.note("copy mode has nothing to put a cursor in".to_owned());
             return Ok(());
         };
         let Some(next) = self.copy_window().map(|w| m.apply(at, w, count)) else {
-            self.note = "nothing has been sent for this pane yet".to_owned();
+            self.note("nothing has been sent for this pane yet".to_owned());
             return Ok(());
         };
         self.copy_cursor = Some(next);
@@ -2902,7 +3334,7 @@ impl<D: Duplex> Attachment<D> {
     /// decisions from the thing that read the line.
     pub fn submit_search(&mut self, pattern: &str, toward: Toward) -> Result<()> {
         if pattern.is_empty() {
-            self.note = "an empty pattern matches nothing".to_owned();
+            self.note("an empty pattern matches nothing".to_owned());
             return Ok(());
         }
         self.pattern = Some((pattern.to_owned(), toward));
@@ -2912,8 +3344,7 @@ impl<D: Duplex> Attachment<D> {
     /// `n` and `N`: the last pattern again, the same way or the other way.
     fn repeat_search(&mut self, flip: bool) -> Result<()> {
         let Some((pattern, toward)) = self.pattern.clone() else {
-            self.note =
-                "there is no pattern to repeat; / and ? are waiting on a prompt overlay".to_owned();
+            self.note("there is no pattern to repeat; / and ? are waiting on a prompt overlay");
             return Ok(());
         };
         let toward = if flip { toward.flip() } else { toward };
@@ -2946,7 +3377,7 @@ impl<D: Duplex> Attachment<D> {
                 if let Some(Marked::Keys(v)) = self.marked.as_mut() {
                     v.extend(at);
                 }
-                self.note = format!("{} — line {}", scan.pattern(), at.line);
+                self.note(format!("{} — line {}", scan.pattern(), at.line));
                 self.show_cursor_rows()
             }
             copy::Step::Continue { top } => {
@@ -2960,11 +3391,11 @@ impl<D: Duplex> Attachment<D> {
                 Ok(())
             }
             copy::Step::Exhausted { windows } => {
-                self.note = format!(
+                self.note(format!(
                     "{} not found in {windows} window{} of history",
                     scan.pattern(),
                     if windows == 1 { "" } else { "s" }
-                );
+                ));
                 Ok(())
             }
         }
@@ -2998,8 +3429,7 @@ impl<D: Duplex> Attachment<D> {
         for (pane, alt) in scrolled {
             if alt {
                 self.mirror.to_bottom(pane);
-                self.note =
-                    "a full-screen program started here, so the view is live again".to_owned();
+                self.note("a full-screen program started here, so the view is live again");
                 self.needs_paint = true;
             } else if !stale.contains(&pane) {
                 continue;
@@ -3043,11 +3473,11 @@ impl<D: Duplex> Attachment<D> {
     /// no scrollback would strand the cursor above every window forever.
     fn scroll(&mut self, to: ScrollTarget) -> Result<bool> {
         let Some(pane) = self.bench.view_pane() else {
-            self.note = "there is no pane here to scroll".to_owned();
+            self.note("there is no pane here to scroll".to_owned());
             return Ok(false);
         };
         if !self.agreed(artm_proto::Features::SCROLLBACK) {
-            self.note = "this daemon does not serve scrollback".to_owned();
+            self.note("this daemon does not serve scrollback".to_owned());
             return Ok(false);
         }
         if matches!(to, ScrollTarget::Bottom) {
@@ -3093,7 +3523,7 @@ impl<D: Duplex> Attachment<D> {
     /// written to avoid naming it.
     fn window_op(&mut self, op: LayoutOp) -> Result<()> {
         if !self.agreed(artm_proto::Features::TABS) {
-            self.note = "this daemon does not serve tabs".to_owned();
+            self.note("this daemon does not serve tabs".to_owned());
             return Ok(());
         }
         let Some((window, _)) = self.layout_target() else { return Ok(()) };
@@ -3120,7 +3550,7 @@ impl<D: Duplex> Attachment<D> {
                 self.follow_selection();
                 self.bench.focus_role(PaneRole::View);
             }
-            None => self.note = "nothing is waiting on you".to_owned(),
+            None => self.note("nothing is waiting on you".to_owned()),
         }
     }
 
@@ -3150,18 +3580,20 @@ impl<D: Duplex> Attachment<D> {
                 self.bench.focus_role(PaneRole::View);
             }
             None if !self.roster.any_worktree() => {
-                self.note = "no agent is working in a worktree; \
+                self.note(
+                    "no agent is working in a worktree; \
                              `artm agent spawn <harness> --branch <branch>` makes one"
-                    .to_owned();
+                        .to_owned(),
+                );
             }
             None if !self.roster.any_changes_known() => {
-                self.note = if self.agreed(artm_proto::Features::WORKTREE_CHANGES) {
+                self.note(if self.agreed(artm_proto::Features::WORKTREE_CHANGES) {
                     "no worktree has been looked at yet".to_owned()
                 } else {
                     "this daemon does not report worktree changes".to_owned()
-                };
+                });
             }
-            None => self.note = "nothing has changed in any worktree".to_owned(),
+            None => self.note("nothing has changed in any worktree".to_owned()),
         }
     }
 
@@ -3175,6 +3607,8 @@ impl<D: Duplex> Attachment<D> {
             attached: self.session,
             active_window: self.active_window,
             appearance: self.appearance,
+            keys: self.router.keymap(),
+            unicode: self.caps.unicode,
         };
         let mut tree = std::mem::take(&mut self.tree);
         tree.move_by(&view, delta);
@@ -3204,7 +3638,7 @@ impl<D: Duplex> Attachment<D> {
     /// with a key it cannot serve.
     fn layout_target(&mut self) -> Option<(WindowId, artm_core::PaneId)> {
         let Some(window) = self.active_window else {
-            self.note = "this client is not attached to a session".to_owned();
+            self.note("this client is not attached to a session".to_owned());
             return None;
         };
         let here = |id: artm_core::PaneId, panes: &[PaneSummary]| {
@@ -3219,7 +3653,7 @@ impl<D: Duplex> Attachment<D> {
         match candidate {
             Some(pane) => Some((window, pane)),
             None => {
-                self.note = format!("window {window} has no pane to act on");
+                self.note(format!("window {window} has no pane to act on"));
                 None
             }
         }
@@ -3244,7 +3678,7 @@ impl<D: Duplex> Attachment<D> {
         // would be one press out of step for the rest of the attachment.
         self.zoomed = None;
         self.follow_new_pane = true;
-        self.note = format!("splitting pane {pane}");
+        self.note(format!("splitting pane {pane}"));
         self.client.request(&ClientMsg::SetLayout { window, op: LayoutOp::Split { pane, dir } })
     }
 
@@ -3268,11 +3702,11 @@ impl<D: Duplex> Attachment<D> {
         match artm_session::layout::neighbor_in(&rects, pane, dir) {
             Some(other) => {
                 let (a, b) = (pane, other);
-                self.note = format!("swapping {a} with {b}");
+                self.note(format!("swapping {a} with {b}"));
                 self.client.request(&ClientMsg::SetLayout { window, op: LayoutOp::Swap { a, b } })
             }
             None => {
-                self.note = format!("there is no pane to the {} of this one", dir_name(dir));
+                self.note(format!("there is no pane to the {} of this one", dir_name(dir)));
                 Ok(())
             }
         }
@@ -3319,7 +3753,7 @@ impl<D: Duplex> Attachment<D> {
     /// a footnote.
     fn split_agent(&mut self) -> Result<()> {
         if self.spawn_harness(None, None)? {
-            self.note.push_str(
+            self.amend_note(
                 " — in a pane of its own rather than beside this one: nothing on the wire starts \
                  a harness in an existing pane",
             );
@@ -3339,14 +3773,26 @@ impl<D: Duplex> Attachment<D> {
     fn close_pane(&mut self) -> Result<()> {
         let Some((window, pane)) = self.layout_target() else { return Ok(()) };
         if self.panes.len() == 1 {
-            self.note = format!(
+            self.note(format!(
                 "pane {pane} is this session's only one, and a session with no panes is not a \
                  thing the daemon will make; Q kills the session, and d on its row asks first"
-            );
+            ));
+            return Ok(());
+        }
+        // **The same question `d` on this pane's row asks.** `x` and `d` end
+        // the same thing, so a child that is worth asking about through one key
+        // is worth asking about through the other; `o` next door already spares
+        // panes with runs in them, so the policy was understood and merely
+        // applied unevenly. A pane whose child has exited still closes outright
+        // -- `describe_pane` returns `None` for it -- because a confirmation on
+        // something already dead is the friction that teaches people to answer
+        // yes without reading.
+        if let Some(question) = self.describe_pane(pane) {
+            self.open_confirm(Confirm::new(question), Doom::Pane { window, pane });
             return Ok(());
         }
         self.zoomed = None;
-        self.note = format!("closing pane {pane}");
+        self.note(format!("closing pane {pane}"));
         self.client.request(&ClientMsg::SetLayout { window, op: LayoutOp::Close { pane } })
     }
 
@@ -3382,14 +3828,14 @@ impl<D: Duplex> Attachment<D> {
             others().filter(|p| p.run.is_none()).map(|p| p.id).collect();
         let spared = others().filter(|p| p.run.is_some()).count();
         if doomed.is_empty() {
-            self.note = if spared == 0 {
+            self.note(if spared == 0 {
                 format!("pane {keep} is the only pane in this window")
             } else {
                 format!(
                     "the other {spared} pane(s) in this window have agents in them and were left \
                      alone; <leader> K kills a run"
                 )
-            };
+            });
             return Ok(());
         }
         self.zoomed = None;
@@ -3397,14 +3843,14 @@ impl<D: Duplex> Attachment<D> {
             self.client
                 .request(&ClientMsg::SetLayout { window, op: LayoutOp::Close { pane: *pane } })?;
         }
-        self.note = match spared {
+        self.note(match spared {
             0 => format!("closing {} pane(s)", doomed.len()),
             n => format!(
                 "closing {} pane(s); {n} with agents in them were left alone (<leader> K kills a \
                  run)",
                 doomed.len()
             ),
-        };
+        });
         Ok(())
     }
 
@@ -3423,11 +3869,11 @@ impl<D: Duplex> Attachment<D> {
         let Some((window, pane)) = self.layout_target() else { return Ok(()) };
         let on = self.zoomed != Some(pane);
         self.zoomed = if on { Some(pane) } else { None };
-        self.note = if on {
+        self.note(if on {
             format!("pane {pane} fills the session; this client shows one pane either way")
         } else {
             format!("pane {pane} is no longer zoomed")
-        };
+        });
         self.client.request(&ClientMsg::SetLayout { window, op: LayoutOp::Zoom { pane, on } })
     }
 
@@ -3452,7 +3898,7 @@ impl<D: Duplex> Attachment<D> {
         // `Attached` whose `active_window` differs does the rest.
         if let Some(window) = self.tree.selected_tab() {
             if !self.agreed(artm_proto::Features::TABS) {
-                self.note = "this daemon does not serve tabs".to_owned();
+                self.note("this daemon does not serve tabs".to_owned());
                 return Ok(());
             }
             return self
@@ -3460,7 +3906,7 @@ impl<D: Duplex> Attachment<D> {
                 .request(&ClientMsg::SetLayout { window, op: LayoutOp::SelectWindow });
         }
         let Some(session) = self.tree.selected_project(&self.tree_view()) else {
-            self.note = "the cursor is not on a project".to_owned();
+            self.note("the cursor is not on a project".to_owned());
             return Ok(());
         };
         self.attach_to(session)
@@ -3484,7 +3930,7 @@ impl<D: Duplex> Attachment<D> {
     fn enter_selected(&mut self) -> Result<()> {
         if self.bench.focus() != PaneRole::Tree {
             self.router.set_mode(Mode::Insert);
-            self.note.clear();
+            self.clear_note();
             return Ok(());
         }
         match self.tree.cursor() {
@@ -3494,14 +3940,14 @@ impl<D: Duplex> Attachment<D> {
             Some(crate::tree::Node::Agent(_)) | Some(crate::tree::Node::Terminal(_)) => {
                 self.bench.focus_role(PaneRole::View);
                 self.router.set_mode(Mode::Insert);
-                self.note.clear();
+                self.clear_note();
                 Ok(())
             }
             // `Elsewhere` is a group header and nothing else; there is no
             // "there" to go to, and saying so beats focusing the view and
             // leaving the user typing into a pane they did not choose.
             Some(crate::tree::Node::Elsewhere) | None => {
-                self.note = "nothing is selected; j and k move the cursor".to_owned();
+                self.note("nothing is selected; j and k move the cursor".to_owned());
                 Ok(())
             }
         }
@@ -3557,34 +4003,33 @@ impl<D: Duplex> Attachment<D> {
     /// pane nobody made.
     fn spawn_harness(&mut self, harness: Option<String>, branch: Option<String>) -> Result<bool> {
         let Some(session) = self.session else {
-            self.note = "this client is not attached to a session".to_owned();
+            self.note("this client is not attached to a session".to_owned());
             return Ok(false);
         };
         if !self.agreed(artm_proto::Features::HARNESS_SPAWN) {
-            self.note = "this daemon does not serve harness spawning".to_owned();
+            self.note("this daemon does not serve harness spawning".to_owned());
             return Ok(false);
         }
         let name = match harness.or_else(|| self.harnesses.first().cloned()) {
             Some(name) if self.harnesses.len() <= 1 => name,
             Some(_) => {
-                self.note = format!(
+                self.note(format!(
                     "this configuration has {} harnesses ({}); `artm agent spawn <name>` picks \
                      one until there is a picker here",
                     self.harnesses.len(),
                     self.harnesses.join(", ")
-                );
+                ));
                 return Ok(false);
             }
             None => {
-                self.note =
-                    "no harness is configured; see `[[harness]]` in artm-config's SPEC".to_owned();
+                self.note("no harness is configured; see `[[harness]]` in artm-config's SPEC");
                 return Ok(false);
             }
         };
-        self.note = match &branch {
+        self.note(match &branch {
             Some(b) => format!("starting {name} on {b}"),
             None => format!("starting {name}"),
-        };
+        });
         self.client.request(&ClientMsg::SpawnHarness {
             session,
             harness: name,
@@ -3616,7 +4061,7 @@ impl<D: Duplex> Attachment<D> {
     /// people to answer yes without reading.
     fn close_selected(&mut self) -> Result<()> {
         let Some(node) = self.tree.cursor() else {
-            self.note = "the cursor is not on anything to close".to_owned();
+            self.note("the cursor is not on anything to close".to_owned());
             return Ok(());
         };
         let (doom, what) = match node {
@@ -3631,9 +4076,11 @@ impl<D: Duplex> Attachment<D> {
                 // is named instead, which is what this loop does with every
                 // other impossible request.
                 if self.window_order().len() <= 1 {
-                    self.note = "this is the session's only tab, and a session with no windows \
+                    self.note(
+                        "this is the session's only tab, and a session with no windows \
                                  is not a thing the daemon will make; Q kills the session"
-                        .to_owned();
+                            .to_owned(),
+                    );
                     return Ok(());
                 }
                 (Doom::Tab(window), self.describe_tab(window))
@@ -3642,7 +4089,7 @@ impl<D: Duplex> Attachment<D> {
             crate::tree::Node::Terminal(pane) => {
                 let Some(window) = self.panes.iter().find(|p| p.id == pane).map(|p| p.window)
                 else {
-                    self.note = format!("pane {pane} is not in this client's snapshot");
+                    self.note(format!("pane {pane} is not in this client's snapshot"));
                     return Ok(());
                 };
                 // **The session's only pane: `d` escalates to the project.**
@@ -3662,7 +4109,7 @@ impl<D: Duplex> Attachment<D> {
                 // is cheap to lose; the project it is the last pane of is not.
                 if self.panes.len() == 1 {
                     let Some(session) = self.session else {
-                        self.note = "this client is not attached to a project".to_owned();
+                        self.note("this client is not attached to a project".to_owned());
                         return Ok(());
                     };
                     let project = self.project_name(session);
@@ -3676,7 +4123,7 @@ impl<D: Duplex> Attachment<D> {
                 (Doom::Pane { window, pane }, self.describe_pane(pane))
             }
             crate::tree::Node::Elsewhere => {
-                self.note = "the elsewhere group is not a thing that can be closed".to_owned();
+                self.note("the elsewhere group is not a thing that can be closed".to_owned());
                 return Ok(());
             }
         };
@@ -3696,7 +4143,7 @@ impl<D: Duplex> Attachment<D> {
         self.router.set_capture(true);
         self.overlay = Some(Overlay::Confirm { confirm, doom });
         self.pending.clear();
-        self.note.clear();
+        self.clear_note();
         self.needs_paint = true;
     }
 
@@ -3709,16 +4156,25 @@ impl<D: Duplex> Attachment<D> {
     fn doom(&mut self, doom: Doom) -> Result<()> {
         match doom {
             Doom::Project(session) => {
-                self.note = format!("killing session {session}");
-                // **Not an exit.** `Q` kills the session this client is
-                // attached to and leaves, because there is nothing left to
-                // look at; `d` on a project row may be killing some *other*
-                // project, and a client that detached because the user closed
-                // a neighbouring project would be a key that did two things.
-                // The daemon's `SessionClosed` is what takes the row away, and
-                // if it was this client's own session the attachment ends on
-                // the daemon's terms rather than on a guess here.
-                self.client.request(&ClientMsg::KillSession { session })
+                self.note(format!("killing session {session}"));
+                self.client.request(&ClientMsg::KillSession { session })?;
+                // **An exit only for this client's own project.** Killing the
+                // project you are looking at leaves nothing to look at, so the
+                // attachment ends; killing a *neighbouring* project from the
+                // sidebar must not detach you from the one you are in, or `d`
+                // would be a key that did two things.
+                //
+                // This is where `Q`'s exit moved to when `Q` started asking
+                // first, and it is the same answer `d` on the attached
+                // project's row now gets -- which is the point: one
+                // consequence per thing destroyed, not one per key. The
+                // daemon's `DetachedBecause { SessionKilled }` maps to this
+                // same `Exit` (see `absorb_wire`), so a daemon that answers
+                // before this client next paints agrees rather than competes.
+                if self.session == Some(session) {
+                    self.exit = Some(Exit::SessionKilled);
+                }
+                Ok(())
             }
             Doom::Tab(window) => {
                 if !self.agreed(artm_proto::Features::TABS) {
@@ -3727,17 +4183,19 @@ impl<D: Duplex> Attachment<D> {
                     // of, so sending one would corrupt the stream rather than
                     // be ignored. A sentence on the status row instead, and
                     // the attachment survives it.
-                    self.note = "this daemon does not serve tabs, so it has no window to \
+                    self.note(
+                        "this daemon does not serve tabs, so it has no window to \
                                  close; `x` closes a pane"
-                        .to_owned();
+                            .to_owned(),
+                    );
                     return Ok(());
                 }
-                self.note = "closing a tab".to_owned();
+                self.note("closing a tab".to_owned());
                 self.client.request(&ClientMsg::SetLayout { window, op: LayoutOp::CloseWindow })
             }
             Doom::Agent(run) => {
                 self.last_run = Some(run);
-                self.note = format!("killing {run}");
+                self.note(format!("killing {run}"));
                 self.client.request(&ClientMsg::RunControl { run, action: RunAction::Kill })
             }
             Doom::Pane { window, pane } => {
@@ -3746,14 +4204,14 @@ impl<D: Duplex> Attachment<D> {
                     // reason: the daemon would answer "`Close` did not apply to
                     // this layout", which names neither the reason nor the key
                     // that does what was meant.
-                    self.note = format!(
+                    self.note(format!(
                         "pane {pane} is this session's only one, and a session with no panes is \
                          not a thing the daemon will make; Q kills the session"
-                    );
+                    ));
                     return Ok(());
                 }
                 self.zoomed = None;
-                self.note = format!("closing pane {pane}");
+                self.note(format!("closing pane {pane}"));
                 self.client.request(&ClientMsg::SetLayout { window, op: LayoutOp::Close { pane } })
             }
         }
@@ -3860,7 +4318,14 @@ impl<D: Duplex> Attachment<D> {
         let e = self.roster.get(run);
         let name = e.map_or_else(|| run.to_string(), |e| e.name().to_owned());
         let state = e.map_or(TaskState::Unknown, |e| e.state);
-        Some(format!("kill agent {name} — {state:?}?"))
+        // `StateGlyph::describe` and not `{state:?}`: Rust's `Debug` spells
+        // this `AwaitingInput` where every other surface in the product says
+        // `awaiting_input` or `awaiting_input (derived)`. Two spellings for one
+        // closed set is the failure `crate::status`'s module doc warns about,
+        // in prose instead of glyphs -- and this is the dialog where the user
+        // is being asked to destroy something.
+        let confidence = e.map_or(artm_core::Confidence::Low, |e| e.confidence);
+        Some(format!("kill agent {name} — {}?", StateGlyph::describe(state, confidence)))
     }
 
     /// The question to ask before closing a pane, or `None` if its child has
@@ -3901,17 +4366,17 @@ impl<D: Duplex> Attachment<D> {
                 if let Some(required) = msg.required_feature()
                     && !self.client.negotiated().is_some_and(|n| n.allows(required))
                 {
-                    self.note = format!(
+                    self.note(format!(
                         "this daemon did not negotiate {required:?}, so it cannot be asked for \
                          that: it predates the verb. Interrupt and kill still work."
-                    );
+                    ));
                     return Ok(());
                 }
                 self.last_run = Some(run);
                 self.client.request(&msg)
             }
             None => {
-                self.note = "there is no agent to control".to_owned();
+                self.note("there is no agent to control".to_owned());
                 Ok(())
             }
         }
@@ -4015,22 +4480,43 @@ impl<D: Duplex> Attachment<D> {
 
     /// Compose and present one frame, if anything changed.
     ///
-    /// A terminal too small for the layout is left alone rather than drawn into:
-    /// the previous frame stays, and the note says what happened. Clearing the
-    /// screen to report it would throw away the only readable thing on it.
+    /// A terminal too small for the layout gets one clipped line saying so,
+    /// rather than the previous frame left standing. Setting the note and
+    /// returning could not work and did not: the note is drawn by the status
+    /// row, the status row is part of the frame this arm is declining to draw,
+    /// so the sentence explaining the freeze went to a screen nobody would see.
+    /// What the user got was a stale, misaligned frame indistinguishable from a
+    /// hang. See [`crate::paint::Painter::paint_too_small`].
+    ///
+    /// The note is still set, for the frame after the terminal grows back.
     fn paint<B: RenderBackend>(&mut self, backend: &mut B) -> Result<()> {
         if !self.needs_paint {
             return Ok(());
         }
         if self.bench.rects(self.screen).is_err() {
-            self.needs_paint = false;
-            self.note = format!(
+            self.note(format!(
                 "the layout needs at least {}x{}; this terminal is {}x{}",
                 crate::workbench::MIN_COLS,
                 crate::workbench::MIN_ROWS,
                 self.screen.cols,
                 self.screen.rows
-            );
+            ));
+            // After the note, because `note` asks for a repaint and this arm
+            // has just served one.
+            self.needs_paint = false;
+            // The short form, which is the one that has to survive the screen
+            // it is reporting on: the sentence above is 48 columns and this arm
+            // is reached at 40.
+            self.painter.paint_too_small(
+                backend,
+                &format!(
+                    "artm needs {}x{} (now {}x{})",
+                    crate::workbench::MIN_COLS,
+                    crate::workbench::MIN_ROWS,
+                    self.screen.cols,
+                    self.screen.rows
+                ),
+            )?;
             return Ok(());
         }
         self.needs_paint = false;
@@ -4046,6 +4532,8 @@ impl<D: Duplex> Attachment<D> {
             attached: self.session,
             active_window: self.active_window,
             appearance: self.appearance,
+            keys: self.router.keymap(),
+            unicode: self.caps.unicode,
         };
         let content =
             crate::paint::compose_panes(&self.bench, &self.mirror, &self.tree, &view, self.screen);
@@ -4101,7 +4589,7 @@ impl<D: Duplex> Attachment<D> {
     /// opens it — which cannot happen anyway, since a prompt has the keyboard.
     fn toggle_overlay(&mut self, was: Option<Overlay>, what: Overlay) {
         self.overlay = (was.as_ref() != Some(&what)).then_some(what);
-        self.note.clear();
+        self.clear_note();
     }
 
     /// The overlay as this frame should draw it.
@@ -4325,53 +4813,90 @@ impl<D: Duplex> Attachment<D> {
     /// The roster's own summary rather than a recount, so the number on the
     /// status row and the number at the top of the roster pane cannot disagree
     /// about what counts as waiting.
+    ///
+    /// Composed to this client's width through [`Self::status_segments`], so a
+    /// narrow terminal loses the segments nothing depends on rather than the
+    /// end of the row.
     #[must_use]
     pub fn status_line(&self) -> String {
-        let mut s = String::new();
-        s.push_str(self.router.mode().indicator());
-        s.push(' ');
-        s.push_str(&self.roster.summary());
-        if !self.session_name.is_empty() {
-            s.push_str(" · ");
-            s.push_str(&self.session_name);
+        Segment::compose(&self.status_segments(), usize::from(self.screen.cols))
+    }
+
+    /// The status row as prioritised segments, before any of it is dropped.
+    ///
+    /// **This used to be one flat `String` built with `push_str`, and the
+    /// compositor clipped it at the right edge.** Segments were appended in the
+    /// order `mode · roster · session · tabs · turn · focus:lease · scrolled ·
+    /// lagged · pending · note`, so the *last* things appended were the first
+    /// things lost -- and those were `"events were dropped"`, the half-typed
+    /// chord, and [`Self::note`], which is the client's only channel for what
+    /// just happened. On an 80-column terminal with a session name, a tab list
+    /// and a lease description, the note was frequently off the end, and every
+    /// refusal in the attach loop goes through the note.
+    ///
+    /// The comment that defended that ordering argued the volatile segments
+    /// were "the ones worth losing to a clip". It has it backwards: the tab
+    /// list is re-derivable by looking at the screen, and the note is the only
+    /// copy of a sentence the user needs *now*. So priority is the inverse of
+    /// durability -- the more a segment is a standing fact about the session,
+    /// the more cheaply it can go, because the screen says it anyway.
+    fn status_segments(&self) -> Vec<Segment> {
+        // A quarter of the row for the words, which is roughly what
+        // `2 waiting · 3 working` needs at 80 columns and never at 40.
+        let mut out = vec![
+            Segment::new(Priority::Mode, self.router.mode().indicator()),
+            Segment::new(
+                Priority::Roster,
+                self.roster.summary_in(usize::from(self.screen.cols) / 4),
+            ),
+        ];
+        // **The pointer to the keyboard, which the product had nowhere.**
+        // `help.rs` reads the live keymap and builds the best which-key panel in
+        // this category, and nothing told the user it existed. Zellij's
+        // most-cited advantage over tmux is exactly this.
+        //
+        // Dropped once the panel has been opened in this attachment, so it is
+        // onboarding rather than furniture -- and the chord is resolved from the
+        // keymap, not written here, for the reason the panel itself is.
+        if !self.help_seen
+            && let Some(chord) = self.router.keymap().chord_for(Mode::Normal, "view.which_key")
+        {
+            out.push(Segment::new(Priority::HINT, format!("{chord} keys")));
         }
-        // Beside the session whose tabs they are, and ahead of every segment
-        // that comes and goes — the selected run, the lease, how far back a
-        // scrolled pane is, the half-typed chord, the note. Those are the ones
-        // worth losing to a clip; the tabs are a fact about the session that is
-        // true all the time, and a tab list that disappeared at narrow widths
-        // would be a ring the user cannot see themselves moving around. See
-        // [`crate::status::tabs`] for why they are not a row of their own.
+        if !self.session_name.is_empty() {
+            out.push(Segment::new(Priority::Session, &self.session_name));
+        }
         if self.session.is_some() {
-            s.push(' ');
-            s.push_str(&tabs(&self.window_order(), self.active_window));
+            out.push(Segment::new(Priority::Tabs, tabs(&self.window_order(), self.active_window)));
         }
         if let Some(turn) = self.turn_summary() {
-            s.push_str(" · ");
-            s.push_str(&turn);
+            out.push(Segment::new(Priority::Turn, turn));
         }
-        s.push_str(" · ");
-        s.push_str(self.bench.focus().title());
-        s.push_str(": ");
-        s.push_str(self.bench.lease_of(self.bench.focus()).describe());
+        out.push(Segment::new(
+            Priority::Lease,
+            format!(
+                "{}: {}",
+                self.bench.focus().title(),
+                self.bench.lease_of(self.bench.focus()).describe()
+            ),
+        ));
         if let Some(back) = self.scrolled_back() {
             // A screen showing the past must say so. Without this the only
             // difference between a scrolled pane and a hung one is that the
-            // hung one eventually prints something.
-            s.push_str(&format!(" · {back} lines back"));
+            // hung one eventually prints something -- which is why this
+            // outranks the session name and the tabs.
+            out.push(Segment::new(Priority::Scrolled, format!("{back} lines back")));
         }
         if self.roster.is_lagged() {
-            s.push_str(" · events were dropped");
+            out.push(Segment::new(Priority::Lagged, "events were dropped"));
         }
         if !self.pending.is_empty() {
-            s.push_str(" · ");
-            s.push_str(&self.pending);
+            out.push(Segment::new(Priority::Pending, &self.pending));
         }
-        if !self.note.is_empty() {
-            s.push_str(" · ");
-            s.push_str(&self.note);
+        if let Some((note, _)) = &self.note {
+            out.push(Segment::new(Priority::Note, note));
         }
-        s
+        out
     }
 
     /// What the selected run is doing, for the status row.
@@ -4579,7 +5104,7 @@ mod tests {
         fn wait(&mut self, _timeout: Duration) -> Result<Wake> {
             self.waits += 1;
             assert!(self.waits < 64, "the attach loop did not stop when it should have");
-            Ok(Wake { input: self.input_ready, wire: true })
+            Ok(Wake { input: self.input_ready, wire: true, resized: false })
         }
 
         fn read_input(&mut self, buf: &mut [u8]) -> Result<usize> {
@@ -5321,7 +5846,7 @@ mod tests {
 
         a.action("agent.next_changed", 1).expect("the action must not fail");
         assert_eq!(a.tree().selected_agent(), None, "there was nowhere to go");
-        assert!(a.note.contains("no agent is working in a worktree"), "{:?}", a.note);
+        assert!(a.note_text().contains("no agent is working in a worktree"), "{:?}", a.note_text());
     }
 
     /// A worktree exists and nobody has sampled it. Still no movement -- and a
@@ -5339,9 +5864,9 @@ mod tests {
         a.action("agent.next_changed", 1).expect("the action must not fail");
         assert_eq!(a.tree().selected_agent(), None);
         assert!(
-            a.note.contains("looked at yet") || a.note.contains("does not report"),
+            a.note_text().contains("looked at yet") || a.note_text().contains("does not report"),
             "{:?}",
-            a.note
+            a.note_text()
         );
 
         // And once a sample says the worktree is clean, the sentence changes
@@ -5355,7 +5880,7 @@ mod tests {
         .expect("absorb");
         a.action("agent.next_changed", 1).expect("the action must not fail");
         assert_eq!(a.tree().selected_agent(), None);
-        assert!(a.note.contains("nothing has changed"), "{:?}", a.note);
+        assert!(a.note_text().contains("nothing has changed"), "{:?}", a.note_text());
     }
 
     /// And the movement itself: the same landing as `<leader> n`, because it is
@@ -5513,7 +6038,7 @@ mod tests {
         .expect("say");
         let (_exit, _b) = drive(&mut a, &[]);
         let working = a.status_line();
-        assert!(working.contains("●1"), "one run is going: {working:?}");
+        assert!(working.contains("1 working"), "one run is going: {working:?}");
 
         a.absorb(&DaemonMsg::Events(vec![quiesced(3, run)])).expect("absorb");
         a.settle_states();
@@ -5529,7 +6054,11 @@ mod tests {
         // ask the roster to settle as of a moment after it.
         let due = a.roster.next_deadline().expect("a deadline");
         assert!(a.roster.settle(due), "the deadline publishes it");
-        assert!(a.status_line().contains("●0"), "{:?}", a.status_line());
+        assert!(
+            a.status_line().contains("0 working"),
+            "and once it lands the row says so: {:?}",
+            a.status_line()
+        );
     }
 
     /// The row that says **where an agent's work is** cannot be drawn without
@@ -5979,8 +6508,8 @@ mod tests {
         // With several, naming one is the user's to do, and the note says how.
         a.harnesses = vec!["claude".to_owned(), "codex".to_owned()];
         a.action("agent.spawn", 1).expect("the action must not fail");
-        assert!(a.note.contains("artm agent spawn"), "{}", a.note);
-        assert!(a.note.contains("codex"), "the choices must be named: {}", a.note);
+        assert!(a.note_text().contains("artm agent spawn"), "{}", a.note_text());
+        assert!(a.note_text().contains("codex"), "the choices must be named: {}", a.note_text());
     }
 
     /// The case that used to be refused, asserted as the thing it now does.
@@ -6023,8 +6552,8 @@ mod tests {
         let (mut a, _p, _g) = plain_shell();
         a.bench.focus_role(PaneRole::Tree);
         a.forward_to_pane(b"x".to_vec()).expect("a refusal is not an error");
-        assert!(a.note.contains("agents"), "the pane must be named: {}", a.note);
-        assert!(a.note.contains("no typing"), "{}", a.note);
+        assert!(a.note_text().contains("agents"), "the pane must be named: {}", a.note_text());
+        assert!(a.note_text().contains("no typing"), "{}", a.note_text());
     }
 
     #[test]
@@ -6033,9 +6562,49 @@ mod tests {
         let line = a.status_line();
         assert!(line.starts_with("INSERT"), "{line}");
         assert!(line.contains("work"), "the session must be named: {line}");
+        // **In words at this width.** `◐0 ●2` is two glyphs and two numbers
+        // with no key anywhere in the product, so a row with room for the words
+        // says the words; the glyphs are the fallback. See
+        // `Roster::summary_in`.
+        assert!(line.contains("waiting"), "the counts must be there, named: {line}");
+        assert!(line.contains("working"), "{line}");
+    }
+
+    /// A narrow row falls back to the glyphs, which are still one distinct
+    /// glyph per state rather than colour -- so nothing is lost by falling
+    /// back, only compressed.
+    #[test]
+    fn a_narrow_status_row_falls_back_to_the_glyph_counts() {
+        let (mut a, _p, _g) = plain_shell();
+        a.screen = Size::new(44, 20);
+        let line = a.status_line();
         assert!(
             line.contains(TaskState::AwaitingInput.glyph()),
-            "the counts must be there: {line}"
+            "the glyph form at 44 columns: {line}"
+        );
+        assert!(!line.contains("waiting"), "and not the words: {line}");
+    }
+
+    /// **The pointer to the keyboard the product never had.** `help.rs` reads
+    /// the live keymap and builds the panel; nothing told the user it was
+    /// there. It is onboarding, so it goes away once the panel has been opened.
+    #[test]
+    fn the_row_names_the_key_that_opens_the_keys_until_it_has_been_used() {
+        let (mut a, _p, _g) = plain_shell();
+        let chord = a
+            .router
+            .keymap()
+            .chord_for(Mode::Normal, "view.which_key")
+            .expect("the default keymap binds the panel")
+            .to_string();
+        assert!(a.status_line().contains(&chord), "the resolved chord: {}", a.status_line());
+        assert!(a.status_line().contains("keys"), "and what it is for: {}", a.status_line());
+
+        a.action("view.which_key", 1).expect("open it");
+        assert!(
+            !a.status_line().contains("keys"),
+            "and then it stops taking the width: {}",
+            a.status_line()
         );
     }
 
@@ -6150,7 +6719,7 @@ mod tests {
     fn leader_c_says_why_there_is_no_cancel_rather_than_inventing_one() {
         let (mut a, mut peer, _g) = plain_shell();
         let (_exit, _b) = drive(&mut a, &[b"\x00", b"c"]);
-        let line = a.status_line();
+        let line = a.note_text();
         assert!(line.contains("no cancel rung"), "{line}");
         assert!(line.contains("run.interrupt"), "and where to go instead: {line}");
         assert!(
@@ -6349,7 +6918,7 @@ mod tests {
             fn wait(&mut self, _t: Duration) -> Result<Wake> {
                 // Idle once the script is done, which is what a real poll
                 // returns when the user has stopped typing.
-                Ok(Wake { input: !self.0.is_empty(), wire: false })
+                Ok(Wake { input: !self.0.is_empty(), wire: false, resized: false })
             }
 
             fn read_input(&mut self, buf: &mut [u8]) -> Result<usize> {
@@ -6644,7 +7213,10 @@ mod tests {
         a.action("tree.close", 1).expect("the action must not fail");
         let q = question(&a).expect("a working agent must be asked about");
         assert!(q.contains("kill agent"), "{q}");
-        assert!(q.contains("Working"), "the question must say what state it is in: {q}");
+        // `working`, not `Working`: one spelling for one closed set, the same
+        // one `artm ls` and the pane header use. See `StateGlyph::describe`.
+        assert!(q.contains("working"), "the question must say what state it is in: {q}");
+        assert!(!q.contains("Working"), "and not in Rust's Debug spelling: {q}");
         assert!(
             peer.received().expect("decode").is_empty(),
             "and the kill must not have been sent yet"
@@ -6667,10 +7239,12 @@ mod tests {
     /// ever became yes, every confirmation in this client would be a formality.
     #[test]
     fn escape_n_and_the_default_all_answer_no_and_send_nothing() {
+        // `<CR>` is **not** in this list: it leaves the question up now, for
+        // the reason `Confirm::key` gives -- it accepts in `Prompt`, and one
+        // key must not mean the opposite in the box beside it.
         for key in [
             artm_config::Key::plain(artm_config::KeyCode::Esc),
             artm_config::Key::char('n'),
-            artm_config::Key::plain(artm_config::KeyCode::Enter),
             artm_config::Key::ctrl('c'),
         ] {
             let run = artm_core::RunId::from_parts(7, 1);
@@ -6737,8 +7311,12 @@ mod tests {
 
         a.action("tree.close", 1).expect("the action must not fail");
         assert_eq!(question(&a), None, "there is nothing to ask about");
-        assert!(a.note.contains("only tab"), "{}", a.note);
-        assert!(a.note.contains('Q'), "and it names the key that does end a session: {}", a.note);
+        assert!(a.note_text().contains("only tab"), "{}", a.note_text());
+        assert!(
+            a.note_text().contains('Q'),
+            "and it names the key that does end a session: {}",
+            a.note_text()
+        );
         assert!(layout_ops(&mut peer).is_empty(), "and sent nothing");
     }
 
@@ -7050,7 +7628,7 @@ mod tests {
         into_copy_mode(&mut a, &mut backend);
 
         tap(&mut a, &mut backend, &[b"g", b"p"]);
-        let said = a.status_line();
+        let said = a.note_text();
         assert!(said.contains("OSC 133"), "it must name what is missing: {said}");
         assert!(said.contains("screen-scraping"), "and why it will not guess: {said}");
 
@@ -7522,9 +8100,16 @@ mod tests {
         let _ = a.step(&mut Scripted::empty(), &mut backend).expect("step");
         let screen: String = (0..SCREEN.rows).map(|r| a.painter().row_text(r)).collect();
         assert!(screen.contains("keys ·"), "the panel is on the screen: {screen}");
+        // **In English.** The panel exists to teach the keyboard and it used
+        // to read `agent focus next awaiting` -- a de-punctuated action name,
+        // because all 160 built-in bindings were inserted with `desc: None`.
         assert!(
-            screen.contains("agent focus next awaiting"),
-            "and it says what the keys do: {screen}"
+            screen.contains("jump to the next agent waiting on you"),
+            "and it says what the keys do, in words: {screen}"
+        );
+        assert!(
+            !screen.contains("agent focus next awaiting"),
+            "and not as an action identifier: {screen}"
         );
         assert!(
             !a.status_line().contains("not drawn yet"),
@@ -8034,19 +8619,24 @@ mod tests {
             !sent.iter().any(|m| matches!(m, ClientMsg::SetLayout { .. })),
             "nothing is sent for a close the daemon is certain to refuse: {sent:?}"
         );
-        let status = a.status_line();
+        // `note_text` and not `status_line`: the row is composed to the
+        // terminal's width now (see `Segment::compose`), and this refusal is a
+        // longer sentence than the fixture's terminal is wide. What is under
+        // test is what artm *said*, which is the note.
+        let status = a.note_text();
         assert!(status.contains("only one"), "the reason must be named: {status}");
         assert!(status.contains("Q kills the session"), "and the way out: {status}");
     }
 
     /// With more than one pane the close is the daemon's to apply, and it is
-    /// the pane the user is looking at that goes.
+    /// the pane the user is looking at that goes -- once the question `x` now
+    /// asks has been answered.
     #[test]
     fn closing_a_pane_of_several_names_the_one_in_the_view() {
         let g = grid_with("shell", Size::new(60, 39));
         let (mut a, mut peer) = attached(vec![pane(0, None), pane(1, None)], &[(pane_id(0), &g)]);
         let _ = peer.received();
-        let (_exit, _b) = drive(&mut a, &[b"\x00\x00", b"x"]);
+        let (_exit, _b) = drive(&mut a, &[b"\x00\x00", b"x", b"y"]);
         let sent = peer.received().expect("decode");
         assert!(
             sent.iter().any(|m| matches!(
@@ -8054,6 +8644,87 @@ mod tests {
                 ClientMsg::SetLayout { op: LayoutOp::Close { pane }, .. } if *pane == pane_id(0)
             )),
             "the pane in view is the one closed: {sent:?}"
+        );
+    }
+
+    /// `x` asks the same question `d` on the same row asks.
+    ///
+    /// Two keys that end one thing must not disagree about whether ending it is
+    /// worth a question. `o` next door already spares panes with runs in them,
+    /// so this is that policy applied evenly rather than a new one.
+    #[test]
+    fn x_asks_before_it_kills_a_live_child() {
+        let g = grid_with("shell", Size::new(60, 39));
+        let (mut a, mut peer) = attached(vec![pane(0, None), pane(1, None)], &[(pane_id(0), &g)]);
+        let _ = peer.received();
+
+        let mut backend = NullBackend::new(SCREEN);
+        let mut driver = Scripted::new(&[b"\x00\x00", b"x"]);
+        for _ in 0..2 {
+            let _ = a.step(&mut driver, &mut backend).expect("step");
+        }
+        let q = question(&a).expect("a live child is asked about before it is killed");
+        assert!(q.contains("close shell"), "and the question names what goes: {q:?}");
+        assert!(
+            peer.received()
+                .expect("decode")
+                .iter()
+                .all(|m| !matches!(m, ClientMsg::SetLayout { .. })),
+            "nothing is sent while the question is up"
+        );
+
+        // And `n` leaves the pane alone, which is the half that makes asking
+        // worth anything.
+        let mut driver = Scripted::new(&[b"n"]);
+        let _ = a.step(&mut driver, &mut backend).expect("step");
+        assert!(question(&a).is_none(), "the question is answered");
+        assert!(
+            peer.received()
+                .expect("decode")
+                .iter()
+                .all(|m| !matches!(m, ClientMsg::SetLayout { .. })),
+            "no is an answer"
+        );
+    }
+
+    /// `Q` asks before it ends every agent and every shell in the project.
+    ///
+    /// The trap this closes: `q` leaves the mode in five modes, so the reflex
+    /// being trained is *press q to get out*, and its shifted neighbour used to
+    /// destroy the whole project on one keystroke with nothing in between.
+    #[test]
+    fn q_asks_before_it_kills_the_project() {
+        let g = grid_with("shell", Size::new(60, 39));
+        let (mut a, mut peer) = attached(vec![pane(0, None)], &[(pane_id(0), &g)]);
+        let _ = peer.received();
+
+        let mut backend = NullBackend::new(SCREEN);
+        let mut driver = Scripted::new(&[b"\x00\x00", b"Q"]);
+        let mut exit = None;
+        for _ in 0..2 {
+            exit = exit.or(a.step(&mut driver, &mut backend).expect("step"));
+        }
+        assert_eq!(exit, None, "nothing has been destroyed, so nothing has ended");
+        let q = question(&a).expect("a project with something alive in it is asked about");
+        assert!(q.contains("kill project"), "the question names the project: {q:?}");
+        assert!(
+            peer.received()
+                .expect("decode")
+                .iter()
+                .all(|m| !matches!(m, ClientMsg::KillSession { .. })),
+            "and nothing is sent until the answer is yes"
+        );
+
+        let (exit, _b) = drive(&mut a, &[b"y"]);
+        let sent = peer.received().expect("decode");
+        assert!(
+            sent.iter().any(|m| matches!(m, ClientMsg::KillSession { .. })),
+            "yes sends it: {sent:?}"
+        );
+        assert_eq!(
+            exit,
+            Exit::SessionKilled,
+            "and the attachment ends, because there is nothing left to look at"
         );
     }
 
@@ -8256,7 +8927,7 @@ mod tests {
             "the panel names the chord it is answering: {screen}"
         );
         assert!(
-            screen.contains("agent focus next awaiting"),
+            screen.contains("jump to the next agent waiting on you"),
             "and shows what may follow it: {screen}"
         );
     }
@@ -8373,8 +9044,12 @@ mod tests {
         let (mut a, mut peer, _run) = with_agent();
         press(&mut a, b"\x00b");
         assert!(a.prompt_text().is_none(), "no prompt: there is nothing to type it into");
-        assert!(a.note.contains("broadcast is refused"), "{}", a.note);
-        assert!(a.note.contains("this session"), "and names what is missing: {}", a.note);
+        assert!(a.note_text().contains("broadcast is refused"), "{}", a.note_text());
+        assert!(
+            a.note_text().contains("this session"),
+            "and names what is missing: {}",
+            a.note_text()
+        );
         assert_eq!(peer.received().expect("decode"), Vec::new(), "and nothing went out");
     }
 
@@ -8446,7 +9121,7 @@ mod tests {
         let _ = peer.received().expect("drain the attach");
         press(&mut a, b"\x00F");
         press(&mut a, b"\r");
-        assert!(a.note.contains("branch name"), "{}", a.note);
+        assert!(a.note_text().contains("branch name"), "{}", a.note_text());
         assert_eq!(peer.received().expect("decode"), Vec::new());
     }
 
@@ -8489,8 +9164,12 @@ mod tests {
         let _ = peer.received().expect("drain the attach");
         press(&mut a, b"\x00\x00:");
         press(&mut a, b"wq\r");
-        assert!(a.note.contains(":wq"), "the command is named: {}", a.note);
-        assert!(a.note.contains(":detach"), "and so are the ones that exist: {}", a.note);
+        assert!(a.note_text().contains(":wq"), "the command is named: {}", a.note_text());
+        assert!(
+            a.note_text().contains(":detach"),
+            "and so are the ones that exist: {}",
+            a.note_text()
+        );
         assert_eq!(a.router.mode(), Mode::Normal, "a command line is not a mode to be stuck in");
         assert_eq!(peer.received().expect("decode"), Vec::new());
     }
@@ -8594,7 +9273,7 @@ mod tests {
             press(&mut a, keys);
             assert!(a.picker_rows().is_none(), "no box for {expect}");
             assert_eq!(a.bench.focus(), PaneRole::Tree, "the sidebar is the chooser");
-            assert!(a.note.contains("sidebar is the chooser"), "{}", a.note);
+            assert!(a.note_text().contains("sidebar is the chooser"), "{}", a.note_text());
         }
     }
 
@@ -8863,9 +9542,9 @@ mod tests {
         );
 
         assert!(
-            a.note.contains("artm trust /repo"),
+            a.note_text().contains("artm trust /repo"),
             "the recovery sentence is on screen: {}",
-            a.note
+            a.note_text()
         );
         assert_eq!(a.events.notice_count(), 1, "and kept past the next keypress");
         assert!(
@@ -8887,13 +9566,21 @@ mod tests {
             TermCaps::minimal(),
         );
 
-        assert!(a.note.starts_with("first thing"), "the leading warning in full: {}", a.note);
-        assert!(a.note.contains("+2 more"), "the rest are counted: {}", a.note);
+        assert!(
+            a.note_text().starts_with("first thing"),
+            "the leading warning in full: {}",
+            a.note_text()
+        );
+        assert!(a.note_text().contains("+2 more"), "the rest are counted: {}", a.note_text());
         let chord = cfg
             .keymap
             .chord_for(artm_config::Mode::Normal, "view.event_log")
             .expect("the default keymap binds the event log");
-        assert!(a.note.contains(&chord.to_string()), "and the key is named: {}", a.note);
+        assert!(
+            a.note_text().contains(&chord.to_string()),
+            "and the key is named: {}",
+            a.note_text()
+        );
         assert_eq!(a.events.notice_count(), 3, "all three are kept, not just the one shown");
     }
 
@@ -8911,7 +9598,355 @@ mod tests {
             SCREEN,
             TermCaps::minimal(),
         );
-        assert!(a.note.is_empty(), "nothing to say: {:?}", a.note);
+        assert!(a.note_text().is_empty(), "nothing to say: {:?}", a.note_text());
         assert_eq!(a.events.notice_count(), 0);
+    }
+
+    /// A note outlives its keystroke by [`NOTE_TTL`] and no longer.
+    ///
+    /// The regression this pins is a stale sentence reading as a current one:
+    /// before the clock arrived, a note from ten minutes ago and a note from
+    /// the key just pressed were the same two things on the same row.
+    #[test]
+    fn a_note_expires_and_the_row_stops_saying_it() {
+        let (mut a, _peer) = attached(vec![pane(1, None)], &[]);
+        a.note("something just happened");
+        assert!(
+            a.status_line().contains("something just happened"),
+            "the row says it at once: {}",
+            a.status_line()
+        );
+
+        // The clock, moved rather than waited on: a test that slept would be
+        // five seconds of wall time and would still be a race.
+        let (text, _) = a.note.take().expect("the note is set");
+        a.note = Some((text, Instant::now() - NOTE_TTL - Duration::from_millis(1)));
+        a.expire_note(Instant::now());
+
+        assert!(a.note_text().is_empty(), "and stops: {:?}", a.note_text());
+        assert!(
+            !a.status_line().contains("something just happened"),
+            "the row stops saying it too: {}",
+            a.status_line()
+        );
+        assert!(a.needs_paint, "an expiry is a frame, or the row keeps the sentence until a key");
+    }
+
+    /// A live note asks the loop to wake for its own expiry, rather than
+    /// relying on the idle tick to notice late.
+    #[test]
+    fn a_live_note_asks_to_be_woken_when_it_expires() {
+        let (mut a, _peer) = attached(vec![pane(1, None)], &[]);
+        a.wake.clear();
+        a.note("still current");
+        a.expire_note(Instant::now());
+        let at = a.wake.deadline().expect("a live note wants a wake of its own");
+        assert!(
+            at.saturating_duration_since(Instant::now()) <= NOTE_TTL,
+            "and wants it no later than its own expiry"
+        );
+    }
+
+    /// A terminal below the layout's minimum draws the sentence saying so.
+    ///
+    /// The bug: the note was set and `paint` returned before `status_line` ran,
+    /// so the explanation went to a frame that was never drawn and the user got
+    /// a stale misaligned screen with no sign artm was alive. Reachable by
+    /// dragging a window edge.
+    #[test]
+    fn a_terminal_too_small_is_told_so_on_the_screen() {
+        let (mut a, _peer) = attached(vec![pane(1, None)], &[]);
+        let mut backend = artm_term::NullBackend::default();
+
+        let small = Size::new(40, 12);
+        a.screen = small;
+        a.painter.resize(small);
+        a.painter.invalidate();
+        backend.resize(small);
+        a.needs_paint = true;
+        a.paint(&mut backend).expect("a refusal to lay out is not a refusal to draw");
+
+        let drawn: String = backend
+            .ops
+            .iter()
+            .filter_map(|op| match op {
+                artm_term::RenderOp::Cells(runs) => Some(runs),
+                _ => None,
+            })
+            .flatten()
+            .flat_map(|run| {
+                std::iter::repeat_n(run.cell.text.as_char().unwrap_or(' '), usize::from(run.len))
+            })
+            .collect();
+        assert!(
+            drawn.contains("artm needs"),
+            "the screen has to say it, not just the note: {drawn:?}"
+        );
+        assert!(drawn.contains("40x12"), "and name the size it actually is: {drawn:?}");
+        assert!(
+            a.note_text().contains("the layout needs at least"),
+            "the long form survives for when the terminal grows back: {}",
+            a.note_text()
+        );
+    }
+
+    /// **README gap 2, closed.** A resize used to be noticed only by the 100 ms
+    /// tick, so dragging a window edge gave continuous wrong-sized, wrapped,
+    /// misaligned screen. The premise behind that -- that handling the signal
+    /// would need `unsafe`, which this tree forbids outside `artm-pty` -- was
+    /// true of `rustix::sigaction` and false of `signal_hook::flag::register`.
+    ///
+    /// What is testable here is the wiring, not the signal: raising a real
+    /// `SIGWINCH` from a test would race the handler and could reach another
+    /// test in the same process. So this asserts that a `Wake` carrying a
+    /// resize is not idle, which is what stops the loop sleeping through one.
+    #[test]
+    fn a_resize_wake_is_not_an_idle_one() {
+        assert!(Wake::default().is_idle(), "nothing happened");
+        assert!(
+            !Wake { resized: true, ..Wake::default() }.is_idle(),
+            "a resize is an event, or the loop sleeps through the thing it has to redraw for"
+        );
+        assert!(!Wake { input: true, ..Wake::default() }.is_idle());
+        assert!(!Wake { wire: true, ..Wake::default() }.is_idle());
+    }
+
+    // ------------------------------------------------ the status row's budget
+
+    fn seg(priority: Priority, text: &str) -> Segment {
+        Segment { priority, text: text.to_owned() }
+    }
+
+    /// **The regression this exists for.** The row was one flat `String` and
+    /// the compositor clipped it at the right edge, so the *last* segments
+    /// appended were the first lost -- and those were `"events were dropped"`,
+    /// the half-typed chord, and the note, which is the client's only channel
+    /// for what just happened. The tab list, which the screen shows anyway,
+    /// survived them all.
+    #[test]
+    fn a_narrow_row_drops_the_facts_the_screen_already_shows_and_keeps_the_news() {
+        let segments = vec![
+            seg(Priority::Mode, "INSERT"),
+            seg(Priority::Roster, "◐2 ●3"),
+            seg(Priority::Session, "my-long-project-name"),
+            seg(Priority::Tabs, "[1 2 3 4]"),
+            seg(Priority::Turn, "fix-parser awaiting_input"),
+            seg(Priority::Lease, "view: typing goes here"),
+            seg(Priority::Note, "pane 4 exited (1)"),
+        ];
+        let row = Segment::compose(&segments, 40);
+        assert!(crate::paint::width_of(&row) <= 40, "within the budget: {row:?}");
+        assert!(row.contains("pane 4 exited"), "the news survives: {row:?}");
+        assert!(row.contains("INSERT"), "and the mode, which decides the next key: {row:?}");
+        assert!(!row.contains("[1 2 3 4]"), "the tab ring goes first: {row:?}");
+        assert!(row.ends_with('…'), "and a short row says it is short: {row:?}");
+    }
+
+    /// Nothing is dropped when everything fits, and nothing is marked.
+    #[test]
+    fn a_wide_row_keeps_everything_in_its_composed_order() {
+        let segments = vec![
+            seg(Priority::Mode, "INSERT"),
+            seg(Priority::Roster, "◐2 ●3"),
+            seg(Priority::Session, "work"),
+            seg(Priority::Note, "sent to run:7"),
+        ];
+        let row = Segment::compose(&segments, 120);
+        assert_eq!(row, "INSERT · ◐2 ●3 · work · sent to run:7");
+        assert!(!row.contains('…'), "nothing was dropped, so nothing says it was");
+    }
+
+    /// A user who has just pressed a key cares about nothing else that frame,
+    /// and the mode indicator is two letters they can rediscover with `<Esc>`.
+    #[test]
+    fn a_note_that_fits_beside_nothing_gets_the_whole_row() {
+        let segments = vec![
+            seg(Priority::Mode, "INSERT"),
+            seg(Priority::Roster, "◐2 ●3"),
+            seg(Priority::Tabs, "[1 2 3 4 5 6]"),
+            seg(Priority::Note, "the agents pane takes no typing; press l to focus the view"),
+        ];
+        let row = Segment::compose(&segments, 60);
+        assert!(row.starts_with("the agents pane takes no typing"), "{row:?}");
+        assert!(crate::paint::width_of(&row) <= 60, "{row:?}");
+    }
+
+    /// A sentence longer than the terminal is clipped rather than dropped: half
+    /// a refusal beats none, and the clip marks itself.
+    #[test]
+    fn a_sentence_longer_than_the_terminal_is_clipped_not_lost() {
+        let long = "nothing in a client's rows says which of them is a prompt: artm-shell marks \
+                    prompts with OSC 133 and artm-grid keeps no record of them";
+        let row = Segment::compose(&[seg(Priority::Note, long)], 40);
+        assert!(crate::paint::width_of(&row) <= 40, "{row:?}");
+        assert!(row.starts_with("nothing in a client's rows"), "the front survives: {row:?}");
+        assert!(row.ends_with('…'), "{row:?}");
+    }
+
+    /// A one-column terminal is not a crash, and a zero-column one is not a
+    /// panic. Both are reachable while a window is being dragged.
+    #[test]
+    fn an_absurdly_narrow_row_is_still_a_row() {
+        let segments = vec![seg(Priority::Mode, "INSERT"), seg(Priority::Note, "hi")];
+        for cols in 0..6usize {
+            let row = Segment::compose(&segments, cols);
+            assert!(
+                crate::paint::width_of(&row) <= cols,
+                "{cols} columns, got {row:?} ({} wide)",
+                crate::paint::width_of(&row)
+            );
+        }
+        assert_eq!(Segment::compose(&[], 80), "", "nothing to say is an empty row");
+    }
+
+    /// Priority is the inverse of durability, and the order is the whole
+    /// design, so it is asserted rather than left to the enum's declaration.
+    #[test]
+    fn the_priority_order_puts_the_news_above_the_standing_facts() {
+        let mut all = vec![
+            Priority::Note,
+            Priority::Tabs,
+            Priority::Mode,
+            Priority::Turn,
+            Priority::Lagged,
+            Priority::Session,
+            Priority::Pending,
+            Priority::Roster,
+            Priority::Lease,
+            Priority::Scrolled,
+        ];
+        all.sort();
+        assert_eq!(
+            all,
+            vec![
+                Priority::Turn,
+                Priority::Session,
+                Priority::Tabs,
+                Priority::Lease,
+                Priority::Scrolled,
+                Priority::Roster,
+                Priority::Mode,
+                Priority::Lagged,
+                Priority::Pending,
+                Priority::Note,
+            ],
+            "cheapest first: the tab ring goes before the note, never the other way round"
+        );
+    }
+
+    // ------------------------------------------------ the attention channel
+
+    /// **The product's reason to exist, off-screen.** `[notify]` was fully
+    /// specified in the schema, with considered defaults, and had no consumer
+    /// anywhere in the workspace: a user configured it, watched `artm config
+    /// dump` echo it back, and got silence for ever.
+    #[test]
+    fn a_run_that_starts_waiting_notifies_the_terminal_and_rings() {
+        let (mut a, mut peer) = attached(vec![pane(0, None)], &[]);
+        let mut backend = artm_term::NullBackend::new(SCREEN);
+        let run = artm_core::RunId::from_parts(0, 1);
+
+        peer.say(&DaemonMsg::Events(waiting_events(1, run, pane_id(0))))
+            .expect("the peer must send the transition");
+        let mut driver = Scripted::wire_only();
+        let _ = a.step(&mut driver, &mut backend).expect("step");
+
+        assert_eq!(backend.notifications.len(), 1, "exactly one: {:?}", backend.notifications);
+        let (title, body) = &backend.notifications[0];
+        assert!(title.contains("awaiting_input"), "the title says what happened: {title:?}");
+        assert!(body.contains("fix"), "and the body names the agent: {body:?}");
+        assert_eq!(backend.bells, 1, "and the bell rings, for a user with notifications off");
+    }
+
+    /// A state nobody asked about is silent. The default `on` list is three
+    /// states, not nine, and a client that notified on every transition would
+    /// teach the user to turn notifications off.
+    #[test]
+    fn an_uninteresting_transition_notifies_nothing() {
+        let (mut a, mut peer) = attached(vec![pane(0, None)], &[]);
+        let mut backend = artm_term::NullBackend::new(SCREEN);
+        let run = artm_core::RunId::from_parts(0, 1);
+
+        peer.say(&DaemonMsg::Events(vec![
+            Event {
+                seq: 1,
+                ts_ms: 0,
+                payload: Payload::Run(RunEvent::Started {
+                    run,
+                    pane: pane_id(0),
+                    label: Some("fix".to_owned()),
+                    worktree: None,
+                }),
+            },
+            Event {
+                seq: 2,
+                ts_ms: 0,
+                payload: Payload::Run(RunEvent::StateChanged {
+                    run,
+                    from: TaskState::Starting,
+                    to: TaskState::Working,
+                    confidence: artm_core::Confidence::Certain,
+                    urgency: artm_core::Urgency::Low,
+                    reason: artm_proto::Reason::Starting,
+                    duration_in_prev_ms: 10,
+                }),
+            },
+        ]))
+        .expect("say");
+        let mut driver = Scripted::wire_only();
+        let _ = a.step(&mut driver, &mut backend).expect("step");
+
+        assert!(backend.notifications.is_empty(), "{:?}", backend.notifications);
+        assert_eq!(backend.bells, 0, "and nothing rang");
+    }
+
+    /// `min_interval` is honoured, or the first busy minute teaches the user to
+    /// turn the whole thing off. The **bell is not** rate-limited: it is one
+    /// byte and a suppressed bell is a missed agent.
+    #[test]
+    fn a_second_notification_inside_the_interval_is_suppressed_but_still_rings() {
+        let (mut a, mut peer) = attached(vec![pane(0, None)], &[]);
+        let mut backend = artm_term::NullBackend::new(SCREEN);
+        let mut driver = Scripted::wire_only();
+
+        for (i, run) in [artm_core::RunId::from_parts(0, 1), artm_core::RunId::from_parts(0, 2)]
+            .into_iter()
+            .enumerate()
+        {
+            let seq = 1 + u64::try_from(i).unwrap_or(0) * 2;
+            peer.say(&DaemonMsg::Events(waiting_events(seq, run, pane_id(0)))).expect("say");
+            let _ = a.step(&mut driver, &mut backend).expect("step");
+        }
+
+        assert_eq!(
+            backend.notifications.len(),
+            1,
+            "the default min_interval is ten seconds: {:?}",
+            backend.notifications
+        );
+        assert_eq!(backend.bells, 2, "but both rang");
+    }
+
+    /// Nothing is sent where the user said to send nothing.
+    #[test]
+    fn protocol_none_sends_no_sequence() {
+        let mut cfg = config();
+        cfg.config.notify.protocol = artm_config::schema::NotifyProtocol::None;
+        let (end, mut peer) = loopback();
+        let mut client = Client::new(end, AnyCodec::default());
+        client.offer(Features::client_default()).expect("offer");
+        let hello = peer.expect_one().expect("hello");
+        peer.answer_hello(&hello, Features::daemon_default(), true, false).expect("answer");
+        client.settle().expect("settle");
+        let mut a = Attachment::new(client, &cfg, SCREEN, TermCaps::minimal());
+
+        let mut backend = artm_term::NullBackend::new(SCREEN);
+        let run = artm_core::RunId::from_parts(0, 1);
+        peer.say(&DaemonMsg::Events(waiting_events(1, run, pane_id(0)))).expect("say");
+        let mut driver = Scripted::wire_only();
+        let _ = a.step(&mut driver, &mut backend).expect("step");
+
+        assert!(backend.notifications.is_empty(), "{:?}", backend.notifications);
+        assert_eq!(backend.bells, 1, "the bell is a separate decision and stays on");
     }
 }

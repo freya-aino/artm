@@ -163,7 +163,12 @@ impl Watcher {
     /// now holds rather than the one it is leaving.
     pub fn absorb(&mut self, ev: &Event) -> Option<String> {
         self.roster.apply(ev);
+        // The clock goes on here rather than inside `describe`, which stays a
+        // pure description of *what* happened: the two callers put it in
+        // different places on the line and only one of them has a header to say
+        // the time is UTC.
         describe(ev, &self.roster, &mut self.names)
+            .map(|line| format!("{} {line}", clock_hms(ev.ts_ms)))
     }
 }
 
@@ -300,6 +305,27 @@ fn run_line(roster: &Roster, run: RunId) -> String {
     roster.get(run).map_or_else(|| format!("?  {run}"), |e| e.line(u16::MAX))
 }
 
+/// A wire timestamp as a clock time, in UTC.
+///
+/// **`Event::ts_ms` was already on the wire and thrown away by both readers.**
+/// `artm dash` is described as "cheap enough to leave open", and a stream a
+/// user leaves open for hours with no clock on it cannot answer the one
+/// question they come back with -- *when did that happen*.
+///
+/// UTC, and said out loud wherever these are drawn, because local time needs a
+/// timezone database and this workspace has no date dependency to read one
+/// with. A clock that is honest about which clock it is beats either a
+/// dependency nobody asked for or an hour's silent error.
+///
+/// Days are deliberately absent: these are read beside a running session, where
+/// the question is "how long ago" and not "which date". A stream older than a
+/// day wraps, and the `--json` form carries the full ISO-8601 instant instead.
+#[must_use]
+pub fn clock_hms(ts_ms: u64) -> String {
+    let secs = (ts_ms / 1000) % 86_400;
+    format!("{:02}:{:02}:{:02}", secs / 3600, (secs % 3600) / 60, secs % 60)
+}
+
 /// Milliseconds as a duration a person reads.
 ///
 /// Two significant units at most, and never a bare millisecond count: the
@@ -355,10 +381,35 @@ mod tests {
         )
     }
 
-    /// Fold and describe, the way `stream_events` does it.
+    /// Fold and describe, the way `stream_events` does it, **with the clock
+    /// stripped**: every line now carries one (see [`clock_hms`]) and the tests
+    /// below are about what a line says, not when. The clock itself is asserted
+    /// once, by `every_line_is_stamped_with_the_time_it_happened`.
     fn lines(events: &[Event]) -> Vec<String> {
+        stamped(events).into_iter().map(|l| l[9..].to_owned()).collect()
+    }
+
+    /// The same fold, clock and all.
+    fn stamped(events: &[Event]) -> Vec<String> {
         let mut watcher = Watcher::new();
         events.iter().filter_map(|e| watcher.absorb(e)).collect()
+    }
+
+    /// `artm dash` is "cheap enough to leave open", and a stream left open for
+    /// hours with no clock on it cannot answer "when did that happen".
+    /// `Event::ts_ms` was already on the wire and both readers dropped it.
+    #[test]
+    fn every_line_is_stamped_with_the_time_it_happened() {
+        let out = stamped(&[started(run(1), "fix-tests")]);
+        let line = out.first().expect("a started run is worth a line");
+        assert!(line.starts_with("00:00:01 "), "the event's own ts_ms, as a clock time: {line:?}");
+        assert_eq!(clock_hms(0), "00:00:00", "the epoch");
+        assert_eq!(clock_hms(3_661_000), "01:01:01", "an hour, a minute and a second in");
+        assert_eq!(
+            clock_hms(86_400_000 + 7_200_000),
+            "02:00:00",
+            "and it is a time of day, so a day later reads the same"
+        );
     }
 
     #[test]
@@ -513,7 +564,7 @@ mod tests {
     fn a_session_from_the_baseline_listing_is_named_when_it_closes() {
         let mut watcher = Watcher::seeded(&[summary(session(4), "already-running")]);
         let line = watcher.absorb(&event(1, Payload::SessionClosed { session: session(4) }));
-        assert_eq!(line, Some("session already-running closed".to_owned()));
+        assert_eq!(line, Some("00:00:01 session already-running closed".to_owned()));
     }
 
     /// A session nobody named — no baseline entry and no `SessionCreated` — is
@@ -586,7 +637,13 @@ mod tests {
             .expect("a closed stream is not a failure");
         assert_eq!(
             captured.lines(),
-            vec!["◌  fix-tests started", "✗ !fix-tests (1) in 1.5s", "the daemon stopped"]
+            vec![
+                "00:00:01 ◌  fix-tests started",
+                "00:00:02 ✗ !fix-tests (1) in 1.5s",
+                // Not an event, so no clock: it is this client's own last word
+                // rather than something the daemon reported happening.
+                "the daemon stopped"
+            ]
         );
     }
 

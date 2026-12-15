@@ -128,8 +128,17 @@ fn attach(
         return Err(artm_core::Error::Refused(refusal));
     }
 
-    let caps = artm_term::TermCaps::from_env();
+    let mut caps = artm_term::TermCaps::from_env();
     let loaded = artm::cli::load_config()?;
+    // `ui.glyphs` overrides the detection in both directions, because detection
+    // can only ever be a guess about a font: a terminal artm reads as a Linux
+    // VT may draw everything, and one whose `$TERM` says `xterm-256color` may
+    // be a console that draws none of it. See `artm_term::TermCaps::unicode`.
+    caps.unicode = match loaded.config.ui.glyphs {
+        artm_config::schema::GlyphSet::Detect => caps.unicode,
+        artm_config::schema::GlyphSet::Unicode => true,
+        artm_config::schema::GlyphSet::Ascii => false,
+    };
     let runtime = artm_config::Paths::from_env().runtime;
     let name = cli.session.clone().unwrap_or_else(|| artm_proto::DEFAULT_SESSION.to_owned());
 

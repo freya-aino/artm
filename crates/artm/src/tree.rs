@@ -37,6 +37,7 @@
 //!   project holding a certainly-waiting agent sorts first, which is the same
 //!   rule `Roster::sorted` applies inside one.
 
+use artm_config::Keymap;
 use artm_core::{PaneId, RunId, SessionId, WindowId};
 use artm_proto::PaneSummary;
 use artm_term::Appearance;
@@ -125,6 +126,21 @@ pub struct View<'a> {
     /// again at dusk must change every row at once rather than whichever
     /// call site remembered to pass the new value.
     pub appearance: Appearance,
+    /// The keymap this client resolved, for the copy that names a key.
+    ///
+    /// **Read rather than written down**, which is the only design that does
+    /// not drift: `crate::help`'s panel already proves it, and the empty view's
+    /// own sentence used to say `<leader> n` -- naming a key by a name only the
+    /// configuration uses, to the user reading the first sentence artm shows
+    /// them. A rebound leader now moves that sentence with it.
+    pub keys: &'a Keymap,
+    /// Whether this terminal can draw the glyph vocabulary artm's chrome uses.
+    ///
+    /// In the view for the reason `appearance` is: it is a fact about *this
+    /// frame* that the tree reads and never owns, and a terminal that turns out
+    /// to draw none of it must change every row at once rather than whichever
+    /// call site remembered. See `artm_term::TermCaps::unicode`.
+    pub unicode: bool,
 }
 
 /// The sidebar's cursor, and the lines it draws.
@@ -233,7 +249,7 @@ impl Line {
 
     /// A line whose name yields only once every token after it has.
     fn name_first(mut self) -> Self {
-        self.floor = self.name.chars().count();
+        self.floor = crate::paint::width_of(&self.name);
         self
     }
 
@@ -277,7 +293,10 @@ impl Line {
     /// facts about the same thing.
     fn spans(&self, width: u16) -> Vec<Span> {
         let w = usize::from(width);
-        let mark_w = self.mark.chars().count();
+        // Every width in this function is display columns: a label is chosen
+        // by a user or a model, and the row it lands in is drawn beside a frame
+        // that has to stay where it is. See [`crate::paint::fit`].
+        let mark_w = crate::paint::width_of(&self.mark);
         // Not even the glyph and a column of name. Nothing this narrow is a
         // usable sidebar — `MIN_COLS` refuses the layout long before it — but
         // what is left must still be the signal rather than the indentation,
@@ -286,22 +305,23 @@ impl Line {
         // The glyph is the mark's first character and the qualifier its
         // second, which is the order they must survive in.
         if mark_w + 1 > w {
-            let mark = self.mark.chars().take(w).collect::<String>().trim_end().to_owned();
+            let mark = crate::paint::fit(&self.mark, w).trim_end().to_owned();
             return vec![Span::maybe(mark, self.colour)];
         }
         // The trunk is the first thing to go, and it goes whole: half a `├─` is
         // a box-drawing character pointing at nothing.
         let mut out: Vec<Span> = Vec::new();
-        let lead_w = if self.trunk.chars().count() + mark_w + 1 > w {
+        let trunk_w = crate::paint::width_of(&self.trunk);
+        let lead_w = if trunk_w + mark_w + 1 > w {
             mark_w
         } else {
             out.push(Span::plain(self.trunk.clone()));
-            self.trunk.chars().count() + mark_w
+            trunk_w + mark_w
         };
         out.push(Span::maybe(self.mark.clone(), self.colour));
         let avail = w - lead_w;
         let cost = |keep: usize| -> usize {
-            self.tail.iter().take(keep).map(|t| 1 + t.chars().count()).sum()
+            self.tail.iter().take(keep).map(|t| 1 + crate::paint::width_of(t)).sum()
         };
         let mut keep = self.tail.len();
         while keep > 0 && self.floor + cost(keep) > avail {
@@ -312,7 +332,7 @@ impl Line {
         // name beside it; in the one column a very narrow pane leaves, `f` is
         // the name and `…` is not.
         let name = if field <= 1 {
-            self.name.chars().take(field).collect()
+            crate::paint::fit(&self.name, field).trim_end().to_owned()
         } else {
             clip(&self.name, u16::try_from(field).unwrap_or(u16::MAX))
         };
@@ -692,7 +712,9 @@ impl AgentTree {
         // project hiding a waiting agent is the failure mode this prevents.
         let status = Self::project_status(view, space.session);
         let mark = match status {
-            Some((status, confidence)) => StateGlyph::for_row(status, confidence).render(),
+            Some((status, confidence)) => {
+                StateGlyph::for_row_in(status, confidence, view.unicode).render()
+            }
             // Nothing under it, so there is no state. Two blanks rather than a
             // dot, because `○` would be a claim nobody made — the rule
             // `Space::panes` already follows about zeros.
@@ -833,7 +855,7 @@ impl AgentTree {
         let cursor = self.marker(Node::Agent(e.run));
         let trunk = format!("{lead}{}", if last { TRUNK_END } else { TRUNK_MID });
         let status = view.roster.row_status(e);
-        let glyph = StateGlyph::for_row(status, e.confidence);
+        let glyph = StateGlyph::for_row_in(status, e.confidence, view.unicode);
         let urgent = if e.urgency == artm_core::Urgency::High { "!" } else { " " };
         let mut first =
             Line::new(format!("{cursor}{trunk}"), format!("{}{urgent}", glyph.render()), e.name())
@@ -913,7 +935,9 @@ impl AgentTree {
             }
         }
         let mark = match best {
-            Some((status, confidence)) => StateGlyph::for_row(status, confidence).render(),
+            Some((status, confidence)) => {
+                StateGlyph::for_row_in(status, confidence, view.unicode).render()
+            }
             // Nothing with a state in it. Two blanks rather than a dot, the
             // same rule a project with no agents follows.
             None => "  ".to_owned(),
@@ -945,7 +969,7 @@ impl AgentTree {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::status::RowStatus;
     use artm_core::{Confidence, Key as _, TaskState, Urgency};
@@ -1038,6 +1062,22 @@ mod tests {
         (spaces, roster)
     }
 
+    /// The default keymap, for a `View` that has to borrow one.
+    ///
+    /// A `OnceLock` rather than a field on every fixture: the tree reads the
+    /// keymap only to name a key in prose, so every one of these tests wants
+    /// the same one and none of them wants to own it.
+    pub(crate) fn default_keys() -> &'static artm_config::Keymap {
+        static KEYS: std::sync::OnceLock<artm_config::Keymap> = std::sync::OnceLock::new();
+        // `resolve`, not `Keymap::default()`: the derived default is an *empty*
+        // map with a leader, so a view holding one reports every action as
+        // unbound and any prose naming a key says nothing instead.
+        KEYS.get_or_init(|| {
+            artm_config::Keymap::resolve(&artm_config::KeymapConfig::default())
+                .expect("the defaults must resolve")
+        })
+    }
+
     fn view<'a>(spaces: &'a Spaces, roster: &'a Roster, panes: &'a [PaneSummary]) -> View<'a> {
         // Dark, so the colours in the table are the ones these tests see; the
         // appearance-specific assertions pick their own.
@@ -1048,6 +1088,8 @@ mod tests {
             attached: Some(session(1)),
             active_window: None,
             appearance: Appearance::Dark,
+            keys: default_keys(),
+            unicode: true,
         }
     }
 
@@ -1355,6 +1397,8 @@ mod tests {
             attached: None,
             active_window: None,
             appearance: Appearance::Dark,
+            keys: default_keys(),
+            unicode: true,
         };
         let rows = AgentTree::new().rows(&v, 20, 10);
         assert_eq!(rows.len(), 1);
@@ -2104,6 +2148,38 @@ mod tests {
         assert!(
             row.spans().iter().all(|s| s.fg.is_none()),
             "a shell has no status to reinforce: {row:?}"
+        );
+    }
+
+    /// **The companion to the colour-stripped property, one layer down.** The
+    /// project already holds that the sidebar must be legible with colour
+    /// stripped, by test; on a Linux VT or in a non-UTF-8 locale the glyphs
+    /// themselves degrade to replacement boxes, and the central signal of the
+    /// product goes with them.
+    #[test]
+    fn the_sidebar_is_legible_with_unicode_stripped() {
+        let (spaces, roster) = populated();
+        let panes: Vec<PaneSummary> = Vec::new();
+        let ascii = View { unicode: false, ..view(&spaces, &roster, &panes) };
+        let rows = AgentTree::new().rows(&ascii, 28, 20);
+        let text: String = rows
+            .iter()
+            .flat_map(|r| r.spans.iter().map(|s| s.text.clone()))
+            .collect::<Vec<_>>()
+            .join("");
+        assert!(!text.is_empty(), "there must be rows to read");
+        for s in RowStatus::ALL {
+            assert!(
+                !text.contains(s.glyph()),
+                "{s:?}'s Unicode glyph must not be drawn on a terminal that cannot draw it: \
+                 {text:?}"
+            );
+        }
+        // And the row that is waiting still says so, in the loudest character
+        // the ASCII table has.
+        assert!(
+            text.contains(RowStatus::Awaiting.ascii_glyph()),
+            "the attention state survives the fallback: {text:?}"
         );
     }
 }

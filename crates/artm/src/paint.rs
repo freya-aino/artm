@@ -175,13 +175,180 @@ fn plain() -> Cell {
     Cell::BLANK
 }
 
+/// Write `text` into `row` as cells, one per grapheme cluster, and say how many
+/// **columns** were used.
+///
+/// A double-width cluster takes two cells: the cluster itself carrying
+/// [`artm_grid::Attrs::WIDE`], and a [`artm_grid::CellText::SPACER`] beside it.
+/// That is exactly what `Grid::print` writes for a pane's own content and what
+/// `artm_term::ansi` already advances by, so the client's chrome and the grid
+/// under it now agree about what a column is. A wide cluster with one column
+/// left is dropped rather than halved, for the reason [`fit`] gives.
+fn write_clusters(row: &mut [Cell], text: &str, style: impl Fn(&mut Cell, char)) -> usize {
+    use unicode_segmentation::UnicodeSegmentation as _;
+    let mut col = 0usize;
+    for g in text.graphemes(true) {
+        let cw = cluster_width(g);
+        if cw == 0 {
+            // A combining mark belongs to the cluster before it, which
+            // `graphemes` has already attached; a lone one at the start of a
+            // span has nothing to combine with and is dropped rather than given
+            // a cell of its own.
+            continue;
+        }
+        if col + cw > row.len() {
+            break;
+        }
+        let mut cell = Cell::BLANK;
+        cell.text = match g.chars().next() {
+            Some(c) if g.chars().count() == 1 => artm_grid::CellText::from_char(c),
+            // A multi-codepoint cluster has nowhere to live in a `Cell` without
+            // the grid's intern table, which this patch path has no handle on.
+            // The base codepoint is what gets drawn; the marks are lost, which
+            // is a cosmetic loss in a panel and not a column one -- the width
+            // is still the cluster's.
+            Some(c) => artm_grid::CellText::from_char(c),
+            None => continue,
+        };
+        if cw == 2 {
+            cell.attrs |= artm_grid::Attrs::WIDE;
+        }
+        if let Some(c) = g.chars().next() {
+            style(&mut cell, c);
+        }
+        row[col] = cell;
+        if cw == 2 {
+            row[col + 1] = Cell { text: artm_grid::CellText::SPACER, ..Cell::BLANK };
+        }
+        col += cw;
+    }
+    col
+}
+
 /// Strip anything that could steer the local emulator.
 ///
 /// A roster line is assembled from a label the model or the user chose, so this
 /// is not paranoia about artm's own strings: it is the boundary where untrusted
 /// text stops being data and starts being bytes an emulator will obey.
 fn sanitize(line: &str) -> String {
-    line.chars().filter(|c| !c.is_control()).collect()
+    line.chars().filter(|c| !c.is_control() && !is_bidi_control(*c)).collect()
+}
+
+/// Whether `c` reorders the text around it.
+///
+/// **Not a control character**, which is why `sanitize` let them through for as
+/// long as it did: `char::is_control` is about the C0/C1 sets and these are
+/// ordinary printable codepoints with a layout side effect. A label containing
+/// U+202E (RIGHT-TO-LEFT OVERRIDE) reverses the rest of the row it lands in --
+/// and labels are chosen by the user or by a model, which is precisely the text
+/// this crate does not control.
+///
+/// The two blocks are the explicit directional formatting codes (U+202A-U+202E)
+/// and the isolates (U+2066-U+2069). Implicit marks (U+200E, U+200F) are left
+/// alone: they affect a run's resolved direction without overriding it, they
+/// are zero-width, and stripping them would break legitimate bidirectional
+/// text, which artm has no reason to refuse to display.
+const fn is_bidi_control(c: char) -> bool {
+    matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+}
+
+/// How many terminal columns `s` occupies.
+///
+/// Per **grapheme cluster**, not per codepoint: `e` + U+0301 is one cluster one
+/// column wide, and measuring its two `char`s separately is how a row comes up
+/// a column short. The cluster's width is the width of its first non-zero-width
+/// codepoint, which is what a terminal does with it.
+#[must_use]
+pub fn width_of(s: &str) -> usize {
+    use unicode_segmentation::UnicodeSegmentation as _;
+    s.graphemes(true).map(cluster_width).sum()
+}
+
+/// One cluster's column count, as a terminal would give it.
+///
+/// **Variation selectors are the trap worth naming.** U+FE0F (VS16) asks for
+/// the emoji presentation, which is two columns wide, and U+FE0E (VS15) asks
+/// for the text presentation, which is one -- and `unicode_width` scores the
+/// selector itself as zero either way, so a naive sum reports `☀️` as one
+/// column where a terminal draws two. The selector is therefore read here
+/// rather than summed, and the cluster is scored by what it will be *drawn* as.
+///
+/// Ambiguous-width characters (U+2460 and friends) take the **`wcwidth`**
+/// answer, which is one column, rather than the East Asian "wide in a CJK
+/// context" answer. Said out loud because the two tables genuinely disagree and
+/// a silent choice is one nobody can audit: artm cannot know whether the
+/// terminal is in a CJK locale, the narrow answer is what every non-CJK
+/// terminal uses, and being one column short is a cosmetic gap where being one
+/// column long overruns the rect.
+fn cluster_width(g: &str) -> usize {
+    use unicode_width::UnicodeWidthChar as _;
+    if g.contains('\u{fe0f}') {
+        return 2;
+    }
+    if g.contains('\u{fe0e}') {
+        return 1;
+    }
+    // The base is the first codepoint with a width; everything after it is a
+    // combining mark riding on top of it and adds nothing.
+    g.chars()
+        .find_map(|c| match c.width() {
+            Some(0) | None => None,
+            Some(w) => Some(w),
+        })
+        .unwrap_or(0)
+}
+
+/// Clip `s` to at most `cols` display columns and pad it to exactly `cols`.
+///
+/// **The one place this crate turns text into a row of a known width.** Every
+/// truncation in the client used to be `chars().take(width)` beside a
+/// `" ".repeat(width - chars().count())`, which is three separate bugs wearing
+/// one idiom:
+///
+/// - **A wide character overran its rect.** `rect.w` *chars* written into a
+///   `rect.w`-*column* rect pushes every later column right, so a CJK pane
+///   title or an emoji in an agent label put the sidebar's rows over the view
+///   pane and the frame's right border off the screen.
+/// - **A combining mark under-filled it.** Two `char`s and one column meant the
+///   pad was computed one too short, and a picker's reverse-video highlight
+///   stopped before the row ended.
+/// - **An emoji was cut in half.** `chars().take(n)` splits a ZWJ sequence or a
+///   flag between its scalars, which renders as garbage or as a different
+///   glyph entirely.
+///
+/// **Short rather than split.** A wide cluster straddling the boundary is
+/// dropped and the row is padded instead, because half a double-width glyph is
+/// not a glyph -- a terminal draws the first column of one as a space or as
+/// something arbitrary, and either way the row is a column out from then on.
+///
+/// Sanitizing is a separate concern and stays with the callers that write
+/// cells; this is measurement and padding only.
+#[must_use]
+pub fn fit(s: &str, cols: usize) -> String {
+    use unicode_segmentation::UnicodeSegmentation as _;
+    let mut out = String::new();
+    let mut used = 0usize;
+    for g in s.graphemes(true) {
+        let w = cluster_width(g);
+        if used + w > cols {
+            // Not `break`: a zero-width cluster still fits, and a two-column
+            // one being dropped must not take a following one-column one with
+            // it when there is room for it.
+            if w == 0 {
+                out.push_str(g);
+            }
+            if used >= cols {
+                break;
+            }
+            continue;
+        }
+        out.push_str(g);
+        used += w;
+    }
+    for _ in used..cols {
+        out.push(' ');
+    }
+    out
 }
 
 impl Painter {
@@ -395,6 +562,47 @@ impl Painter {
         Ok(ops)
     }
 
+    /// Draw the one line a terminal too small for the layout can hold.
+    ///
+    /// **The frame a refusal still owes the user.** [`Self::paint`] cannot run
+    /// at this size: `split_status` and `content_rects` both refuse, which is
+    /// the correct answer to "lay out a workbench in 40x12" and no answer at all
+    /// to the person looking at the screen. Leaving the previous frame up and
+    /// setting a note was worse than it sounds -- the note is rendered by the
+    /// status row, the status row is part of the frame that is not being drawn,
+    /// and so the sentence explaining the freeze was written only to a screen
+    /// nobody was going to see. What the user got was a stale, now-misaligned
+    /// frame and no evidence that artm was alive, aware, or wanting anything.
+    ///
+    /// Reached by dragging a window edge, splitting in an outer multiplexer, or
+    /// opening artm in a side panel, so it is a common state rather than an
+    /// exotic one.
+    ///
+    /// One row, at the top, clipped by the compositor like any overlay. The
+    /// screen is at least 1x1 by construction, so there is no second failure
+    /// mode here to decide about: `compose` clears the buffer and writes what
+    /// fits, and a terminal one column wide shows one column of it.
+    pub fn paint_too_small<B: RenderBackend>(
+        &mut self,
+        backend: &mut B,
+        text: &str,
+    ) -> Result<Vec<RenderOp>> {
+        let chrome = Chrome { overlays: vec![(0, sanitize(text), plain())], borders: Vec::new() };
+        self.compositor.compose(&[], &chrome);
+        // Hidden rather than parked: there is nothing to type into, and a
+        // cursor blinking at the end of a refusal is an invitation to answer it.
+        self.compositor.set_cursor(Pos::new(0, 0), CursorShape::Bar, false);
+        let ops = self.compositor.encode();
+        if ops.is_empty() {
+            return Ok(ops);
+        }
+        backend.begin_frame()?;
+        backend.present(&ops)?;
+        backend.end_frame()?;
+        self.compositor.commit();
+        Ok(ops)
+    }
+
     /// Write the which-key panel's cells into the frame just composed.
     ///
     /// Opaque: every cell of the rect is written, including the blanks, so
@@ -409,16 +617,14 @@ impl Painter {
         if rect.is_empty() {
             return;
         }
-        let mut cells = vec![Cell::BLANK; usize::from(rect.w) * usize::from(rect.h)];
+        let w = usize::from(rect.w);
+        let mut cells = vec![Cell::BLANK; w * usize::from(rect.h)];
         for (row, line) in panel.lines.iter().take(usize::from(rect.h)).enumerate() {
-            for (col, c) in sanitize(line).chars().take(usize::from(rect.w)).enumerate() {
-                let mut cell = Cell::BLANK;
-                cell.text = artm_grid::CellText::from_char(c);
+            write_clusters(&mut cells[row * w..(row + 1) * w], &sanitize(line), |cell, c| {
                 if crate::help::is_frame(c) {
                     cell.fg = artm_grid::Color::indexed(8);
                 }
-                cells[row * usize::from(rect.w) + col] = cell;
-            }
+            });
         }
         compositor.patch(rect, &cells);
         // After the patch, because `patch` writes whole cells and would undo a
@@ -448,12 +654,14 @@ impl Painter {
 /// that is the point of [`Span::fg`] — so stripping costs artm nothing it used
 /// to be able to say.
 ///
-/// One cell per `char`, which is also what `crate::tree`'s width policy counts
-/// in: a double-width glyph therefore occupies one column here rather than the
-/// two a terminal would give it. That is the arithmetic the sidebar has always
-/// used — `Line::fit` has counted `chars` since it was written — and making
-/// this function disagree with it would put the clip in a different place from
-/// the layout. A pane is never overrun either way: the row is cut at `rect.w`.
+/// **One cell per grapheme cluster, and two columns for a wide one**, which is
+/// what [`fit`] measures in and what `artm_grid::Grid::print` already does for
+/// the cells a *pane* holds. It used to be one cell per `char` into consecutive
+/// columns, on the argument that the sidebar's own width policy counted `char`s
+/// too -- which was true, and made both of them wrong together: a CJK pane
+/// title or an emoji in a label pushed every later column of the row right and
+/// out of its rect. Agreeing with the grid underneath is the only version of
+/// this that is right, so both ends moved.
 fn cells_of(rect: Rect, lines: &[StyledLine]) -> Vec<Cell> {
     let (w, h) = (usize::from(rect.w), usize::from(rect.h));
     let mut cells = vec![Cell::BLANK; w * h];
@@ -463,18 +671,16 @@ fn cells_of(rect: Rect, lines: &[StyledLine]) -> Vec<Cell> {
             if col >= w {
                 break;
             }
-            for c in sanitize(&span.text).chars() {
-                if col >= w {
-                    break;
-                }
-                let mut cell = Cell::BLANK;
-                cell.text = artm_grid::CellText::from_char(c);
-                if let Some(i) = span.fg {
-                    cell.fg = artm_grid::Color::indexed(i);
-                }
-                cells[row * w + col] = cell;
-                col += 1;
-            }
+            let fg = span.fg;
+            col += write_clusters(
+                &mut cells[row * w + col..(row + 1) * w],
+                &sanitize(&span.text),
+                |cell, _| {
+                    if let Some(i) = fg {
+                        cell.fg = artm_grid::Color::indexed(i);
+                    }
+                },
+            );
         }
     }
     cells
@@ -558,7 +764,7 @@ pub fn compose_panes<'a>(
 /// commonest state of the pane — "I am on a project row" — read like a fault.
 fn unbound(tree: &AgentTree, view: &crate::tree::View<'_>) -> String {
     match tree.cursor() {
-        None => NOTHING_SELECTED.to_owned(),
+        None => nothing_selected(view.keys),
         Some(crate::tree::Node::Project(session)) => {
             if view.attached == Some(session) {
                 "a project — pick an agent or a terminal under it".to_owned()
@@ -566,7 +772,7 @@ fn unbound(tree: &AgentTree, view: &crate::tree::View<'_>) -> String {
                 "another project — <CR> attaches to it".to_owned()
             }
         }
-        Some(crate::tree::Node::Elsewhere) => NOTHING_SELECTED.to_owned(),
+        Some(crate::tree::Node::Elsewhere) => nothing_selected(view.keys),
         Some(_) => match tree.selected_project(view) {
             Some(session) if view.attached != Some(session) => {
                 "this agent is in another project — <CR> attaches to it".to_owned()
@@ -576,9 +782,22 @@ fn unbound(tree: &AgentTree, view: &crate::tree::View<'_>) -> String {
     }
 }
 
-/// What the view says with no cursor anywhere.
-const NOTHING_SELECTED: &str =
-    "select an agent on the left — <leader> n jumps to one that is waiting";
+/// What the view says with no cursor anywhere, with the key it names resolved.
+///
+/// **The first sentence a new user reads, and it used to name a key by a name
+/// only the configuration uses.** `<leader>` is what the keymap calls it; the
+/// user has a keyboard. The chord comes from the live keymap for the reason
+/// `crate::help`'s panel does -- a rebound leader must move it -- and a user who
+/// unbound the action gets a sentence that stops promising a key rather than
+/// one that names a dead one.
+fn nothing_selected(keys: &artm_config::Keymap) -> String {
+    match keys.chord_for(artm_config::Mode::Normal, "agent.focus_next_awaiting") {
+        Some(chord) => {
+            format!("select an agent on the left — {chord} jumps to one that is waiting")
+        }
+        None => "select an agent on the left".to_owned(),
+    }
+}
 
 /// What the view says before the daemon has told it which pane it is.
 const UNATTACHED: &str = "not attached";
@@ -668,6 +887,8 @@ mod tests {
             attached: None,
             active_window: None,
             appearance: Appearance::Unknown,
+            keys: crate::tree::tests::default_keys(),
+            unicode: caps().unicode,
         };
         compose_panes(bench, mirror, &AgentTree::new(), &view, screen)
     }
@@ -914,6 +1135,8 @@ mod tests {
             attached: Some(SessionId::from_parts(1, 1)),
             active_window: None,
             appearance: Appearance::Unknown,
+            keys: crate::tree::tests::default_keys(),
+            unicode: caps().unicode,
         };
         let panes = compose_panes(&bench, &empty, &AgentTree::new(), &view, SCREEN);
         painter.paint(&mut backend, &bench, &panes, "", None, &[]).unwrap();
@@ -1001,6 +1224,9 @@ mod tests {
         );
     }
 
+    /// The *layout* is refused at this size, which is correct. What the user
+    /// sees instead is [`Painter::paint_too_small`]'s one line -- see the test
+    /// below, and `Attachment::paint`, which is the caller that chooses.
     #[test]
     fn painting_a_terminal_too_small_for_the_layout_is_refused_not_drawn() {
         let bench = Workbench::new();
@@ -1009,6 +1235,41 @@ mod tests {
         let err = painter.paint(&mut backend, &bench, &[], "", None, &[]).unwrap_err();
         assert!(matches!(err, artm_core::Error::Unsupported(_)), "{err:?}");
         assert_eq!(backend.frames, 0, "nothing may be drawn on a screen that cannot hold it");
+    }
+
+    /// A screen too small for the workbench still gets a sentence, and it gets
+    /// it even when the screen is far narrower than the sentence.
+    #[test]
+    fn a_screen_too_small_for_the_layout_still_gets_one_line() {
+        for size in [Size::new(30, 10), Size::new(8, 2), Size::new(1, 1)] {
+            let mut painter = Painter::new(size, caps());
+            let mut backend = NullBackend::with_caps(size, caps());
+            let ops = painter
+                .paint_too_small(&mut backend, "artm needs 62x10 (now 30x10)")
+                .expect("one clipped line fits any screen at all");
+            assert_eq!(backend.frames, 1, "exactly one frame at {size:?}: {ops:?}");
+            let drawn: String = ops
+                .iter()
+                .filter_map(|op| match op {
+                    RenderOp::Cells(runs) => Some(runs),
+                    _ => None,
+                })
+                .flatten()
+                .flat_map(|r| {
+                    std::iter::repeat_n(r.cell.text.as_char().unwrap_or(' '), usize::from(r.len))
+                })
+                .collect();
+            assert!(
+                drawn
+                    .trim_end()
+                    .starts_with(&"artm needs 62x10 (now 30x10)"[..drawn.trim_end().len().min(28)]),
+                "clipped from the left, never scrambled, at {size:?}: {drawn:?}"
+            );
+            assert!(
+                ops.iter().any(|op| matches!(op, RenderOp::Cursor { visible: false, .. })),
+                "and the cursor is hidden: there is nothing to answer"
+            );
+        }
     }
 
     /// Synchronized output is what keeps a fast agent from tearing, and it is
@@ -1106,7 +1367,15 @@ mod tests {
         match &panes.iter().find(|(r, _)| *r == PaneRole::View).unwrap().1 {
             PaneContent::Waiting(why) => {
                 assert!(why.contains("select an agent"), "{why}");
-                assert!(why.contains("<leader> n"), "it must name the key: {why}");
+                // The *resolved* chord, not the configuration's name for it:
+                // `<leader>` is what the keymap calls the key and the user has
+                // a keyboard. A rebound leader moves this sentence with it.
+                let chord = crate::tree::tests::default_keys()
+                    .chord_for(artm_config::Mode::Normal, "agent.focus_next_awaiting")
+                    .expect("the default keymap binds it")
+                    .to_string();
+                assert!(why.contains(&chord), "it must name the key as typed: {why}");
+                assert!(!why.contains("<leader>"), "and never as configured: {why}");
             }
             other => panic!("expected a placeholder, got {other:?}"),
         }
@@ -1158,6 +1427,8 @@ mod tests {
             attached: Some(SessionId::from_parts(1, 1)),
             active_window: None,
             appearance: Appearance::Unknown,
+            keys: crate::tree::tests::default_keys(),
+            unicode: caps().unicode,
         };
 
         let mut tree = AgentTree::new();
@@ -1544,6 +1815,8 @@ mod tests {
             attached: Some(sid),
             active_window: None,
             appearance,
+            keys: crate::tree::tests::default_keys(),
+            unicode: caps().unicode,
         };
         let panes = compose_panes(&bench, &empty, &AgentTree::new(), &view, SCREEN);
         painter.paint(&mut backend, &bench, &panes, "", None, &[]).unwrap();
@@ -1679,5 +1952,149 @@ mod tests {
             !row.iter().any(|(c, _)| c.is_control()),
             "not one control character reached a cell: {text:?}"
         );
+    }
+
+    // ------------------------------------------------ columns, not characters
+
+    /// `fit` is the whole of this crate's width policy, so these are the cases
+    /// it exists for -- each one a way the `chars().take(n)` idiom it replaced
+    /// was wrong.
+    #[test]
+    fn fit_measures_display_columns_and_pads_to_exactly_that_many() {
+        // Plain ASCII, which is the case that always worked.
+        assert_eq!(fit("abc", 5), "abc  ");
+        assert_eq!(fit("abcdef", 3), "abc");
+        assert_eq!(fit("", 3), "   ");
+        assert_eq!(fit("abc", 0), "");
+
+        // **A wide character is two columns.** `chars().take(3)` gave three CJK
+        // characters six columns of row, which is how the sidebar overran its
+        // frame into the pane beside it.
+        assert_eq!(width_of("日本語"), 6);
+        assert_eq!(fit("日本語", 6), "日本語");
+        assert_eq!(width_of(&fit("日本語", 6)), 6);
+
+        // **Short rather than split.** Half a double-width glyph is not a
+        // glyph, so the cluster that straddles the boundary is dropped and the
+        // row is padded instead.
+        assert_eq!(fit("日本語", 5), "日本 ", "the third is dropped, not halved");
+        assert_eq!(width_of(&fit("日本語", 5)), 5);
+        assert_eq!(fit("日abc", 3), "日a");
+
+        // **A combining mark is zero columns**, so a name using one no longer
+        // under-fills its row and leaves the highlight short.
+        assert_eq!(width_of("e\u{301}clair"), 6);
+        assert_eq!(width_of(&fit("e\u{301}clair", 10)), 10);
+        assert_eq!(width_of(&fit("e\u{301}clair", 3)), 3);
+
+        // Every width, for every one of these, is exactly the width asked for.
+        for s in ["abc", "日本語", "e\u{301}clair", "", "a日b", "🙂"] {
+            for cols in 0..12usize {
+                assert_eq!(
+                    width_of(&fit(s, cols)),
+                    cols,
+                    "fit({s:?}, {cols}) must occupy exactly {cols} columns"
+                );
+            }
+        }
+    }
+
+    /// `chars().take(n)` would happily cut a flag or a family emoji between its
+    /// scalars, which renders as garbage or as a different glyph entirely.
+    #[test]
+    fn fit_never_splits_a_grapheme_cluster() {
+        let family = "\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}";
+        let flag = "\u{1f1ef}\u{1f1f5}";
+        for cluster in [family, flag] {
+            let w = width_of(cluster);
+            assert!(w > 0, "{cluster:?} must measure as something");
+            // Narrower than the cluster: it goes entirely, never partly.
+            let clipped = fit(cluster, w - 1);
+            assert!(
+                !clipped.contains('\u{200d}') && clipped.trim().is_empty(),
+                "a cluster that does not fit is dropped whole: {clipped:?}"
+            );
+            // Exactly as wide: it survives intact, every scalar of it.
+            assert_eq!(fit(cluster, w), cluster);
+        }
+    }
+
+    /// Variation selectors decide the presentation and therefore the width, and
+    /// width tables score the selector itself as zero either way.
+    #[test]
+    fn a_variation_selector_decides_how_wide_its_cluster_is() {
+        assert_eq!(width_of("\u{2600}\u{fe0f}"), 2, "VS16 asks for the emoji presentation");
+        assert_eq!(width_of("\u{2600}\u{fe0e}"), 1, "VS15 asks for the text presentation");
+        assert_eq!(width_of(&fit("\u{2600}\u{fe0f}", 2)), 2);
+        assert_eq!(width_of(&fit("\u{2600}\u{fe0f}", 1)), 1, "and one column is not enough for it");
+    }
+
+    /// Ambiguous-width characters take the `wcwidth` answer, which is narrow.
+    /// Said out loud in a test because the two tables genuinely disagree and a
+    /// silent choice is one nobody can audit.
+    #[test]
+    fn ambiguous_width_characters_take_the_narrow_answer() {
+        assert_eq!(width_of("\u{2460}"), 1, "U+2460 CIRCLED DIGIT ONE");
+        assert_eq!(width_of("\u{00a1}"), 1, "U+00A1 INVERTED EXCLAMATION MARK");
+    }
+
+    /// A label is chosen by a user or by a model, and U+202E reverses the rest
+    /// of the row it lands in. It is not a control character, which is why
+    /// `sanitize` passed it through for as long as it did.
+    #[test]
+    fn sanitize_strips_the_bidi_overrides_as_well_as_the_control_bytes() {
+        let nasty = "fix-\u{202e}parser\u{2066}-tests\u{2069}\u{202c}";
+        let clean = sanitize(nasty);
+        assert_eq!(clean, "fix-parser-tests", "every override and isolate goes: {clean:?}");
+        // The implicit marks stay: they resolve a run's direction without
+        // overriding it, they are zero-width, and stripping them would break
+        // legitimate bidirectional text.
+        assert_eq!(sanitize("a\u{200e}b"), "a\u{200e}b", "LRM is not an override");
+    }
+
+    /// **The companion to `every_row_status_draws_a_glyph_no_other_status_draws`.**
+    /// That test asserts the sidebar survives colour being stripped; this one
+    /// asserts it survives a label with a wide character in it, which is the
+    /// other way a row stops being readable.
+    #[test]
+    fn a_wide_character_in_a_label_stays_inside_its_rect() {
+        let rect = Rect::new(0, 0, 12, 3);
+        for label in ["日本語のブランチ", "e\u{301}clair-fix", "🙂-run", "plain"] {
+            let lines = vec![
+                StyledLine::plain(format!("◐ {label}")),
+                StyledLine { spans: vec![Span::plain("◐ "), Span::fg(label, 3)] },
+            ];
+            let cells = cells_of(rect, &lines);
+            assert_eq!(
+                cells.len(),
+                usize::from(rect.w) * usize::from(rect.h),
+                "the pane stays opaque for {label:?}"
+            );
+            // The row never spills past its own width: a wide cluster occupies
+            // two cells here exactly as it occupies two columns on screen, so
+            // nothing after it is pushed out of the rect.
+            for row in 0..usize::from(rect.h) {
+                let used = cells[row * usize::from(rect.w)..(row + 1) * usize::from(rect.w)]
+                    .iter()
+                    .filter(|c| !c.text.is_blank())
+                    .count();
+                assert!(used <= usize::from(rect.w), "{label:?} row {row} overran its rect");
+            }
+        }
+    }
+
+    /// A double-width cluster takes two cells, the second a spacer, which is
+    /// what the grid writes for a pane's own content and what the ANSI encoder
+    /// already advances by.
+    #[test]
+    fn a_wide_cluster_is_written_as_a_cell_and_a_spacer() {
+        let rect = Rect::new(0, 0, 6, 1);
+        let cells = cells_of(rect, &[StyledLine::plain("日x")]);
+        assert!(
+            cells[0].attrs.contains(artm_grid::Attrs::WIDE),
+            "the cluster carries the flag the encoder reads"
+        );
+        assert!(cells[1].text.is_spacer(), "and the column beside it is its continuation");
+        assert_eq!(cells[2].text.as_char(), Some('x'), "so the next glyph lands at column 2");
     }
 }

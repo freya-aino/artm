@@ -424,12 +424,16 @@ impl Spaces {
         let w = usize::from(width);
         let name = format!("{marker} {}", s.label());
         // One space between the name and the counts, at the least.
-        if counts.is_empty() || w < counts.chars().count() + 1 + MIN_NAME_COLS {
+        // Columns, not `char`s: a project label is whatever the user called
+        // the directory, so a CJK name here used to push the counts off the
+        // right of the sidebar. See [`crate::paint::width_of`].
+        let counts_w = crate::paint::width_of(&counts);
+        if counts.is_empty() || w < counts_w + 1 + MIN_NAME_COLS {
             return clip(&name, width);
         }
-        let room = w - counts.chars().count() - 1;
+        let room = w - counts_w - 1;
         let name = clip(&name, u16::try_from(room).unwrap_or(u16::MAX));
-        let pad = room - name.chars().count();
+        let pad = room.saturating_sub(crate::paint::width_of(&name));
         format!("{name}{}{counts}", " ".repeat(pad + 1))
     }
 }

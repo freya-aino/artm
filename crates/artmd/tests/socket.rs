@@ -847,7 +847,10 @@ fn dash_streams_events_it_was_never_sent_a_reply_for() {
 
     let lines = watcher.join().expect("the watcher thread");
     assert!(
-        lines.iter().any(|l| l == "session watched created"),
+        // Every event line carries the event's own `ts_ms` as a clock time now
+        // (see `artm::dash::clock_hms`), so this matches the description rather
+        // than the whole line.
+        lines.iter().any(|l| l.ends_with("session watched created")),
         "the stream never reported the session: {lines:?}"
     );
     assert_eq!(

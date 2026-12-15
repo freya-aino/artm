@@ -38,6 +38,8 @@ use artm_config::keymap::Binding;
 use artm_config::{Chord, Focus, Key, Keymap, Mode};
 use artm_core::{Pos, Rect};
 
+use crate::paint::width_of;
+
 /// One row: the keys still to press, and what they do.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Entry {
@@ -218,8 +220,11 @@ impl Panel {
         let body_h = max_h.saturating_sub(5).max(1);
         let inner_max = max_w.saturating_sub(2);
 
-        let key_w = rows.iter().map(|e| e.keys.chars().count()).max().unwrap_or(1).min(MAX_KEY_COL);
-        let what_w = rows.iter().map(|e| e.what.chars().count()).max().unwrap_or(1);
+        // Columns, not `char`s, throughout this function: the box is sized
+        // from these numbers and its cells are written by `paint::fit`, so the
+        // two measuring differently is how a box comes out a column wrong.
+        let key_w = rows.iter().map(|e| width_of(&e.keys)).max().unwrap_or(1).min(MAX_KEY_COL);
+        let what_w = rows.iter().map(|e| width_of(&e.what)).max().unwrap_or(1);
         let col_w = key_w + GAP + what_w;
 
         let wanted = rows.len().div_ceil(body_h).max(1);
@@ -238,12 +243,12 @@ impl Panel {
         // The widest thing the box has to hold, so the title and the footer
         // are never clipped by a narrow menu.
         let inner = (cols * col_w + (cols - 1) * GAP)
-            .max(title.chars().count())
-            .max(footer.chars().count())
+            .max(width_of(title))
+            .max(width_of(&footer))
             .min(inner_max)
             .max(1);
 
-        let mut body = Vec::with_capacity(body_rows);
+        let mut body = Vec::with_capacity(body_rows + 2);
         for r in 0..body_rows {
             let mut text = String::new();
             for c in 0..cols {
@@ -253,13 +258,13 @@ impl Panel {
                 if c > 0 {
                     text.push_str(&" ".repeat(GAP));
                 }
-                let pad_to = key_w.saturating_sub(entry.keys.chars().count());
+                let pad_to = key_w.saturating_sub(width_of(&entry.keys));
                 text.push_str(&entry.keys);
                 text.push_str(&" ".repeat(pad_to + GAP));
                 text.push_str(&entry.what);
                 // Only the trailing padding of a short description is dropped;
                 // the next column re-pads from the full width.
-                let used = text.chars().count();
+                let used = width_of(&text);
                 let want = (c + 1) * col_w + c * GAP;
                 if used < want {
                     text.push_str(&" ".repeat(want - used));
@@ -269,11 +274,26 @@ impl Panel {
             // column had no row to draw, so that the width the box is sized to
             // is the width the menu occupies rather than the width of whichever
             // row happened to be longest.
-            let used = text.chars().count();
+            let used = width_of(&text);
             if used < inner {
                 text.push_str(&" ".repeat(inner - used));
             }
             body.push(text);
+        }
+        // **The legend, because the status row's `◐0 ●2` had no key anywhere in
+        // the product.** Generated from `RowStatus::ALL` rather than written
+        // down, so a status added to that closed set appears here on the next
+        // build and a legend cannot go stale -- which is the objection this
+        // module's doc raises against a table of prose, and the objection is
+        // right about a *written* one.
+        //
+        // Last, below the bindings, and dropped entirely on a box too short for
+        // it: the keyboard is what the user opened this for.
+        let legend = legend_lines(inner);
+        // The blank separator row is the `+ 1`.
+        if body.len() + legend.len() < body_h {
+            body.push(" ".repeat(inner));
+            body.extend(legend);
         }
         Self::boxed(title, &body, &footer, area)
     }
@@ -308,11 +328,11 @@ impl Panel {
 
         let inner = body
             .iter()
-            .map(|l| l.chars().count())
+            .map(|l| width_of(l))
             .max()
             .unwrap_or(1)
-            .max(title.chars().count())
-            .max(footer.chars().count())
+            .max(width_of(title))
+            .max(width_of(footer))
             .min(inner_max)
             .max(1);
 
@@ -345,14 +365,39 @@ impl Panel {
     pub const BODY_TOP: u16 = 3;
 }
 
-/// Clip or pad `s` to exactly `width` characters.
+/// Clip or pad `s` to exactly `width` display **columns**.
+///
+/// [`crate::paint::fit`] does the measuring, so this panel, the picker, the
+/// prompt and the panes all agree about how wide a row is. It counted `char`s,
+/// which put a binding description containing a wide glyph one column past the
+/// box it was drawn in.
 fn pad(s: &str, width: usize) -> String {
-    let mut out: String = s.chars().take(width).collect();
-    let have = out.chars().count();
-    if have < width {
-        out.push_str(&" ".repeat(width - have));
+    crate::paint::fit(s, width)
+}
+
+/// The status glyphs and their words, wrapped to `width` columns.
+///
+/// Two or three rows rather than ten, because ten rows of legend under four
+/// rows of bindings would make the legend the panel. Generated from
+/// [`crate::status::Roster::legend`], which is generated from `RowStatus::ALL`.
+fn legend_lines(width: usize) -> Vec<String> {
+    let mut lines: Vec<String> = Vec::new();
+    let mut row = String::new();
+    for (glyph, word) in crate::status::Roster::legend() {
+        let item = format!("{glyph} {word}");
+        let sep = if row.is_empty() { "" } else { "  " };
+        if !row.is_empty() && width_of(&row) + width_of(sep) + width_of(&item) > width {
+            lines.push(crate::paint::fit(&row, width));
+            row = item;
+        } else {
+            row.push_str(sep);
+            row.push_str(&item);
+        }
     }
-    out
+    if !row.is_empty() {
+        lines.push(crate::paint::fit(&row, width));
+    }
+    lines
 }
 
 /// Whether a character is part of the box this module draws, so the painter can
@@ -378,7 +423,9 @@ mod tests {
     fn the_menu_is_the_leader_bindings_with_the_leader_taken_off() {
         let km = keymap();
         let rows = menu(&km, Mode::Normal, &[km.leader], Focus::View);
-        assert!(rows.iter().any(|e| e.keys == "n" && e.what == "agent focus next awaiting"));
+        assert!(
+            rows.iter().any(|e| e.keys == "n" && e.what == "jump to the next agent waiting on you")
+        );
         assert!(
             rows.iter().all(|e| !e.keys.contains("C-Space")),
             "the leader is the prefix, not part of what you still have to type: {rows:?}"
@@ -396,7 +443,7 @@ mod tests {
         let cfg = KeymapConfig { leader: "<C-a>".to_owned(), ..KeymapConfig::default() };
         let km = Keymap::resolve(&cfg).unwrap();
         let rows = menu(&km, Mode::Normal, &[km.leader], Focus::View);
-        assert!(rows.iter().any(|e| e.what == "agent focus next awaiting"));
+        assert!(rows.iter().any(|e| e.what == "jump to the next agent waiting on you"));
         assert!(
             menu(&km, Mode::Normal, &[Key::parse("<C-Space>").unwrap()], Focus::View).is_empty(),
             "nothing is under the old leader once it is not the leader"
@@ -425,8 +472,16 @@ mod tests {
         let rows = menu(&km, Mode::Normal, &[km.leader], Focus::View);
         let z = rows.iter().find(|e| e.keys == "z").expect("the bound key is in the menu");
         assert_eq!(z.what, "start this run again");
+        // **A user's own `desc` wins over the default, which now exists.**
+        // Every built-in binding carries one (see `DEFAULT_BINDINGS`), so the
+        // fallback in `describe` is reached only by a binding a *user* added
+        // without describing it -- which is the right place for it.
         let r = rows.iter().find(|e| e.keys == "r").expect("the default is still there");
-        assert_eq!(r.what, "run restart", "with no desc, the action name is the description");
+        assert_eq!(
+            r.what, "start this agent again",
+            "the built-in description, which the user's own `z` row overrides for its own key"
+        );
+        assert_ne!(z.what, r.what, "and the two are the user's words and artm's");
     }
 
     /// The invariant the painter is written against: it patches a rect, and a
@@ -447,7 +502,7 @@ mod tests {
                 );
                 for line in &panel.lines {
                     assert_eq!(
-                        line.chars().count(),
+                        crate::paint::width_of(line),
                         usize::from(panel.rect.w),
                         "{cols}x{rows}: {line:?}"
                     );
@@ -511,7 +566,7 @@ mod tests {
         assert!(all_of(&km, Mode::Insert, Focus::View).is_empty(), "insert mode binds nothing");
         let panel = Panel::for_mode(&km, Mode::Insert, AREA, Focus::View).unwrap();
         let text = panel.lines.join("\n");
-        assert!(text.contains("agent focus next awaiting"), "{text}");
+        assert!(text.contains("jump to the next agent waiting on you"), "{text}");
         assert!(panel.lines[1].contains(&km.leader.to_string()));
     }
 
@@ -523,8 +578,8 @@ mod tests {
             Panel::for_mode(&keymap(), Mode::Copy, Rect::new(0, 0, 120, 40), Focus::View).unwrap();
         assert!(panel.lines[1].contains("copy mode"), "{:?}", panel.lines[1]);
         let text = panel.lines.join("\n");
-        assert!(text.contains("copy word forward"), "{text}");
-        assert!(text.contains("search forward"), "{text}");
+        assert!(text.contains("forward one word"), "{text}");
+        assert!(text.contains("search forward through the history"), "{text}");
     }
 
     #[test]

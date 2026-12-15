@@ -33,3 +33,11 @@ clap.workspace = true
 rustix = { workspace = true, features = ["std", "fs", "net", "event", "process", "stdio"] }
 tracing.workspace = true
 tracing-subscriber.workspace = true
+# Column-correct text layout for everything this crate draws. `artm-grid` has
+# used both since it was written, for the cells a *pane* holds; the client's own
+# chrome counted `chars` and so disagreed with the grid underneath it about how
+# wide a row was. See `paint::fit`.
+unicode-segmentation.workspace = true
+unicode-width.workspace = true
+# Immediate resize. See the root manifest for why this costs no `unsafe`.
+signal-hook.workspace = true

@@ -156,6 +156,61 @@ impl RowStatus {
         }
     }
 
+    /// The same vocabulary in ASCII, for a terminal that cannot draw the
+    /// other one.
+    ///
+    /// Defers to [`artm_core::TaskState::ascii_glyph`] for the nine that are
+    /// states and adds only the one that is not, exactly as [`Self::glyph`]
+    /// does -- so the two tables cannot disagree about a run, which is the
+    /// failure that method's own doc comment is about.
+    #[must_use]
+    pub const fn ascii_glyph(self) -> char {
+        match self {
+            // `+` for a finish nobody has looked at: the `v` of a seen finish
+            // with something still to do about it.
+            Self::Unseen => '+',
+            Self::Awaiting => TaskState::AwaitingInput.ascii_glyph(),
+            Self::Working => TaskState::Working.ascii_glyph(),
+            Self::Starting => TaskState::Starting.ascii_glyph(),
+            Self::Idle => TaskState::Idle.ascii_glyph(),
+            Self::Stalled => TaskState::Stalled.ascii_glyph(),
+            Self::Finished => TaskState::Finished.ascii_glyph(),
+            Self::Failed => TaskState::Failed.ascii_glyph(),
+            Self::Killed => TaskState::Killed.ascii_glyph(),
+            Self::Unknown => TaskState::Unknown.ascii_glyph(),
+        }
+    }
+
+    /// The glyph to draw, given what the terminal can render.
+    #[must_use]
+    pub const fn glyph_in(self, unicode: bool) -> char {
+        if unicode { self.glyph() } else { self.ascii_glyph() }
+    }
+
+    /// What this status is called, in words.
+    ///
+    /// **One word per glyph, from one table.** `TaskState::as_str` already
+    /// names the nine that are states; this adds the one that is not -- a
+    /// finish nobody has looked at, which is a fact about a viewer -- and
+    /// defers for the rest, for the reason [`Self::glyph`] defers: two tables
+    /// for one closed set is how the status bar and the row beside it came to
+    /// draw the same run differently.
+    #[must_use]
+    pub const fn word(self) -> &'static str {
+        match self {
+            Self::Unseen => "finished, not looked at",
+            Self::Awaiting => TaskState::AwaitingInput.as_str(),
+            Self::Working => TaskState::Working.as_str(),
+            Self::Starting => TaskState::Starting.as_str(),
+            Self::Idle => TaskState::Idle.as_str(),
+            Self::Stalled => TaskState::Stalled.as_str(),
+            Self::Finished => TaskState::Finished.as_str(),
+            Self::Failed => TaskState::Failed.as_str(),
+            Self::Killed => TaskState::Killed.as_str(),
+            Self::Unknown => TaskState::Unknown.as_str(),
+        }
+    }
+
     /// The SGR colour index the glyph is drawn in, as the SPEC's table fixes
     /// it — and `None` for a status drawn in the terminal's own foreground.
     ///
@@ -314,7 +369,17 @@ impl StateGlyph {
     /// qualifier by construction.
     #[must_use]
     pub const fn for_row(status: RowStatus, confidence: Confidence) -> Self {
-        Self { glyph: status.glyph(), qualifier: Self::mark(confidence) }
+        Self::for_row_in(status, confidence, true)
+    }
+
+    /// The same, in the vocabulary the terminal can draw.
+    ///
+    /// `unicode` comes from `artm_term::TermCaps::unicode`, overridden by
+    /// `ui.glyphs`. The qualifiers (`~` and `?`) are ASCII already, which is
+    /// why only the glyph changes.
+    #[must_use]
+    pub const fn for_row_in(status: RowStatus, confidence: Confidence, unicode: bool) -> Self {
+        Self { glyph: status.glyph_in(unicode), qualifier: Self::mark(confidence) }
     }
 
     const fn mark(confidence: Confidence) -> Option<char> {
@@ -496,20 +561,28 @@ pub const fn urgency_for(state: TaskState) -> Urgency {
 
 /// Clip to a column count without splitting a character.
 ///
-/// Width here is characters, not display columns: artm-grid owns the
-/// double-width question and a roster line is a label and a glyph, not
-/// arbitrary terminal output. A label pasted from a CJK branch name will be
-/// over-clipped rather than mis-measured, and over-clipping is the safe
-/// direction — it cannot push the status bar off the row.
+/// Width here is display **columns**, measured per grapheme cluster by
+/// [`crate::paint::width_of`]. It used to be `char`s, on the argument that
+/// artm-grid owned the double-width question and a roster line was only a label
+/// and a glyph -- but the label is chosen by a user or a model, so a CJK branch
+/// name or an emoji in it was mis-measured rather than over-clipped, and the
+/// row it was on overran the sidebar's frame into the view pane.
+///
+/// Unlike [`crate::paint::fit`] this does not pad: a clip marks itself with `…`
+/// and the callers here compose further text after it.
 pub(crate) fn clip(s: &str, width: u16) -> String {
     let w = usize::from(width);
-    if s.chars().count() <= w {
+    if crate::paint::width_of(s) <= w {
         return s.to_owned();
     }
     if w == 0 {
         return String::new();
     }
-    let mut out: String = s.chars().take(w.saturating_sub(1)).collect();
+    // One column for the ellipsis, and `fit` trims the rest without splitting
+    // a cluster. Trailing pad is stripped: `fit` pads to exactly `cols` and a
+    // clipped string that came up short of the boundary (a wide cluster
+    // dropped at the edge) would otherwise carry spaces before its `…`.
+    let mut out = crate::paint::fit(s, w.saturating_sub(1)).trim_end().to_owned();
     out.push('…');
     out
 }
@@ -1233,9 +1306,41 @@ impl Roster {
     /// might be one is not a number worth printing.
     #[must_use]
     pub fn summary(&self) -> String {
+        self.summary_in(0)
+    }
+
+    /// The same counts, **in words where there is room for words**.
+    ///
+    /// `◐0 ●2` is two glyphs and two numbers with no key anywhere in the
+    /// product, which is a vocabulary a user has to learn by reading
+    /// `status.rs`. Where the row can afford it they get `2 waiting · 3
+    /// working` instead, and the glyphs are the fallback rather than the
+    /// default.
+    ///
+    /// The glyph form is still what a narrow row gets, and it is still a
+    /// distinct glyph per state (see [`RowStatus::glyph`]) rather than colour,
+    /// so nothing is lost by falling back -- only compressed.
+    ///
+    /// `cols` is a budget and not a width: this composes to fit within it and
+    /// says so by picking a form, which is why it takes the number rather than
+    /// being clipped afterwards by [`crate::attach::Segment::compose`]. Zero
+    /// means "no budget stated", which is the glyph form.
+    #[must_use]
+    pub fn summary_in(&self, cols: usize) -> String {
         let certain = self.entries.iter().filter(|e| e.is_certainly_waiting()).count();
         let possible = self.entries.iter().filter(|e| e.is_possibly_waiting()).count();
         let busy = self.entries.iter().filter(|e| e.state.is_busy()).count();
+
+        let mut words = String::new();
+        let _ = write!(words, "{certain} waiting");
+        if possible > 0 {
+            let _ = write!(words, " (+{possible}?)");
+        }
+        let _ = write!(words, " · {busy} working");
+        if cols > 0 && crate::paint::width_of(&words) <= cols {
+            return words;
+        }
+
         let mut s = String::new();
         let _ = write!(s, "{}{certain} ", TaskState::AwaitingInput.glyph());
         if possible > 0 {
@@ -1243,6 +1348,18 @@ impl Roster {
         }
         let _ = write!(s, "{}{busy}", TaskState::Working.glyph());
         s
+    }
+
+    /// The ten statuses and what each one means, generated from
+    /// [`RowStatus::ALL`].
+    ///
+    /// **Generated, so it cannot go stale.** The vocabulary is a closed set, so
+    /// a legend written by hand would be a second table to keep in step with
+    /// the first -- which is the failure `RowStatus::glyph`'s own doc comment
+    /// is about. A status added to the enum appears here on the next build.
+    #[must_use]
+    pub fn legend() -> Vec<(char, &'static str)> {
+        RowStatus::ALL.iter().map(|s| (s.glyph(), s.word())).collect()
     }
 
     /// The run `agent.focus_prev_awaiting` should jump to.
@@ -1968,6 +2085,64 @@ mod tests {
 
     // ---- the row's glyph vocabulary ----
 
+    /// The legend is generated from the closed set, so it cannot go stale --
+    /// which is the objection this module raises against a written table, and
+    /// the objection is right about a *written* one.
+    /// The companion to the colour-stripped property, one layer down: the
+    /// sidebar must be legible with **Unicode** stripped too.
+    #[test]
+    fn every_row_status_has_a_distinct_ascii_glyph_as_well() {
+        let mut ascii: Vec<char> = RowStatus::ALL.iter().map(|s| s.ascii_glyph()).collect();
+        ascii.sort_unstable();
+        ascii.dedup();
+        assert_eq!(ascii.len(), RowStatus::ALL.len(), "ten states, ten characters");
+        for s in RowStatus::ALL {
+            assert!(s.ascii_glyph().is_ascii(), "{s:?} must draw without UTF-8");
+            assert_eq!(s.glyph_in(true), s.glyph());
+            assert_eq!(s.glyph_in(false), s.ascii_glyph());
+        }
+        // The two that mean *this row wants you*, loudest in both tables.
+        assert_eq!(RowStatus::Awaiting.ascii_glyph(), '!');
+        assert_eq!(RowStatus::Working.ascii_glyph(), '*');
+    }
+
+    #[test]
+    fn the_legend_names_every_status_and_is_generated_from_the_set() {
+        let legend = Roster::legend();
+        assert_eq!(legend.len(), RowStatus::ALL.len(), "one row per status, by construction");
+        for s in RowStatus::ALL {
+            let (glyph, word) = legend
+                .iter()
+                .find(|(g, _)| *g == s.glyph())
+                .copied()
+                .unwrap_or_else(|| panic!("{s:?} has no legend row"));
+            assert_eq!(glyph, s.glyph());
+            assert!(!word.is_empty(), "{s:?} must have a word");
+        }
+        // Distinct words as well as distinct glyphs: a legend with two rows
+        // reading the same thing explains nothing.
+        let mut words: Vec<&str> = legend.iter().map(|(_, w)| *w).collect();
+        words.sort_unstable();
+        let before = words.len();
+        words.dedup();
+        assert_eq!(words.len(), before, "every status needs its own word");
+    }
+
+    /// The words where there is room, the glyphs where there is not, and the
+    /// glyphs are still one per state so nothing is lost by falling back.
+    #[test]
+    fn the_counts_are_named_in_words_when_the_row_can_afford_them() {
+        let roster = Roster::new();
+        let wide = roster.summary_in(40);
+        assert!(wide.contains("waiting"), "{wide:?}");
+        assert!(wide.contains("working"), "{wide:?}");
+
+        let narrow = roster.summary_in(8);
+        assert!(narrow.contains(TaskState::AwaitingInput.glyph()), "{narrow:?}");
+        assert!(!narrow.contains("waiting"), "{narrow:?}");
+        assert_eq!(narrow, roster.summary(), "no budget stated is the glyph form");
+    }
+
     /// The one requirement the whole table rests on, asserted as a property
     /// rather than as nine assertions: a reader with colour stripped, in a
     /// light terminal, or who cannot tell green from red must still be able to
@@ -2378,6 +2553,28 @@ mod tests {
         assert_eq!(clip("short", 10), "short");
         assert_eq!(clip("abcdefghij", 5), "abcd…");
         assert_eq!(clip("abc", 0), "");
-        assert_eq!(clip("日本語のラベル", 4), "日本語…", "a clip must not split a character");
+
+        // **This asserted the bug.** `日本語…` is seven display columns, and it
+        // was the expected answer for a width of *four* -- because the clip
+        // counted `char`s and so did the assertion. A row like that overran the
+        // sidebar's frame into the pane beside it. Two columns for the one
+        // character that fits, one for the ellipsis.
+        assert_eq!(clip("日本語のラベル", 4), "日…", "a width is columns, not characters");
+        assert_eq!(crate::paint::width_of(&clip("日本語のラベル", 4)), 3);
+        assert!(
+            crate::paint::width_of(&clip("日本語のラベル", 9)) <= 9,
+            "and no width overruns: {:?}",
+            clip("日本語のラベル", 9)
+        );
+
+        // A combining mark is one column, not two characters, so a name using
+        // one is no longer clipped a column early.
+        let decomposed = "e\u{301}clair";
+        assert_eq!(
+            clip(decomposed, 6),
+            decomposed,
+            "six columns is six columns, so nothing is clipped -- it used to count seven \
+             `char`s and lose the r"
+        );
     }
 }

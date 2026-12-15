@@ -119,7 +119,10 @@ impl EventLog {
         let Some(line) = crate::dash::describe(ev, roster, &mut self.names) else {
             return;
         };
-        self.lines.push_front(line);
+        // See `dash::clock_hms`: the timestamp rides every event on the wire
+        // and both readers used to drop it, which left a panel a user leaves
+        // open with no answer to "when did that happen".
+        self.lines.push_front(format!("{} {line}", crate::dash::clock_hms(ev.ts_ms)));
         while self.lines.len() > EVENT_LOG_CAP {
             self.lines.pop_back();
             self.dropped += 1;
@@ -185,10 +188,12 @@ impl EventLog {
         // of the panel keeps: they are not events and they do not read
         // newest-first. A reader who is told "2 notices" reads the `!` rows
         // forwards and the rest backwards without having to work it out.
-        let mut title = String::from("events · newest first");
+        // The title says UTC because the rows carry a clock and nothing else
+        // on screen says which clock it is. See `dash::clock_hms`.
+        let mut title = String::from("events · UTC · newest first");
         if !self.notices.is_empty() {
             title = format!(
-                "events · {} notice{}, then newest first",
+                "events · UTC · {} notice{}, then newest first",
                 self.notices.len(),
                 if self.notices.len() == 1 { "" } else { "s" }
             );
@@ -493,7 +498,7 @@ mod tests {
         }]);
         let roster = Roster::new();
         log.absorb(&event(1, Payload::SessionClosed { session }), &roster);
-        assert_eq!(log.lines().next(), Some("session backport closed"));
+        assert_eq!(log.lines().next(), Some("00:00:01 session backport closed"));
     }
 
     /// The dashboard is the roster, which is what `dash` folds into: the same
@@ -546,7 +551,7 @@ mod tests {
                     assert_eq!(panel.lines.len(), usize::from(panel.rect.h), "{cols}x{rows}");
                     for line in &panel.lines {
                         assert_eq!(
-                            line.chars().count(),
+                            crate::paint::width_of(line),
                             usize::from(panel.rect.w),
                             "{cols}x{rows}: {line:?}"
                         );

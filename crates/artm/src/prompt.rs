@@ -49,6 +49,7 @@ use artm_config::{Key, KeyCode, Mods};
 use artm_core::{Pos, Rect};
 
 use crate::help::Panel;
+use crate::paint::width_of;
 
 /// The widest the editable field is drawn, before the screen narrows it.
 ///
@@ -234,7 +235,7 @@ impl Prompt {
     #[must_use]
     pub fn panel(&self, area: Rect) -> Option<Panel> {
         let width = usize::from(area.w).saturating_sub(4).clamp(1, FIELD_COLS);
-        let field = width.saturating_sub(MARKER.chars().count()).max(1);
+        let field = width.saturating_sub(width_of(MARKER)).max(1);
         // The text scrolls under a fixed field rather than the field growing:
         // with the cursor past the right-hand edge the window starts far enough
         // back to put it on the last column.
@@ -242,15 +243,20 @@ impl Prompt {
         let shown: String = self.chars.iter().skip(start).take(field).collect();
         let mut line = String::from(MARKER);
         line.push_str(&shown);
-        let used = line.chars().count();
-        if used < width {
-            line.push_str(&" ".repeat(width - used));
-        }
+        // Padded to the box's width in **columns**. See [`crate::paint::fit`]:
+        // this counted `char`s, so a name with a combining mark in it came up
+        // short and one with a CJK character in it came up long and pushed the
+        // box's right border off the end of the row.
+        let line = crate::paint::fit(&line, width);
         let mut panel = Panel::boxed(&self.caption, &[line], &self.hint, area)?;
         // One for the border, then the marker, then however far into the window
         // the cursor is. Clamped into the box, which only bites on a screen so
         // narrow that `boxed` clipped the field.
-        let col = 1 + MARKER.chars().count() + (self.cursor - start);
+        // The *columns* the shown prefix occupies, not how many `char`s it is:
+        // a cursor placed by codepoint count sits one column left of itself for
+        // every wide character before it.
+        let before: String = self.chars.iter().skip(start).take(self.cursor - start).collect();
+        let col = 1 + width_of(MARKER) + width_of(&before);
         panel.cursor = Some(Pos::new(
             u16::try_from(col).unwrap_or(u16::MAX).min(panel.rect.w.saturating_sub(1)),
             Panel::BODY_TOP,
@@ -312,7 +318,13 @@ impl Confirm {
             question: question.into(),
             // `y` first because it is the only key that does anything, and the
             // two that do not are named together because they are one answer.
-            hint: "y confirms · <CR>/<Esc> cancels".to_owned(),
+            // **`y` and `n` only, and no key whose meaning flips.** `<CR>`
+            // used to cancel here while `Prompt`'s hint three lines up says
+            // `<CR> accepts` -- so a user who had just learned the prompt
+            // pressed `<CR>` to confirm and got a cancel. Making a destructive
+            // dialog's `<CR>` a cancel is defensible on its own; having it mean
+            // the opposite of what it means in the box beside it is not.
+            hint: "y confirms · n or <Esc> cancels".to_owned(),
         }
     }
 
@@ -334,9 +346,15 @@ impl Confirm {
         match (key.code, ctrl) {
             (KeyCode::Char('y' | 'Y'), false) => Answer::Yes,
             (KeyCode::Char('n' | 'N'), false)
-            | (KeyCode::Enter, false)
             | (KeyCode::Esc, _)
             | (KeyCode::Char('c' | 'g'), true) => Answer::No,
+            // **`<CR>` does nothing here, deliberately**, where `Prompt` three
+            // hundred lines up makes it *accept*. One key cannot mean "yes" in
+            // one box and "no" in the box beside it: a user who has just
+            // learned the prompt will press it to confirm, and this dialog is
+            // the one where guessing wrong destroys something. Open, so the
+            // question stays up and the hint is there to read again.
+            (KeyCode::Enter, false) => Answer::Open,
             _ => Answer::Open,
         }
     }
@@ -349,16 +367,64 @@ impl Confirm {
     #[must_use]
     pub fn panel(&self, area: Rect) -> Option<Panel> {
         let width = usize::from(area.w).saturating_sub(4).clamp(1, FIELD_COLS);
-        // Clipped to the box rather than wrapped: a question that reflowed
-        // would change how many rows the box is, and the caller composes the
-        // text short enough to read.
-        let mut line: String = self.question.chars().take(width).collect();
-        let used = line.chars().count();
-        if used < width {
-            line.push_str(&" ".repeat(width - used));
-        }
-        Panel::boxed("confirm", &[line], &self.hint, area)
+        // **Wrapped, because the caller does not compose it short enough.**
+        // This clipped to `FIELD_COLS` on the claim that "the caller composes
+        // the text short enough to read", and `close_selected`'s escalation
+        // question -- *"pane pane:7 is my-service's only pane, so closing it
+        // ends the project. Kill my-service?"* -- is 88 characters. Clipped to
+        // 60 the user was asked to confirm
+        // `"pane pane:7 is my-service's only pane, so closing it ends th"`:
+        // the verb, the consequence and the question mark all gone.
+        //
+        // This is the one dialog in the product where the text is load-bearing,
+        // and the **longest** question is the one most likely to be cut -- it
+        // is long precisely *because* the consequence is larger than the row
+        // the user pressed `d` on. `Panel::boxed` already takes a slice, so a
+        // two- or three-line body costs nothing structural.
+        let lines = wrap(&self.question, width);
+        Panel::boxed("confirm", &lines, &self.hint, area)
     }
+}
+
+/// Break `text` into lines of at most `cols` display columns, on word
+/// boundaries.
+///
+/// **Words, not columns**, because this wraps a sentence a user has to act on:
+/// a break mid-word reads as a clip, which is exactly the failure wrapping
+/// replaced. A single word longer than the line is the one case that *is* cut,
+/// by [`crate::paint::fit`], since there is nowhere else to break it.
+///
+/// Never empty: a box with no rows is not a box, and `Panel::boxed` would
+/// centre nothing.
+#[must_use]
+fn wrap(text: &str, cols: usize) -> Vec<String> {
+    let mut lines: Vec<String> = Vec::new();
+    let mut line = String::new();
+    for word in text.split_whitespace() {
+        let candidate = if line.is_empty() { word.to_owned() } else { format!("{line} {word}") };
+        if crate::paint::width_of(&candidate) <= cols {
+            line = candidate;
+            continue;
+        }
+        if !line.is_empty() {
+            lines.push(std::mem::take(&mut line));
+        }
+        if crate::paint::width_of(word) <= cols {
+            line = word.to_owned();
+        } else {
+            // Longer than the whole line, so there is no boundary to break on.
+            lines.push(crate::paint::fit(word, cols));
+        }
+    }
+    if !line.is_empty() {
+        lines.push(line);
+    }
+    if lines.is_empty() {
+        lines.push(String::new());
+    }
+    // Padded last rather than as they are built, so the width arithmetic above
+    // is about the words and not about the padding.
+    lines.iter().map(|l| crate::paint::fit(l, cols)).collect()
 }
 
 #[cfg(test)]
@@ -388,7 +454,7 @@ mod tests {
         assert!(text.contains("<CR>") && text.contains("<Esc>"), "{text}");
         for line in &panel.lines {
             assert_eq!(
-                line.chars().count(),
+                crate::paint::width_of(line),
                 usize::from(panel.rect.w),
                 "the painter patches a rect: {line:?}"
             );
@@ -531,7 +597,7 @@ mod tests {
         assert!(panel.cursor.is_none(), "there is nothing to type into");
         for line in &panel.lines {
             assert_eq!(
-                line.chars().count(),
+                crate::paint::width_of(line),
                 usize::from(panel.rect.w),
                 "the painter patches a rect: {line:?}"
             );
@@ -550,7 +616,6 @@ mod tests {
         for key in [
             Key::char('n'),
             Key::char('N'),
-            Key::plain(KeyCode::Enter),
             Key::plain(KeyCode::Esc),
             Key::ctrl('c'),
             Key::ctrl('g'),
@@ -558,8 +623,13 @@ mod tests {
             assert_eq!(c.key(key), Answer::No, "{key:?}");
         }
         // Everything else leaves the question up rather than falling through to
-        // the pane behind the box.
+        // the pane behind the box. **`<CR>` is in this list on purpose**: it
+        // *accepts* in `Prompt`, and one key cannot mean "yes" in one box and
+        // "no" in the box beside it -- a user who has just learned the prompt
+        // would press it to confirm, and this is the dialog where guessing
+        // wrong destroys something.
         for key in [
+            Key::plain(KeyCode::Enter),
             Key::plain(KeyCode::Tab),
             Key::plain(KeyCode::F(5)),
             Key::char('q'),
@@ -575,5 +645,75 @@ mod tests {
         let p = Prompt::new("name");
         assert!(p.panel(Rect::new(0, 0, 23, 20)).is_none());
         assert!(p.panel(Rect::new(0, 0, 80, 6)).is_none());
+    }
+
+    // ------------------------------------------------ the question's own text
+
+    /// **The regression this exists for.** `close_selected`'s escalation
+    /// question is 88 characters at its shortest, the field was 60, and what
+    /// the user was asked to confirm was
+    /// `"pane pane:7 is my-service's only pane, so closing it ends th"` --
+    /// no verb, no consequence, no question mark. It is the longest question in
+    /// the product and it is long *because* the consequence is larger than the
+    /// row the user pressed `d` on.
+    #[test]
+    fn a_question_longer_than_the_field_is_wrapped_rather_than_cut() {
+        let question = "pane pane:7 is my-service's only pane, so closing it ends the project. \
+                        Kill my-service?";
+        assert!(question.len() > FIELD_COLS, "the fixture must be the case under test");
+        let c = Confirm::new(question);
+        let panel = c.panel(AREA).expect("fits");
+        // The box's own borders are stripped before rejoining: the question is
+        // wrapped across rows, so the words are what survive, not the string.
+        let words: Vec<String> = panel
+            .lines
+            .iter()
+            .flat_map(|l| l.trim_matches(crate::help::is_frame).split_whitespace())
+            .map(str::to_owned)
+            .collect();
+        let said = words.join(" ");
+        assert!(said.contains("ends the project."), "the consequence survives: {said:?}");
+        assert!(said.contains("Kill my-service?"), "and so does the question: {said:?}");
+        assert!(
+            panel.lines.iter().filter(|l| l.contains("pane:7") || l.contains("Kill")).count() >= 2,
+            "across more than one row: {:?}",
+            panel.lines
+        );
+    }
+
+    /// Wrapping happens on words. A break mid-word reads as a clip, which is
+    /// the failure wrapping replaced.
+    #[test]
+    fn wrapping_breaks_on_words_and_pads_every_line_to_the_width() {
+        let lines = wrap("the quick brown fox jumps over the lazy dog", 12);
+        for l in &lines {
+            assert_eq!(crate::paint::width_of(l), 12, "{l:?}");
+            // No line may start or end mid-word: trimmed, every line is whole
+            // words.
+            assert!(!l.trim_end().ends_with('-'), "{l:?}");
+        }
+        let rejoined: Vec<&str> = lines.iter().flat_map(|l| l.split_whitespace()).collect();
+        assert_eq!(
+            rejoined,
+            vec!["the", "quick", "brown", "fox", "jumps", "over", "the", "lazy", "dog"],
+            "every word survives, in order: {lines:?}"
+        );
+    }
+
+    /// A single word longer than the line is the one thing that *is* cut, since
+    /// there is nowhere else to break it.
+    #[test]
+    fn a_word_longer_than_the_line_is_the_one_thing_still_clipped() {
+        let lines = wrap("supercalifragilisticexpialidocious", 10);
+        assert_eq!(lines.len(), 1);
+        assert_eq!(crate::paint::width_of(&lines[0]), 10);
+    }
+
+    /// A short question is still one row, so the ordinary dialog did not grow.
+    #[test]
+    fn a_short_question_is_still_one_row() {
+        let panel = Confirm::new("kill agent fix?").panel(AREA).expect("fits");
+        let body: Vec<&String> = panel.lines.iter().filter(|l| l.contains("kill agent")).collect();
+        assert_eq!(body.len(), 1, "{:?}", panel.lines);
     }
 }

@@ -230,19 +230,6 @@ pub const VENDORS: &[Vendor] = &[
         note: "hosted open-weight models",
     },
     Vendor {
-        id: "azure",
-        label: "Azure OpenAI",
-        // Deliberately not a real URL: an Azure endpoint is per-resource and
-        // per-deployment, so there is nothing to default to and pretending
-        // otherwise would produce a request to a host that does not exist.
-        base_url: "",
-        wire: Wire::OpenAi,
-        env_vars: &["AZURE_OPENAI_API_KEY"],
-        example_model: "gpt-5",
-        needs_key: true,
-        note: "set base_url to your own resource; there is no shared endpoint",
-    },
-    Vendor {
         id: "ollama",
         label: "Ollama (local)",
         base_url: "http://localhost:11434/v1",
@@ -264,6 +251,24 @@ pub const VENDORS: &[Vendor] = &[
     },
 ];
 
+/// **Azure OpenAI is deliberately absent, and this is where that is recorded.**
+///
+/// It speaks the chat-completions *body* and not the rest of the protocol: it
+/// authenticates with an `api-key` header rather than `Authorization: Bearer`,
+/// and it requires an `api-version` query parameter that is not optional.
+/// [`crate::openai`] sends a bearer token and no query string, so an Azure
+/// entry would be a vendor the setup view offers and the backend cannot reach.
+///
+/// Listing it with a note saying "configure it yourself" was the first version
+/// of this and was worse than leaving it out: the list is what somebody reads
+/// when nothing works yet, and an entry that cannot work is the one thing it
+/// must not contain.
+///
+/// Admitting it is a small, specific piece of work — an auth style and a query
+/// string per vendor, about thirty lines — and it is not done because it cannot
+/// be tested here against a real resource. Shipping untested auth against a
+/// paid endpoint is how a user gets a 401 they cannot debug.
+///
 /// Look a vendor up by id.
 #[must_use]
 pub fn find(id: &str) -> Option<&'static Vendor> {
@@ -313,15 +318,30 @@ mod tests {
         }
     }
 
-    /// Azure is the one entry with no endpoint, and it must say why rather than
-    /// carrying a plausible wrong one.
+    /// Every listed vendor is one the backend can actually reach. An entry
+    /// that needs an auth style or a query string `artm_provider::openai` does
+    /// not send is a promise the setup view cannot keep — which is why Azure
+    /// is not here. See this module's note above `find`.
     #[test]
-    fn the_only_vendor_without_an_endpoint_is_the_one_that_cannot_have_one() {
-        let empty: Vec<&str> =
-            VENDORS.iter().filter(|v| v.base_url.is_empty()).map(|v| v.id).collect();
-        assert_eq!(empty, vec!["azure"]);
-        let azure = find("azure").expect("azure");
-        assert!(azure.note.contains("base_url"), "it must say what to do: {}", azure.note);
+    fn every_listed_vendor_can_be_reached_by_the_backend_as_it_is() {
+        for v in VENDORS {
+            assert!(
+                !v.base_url.is_empty(),
+                "{} has no endpoint, so nothing can be sent to it",
+                v.id
+            );
+            assert!(
+                v.base_url.starts_with("http://") || v.base_url.starts_with("https://"),
+                "{} is not an http(s) endpoint",
+                v.id
+            );
+            assert!(
+                !v.base_url.contains('?'),
+                "{} needs a query string, which the backend does not send",
+                v.id
+            );
+        }
+        assert_eq!(find("azure"), None, "listed and unreachable is worse than absent");
     }
 
     /// Anthropic is the only vendor artm has a price list for, and the note has

@@ -28,8 +28,13 @@ kind = "anthropic"
 #   model  = "llama-3.3-70b-versatile"
 #
 # Known: anthropic, openai, google, xai, deepseek, mistral, groq, cerebras,
-# openrouter, together, fireworks, azure, ollama, llama-cpp. A vendor that is
-# not listed is not unsupported -- set kind = "openai-compatible" and base_url.
+# openrouter, together, fireworks, ollama, llama-cpp. A vendor that is not
+# listed is not unsupported -- set kind = "openai-compatible" and base_url.
+#
+# Azure OpenAI is deliberately absent: it authenticates with an `api-key`
+# header rather than a bearer token and requires an `api-version` query
+# parameter, neither of which artm sends yet. Listing it would offer a vendor
+# the backend cannot reach.
 #
 # Model ids belong to the vendor and change often, so the ones in artm's
 # catalogue are examples rather than a list to pick from.

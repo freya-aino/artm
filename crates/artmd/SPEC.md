@@ -1259,6 +1259,37 @@ Writes are atomic (write-then-rename). A corrupt state file must degrade to
 
 ## Open decisions
 
+- **`artm provider check` is Anthropic-shaped and a run is not.** This is a
+  regression in truthfulness rather than in function, and it is the worst kind
+  this verb can have: its entire purpose is to report *what a run would use*,
+  and since
+  [ADR-0048](../../SPEC.md#adr-0048--a-model-id-is-open-and-a-vendor-is-a-base-url)
+  a run resolves its provider through `artm_run::settings::resolve_provider`,
+  while this verb still calls `anthropic_config` directly.
+
+  For a configuration naming `vendor = "groq"` the check therefore reports
+  Anthropic's endpoint, resolves `provider.credential` rather than the vendor's
+  own variable, and `--probe` sends a Groq key to
+  `api.anthropic.com/v1/messages/count_tokens` and reports the 401 as though it
+  told you something. Every one of those is wrong in the same direction:
+  confidently, about the thing the verb exists to be confident about.
+
+  **The fix is not just a function swap**, which is why it is recorded here
+  rather than done in passing. `ProviderStatus` is a wire type with no field
+  for a vendor, so saying which one is in force costs a field, a feature bit
+  and a `PROTO_MINOR` — a shared number space, allocated centrally and never
+  derived from what looks free (`AGENT.md`). And `probe_body` is Anthropic's
+  free `count_tokens` call, which has no equivalent on the OpenAI wire: the
+  cheapest honest probe there is a one-token completion, which is **not** free,
+  so `--probe` either spends a fraction of a cent or reports *not checked* for
+  every vendor but one. That is a product decision, not an implementation
+  detail.
+
+  Until then the verb is accurate for `kind = "anthropic"` with no `vendor`,
+  and `docs/examples/provider.toml` says so where a user would meet it.
+
+
+
 - **How a held session is released.** A session whose last pane has exited is
   [held](#the-held-state-a-session-that-is-still-holding-output) while it is
   still holding output nobody has read, and the rule that belongs there is the

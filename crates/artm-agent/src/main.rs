@@ -587,6 +587,25 @@ async fn chat<B: artm_term::RenderBackend>(
                                             let _ = a.control.send(c);
                                         }
                                     }
+                                    Action::SetModel(model) => {
+                                        // A provider is built once, inside the
+                                        // task that owns the run, so a model
+                                        // cannot be changed under a turn that
+                                        // is already in flight. Saying so beats
+                                        // accepting it and asking the old one.
+                                        if agent.is_some() {
+                                            ui.push(Entry::Note {
+                                                text: format!(
+                                                    "this agent is already talking to {}; a \\
+                                                     model cannot be changed mid-run",
+                                                    assembly.provider.model
+                                                ),
+                                            });
+                                        } else {
+                                            assembly.provider.model = model.id().to_owned();
+                                            ui.model_changed(model);
+                                        }
+                                    }
                                     Action::Credential { secret, save } => {
                                         let note = accept_credential(
                                             &mut assembly,

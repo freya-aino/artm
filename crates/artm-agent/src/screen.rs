@@ -71,6 +71,14 @@ const ROWS_FOR_RULES: u16 = 12;
 pub enum Action {
     /// Tell the loop something.
     Send(Control),
+    /// Use this model for the next agent this process starts.
+    ///
+    /// Carried out rather than applied here for the same reason as
+    /// [`Self::Credential`]: which model is asked is a property of the
+    /// provider the binary builds, and this type draws a screen. It also means
+    /// the binary is the one place that knows whether a run is already in
+    /// flight -- and a model cannot be changed under one.
+    SetModel(artm_provider::Model),
     /// A credential the person typed, and whether to write it down.
     ///
     /// Carried out to the binary rather than handled here because applying one
@@ -210,6 +218,25 @@ impl Ui {
             self.elapsed = elapsed;
             self.dirty = true;
         }
+    }
+
+    /// Which model the next agent will ask, once the binary has accepted it.
+    ///
+    /// Separate from [`Action::SetModel`] on purpose: the interface shows what
+    /// is true, and this is only true after the binary has agreed to it.
+    pub fn model_changed(&mut self, model: artm_provider::Model) {
+        self.facts.model = model;
+        self.push(Entry::Note {
+            text: format!(
+                "the next turn will ask {}{}",
+                model.id(),
+                if model.is_known() {
+                    ""
+                } else {
+                    " - artm has no price list for it, so its turns are counted and not costed"
+                }
+            ),
+        });
     }
 
     /// Record that a credential arrived after the interface opened.
@@ -440,13 +467,14 @@ impl Ui {
                         ),
                     });
                 } else {
+                    // Parsed here, applied by the binary. Nothing is said about
+                    // what will happen until something has: this used to set
+                    // `facts.model` and announce that the next turn would ask
+                    // for it, while the provider went on being built from the
+                    // configuration -- a command that reported a change it had
+                    // not made.
                     match artm_provider::Model::new(argument) {
-                        Ok(model) => {
-                            self.facts.model = model;
-                            self.push(Entry::Note {
-                                text: format!("the next turn will ask {}", model.id()),
-                            });
-                        }
+                        Ok(model) => return Action::SetModel(model),
                         Err(e) => self.push(Entry::Note { text: e.to_string() }),
                     }
                 }
@@ -1393,13 +1421,52 @@ mod tests {
         );
     }
 
+    /// `/model` reports nothing until the binary has agreed to it.
+    ///
+    /// It used to set `facts.model` and announce that the next turn would ask
+    /// for it, while the provider went on being built from the configuration.
+    /// The status row changed and the request did not — a command reporting a
+    /// change it had not made, which is the failure the whole command table is
+    /// arranged against.
     #[test]
-    fn model_with_an_argument_changes_what_the_next_turn_asks() {
+    fn model_carries_the_change_out_rather_than_claiming_it() {
         let mut ui = ui();
-        ui.key_for("/model deepseek-reasoner");
+        let before = ui.facts().model;
+        let action = ui.key_for("/model deepseek-reasoner");
+        assert_eq!(
+            action,
+            Action::SetModel(artm_provider::Model::new("deepseek-reasoner").expect("a model")),
+            "the change has to reach the binary that builds the provider"
+        );
+        assert_eq!(ui.facts().model, before, "and nothing is claimed until it has");
+        assert!(
+            !ui.chat().entries().iter().any(|e| format!("{e:?}").contains("next turn")),
+            "no promise is made here"
+        );
+
+        // Once the binary agrees, the interface says so and the status row
+        // stops claiming a cost it cannot compute.
+        ui.model_changed(artm_provider::Model::new("deepseek-reasoner").expect("a model"));
         assert_eq!(ui.facts().model.id(), "deepseek-reasoner");
-        // And the status row stops claiming a cost it cannot compute.
         assert!(ui.status().contains("uncosted"), "{}", ui.status());
+    }
+
+    /// A bad id is answered here, because there is nothing to carry out.
+    #[test]
+    fn an_unusable_model_id_is_refused_without_reaching_the_binary() {
+        let mut ui = ui();
+        let action = ui.key_for(&format!("/model {}", "x".repeat(200)));
+        assert_eq!(action, Action::Handled);
+        assert!(format!("{:?}", ui.chat().last().expect("an answer")).contains("64"));
+    }
+
+    /// `/model` with no argument reports and promises nothing.
+    #[test]
+    fn model_with_no_argument_only_reports() {
+        let mut ui = ui();
+        assert_eq!(ui.key_for("/model"), Action::Handled);
+        let text = format!("{:?}", ui.chat().last().expect("an answer"));
+        assert!(text.contains("opus-5-5"), "{text}");
     }
 
     // ---- layout ----

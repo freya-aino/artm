@@ -33,9 +33,31 @@ The protocol's rules and reasoning are in [SPEC.md](SPEC.md).
 | `tests/golden.rs` | Byte-level encoding pins | 34 |
 
 **87 tests, all passing** (was 52 before the pruning pass: 43 unit + 9 golden).
-`PROTO_MAJOR = 0`, `PROTO_MINOR = 11`.
+`PROTO_MAJOR = 0`, `PROTO_MINOR = 12`.
 
-The minor is at 11 because of `CheckedAgentReport`, on `Features::REPORT_RULES`
+The minor is at 12 because of `DaemonMsg::DetachedBecause`, on
+`Features::DETACH_REASON` (**bit 25**): a detach that names what ended the
+attachment, now that a session can end *underneath* one — `artmd` ends a session
+when its last pane exits. `DetachReason` says either `LastPaneExited { pane,
+code, signal }` or `SessionKilled`, and the client prints the pane, its exit
+code and that the project ended with it rather than simply vanishing.
+
+An **appended variant** and not a field on `Detached`, for the fifth time in
+this file: fields are positional, so a `reason` on `Detached` would be read by
+every peer built before minor 12 as the start of the next message. A **bit**,
+although the thing it gates says something `Detached` already says, because the
+daemon has to be able to end an attachment against a peer that negotiated
+nothing — so it sends exactly one of the two per client, chosen by the bit, and
+the fallback is the plain message rather than silence. The choice is made per
+client in the daemon rather than left to the outbound feature filter, because
+that filter *drops* an unnegotiated message, and a peer told nothing would sit
+on a session that has gone. **Both bit 25 and minor 12 were handed out before
+this branch existed**, which is the second time that has happened and is now the
+procedure.
+[`artmd`'s SPEC](../artmd/SPEC.md#a-sessions-lifetime-and-the-one-teardown)
+has the lifecycle rule itself, including the held state.
+
+The minor was at 11 because of `CheckedAgentReport`, on `Features::REPORT_RULES`
 (**bit 24**): the three rules a state report must obey before a reporter artm
 did not write can be believed, and a way for one to stop speaking.
 

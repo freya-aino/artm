@@ -27,8 +27,9 @@ use artm_core::{
 };
 use artm_grid::{GridDelta, Limits};
 use artm_proto::{
-    ClientCaps, ClientMsg, DaemonMsg, ErrorCode, Event, LayoutOp, Negotiated, PaneSummary, Payload,
-    Reason, RunAction, RunEvent, ScrollTarget, SessionSnapshot, SessionSummary, Subscription,
+    ClientCaps, ClientMsg, DaemonMsg, DetachReason, ErrorCode, Event, LayoutOp, Negotiated,
+    PaneSummary, Payload, Reason, RunAction, RunEvent, ScrollTarget, SessionSnapshot,
+    SessionSummary, Subscription,
 };
 use artm_pty::{PtyConfig, PtySupervisor, Signal};
 use artm_session::{Axis, NewSession, Pane, PaneKind, Registry};
@@ -1291,6 +1292,52 @@ impl Daemon {
         if self.reg.get(session).is_none() {
             return self.fail(client, ErrorCode::NotFound, format!("no session {session}"));
         }
+        let mut out =
+            self.close_session(session, DetachReason::SessionKilled, Some(client), now_ms);
+        // The asker's own answer, and deliberately a bare `Detached` whatever
+        // it negotiated: this is the acknowledgement of a `KillSession` the
+        // asker sent, not news. `artm kill` prints `killed <target>` off it.
+        out.extend(self.reply(client, DaemonMsg::Detached));
+        out
+    }
+
+    /// End a session, for whatever reason, and conclude everything in it.
+    ///
+    /// **The only teardown.** Both ways a session can end — somebody killed it
+    /// ([`ClientMsg::KillSession`](artm_proto::ClientMsg::KillSession)) and it
+    /// ended itself when its last pane exited ([`Self::end_if_spent`]) — come
+    /// through here, because the seven things a session's end consists of are
+    /// seven chances for two code paths to disagree:
+    ///
+    /// 1. every surviving child is killed, with the grace;
+    /// 2. every run in it is **concluded with an outcome**, so a
+    ///    [`ClientMsg::Wait`](artm_proto::ClientMsg::Wait) is answered rather
+    ///    than left blocked on a session that no longer exists;
+    /// 3. each run's cgroup leaf is queued for reclaim *after* the kill grace,
+    ///    never now — see [`Self::reclaim_due_cgroups`];
+    /// 4. every attached client is detached, and told why if it can hear it;
+    /// 5. the session leaves the registry;
+    /// 6. `areas`, `pending_size` and `winch_nudge` drop their entries, none of
+    ///    which has anything left to name;
+    /// 7. `idle_since_ms` is set the moment the registry empties, which is what
+    ///    makes the *daemon* go away after the last session does.
+    ///
+    /// `except` is the client that asked, if one did: it gets a plain
+    /// acknowledgement from the caller instead of being told news it already
+    /// has. Nothing else about the teardown varies.
+    ///
+    /// Every run is concluded, including one that was already over. That is
+    /// what killing has always done, and it is deliberately not softened for
+    /// the self-ending path: a session that still holds a run never reaches
+    /// that path at all ([`Self::end_if_spent`]), so there is no case where
+    /// this rewrites a finish somebody wanted.
+    fn close_session(
+        &mut self,
+        session: SessionId,
+        reason: DetachReason,
+        except: Option<ClientId>,
+        now_ms: u64,
+    ) -> Vec<Out> {
         let handles: Vec<_> = self
             .reg
             .get(session)
@@ -1302,15 +1349,17 @@ impl Daemon {
                 tracing::warn!(error = %e, "a pane's child could not be killed");
             }
         }
-        // The runs in it are over with it, and a client waiting on one is
-        // answered rather than left blocked on a session that no longer exists.
+        let why = match reason {
+            DetachReason::SessionKilled => "the session was killed",
+            DetachReason::LastPaneExited { .. } => "the session's last pane exited",
+        };
         let run_ids: Vec<RunId> = self.runs.in_session(session).map(|r| r.id).collect();
         let mut out = Vec::new();
         for run in run_ids {
             out.extend(self.conclude_run(
                 run,
                 TaskState::Killed,
-                "the session was killed",
+                why,
                 None,
                 OutcomeClass::UserAbort,
                 now_ms,
@@ -1326,8 +1375,19 @@ impl Daemon {
             if let Some(c) = self.clients.get_mut(other) {
                 c.attached = None;
             }
-            if other != client {
-                out.push(Out { to: other, msg: DaemonMsg::Detached });
+            if Some(other) != except {
+                // Chosen per client rather than filtered afterwards, because
+                // `deliver` *drops* a message whose bit was not negotiated: a
+                // peer without `DETACH_REASON` that was sent the reasoned
+                // variant would be told nothing at all and sit on a session
+                // that no longer exists. The fallback has to be the plain
+                // message, not silence.
+                let msg = if self.allows(other, artm_proto::Features::DETACH_REASON) {
+                    DaemonMsg::DetachedBecause { reason }
+                } else {
+                    DaemonMsg::Detached
+                };
+                out.push(Out { to: other, msg });
             }
         }
         self.reg.remove(session);
@@ -1340,7 +1400,6 @@ impl Daemon {
             self.idle_since_ms = Some(now_ms);
         }
         out.extend(self.publish(Payload::SessionClosed { session }, now_ms));
-        out.extend(self.reply(client, DaemonMsg::Detached));
         out
     }
 
@@ -3374,7 +3433,115 @@ impl Daemon {
         // that was not told about the death would be shown a replacement for
         // something it still thinks is alive.
         out.extend(self.apply_pending_restart(pane, now_ms));
+        // After the restart, and reading its result: a restart puts a live
+        // child back into the pane that just lost one, so a session asked
+        // before it would end a pane that is about to be refilled.
+        out.extend(self.end_if_spent(session, pane, status, now_ms));
         out
+    }
+
+    /// End a session whose last pane has exited — unless it is holding output.
+    ///
+    /// ## The rule
+    ///
+    /// A session ends itself when **no pane in it has a child and every pane
+    /// has an exit**, and it holds instead while any run in it has a finish
+    /// nobody has read.
+    ///
+    /// "Every pane has exited" and not "no panes left": artm keeps an exited
+    /// pane in the registry on purpose — that is what
+    /// [`DaemonMsg::PaneExit`] names and what reading the final scrollback
+    /// reads out of — so a session's panes never reach zero and a rule phrased
+    /// that way would never fire at all.
+    ///
+    /// ## Why a session ends itself
+    ///
+    /// Typing `exit` in the only shell of a session used to leave a frozen
+    /// terminal: the pane exits, the daemon keeps the session, a bare `artm`
+    /// reattaches to it, and no key artm serves creates a pane — so the user is
+    /// looking at a dead session with nothing to type into. Ending the session
+    /// detaches them, and because [`Self::close_session`] sets
+    /// `idle_since_ms` when the registry empties, the *daemon* then shuts down
+    /// on its idle timer. `exit` in your last shell ending the whole thing is
+    /// what a user typing `exit` means, and the daemon going away is part of
+    /// the cure rather than a side effect of it.
+    ///
+    /// ## The hold, and what it costs
+    ///
+    /// An agent's pane exits **when the agent finishes**. Under the rule alone,
+    /// a worktree session holding one finished agent would delete itself, and
+    /// its scrollback, at the instant the work completed — destroying exactly
+    /// the output the user was waiting for. That is a worse bug than the
+    /// freeze, so a spent session is *held* while it is still holding output
+    /// nobody has read.
+    ///
+    /// **The hold is currently coarse, and deliberately so.** The concept it
+    /// wants is the client's `RowStatus::Unseen` — `Finished ∧ ¬seen`, the `◆`
+    /// glyph for a finish nobody has read — but seen-ness is a fact about a
+    /// person in front of a screen and *the daemon does not hold it*: there is
+    /// no field for it on [`crate::runs::RunRecord`], no
+    /// [`artm_proto::ClientMsg`] that carries it, and one client looking must
+    /// not clear another's. So this asks the question the daemon *can* answer
+    /// — has this session ever hosted a run at all — which is the same rule
+    /// with seen-ness pinned to "never seen". It errs only towards holding, so
+    /// it can never delete output; what it cannot yet do is *release*.
+    ///
+    /// The cost, stated plainly:
+    ///
+    /// - A session that has ever hosted a run never ends itself, even after its
+    ///   output has been read. It is ended with `artm kill`, exactly as today —
+    ///   so this is not a regression, it is a cure that does not reach that
+    ///   case yet.
+    /// - A held session **stays attachable**, which is the entire reason it is
+    ///   held: reading the output is the point. It is an ordinary session with
+    ///   every pane exited, and attaching to it shows the final scrollback.
+    /// - `artm ls` shows a held session as an ordinary row — its panes counted
+    ///   (an exited pane is still a pane), `attached` zero, and its run states
+    ///   carrying the `✓` of the finish. Nothing marks it as held, because
+    ///   saying so would mean a new field on
+    ///   [`artm_proto::SessionSummary`], whose fields are positional on the
+    ///   wire.
+    ///
+    /// Releasing a held session the moment its finish is read needs seen-ness
+    /// to reach the daemon, which is a wire addition and is not made here.
+    fn end_if_spent(
+        &mut self,
+        session: SessionId,
+        pane: PaneId,
+        status: artm_pty::ExitStatus,
+        now_ms: u64,
+    ) -> Vec<Out> {
+        let Some(s) = self.reg.get(session) else { return Vec::new() };
+        if !s.panes.values().all(|p| p.pty.is_none() && p.exit.is_some()) {
+            return Vec::new();
+        }
+        if let Some(run) = self.unread_finish(session) {
+            tracing::info!(
+                %session,
+                %run,
+                "every pane has exited, but the session is held: it is holding a finish \
+                 nobody has read"
+            );
+            return Vec::new();
+        }
+        tracing::info!(%session, %pane, "the session's last pane exited, so the session ends");
+        self.close_session(
+            session,
+            DetachReason::LastPaneExited { pane, code: Some(status.shell_code()), signal: None },
+            None,
+            now_ms,
+        )
+    }
+
+    /// A run in this session whose finish nobody has read, if there is one.
+    ///
+    /// The one place the hold in [`Self::end_if_spent`] is decided, and the one
+    /// line that changes the day seen-ness reaches the daemon: today every run
+    /// counts, because a daemon that holds no seen-ness cannot say any finish
+    /// has been read. By the time this is asked, every pane in the session has
+    /// exited, so a run here is always a run whose agent is gone.
+    fn unread_finish(&self, session: SessionId) -> Option<RunId> {
+        self.runs.in_session(session).map(|r| r.id).next()
     }
 
     /// Reclaim the leaves whose grace has run out.
@@ -3983,10 +4150,18 @@ pub(crate) mod tests {
 
     fn daemon() -> Daemon {
         let mut sup = MockSupervisor::new();
-        // Every pane this daemon spawns gets a shell that says something, so a
-        // frame has content to carry.
+        // Every pane this daemon spawns gets a shell that says something and
+        // then **stays alive**, so a frame has content to carry and the session
+        // is still there on the next tick.
+        //
+        // `Script::stream` and not `Script::say`: a `say` exits as soon as its
+        // output has been drained, so every pane of every session this helper
+        // made used to die on the first tick. That was invisible until a
+        // session began ending itself when its last pane exits — at which point
+        // a dozen tests about frames were really tests about a session that had
+        // already gone. A shell at a prompt is what these tests mean.
         for _ in 0..8 {
-            sup.push_script(Script::say("$ "));
+            sup.push_script(Script::stream([b"$ ".to_vec()]));
         }
         daemon_with(sup, Box::new(RefusingProber))
     }
@@ -7977,8 +8152,14 @@ pub(crate) mod tests {
         assert_eq!(d.runs.get(run).unwrap().state, TaskState::Killed);
         assert!(d.runs.get(run).unwrap().is_over());
         for c in [a, b] {
+            // Either shape ends the attachment; which one a client gets depends
+            // only on `Features::DETACH_REASON`, and the asker gets the plain
+            // one because its `Detached` is the acknowledgement `artm kill`
+            // prints off. See `close_session`.
             assert!(
-                only(&out, c).iter().any(|m| **m == DaemonMsg::Detached),
+                only(&out, c)
+                    .iter()
+                    .any(|m| matches!(m, DaemonMsg::Detached | DaemonMsg::DetachedBecause { .. })),
                 "{c:?} was not detached: {out:?}"
             );
             assert!(d.clients.get(c).unwrap().attached.is_none());
@@ -8305,5 +8486,357 @@ pub(crate) mod tests {
             }
             other => panic!("expected a refusal, got {other:?}"),
         }
+    }
+
+    // ---- a session ending when its last pane exits ----
+
+    /// A daemon whose shells do exactly what each script says.
+    ///
+    /// `daemon()` cannot serve these tests: every script it queues is a
+    /// `Script::say`, and a `say` **exits once its output is drained**, so
+    /// every pane of every session it makes dies on the first tick. A test
+    /// about which panes are still alive has to say so pane by pane.
+    fn daemon_scripted(scripts: Vec<Script>) -> Daemon {
+        let mut sup = MockSupervisor::new();
+        for s in scripts {
+            sup.push_script(s);
+        }
+        daemon_with(sup, Box::new(RefusingProber))
+    }
+
+    /// A shell that prints a prompt and stays alive, like a real one.
+    fn alive() -> Script {
+        Script::stream([b"$ ".to_vec()])
+    }
+
+    /// Create a session **and attach to it**, which `create` does not do.
+    ///
+    /// `CreateSession` answers with an `Attached` message carrying the session
+    /// it made, but it does not put the asking client into it; every test about
+    /// what an attached client is told has to say so. Getting this wrong is
+    /// silent — the session exists, the session ends, and nobody was listening.
+    fn create_attached(d: &mut Daemon, c: ClientId, name: &str) -> SessionId {
+        let session = create(d, c, name);
+        d.handle(
+            c,
+            &ClientMsg::Attach { session: Some(session), caps: caps(), passthrough: false },
+            12,
+        );
+        session
+    }
+
+    fn reason_sent_to(out: &[Out], to: ClientId) -> Option<DetachReason> {
+        only(out, to).iter().find_map(|m| match m {
+            DaemonMsg::DetachedBecause { reason } => Some(*reason),
+            _ => None,
+        })
+    }
+
+    fn closed_sessions(out: &[Out]) -> Vec<SessionId> {
+        out.iter()
+            .filter_map(|o| match &o.msg {
+                DaemonMsg::Events(events) => Some(events),
+                _ => None,
+            })
+            .flatten()
+            .filter_map(|e| match e.payload {
+                Payload::SessionClosed { session } => Some(session),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The trap the user hit, cured: `exit` in the only shell ends the session.
+    ///
+    /// If this regresses, the pane dies, the daemon keeps the session, a bare
+    /// `artm` reattaches to it and **no key artm serves can make a pane** — so
+    /// the user is left looking at a dead session with nothing to type into.
+    /// That is the freeze this whole rule exists to prevent, and nothing else
+    /// in the suite would notice it coming back.
+    #[test]
+    fn the_last_pane_exiting_ends_the_session_and_tells_the_client_why() {
+        let mut d = daemon_scripted(vec![Script::say("$ ").exiting(0)]);
+        let c = join(&mut d);
+        watch_runs(&mut d, c);
+        let session = create_attached(&mut d, c, "only");
+        let pane = first_pane(&d, session);
+
+        let out = d.tick(20);
+
+        assert!(d.reg.get(session).is_none(), "the session must not outlive its last pane");
+        assert_eq!(
+            reason_sent_to(&out, c),
+            Some(DetachReason::LastPaneExited { pane, code: Some(0), signal: None }),
+            "the client must be told what ended its attachment, not just that it ended"
+        );
+        assert_eq!(closed_sessions(&out), vec![session], "the end is published as well as replied");
+        assert!(
+            d.clients.get(c).is_some_and(|s| s.attached.is_none()),
+            "a client attached to a session that no longer exists is the freeze itself"
+        );
+    }
+
+    /// The user's own symptom, asserted as they would check it: there is
+    /// nothing left to reattach to and be frozen in.
+    #[test]
+    fn after_the_last_pane_exits_there_is_no_attachable_session_left() {
+        let mut d = daemon_scripted(vec![Script::say("$ ").exiting(0)]);
+        let c = join(&mut d);
+        create_attached(&mut d, c, "only");
+        d.tick(20);
+
+        let out = d.handle(c, &ClientMsg::ListSessions, 30);
+        match only(&out, c).as_slice() {
+            [DaemonMsg::SessionList(list)] => {
+                assert!(list.is_empty(), "a bare `artm` would reattach to {list:?} and freeze");
+            }
+            other => panic!("expected a session list, got {other:?}"),
+        }
+    }
+
+    /// The last session ending is what makes the *daemon* go away, which is the
+    /// other half of what a user typing `exit` means.
+    #[test]
+    fn the_registry_emptying_marks_the_daemon_idle() {
+        let mut d = daemon_scripted(vec![Script::say("$ ").exiting(0)]);
+        let c = join(&mut d);
+        create(&mut d, c, "only");
+        assert_eq!(d.idle_since_ms, None, "a daemon with a session in it is not idle");
+
+        d.tick(777);
+
+        assert_eq!(
+            d.idle_since_ms,
+            Some(777),
+            "an idle daemon shuts down on its timer; without this the daemon outlives \
+             the last thing it was holding"
+        );
+    }
+
+    /// One pane of several exiting is an ordinary pane exit and nothing more.
+    ///
+    /// The rule is *every* pane, not *a* pane. If this regresses, closing one
+    /// split takes the other splits and whatever is running in them with it.
+    #[test]
+    fn a_session_with_another_live_pane_does_not_end() {
+        let mut d = daemon_scripted(vec![alive(), Script::say("bye").exiting(0)]);
+        let c = join(&mut d);
+        let session = create_attached(&mut d, c, "two");
+        let first = first_pane(&d, session);
+        let window = d.reg.get(session).unwrap().window().unwrap().id;
+        d.handle(
+            c,
+            &ClientMsg::SetLayout {
+                window,
+                op: LayoutOp::Split { pane: first, dir: artm_core::Dir::Right },
+            },
+            15,
+        );
+        assert_eq!(d.reg.get(session).unwrap().panes.len(), 2);
+
+        let out = d.tick(20);
+
+        assert!(d.reg.get(session).is_some(), "one pane of two exiting must not end the session");
+        assert_eq!(reason_sent_to(&out, c), None);
+        assert!(
+            only(&out, c).iter().any(|m| matches!(m, DaemonMsg::PaneExit { .. })),
+            "the exit itself is still reported"
+        );
+    }
+
+    /// An exited pane stays in the registry, so the rule cannot be "no panes".
+    ///
+    /// This is the test that fails if somebody rewrites the condition as
+    /// `panes.is_empty()`: artm keeps an exited pane precisely so that
+    /// `PaneExit` has something to name and the final scrollback has somewhere
+    /// to live, so that condition is never true and the session never ends.
+    #[test]
+    fn the_condition_is_every_pane_exited_and_not_no_panes_left() {
+        let mut d = daemon_scripted(vec![alive(), Script::say("bye").exiting(0)]);
+        let c = join(&mut d);
+        let session = create_attached(&mut d, c, "two");
+        let first = first_pane(&d, session);
+        let window = d.reg.get(session).unwrap().window().unwrap().id;
+        d.handle(
+            c,
+            &ClientMsg::SetLayout {
+                window,
+                op: LayoutOp::Split { pane: first, dir: artm_core::Dir::Right },
+            },
+            15,
+        );
+        d.tick(20);
+
+        let s = d.reg.get(session).expect("the session is still here");
+        assert_eq!(s.panes.len(), 2, "an exited pane is still a pane");
+        assert_eq!(
+            s.panes.values().filter(|p| p.exit.is_some()).count(),
+            1,
+            "exactly one of the two has an exit on it"
+        );
+    }
+
+    /// A peer that never negotiated bit 25 is told it is detached, not nothing.
+    ///
+    /// `deliver` *drops* a message whose feature bit was not negotiated, so
+    /// sending the reasoned variant to everybody and letting the filter sort it
+    /// out would leave such a peer attached to a session that has gone — which
+    /// is a worse freeze than the one this cures. The fallback must be the
+    /// plain message.
+    #[test]
+    fn a_peer_without_the_detach_reason_bit_gets_a_plain_detached() {
+        let mut d = daemon_scripted(vec![Script::say("$ ").exiting(0)]);
+        let old = d.admit(
+            negotiated(Features::daemon_default() & !Features::DETACH_REASON),
+            "old".into(),
+            0,
+        );
+        let session = create_attached(&mut d, old, "only");
+
+        let out = d.tick(20);
+
+        let sent = only(&out, old);
+        assert!(
+            sent.iter().any(|m| matches!(m, DaemonMsg::Detached)),
+            "an old peer must still learn its attachment ended: {sent:?}"
+        );
+        assert!(
+            !sent.iter().any(|m| matches!(m, DaemonMsg::DetachedBecause { .. })),
+            "a message whose bit was not negotiated must never be sent: {sent:?}"
+        );
+        assert!(d.reg.get(session).is_none());
+    }
+
+    /// A pane that is about to be refilled is not a pane that ended a session.
+    ///
+    /// The ordering this guards is in [`Daemon::pane_exited`]: the question is
+    /// asked **after** `apply_pending_restart` and reads its result, because a
+    /// restart puts a live child back into the pane that just lost one.
+    /// Asserted through the pane rather than through the session, since a
+    /// session holding a run is held anyway — what would regress visibly is the
+    /// restarted agent being torn down with a session that should never have
+    /// ended.
+    #[test]
+    fn a_pane_exiting_with_a_restart_pending_does_not_end_the_session() {
+        let mut d = daemon_with_harness(harness_spec("claude", false), ScriptedGit::default());
+        let c = join(&mut d);
+        let session = create(&mut d, c, "work");
+        spawn_claude(&mut d, c, session);
+        let run = d.runs.iter().next().expect("the harness made a run").id;
+        let pane = d.runs.get(run).expect("the run is there").pane;
+        d.handle(c, &ClientMsg::RunControl { run, action: RunAction::Restart }, 30);
+
+        d.tick(40);
+
+        let s = d.reg.get(session).expect("a session whose pane was refilled must still exist");
+        assert!(
+            s.pane(pane).is_some_and(|p| p.pty.is_some() && p.exit.is_none()),
+            "the restart must have put a live child back in the pane"
+        );
+    }
+
+    /// A finished agent nobody has read holds its session rather than deleting
+    /// the output the user was waiting for.
+    ///
+    /// This is the hard case and the reason the rule is not simply "last pane
+    /// out, lights off": an agent's pane exits **when the agent finishes**, so
+    /// a worktree session holding one finished agent would delete itself and
+    /// its scrollback at the instant the work completed. If this regresses,
+    /// every agent run destroys its own transcript on success.
+    #[test]
+    fn a_session_still_holding_an_unread_finish_is_held_and_stays_attachable() {
+        let mut d = daemon_with_harness(harness_spec("claude", false), ScriptedGit::default());
+        let c = join(&mut d);
+        let session = create_attached(&mut d, c, "work");
+        spawn_claude(&mut d, c, session);
+
+        let out = d.tick(20);
+
+        let s = d.reg.get(session).expect("a session holding unread output must be held");
+        assert!(
+            s.panes.values().all(|p| p.exit.is_some()),
+            "the premise: every pane of this session has exited"
+        );
+        assert_eq!(reason_sent_to(&out, c), None, "a held session detaches nobody");
+        assert!(
+            d.clients.get(c).is_some_and(|state| state.attached == Some(session)),
+            "a held session stays attached and attachable: reading it is why it is held"
+        );
+        // And `artm ls` still lists it, as an ordinary row.
+        let listed = d.handle(c, &ClientMsg::ListSessions, 30);
+        match only(&listed, c).as_slice() {
+            [DaemonMsg::SessionList(list)] => {
+                assert_eq!(list.len(), 1, "a held session is listed like any other");
+                assert!(list[0].panes >= 1, "its exited panes are still counted");
+            }
+            other => panic!("expected a session list, got {other:?}"),
+        }
+    }
+
+    /// The hold asks about runs, not about panes: the same session with no run
+    /// in it ends on the same tick.
+    ///
+    /// The pair is the point. Both sessions reach "every pane exited"; the one
+    /// with an agent in it is held and the one with only a shell is not, and
+    /// nothing else differs.
+    #[test]
+    fn the_same_session_without_a_run_in_it_ends_instead_of_being_held() {
+        let mut d = daemon_with_harness(harness_spec("claude", false), ScriptedGit::default());
+        let c = join(&mut d);
+        let session = create(&mut d, c, "work");
+
+        d.tick(20);
+
+        assert!(d.reg.get(session).is_none(), "a session of plain shells ends with its last shell");
+    }
+
+    /// Whatever ends a session, the runs in it are concluded with an outcome.
+    ///
+    /// The one teardown is what makes this true of both ways a session can end.
+    /// A run left dangling is an `artm wait` that never returns and a roster
+    /// row that says an agent is working inside a session that no longer
+    /// exists.
+    #[test]
+    fn ending_a_session_concludes_the_runs_in_it_with_an_outcome() {
+        let mut d = daemon_with_harness(harness_spec("claude", false), ScriptedGit::default());
+        let c = join(&mut d);
+        let session = create(&mut d, c, "work");
+        spawn_claude(&mut d, c, session);
+        let run = d.runs.iter().next().expect("the harness made a run").id;
+
+        d.handle(c, &ClientMsg::KillSession { session }, 40);
+
+        let r = d.runs.get(run).expect("the record outlives the session");
+        assert_eq!(r.state, TaskState::Killed);
+        assert_eq!(r.outcome, Some(OutcomeClass::UserAbort));
+        assert_eq!(r.stop_reason.as_deref(), Some("the session was killed"));
+    }
+
+    /// The reason reaches the *other* clients, and the asker still gets its own
+    /// plain acknowledgement.
+    ///
+    /// `artm kill` prints `killed <target>` off that bare `Detached`, so the
+    /// asker's answer must not change shape; everybody else was not expecting
+    /// anything and needs to be told why their screen is going away.
+    #[test]
+    fn killing_a_session_tells_the_other_clients_why_and_the_asker_plainly() {
+        let mut d = daemon_scripted(vec![alive()]);
+        let asker = join(&mut d);
+        let watcher = join(&mut d);
+        let session = create(&mut d, asker, "work");
+        d.handle(
+            watcher,
+            &ClientMsg::Attach { session: Some(session), caps: caps(), passthrough: false },
+            15,
+        );
+
+        let out = d.handle(asker, &ClientMsg::KillSession { session }, 20);
+
+        assert_eq!(reason_sent_to(&out, watcher), Some(DetachReason::SessionKilled));
+        assert!(
+            only(&out, asker).iter().any(|m| matches!(m, DaemonMsg::Detached)),
+            "the asker's acknowledgement is the plain message `artm kill` prints off"
+        );
+        assert_eq!(reason_sent_to(&out, asker), None, "the asker is not told news it sent");
     }
 }

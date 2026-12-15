@@ -202,7 +202,7 @@ fn attach(
     let restored = guard.restore();
     let exit = result?;
     restored?;
-    out.line(exit.describe())
+    out.line(&exit.describe())
 }
 
 /// How long a freshly started daemon gets to bind its socket.

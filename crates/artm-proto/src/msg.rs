@@ -98,7 +98,21 @@ pub const PROTO_MAJOR: u16 = 0;
 /// can both follow into the same number. It is not derivable from a base that
 /// is about to move: it is assigned centrally, and the bits below carry the
 /// same note for the same reason.
-pub const PROTO_MINOR: u16 = 11;
+///
+/// Bumped to 12 by [`DaemonMsg::DetachedBecause`] and [`DetachReason`], gated
+/// on [`Features::DETACH_REASON`] (bit 25): a detach that says why it happened,
+/// for the two cases where the session went away underneath the attachment
+/// rather than the user asking to leave it. **A variant and not a field on
+/// [`DaemonMsg::Detached`]**, which was the first thing considered and is the
+/// same refusal `WorktreeSummary` and `AgentReport` already record — under
+/// postcard a struct variant's fields are positional and untagged, so a
+/// `reason` on `Detached` would be decoded by every peer built before minor 12
+/// as the start of the *next* message. `Detached` keeps its empty shape
+/// forever, and a peer without the bit keeps receiving it.
+///
+/// Both 12 and bit 25 were **handed out before this branch existed**, which is
+/// now the second allocation made that way; see [`Features::REPORT_RULES`].
+pub const PROTO_MINOR: u16 = 12;
 
 pub const MAGIC: [u8; 4] = *b"ARTM";
 
@@ -266,6 +280,26 @@ bitflags::bitflags! {
         /// What this bit buys the reporter is not a message it may send: it is
         /// the knowledge that the message is being *checked*.
         const REPORT_RULES   = 1 << 24;
+        /// The peer understands [`DaemonMsg::DetachedBecause`]: a detach that
+        /// names what ended the attachment.
+        ///
+        /// **Bit 25, handed out centrally like [`Self::REPORT_RULES`] before
+        /// the branch that uses it was started.**
+        ///
+        /// What it gates is a *second* message for something the protocol
+        /// already says, which is unusual here and is the whole reason it needs
+        /// a bit. [`DaemonMsg::Detached`] is as old as attaching and carries
+        /// nothing; a peer that negotiated nothing at all must keep getting it,
+        /// because the daemon has to be able to end an attachment against a
+        /// client that offers no capabilities. So the reason cannot ride
+        /// `Detached` — not as a field, which would renumber nothing but
+        /// re-shape the bytes of a message minor 1 already ships, and not as a
+        /// replacement, which would leave an older client unable to decode the
+        /// end of its own attachment. The daemon therefore sends exactly one of
+        /// the two per client, chosen by this bit, and the *fallback is the
+        /// informative-free one*: a peer without the bit still learns that it
+        /// is detached and still exits cleanly, it simply does not learn why.
+        const DETACH_REASON  = 1 << 25;
     }
 }
 
@@ -312,6 +346,7 @@ impl Features {
             .union(Self::TABS)
             .union(Self::WORKTREE_CHANGES)
             .union(Self::REPORT_RULES)
+            .union(Self::DETACH_REASON)
     }
 
     /// What this build of the daemon supports.
@@ -334,6 +369,7 @@ impl Features {
             .union(Self::TABS)
             .union(Self::WORKTREE_CHANGES)
             .union(Self::REPORT_RULES)
+            .union(Self::DETACH_REASON)
     }
 }
 
@@ -1160,6 +1196,44 @@ pub enum DaemonMsg {
     /// [`SessionPaths`](Self::SessionPaths) omits a session whose directory
     /// the daemon cannot name for the same reason.
     WorktreeChanges(Vec<WorktreeChanged>),
+
+    /// [`Detached`](Self::Detached), with what ended the attachment.
+    ///
+    /// Sent instead of `Detached` to a peer that negotiated
+    /// [`Features::DETACH_REASON`], and never alongside it: a client receives
+    /// exactly one end-of-attachment message, and which of the two it is
+    /// depends only on the bit. See [`PROTO_MINOR`] for why this is an
+    /// appended variant rather than a field.
+    ///
+    /// It carries a reason only for the detaches the *daemon* decided. A user
+    /// who pressed the detach key is told nothing new — they know — and that
+    /// path still answers with a plain `Detached`.
+    DetachedBecause {
+        reason: DetachReason,
+    },
+}
+
+/// Why the daemon ended an attachment.
+///
+/// Both variants are the daemon's decision rather than the client's, which is
+/// the line this type draws: a client that asked to detach needs no
+/// explanation, and a client whose session disappeared underneath it needs one
+/// badly. Without this, a terminal that empties and exits is indistinguishable
+/// from a crash — which was the second half of the freeze this type was added
+/// to cure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DetachReason {
+    /// The session's last pane exited, so the session ended with it.
+    ///
+    /// The pane and its status are the ones from the final
+    /// [`DaemonMsg::PaneExit`], repeated here on purpose: the two messages
+    /// arrive in one batch and a client that has already torn its screen down
+    /// should not have to correlate them to print one sentence.
+    LastPaneExited { pane: PaneId, code: Option<i32>, signal: Option<i32> },
+    /// The session was killed — [`ClientMsg::KillSession`], from this client or
+    /// another one.
+    SessionKilled,
 }
 
 /// What one worktree has in it, as of the daemon's last sample.
@@ -1300,6 +1374,7 @@ impl DaemonMsg {
             Self::AgentList(_) => Some(Features::AGENT_STATE),
             Self::WorktreeList { .. } => Some(Features::WORKTREE_ADMIN),
             Self::WorktreeChanges(_) => Some(Features::WORKTREE_CHANGES),
+            Self::DetachedBecause { .. } => Some(Features::DETACH_REASON),
             Self::HelloOk { .. }
             | Self::HelloErr { .. }
             | Self::Pong { .. }
@@ -1354,6 +1429,7 @@ impl DaemonMsg {
                 | Self::HelloErr { .. }
                 | Self::Pong { .. }
                 | Self::Detached
+                | Self::DetachedBecause { .. }
                 | Self::PaneBell { .. }
                 | Self::PaneExit { .. }
                 | Self::WaitResult { .. } => 0,

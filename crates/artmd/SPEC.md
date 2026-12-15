@@ -113,6 +113,81 @@ broken (or disconnect that one client), and leave everything else running.
 - Publish the event stream with resumable sequence numbers, so a monitoring
   client can reconnect without replaying the world.
 
+## A session's lifetime, and the one teardown
+
+A session ends in exactly two ways, and **both go through one function**,
+`Daemon::close_session`:
+
+1. somebody killed it — `ClientMsg::KillSession`;
+2. its **last pane exited**, so it ended itself.
+
+A session's end is seven things, and the reason there is one teardown is that
+seven is seven chances for two code paths to disagree. Every surviving child is
+killed with the grace; every run in it is concluded with an outcome, so an
+`artm wait` is answered rather than left blocked on a session that no longer
+exists; each run's cgroup leaf is queued for reclaim *after* the kill grace,
+never now; every attached client is detached and told why if it negotiated
+`Features::DETACH_REASON`; the session leaves the registry; `areas`,
+`pending_size` and `winch_nudge` drop their entries; and `idle_since_ms` is set
+the moment the registry empties.
+
+### Why a session ends when its last pane exits
+
+Typing `exit` in the only shell of a session used to **freeze artm**. The pane
+exited, the daemon kept the session, a bare `artm` reattached to it, and no key
+artm serves creates a pane — so the user sat looking at a dead session with
+nothing to type into. Ending the session detaches them; because the teardown
+sets `idle_since_ms` when the registry empties, the daemon then shuts down on
+its idle timer. The daemon going away is **part of the cure**, not a side
+effect of it: `exit` in your last shell ending the whole thing is what a user
+typing `exit` means.
+
+The condition is **every pane has exited**, never *no panes left*. artm keeps an
+exited pane in the registry on purpose — that is what `PaneExit` names and where
+the final scrollback lives — so a session's pane count never reaches zero, and a
+rule phrased that way would never fire at all.
+
+The question is asked **after** a pending restart has been applied and reads its
+result. A restart puts a live child back into the pane that just lost one, so a
+session asked before it would tear down a pane that was about to be refilled.
+
+### The held state: a session that is still holding output
+
+An agent's pane exits **when the agent finishes**. Under the rule alone, a
+worktree session holding one finished agent would delete itself, and its
+scrollback, at the instant the work completed — destroying exactly the output
+the user was waiting for. That is a worse bug than the freeze. So:
+
+> A session whose last pane has exited is **held** while it is still holding
+> output nobody has read, and ends when it is not.
+
+A held session is an ordinary session with every pane exited:
+
+- it **stays attachable**, which is the entire reason it is held — reading the
+  output is the point, and attaching shows the final scrollback;
+- `artm ls` lists it as an ordinary row: its exited panes are still counted,
+  `attached` is zero, and its run states carry the `✓` of the finish. Nothing
+  marks it as held, because saying so would mean a new field on
+  `SessionSummary`, whose fields are positional on the wire;
+- it ends with `artm kill`, like any other session.
+
+**The hold is currently coarse, and the daemon cannot yet make it finer.** The
+concept it wants is the client's `RowStatus::Unseen` — `Finished ∧ ¬seen`, the
+`◆` glyph for a finish nobody has read — but **seen-ness is the client's and
+never the daemon's**: it is a fact about a person in front of a screen, there is
+no field for it on a run record, no `ClientMsg` carries it, and one client
+looking must not clear another's. So the daemon asks the question it *can*
+answer — has this session ever hosted a run — which is the same rule with
+seen-ness pinned to "never seen". It errs only towards holding, so it can never
+delete output; what it cannot do is **release**.
+
+The cost, stated plainly: a session that has ever hosted a run never ends
+itself, even after its output has been read, and can sit held indefinitely if
+nobody ever looks. That is what artm did before this rule existed, so it is not
+a regression — it is a cure that does not reach that case yet. Releasing a held
+session the moment its finish is read needs seen-ness to reach the daemon, which
+is a protocol addition and is an open decision rather than a done one.
+
 ## Session geometry
 
 A session has **one** size, and the daemon owns it. An `Attach` or a `Resize`
@@ -1184,6 +1259,20 @@ Writes are atomic (write-then-rename). A corrupt state file must degrade to
 
 ## Open decisions
 
+- **How a held session is released.** A session whose last pane has exited is
+  [held](#the-held-state-a-session-that-is-still-holding-output) while it is
+  still holding output nobody has read, and the rule that belongs there is the
+  client's `RowStatus::Unseen` — `Finished ∧ ¬seen`. The daemon holds no
+  seen-ness and nothing on the wire carries any, so what is implemented is that
+  rule with seen-ness pinned to "never seen": correct in the safe direction,
+  unable to release. Closing it means a client telling the daemon that a finish
+  has been read, which is an appended `ClientMsg`, a feature bit and a
+  `PROTO_MINOR` — values that are
+  [assigned centrally](../../AGENT.md#working-in-parallel-files-merge-number-spaces-do-not)
+  and are deliberately not taken here. The alternative worth weighing first is
+  whether the daemon should hold seen-ness at all: it is per *viewer*, so one
+  client looking must not clear another's, and a daemon-side set keyed by client
+  is a second answer to a question the client already answers.
 - **Where the hook executor lives. Decided by use:** here, in-process, which is
   what this spec argued for — hooks fire on daemon-side events and must not
   block the event loop. The alternative, a helper process, would have bought

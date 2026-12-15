@@ -216,16 +216,35 @@ pub enum Exit {
     SessionKilled,
     /// The daemon hung up: `artm kill-server`, or it died.
     DaemonStopped,
+    /// The session's last pane exited, so the session ended with it.
+    ///
+    /// Carries what ended it, because this is the one exit the user did not
+    /// ask for: they typed `exit` in a shell and the whole project went. A
+    /// client that simply vanished here would be a second mystery in place of
+    /// the freeze this cured — see
+    /// [`artm_proto::DetachReason::LastPaneExited`].
+    LastPaneExited { pane: artm_core::PaneId, code: Option<i32> },
 }
 
 impl Exit {
     /// The line the client prints once the terminal has been restored.
+    ///
+    /// Owned rather than `&'static str` since
+    /// [`Self::LastPaneExited`] arrived: naming the pane and its code is the
+    /// whole content of that line, and a static table cannot hold them.
     #[must_use]
-    pub const fn describe(self) -> &'static str {
+    pub fn describe(self) -> String {
         match self {
-            Self::Detached => "detached; the runs keep going (`artm ls` to see them)",
-            Self::SessionKilled => "the session was killed",
-            Self::DaemonStopped => "the daemon stopped",
+            Self::Detached => "detached; the runs keep going (`artm ls` to see them)".to_owned(),
+            Self::SessionKilled => "the session was killed".to_owned(),
+            Self::DaemonStopped => "the daemon stopped".to_owned(),
+            Self::LastPaneExited { pane, code } => format!(
+                "{pane} exited{}; it was the last pane, so the project ended with it",
+                match code {
+                    Some(c) => format!(" ({c})"),
+                    None => String::new(),
+                }
+            ),
         }
     }
 }
@@ -1382,6 +1401,17 @@ impl<D: Duplex> Attachment<D> {
                 self.needs_paint = true;
             }
             DaemonMsg::Detached => self.exit = Some(Exit::Detached),
+            // The same end of the same attachment, with the daemon's reason on
+            // it. A client that negotiated `DETACH_REASON` gets this instead of
+            // `Detached`, never as well as it.
+            DaemonMsg::DetachedBecause { reason } => {
+                self.exit = Some(match *reason {
+                    artm_proto::DetachReason::LastPaneExited { pane, code, .. } => {
+                        Exit::LastPaneExited { pane, code }
+                    }
+                    artm_proto::DetachReason::SessionKilled => Exit::SessionKilled,
+                });
+            }
             // A refusal is not the end of an attachment. The daemon says no to
             // plenty of things a key can ask for — a scroll it cannot serve, a
             // run that has gone — and dropping the session over one would lose
@@ -5037,6 +5067,43 @@ mod tests {
             "detaching must never kill anything"
         );
         assert!(exit.describe().contains("keep going"));
+    }
+
+    /// A session that ended underneath the attachment says so on the way out.
+    ///
+    /// The whole point of the new variant: a client that exited silently here
+    /// would replace the freeze with a second mystery — the terminal simply
+    /// disappears and the user is told nothing about the shell they just
+    /// exited, its status, or the project going with it.
+    #[test]
+    fn a_session_that_ended_under_the_client_is_named_on_the_way_out() {
+        let (mut a, mut peer, _g) = plain_shell();
+        peer.say(&DaemonMsg::DetachedBecause {
+            reason: artm_proto::DetachReason::LastPaneExited {
+                pane: pane_id(0),
+                code: Some(0),
+                signal: None,
+            },
+        })
+        .expect("the peer must be able to say why");
+
+        let (exit, _b) = drive(&mut a, &[]);
+
+        assert_eq!(exit, Exit::LastPaneExited { pane: pane_id(0), code: Some(0) });
+        let line = exit.describe();
+        assert!(line.contains(&pane_id(0).to_string()), "name the pane: {line}");
+        assert!(line.contains("(0)"), "name its exit code: {line}");
+        assert!(line.contains("project ended"), "say that the project went with it: {line}");
+    }
+
+    /// A kill from another client is still a kill, however it is worded.
+    #[test]
+    fn a_reasoned_detach_for_a_kill_is_the_same_exit_as_a_kill() {
+        let (mut a, mut peer, _g) = plain_shell();
+        peer.say(&DaemonMsg::DetachedBecause { reason: artm_proto::DetachReason::SessionKilled })
+            .expect("say");
+        let (exit, _b) = drive(&mut a, &[]);
+        assert_eq!(exit, Exit::SessionKilled);
     }
 
     #[test]

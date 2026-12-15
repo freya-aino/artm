@@ -11,7 +11,7 @@ into a writer, so the framing state machine cannot be caught halfway through a
 syscall. That is what makes it correct under non-blocking sockets and trivially
 unit-testable.
 
-Current version: `PROTO_MAJOR = 0`, `PROTO_MINOR = 10`.
+Current version: `PROTO_MAJOR = 0`, `PROTO_MINOR = 12`.
 
 The bump to 10 appends `ClientMsg::ListWorktreeChanges` and
 `DaemonMsg::WorktreeChanges` behind `Features::WORKTREE_CHANGES` (**bit 23**) —
@@ -562,6 +562,41 @@ at which point a turn is a thing the protocol can name and "abandon this turn,
 keep the run" becomes a request with a referent. `Cancel` belongs in that
 design, not ahead of it.
 
+## `DetachedBecause` — a detach that says why
+
+**Decision.** `DaemonMsg::DetachedBecause { reason: DetachReason }` is appended
+as tag 20, gated on `Features::DETACH_REASON` (**bit 25**), at `PROTO_MINOR`
+**12**. `DetachReason` has two variants: `LastPaneExited { pane, code, signal }`
+and `SessionKilled`.
+
+**Why.** `DaemonMsg::Detached` carries nothing, and a session can now end
+*underneath* an attachment — the daemon ends a session when its last pane exits.
+A client that exited silently at that point would replace one mystery with
+another: the terminal simply disappears and the user is told nothing about the
+shell they just exited, its status, or the project going with it. The reason
+lets the client say all three on its way out.
+
+**Why a variant and not a field on `Detached`.** The fifth time this crate has
+met "a new *field* cannot be gated" and the fifth time it has become something
+appended. Under postcard a struct variant's fields are positional and untagged,
+so a `reason` on `Detached` would be read by every peer built before minor 12 as
+the start of the next message. `Detached` keeps its empty shape forever.
+
+**Why a bit, when the thing it gates says something the protocol can already
+say.** Because the daemon must be able to end an attachment against a peer that
+negotiated nothing at all, which is what `Detached` is for. So the reason can be
+neither a field on it nor a replacement for it: the daemon sends **exactly one**
+of the two per client, chosen by the bit, and the fallback is the plain message
+rather than silence. A peer without bit 25 still learns it is detached and still
+exits cleanly; it simply does not learn why. That choice is made per client in
+the daemon rather than left to the outbound feature filter, because that filter
+*drops* an unnegotiated message — a peer sent the reasoned variant and filtered
+would be told nothing and sit on a session that has gone.
+
+**Why the asker of a `KillSession` still gets the plain `Detached`.** It is an
+acknowledgement of a request that client sent, not news; `artm kill` prints
+`killed <target>` off it. Every *other* attached client gets the reason.
+
 ## The major version lives in the socket path
 
 `socket_path()` embeds `PROTO_MAJOR`. A client built against an incompatible
@@ -608,7 +643,8 @@ it, not a code the user has to look up.
 Bits 8..=15 are reserved (ADR-0023). Above that promise: `PROVIDER_CHECK` (16),
 `SESSION_PATHS` (17), `AGENT_STATE` (18), `HARNESS_SPAWN` (19),
 `WORKTREE_ADMIN` (20), `RUN_RESTART` (21), `TABS` (22), `WORKTREE_CHANGES`
-(23) and `REPORT_RULES` (24). Of those, 21 to 23 did not arrive in that order —
+(23), `REPORT_RULES` (24) and `DETACH_REASON` (25). Of those, 21 to 23 did not
+arrive in that order —
 `WORKTREE_CHANGES` was
 renumbered to 23 while `TABS` was in flight for 22, so 23 was allocated before
 22 was taken — and nothing in the finished list shows it, which is exactly the
@@ -619,7 +655,8 @@ peer's `TABS` would be another's `WORKTREE_CHANGES`.
 one before it, and asserts their union is `all()` — the only check that could
 have caught either collision, and the reason the next one will be a build
 failure. **24 is the first bit that was handed out before the branch using it
-was started**, which is the procedure those three paid for: see ADR-0045.
+was started**, which is the procedure those three paid for: see ADR-0045; 25 is
+the second, and arrived with its `PROTO_MINOR` already allocated too.
 
 The negotiated set is the **intersection** of what both peers offer. Bit values
 are permanent — pinned by `feature_bits_keep_their_values` — because they are

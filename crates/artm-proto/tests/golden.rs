@@ -308,6 +308,13 @@ fn every_daemon_msg() -> Vec<DaemonMsg> {
             }),
         },
         DaemonMsg::WorktreeChanges(vec![worktree_changed()]),
+        DaemonMsg::DetachedBecause {
+            reason: artm_proto::DetachReason::LastPaneExited {
+                pane: pane(),
+                code: Some(0),
+                signal: None,
+            },
+        },
     ];
     for m in &all {
         match m {
@@ -330,7 +337,8 @@ fn every_daemon_msg() -> Vec<DaemonMsg> {
             | DaemonMsg::SessionPaths(_)
             | DaemonMsg::AgentList(_)
             | DaemonMsg::WorktreeList { .. }
-            | DaemonMsg::WorktreeChanges(_) => {}
+            | DaemonMsg::WorktreeChanges(_)
+            | DaemonMsg::DetachedBecause { .. } => {}
         }
     }
     all
@@ -386,6 +394,20 @@ fn provider_status() -> artm_proto::ProviderStatus {
         provider_reachable: true,
         probe: None,
     }
+}
+
+fn every_detach_reason() -> Vec<artm_proto::DetachReason> {
+    let all = vec![
+        artm_proto::DetachReason::LastPaneExited { pane: pane(), code: Some(0), signal: None },
+        artm_proto::DetachReason::SessionKilled,
+    ];
+    for r in &all {
+        match r {
+            artm_proto::DetachReason::LastPaneExited { .. }
+            | artm_proto::DetachReason::SessionKilled => {}
+        }
+    }
+    all
 }
 
 fn every_probe_verdict() -> Vec<artm_proto::ProbeVerdict> {
@@ -796,6 +818,32 @@ fn pong_is_pinned() {
     pin(&DaemonMsg::Pong { token: 7 }, "0207");
 }
 
+/// The last pane's exit ends the session, and this is the message that says so.
+///
+/// Pinned whole because it is the *appended* variant: tag 20 is the contract
+/// that an older peer never sees this at all, and the body repeats the pane and
+/// code of the `PaneExit` below it.
+#[test]
+fn a_detach_with_a_reason_is_pinned() {
+    pin(
+        &DaemonMsg::DetachedBecause {
+            reason: artm_proto::DetachReason::LastPaneExited {
+                pane: PaneId::from_parts(0, 1),
+                code: Some(3),
+                signal: None,
+            },
+        },
+        "14008180808010010600",
+    );
+}
+
+/// The reasons a daemon ends an attachment, in their wire order.
+#[test]
+fn every_detach_reason_keeps_its_tag() {
+    pin_tags("DetachReason", &every_detach_reason());
+    assert_eq!(every_detach_reason().len(), 2);
+}
+
 #[test]
 fn pane_exit_is_pinned() {
     pin(
@@ -837,7 +885,7 @@ fn every_client_msg_variant_keeps_its_tag() {
 #[test]
 fn every_daemon_msg_variant_keeps_its_tag() {
     pin_tags("DaemonMsg", &every_daemon_msg());
-    assert_eq!(every_daemon_msg().len(), 20, "DaemonMsg's variant count is itself pinned");
+    assert_eq!(every_daemon_msg().len(), 21, "DaemonMsg's variant count is itself pinned");
 }
 
 /// The probe's verdict is the one field of a `ProviderStatus` a script would
@@ -1031,15 +1079,18 @@ fn feature_bits_keep_their_values() {
     // a base that was about to move, which is the procedure 21, 22 and 23
     // between them paid for.
     assert_eq!(Features::REPORT_RULES.bits(), 1 << 24);
+    // Bit 25: a detach that says why it happened. Handed out centrally too,
+    // and the second bit in this list that was never read off a moving base.
+    assert_eq!(Features::DETACH_REASON.bits(), 1 << 25);
     assert_eq!(
         Features::all().bits(),
-        0x1ff_00ff,
-        "seventeen bits are allocated; an eighteenth means a bit was taken without \
+        0x3ff_00ff,
+        "eighteen bits are allocated; a nineteenth means a bit was taken without \
          a golden, or taken out of the range reserved for the turn protocol"
     );
     // The set is exchanged as a transparent u32, so the width is wire too.
     pin(&Features::SCROLLBACK, "40");
-    pin(&Features::all(), "ff81fc0f");
+    pin(&Features::all(), "ff81fc1f");
     // No bit is allocated twice. `bitflags` is happy to define two names for
     // one value, and every other assertion in this test passes when it does.
     let named = [
@@ -1060,6 +1111,7 @@ fn feature_bits_keep_their_values() {
         Features::TABS,
         Features::WORKTREE_CHANGES,
         Features::REPORT_RULES,
+        Features::DETACH_REASON,
     ];
     let mut union = Features::empty();
     for f in named {
@@ -1203,9 +1255,10 @@ fn a_peer_that_did_not_negotiate_a_bit_is_never_sent_a_message_that_rides_it() {
     let bare = Negotiated { features: Features::empty(), codec: Codec::Postcard, proto_minor: 0 };
     let gated = every_daemon_msg().iter().filter(|m| !bare.allows(m.required_feature())).count();
     assert_eq!(
-        gated, 8,
+        gated, 9,
         "Events, Passthrough, Snapshot, ProviderStatus, SessionPaths, AgentList, \
-         WorktreeList and WorktreeChanges are the gated daemon messages"
+         WorktreeList, WorktreeChanges and DetachedBecause are the gated daemon \
+         messages"
     );
     assert!(bare.allows(DaemonMsg::Detached.required_feature()));
 }

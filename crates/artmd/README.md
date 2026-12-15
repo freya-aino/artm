@@ -358,8 +358,45 @@ together. The refusal says to create the worktree and pass its path as `cwd`.
 **`LayoutOp::CloseWindow` on a session's last window.** `Refused`, naming the
 rule, because it is the rule that already refuses the last pane of the last
 window: a session with nothing in it is not a state artm has a screen for. A
-layout op never destroys a session — `artm kill` does, and the user has to say
-so.
+layout op never destroys a session — `artm kill` does, and so does the last
+pane *exiting* (see below), but neither of those is a layout change.
+
+## A session ends when its last pane exits
+
+Typing `exit` in the only shell of a session used to freeze artm: the pane
+exited, the daemon kept the session, a bare `artm` reattached to it, and no key
+artm serves creates a pane — so the user was left looking at a dead session with
+nothing to type into. A session whose panes have **all** exited now ends itself,
+which detaches every attached client and, once the registry is empty, lets the
+daemon shut down on its idle timer. `exit` in your last shell ending the whole
+thing is what a user typing `exit` means.
+
+Three things about it are easy to get wrong and are specified in
+[SPEC.md](SPEC.md#a-sessions-lifetime-and-the-one-teardown):
+
+- **The condition is every pane *exited*, not no panes left.** artm keeps an
+  exited pane in the registry so `PaneExit` has something to name and the final
+  scrollback has somewhere to live, so the pane count never reaches zero.
+- **The question is asked after a pending restart is applied**, because a
+  restart puts a live child back into the pane that just lost one.
+- **One teardown.** `Daemon::close_session` is the only one, and `artm kill`
+  goes through it too — seven things happen when a session ends, and two paths
+  would be seven chances to disagree about them.
+
+A client that negotiated `Features::DETACH_REASON` is told *why* its attachment
+ended rather than simply vanishing, and prints the pane, its exit code, and that
+the project ended with it. A peer without the bit gets the plain `Detached` it
+has always got.
+
+**The held state.** An agent's pane exits when the agent finishes, so the rule
+on its own would delete a finished agent's scrollback at the instant the work
+completed. A session whose last pane exited is therefore **held** while it is
+still holding output nobody has read: it stays attachable, `artm ls` lists it
+like any other session, and `artm kill` ends it. The hold is currently coarse —
+seen-ness is the client's and the daemon has none, so a session that has ever
+hosted a run is held indefinitely rather than released when its output is read.
+That is what artm already did, so it is not a regression; releasing it is an
+[open decision](SPEC.md#open-decisions).
 
 ## Named gaps
 

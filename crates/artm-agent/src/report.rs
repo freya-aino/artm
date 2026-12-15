@@ -192,6 +192,7 @@ const fn variant(msg: &DaemonMsg) -> &'static str {
         DaemonMsg::WorktreeChanges(_) => "WorktreeChanges",
         DaemonMsg::Attached { .. } => "Attached",
         DaemonMsg::Detached => "Detached",
+        DaemonMsg::DetachedBecause { .. } => "DetachedBecause",
         DaemonMsg::FrameDelta { .. } => "FrameDelta",
         DaemonMsg::Snapshot { .. } => "Snapshot",
         DaemonMsg::Passthrough { .. } => "Passthrough",

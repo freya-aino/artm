@@ -257,7 +257,11 @@ budget that makes `scrollback_lines` unreachable; a hook on a point artm does
 not reach yet; **a key the user set that this build accepts and does not
 honour**.
 Warnings are collected into `Loaded::warnings` and surfaced by the caller, never
-printed from this crate.
+printed from this crate. Which only works if the caller surfaces them: the
+client read this field in one place for a long while, so a project layer could
+be ignored with nothing on screen saying so. The attach path now seeds them into
+the event-log panel as notices, and the local verbs print them to stderr; see
+artm's own SPEC.
 
 `#[serde(deny_unknown_fields)]` is on throughout — including on the tagged
 credential and prompt enums, so an extra key next to `kind` cannot hide there.

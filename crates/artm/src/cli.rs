@@ -1129,10 +1129,9 @@ pub fn most_recent_session<D: crate::transport::Duplex>(
 pub fn run_local(out: &mut Output, cli: &Cli) -> Result<()> {
     match cli.verb() {
         Verb::Config(ConfigVerb::Dump { origin }) => {
-            let loaded = load_config()?;
-            for warning in &loaded.warnings {
-                out.line(&format!("# warning: {warning}"))?;
-            }
+            // The warnings went to stderr on the way in; this stream is the
+            // configuration and nothing else.
+            let loaded = load_config_announcing(out)?;
             if *origin {
                 out.lines(loaded.merged.dump().iter().map(String::as_str))
             } else {
@@ -1144,7 +1143,7 @@ pub fn run_local(out: &mut Output, cli: &Cli) -> Result<()> {
             }
         }
         Verb::Keys(KeysVerb::Check) => {
-            let loaded = load_config()?;
+            let loaded = load_config_announcing(out)?;
             // The reserve list is supplied by the pane at run time, and there
             // is no pane here, so this checks the keymap against itself and
             // the always-passthrough list only. Said out loud rather than
@@ -1160,7 +1159,7 @@ pub fn run_local(out: &mut Output, cli: &Cli) -> Result<()> {
             Ok(())
         }
         Verb::Keys(KeysVerb::List) => {
-            let loaded = load_config()?;
+            let loaded = load_config_announcing(out)?;
             let mut lines: Vec<String> = loaded
                 .keymap
                 .iter()
@@ -1230,6 +1229,46 @@ pub fn load_config() -> Result<artm_config::Loaded> {
         loader = loader.with_workspace(root);
     }
     loader.load()
+}
+
+/// `Loaded::warnings` as the lines a terminal should see, one per warning.
+///
+/// Separate from the writing so the wording is testable without a descriptor,
+/// which is the same split [`crate::out::Output::buffer`] exists for. Prefixed
+/// with the program name because these appear on stderr, interleaved with
+/// whatever else a shell is saying, and an unattributed sentence in that stream
+/// is a sentence nobody can act on.
+#[must_use]
+pub fn warning_lines(loaded: &artm_config::Loaded) -> Vec<String> {
+    loaded.warnings.iter().map(|w| format!("artm: warning: {w}")).collect()
+}
+
+/// [`load_config`], with the warnings said out loud on **stderr**.
+///
+/// What every local verb uses, so that a configuration artm is quietly
+/// ignoring cannot stay quiet. Three things are being decided here:
+///
+/// - **Stderr, not stdout.** `artm config dump` used to print `# warning:`
+///   lines into its own output, which put prose in the one stream a script
+///   parses. Warnings are for the human; stdout stays the machine contract.
+///   [`Output::warn`] is the channel, so this goes through the same owned,
+///   close-on-exec descriptor everything else in the client writes to rather
+///   than reaching for `std::io::stderr()` -- which `tests/safety.rs` forbids,
+///   correctly, and which is how this function was first written.
+/// - **Before the command's output**, because a user reading a dump needs to
+///   know it describes a configuration with an ignored layer in it *before*
+///   they read the values, not after.
+/// - **Never fatal**, which is [`Output::warn`]'s own argument.
+///
+/// The attach path deliberately does not use this: it has a terminal to claim
+/// and reports the same warnings through `Attachment`'s event log instead,
+/// where they survive longer than the moment before the alternate screen opens.
+pub fn load_config_announcing(out: &mut Output) -> Result<artm_config::Loaded> {
+    let loaded = load_config()?;
+    for line in warning_lines(&loaded) {
+        out.warn(&line);
+    }
+    Ok(loaded)
 }
 
 /// The workspace a directory is inside, if any.
@@ -2173,6 +2212,41 @@ mod tests {
             "the keymap must be in the dump: {:?}",
             &dump[..dump.len().min(5)]
         );
+    }
+
+    /// Warnings are prose for a human and stdout is a contract for a script.
+    /// `config dump` used to put `# warning:` lines in its own output, which
+    /// mixed the two.
+    #[test]
+    fn a_configuration_warning_is_attributed_and_kept_out_of_stdout() {
+        let mut loaded = artm_config::Loader::new(artm_config::Paths::rooted(
+            std::path::Path::new("/nonexistent-artm-config-root"),
+        ))
+        .load()
+        .unwrap();
+        loaded.warnings = vec!["ui.status_right is set and artm does not honour it yet".to_owned()];
+
+        let lines = warning_lines(&loaded);
+        assert_eq!(lines.len(), 1);
+        assert!(
+            lines[0].starts_with("artm: warning: "),
+            "a sentence on a shared stderr says who said it: {}",
+            lines[0]
+        );
+        assert!(lines[0].contains("ui.status_right"));
+
+        // And it reaches the diagnostic channel, not the one a script reads.
+        let (mut out, stdout, stderr) = Output::buffer_both();
+        for line in warning_lines(&loaded) {
+            out.warn(&line);
+        }
+        out.lines(loaded.merged.dump().iter().map(String::as_str)).unwrap();
+        assert!(
+            !stdout.text().contains("warning"),
+            "the dump a script parses stays free of prose: {}",
+            stdout.lines().first().map_or("", String::as_str)
+        );
+        assert!(stderr.text().contains("ui.status_right"), "{}", stderr.text());
     }
 
     #[test]

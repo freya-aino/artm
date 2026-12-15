@@ -26,9 +26,18 @@ use std::io::Write;
 
 use artm_core::{Error, Result};
 
-/// A line-oriented text sink.
+/// A line-oriented text sink, with a second one beside it for diagnostics.
 pub struct Output {
     sink: Box<dyn Write>,
+    /// Where [`Self::warn`] goes: a duplicate of fd 2, or a buffer of its own.
+    ///
+    /// **Separate from `sink`, and that is the whole point.** A warning is prose
+    /// for whoever is reading the terminal; `sink` is a contract a script
+    /// parses. `artm config dump` printed its warnings as `# warning:` lines
+    /// into its own output and so mixed the two -- a user piping the dump into
+    /// a file got prose in it, and a user reading it on screen could not tell
+    /// the warning from the configuration.
+    diagnostic: Box<dyn Write>,
     /// Set when `sink` is an in-memory buffer, so [`Self::take`] can be
     /// refused on a real descriptor instead of returning nothing silently.
     buffered: bool,
@@ -95,16 +104,47 @@ impl Output {
     /// the other side of the pipe was never going to give it. It is also how a
     /// daemon ends up holding a handle to the terminal a client is drawing on.
     pub fn standard() -> Result<Self> {
-        let fd = rustix::io::fcntl_dupfd_cloexec(rustix::stdio::stdout(), 0)
-            .map_err(|e| Error::Io(std::io::Error::from(e)))?;
-        Ok(Self { sink: Box::new(std::fs::File::from(fd)), buffered: false })
+        let dup = |fd| {
+            rustix::io::fcntl_dupfd_cloexec(fd, 0)
+                .map(|fd| Box::new(std::fs::File::from(fd)) as Box<dyn Write>)
+                .map_err(|e| Error::Io(std::io::Error::from(e)))
+        };
+        Ok(Self {
+            sink: dup(rustix::stdio::stdout())?,
+            diagnostic: dup(rustix::stdio::stderr())?,
+            buffered: false,
+        })
     }
 
     /// An in-memory sink and a handle to read it back.
+    ///
+    /// Diagnostics are discarded: a caller that wants to assert on them uses
+    /// [`Self::buffer_both`], and every other test would otherwise have to say
+    /// so to ignore them.
     #[must_use]
     pub fn buffer() -> (Self, Captured) {
-        let shared = Shared::default();
-        (Self { sink: Box::new(shared.clone()), buffered: true }, Captured(shared))
+        let (out, captured, _) = Self::buffer_both();
+        (out, captured)
+    }
+
+    /// Both sinks in memory, read back separately.
+    ///
+    /// Two handles rather than one interleaved transcript, because what is
+    /// being asserted is precisely that a warning did *not* land in the other
+    /// stream.
+    #[must_use]
+    pub fn buffer_both() -> (Self, Captured, Captured) {
+        let sink = Shared::default();
+        let diagnostic = Shared::default();
+        (
+            Self {
+                sink: Box::new(sink.clone()),
+                diagnostic: Box::new(diagnostic.clone()),
+                buffered: true,
+            },
+            Captured(sink),
+            Captured(diagnostic),
+        )
     }
 
     /// Write one line.
@@ -122,7 +162,23 @@ impl Output {
         Ok(())
     }
 
+    /// Write one diagnostic line to stderr.
+    ///
+    /// **Infallible by design, unlike [`Self::line`].** A warning is something
+    /// artm is saying on the way to doing what it was asked; a closed stderr
+    /// must not turn a verb that was going to succeed into one that failed, and
+    /// there is nothing a caller could usefully do about the error anyway. The
+    /// warning is lost and the command still runs, which is the right way
+    /// round. Flushed each time for the same reason: it is the last thing that
+    /// should be dropped on the way out.
+    pub fn warn(&mut self, text: &str) {
+        let _ = self.diagnostic.write_all(text.as_bytes());
+        let _ = self.diagnostic.write_all(b"\n");
+        let _ = self.diagnostic.flush();
+    }
+
     pub fn flush(&mut self) -> Result<()> {
+        let _ = self.diagnostic.flush();
         self.sink.flush()?;
         Ok(())
     }
@@ -168,8 +224,27 @@ mod tests {
                 Ok(())
             }
         }
-        let mut out = Output { sink: Box::new(Broken), buffered: false };
+        let mut out =
+            Output { sink: Box::new(Broken), diagnostic: Box::new(Broken), buffered: false };
         let err = out.line("anything").unwrap_err();
         assert!(matches!(err, Error::Io(_)), "{err}");
+
+        // And the diagnostic channel swallows the same failure rather than
+        // propagating it: losing a warning is better than failing a command
+        // that was going to work.
+        out.warn("a warning nobody will see");
+    }
+
+    /// The split this exists for: a warning is readable on a terminal and
+    /// absent from the stream a script parses.
+    #[test]
+    fn a_warning_goes_to_stderr_and_leaves_stdout_alone() {
+        let (mut out, stdout, stderr) = Output::buffer_both();
+        out.warn("artm: warning: ui.status_right is set and artm does not honour it yet");
+        out.line("ui.scrollback_lines = 100000").unwrap();
+
+        assert_eq!(stdout.lines(), vec!["ui.scrollback_lines = 100000"]);
+        assert_eq!(stderr.lines().len(), 1);
+        assert!(stderr.lines()[0].contains("status_right"), "{:?}", stderr.lines());
     }
 }

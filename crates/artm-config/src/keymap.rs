@@ -778,6 +778,22 @@ impl Keymap {
         self.bindings.iter().map(|((m, c), b)| (*m, c, b))
     }
 
+    /// The chord that reaches `action` in `mode`, for prose that has to name a
+    /// key.
+    ///
+    /// The reverse of [`Self::get`], and it exists for the same reason the
+    /// which-key panel reads this map instead of a written-down list: a
+    /// sentence that says `<C-Space> e` is wrong the moment the leader moves,
+    /// and it is wrong silently. A caller that wants to tell the user where to
+    /// look asks here and prints whatever comes back.
+    ///
+    /// `None` is a real answer -- a user may have unbound the action -- so the
+    /// sentence must still read without it rather than printing an empty chord.
+    #[must_use]
+    pub fn chord_for(&self, mode: Mode, action: &str) -> Option<&Chord> {
+        self.iter().find(|(m, _, b)| *m == mode && b.action == action).map(|(_, c, _)| c)
+    }
+
     /// Everything `artm keys check` reports.
     ///
     /// `pane_reserved` maps a pane's program to the keys it reserves, so a
@@ -1699,6 +1715,31 @@ mod tests {
         assert!(
             !problems.iter().any(|p| matches!(p, KeyProblem::PassthroughConflict { .. })),
             "the defaults bind <Esc> in normal mode and <C-d> in copy mode on purpose: {problems:?}"
+        );
+    }
+
+    /// Prose that names a key reads it from here, so a rebound leader moves the
+    /// sentence too.
+    #[test]
+    fn an_action_can_be_asked_which_key_reaches_it() {
+        let map = Keymap::resolve(&crate::schema::KeymapConfig::default()).unwrap();
+        let chord = map.chord_for(Mode::Normal, "view.event_log").expect("bound by default");
+        assert_eq!(chord.to_string(), "<C-Space> e");
+
+        let moved = crate::schema::KeymapConfig {
+            leader: "<C-a>".into(),
+            ..crate::schema::KeymapConfig::default()
+        };
+        let map = Keymap::resolve(&moved).unwrap();
+        assert_eq!(
+            map.chord_for(Mode::Normal, "view.event_log").map(ToString::to_string).as_deref(),
+            Some("<C-a> e"),
+            "the sentence follows the leader rather than restating it"
+        );
+
+        assert!(
+            map.chord_for(Mode::Normal, "view.no_such_thing").is_none(),
+            "an unbound action is a real answer, not an empty chord"
         );
     }
 

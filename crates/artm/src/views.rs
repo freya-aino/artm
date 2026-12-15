@@ -82,6 +82,9 @@ pub struct EventLog {
     names: HashMap<SessionId, String>,
     /// How many lines the ring has thrown away, so the panel can say so.
     dropped: usize,
+    /// Things that were already true when this client attached, above the
+    /// stream and outside the ring. See [`Self::notice`].
+    notices: Vec<String>,
 }
 
 impl EventLog {
@@ -123,6 +126,37 @@ impl EventLog {
         }
     }
 
+    /// Record something that was true *before* the stream started.
+    ///
+    /// A configuration warning is the case this exists for: "your project
+    /// config was ignored" is not an event, it happened before this client
+    /// opened a socket, and it is the single most important thing the client
+    /// knows. Three properties, each deliberate:
+    ///
+    /// - **Outside the ring.** A notice is never evicted. The cap exists to
+    ///   stop a long-lived client holding every event a daemon ever sent;
+    ///   there are a handful of notices, they are bounded by the
+    ///   configuration, and a busy minute must not be able to push "artm is
+    ///   ignoring your settings" off the end.
+    /// - **Above the stream**, because it is older than all of it and because
+    ///   it is the reason the user opened this panel.
+    /// - **In arrival order**, not newest-first. The lines below are a log and
+    ///   read backwards; these are a list and read forwards.
+    pub fn notice(&mut self, line: impl Into<String>) {
+        self.notices.push(line.into());
+    }
+
+    /// How many notices there are, for a caller that wants to say so elsewhere.
+    #[must_use]
+    pub fn notice_count(&self) -> usize {
+        self.notices.len()
+    }
+
+    /// The notices, in the order they were recorded.
+    pub fn notices(&self) -> impl Iterator<Item = &str> + '_ {
+        self.notices.iter().map(String::as_str)
+    }
+
     /// The lines, newest first.
     pub fn lines(&self) -> impl Iterator<Item = &str> + '_ {
         self.lines.iter().map(String::as_str)
@@ -147,18 +181,37 @@ impl EventLog {
     /// The panel this log draws in `area`, or `None` if it cannot hold a box.
     #[must_use]
     pub fn panel(&self, area: Rect) -> Option<Panel> {
-        let title = if self.dropped == 0 {
-            "events · newest first".to_owned()
-        } else {
-            format!("events · newest first · {} dropped", self.dropped)
-        };
-        let body: Vec<String> = if self.lines.is_empty() {
+        // The title names the notices because they break the one rule the rest
+        // of the panel keeps: they are not events and they do not read
+        // newest-first. A reader who is told "2 notices" reads the `!` rows
+        // forwards and the rest backwards without having to work it out.
+        let mut title = String::from("events · newest first");
+        if !self.notices.is_empty() {
+            title = format!(
+                "events · {} notice{}, then newest first",
+                self.notices.len(),
+                if self.notices.len() == 1 { "" } else { "s" }
+            );
+        }
+        if self.dropped > 0 {
+            title.push_str(&format!(" · {} dropped", self.dropped));
+        }
+        let mut body: Vec<String> = self.notices.iter().map(|n| format!("! {n}")).collect();
+        if self.lines.is_empty() {
             // Said rather than drawn as an empty box: a client attaches to a
-            // quiet daemon all the time, and nothing is a fact here.
-            vec!["nothing has happened since this client attached".to_owned()]
+            // quiet daemon all the time, and nothing is a fact here. Still said
+            // under a notice, because the notice is not an event and a reader
+            // who sees only it would otherwise wonder what fell off the end.
+            if !body.is_empty() {
+                body.push(String::new());
+            }
+            body.push("nothing has happened since this client attached".to_owned());
         } else {
-            self.lines.iter().cloned().collect()
-        };
+            if !body.is_empty() {
+                body.push(String::new());
+            }
+            body.extend(self.lines.iter().cloned());
+        }
         frame(&title, &body, area)
     }
 }
@@ -327,6 +380,64 @@ mod tests {
         assert_eq!(log.dropped(), EVENT_LOG_CAP, "and says how many it threw away");
         let panel = log.panel(AREA).expect("80x24 holds a box");
         assert!(panel.lines[1].contains("dropped"), "which the title admits: {:?}", panel.lines[1]);
+    }
+
+    /// A notice outranks the ring. The cap exists to bound a long-lived
+    /// client's memory, not to let a busy minute push "artm is ignoring your
+    /// configuration" off the end of the one panel that would have said so.
+    #[test]
+    fn a_notice_survives_a_ring_that_has_wrapped_twice_over() {
+        let mut roster = Roster::new();
+        let mut log = EventLog::new();
+        log.notice("ignoring untrusted project config; run `artm trust`");
+        for seq in 0..(EVENT_LOG_CAP * 2) {
+            let ev = started(seq as u64 + 1, run(u32::try_from(seq).unwrap() + 1), "many");
+            roster.apply(&ev);
+            log.absorb(&ev, &roster);
+        }
+        assert_eq!(log.notice_count(), 1, "notices are not in the ring");
+        let panel = log.panel(AREA).expect("80x24 holds a box");
+        let body = panel.lines.join("\n");
+        assert!(body.contains("artm trust"), "and the panel still says it: {body}");
+    }
+
+    /// Above the stream and marked, because it is older than all of it and is
+    /// the reason the panel was opened.
+    #[test]
+    fn notices_lead_the_panel_and_the_title_says_how_many() {
+        let (mut log, _) = log_of(&[started(1, run(1), "fix-tests")]);
+        log.notice("ui.status_right is set and artm does not honour it yet");
+        log.notice("defaults.harness names \"codex\", which no [[harness]] defines");
+
+        let panel = log.panel(AREA).expect("80x24 holds a box");
+        assert!(
+            panel.lines[1].contains("2 notices"),
+            "the title counts them: {:?}",
+            panel.lines[1]
+        );
+        let first = panel.lines.iter().position(|l| l.contains("status_right")).expect("notice");
+        let event = panel.lines.iter().position(|l| l.contains("fix-tests")).expect("the event");
+        assert!(first < event, "notices come first: {:?}", panel.lines);
+        assert!(
+            panel.lines.iter().any(|l| l.contains("! ui.status_right")),
+            "and are marked as not being events: {:?}",
+            panel.lines
+        );
+        // Recorded forwards: these are a list, not a log.
+        let second = panel.lines.iter().position(|l| l.contains("codex")).expect("notice");
+        assert!(first < second, "in the order they were recorded: {:?}", panel.lines);
+    }
+
+    /// The quiet-daemon sentence still applies under a notice: a reader who saw
+    /// only the notice would otherwise wonder what fell off the end.
+    #[test]
+    fn a_notice_does_not_stand_in_for_the_events_that_have_not_happened() {
+        let mut log = EventLog::new();
+        log.notice("project config changed since it was trusted; re-run `artm trust`");
+        let panel = log.panel(AREA).expect("80x24 holds a box");
+        let body = panel.lines.join("\n");
+        assert!(body.contains("re-run `artm trust`"), "{body}");
+        assert!(body.contains("nothing has happened since this client attached"), "{body}");
     }
 
     /// A sample is not a thing that happened. `dash` says nothing about one and

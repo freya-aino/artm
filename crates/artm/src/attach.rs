@@ -860,10 +860,10 @@ impl<D: Duplex> Attachment<D> {
             last_run: None,
             pending: String::new(),
             overlay: None,
-            events: crate::views::EventLog::new(),
+            events: Self::seeded_log(loaded),
             chord_hint_after: Duration::from_millis(loaded.config.keymap.which_key_delay.0),
             follow_new_session: false,
-            note: String::new(),
+            note: Self::opening_note(loaded),
             mouse: loaded.config.ui.mouse,
             marked: None,
             copy_cursor: None,
@@ -876,6 +876,59 @@ impl<D: Duplex> Attachment<D> {
             exit: None,
             decoder_timeout: Duration::from_millis(loaded.config.keymap.timeout.0),
             pending_since: None,
+        }
+    }
+
+    /// The event log this client starts with: the configuration's warnings,
+    /// above the stream, as notices.
+    ///
+    /// **Where a configuration warning finally lands.** `Loaded::warnings` is
+    /// assembled with care -- an untrusted project config names the `artm
+    /// trust` that would load it, a dangling `defaults.harness` explains why
+    /// the agent pane will be empty, an inert key says artm ignores it -- and
+    /// until now the whole client read it in exactly one place, `artm config
+    /// dump`. A user who typed `artm` saw none of it: their entire project
+    /// layer could be ignored with nothing on screen saying so, and the
+    /// recovery sentence the trust gate was built around went to a log file or
+    /// nowhere.
+    ///
+    /// The overlay is the right home because it is the one that already means
+    /// "things artm wants to tell you", it does not fight the status row for
+    /// width, and it keeps them for the whole session rather than until the
+    /// next keypress. [`Self::opening_note`] is the pointer to it.
+    fn seeded_log(loaded: &artm_config::Loaded) -> crate::views::EventLog {
+        let mut log = crate::views::EventLog::new();
+        for warning in &loaded.warnings {
+            log.notice(warning);
+        }
+        log
+    }
+
+    /// What the status row says on the first frame, or nothing.
+    ///
+    /// The first warning in full, because the leading one is the most
+    /// load-bearing -- `Loader::load` pushes the trust gate's before anything
+    /// else -- and because a count on its own ("2 warnings") tells the user
+    /// they have a problem without telling them what it is, which is worse than
+    /// silence. The rest are counted and the overlay is named.
+    ///
+    /// The chord comes from the keymap rather than this sentence, for the
+    /// reason the which-key panel does: a rebound leader must move it, and a
+    /// user who unbound `view.event_log` gets a sentence that stops promising a
+    /// key rather than one that names a dead one.
+    ///
+    /// Cleared by the first prompt or picker, like every other note. That is
+    /// the right lifetime for the *pointer*; the warnings themselves are in the
+    /// overlay and stay.
+    fn opening_note(loaded: &artm_config::Loaded) -> String {
+        let (first, rest) = match loaded.warnings.split_first() {
+            Some((first, rest)) => (first, rest),
+            None => return String::new(),
+        };
+        let more = if rest.is_empty() { String::new() } else { format!(" (+{} more)", rest.len()) };
+        match loaded.keymap.chord_for(artm_config::Mode::Normal, "view.event_log") {
+            Some(chord) => format!("{first}{more} — {chord}"),
+            None => format!("{first}{more}"),
         }
     }
 
@@ -4551,6 +4604,15 @@ mod tests {
         )))
         .load()
         .expect("the defaults must load with no files present")
+    }
+
+    /// The defaults, with warnings bolted on. `Loaded::warnings` is a plain
+    /// field, so a test does not have to arrange a broken configuration on disk
+    /// to ask what the client does with one.
+    fn config_warning(warnings: &[&str]) -> artm_config::Loaded {
+        let mut loaded = config();
+        loaded.warnings = warnings.iter().map(|w| (*w).to_owned()).collect();
+        loaded
     }
 
     fn pane_id(n: u32) -> PaneId {
@@ -8781,5 +8843,75 @@ mod tests {
                 .any(|m| matches!(m, ClientMsg::SetLayout { op: LayoutOp::Close { .. }, .. })),
             "and no Close is sent, because the daemon would refuse it: {sent:?}"
         );
+    }
+
+    /// The finding this answers: a user's whole project layer could be ignored
+    /// with nothing on screen saying so. `artm config dump` was the only reader
+    /// of `Loaded::warnings` in the client.
+    #[test]
+    fn a_configuration_warning_reaches_the_screen_and_not_just_the_log() {
+        let cfg = config_warning(&[
+            "ignoring untrusted project config /repo/.artm/config.toml; run `artm trust /repo` \
+             to load it",
+        ]);
+        let (end, _peer) = loopback();
+        let a = Attachment::new(
+            Client::new(end, AnyCodec::default()),
+            &cfg,
+            SCREEN,
+            TermCaps::minimal(),
+        );
+
+        assert!(
+            a.note.contains("artm trust /repo"),
+            "the recovery sentence is on screen: {}",
+            a.note
+        );
+        assert_eq!(a.events.notice_count(), 1, "and kept past the next keypress");
+        assert!(
+            a.events.notices().any(|n| n.contains("untrusted project config")),
+            "in the overlay that means `things artm wants to tell you`"
+        );
+    }
+
+    /// The note is a pointer, so it names the key that opens the overlay --
+    /// read from the keymap, because a rebound leader must move it.
+    #[test]
+    fn the_note_counts_the_rest_and_names_the_key_that_shows_them() {
+        let cfg = config_warning(&["first thing", "second thing", "third thing"]);
+        let (end, _peer) = loopback();
+        let a = Attachment::new(
+            Client::new(end, AnyCodec::default()),
+            &cfg,
+            SCREEN,
+            TermCaps::minimal(),
+        );
+
+        assert!(a.note.starts_with("first thing"), "the leading warning in full: {}", a.note);
+        assert!(a.note.contains("+2 more"), "the rest are counted: {}", a.note);
+        let chord = cfg
+            .keymap
+            .chord_for(artm_config::Mode::Normal, "view.event_log")
+            .expect("the default keymap binds the event log");
+        assert!(a.note.contains(&chord.to_string()), "and the key is named: {}", a.note);
+        assert_eq!(a.events.notice_count(), 3, "all three are kept, not just the one shown");
+    }
+
+    /// The ordinary case must stay silent: a clean configuration is most
+    /// configurations, and a client that always had something to say would
+    /// teach the user to stop reading the status row.
+    #[test]
+    fn a_clean_configuration_says_nothing() {
+        let cfg = config();
+        assert!(cfg.warnings.is_empty(), "the fixture's defaults must load clean");
+        let (end, _peer) = loopback();
+        let a = Attachment::new(
+            Client::new(end, AnyCodec::default()),
+            &cfg,
+            SCREEN,
+            TermCaps::minimal(),
+        );
+        assert!(a.note.is_empty(), "nothing to say: {:?}", a.note);
+        assert_eq!(a.events.notice_count(), 0);
     }
 }

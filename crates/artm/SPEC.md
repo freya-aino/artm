@@ -1633,6 +1633,25 @@ first commit, and both reported their own name on the status row until
   title reports how many fell off the end, for the same reason the roster
   reports that events were dropped on the wire. The unbounded answer is
   `artm dash`, which prints to a pipe, where a log belongs.
+- **The panel is where a configuration warning lands.** `Loaded::warnings` is
+  assembled with care by artm-config — an untrusted project layer names the
+  `artm trust` that would load it, a dangling `defaults.harness` explains why
+  the agent pane will be empty, an inert key says artm ignores it — and the
+  whole client read that field in exactly one place, `artm config dump`. A user
+  who typed `artm` saw none of it: their entire project configuration could be
+  ignored with nothing on screen saying so, and the recovery sentence the trust
+  gate was built around went to a log file or, by default, nowhere. The
+  warnings are now **notices** on this panel: above the stream, marked `!`,
+  counted in the title, in the order recorded rather than newest-first, and
+  **outside the ring** — the cap exists to bound memory, not to let a busy
+  minute push "artm is ignoring your settings" off the end of the one panel
+  that would have said so. The status row carries the first warning in full
+  plus a count and the chord that opens this panel, read from the keymap via
+  `Keymap::chord_for` rather than written down, so a rebound leader moves the
+  sentence. That note is cleared by the next prompt like any other; the notices
+  stay for the attachment. The non-attach verbs say the same thing on
+  **stderr** through `Output::warn`, which keeps stdout a machine contract —
+  `artm config dump` used to print `# warning:` lines into its own output.
 - **The lines are `dash`'s lines.** `dash::describe` turns one event into one
   sentence and both the verb and this view call it, so a line on the screen and
   a line in `artm dash | grep` cannot disagree about what happened. Newest

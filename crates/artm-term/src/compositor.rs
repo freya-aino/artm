@@ -576,6 +576,20 @@ impl Compositor {
         }
     }
 
+    /// Draw one styled line into the frame just composed.
+    ///
+    /// The seam for an interface that composes its own screen rather than
+    /// mirroring a pane's grid — `artm-agent`'s chat, the client's sidebar.
+    /// `Chrome::overlays` already does this for a whole row in **one** style,
+    /// which is enough for a status bar and not enough for anything with
+    /// structure in it: a row whose marker is coloured and whose text is not is
+    /// two styles, and a row of output behind a dim rail is two more.
+    ///
+    /// Called after [`Self::compose`], because that clears the back buffer.
+    pub fn draw_line(&mut self, col: u16, row: u16, line: &crate::line::StyledLine) {
+        line.write_into(&mut self.back, col, row);
+    }
+
     /// Restyle every cell in a rect of the frame just composed.
     ///
     /// The glyphs are kept; see [`Restyle`] for why that is the point. Out-of

@@ -65,79 +65,16 @@ use crate::mirror::Mirror;
 use crate::tree::AgentTree;
 use crate::workbench::{PaneRole, Workbench};
 
-/// A run of text drawn in one style.
+/// A run of text drawn in one style, and a line of them.
 ///
-/// The style is one optional SGR colour index and nothing else, which is the
-/// whole of what a locally composed pane has ever wanted: `crate::status`'s
-/// table is indices, so the terminal's theme supplies the hues. `None` is the
-/// terminal's own foreground rather than a neutral grey — see
-/// [`crate::status::RowStatus::colour`] for why that is a palette decision and
-/// not an omission.
-///
-/// The text is **not** sanitized here. It is sanitized where it becomes cells,
-/// so that there is one boundary rather than one per constructor, and so that
-/// a span cannot be built by a path that forgot.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Span {
-    pub text: String,
-    pub fg: Option<u8>,
-}
-
-impl Span {
-    /// A span in the terminal's own foreground.
-    pub fn plain(text: impl Into<String>) -> Self {
-        Self { text: text.into(), fg: None }
-    }
-
-    /// A span in one SGR colour index.
-    pub fn fg(text: impl Into<String>, fg: u8) -> Self {
-        Self { text: text.into(), fg: Some(fg) }
-    }
-
-    /// A span in a colour that may be the terminal's own.
-    pub fn maybe(text: impl Into<String>, fg: Option<u8>) -> Self {
-        Self { text: text.into(), fg }
-    }
-}
-
-/// One line of a locally composed pane.
-///
-/// The type that replaced a `String` on the way to the screen, and the reason
-/// the sidebar has colour: see this module's docs.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct StyledLine {
-    spans: Vec<Span>,
-}
-
-impl StyledLine {
-    #[must_use]
-    pub const fn new(spans: Vec<Span>) -> Self {
-        Self { spans }
-    }
-
-    /// A whole line in the terminal's own foreground.
-    ///
-    /// For the lines artm composes that have no state to reinforce — a
-    /// placeholder, a "no projects" — so that a caller with nothing to say
-    /// about style does not have to say anything.
-    pub fn plain(text: impl Into<String>) -> Self {
-        Self { spans: vec![Span::plain(text)] }
-    }
-
-    #[must_use]
-    pub fn spans(&self) -> &[Span] {
-        &self.spans
-    }
-
-    /// The line as text, before sanitising and before the pane's width.
-    ///
-    /// The inverse of what the styling bought: a caller that only wants to know
-    /// what the line says can ask without reassembling it.
-    #[must_use]
-    pub fn text(&self) -> String {
-        self.spans.iter().map(|s| s.text.as_str()).collect()
-    }
-}
+/// **Both moved to [`artm_term::line`]** and are re-exported here so that every
+/// `crate::paint::Span` in the client keeps meaning what it meant. They moved
+/// because `artm-agent` needed the same thing, and a second definition of "a
+/// line with colours in it" is how two interfaces of one product start looking
+/// like two products. The reasoning that used to live here — why the style is a
+/// field beside the text rather than escape bytes inside it, and why the colour
+/// is an SGR index rather than a hue — is in that module, unchanged.
+pub use artm_term::line::{Span, StyledLine};
 
 /// A pane's content as the painter needs it.
 #[derive(Debug)]
@@ -2062,7 +1999,7 @@ mod tests {
         for label in ["日本語のブランチ", "e\u{301}clair-fix", "🙂-run", "plain"] {
             let lines = vec![
                 StyledLine::plain(format!("◐ {label}")),
-                StyledLine { spans: vec![Span::plain("◐ "), Span::fg(label, 3)] },
+                StyledLine::new(vec![Span::plain("◐ "), Span::fg(label, 3)]),
             ];
             let cells = cells_of(rect, &lines);
             assert_eq!(

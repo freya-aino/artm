@@ -2463,6 +2463,19 @@ impl<D: Duplex> Attachment<D> {
                 };
             }
             "session.attach_selected" => self.attach_selected()?,
+            // `<CR>`: go into whatever you are pointing at.
+            //
+            // One action and not two bindings, because the keymap is keyed by
+            // `(Mode, Chord)` and `<CR>` therefore gets exactly one entry in
+            // normal mode — see
+            // [ADR-0046](../../SPEC.md#adr-0046--a-binding-can-be-live-in-one-place-and-not-another).
+            // It used to get two, `mode.insert` and then
+            // `session.attach_selected`, and the map kept the last, so the
+            // first was dead from the day it was written and `<CR>` could not
+            // enter a pane. The focus decides what "in" means, the same way
+            // `pane.focus_up` has always meant one thing in the sidebar and
+            // another in the view.
+            "tree.enter" => self.enter_selected()?,
             "agent.spawn" => {
                 self.spawn_harness(None, None)?;
             }
@@ -3368,6 +3381,47 @@ impl<D: Duplex> Attachment<D> {
             return Ok(());
         };
         self.attach_to(session)
+    }
+
+    /// `<CR>`: enter the thing the cursor is on, or the view you are in.
+    ///
+    /// Four answers, and each is "go there" for the kind of thing it is:
+    ///
+    /// - **the view already has focus** — you are in it, so the only remaining
+    ///   sense of "enter" is to start typing: back to insert mode. This is the
+    ///   half the dead `mode.insert` binding was reaching for.
+    /// - **a project** — attach to it, which is [`Self::attach_to`] and the one
+    ///   gesture here that costs something, since attaching re-sends a size the
+    ///   daemon applies to the whole session.
+    /// - **a tab** — make it the session's active window.
+    /// - **an agent or a shell** — focus the view, which is already bound to
+    ///   whatever the cursor is on, and return to insert so the next keystroke
+    ///   reaches it. Two things in one gesture, which is the point: answering an
+    ///   agent is looking at it *and* typing to it.
+    fn enter_selected(&mut self) -> Result<()> {
+        if self.bench.focus() != PaneRole::Tree {
+            self.router.set_mode(Mode::Insert);
+            self.note.clear();
+            return Ok(());
+        }
+        match self.tree.cursor() {
+            Some(crate::tree::Node::Project(_)) | Some(crate::tree::Node::Tab(_)) => {
+                self.attach_selected()
+            }
+            Some(crate::tree::Node::Agent(_)) | Some(crate::tree::Node::Terminal(_)) => {
+                self.bench.focus_role(PaneRole::View);
+                self.router.set_mode(Mode::Insert);
+                self.note.clear();
+                Ok(())
+            }
+            // `Elsewhere` is a group header and nothing else; there is no
+            // "there" to go to, and saying so beats focusing the view and
+            // leaving the user typing into a pane they did not choose.
+            Some(crate::tree::Node::Elsewhere) | None => {
+                self.note = "nothing is selected; j and k move the cursor".to_owned();
+                Ok(())
+            }
+        }
     }
 
     /// Move this client to `session`.
@@ -8516,5 +8570,55 @@ mod tests {
             crate::status::RowStatus::Awaiting.colour(artm_term::Appearance::Light),
             "and every cell of it, not only the ones something else happened to touch"
         );
+    }
+
+    // --------------------------------------------- `<CR>` enters what it is on
+
+    /// `<CR>` was bound twice in normal mode — `mode.insert`, then
+    /// `session.attach_selected` — and a `BTreeMap` keeps the last, so the
+    /// first was dead from the day it was written. The product of that was a
+    /// key that could attach to a project and could not enter a pane, which is
+    /// the thing everybody tries first.
+    #[test]
+    fn enter_on_an_agent_focuses_its_pane_and_starts_typing() {
+        let g = grid_with("$ ", Size::new(60, 39));
+        let run = artm_core::RunId::from_parts(7, 1);
+        let (mut a, mut peer) = attached(vec![pane(0, Some(run))], &[(pane_id(0), &g)]);
+        peer.say(&DaemonMsg::Events(waiting_events(1, run, pane_id(0)))).expect("say");
+        let mut backend = NullBackend::new(SCREEN);
+        let _ = a.step(&mut Scripted::wire_only(), &mut backend).expect("step");
+
+        a.tree.select_agent(run);
+        a.bench.focus_role(PaneRole::Tree);
+        a.action("tree.enter", 1).expect("the action must not fail");
+
+        assert_eq!(a.bench.focus(), PaneRole::View, "the view is what the cursor was naming");
+        assert_eq!(a.router.mode(), Mode::Insert, "and the next keystroke reaches it");
+    }
+
+    /// With the view already focused there is nowhere further in, so `<CR>` is
+    /// the `mode.insert` the dead binding was reaching for.
+    #[test]
+    fn enter_in_the_view_is_the_way_back_to_typing() {
+        let (mut a, _peer, _g) = plain_shell();
+        a.bench.focus_role(PaneRole::View);
+        a.router.set_mode(Mode::Normal);
+        a.action("tree.enter", 1).expect("the action must not fail");
+        assert_eq!(a.router.mode(), Mode::Insert);
+        assert_eq!(a.bench.focus(), PaneRole::View, "and focus has not moved");
+    }
+
+    /// A group header is not a place. Focusing the view for it would leave the
+    /// user typing into a pane they did not choose.
+    #[test]
+    fn enter_on_something_that_is_not_a_place_says_so() {
+        let (mut a, _peer, _g) = plain_shell();
+        a.bench.focus_role(PaneRole::Tree);
+        a.router.set_mode(Mode::Normal);
+        a.tree.select(crate::tree::Node::Elsewhere);
+        a.action("tree.enter", 1).expect("the action must not fail");
+        assert_eq!(a.router.mode(), Mode::Normal, "no mode change");
+        assert_eq!(a.bench.focus(), PaneRole::Tree, "no focus change");
+        assert!(a.status_line().contains("nothing is selected"), "{}", a.status_line());
     }
 }

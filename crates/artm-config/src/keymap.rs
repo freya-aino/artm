@@ -891,7 +891,6 @@ pub const DEFAULT_BINDINGS: &[(&str, &str, &str, When)] = &[
     // --- modes ---
     ("normal", "i", "mode.insert", When::EVERYWHERE),
     ("normal", "a", "mode.insert", When::EVERYWHERE),
-    ("normal", "<CR>", "mode.insert", When::EVERYWHERE),
     ("normal", "<Esc>", "mode.insert", When::EVERYWHERE),
     ("normal", "[", "mode.copy", When::EVERYWHERE),
     ("normal", ":", "mode.command", When::EVERYWHERE),
@@ -984,7 +983,7 @@ pub const DEFAULT_BINDINGS: &[(&str, &str, &str, When)] = &[
     // focus it; `<CR>` is what commits to the project the cursor is in, which
     // is the one gesture that costs something — attaching re-sends a size, and
     // the daemon applies it to the whole session.
-    ("normal", "<CR>", "session.attach_selected", When::EVERYWHERE),
+    ("normal", "<CR>", "tree.enter", When::EVERYWHERE),
     ("normal", "<leader> s", "session.picker", When::EVERYWHERE),
     ("normal", "<leader> S", "session.new", When::EVERYWHERE),
     ("normal", "<leader> w", "workspace.picker", When::EVERYWHERE),
@@ -1701,5 +1700,30 @@ mod tests {
             !problems.iter().any(|p| matches!(p, KeyProblem::PassthroughConflict { .. })),
             "the defaults bind <Esc> in normal mode and <C-d> in copy mode on purpose: {problems:?}"
         );
+    }
+
+    /// The default table is resolved into a map keyed by `(Mode, Chord, When)`,
+    /// so a chord listed twice does not conflict loudly — **the last one
+    /// silently wins and the first is dead text**. `<CR>` was listed twice in
+    /// normal mode, `mode.insert` and then `session.attach_selected`, and the
+    /// dead one was the half that entered a pane. It sat there from the day it
+    /// was written because resolution cannot report it and no test looked.
+    ///
+    /// `Keymap::check` cannot catch this either: by the time it runs there is
+    /// one binding and nothing to compare. This is a property of the *table*,
+    /// which is why it is asserted here against the constant itself.
+    #[test]
+    fn no_chord_is_listed_twice_for_the_same_mode_and_clause() {
+        let mut seen: BTreeMap<(&str, &str, When), &str> = BTreeMap::new();
+        let mut clashes = Vec::new();
+        for (mode, keys, action, when) in DEFAULT_BINDINGS {
+            if let Some(first) = seen.insert((mode, keys, *when), action) {
+                clashes.push(format!(
+                    "{mode} mode binds {keys} to both {first} and {action}; \
+                     the resolved map keeps {action} and {first} is dead"
+                ));
+            }
+        }
+        assert!(clashes.is_empty(), "{}", clashes.join("\n"));
     }
 }

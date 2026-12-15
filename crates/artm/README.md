@@ -4,7 +4,7 @@ The artm client: the CLI, the client half of the wire protocol, and the
 terminal workbench.
 
 **Current state: every verb served, and 159 of the keymap's 160 chords.** Nineteen modules,
-**554 tests, all passing** — 546 unit tests and eight source-scanning safety
+**557 tests, all passing** — 549 unit tests and eight source-scanning safety
 tests — observed on 2026-12-13 in a run of `scripts/test.sh`. The daemon verbs
 are additionally driven against the real `artmd` over a real socket by
 `crates/artmd/tests/socket.rs`, and so, now, is the attach loop: one test there
@@ -42,16 +42,29 @@ and two of them are implemented, so `SPEC.md` is ahead of `src/` in three
 places and this is the list: panes are still divided by a one-column rule rather than
 outlined with their titles in the top edge ([SPEC](SPEC.md#the-panes),
 requirement 7); the run-scoped chords still want
-their leader with the cursor in the sidebar and `<CR>` on an agent attaches
-instead of entering its pane — `keymap.bind`'s `when` clause **does** have a
-consumer now, and the reason those five letters are still not bound under it is
-that the resolved keymap holds one binding per `(mode, chord)`, so binding `r`
-in the sidebar would take `mode.pane_resize` away from the view
-([SPEC](SPEC.md#with-the-cursor-in-the-sidebar-the-leader-is-implied)); and a
+their leader with the cursor in the sidebar — `keymap.bind`'s `when` clause
+**does** have a consumer now, and the reason those five letters are still not
+bound under it is that the resolved keymap holds one binding per
+`(mode, chord)`, so binding `r` in the sidebar would take `mode.pane_resize`
+away from the view
+([SPEC](SPEC.md#with-the-cursor-in-the-sidebar-the-leader-is-implied)). `<CR>`
+is no longer on this list: it is served inside the client as `tree.enter`, which
+is the shape the remaining five will take if they are ever served at all; and a
 drag under `ui.mouse = "passthrough"` still splices the sidebar into the view's
 lines with nothing said about it
 ([SPEC](SPEC.md#selecting-with-the-mouse-and-the-clipboard)). `MIN_COLS` and
 `MIN_ROWS` are still 60 × 8 and the frame makes them 62 × 10.
+
+**`<CR>` goes into whatever the cursor is on.** In the view it is the way back
+to insert; on a project it attaches; on a tab it makes that window the session's
+active one; on an agent or a shell it focuses the view *and* returns to insert,
+because answering an agent is looking at it and typing to it. One action and not
+two bindings, because `<CR>` was listed **twice** in normal mode — `mode.insert`
+and then `session.attach_selected` — and the resolved map keeps the last, so the
+half that entered a pane was dead from the day it was written. `Keymap::check`
+could never have caught it: by the time it runs there is one binding and nothing
+to compare against. [`keymap`](../artm-config/src/keymap.rs) now asserts the
+property on the table itself, which is where a duplicate is still visible.
 
 **One chord of the keymap, and nine honest refusals.** `DEFAULT_BINDINGS` is
 160 chords and [`attach`](src/attach.rs) has an arm for 159 of them — a figure

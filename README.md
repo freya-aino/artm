@@ -15,7 +15,7 @@ called `ask_user`; when it says a command failed, it is because artm read the
 exit status out of band. There is no screen-scraping and no heuristic anywhere
 in the tree.
 
-Linux, Rust, 16 crates, 1,931 tests.
+Linux, Rust, 16 crates, 1,935 tests.
 
 > **Status: it runs, you can attach to it, and it has never called a model.**
 > `artmd` serves clients, owns PTYs and streams frames; `artm` talks to it; and
@@ -194,7 +194,7 @@ is a `grep -c '#[test]'`.
 | Crate | What it owns | Tests |
 |---|---|---|
 | [artm-core](crates/artm-core/README.md) | Ids, geometry, the task vocabulary, slot maps | 25 |
-| [artm-config](crates/artm-config/README.md) | Layered configuration, the trust gate, the keymap | 136 |
+| [artm-config](crates/artm-config/README.md) | Layered configuration, the trust gate, the keymap | 137 |
 | [artm-grid](crates/artm-grid/README.md) | Terminal emulation, scrollback, grid deltas | 82 |
 | [artm-pty](crates/artm-pty/README.md) | Forking onto a PTY; child exit as a `pidfd`; the cgroup join | 35 |
 | [artm-proto](crates/artm-proto/README.md) | The wire protocol, framing, negotiation | 87 |
@@ -206,11 +206,11 @@ is a `grep -c '#[test]'`.
 | [artm-provider](crates/artm-provider/README.md) | The model call, SSE, interpretation, cost, the probe, the transcript | 161 |
 | [artm-run](crates/artm-run/README.md) | The turn loop, the floor queue, the ceilings, the transcript it writes | 105 |
 | [artm-agent](crates/artm-agent/README.md) | The harness: one agent, one context, one chat | 41 |
-| [artm](crates/artm/README.md) | The client: CLI, protocol, the sidebar and the view, the attach loop, the selection | 554 |
+| [artm](crates/artm/README.md) | The client: CLI, protocol, the sidebar and the view, the attach loop, the selection | 557 |
 | [artmd](crates/artmd/README.md) | The daemon: sessions, panes, agents, the run's cgroup — and no turn loop of its own | 247 |
 | [artm-tests](crates/artm-tests/README.md) | Cross-crate vocabulary tests | 5 |
 
-**1,931 tests pass and none fail**, with 24 more `#[ignore]`d because they fork
+**1,935 tests pass and none fail**, with 24 more `#[ignore]`d because they fork
 a real `bash`, a real `bwrap`, write into a real cgroup tree, or reach the real
 Anthropic API — measured on 2026-12-13 with
 [`scripts/test-in-container.sh`](scripts/test-in-container.sh), which runs every

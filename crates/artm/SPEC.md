@@ -872,17 +872,37 @@ is a mode whose indicator lies.
 `(Mode, Chord)`, so one chord in one mode has exactly one binding. `when`
 therefore *narrows* a binding rather than overloading a chord, and the
 consequence is a real limitation: `d` is bound under `when = { focus = "tree" }`
-because `d` is bound to nothing else, while `r`, `i`, `K`, `l`, `p` and `<CR>`
+because `d` is bound to nothing else, while `r`, `i`, `K`, `l` and `p`
 **cannot** be expressed this way — binding them in the sidebar would take away
 their meaning in the view, which is exactly what the third bullet above forbids.
 Those keys are served inside the client's own action handlers, which already
 dispatch on the focus: `pane.focus_up` is the cursor in the sidebar and a
-geometric move in the view, and `session.attach_selected` is an attach on a
-project row and a `SelectWindow` on a tab row. The cost of the alternative — a
+geometric move in the view, and `tree.enter` is the whole of `<CR>` (below). The cost of the alternative — a
 map keyed by `(Mode, Chord, When)` — is booked in
 [artm-config's SPEC](../artm-config/SPEC.md#adr-0007--modal-not-prefix-bound): a
 user's unconditional `keys = "d"` would sit beside the default rather than
 replace it, which is an override that silently does not override.
+
+**`<CR>` enters what the cursor is on**, and it is **one** action rather than
+two bindings, for the reason above: `<CR>` gets exactly one entry in normal mode.
+It used to get two — `mode.insert`, then `session.attach_selected` — and the
+resolved map keeps the last, so the first was dead from the day it was written.
+The visible product of that collision was a key that could attach to a project
+and could not enter a pane, which is the first thing anyone tries. One binding,
+`tree.enter`, and the focus decides what *in* means:
+
+| the cursor is on | `<CR>` |
+|---|---|
+| the view (it already has focus) | back to insert mode — the half the dead binding was reaching for |
+| a project | attach to it |
+| a tab | make it the session's active window |
+| an agent or a shell | focus the view **and** return to insert |
+
+The last row is two things in one gesture deliberately: answering an agent is
+looking at it *and* typing to it, and a `<CR>` that only moved focus would leave
+the user pressing `i` every single time. The elsewhere group gets a sentence
+instead — it is a header, not a place, and focusing the view for it would leave
+somebody typing into a pane they did not choose.
 
 **`d` closes what the cursor is on**, which is the one element-scoped key that
 *is* a keymap binding (`tree.close`). The cursor can be on four kinds of thing

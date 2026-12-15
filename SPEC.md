@@ -347,7 +347,7 @@ because a gate's history is the only evidence that it ever caught anything.
 | Build | `cargo check --workspace --all-targets --locked` | **Passes**, zero warnings. It was failing when the gate was written — four `E0433`s over a `CellText` missing from an import in artm-term's test code — which is the case for `--all-targets`: a test that stopped compiling is a test that stopped running, and nothing else here would notice |
 | Lints | `cargo clippy --workspace --all-targets --locked -- -D warnings` | **Passes, zero warnings.** It was 50 across 8 crates when CI landed, then 40 across 6, and each crate's own pass cleared its own. The three `cast_possible_truncation` sites — the ones the workspace lint set exists for, in a project that is a pile of conversions between terminal coordinates, byte counts and syscall returns — were the last to go |
 | Formatting | `cargo fmt --all --check` | **Passes, zero diff sites.** It failed at 766 sites across 67 files, and the diagnosis held: `rustfmt.toml` now exists and sets `use_small_heuristics = "Max"`, which is what this tree's compact style was always asking for and which accounted for about four fifths of the count on its own. The rest was genuine drift and was formatted away in one commit |
-| Tests | `scripts/test.sh` — per-crate, redirected, stdin detached, timeout-bounded | **Passes: 1,938 tests** over all sixteen crates, plus 24 `#[ignore]`d, measured on 2026-12-15 in containers. artm 560, artmd 247, artm-provider 161, artm-shell 141, artm-config 137, artm-term 122, artm-run 105, artm-proto 87, artm-grid 82, artm-session 69, artm-worktree 62, artm-sandbox 59, artm-agent 41, artm-pty 35, artm-core 25, artm-tests 5. Every figure here is a measurement with a date — re-measure rather than reconcile, which is [AGENT.md](AGENT.md)'s rule and the reason this row was 1,452 for longer than it was true. No crate has none, which this row recorded as four until the client, the daemon, the provider and the run loop each got their own pass. The count went *down* by 5 when `artm-core::token` was deleted: tests of a type nothing used were the only thing keeping it alive. artm-term is included rather than refused: the runner caps its memory, which is what made it safe to run at all |
+| Tests | `scripts/test.sh` — per-crate, redirected, stdin detached, timeout-bounded | **Passes: 1,953 tests** over all sixteen crates, plus 24 `#[ignore]`d, measured on 2026-12-15 in containers. artm 562, artmd 258, artm-provider 161, artm-shell 141, artm-config 137, artm-term 122, artm-run 105, artm-proto 89, artm-grid 82, artm-session 69, artm-worktree 62, artm-sandbox 59, artm-agent 41, artm-pty 35, artm-core 25, artm-tests 5. Every figure here is a measurement with a date — re-measure rather than reconcile, which is [AGENT.md](AGENT.md)'s rule and the reason this row was 1,452 for longer than it was true. No crate has none, which this row recorded as four until the client, the daemon, the provider and the run loop each got their own pass. The count went *down* by 5 when `artm-core::token` was deleted: tests of a type nothing used were the only thing keeping it alive. artm-term is included rather than refused: the runner caps its memory, which is what made it safe to run at all |
 | Dependency ceiling | `scripts/check-deps.sh` — 20 direct, 190 third-party lock packages | **Passes**: 16 direct, 174 third-party of 190 `[[package]]` entries |
 | Duplicate versions | `scripts/check-dup-lock.sh` — no crate is *compiled* at two versions for a supported target | **Passes**, with one self-expiring exception: `base64` 0.22.1 + 0.23.1, inside reqwest's own tree. `syn` was resolved by a dependency update; `embedded-io`, `getrandom` and `windows-sys` are in the lock but compiled by no target artm ships to |
 | Unsafe audit | `scripts/check-unsafe.sh` — exactly **one** crate relaxes `unsafe_code`, and only `artm-pty/src/spawn.rs` contains `unsafe` | **Passes.** One relaxation (`crates/artm-pty/Cargo.toml`), one block (`spawn.rs`). This document said "exactly two" of each, and is wrong in the *tighter* direction |
@@ -1628,6 +1628,70 @@ it — an override that silently does not override, which is a worse bug than th
 one it fixes. **Booked, not paid.** The day someone wants the other five letters,
 that is the decision to make, and it is a decision about *overriding*, not about
 focus.
+
+### ADR-0047 — a session ends when it is spent, and is held while it holds unread output
+
+**Status: accepted** (2026-12-15), with one half **booked and not paid** — see
+the cost below, which is a decision this tree has not yet made rather than a
+detail of this one. The mechanism is
+[artmd](crates/artmd/SPEC.md#a-sessions-lifetime-and-the-one-teardown)'s; the
+number is here because the alternatives are user-visible product behaviour and
+each fails differently, which is what an ADR is for. The agent that implemented
+it said it deserved one and declined to mint a number, correctly: ADR numbers
+are a shared space and this session collided in those three times.
+
+**The problem, which a user hit in person.** Typing `exit` in your only shell
+froze artm. The pane exited, the daemon kept the session, a bare `artm`
+reattached to it, and **no key artm served could make a pane** — a dead session
+with nothing to type into. [ADR-0010](crates/artmd/SPEC.md#scope)
+says sessions survive a client exiting, which is right and was read one step too
+far: surviving a *client* is not surviving the last *pane*.
+
+**The three alternatives, and how each fails.**
+
+| | failure |
+|---|---|
+| never end | the freeze above: a paneless session nothing can revive |
+| always end on the last exit | an agent's pane exits **when it finishes**, so a worktree session would delete the output the user was waiting for, at the moment they were waiting for it |
+| end when the last client detaches | `artm` is built to be detached from; this turns "I looked away" into "my work is gone" |
+
+**Decision.** A session ends itself when **every pane in it has exited**, asked
+after the pending-restart decision and reading its result, because a restart puts
+a live child back in a pane that just lost one. The teardown is
+`Daemon::close_session` — **one** function doing all seven things a session's end
+requires, used by this path and by `artm kill` both, because two teardowns that
+can disagree about which of the seven to do is the bug this shape prevents. The
+last session ending marks the daemon idle, and an idle daemon shuts down: `exit`
+in the last shell ends the whole thing, which is what the word means.
+
+**Unless it holds unread output**, in which case it is held: attachable,
+unchanged, with its exited panes' scrollback intact, because reading that output
+is the entire reason to hold it.
+
+**What the hold actually costs today, exactly.** The daemon cannot tell a read
+finish from an unread one. Seen-ness is `Roster::seen` in the *client* — a
+`BTreeSet<RunId>` whose own doc says there is no wire field for it — so
+`unread_finish` resolves the unknown in the only direction that cannot destroy
+output: **a session that has ever hosted a run is held, and is never released.**
+In practice a session of plain shells ends with its last shell, and an agent's
+session becomes a held one.
+
+So the freeze is cured where the user met it and **survives, narrowed, for agent
+sessions** — with one difference that matters: a held session is a sidebar row,
+and `d` on it ends the project after a question
+([ADR-0046](#adr-0046--a-binding-can-be-live-in-one-place-and-not-another)). The
+trap was never "a session with no panes"; it was "a session with no panes and no
+served key". There is a served key now.
+
+**Releasing a held session is the open decision**, and the question to answer
+first is not "which wire field" but **whether the daemon should hold seen-ness
+at all** — it is per-viewer, and a daemon that averages two users' attention
+reports a third thing that is true for neither. The alternatives worth weighing
+are a client telling the daemon what it has read (a wire addition), treating an
+attach-then-detach as a read (cheap, wrong when the user attached to a different
+tab), and a grace period (which ends the session on a clock, the one input that
+has nothing to do with whether anybody looked). Named in
+[artmd's open decisions](crates/artmd/SPEC.md#open-decisions).
 
 ## Open decisions at workspace level
 

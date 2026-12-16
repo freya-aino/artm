@@ -582,7 +582,7 @@ impl Ui {
 
         // The cursor's column inside the *window* the composer drew, not its
         // index in the text: a long line scrolls under the cursor.
-        let lead = self.composer_lead().len();
+        let lead = self.composer_lead_cols();
         let room = usize::from(self.size.cols).saturating_sub(lead);
         let in_window = self.composer.cursor_col().min(room.saturating_sub(1));
         let col = u16::try_from(lead + in_window).unwrap_or(u16::MAX);
@@ -735,8 +735,18 @@ impl Ui {
     }
 
     /// The composer's lead-in, which is also where the cursor starts.
-    fn composer_lead(&self) -> String {
-        self.glyphs.prompt().to_owned()
+    fn composer_lead(&self) -> &'static str {
+        self.glyphs.prompt()
+    }
+
+    /// How wide the lead-in is, in columns.
+    ///
+    /// Counted in characters and never in bytes, because the cursor's column
+    /// is measured from it: the Unicode prompt is one three-byte character and
+    /// a space, so a byte count put the cursor two columns to the right of the
+    /// character it was pointing at.
+    fn composer_lead_cols(&self) -> usize {
+        self.composer_lead().chars().count()
     }
 
     /// The composer's line, windowed so the cursor is always on the screen.
@@ -748,7 +758,7 @@ impl Ui {
     /// show.
     fn composer_line(&self) -> StyledLine {
         let lead = self.composer_lead();
-        let room = usize::from(self.size.cols).saturating_sub(lead.chars().count());
+        let room = usize::from(self.size.cols).saturating_sub(self.composer_lead_cols());
         let text: Vec<char> = self.composer.text().chars().collect();
         let cursor = self.composer.cursor_col().min(text.len());
         let start = cursor.saturating_sub(room.saturating_sub(1));
@@ -1703,6 +1713,35 @@ mod tests {
             !ops.iter().any(|o| matches!(o, RenderOp::ClearScreen)),
             "an erase in front of a total repaint is one frame of blank screen: {ops:?}"
         );
+    }
+
+    /// The prompt is one three-byte character, so measuring it in bytes put
+    /// the cursor two columns to the right of the character being typed.
+    #[test]
+    fn the_cursor_sits_just_past_the_character_typed() {
+        for unicode in [true, false] {
+            let caps = TermCaps { unicode, ..TermCaps::minimal() };
+            let mut ui = Ui::with_facts(SIZE, caps, ready_facts());
+            let mut backend = NullBackend::new(SIZE);
+            typed(&mut ui, "fix");
+            let ops = ui.draw(&mut backend).expect("a frame");
+            let pos = ops
+                .iter()
+                .rev()
+                .find_map(|o| match o {
+                    RenderOp::Cursor { pos, .. } => Some(*pos),
+                    _ => None,
+                })
+                .expect("the frame places the cursor");
+            // Both prompts are two columns wide; only the Unicode one is more
+            // than two bytes.
+            assert_eq!(
+                usize::from(pos.col),
+                2 + 3,
+                "unicode={unicode}: the cursor belongs just past what was typed"
+            );
+            assert_eq!(pos.row, ui.composer_row(), "and on the composer's row");
+        }
     }
 
     #[test]

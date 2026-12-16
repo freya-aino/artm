@@ -87,6 +87,15 @@ impl Glyphs {
         if self.unicode { "\u{203a} " } else { "> " }
     }
 
+    /// The mark on the command the menu would accept.
+    ///
+    /// Two columns, the same two every other menu row spends on its indent, so
+    /// the names stay in one column whether or not a row is the selected one.
+    #[must_use]
+    pub const fn select(self) -> &'static str {
+        if self.unicode { "\u{25b8} " } else { "> " }
+    }
+
     /// The pane's left edge: one column of vertical rule.
     ///
     /// A rule rather than blank columns, because the pane is a different

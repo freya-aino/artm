@@ -871,11 +871,32 @@ async fn chat<B: artm_term::RenderBackend>(
                                             ever_started = true;
                                         }
                                     },
-                                    Action::Send(c) => {
-                                        if let Some(a) = &agent {
+                                    Action::Send(c) => match (&agent, c) {
+                                        (Some(a), c) => {
                                             let _ = a.control.send(c);
                                         }
-                                    }
+                                        // The four commands the loop owns are
+                                        // forwarded, and with no loop to
+                                        // forward them to they used to go
+                                        // nowhere in silence -- a `/clear`
+                                        // that did nothing and said nothing is
+                                        // a `/clear` the user retypes.
+                                        (None, Control::Command(command, _)) => {
+                                            ui.answer(format!(
+                                                "/{} acts on a run, and this agent has no run \
+                                                 yet. {}",
+                                                command.name(),
+                                                if can_take_a_turn {
+                                                    "Say what it is for and it starts."
+                                                } else {
+                                                    "`/key` takes a credential; `/vendor` lists \
+                                                     what artm can reach."
+                                                }
+                                            ));
+                                        }
+                                        // `^C` with nothing running is not news.
+                                        (None, _) => {}
+                                    },
                                     Action::SetModel(model) => {
                                         // A provider is built once, inside the
                                         // task that owns the run, so a model

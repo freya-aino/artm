@@ -164,20 +164,6 @@ impl Command {
         }
         Self::ALL.into_iter().filter(|c| c.name().starts_with(name)).collect()
     }
-
-    /// The longest prefix every candidate shares, for a `<Tab>` that completes
-    /// as far as it unambiguously can.
-    #[must_use]
-    pub fn common_prefix(candidates: &[Self]) -> String {
-        let Some(first) = candidates.first() else { return String::new() };
-        let mut prefix = first.name().to_owned();
-        for c in candidates.iter().skip(1) {
-            while !c.name().starts_with(&prefix) {
-                prefix.pop();
-            }
-        }
-        prefix
-    }
 }
 
 #[cfg(test)]
@@ -250,17 +236,23 @@ mod tests {
     fn completion_is_over_the_same_table() {
         let c = Command::completions("/c");
         assert_eq!(c, vec![Command::Cost, Command::Clear]);
-        assert_eq!(Command::common_prefix(&c), "c", "they diverge immediately");
 
         let s = Command::completions("/s");
         assert_eq!(s, vec![Command::Sandbox, Command::Stop]);
 
         let one = Command::completions("/wor");
         assert_eq!(one, vec![Command::Worktree]);
-        assert_eq!(Command::common_prefix(&one), "worktree");
 
         assert!(Command::completions("/zzz").is_empty());
         assert!(Command::completions("hello").is_empty(), "a message completes to nothing");
+    }
+
+    /// The menu above the composer is this list, so a bare `/` has to offer
+    /// the whole of it: that is what makes typing one a question with an
+    /// answer on the screen.
+    #[test]
+    fn a_bare_slash_offers_every_command() {
+        assert_eq!(Command::completions("/"), Command::ALL.to_vec());
     }
 
     /// Completing the verb once an argument is being typed would overwrite the
@@ -268,10 +260,5 @@ mod tests {
     #[test]
     fn completion_stops_once_an_argument_is_being_typed() {
         assert!(Command::completions("/model gpt").is_empty());
-    }
-
-    #[test]
-    fn the_common_prefix_of_nothing_is_nothing() {
-        assert_eq!(Command::common_prefix(&[]), "");
     }
 }

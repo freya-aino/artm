@@ -130,6 +130,14 @@ pub struct Ui {
     /// changes is that the line is drawn as dots and, on submit, leaves as an
     /// [`Action::Credential`] instead of becoming an entry.
     secret: Option<bool>,
+    /// Which row of the command menu `<Tab>` and `Enter` would take.
+    ///
+    /// An index into the candidates [`Command::completions`] returns for what
+    /// is typed, and therefore only meaningful while that list is non-empty.
+    /// It is clamped rather than kept in step, because the list is recomputed
+    /// from the composer on every frame and a stored copy of it would be a
+    /// second source of truth for what is on the screen.
+    selected: usize,
     /// The standing facts drawn down the right-hand side. See [`crate::pane`].
     pane: Pane,
     compositor: Compositor,
@@ -163,6 +171,7 @@ impl Ui {
             glyphs: Glyphs::new(caps.unicode),
             setup,
             secret: None,
+            selected: 0,
             pane: Pane::new(),
             compositor: Compositor::new(size, caps),
             size,
@@ -233,17 +242,15 @@ impl Ui {
     /// is true, and this is only true after the binary has agreed to it.
     pub fn model_changed(&mut self, model: artm_provider::Model) {
         self.facts.model = model;
-        self.push(Entry::Note {
-            text: format!(
-                "the next turn will ask {}{}",
-                model.id(),
-                if model.is_known() {
-                    ""
-                } else {
-                    " - artm has no price list for it, so its turns are counted and not costed"
-                }
-            ),
-        });
+        self.answer(format!(
+            "the next turn will ask {}{}",
+            model.id(),
+            if model.is_known() {
+                ""
+            } else {
+                " - artm has no price list for it, so its turns are counted and not costed"
+            }
+        ));
     }
 
     /// Record that a credential arrived after the interface opened.
@@ -261,6 +268,22 @@ impl Ui {
             self.setup = false;
         }
         self.dirty = true;
+    }
+
+    /// Put an answer in the transcript, where it will be read.
+    ///
+    /// The difference from [`Self::push`] is the setup page. A note that
+    /// answers something the person has just typed lands in the transcript,
+    /// and the vendor list is drawn *over* the transcript — so `/help`,
+    /// `/cost`, `/worktree` and `/sandbox` under a missing key each wrote a
+    /// perfectly good answer onto a screen nobody could see, which is
+    /// indistinguishable from a command that does nothing. Every command
+    /// answers through here for that reason, and `/vendor` is the one that
+    /// puts the page back.
+    pub fn answer(&mut self, text: impl Into<String>) {
+        self.setup = false;
+        self.scroll = 0;
+        self.push(Entry::Note { text: text.into() });
     }
 
     /// Fold one message from the loop.
@@ -292,15 +315,75 @@ impl Ui {
     /// would be a keymap to learn for a program with eight keys.
     pub fn key(&mut self, key: Key) -> Action {
         let ctrl = key.mods.contains(Mods::CTRL);
+        // The menu's selection belongs to the list that is on the screen, and
+        // the list comes from what is typed: editing the line makes a new list,
+        // so the selection goes back to its head. Done once, here, rather than
+        // in each of the eight branches that can change the line -- one of
+        // which would eventually forget.
+        let before = self.composer.text().to_owned();
         let action = self.key_inner(key, ctrl);
+        if self.composer.text() != before {
+            self.selected = 0;
+        }
         if !matches!(action, Action::Ignored) {
             self.dirty = true;
         }
         action
     }
 
+    /// The commands the menu is offering, and `None` when it is closed.
+    ///
+    /// One function so that what `<Tab>` completes, what `Enter` runs and what
+    /// is drawn cannot disagree: a menu that highlighted one row and completed
+    /// another would be worse than no menu.
+    fn menu(&self) -> Vec<Command> {
+        if self.secret.is_some() {
+            return Vec::new();
+        }
+        Command::completions(self.composer.text())
+    }
+
+    /// The command a `<Tab>` or an `Enter` would take, if the menu is open.
+    fn menu_pick(&self) -> Option<Command> {
+        let candidates = self.menu();
+        candidates.get(self.selected.min(candidates.len().saturating_sub(1))).copied()
+    }
+
+    /// Move the selection, wrapping, as a menu with a cursor in it should.
+    fn move_selection(&mut self, down: bool) -> Action {
+        let len = self.menu().len();
+        if len == 0 {
+            return Action::Ignored;
+        }
+        let at = self.selected.min(len - 1);
+        self.selected = if down { (at + 1) % len } else { (at + len - 1) % len };
+        Action::Handled
+    }
+
+    /// Put the picked command in the composer, ready to run.
+    fn take_selection(&mut self) -> Option<Command> {
+        let picked = self.menu_pick()?;
+        self.composer.set(format!("/{} ", picked.name()));
+        self.selected = 0;
+        Some(picked)
+    }
+
     fn key_inner(&mut self, key: Key, ctrl: bool) -> Action {
         match (key.code, ctrl) {
+            // A menu row is what `Enter` takes, the same row `<Tab>` would:
+            // typing `/he` and pressing Enter means `/help`, not "there is no
+            // /he". A name typed in full is left exactly as typed, so `Enter`
+            // always runs the command the line spells.
+            (KeyCode::Enter, _) if self.secret.is_none() && !self.spells_a_command() => {
+                self.take_selection();
+                match self.composer.take() {
+                    Some(text) => {
+                        self.scroll = 0;
+                        self.submit(text)
+                    }
+                    None => Action::Ignored,
+                }
+            }
             (KeyCode::Enter, _) => match self.composer.take() {
                 Some(text) => {
                     self.scroll = 0;
@@ -323,6 +406,11 @@ impl Ui {
                 None => Action::Ignored,
             },
             (KeyCode::Tab, _) if self.secret.is_none() => self.complete(),
+            // While the menu is open the arrows belong to it, and the
+            // transcript keeps PageUp and PageDown. A menu nobody can move
+            // through is a list, not a menu.
+            (KeyCode::Up, _) if !self.menu().is_empty() => self.move_selection(false),
+            (KeyCode::Down, _) if !self.menu().is_empty() => self.move_selection(true),
             (KeyCode::Esc, _) if self.secret.is_some() => {
                 self.secret = None;
                 self.composer.clear();
@@ -420,47 +508,41 @@ impl Ui {
                 Action::Send(Control::Answer(message))
             }
             Parsed::Unknown(name) => {
-                self.push(Entry::Note {
-                    text: format!("there is no /{name}. `/help` lists what there is."),
-                });
+                self.answer(format!("there is no /{name}. `/help` lists what there is."));
                 Action::Handled
             }
             Parsed::Command { command, argument } => self.run_command(command, &argument),
         }
     }
 
-    /// `<Tab>`: complete a command as far as it unambiguously goes.
+    /// Whether what is typed already names a command exactly.
+    fn spells_a_command(&self) -> bool {
+        matches!(Command::parse(self.composer.text()), Parsed::Command { .. })
+    }
+
+    /// `<Tab>`: take the command the menu has marked.
+    ///
+    /// The marked one rather than the longest shared prefix, which is what
+    /// this used to do: a prefix completion and a menu with a cursor in it are
+    /// two different answers to the same keypress, and the one the user can see
+    /// wins. `<Tab>` on `/c` now puts `/cost ` in the line, because `/cost` is
+    /// the row with the mark against it — and `Down` is how you say you meant
+    /// the other one.
     fn complete(&mut self) -> Action {
-        let candidates = Command::completions(self.composer.text());
-        match candidates.len() {
-            0 => Action::Ignored,
-            1 => {
-                self.composer.set(format!("/{} ", candidates[0].name()));
-                Action::Handled
-            }
-            _ => {
-                let prefix = Command::common_prefix(&candidates);
-                self.composer.set(format!("/{prefix}"));
-                // Ambiguous, so say what the alternatives are rather than
-                // beeping. A completion that does nothing visible is
-                // indistinguishable from a key artm never received.
-                let names: Vec<&str> = candidates.iter().map(|c| c.name()).collect();
-                self.note(names.join("  "));
-                Action::Handled
-            }
+        match self.take_selection() {
+            Some(_) => Action::Handled,
+            None => Action::Ignored,
         }
     }
 
     /// Answer one command.
     fn run_command(&mut self, command: Command, argument: &str) -> Action {
         if command.needs_a_model() && !self.facts.can_take_a_turn() {
-            self.push(Entry::Note {
-                text: format!(
-                    "/{} needs a model, and there is no credential yet. `/vendor` lists what \
-                     artm can reach.",
-                    command.name()
-                ),
-            });
+            self.answer(format!(
+                "/{} needs a model, and there is no credential yet. `/vendor` lists what artm \
+                 can reach.",
+                command.name()
+            ));
             return Action::Handled;
         }
         match command {
@@ -473,24 +555,26 @@ impl Ui {
                     };
                     text.push_str(&format!("  {name:<22} {}\n", c.summary()));
                 }
-                text.push_str("\n  ^C interrupts a turn, ^D on an empty line leaves, <Tab> completes.");
-                self.push(Entry::Note { text });
+                text.push_str(
+                    "\n  A `/` opens this list under the line you are typing; each letter \
+                     narrows it,\n  the arrows move the mark, and <Tab> or Enter takes the \
+                     command it is on.\n  ^C interrupts a turn, ^D on an empty line leaves.",
+                );
+                self.answer(text);
             }
             Command::Model => {
                 if argument.is_empty() {
-                    self.push(Entry::Note {
-                        text: format!(
-                            "{} at {}{}",
-                            self.facts.model.id(),
-                            self.facts.endpoint,
-                            if self.facts.model.is_known() {
-                                ""
-                            } else {
-                                " - artm has no price list for it, so its turns are counted \
-                                 and not costed"
-                            }
-                        ),
-                    });
+                    self.answer(format!(
+                        "{} at {}{}",
+                        self.facts.model.id(),
+                        self.facts.endpoint,
+                        if self.facts.model.is_known() {
+                            ""
+                        } else {
+                            " - artm has no price list for it, so its turns are counted and \
+                             not costed"
+                        }
+                    ));
                 } else {
                     // Parsed here, applied by the binary. Nothing is said about
                     // what will happen until something has: this used to set
@@ -500,7 +584,7 @@ impl Ui {
                     // not made.
                     match artm_provider::Model::new(argument) {
                         Ok(model) => return Action::SetModel(model),
-                        Err(e) => self.push(Entry::Note { text: e.to_string() }),
+                        Err(e) => self.answer(e.to_string()),
                     }
                 }
             }
@@ -511,13 +595,11 @@ impl Ui {
             Command::Key => {
                 let save = argument.eq_ignore_ascii_case("save");
                 if !argument.is_empty() && !save {
-                    self.push(Entry::Note {
-                        text: format!(
-                            "/key takes `save` or nothing, not {argument:?}. The key itself \
-                             is typed at the prompt, not on this line - a key on the command \
-                             line would be echoed and would land in the transcript."
-                        ),
-                    });
+                    self.answer(format!(
+                        "/key takes `save` or nothing, not {argument:?}. The key itself is \
+                         typed at the prompt, not on this line - a key on the command line \
+                         would be echoed and would land in the transcript."
+                    ));
                     return Action::Handled;
                 }
                 self.secret = Some(save);
@@ -535,16 +617,14 @@ impl Ui {
                     Some(why) => format!("{} - {why}", s.name),
                     None => format!("{}: this agent's commands are confined", s.name),
                 };
-                self.push(Entry::Note { text });
+                self.answer(text);
             }
             Command::Worktree => {
                 let w = &self.facts.workspace;
                 let kind = if w.is_worktree { "worktree" } else { "working directly in" };
                 let branch =
                     if w.branch.is_empty() { String::new() } else { format!(" on {}", w.branch) };
-                self.push(Entry::Note {
-                    text: format!("{kind} {}{branch}", w.path.display()),
-                });
+                self.answer(format!("{kind} {}{branch}", w.path.display()));
             }
             Command::Cost => {
                 let text = match self.spent {
@@ -556,7 +636,7 @@ impl Ui {
                         self.facts.model.id()
                     ),
                 };
-                self.push(Entry::Note { text });
+                self.answer(text);
             }
             Command::Transcript | Command::Clear | Command::Retry | Command::Stop => {
                 // These four act on the run, which this type does not own. The
@@ -804,48 +884,87 @@ impl Ui {
     /// matches something: an empty list means the next `<Tab>` has nothing to
     /// complete.
     ///
+    /// Two things are marked, and marked differently because they are
+    /// different facts. **What you have typed** is bold inside each name, so
+    /// `/co` shows you where it matched and against what; **the row that
+    /// `<Tab>` and `Enter` would take** carries a mark in the margin and keeps
+    /// its summary at full weight while the others are pushed back. Neither
+    /// distinction rests on hue alone.
+    ///
     /// `cap` is how many rows the transcript can spare; an empty return means
     /// no menu, and costs the transcript nothing.
     fn menu_lines(&self, width: u16, cap: usize) -> Vec<StyledLine> {
         // Never over a credential prompt: the text there is not a command, and
-        // a menu drawn against it invites a <Tab> into a secret.
-        if self.secret.is_some() || self.setup || cap == 0 {
+        // a menu drawn against it invites a <Tab> into a secret. It *is* drawn
+        // over the setup page, which is a page and not a modal — the commands
+        // work there, so the list of them has to be reachable there.
+        if cap == 0 {
             return Vec::new();
         }
-        let candidates = Command::completions(self.composer.text());
+        let candidates = self.menu();
         if candidates.is_empty() {
             return Vec::new();
         }
+        let selected = self.selected.min(candidates.len() - 1);
 
-        // One row is spent on "+n more" when the list does not fit, so a
-        // truncated menu never pretends to be the whole list.
+        // How much of each name the user has typed. Every candidate matched
+        // the same prefix, so this is one length rather than one per row.
+        let typed = self
+            .composer
+            .text()
+            .trim_start()
+            .strip_prefix('/')
+            .map_or(0, |name| name.chars().count());
+
+        // The window scrolls with the selection, so a selected row is never
+        // one of the ones elided: a mark you cannot see marks nothing. One row
+        // goes to "+n more" when the list does not fit, so a truncated menu
+        // never pretends to be the whole list.
         let fits = candidates.len() <= cap;
         let shown = if fits { candidates.len() } else { cap.saturating_sub(1) };
+        let first = if fits || selected < shown { 0 } else { selected + 1 - shown };
+        let window = &candidates[first..first + shown];
 
-        let name_col = candidates
+        let name_col = window
             .iter()
-            .take(shown)
             .map(|c| c.name().len() + c.argument().map_or(0, |a| a.len() + 3))
             .max()
             .unwrap_or(0);
 
-        let mut lines: Vec<StyledLine> = Vec::with_capacity(cap.min(candidates.len() + 1));
-        for c in candidates.iter().take(shown) {
+        let mut lines: Vec<StyledLine> = Vec::with_capacity(shown + usize::from(!fits));
+        for (i, c) in window.iter().enumerate() {
+            let is_selected = first + i == selected;
             let mut line = StyledLine::default();
-            line.push(Span::plain("  "));
-            line.push(Span::fg(format!("/{}", c.name()), self.palette.accent));
+            if is_selected {
+                line.push(Span::fg(self.glyphs.select(), self.palette.accent).with(Attrs::BOLD));
+            } else {
+                line.push(Span::plain("  "));
+            }
+            // The slash, then the matched part of the name in bold, then the
+            // rest of it. Split on characters because the name is what was
+            // compared, and a count of bytes here would put the boundary
+            // inside one.
+            let name: Vec<char> = c.name().chars().collect();
+            let at = typed.min(name.len());
+            line.push(Span::fg("/", self.palette.accent));
+            line.push(
+                Span::fg(name[..at].iter().collect::<String>(), self.palette.accent)
+                    .with(Attrs::BOLD),
+            );
+            line.push(Span::fg(name[at..].iter().collect::<String>(), self.palette.accent));
             let mut tail = match c.argument() {
                 Some(arg) => format!(" <{arg}>"),
-                None => String::new()
+                None => String::new(),
             };
-            let typed = c.name().len() + tail.len();
-            tail.push_str(&" ".repeat(name_col.saturating_sub(typed) + 2));
+            let written = c.name().len() + tail.len();
+            tail.push_str(&" ".repeat(name_col.saturating_sub(written) + 2));
             line.push(Span::plain(tail).with(Attrs::DIM));
-            line.push(Span::plain(clip(
+            let summary = Span::plain(clip(
                 c.summary(),
                 usize::from(width).saturating_sub(line.len()),
                 self.glyphs,
-            )));
+            ));
+            line.push(if is_selected { summary } else { summary.with(Attrs::DIM) });
             lines.push(line);
         }
         if !fits {
@@ -1326,6 +1445,14 @@ mod tests {
         ui.rows().iter().map(StyledLine::text).collect()
     }
 
+    /// The last thing artm said in the transcript.
+    fn last_note(ui: &Ui) -> String {
+        match ui.chat().last() {
+            Some(Entry::Note { text }) => text.clone(),
+            other => panic!("the last entry is not a note: {other:#?}"),
+        }
+    }
+
     /// The gesture the whole program is for.
     #[test]
     fn typing_a_line_and_pressing_enter_sends_it() {
@@ -1607,21 +1734,77 @@ mod tests {
     }
 
     #[test]
-    fn tab_completes_a_command_as_far_as_it_unambiguously_goes() {
+    fn tab_takes_the_command_the_menu_has_marked() {
         let mut one = ui();
         typed(&mut one, "/wor");
         assert_eq!(one.key(Key::plain(KeyCode::Tab)), Action::Handled);
         assert_eq!(one.composer().text(), "/worktree ");
 
+        // Ambiguous no longer means "stop": the menu is on the screen with a
+        // mark against one row, and <Tab> takes that row. Stopping at the
+        // shared prefix would be a second answer to the same keypress.
         let mut second = ui();
         typed(&mut second, "/c");
         second.key(Key::plain(KeyCode::Tab));
-        assert_eq!(second.composer().text(), "/c", "ambiguous, so it stops");
-        assert!(
-            second.status().contains("cost"),
-            "and says what the choices are: {}",
-            second.status()
+        assert_eq!(second.composer().text(), "/cost ", "the marked row, taken whole");
+
+        // And the mark can be moved first, which is how you say you meant the
+        // other one.
+        let mut third = ui();
+        typed(&mut third, "/c");
+        assert_eq!(third.key(Key::plain(KeyCode::Down)), Action::Handled);
+        third.key(Key::plain(KeyCode::Tab));
+        assert_eq!(third.composer().text(), "/clear ");
+    }
+
+    /// The whole of the complaint this menu answers: typing `/he` and pressing
+    /// Enter has to run `/help`, not refuse a command nobody meant to type.
+    #[test]
+    fn enter_runs_the_command_the_menu_has_marked() {
+        let mut ui = ui();
+        let before = ui.chat().len();
+        ui.key_for("/hel");
+        assert!(ui.chat().len() > before, "an unfinished name still ran something");
+        let text = last_note(&ui);
+        assert!(text.contains("/help"), "and it was /help: {text}");
+        assert!(!text.contains("there is no"), "not a refusal: {text}");
+    }
+
+    /// An exactly typed name is never rewritten by the menu, whatever row is
+    /// marked: `Enter` runs the command the line spells.
+    #[test]
+    fn a_name_typed_in_full_runs_itself() {
+        let mut ui = ui();
+        typed(&mut ui, "/cost");
+        // `/cost` matches only itself, so the mark cannot be anywhere else;
+        // what this pins is that the line survives the menu untouched.
+        ui.key(Key::plain(KeyCode::Enter));
+        assert!(ui.composer().is_empty());
+        assert!(!last_note(&ui).contains("there is no"), "{}", last_note(&ui));
+    }
+
+    /// The arrows move the mark while the menu is open and scroll the
+    /// transcript when it is not, and `PageUp` scrolls either way: an arrow
+    /// that scrolled the transcript out from under an open menu would move two
+    /// things with one key.
+    #[test]
+    fn the_arrows_belong_to_the_menu_only_while_it_is_open() {
+        let mut plain = ui();
+        typed(&mut plain, "hello");
+        assert_eq!(plain.key(Key::plain(KeyCode::Up)), Action::Handled);
+        assert!(plain.scroll > 0, "no menu, so Up is the transcript's");
+
+        let mut menu = ui();
+        typed(&mut menu, "/");
+        menu.key(Key::plain(KeyCode::Up));
+        assert_eq!(menu.scroll, 0, "the menu is open, so Up moved the mark");
+        assert_eq!(
+            menu.menu_pick(),
+            Some(*Command::ALL.last().expect("a command")),
+            "and Up from the first row wrapped to the last"
         );
+        menu.key(Key::plain(KeyCode::PageUp));
+        assert!(menu.scroll > 0, "PageUp is still the transcript's");
     }
 
     /// `/model` reports nothing until the binary has agreed to it.
@@ -1942,6 +2125,93 @@ mod tests {
             !none.iter().any(|r| r.contains("/model")),
             "nothing matches /mozz, so nothing is offered: {none:#?}"
         );
+    }
+
+    /// What the menu marks, and how. Two facts, two marks, neither of them a
+    /// hue on its own.
+    #[test]
+    fn the_menu_marks_what_was_typed_and_what_tab_would_take() {
+        let mut ui = ui();
+        typed(&mut ui, "/c");
+        let row = |ui: &Ui, name: &str| {
+            ui.rows()
+                .into_iter()
+                .find(|r| r.text().contains(name))
+                .unwrap_or_else(|| panic!("no row for {name}"))
+        };
+
+        // The mark against the row <Tab> would take, in the margin every other
+        // row leaves blank.
+        assert!(
+            row(&ui, "/cost").text().starts_with(Glyphs::default().select()),
+            "the marked row carries the mark: {:?}",
+            row(&ui, "/cost").text()
+        );
+        assert!(
+            row(&ui, "/clear").text().starts_with("  "),
+            "and the others do not: {:?}",
+            row(&ui, "/clear").text()
+        );
+
+        // The typed letter is brought forward inside each name, and the rest
+        // of the name is not.
+        let bold: String = row(&ui, "/clear")
+            .spans()
+            .iter()
+            .filter(|s| s.attrs.contains(Attrs::BOLD))
+            .map(|s| s.text.as_str())
+            .collect();
+        assert_eq!(bold, "c", "only what was typed is bold");
+
+        // The mark follows the selection, which is what makes it worth
+        // drawing.
+        ui.key(Key::plain(KeyCode::Down));
+        assert!(
+            row(&ui, "/clear").text().starts_with(Glyphs::default().select()),
+            "the mark moved: {:?}",
+            row(&ui, "/clear").text()
+        );
+    }
+
+    /// The failure this whole pass started from: with no credential the vendor
+    /// list covers the transcript, so a command that answered into the
+    /// transcript answered onto a screen nobody could see — and a command you
+    /// cannot see the answer to is a command that does not work.
+    #[test]
+    fn a_command_answers_where_it_can_be_read_even_under_the_vendor_list() {
+        for command in [Command::Help, Command::Cost, Command::Worktree, Command::Sandbox] {
+            let mut ui = Ui::new(SIZE, caps());
+            assert!(ui.in_setup(), "the vendor list opens by itself with no key");
+            ui.key_for(&format!("/{}", command.name()));
+            assert!(!ui.in_setup(), "/{} left the page up", command.name());
+            let drawn = texts(&ui).join("\n");
+            let answer = last_note(&ui);
+            let line = answer.lines().next().expect("a first line");
+            assert!(
+                drawn.contains(line.trim()),
+                "/{} answered off-screen: {answer:?} is not in {drawn}",
+                command.name()
+            );
+        }
+
+        // And `/vendor` is the one that puts the page back.
+        let mut ui = Ui::new(SIZE, caps());
+        ui.key_for("/help");
+        ui.key_for("/vendor");
+        assert!(ui.in_setup(), "/vendor is how the list comes back");
+    }
+
+    /// The menu is drawn over the setup page, because the page is a page and
+    /// not a modal: the commands work there, so the list of them is reachable
+    /// there.
+    #[test]
+    fn the_menu_is_drawn_over_the_setup_page() {
+        let mut ui = Ui::new(SIZE, caps());
+        assert!(ui.in_setup());
+        typed(&mut ui, "/");
+        let drawn = texts(&ui).join("\n");
+        assert!(drawn.contains("/model"), "the menu is missing: {drawn}");
+        assert!(drawn.contains("Anthropic"), "and the page is still under it: {drawn}");
     }
 
     #[test]

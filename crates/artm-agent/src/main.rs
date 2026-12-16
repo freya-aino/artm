@@ -641,6 +641,81 @@ struct Agent {
     updates: mpsc::UnboundedReceiver<Update>,
 }
 
+/// How often the worktree is asked what has changed in it.
+///
+/// Fifteen seconds, the figure `artmd::changes` argues for and for its
+/// reasons: a `git status` is a tree walk against an index artm did not write,
+/// and it is the expensive half of the sample. Short enough that a file an
+/// agent has just written appears within one glance, long enough that two
+/// subprocesses a quarter-minute is not a cost anybody can measure. A command
+/// finishing nudges it, so the common case does not wait for the clock at all.
+const CHANGES_POLL: Duration = Duration::from_secs(15);
+
+/// How many samples in a row may fail before the watcher gives up.
+///
+/// A directory that is not a repository fails every time and would otherwise
+/// fork two processes a quarter-minute forever; an index that was locked while
+/// git was mid-write fails once. Three tells them apart without needing to
+/// know which it was.
+const CHANGES_GIVE_UP: u8 = 3;
+
+/// Watch one worktree and report what is uncommitted in it.
+///
+/// Returns what the chat loop reads and the handle it nudges. The sampling is
+/// a task of its own, rather than a branch of the chat's `select!`, for the
+/// reason the turn loop is a task of its own: `git status` **blocks**, the
+/// drawing path must not, and a `spawn_blocking` whose result is awaited in
+/// the middle of the loop would hold a keystroke for as long as the walk takes.
+///
+/// Nothing here is drawn and nothing is parsed from it: it is a sample, and a
+/// sample that fails is simply not sent, which leaves the pane saying what it
+/// said before rather than claiming the tree went clean.
+fn watch_changes(
+    path: std::path::PathBuf,
+) -> (mpsc::UnboundedReceiver<Update>, mpsc::UnboundedSender<()>) {
+    let (tx, rx) = mpsc::unbounded_channel();
+    let (nudge, mut nudged) = mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        let mut failures = 0u8;
+        loop {
+            let here = path.clone();
+            let sampled = tokio::task::spawn_blocking(move || {
+                artm_worktree::worktree::GitCli::new().file_changes(&here)
+            })
+            .await;
+            match sampled {
+                Ok(Ok(files)) => {
+                    failures = 0;
+                    // A closed channel means the chat is over, which is the
+                    // one condition this task ends on by itself.
+                    if tx.send(Update::Changes(files)).is_err() {
+                        return;
+                    }
+                }
+                Ok(Err(_)) | Err(_) => {
+                    failures += 1;
+                    if failures >= CHANGES_GIVE_UP {
+                        return;
+                    }
+                }
+            }
+            // Whichever comes first: the clock, or a command that just
+            // finished. A nudge that arrives *during* a sample is lost, and
+            // that is the right loss -- it would have asked the same question
+            // the sample in flight is already answering.
+            tokio::select! {
+                () = tokio::time::sleep(CHANGES_POLL) => {}
+                n = nudged.recv() => {
+                    if n.is_none() {
+                        return;
+                    }
+                }
+            }
+        }
+    });
+    (rx, nudge)
+}
+
 /// The chat, until the user leaves or the agent stops.
 #[allow(clippy::too_many_arguments)]
 async fn chat<B: artm_term::RenderBackend>(
@@ -715,6 +790,10 @@ async fn chat<B: artm_term::RenderBackend>(
         ui.note("type what this agent is for");
     }
 
+    // The pane's file list, sampled outside this loop. Started before the
+    // first draw so the pane is populated by the time anybody looks at it.
+    let (mut changes, nudge) = watch_changes(ui.facts().workspace.path.clone());
+
     let mut buf = [0u8; 4096];
     let mut ticker = tokio::time::interval(TICK);
     loop {
@@ -739,10 +818,19 @@ async fn chat<B: artm_term::RenderBackend>(
                 if let Update::State(state) = &update {
                     last = *state;
                 }
+                // A command that has just finished is the moment the worktree
+                // is most likely to have changed, and the moment a person is
+                // most likely to be looking.
+                if matches!(update, Update::Running(None)) {
+                    let _ = nudge.send(());
+                }
                 ui.apply(update);
                 if ended {
                     agent = None;
                 }
+            }
+            Some(update) = changes.recv() => {
+                ui.apply(update);
             }
             _ = ticker.tick() => {
                 if readable(tty)? {

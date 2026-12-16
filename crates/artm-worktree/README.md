@@ -33,10 +33,10 @@ rails and ADR-0006 and ADR-0009 are in [SPEC.md](SPEC.md).
 |---|---|---|
 | `template` | `${var}` expansion with filters, `Vars`, `expand` | 14 |
 | `worktree` | `check_removable`, `Refusal`, `RemovalContext`, `Origin`, `Status`, `Changes`, `Worktree`, `Reconciliation` | 13 |
-| `worktree` (git) | `GitBackend`, `GitCli`, `parse_worktree_list`, `parse_status_v2`, `parse_git_version` | 17 |
+| `worktree` (git) | `GitBackend`, `GitCli`, `parse_worktree_list`, `parse_status_v2`, `parse_status_files`, `parse_numstat`, `parse_git_version` | 19 |
 | `tests/git_cli.rs` | `GitCli` against real scratch repositories | 7 |
 
-**62 tests, all passing.** The split of `worktree`'s 30 between the rails and the
+**64 tests, all passing.** The split of `worktree`'s 32 between the rails and the
 git layer is by subject rather than by file; they live in one module.
 
 Dependencies: `artm-core`, `serde`, `tracing`, and the `git` binary at run time.

@@ -144,6 +144,57 @@ impl Changes {
     }
 }
 
+/// How one file in a worktree differs from the last commit.
+///
+/// The per-file companion to [`Changes`], which is a magnitude and nothing
+/// more. A sidebar that can say *which* files an agent has touched answers the
+/// question a count only raises, and it answers it without showing a diff:
+/// three columns, no hunks, no content. Nothing here is parsed by anything --
+/// it is drawn.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileChange {
+    /// The path as git prints it, relative to the worktree root. Still quoted
+    /// when git quoted it: de-quoting is a display decision and this is the
+    /// parser.
+    pub path: String,
+    pub kind: FileKind,
+    /// Lines added and removed against `HEAD`. `None` where git has no line
+    /// count to give: a binary file, or an untracked one, which no diff
+    /// covers.
+    pub lines: Option<(u32, u32)>,
+}
+
+/// What happened to a file, in the one column a narrow pane has room for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FileKind {
+    /// Tracked and changed, staged or not. The common case, and the one the
+    /// line counts are for.
+    Modified,
+    Added,
+    Deleted,
+    Renamed,
+    /// Not in the index at all. An agent's newest file, and the most
+    /// interesting thing in the list.
+    Untracked,
+    /// A merge artm is sitting in the middle of.
+    Conflicted,
+}
+
+impl FileKind {
+    /// The one-column marker, in git's own vocabulary so it needs no key.
+    #[must_use]
+    pub const fn marker(self) -> char {
+        match self {
+            Self::Modified => 'M',
+            Self::Added => 'A',
+            Self::Deleted => 'D',
+            Self::Renamed => 'R',
+            Self::Untracked => '?',
+            Self::Conflicted => 'U',
+        }
+    }
+}
+
 /// A git worktree artm knows about.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Worktree {
@@ -580,6 +631,116 @@ pub fn parse_status_v2(out: &str, sampled_ms: u64) -> Status {
     s
 }
 
+/// Parse `git status --porcelain=v2` into one entry per path.
+///
+/// The format is positional and the path is last, so each kind of line is split
+/// a fixed number of times and whatever is left over is the path. That is the
+/// only way to read it without `-z`: a path may contain spaces, and splitting
+/// on every space would truncate exactly the filenames a user most needs to
+/// see.
+///
+/// Renames carry two paths separated by a tab, the new one first. The new one
+/// is what is shown, because it is where the file is now.
+#[must_use]
+pub fn parse_status_files(out: &str) -> Vec<FileChange> {
+    let mut files = Vec::new();
+    for line in out.lines() {
+        // How many fields precede the path, and the kind the line *is* where
+        // its own first field says so rather than its `XY` pair.
+        let (fields, fixed) = match line.split(' ').next() {
+            // `1 XY sub mH mI mW hH hI <path>`
+            Some("1") => (8, None),
+            // `2 XY sub mH mI mW hH hI X<score> <path>\t<orig>`
+            Some("2") => (9, Some(FileKind::Renamed)),
+            // `u XY sub m1 m2 m3 mW h1 h2 h3 <path>`
+            Some("u") => (10, Some(FileKind::Conflicted)),
+            // `? <path>`
+            Some("?") => (1, Some(FileKind::Untracked)),
+            _ => continue,
+        };
+        let xy = line.split(' ').nth(1).unwrap_or("..").to_owned();
+        let Some(path) = line.splitn(fields + 1, ' ').nth(fields) else { continue };
+        // A rename's second path is where the file came from, which is not
+        // what the row is about.
+        let path = path.split('\t').next().unwrap_or(path);
+        if path.is_empty() {
+            continue;
+        }
+        files.push(FileChange {
+            path: path.to_owned(),
+            kind: fixed.unwrap_or_else(|| kind_of(&xy)),
+            lines: None,
+        });
+    }
+    files
+}
+
+/// What an ordinary entry's `XY` pair says happened.
+///
+/// `X` is the index and `Y` the working tree; the working tree wins when both
+/// have something to say, because it is the more recent of the two and the one
+/// a person watching an agent work is looking at.
+fn kind_of(xy: &str) -> FileKind {
+    let mut c = xy.chars();
+    let x = c.next().unwrap_or('.');
+    let y = c.next().unwrap_or('.');
+    match if y == '.' { x } else { y } {
+        'A' => FileKind::Added,
+        'D' => FileKind::Deleted,
+        'R' | 'C' => FileKind::Renamed,
+        _ => FileKind::Modified,
+    }
+}
+
+/// Parse `git diff --numstat`, pairing each path with its added and removed
+/// line counts.
+///
+/// A binary file is `-\t-\t<path>` and yields `None`, which is why the counts
+/// are an `Option` rather than a zero: *nothing changed* and *not countable*
+/// are different facts, and a pane that drew `+0 -0` against a replaced image
+/// would be lying about a file that certainly changed.
+#[must_use]
+pub fn parse_numstat(out: &str) -> Vec<(String, Option<(u32, u32)>)> {
+    let mut rows = Vec::new();
+    for line in out.lines() {
+        let mut f = line.splitn(3, '\t');
+        let (Some(added), Some(removed), Some(path)) = (f.next(), f.next(), f.next()) else {
+            continue;
+        };
+        let lines = match (added.parse::<u32>(), removed.parse::<u32>()) {
+            (Ok(a), Ok(r)) => Some((a, r)),
+            _ => None,
+        };
+        rows.push((numstat_path(path), lines));
+    }
+    rows
+}
+
+/// Where a `--numstat` row's file is *now*.
+///
+/// A rename is printed in one of two shapes, and both have to be read because
+/// git picks between them by how much of the path changed:
+///
+/// - `old.rs => new.rs`, when the whole path differs.
+/// - `{old => new}/rest.rs`, when only part of it does -- the braces delimit
+///   the part that moved, and the rest is shared.
+///
+/// Anything with no arrow in it is already the answer. Reading these wrongly
+/// would not crash: it would silently fail to match the status entry for the
+/// same file, and the file would be listed with no line counts, which looks
+/// exactly like a binary.
+fn numstat_path(raw: &str) -> String {
+    if let Some(open) = raw.find('{')
+        && let Some(offset) = raw[open..].find('}')
+    {
+        let close = open + offset;
+        let inner = &raw[open + 1..close];
+        let new = inner.rsplit(" => ").next().unwrap_or(inner);
+        return format!("{}{new}{}", &raw[..open], &raw[close + 1..]);
+    }
+    raw.rsplit(" => ").next().unwrap_or(raw).to_owned()
+}
+
 /// The real backend: `git` as a subprocess, per ADR-0006.
 ///
 /// Shelling out rather than linking a git library is a deliberate choice. It
@@ -661,6 +822,42 @@ impl GitCli {
             Err(Error::Subprocess { ref stderr, .. }) if stderr.is_empty() => Ok(false),
             Err(e) => Err(e),
         }
+    }
+
+    /// Every uncommitted file in `worktree`, with its line counts where git has
+    /// them.
+    ///
+    /// Two subprocesses, the same pair [`GitBackend::changes`] costs and for
+    /// the same reason: a status walks the tree and a diff counts the lines,
+    /// and neither can answer the other's half. `--untracked-files=normal`
+    /// again, so an unignored `target/` is one row rather than two hundred
+    /// thousand.
+    ///
+    /// Deliberately not on [`GitBackend`]. This is a display sample rather
+    /// than a fact the rails act on, and putting it on the trait would oblige
+    /// every fake in the workspace to implement a list nothing but a pane
+    /// reads.
+    ///
+    /// # Errors
+    ///
+    /// When the status cannot be read. A missing *diff* is not an error: the
+    /// files are still worth listing without their line counts, and a
+    /// repository with no commit yet has no `HEAD` to diff against.
+    pub fn file_changes(&self, worktree: &Path) -> Result<Vec<FileChange>> {
+        let out =
+            self.run(Some(worktree), &["status", "--porcelain=v2", "--untracked-files=normal"])?;
+        let mut files = parse_status_files(&out);
+
+        // Staged and unstaged together, which is what "uncommitted" means
+        // everywhere else in this module.
+        if let Ok(numstat) = self.run(Some(worktree), &["diff", "--numstat", "HEAD"]) {
+            for (path, lines) in parse_numstat(&numstat) {
+                if let Some(f) = files.iter_mut().find(|f| f.path == path) {
+                    f.lines = lines;
+                }
+            }
+        }
+        Ok(files)
     }
 }
 
@@ -1171,6 +1368,61 @@ some-future-key value
     #[test]
     fn worktree_list_of_nothing_is_empty_not_an_error() {
         assert!(parse_worktree_list("").is_empty());
+    }
+
+    /// The per-file list, against output of each shape git emits. Pinned the
+    /// same way the counting parser above is pinned, and for the same reason:
+    /// the format is an interface artm does not control.
+    #[test]
+    fn status_v2_lists_each_file_with_what_happened_to_it() {
+        let out = "\
+1 .M N... 100644 100644 100644 aaa bbb src/screen.rs
+1 A. N... 000000 100644 100644 000 ccc src/new file.rs
+1 .D N... 100644 100644 000000 ddd ddd gone.txt
+2 R. N... 100644 100644 100644 eee eee R100 after.rs\tbefore.rs
+u UU N... 100644 100644 100644 100644 fff ggg hhh clash.rs
+? untracked.md
+# branch.head main
+";
+        let files = parse_status_files(out);
+        let seen: Vec<(&str, FileKind)> =
+            files.iter().map(|f| (f.path.as_str(), f.kind)).collect();
+        assert_eq!(
+            seen,
+            vec![
+                ("src/screen.rs", FileKind::Modified),
+                // A space in a path survives, which is the whole reason this
+                // parser splits a fixed number of times.
+                ("src/new file.rs", FileKind::Added),
+                ("gone.txt", FileKind::Deleted),
+                // The name it has now, not the one it had.
+                ("after.rs", FileKind::Renamed),
+                ("clash.rs", FileKind::Conflicted),
+                ("untracked.md", FileKind::Untracked),
+            ],
+            "{files:#?}"
+        );
+        assert!(files.iter().all(|f| f.lines.is_none()), "a status carries no line counts");
+    }
+
+    #[test]
+    fn numstat_pairs_paths_with_their_line_counts() {
+        let out = "\
+227\t12\tcrates/artm-agent/src/screen.rs
+-\t-\tlogo.png
+3\t0\t{src => lib}/moved.rs
+9\t9\told.rs => new.rs
+";
+        assert_eq!(
+            parse_numstat(out),
+            vec![
+                ("crates/artm-agent/src/screen.rs".to_owned(), Some((227, 12))),
+                // A binary file is not zero lines changed; it is no answer.
+                ("logo.png".to_owned(), None),
+                ("lib/moved.rs".to_owned(), Some((3, 0))),
+                ("new.rs".to_owned(), Some((9, 9))),
+            ]
+        );
     }
 
     #[test]

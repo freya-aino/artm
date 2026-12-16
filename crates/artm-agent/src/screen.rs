@@ -50,6 +50,7 @@ use crate::chat::{Chat, Entry};
 use crate::command::{Command, Parsed};
 use crate::composer::Composer;
 use crate::driver::{Control, Update};
+use crate::pane::{self, Pane};
 use crate::facts::{Credential, Facts};
 use crate::theme::{Glyphs, Palette};
 
@@ -129,6 +130,8 @@ pub struct Ui {
     /// changes is that the line is drawn as dots and, on submit, leaves as an
     /// [`Action::Credential`] instead of becoming an entry.
     secret: Option<bool>,
+    /// The standing facts drawn down the right-hand side. See [`crate::pane`].
+    pane: Pane,
     compositor: Compositor,
     size: Size,
     dirty: bool,
@@ -160,6 +163,7 @@ impl Ui {
             glyphs: Glyphs::new(caps.unicode),
             setup,
             secret: None,
+            pane: Pane::new(),
             compositor: Compositor::new(size, caps),
             size,
             dirty: true,
@@ -269,7 +273,13 @@ impl Ui {
             Update::Failed(reason) => {
                 self.push(Entry::Note { text: format!("artm stopped: {reason}") });
             }
-            Update::Ended => self.note("the agent has stopped - ^D to leave"),
+            Update::Running(command) => self.pane.set_running(command),
+            Update::Changes(changes) => self.pane.set_changes(changes),
+            Update::Ended => {
+                // Whatever it was running, it is not running it now.
+                self.pane.set_running(None);
+                self.note("the agent has stopped - ^D to leave");
+            }
         }
     }
 
@@ -666,12 +676,23 @@ impl Ui {
         let menu = self.menu_lines(width, room.saturating_sub(MIN_TRANSCRIPT_ROWS));
         let room = room.saturating_sub(menu.len());
 
-        let body =
-            if self.setup {
-                self.setup_lines(width)
-            } else {
-                self.chat.lines(width, self.palette, self.glyphs)
-            };
+        // The pane takes a fixed column off the right of the transcript, and
+        // of nothing else: the header and the status row are about the whole
+        // agent, the composer is the full width of what you can type, and a
+        // divider through any of them would be dividing one thing from itself.
+        let pane_width = self.pane_width();
+        let body_width = width.saturating_sub(pane_width);
+
+        let body = if self.setup {
+            self.setup_lines(body_width)
+        } else {
+            self.chat.lines(body_width, self.palette, self.glyphs)
+        };
+
+        // The transcript region, assembled before anything is pushed, because
+        // the pane is merged into it row by row and that needs the rows in
+        // hand.
+        let mut middle: Vec<StyledLine> = Vec::with_capacity(room);
 
         // A transcript is anchored to the **bottom**, because the newest entry
         // is the one you want; a page is anchored to the **top**, because it
@@ -687,20 +708,33 @@ impl Ui {
             // The transcript is short: pad above it, so entries grow down from
             // the composer rather than floating in the middle.
             for _ in 0..room.saturating_sub(end.saturating_sub(start)) {
-                rows.push(StyledLine::default());
+                middle.push(StyledLine::default());
             }
             &body[start.min(body.len())..end.min(body.len())]
         };
         for line in shown {
-            rows.push(line.clone());
+            middle.push(line.clone());
         }
-        // Whatever the anchoring, the body occupies exactly `room` rows, so the
-        // composer and the status row stay welded to the bottom of the
+        // Whatever the anchoring, the transcript occupies exactly `room` rows,
+        // so the composer and the status row stay welded to the bottom of the
         // terminal. A top-anchored page that was shorter than the room it had
         // left the composer floating in the middle of the screen with blank
         // rows under it, which is the one thing a composer must never do.
-        while rows.len() < used.saturating_sub(2).saturating_sub(usize::from(rules)) + room {
-            rows.push(StyledLine::default());
+        while middle.len() < room {
+            middle.push(StyledLine::default());
+        }
+        middle.truncate(room);
+
+        let pane = if pane_width > 0 {
+            self.pane.lines(pane_width, middle.len(), self.palette, self.glyphs)
+        } else {
+            Vec::new()
+        };
+        for (i, line) in middle.into_iter().enumerate() {
+            rows.push(match pane.get(i) {
+                Some(right) => beside(line, body_width, right),
+                None => line,
+            });
         }
 
         if rules {
@@ -821,6 +855,17 @@ impl Ui {
             lines.push(line);
         }
         lines
+    }
+
+    /// How wide the right pane is, or zero when this terminal has no room for
+    /// one.
+    ///
+    /// The pane is the first thing to go, before any of the chrome
+    /// [`Self::chrome`] yields: a narrow terminal needs its columns for the
+    /// transcript, and a file list is the one part of this interface whose
+    /// absence costs a reader nothing they cannot get another way.
+    const fn pane_width(&self) -> u16 {
+        if self.size.cols >= pane::MIN_COLS { pane::WIDTH } else { 0 }
     }
 
     /// The composer's lead-in, which is also where the cursor starts.
@@ -1135,6 +1180,30 @@ impl Ui {
     fn page(&self) -> usize {
         usize::from(self.size.rows).saturating_sub(3).max(1)
     }
+}
+
+/// Put a pane row to the right of a transcript row.
+///
+/// The transcript row is padded out to `at` rather than the pane row being
+/// placed at a column, because a `StyledLine` is a sequence of spans and not a
+/// grid: the padding *is* the positioning, and a row that was already wider
+/// than `at` would otherwise have its text run under the divider. It cannot
+/// be, because everything on the left was wrapped to `at` -- and if that ever
+/// stops being true, this clips rather than overflowing the terminal.
+fn beside(line: StyledLine, at: u16, right: &StyledLine) -> StyledLine {
+    let at = usize::from(at);
+    let mut out = StyledLine::default();
+    for span in line.spans() {
+        out.push(span.clone());
+    }
+    if out.len() > at {
+        return out;
+    }
+    out.push(Span::plain(" ".repeat(at - out.len())));
+    for span in right.spans() {
+        out.push(span.clone());
+    }
+    out
 }
 
 /// A full-width horizontal rule, pushed back.
@@ -1843,41 +1912,6 @@ mod tests {
         }
     }
 
-    /// `^W` is a shell's spelling and Ctrl+Backspace is everything else's; both
-    /// rub out the word behind the cursor.
-    #[test]
-    fn ctrl_backspace_deletes_the_word_behind_the_cursor() {
-        for key in [
-            Key::ctrl('w'),
-            Key::new(KeyCode::Backspace, Mods::CTRL),
-            Key::new(KeyCode::Backspace, Mods::ALT),
-        ] {
-            let mut ui = ui();
-            typed(&mut ui, "fix the build");
-            assert_eq!(ui.key(key), Action::Handled, "{key:?}");
-            assert_eq!(ui.composer().text(), "fix the ", "{key:?}");
-            assert_eq!(ui.key(key), Action::Handled, "{key:?}");
-            assert_eq!(ui.composer().text(), "fix ", "{key:?}");
-        }
-    }
-
-    #[test]
-    fn ctrl_backspace_on_an_empty_line_does_nothing() {
-        let mut ui = ui();
-        assert_eq!(ui.key(Key::new(KeyCode::Backspace, Mods::CTRL)), Action::Ignored);
-        assert!(ui.composer().is_empty());
-    }
-
-    /// Plain Backspace is still one character, which is the binding that a
-    /// too-eager Ctrl+Backspace would have eaten.
-    #[test]
-    fn plain_backspace_is_still_one_character() {
-        let mut ui = ui();
-        typed(&mut ui, "fix the build");
-        assert_eq!(ui.key(Key::plain(KeyCode::Backspace)), Action::Handled);
-        assert_eq!(ui.composer().text(), "fix the buil");
-    }
-
     /// A slash is a question, and the answer is on the screen before `<Tab>`
     /// is pressed.
     #[test]
@@ -1918,6 +1952,125 @@ mod tests {
         typed(&mut ui, "/");
         let drawn = texts(&ui).join("\n");
         assert!(!drawn.contains("/model"), "a <Tab> into a secret: {drawn}");
+    }
+
+    /// `^W` is a shell's spelling and Ctrl+Backspace is everything else's; both
+    /// rub out the word behind the cursor.
+    #[test]
+    fn ctrl_backspace_deletes_the_word_behind_the_cursor() {
+        for key in [
+            Key::ctrl('w'),
+            Key::new(KeyCode::Backspace, Mods::CTRL),
+            Key::new(KeyCode::Backspace, Mods::ALT),
+        ] {
+            let mut ui = ui();
+            typed(&mut ui, "fix the build");
+            assert_eq!(ui.key(key), Action::Handled, "{key:?}");
+            assert_eq!(ui.composer().text(), "fix the ", "{key:?}");
+            assert_eq!(ui.key(key), Action::Handled, "{key:?}");
+            assert_eq!(ui.composer().text(), "fix ", "{key:?}");
+        }
+    }
+
+    #[test]
+    fn ctrl_backspace_on_an_empty_line_does_nothing() {
+        let mut ui = ui();
+        assert_eq!(ui.key(Key::new(KeyCode::Backspace, Mods::CTRL)), Action::Ignored);
+        assert!(ui.composer().is_empty());
+    }
+
+    /// Plain Backspace is still one character, which is the binding that a
+    /// too-eager Ctrl+Backspace would have eaten.
+    #[test]
+    fn plain_backspace_is_still_one_character() {
+        let mut ui = ui();
+        typed(&mut ui, "fix the build");
+        assert_eq!(ui.key(Key::plain(KeyCode::Backspace)), Action::Handled);
+        assert_eq!(ui.composer().text(), "fix the buil");
+    }
+
+    /// The pane is beside the transcript, not over it, and the transcript is
+    /// wrapped to what is left rather than being clipped by it.
+    #[test]
+    fn the_pane_stands_beside_the_transcript() {
+        let mut ui = ui();
+        ui.apply(Update::Changes(vec![artm_worktree::worktree::FileChange {
+            path: "crates/artm-agent/src/screen.rs".to_owned(),
+            kind: artm_worktree::worktree::FileKind::Modified,
+            lines: Some((227, 12)),
+        }]));
+        ui.push(Entry::Said { text: "x".repeat(200) });
+
+        let drawn = texts(&ui);
+        let joined = drawn.join("\n");
+        assert!(joined.contains("changes"), "{joined}");
+        assert!(joined.contains("+227 -12"), "{joined}");
+        assert!(joined.contains("last command"), "{joined}");
+
+        // Nothing the transcript wrote reaches the divider column: the pane is
+        // a column of the screen rather than an overlay on one.
+        let divider = usize::from(SIZE.cols - crate::pane::WIDTH);
+        for (i, text) in drawn.iter().enumerate() {
+            if text.contains("xxxx") {
+                // Counted in characters: the marker column is a multi-byte
+                // glyph, so a byte index is a column index one to the left.
+                let end = text
+                    .chars()
+                    .enumerate()
+                    .filter(|(_, c)| *c == 'x')
+                    .map(|(n, _)| n)
+                    .last()
+                    .expect("the prose");
+                assert!(end < divider, "row {i} runs to {end}, past the divider: {text:?}");
+            }
+        }
+    }
+
+    /// A terminal too narrow for both gives its columns to the transcript.
+    #[test]
+    fn a_narrow_terminal_has_no_pane() {
+        let narrow = Size::new(crate::pane::MIN_COLS - 1, 24);
+        let mut ui = Ui::with_facts(narrow, caps(), ready_facts());
+        ui.apply(Update::Changes(Vec::new()));
+        let drawn = texts(&ui).join("\n");
+        assert!(
+            !drawn.contains("nothing uncommitted"),
+            "no pane at {} columns: {drawn}",
+            narrow.cols
+        );
+
+        let wide = Size::new(crate::pane::MIN_COLS, 24);
+        let mut ui = Ui::with_facts(wide, caps(), ready_facts());
+        ui.apply(Update::Changes(Vec::new()));
+        assert!(
+            texts(&ui).join("\n").contains("nothing uncommitted"),
+            "and a pane at {}",
+            wide.cols
+        );
+    }
+
+    /// The pane names the command while it runs, which is the one fact the
+    /// transcript cannot carry: an entry is written once a command is over.
+    #[test]
+    fn the_pane_says_what_the_agent_is_running_now() {
+        let mut ui = ui();
+        ui.apply(Update::Running(Some("cargo build --workspace".to_owned())));
+        let busy = texts(&ui).join("\n");
+        assert!(busy.contains("running"), "{busy}");
+        assert!(busy.contains("cargo build --workspace"), "{busy}");
+
+        ui.apply(Update::Running(None));
+        let idle = texts(&ui).join("\n");
+        assert!(!idle.contains("running"), "{idle}");
+        assert!(idle.contains("cargo build --workspace"), "it stays up as the last one: {idle}");
+
+        // And an agent that stops while a command is in flight does not leave
+        // the pane claiming it is still running.
+        ui.apply(Update::Running(Some("sleep 600".to_owned())));
+        ui.apply(Update::Ended);
+        let stopped = texts(&ui).join("\n");
+        assert!(!stopped.contains("running"), "{stopped}");
+        assert!(stopped.contains("sleep 600"), "{stopped}");
     }
 
     #[test]

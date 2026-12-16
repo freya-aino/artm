@@ -429,7 +429,7 @@ fn sanitize(text: &str) -> String {
 /// unbreakable word a transcript is full of. Width is counted in characters,
 /// not display columns: artm-grid owns the double-width question, and
 /// over-wrapping is the safe direction.
-fn wrap(text: &str, width: usize) -> Vec<String> {
+pub(crate) fn wrap(text: &str, width: usize) -> Vec<String> {
     if text.is_empty() {
         return vec![String::new()];
     }

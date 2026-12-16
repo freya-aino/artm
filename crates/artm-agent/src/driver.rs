@@ -69,6 +69,19 @@ pub enum Update {
     /// an [`Entry`] — but a credential that cannot be read, a malformed
     /// conversation, a shell that is gone.
     Failed(String),
+    /// The command in the shell this instant, or `None` between commands.
+    ///
+    /// Sent by [`Watched`], which sits between the loop and the shell and so
+    /// knows the one thing the transcript cannot say until afterwards: what is
+    /// running *now*. An `Entry::Ran` is written when a command has already
+    /// finished, so a transcript can say what an agent did and never what it
+    /// is doing. The transcript is a record; this is a light.
+    Running(Option<String>),
+    /// Every uncommitted file in the worktree, as a sample taken outside this
+    /// loop. Carried here so one channel describes the whole agent rather than
+    /// two, and so the interface stays a thing that is told rather than a thing
+    /// that asks.
+    Changes(Vec<artm_worktree::worktree::FileChange>),
     /// The loop is over and nothing further will arrive.
     Ended,
 }
@@ -80,6 +93,65 @@ pub enum Update {
 /// that ignored it would spend a user's money on artm's mistake.
 pub const MAX_STEPS: u32 = 10_000;
 
+/// A shell that says when it is running something.
+///
+/// The loop learns what a turn did when the turn is over, which is too late
+/// for anything that shows a person what is happening *while* it happens: a
+/// command that takes two minutes is two minutes of an interface that knows
+/// only "working". The one place that knows better is the call into the shell,
+/// so this wraps it -- one `Using` before, one after, and the command itself
+/// unchanged.
+///
+/// A decorator rather than a signal inside `artm-run` because the fact is
+/// about **this interface**, not about a run: `artmd` herds runs and has no
+/// pane to light up, and a channel pushed down into the turn machinery would
+/// have to be threaded through every caller and faked in every test.
+///
+/// `dispatch` is called for a command and for nothing else -- a question and a
+/// finish never reach a shell -- so what this reports is the bash tool,
+/// exactly, and it never reports one the agent is not in. The command text is
+/// the one artm dispatched, the same string the transcript will carry when the
+/// turn is over, so the pane and the transcript cannot disagree about what ran.
+#[derive(Debug)]
+struct Watched<S> {
+    inner: S,
+    updates: mpsc::UnboundedSender<Update>,
+}
+
+impl<S: ShellSide> ShellSide for Watched<S> {
+    fn is_ready(&self) -> bool {
+        self.inner.is_ready()
+    }
+
+    fn dispatch<'a>(
+        &'a mut self,
+        req: &'a artm_shell::TurnRequest,
+        deadline: Option<std::time::Duration>,
+        ceiling: artm_shell::InterruptLevel,
+    ) -> artm_run::DispatchFuture<'a> {
+        let updates = self.updates.clone();
+        if let artm_shell::TurnIntent::Command { command, .. } = &req.intent {
+            let _ = updates.send(Update::Running(Some(command.clone())));
+        }
+        let fut = self.inner.dispatch(req, deadline, ceiling);
+        Box::pin(async move {
+            let outcome = fut.await;
+            // Sent whatever the command did, including when it failed: a light
+            // that only goes out on success is a light that stays on.
+            let _ = updates.send(Update::Running(None));
+            outcome
+        })
+    }
+
+    fn interrupt(&mut self, ceiling: artm_shell::InterruptLevel) -> artm_core::Result<()> {
+        self.inner.interrupt(ceiling)
+    }
+
+    fn note(&mut self) -> String {
+        self.inner.note()
+    }
+}
+
 /// Drive one agent until it is told to stop or runs out of turns.
 ///
 /// Returns when the control channel closes, a `Stop` arrives, or artm itself is
@@ -88,12 +160,13 @@ pub const MAX_STEPS: u32 = 10_000;
 pub async fn drive<P: Provider, S: ShellSide>(
     mut run: Run,
     mut provider: P,
-    mut shell: S,
+    shell: S,
     shape: Shape,
     reporter: &Reporter,
     mut control: mpsc::UnboundedReceiver<Control>,
     updates: &mpsc::UnboundedSender<Update>,
 ) {
+    let mut shell = Watched { inner: shell, updates: updates.clone() };
     let mut announced: Option<TaskState> = None;
     // Whether the person has been told the transcript stopped being written.
     let mut fault_told = false;
@@ -656,6 +729,53 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    /// The running command is announced before it runs and withdrawn after it
+    /// ends, around each command and not once around the run.
+    ///
+    /// This is the fact the transcript cannot carry: an `Entry::Ran` is
+    /// written when the command has already finished, so a pane fed only
+    /// entries could never say what is running.
+    #[test]
+    fn a_running_command_is_announced_before_it_runs_and_after_it_ends() {
+        let updates = transcript(
+            vec![
+                says_and_runs("Running the tests.", "cargo test"),
+                says_and_runs("Committing.", "git commit -am fix"),
+                finishes("committed on artm/fix-1"),
+            ],
+            vec![],
+            vec![],
+        );
+
+        // Interleaving, not just presence: each `Ran` is preceded by the
+        // command being announced and followed by it being withdrawn.
+        let shape: Vec<String> = updates
+            .iter()
+            .filter_map(|u| match u {
+                Update::Running(Some(command)) => Some(command.clone()),
+                Update::Running(None) => Some("--".to_owned()),
+                Update::Entry(Entry::Ran { .. }) => Some("ran".to_owned()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            shape,
+            vec!["cargo test", "--", "ran", "git commit -am fix", "--", "ran"],
+            "the pane is told the command itself, not that something is running: {updates:#?}"
+        );
+    }
+
+    /// A turn that asked or finished never claims the shell: there is no
+    /// command, so there is nothing to announce.
+    #[test]
+    fn a_question_announces_no_command() {
+        let updates = transcript(vec![asks("Which branch?")], vec![], vec![]);
+        assert!(
+            !updates.iter().any(|u| matches!(u, Update::Running(Some(_)))),
+            "nothing ran: {updates:#?}"
+        );
     }
 
     /// The shape of a conversation: prose, a command and its output, a

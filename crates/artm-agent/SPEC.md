@@ -211,6 +211,55 @@ Requirements on the set, which matter more than the set:
   `<C-h>` cannot be told from `<C-BS>` under legacy encoding and is the word
   key too, which is the same trade a shell makes.
 
+### The pane beside the transcript
+
+A transcript is a record of events, and two of the things a person watching an
+agent most wants are not events. *Which files has it changed* is spread across
+every `$` entry that has scrolled past; *what is it running right now* is not in
+a transcript at all, because a command is recorded when it is **over**. Both are
+standing facts, and a standing fact belongs somewhere that does not scroll.
+
+- **It lists files, never a diff.** One row per uncommitted path: a status
+  marker in git's own vocabulary, the path, and `+added -removed` against
+  `HEAD`. A pane wide enough for a hunk is a pane that has taken the
+  transcript's columns, and the diff is one `git diff` away in the agent's own
+  shell. An untracked file reads `new` rather than `+0 -0`, and a binary one
+  says nothing: *nothing changed* and *not countable* are different facts.
+- **Not sampled is not clean.** The list is unknown until the first sample
+  lands and says so. This is the distinction `artm_worktree::worktree::Changes`
+  has no `is_clean` for, kept for the same reason: a caller that reads "no
+  answer" as "no changes" is the bug the type is shaped to prevent.
+- **The second half is the command itself, not the name of a tool.** This agent
+  has one tool that does any work -- `bash`; `ask_user` and `finish` end a turn
+  rather than doing anything -- so *which tool* is not a question worth a
+  column, and *what the command is* is. It is shown in full and **wrapped**,
+  because a command clipped at the far end (`cargo test -p artm-agent --…`)
+  keeps the least useful part of it; a command too long even for that is
+  elided with a count, the same bargain the transcript strikes with output.
+- **The command is reported, not guessed.** It comes from a decorator around
+  the run's shell, which is the only place that knows a command is running
+  rather than finished -- `Working` on the status row cannot tell thinking from
+  running -- and it is the string artm dispatched, so the pane and the
+  transcript cannot disagree about what ran. It is withdrawn when the command
+  ends, whatever the command did, and when the loop ends: a pane that only
+  stopped claiming to be running on success would claim it forever on failure.
+- **Between commands the last one stays up, dimmed**, because what just ran is
+  the most informative thing the pane can say while nothing is running. How
+  many have run is counted where they are seen to start, which is the one place
+  that can neither miss one nor count it twice.
+- **Nothing on the drawing path asks git anything.** The sample is two
+  subprocesses in a task of its own on a fifteen-second interval, nudged by a
+  command finishing, and reaches the interface as an `Update` like everything
+  else. A sample that fails is not sent, which leaves the pane saying what it
+  said before rather than claiming the tree went clean; three failures in a row
+  and the watcher gives up, because a directory that is not a repository fails
+  every time and an index that was locked mid-write fails once.
+- **It is the first thing to go.** Below 96 columns there is no pane at all,
+  before any of the chrome the header and rules yield. A transcript nobody can
+  read is a worse trade than a file list nobody can see, and the pane is drawn
+  beside the transcript only -- the header and the status row are about the
+  whole agent, and the composer is the full width of what can be typed.
+
 ### Carrying on an interrupted run
 
 `--resume [<run>]` reads a run back off disk; `--list-resumable` says what
@@ -341,6 +390,9 @@ and the set of kinds is closed because `artm-run`'s turn decision is:
 - **The status row always says the model, the worktree and the sandbox**, and
   during a turn what the turn is doing and for how long. A user who cannot see
   which model is answering cannot audit the bill.
+- **A wide terminal gets a pane beside the transcript**, with the two standing
+  facts a transcript carries badly: *what has this agent touched* and *what is
+  it running this second*. The rules on it are in the next section.
 - **Streaming is visible**: prose appears as it arrives, because an agent that
   shows nothing for forty seconds is indistinguishable from one that has hung.
   A command's *output* is not streamed — it is elided when it finishes, and the

@@ -43,14 +43,18 @@ $ cargo doc --workspace --no-deps
 
 | Module | What it is | Tests |
 |---|---|---|
-| `chat` | The transcript: entries, elision, wrapping, sanitising | 10 |
+| `chat` | The transcript: entries, elision, wrapping, sanitising | 16 |
+| `command` | The `/` table, and the parser `/help` is generated from | 8 |
 | `composer` | The line you type into, and the only byte arithmetic in the crate | 8 |
 | `driver` | The loop: a task owning the run, the provider and the shell, and two channels | 9 |
-| `screen` | The chat, the composer and a status row, composed with `artm-term` | 10 |
+| `facts` | What the interface says about itself, and what it is missing | 3 |
+| `pane` | What the agent has changed, and what its shell is running | 8 |
+| `screen` | The chat, the composer, the pane and a status row, composed with `artm-term` | 44 |
+| `theme` | The glyphs, the palette, and the rule that stops colour carrying | 8 |
 | `report` | Telling a multiplexer what this agent is doing, when there is one | 4 |
 | `main.rs` | The terminal and the assembly, and nothing else | — |
 
-**41 tests, all passing.** Nine of them drive whole conversations — prose, a
+**108 tests, all passing.** Nine of them drive whole conversations — prose, a
 command, a question, an answer, an end — with `artm_provider::ReplayProvider` on
 one side and a stub shell on the other: no pty, no network, no money.
 

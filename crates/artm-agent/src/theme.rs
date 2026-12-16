@@ -87,6 +87,16 @@ impl Glyphs {
         if self.unicode { "\u{203a} " } else { "> " }
     }
 
+    /// The pane's left edge: one column of vertical rule.
+    ///
+    /// A rule rather than blank columns, because the pane is a different
+    /// *surface* from the transcript and not a wide margin of it. Two spaces
+    /// read as a gap in the prose; a line reads as an edge.
+    #[must_use]
+    pub const fn divider(self) -> &'static str {
+        if self.unicode { "\u{2502}" } else { "|" }
+    }
+
     /// The separator between status-row tokens.
     #[must_use]
     pub const fn separator(self) -> &'static str {

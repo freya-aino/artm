@@ -66,6 +66,9 @@ const ROWS_FOR_HEADER: u16 = 6;
 /// Below this many rows there is no room for a rule to earn its line.
 const ROWS_FOR_RULES: u16 = 12;
 
+/// How many rows the transcript keeps for itself when the command menu is up.
+const MIN_TRANSCRIPT_ROWS: usize = 2;
+
 /// What a keystroke meant.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
@@ -655,6 +658,14 @@ impl Ui {
         let used = rows.len() + 2 + usize::from(rules);
         let room = height.saturating_sub(used);
 
+        // The command menu stands between the transcript and the composer, and
+        // takes its rows from the transcript's: the transcript keeps two,
+        // whatever the menu would like, because a menu that pushed the
+        // transcript off the screen would answer a question nobody asked by
+        // hiding the answer to the one they did.
+        let menu = self.menu_lines(width, room.saturating_sub(MIN_TRANSCRIPT_ROWS));
+        let room = room.saturating_sub(menu.len());
+
         let body =
             if self.setup {
                 self.setup_lines(width)
@@ -694,6 +705,9 @@ impl Ui {
 
         if rules {
             rows.push(rule(width, self.glyphs));
+        }
+        for line in menu {
+            rows.push(line);
         }
         rows.push(self.composer_line());
         rows.push(self.status_line());
@@ -744,6 +758,69 @@ impl Ui {
             line.push(Span::plain(format!("  {}", duration(elapsed))).with(Attrs::DIM));
         }
         line
+    }
+
+    /// The commands that match what is being typed, as rows above the
+    /// composer.
+    ///
+    /// A slash is a question — *what can I say here?* — and `<Tab>` was the
+    /// only thing that answered it, which is an answer you have to already know
+    /// to ask for. Typing `/` now lists every command, and each further letter
+    /// narrows the list, so the menu doubles as feedback that the prefix still
+    /// matches something: an empty list means the next `<Tab>` has nothing to
+    /// complete.
+    ///
+    /// `cap` is how many rows the transcript can spare; an empty return means
+    /// no menu, and costs the transcript nothing.
+    fn menu_lines(&self, width: u16, cap: usize) -> Vec<StyledLine> {
+        // Never over a credential prompt: the text there is not a command, and
+        // a menu drawn against it invites a <Tab> into a secret.
+        if self.secret.is_some() || self.setup || cap == 0 {
+            return Vec::new();
+        }
+        let candidates = Command::completions(self.composer.text());
+        if candidates.is_empty() {
+            return Vec::new();
+        }
+
+        // One row is spent on "+n more" when the list does not fit, so a
+        // truncated menu never pretends to be the whole list.
+        let fits = candidates.len() <= cap;
+        let shown = if fits { candidates.len() } else { cap.saturating_sub(1) };
+
+        let name_col = candidates
+            .iter()
+            .take(shown)
+            .map(|c| c.name().len() + c.argument().map_or(0, |a| a.len() + 3))
+            .max()
+            .unwrap_or(0);
+
+        let mut lines: Vec<StyledLine> = Vec::with_capacity(cap.min(candidates.len() + 1));
+        for c in candidates.iter().take(shown) {
+            let mut line = StyledLine::default();
+            line.push(Span::plain("  "));
+            line.push(Span::fg(format!("/{}", c.name()), self.palette.accent));
+            let mut tail = match c.argument() {
+                Some(arg) => format!(" <{arg}>"),
+                None => String::new()
+            };
+            let typed = c.name().len() + tail.len();
+            tail.push_str(&" ".repeat(name_col.saturating_sub(typed) + 2));
+            line.push(Span::plain(tail).with(Attrs::DIM));
+            line.push(Span::plain(clip(
+                c.summary(),
+                usize::from(width).saturating_sub(line.len()),
+                self.glyphs,
+            )));
+            lines.push(line);
+        }
+        if !fits {
+            let rest = candidates.len() - shown;
+            let mut line = StyledLine::default();
+            line.push(Span::plain(format!("  +{rest} more")).with(Attrs::DIM));
+            lines.push(line);
+        }
+        lines
     }
 
     /// The composer's lead-in, which is also where the cursor starts.
@@ -1576,14 +1653,19 @@ mod tests {
                         .to_owned(),
                     failed: true,
                 });
-                typed(&mut ui, "and a long line of typing in the composer as well");
-                for (i, row) in ui.rows().iter().enumerate() {
-                    assert!(
-                        row.len() <= usize::from(cols),
-                        "row {i} is {} wide at {cols} columns: {:?}",
-                        row.len(),
-                        row.text()
-                    );
+                // Both composer states, because the second puts the command
+                // menu up and the menu carries the widest text artm draws.
+                for line in ["and a long line of typing in the composer as well", "/"] {
+                    ui.composer.clear();
+                    typed(&mut ui, line);
+                    for (i, row) in ui.rows().iter().enumerate() {
+                        assert!(
+                            row.len() <= usize::from(cols),
+                            "row {i} is {} wide at {cols} columns with {line:?} typed: {:?}",
+                            row.len(),
+                            row.text()
+                        );
+                    }
                 }
             }
         }
@@ -1598,6 +1680,8 @@ mod tests {
                 ui.push(Entry::Said { text: format!("line {n}") });
             }
             assert_eq!(ui.rows().len(), usize::from(rows), "{rows} rows");
+            typed(&mut ui, "/");
+            assert_eq!(ui.rows().len(), usize::from(rows), "{rows} rows, menu up");
         }
     }
 
@@ -1623,6 +1707,9 @@ mod tests {
                 for n in 0..entries {
                     ui.push(Entry::Said { text: format!("line {n}") });
                 }
+                // A slash raises the command menu, which takes rows from the
+                // transcript -- never from the composer.
+                typed(&mut ui, "/");
                 let drawn = texts(&ui);
                 let composer = usize::from(rows) - 2;
                 assert!(
@@ -1789,6 +1876,48 @@ mod tests {
         typed(&mut ui, "fix the build");
         assert_eq!(ui.key(Key::plain(KeyCode::Backspace)), Action::Handled);
         assert_eq!(ui.composer().text(), "fix the buil");
+    }
+
+    /// A slash is a question, and the answer is on the screen before `<Tab>`
+    /// is pressed.
+    #[test]
+    fn typing_a_slash_lists_the_commands() {
+        let mut ui = ui();
+        // `/help` is in the placeholder, so the check is on a command that is
+        // nowhere until the menu puts it there.
+        assert!(!texts(&ui).iter().any(|r| r.contains("/model")), "not before the slash");
+
+        typed(&mut ui, "/");
+        let listed = texts(&ui).join("\n");
+        for c in Command::ALL {
+            assert!(listed.contains(&format!("/{}", c.name())), "{} is missing: {listed}", c.name());
+        }
+        assert!(listed.contains(Command::Help.summary()), "with what each does: {listed}");
+
+        // Each letter narrows it.
+        typed(&mut ui, "mo");
+        let narrowed = texts(&ui).join("\n");
+        assert!(narrowed.contains("/model"), "{narrowed}");
+        assert!(!narrowed.contains("/help"), "{narrowed}");
+
+        // And a prefix that matches nothing says so by listing nothing, which
+        // is also what <Tab> will do with it.
+        typed(&mut ui, "zz");
+        let none = texts(&ui);
+        assert!(
+            !none.iter().any(|r| r.contains("/model")),
+            "nothing matches /mozz, so nothing is offered: {none:#?}"
+        );
+    }
+
+    #[test]
+    fn the_menu_is_not_drawn_over_a_credential_prompt() {
+        let mut ui = ui();
+        ui.key_for("/key");
+        assert!(ui.in_secret(), "the prompt is up");
+        typed(&mut ui, "/");
+        let drawn = texts(&ui).join("\n");
+        assert!(!drawn.contains("/model"), "a <Tab> into a secret: {drawn}");
     }
 
     #[test]

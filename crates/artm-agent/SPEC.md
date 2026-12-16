@@ -188,6 +188,13 @@ Requirements on the set, which matter more than the set:
   source of truth, and this tree has learned what those are worth.
 - **An unknown command is answered, not sent.** `/moddel` is a typo, and sending
   it to a model spends money to be told so.
+- **Typing `/` lists them, and each letter narrows the list.** The commands
+  appear above the composer as they are filtered, because `<Tab>` is an answer
+  you have to already know to ask for: a user who does not know the program has
+  completion learns nothing from a key that does nothing visible. The list
+  doubles as feedback on the prefix -- an empty list means the next `<Tab>`
+  has nothing to complete -- and it takes its rows from the transcript's,
+  never from the composer's, and never appears over the credential prompt.
 - **Completion on `<Tab>`** over the same table, because a command nobody can
   find is a command nobody uses.
 - **A command that needs no model works without a credential.** That is the

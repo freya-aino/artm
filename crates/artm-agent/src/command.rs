@@ -93,7 +93,7 @@ impl Command {
         match self {
             Self::Help => "every command, one line each",
             Self::Model => "which model answers; with an argument, change it",
-            Self::Vendor => "which vendors artm can reach, and which have a key",
+            Self::Vendor => "the vendors artm can reach; with one named, use it",
             Self::Key => "type a credential; `/key save` also writes it, 0600",
             Self::Sandbox => "the sandbox in force, and what degraded it",
             Self::Worktree => "where this agent is working, and on what branch",
@@ -116,12 +116,29 @@ impl Command {
         matches!(self, Self::Retry)
     }
 
-    /// What follows the command, when it takes something.
+    /// What follows the command, when it takes something, spelled as `/help`
+    /// prints it.
+    ///
+    /// The brackets are part of the string rather than added by whatever draws
+    /// it, because the three commands that take an argument do not take the
+    /// same *shape* of one: `/model` requires its id, `/key` takes an optional
+    /// word, and `/vendor` takes a word, an id and another id, each optional in
+    /// its own way. A renderer that wrapped every one of them in `<>` said
+    /// `/vendor <[save] vendor [model-id]>`, which is a usage line that teaches
+    /// the wrong syntax.
     #[must_use]
     pub const fn argument(self) -> Option<&'static str> {
         match self {
-            Self::Model => Some("model-id"),
-            Self::Key => Some("save"),
+            Self::Model => Some("<model-id>"),
+            // The three forms this takes, in one field, because `/help` is
+            // generated from it: no argument lists the catalogue, a vendor id
+            // switches to it for this session, and `save` in front of the id
+            // also writes the choice down. A model may follow the id, for the
+            // switch that would otherwise need two commands -- a vendor's model
+            // ids are its own, and arriving at a new vendor with the previous
+            // one's model is a 404 rather than a configuration error.
+            Self::Vendor => Some("[save] <vendor> [model-id]"),
+            Self::Key => Some("[save]"),
             _ => None,
         }
     }

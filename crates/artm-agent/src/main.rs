@@ -158,25 +158,39 @@ fn run(cli: Cli) -> Result<()> {
     // more than a way to retype a secret every morning.
     let resolved =
         artm_run::settings::resolve_provider_in(&loaded.config.provider, Some(&loaded.paths))?;
-    let (credential, credential_fact) =
-        match artm_run::resolve_credential(&resolved.credential) {
+    let (credential, credential_fact) = match &resolved.credential {
+        // A vendor that wants no key is not waiting on one. Ollama and
+        // llama.cpp are in the catalogue with `needs_key = false`, and opening
+        // the setup page to ask for a credential that endpoint would reject is
+        // asking the user to solve a problem they do not have. This is read off
+        // the resolution rather than from a second look at the configuration,
+        // so the answer here cannot disagree with the source a turn would use.
+        None => (
+            None,
+            artm_agent::facts::Credential::Ready {
+                source: resolved.vendor.map_or_else(
+                    || "none: this endpoint wants no credential".to_owned(),
+                    |v| format!("none: {} wants no credential", v.label),
+                ),
+            },
+        ),
+        Some(source) => match artm_run::resolve_credential(source) {
             Ok(credential) => (
                 Some(credential),
-                artm_agent::facts::Credential::Ready {
-                    source: resolved.credential.describe(),
-                },
+                artm_agent::facts::Credential::Ready { source: source.describe() },
             ),
             // The category, not the wording. `Error::Missing` means the
             // configuration was right and the machine was not.
             Err(e) if e.is_missing() => (
                 None,
                 artm_agent::facts::Credential::Missing {
-                    source: resolved.credential.describe(),
-                    why: strip_prefix_of(&e.to_string(), &resolved.credential.describe()),
+                    source: source.describe(),
+                    why: strip_prefix_of(&e.to_string(), &source.describe()),
                 },
             ),
             Err(e) => return Err(e),
-        };
+        },
+    };
 
     // Hooks, and why this process may run them on the host.
     //
@@ -478,6 +492,7 @@ fn run(cli: Cli) -> Result<()> {
                 Assembly {
                     resumed,
                     settings,
+                    configured_base_url: loaded.config.provider.base_url.clone(),
                     provider: loaded.config.provider.clone(),
                     credential,
                     plan: launched.plan,
@@ -560,6 +575,170 @@ fn accept_credential(
     Ok(described)
 }
 
+/// What a vendor switch settled, for the interface to draw.
+///
+/// `notes` is what the user is told afterwards and is deliberately a list
+/// rather than one string: a switch can carry two separate pieces of news — the
+/// model is the previous vendor's, and a configuration layer is still naming an
+/// endpoint — and folding them into a sentence would bury whichever came
+/// second.
+struct Switched {
+    endpoint: String,
+    credential: artm_agent::facts::Credential,
+    notes: Vec<String>,
+    /// Whether a credential typed after this switch may be written down.
+    ///
+    /// `save` as the user asked for it, *and* the vendor actually reached
+    /// `provider.toml`. When the record failed, this is `false` even though the
+    /// user typed `save`: a key saved under a vendor no configuration layer
+    /// names is `record`'s own "secret on disk with no reader", and the switch
+    /// that could not write the vendor down is exactly the case that produces
+    /// one.
+    may_save_credential: bool,
+}
+
+/// Point this agent at another vendor, and optionally write the choice down.
+///
+/// The provider configuration is rebuilt rather than patched, and three keys
+/// are **cleared** in the process: `base_url`, `credential` and — through
+/// `kind` — the wire. Each of them beats a vendor in
+/// `artm_run::settings::resolve_provider_in`, which is the right precedence for
+/// a file somebody wrote and the wrong one for a vendor somebody has just named
+/// in the interface: a `base_url` left over from the previous choice would send
+/// the next turn to the old endpoint carrying the new vendor's key. The user's
+/// latest word wins, and it is this one.
+///
+/// Nothing is applied until everything resolves. A combination artm cannot
+/// reach leaves the agent exactly where it was, because a half-applied switch
+/// is an agent whose status row and whose provider disagree.
+fn switch_vendor(
+    assembly: &mut Assembly,
+    paths: &artm_config::Paths,
+    vendor: &'static artm_provider::Vendor,
+    model: Option<artm_provider::Model>,
+    save: bool,
+) -> Result<Switched> {
+    use artm_config::schema::ProviderKind;
+
+    let was = assembly.provider.vendor.clone();
+    let kind = match vendor.wire {
+        artm_provider::Wire::Anthropic => ProviderKind::Anthropic,
+        artm_provider::Wire::OpenAi => ProviderKind::OpenAiCompatible,
+    };
+    let mut cfg = assembly.provider.clone();
+    cfg.kind = kind;
+    cfg.vendor = Some(vendor.id.to_owned());
+    cfg.base_url = None;
+    cfg.credential = artm_config::CredentialSource::default();
+    if let Some(model) = model {
+        cfg.model = model.id().to_owned();
+    }
+
+    // Both of these fail the *switch* and not the process, which is ADR-0045's
+    // division applied one level down: the interface is open, and an endpoint
+    // artm cannot assemble is a turn it cannot take rather than a program it
+    // cannot be.
+    let resolved = artm_run::settings::resolve_provider_in(&cfg, Some(paths))?;
+    let credential = match &resolved.credential {
+        // A local server is ready as soon as it is running, which this cannot
+        // know and does not claim. What it does know is that nothing is waiting
+        // on a key, and reporting a missing one would park the interface on a
+        // setup page for a credential the endpoint would reject.
+        None => {
+            assembly.credential = None;
+            artm_agent::facts::Credential::Ready {
+                source: format!("none: {} wants no credential", vendor.label),
+            }
+        }
+        Some(source) => match artm_run::resolve_credential(source) {
+            Ok(credential) => {
+                assembly.credential = Some(credential);
+                artm_agent::facts::Credential::Ready { source: source.describe() }
+            }
+            Err(e) if e.is_missing() => {
+                assembly.credential = None;
+                artm_agent::facts::Credential::Missing {
+                    source: source.describe(),
+                    why: strip_prefix_of(&e.to_string(), &source.describe()),
+                }
+            }
+            Err(e) => return Err(e),
+        },
+    };
+
+    let mut notes = Vec::new();
+    notes.push(format!(
+        "turns now go to {} at {} over the {} wire",
+        vendor.label,
+        resolved.base_url,
+        vendor.wire.as_str()
+    ));
+    // A model id belongs to the vendor that published it, and artm is not the
+    // authority on anyone's catalogue -- so this is said rather than acted on.
+    if model.is_none() && was.as_deref() != Some(vendor.id) {
+        notes.push(format!(
+            "the model is still {}, which {} did not publish: `/model <id>` changes it, and \
+             {} is an example of one of theirs rather than a recommendation",
+            cfg.model, vendor.label, vendor.example_model
+        ));
+    }
+    // The one thing this function cannot settle, and the reason
+    // `configured_base_url` is kept at all. `record_provider` removes
+    // `base_url` from `provider.toml` and this function clears it in the
+    // configuration it holds, so *this* session goes to the vendor's own
+    // endpoint -- but `Merged::apply` merges per key, so a `provider.base_url`
+    // in `config.toml` or in a trusted project overlay is untouched by both and
+    // wins at the next start. Comparing against the live `resolved.base_url`
+    // cannot see that: it was resolved from a `cfg` whose `base_url` was
+    // cleared two statements ago, so it always equals the vendor's and the
+    // warning never fired. What the user wrote is what has to be compared.
+    if let Some(url) = &assembly.configured_base_url
+        && url != vendor.base_url
+    {
+        notes.push(format!(
+            "this session goes to {}, but provider.base_url = {url:?} is set in artm's \
+             configuration and beats a vendor: remove it, or the next start sends {}'s \
+             credential there instead",
+            vendor.base_url, vendor.label
+        ));
+    }
+    let mut may_save_credential = save;
+    if save {
+        match artm_config::record_provider(
+            &paths.provider_file(),
+            kind,
+            vendor.id,
+            model.map(|m| m.id().to_owned()).as_deref(),
+        ) {
+            Ok(keys) => notes.push(format!(
+                "written to {}: {}",
+                paths.provider_file().display(),
+                keys.join(", ")
+            )),
+            // Not a failure of the switch: the agent is talking to the vendor
+            // either way, and what was lost is only that it will have to be
+            // said again next time. What is also lost is the right to write a
+            // key down -- `resolve_provider_in` looks for a saved credential
+            // under the vendor the *configuration* names, so a key filed under
+            // a vendor that never reached `provider.toml` is a secret nothing
+            // will ever read, which is the one outcome `record` calls worse
+            // than refusing.
+            Err(e) => {
+                may_save_credential = false;
+                notes.push(format!(
+                    "this session is on {} but the choice was not written down, so a \
+                     credential typed now is not saved either: {e}",
+                    vendor.label
+                ));
+            }
+        }
+    }
+
+    let endpoint = resolved.base_url;
+    assembly.provider = cfg;
+    Ok(Switched { endpoint, credential, notes, may_save_credential })
+}
+
 /// The part of a `Missing` error that is not the source it already names.
 ///
 /// `resolve_credential` produces one sentence naming both the source and what
@@ -615,6 +794,14 @@ struct Assembly {
     /// chooses it -- by `artm_run::settings::build_provider` rather than by
     /// this file assuming a wire.
     provider: artm_config::schema::ProviderConfig,
+    /// `provider.base_url` exactly as the configuration files set it, kept
+    /// because [`switch_vendor`] clears the live one.
+    ///
+    /// Never written after the agent starts. It is the only thing left that can
+    /// answer "will a layer artm did not just rewrite send the next *start*
+    /// somewhere else", because after one switch `provider.base_url` is `None`
+    /// in memory whatever the user's files say.
+    configured_base_url: Option<String>,
     /// `None` when this machine had no credential. The interface is open
     /// anyway; what is refused is a *turn*, and that refusal happens where the
     /// turn would have been started.
@@ -734,7 +921,11 @@ async fn chat<B: artm_term::RenderBackend>(
     // Mutable, because `/key` can make it true after the interface has opened.
     // That is the whole point of opening first.
     let mut can_take_a_turn = facts.can_take_a_turn();
-    let vendor_id = facts.vendor.map_or("default", |v| v.id);
+    // Mutable, and a `String` rather than the catalogue's `&'static str`,
+    // because `/vendor` can change which vendor this agent is talking to after
+    // the interface has opened -- and a key saved after that switch has to land
+    // in the new vendor's file rather than the one this process started on.
+    let mut vendor_id = facts.vendor.map_or_else(|| "default".to_owned(), |v| v.id.to_owned());
     let mut ui = Ui::with_facts(size, caps, facts);
     // What this loop will answer with, and what a `run.post_finish` hook will
     // be told. It is the last state the loop *saw*, never a verdict of its own:
@@ -916,11 +1107,64 @@ async fn chat<B: artm_term::RenderBackend>(
                                             ui.model_changed(model);
                                         }
                                     }
+                                    Action::SetVendor { vendor, model, save } => {
+                                        // The same refusal `/model` makes, for
+                                        // the same reason: the provider is
+                                        // built inside the task that owns the
+                                        // run, so a vendor cannot be changed
+                                        // under a turn in flight.
+                                        if agent.is_some() {
+                                            ui.push(Entry::Note {
+                                                text: format!(
+                                                    "this agent is already talking to {}; \
+                                                     a vendor cannot be changed mid-run",
+                                                    ui.facts().endpoint
+                                                ),
+                                            });
+                                        } else {
+                                            match switch_vendor(
+                                                &mut assembly,
+                                                &paths,
+                                                vendor,
+                                                model,
+                                                save,
+                                            ) {
+                                                Ok(switched) => {
+                                                    vendor_id = vendor.id.to_owned();
+                                                    can_take_a_turn =
+                                                        switched.credential.is_ready();
+                                                    let ask = !can_take_a_turn;
+                                                    ui.vendor_changed(
+                                                        vendor,
+                                                        switched.endpoint,
+                                                        switched.credential,
+                                                    );
+                                                    if let Some(model) = model {
+                                                        ui.model_changed(model);
+                                                    }
+                                                    for note in switched.notes {
+                                                        ui.answer(note);
+                                                    }
+                                                    // The prompt last, so the
+                                                    // status row it writes is
+                                                    // the one left on screen.
+                                                    if ask {
+                                                        ui.ask_for_credential(
+                                                            switched.may_save_credential,
+                                                        );
+                                                    }
+                                                }
+                                                Err(e) => ui.answer(format!(
+                                                    "the vendor was not changed: {e}"
+                                                )),
+                                            }
+                                        }
+                                    }
                                     Action::Credential { secret, save } => {
                                         let note = accept_credential(
                                             &mut assembly,
                                             &paths,
-                                            vendor_id,
+                                            &vendor_id,
                                             &secret,
                                             save,
                                         );
@@ -988,11 +1232,19 @@ fn start(assembly: &mut Assembly, reporter: &Reporter, task: &str) -> Result<Age
     let task = task.to_owned();
     let settings = assembly.settings.clone();
     let provider_config = assembly.provider.clone();
-    let credential = assembly.credential.clone().ok_or_else(|| {
-        artm_core::Error::Missing(
-            "this agent has no credential, so it cannot take a turn".to_owned(),
-        )
-    })?;
+    // `None` is only acceptable for a vendor the catalogue says wants no key,
+    // which is a local server: `artm_run::settings::build_provider` takes an
+    // `Option` for exactly that case, and refuses it itself on the Anthropic
+    // wire. Refused here as well as there because here is where the message
+    // can name what to do about it.
+    let credential = assembly.credential.clone();
+    if credential.is_none() && artm_run::settings::needs_a_credential(&assembly.provider) {
+        return Err(artm_core::Error::Missing(
+            "this agent has no credential, so it cannot take a turn. `/key` takes one; \
+             `/vendor` lists what artm can reach."
+                .to_owned(),
+        ));
+    }
     let plan = assembly.plan.clone();
     let spec = assembly.spec.clone();
     let run_id = assembly.run_id;

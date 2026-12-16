@@ -70,6 +70,17 @@ const ROWS_FOR_RULES: u16 = 12;
 /// How many rows the transcript keeps for itself when the command menu is up.
 const MIN_TRANSCRIPT_ROWS: usize = 2;
 
+/// How wide the name-and-usage column is in `/help` and in the command menu.
+///
+/// Fixed rather than measured, and shared by both so they line up. The
+/// argument strings are not the same length -- `/vendor [save] <vendor>
+/// [model-id]` is 34 columns against `/quit`'s 5 -- and the transcript is
+/// sixty-six columns wide once the pane has taken its thirty-two, so a measured
+/// column pushes every summary out by the width of the longest usage line there
+/// happens to be. One entry overflowing its column costs one wrapped row;
+/// measuring costs twelve.
+const HELP_NAME_COL: usize = 22;
+
 /// What a keystroke meant.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
@@ -83,6 +94,28 @@ pub enum Action {
     /// the binary is the one place that knows whether a run is already in
     /// flight -- and a model cannot be changed under one.
     SetModel(artm_provider::Model),
+    /// Send this agent's turns to this vendor, and whether to write the
+    /// choice down.
+    ///
+    /// Carried out by the binary for the same reason as [`Self::SetModel`]: a
+    /// vendor is an endpoint, a wire and a credential, and all three are
+    /// properties of the provider the binary builds. What this type knows is
+    /// that the person named a vendor artm has in its catalogue; what happens
+    /// next -- whether a key for it is already in the environment, whether one
+    /// artm saved is on disk, whether the choice can be written to a
+    /// configuration file -- is answerable only where the paths and the
+    /// assembly are.
+    ///
+    /// `model` is `None` when the line named none, and the model is then left
+    /// exactly as it was. Not defaulted to the vendor's example: a compiled-in
+    /// catalogue is stale within a month, which is the argument
+    /// [`artm_provider::vendor`] opens with, so an example is shown and never
+    /// silently used.
+    SetVendor {
+        vendor: &'static artm_provider::Vendor,
+        model: Option<artm_provider::Model>,
+        save: bool,
+    },
     /// A credential the person typed, and whether to write it down.
     ///
     /// Carried out to the binary rather than handled here because applying one
@@ -257,6 +290,44 @@ impl Ui {
     pub fn credential_resolved(&mut self, source: impl Into<String>) {
         self.facts.credential = Credential::Ready { source: source.into() };
         self.setup = false;
+        self.dirty = true;
+    }
+
+    /// Open the credential prompt: the composer masks, and the next line
+    /// submitted leaves as an [`Action::Credential`].
+    ///
+    /// Shared by `/key` and by a `/vendor` switch that landed on a vendor with
+    /// no resolvable key, which is the common case of both -- somebody picking
+    /// a vendor in this interface is somebody who has its key in a browser tab.
+    /// One method rather than two so that there is one place the composer is
+    /// put into its masked state and one sentence describing where the key
+    /// goes.
+    pub fn ask_for_credential(&mut self, save: bool) {
+        self.secret = Some(save);
+        self.composer.clear();
+        let where_to = if save {
+            "it will be used now and written to artm's config directory, 0600"
+        } else {
+            "it will be used for this session only; `/key save` also writes it down"
+        };
+        self.note(format!("paste the key and press Enter - {where_to}"));
+    }
+
+    /// Record that this agent's turns now go somewhere else.
+    ///
+    /// Takes the resolved endpoint rather than reading `vendor.base_url`,
+    /// because they can differ: an explicit `provider.base_url` in a
+    /// configuration layer beats the vendor's own, and the endpoint a user
+    /// debugging a 404 needs to see is the one turns are actually sent to.
+    pub fn vendor_changed(
+        &mut self,
+        vendor: &'static artm_provider::Vendor,
+        endpoint: String,
+        credential: Credential,
+    ) {
+        self.facts.vendor = Some(vendor);
+        self.facts.endpoint = endpoint;
+        self.facts.credential = credential;
         self.dirty = true;
     }
 
@@ -548,12 +619,19 @@ impl Ui {
         match command {
             Command::Help => {
                 let mut text = String::from("commands, all answered here and never sent:\n");
+                // Padded to a fixed column rather than to the longest usage
+                // line there happens to be -- see `HELP_NAME_COL`, which the
+                // command menu caps itself at for the same reason.
                 for c in Command::ALL {
                     let name = match c.argument() {
-                        Some(arg) => format!("/{} <{arg}>", c.name()),
+                        Some(arg) => format!("/{} {arg}", c.name()),
                         None => format!("/{}", c.name()),
                     };
-                    text.push_str(&format!("  {name:<22} {}\n", c.summary()));
+                    text.push_str(&format!(
+                        "  {name:<width$} {}\n",
+                        c.summary(),
+                        width = HELP_NAME_COL
+                    ));
                 }
                 text.push_str(
                     "\n  A `/` opens this list under the line you are typing; each letter \
@@ -588,10 +666,7 @@ impl Ui {
                     }
                 }
             }
-            Command::Vendor => {
-                self.setup = true;
-                self.scroll = 0;
-            }
+            Command::Vendor => return self.vendor(argument),
             Command::Key => {
                 let save = argument.eq_ignore_ascii_case("save");
                 if !argument.is_empty() && !save {
@@ -602,14 +677,7 @@ impl Ui {
                     ));
                     return Action::Handled;
                 }
-                self.secret = Some(save);
-                self.composer.clear();
-                let where_to = if save {
-                    "it will be used now and written to artm's config directory, 0600"
-                } else {
-                    "it will be used for this session only; `/key save` also writes it down"
-                };
-                self.note(format!("paste the key and press Enter - {where_to}"));
+                self.ask_for_credential(save);
             }
             Command::Sandbox => {
                 let s = &self.facts.sandbox;
@@ -648,6 +716,87 @@ impl Ui {
             Command::Quit => return Action::Quit,
         }
         Action::Handled
+    }
+
+    /// `/vendor`: the catalogue, or a vendor to use.
+    ///
+    /// Three forms, and the reason there are three rather than one is that
+    /// "configure a vendor" is three separate questions a user arrives with:
+    ///
+    /// - **`/vendor`** lists what artm can reach and which entries already have
+    ///   a key. This is the one that existed first, and it is still what the
+    ///   interface opens with when a turn cannot be taken.
+    /// - **`/vendor <id>`** sends this agent's turns there. If a key for it is
+    ///   already resolvable the switch is complete; if not, the key prompt opens
+    ///   on the spot, because the next thing that user was going to type is
+    ///   `/key` and making them find out is a round trip for nothing.
+    /// - **`/vendor save <id>`** also writes the choice to artm's
+    ///   `provider.toml`, and tells the key prompt to write the key too. The
+    ///   pair is the point: a key saved for a vendor no configuration names is
+    ///   a secret on disk that nothing ever reads, because
+    ///   `resolve_provider_in` reaches for a saved credential *under the vendor
+    ///   the configuration names*. `save` spelled the way `/key save` spells
+    ///   it, so there is one word for "and write it down" in this interface.
+    ///
+    /// A model id may follow the vendor, for the switch that would otherwise
+    /// need two commands. Nothing is guessed when it is absent: the model stays
+    /// as it was, and the binary says so when it is the previous vendor's.
+    fn vendor(&mut self, argument: &str) -> Action {
+        let mut words = argument.split_whitespace();
+        let first = words.next();
+        let (save, id) = match first {
+            // No argument: the catalogue, drawn over the transcript.
+            None => {
+                self.setup = true;
+                self.scroll = 0;
+                return Action::Handled;
+            }
+            Some(word) if word.eq_ignore_ascii_case("save") => (true, words.next()),
+            Some(word) => (false, Some(word)),
+        };
+        let Some(id) = id else {
+            self.answer(
+                "`/vendor save` needs a vendor to save: `/vendor save groq`. `/vendor` with \
+                 nothing after it lists them.",
+            );
+            return Action::Handled;
+        };
+        let Some(vendor) = artm_provider::vendor::find(id) else {
+            // Named back, with the alternatives, in the same words
+            // `resolve_provider_in` uses for the same mistake in a
+            // configuration file -- one error for one error.
+            self.answer(format!(
+                "there is no vendor {id:?}: artm knows {}. Any other endpoint speaking the \
+                 OpenAI shape works too, by setting provider.base_url in artm's config.",
+                artm_provider::vendor::ids().join(", ")
+            ));
+            return Action::Handled;
+        };
+        let model = match words.next() {
+            None => None,
+            Some(id) => match artm_provider::Model::new(id) {
+                Ok(model) => Some(model),
+                Err(e) => {
+                    self.answer(e.to_string());
+                    return Action::Handled;
+                }
+            },
+        };
+        if let Some(extra) = words.next() {
+            // `save` is carried into the suggestion rather than dropped from
+            // it: a line the user can copy has to mean what they asked for, and
+            // a correction that quietly turns a saved switch into a
+            // session-only one is a worse answer than the error it replaces.
+            self.answer(format!(
+                "/vendor takes a vendor and at most a model, so {extra:?} is one word too \
+                 many: `/vendor {}{} {}`.",
+                if save { "save " } else { "" },
+                vendor.id,
+                model.map_or_else(|| vendor.example_model.to_owned(), |m| m.id().to_owned())
+            ));
+            return Action::Handled;
+        }
+        Action::SetVendor { vendor, model, save }
     }
 
     /// Paste arrives as text rather than as keys, so it never submits.
@@ -925,11 +1074,19 @@ impl Ui {
         let first = if fits || selected < shown { 0 } else { selected + 1 - shown };
         let window = &candidates[first..first + shown];
 
+        // Measured over the window, then capped. `/vendor`'s usage line is 26
+        // columns and it is a candidate the moment a `/` is typed, so an
+        // uncapped column spends 33 of them on name-and-padding in *every* row:
+        // at 80 columns that truncates twelve summaries to pay for one usage
+        // line, and further down it leaves no room for a summary at all. The
+        // cap is `/help`'s own column, for `/help`'s own reason -- one long
+        // entry overflowing its column costs one row, measuring costs twelve.
         let name_col = window
             .iter()
-            .map(|c| c.name().len() + c.argument().map_or(0, |a| a.len() + 3))
+            .map(|c| c.name().len() + c.argument().map_or(0, |a| a.len() + 1))
             .max()
-            .unwrap_or(0);
+            .unwrap_or(0)
+            .min(HELP_NAME_COL);
 
         let mut lines: Vec<StyledLine> = Vec::with_capacity(shown + usize::from(!fits));
         for (i, c) in window.iter().enumerate() {
@@ -952,12 +1109,28 @@ impl Ui {
                     .with(Attrs::BOLD),
             );
             line.push(Span::fg(name[at..].iter().collect::<String>(), self.palette.accent));
+            // The argument is clipped, the padding after it is not. Both are
+            // bounded by what the row has left, which the column does not know
+            // about: this menu is drawn at every width down to 32, so a row
+            // that trusted the column would be wider than the terminal -- the
+            // one thing `no_row_is_wider_than_the_terminal_at_any_width` exists
+            // to forbid. They are bounded *separately* because `clip` appends
+            // an ellipsis to say "there is more", and padding has no more: a
+            // whitespace tail put through it came back as a stray marker
+            // floating where the summary should have been.
+            let room = usize::from(width).saturating_sub(line.len());
             let mut tail = match c.argument() {
-                Some(arg) => format!(" <{arg}>"),
+                Some(arg) => clip(&format!(" {arg}"), room, self.glyphs),
                 None => String::new(),
             };
-            let written = c.name().len() + tail.len();
-            tail.push_str(&" ".repeat(name_col.saturating_sub(written) + 2));
+            let written = c.name().len() + tail.chars().count();
+            // At least one space, so a usage line that overflowed the column
+            // does not run into its own summary.
+            let pad = (name_col + 2)
+                .saturating_sub(written)
+                .max(1)
+                .min(room.saturating_sub(tail.chars().count()));
+            tail.push_str(&" ".repeat(pad));
             line.push(Span::plain(tail).with(Attrs::DIM));
             let summary = Span::plain(clip(
                 c.summary(),
@@ -1664,6 +1837,134 @@ mod tests {
         assert!(!ui.status().contains("no key"), "{}", ui.status());
     }
 
+    // ---- /vendor: the catalogue, and choosing from it ----
+
+    /// The form that existed first, and still the one the interface opens
+    /// with: no argument, so the list.
+    #[test]
+    fn vendor_with_no_argument_shows_the_catalogue_and_chooses_nothing() {
+        let mut ui = ui();
+        assert!(!ui.in_setup(), "a ready agent is not on the setup page");
+        assert_eq!(ui.key_for("/vendor"), Action::Handled);
+        assert!(ui.in_setup(), "the list is what `/vendor` alone is for");
+        let all = texts(&ui).join("\n");
+        assert!(all.contains("Groq"), "{all}");
+    }
+
+    /// The form this command grew for: one word is the whole configuration.
+    #[test]
+    fn a_named_vendor_is_carried_out_to_the_binary() {
+        let mut ui = ui();
+        match ui.key_for("/vendor groq") {
+            Action::SetVendor { vendor, model, save } => {
+                assert_eq!(vendor.id, "groq");
+                assert_eq!(model, None, "none was named, so none is invented");
+                assert!(!save, "writing it down is asked for, never assumed");
+            }
+            other => panic!("a named vendor must reach the binary: {other:?}"),
+        }
+        // And the case it was typed in is not the case the catalogue uses.
+        match ui.key_for("/vendor OpenAI") {
+            Action::SetVendor { vendor, .. } => assert_eq!(vendor.id, "openai"),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// `save` spelled as `/key save` spells it, and a model after the vendor,
+    /// because arriving at a new vendor with the previous one's model is a 404.
+    #[test]
+    fn save_and_a_model_are_both_carried_in_the_one_command() {
+        let mut ui = ui();
+        match ui.key_for("/vendor save groq llama-3.3-70b-versatile") {
+            Action::SetVendor { vendor, model, save } => {
+                assert_eq!(vendor.id, "groq");
+                assert_eq!(
+                    model.map(|m| m.id().to_owned()).as_deref(),
+                    Some("llama-3.3-70b-versatile")
+                );
+                assert!(save);
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// A vendor artm does not have is answered here, with the alternatives, and
+    /// nothing is changed: a 404 from a guessed endpoint is the failure this
+    /// avoids.
+    #[test]
+    fn an_unknown_vendor_is_answered_with_the_ones_that_exist() {
+        let mut ui = ui();
+        assert_eq!(ui.key_for("/vendor grok"), Action::Handled);
+        let text = last_note(&ui);
+        assert!(text.contains("grok"), "it names what was typed: {text}");
+        assert!(text.contains("groq"), "and the real ones: {text}");
+        assert!(text.contains("base_url"), "and the way round the list: {text}");
+    }
+
+    /// `save` with nothing to save is a line that reads as a command and is
+    /// not one.
+    #[test]
+    fn save_with_no_vendor_after_it_asks_for_one() {
+        let mut ui = ui();
+        assert_eq!(ui.key_for("/vendor save"), Action::Handled);
+        assert!(last_note(&ui).contains("needs a vendor"), "{}", last_note(&ui));
+        assert!(!ui.in_setup(), "the answer is in the transcript, where it can be read");
+    }
+
+    /// Two ids and a third word is a typo, and a typo that reached the binary
+    /// would switch vendors on the strength of a misreading.
+    #[test]
+    fn a_word_too_many_is_refused_and_shows_the_line_that_was_meant() {
+        let mut ui = ui();
+        assert_eq!(ui.key_for("/vendor groq llama oops"), Action::Handled);
+        let text = last_note(&ui);
+        assert!(text.contains("one word too many"), "{text}");
+        assert!(text.contains("/vendor groq llama"), "{text}");
+    }
+
+    /// A model id this interface cannot hold is caught before the switch, not
+    /// after it.
+    #[test]
+    fn a_model_that_is_not_a_usable_id_stops_the_switch() {
+        let mut ui = ui();
+        assert_eq!(ui.key_for(&format!("/vendor groq {}", "x".repeat(300))), Action::Handled);
+        assert!(!last_note(&ui).is_empty());
+    }
+
+    /// The switch the binary carried out is what the status row then says.
+    #[test]
+    fn a_vendor_the_binary_accepted_is_shown_as_the_vendor_in_force() {
+        let mut ui = Ui::new(SIZE, caps());
+        let groq = artm_provider::vendor::find("groq").expect("groq is in the catalogue");
+        ui.vendor_changed(
+            groq,
+            "https://api.groq.com/openai/v1".to_owned(),
+            Credential::Ready { source: "environment variable $GROQ_API_KEY".to_owned() },
+        );
+        assert!(ui.facts().can_take_a_turn());
+        assert_eq!(ui.facts().endpoint, "https://api.groq.com/openai/v1");
+        assert_eq!(ui.facts().vendor.map(|v| v.id), Some("groq"));
+    }
+
+    /// And a switch to a vendor with no key opens the prompt rather than
+    /// leaving the user to find `/key` themselves.
+    #[test]
+    fn the_key_prompt_can_be_opened_by_something_other_than_the_key_command() {
+        let mut ui = ui();
+        assert!(!ui.in_secret());
+        ui.ask_for_credential(true);
+        assert!(ui.in_secret(), "the composer is masked");
+        typed(&mut ui, "sk-test-not-drawn");
+        assert!(!texts(&ui).join("\n").contains("sk-test"), "and masked means masked");
+        match ui.key(Key::plain(KeyCode::Enter)) {
+            Action::Credential { secret, save } => {
+                assert_eq!(secret, "sk-test-not-drawn");
+                assert!(save, "the save the switch asked for is the save the key gets");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
     // ---- commands ----
 
     /// A typo is answered here. Sending it to a model costs money to be told it
@@ -1891,6 +2192,64 @@ mod tests {
 
     /// Nothing is drawn wider than the terminal, at any width worth drawing in,
     /// in either the transcript or the vendor list.
+    /// One long usage line must not spend every other row's summary.
+    ///
+    /// `/vendor`'s is 26 columns and it is a candidate the moment a `/` is
+    /// typed, so an uncapped name column put 33 columns of padding in front of
+    /// twelve summaries and truncated the longest of them at 80.
+    #[test]
+    fn a_long_usage_line_does_not_truncate_the_other_summaries() {
+        let mut ui = Ui::with_facts(Size::new(80, 24), caps(), ready_facts());
+        typed(&mut ui, "/");
+        let wanted = Command::Clear.summary();
+        assert!(
+            texts(&ui).iter().any(|row| row.contains(wanted)),
+            "the longest summary is cut at 80 columns: {:#?}",
+            texts(&ui)
+        );
+    }
+
+    /// And at the narrowest width the padding must not come back as an
+    /// ellipsis.
+    ///
+    /// Padding is clipped separately from the argument now, because `clip`
+    /// appends a marker to say "there is more" and whitespace has no more: a
+    /// padded tail put through it drew `/help` followed by a stray `…` where
+    /// the summary belonged.
+    #[test]
+    fn the_padding_in_a_narrow_menu_never_becomes_a_marker() {
+        for cols in MIN_COLS..48 {
+            let mut ui = Ui::with_facts(Size::new(cols, 24), caps(), ready_facts());
+            // A bare `/`, so `/vendor` is in the window: it is the row whose
+            // usage line sets the column every other row pads to.
+            typed(&mut ui, "/");
+            let row = texts(&ui)
+                .into_iter()
+                .find(|row| row.contains("/help"))
+                .unwrap_or_else(|| panic!("no /help row at {cols} columns"));
+            // Some of the summary, rather than only the marker that stands for
+            // it. `/help` is four characters and the narrowest row has room.
+            assert!(
+                row.contains("ever"),
+                "at {cols} columns the /help row is name and padding alone: {row:?}"
+            );
+        }
+    }
+
+    /// A correction the user can copy has to mean what they asked for.
+    #[test]
+    fn one_word_too_many_keeps_the_save_the_user_typed() {
+        let mut ui = ui();
+        typed(&mut ui, "/vendor save groq llama-3.3-70b-versatile oops");
+        assert_eq!(ui.key(Key::plain(KeyCode::Enter)), Action::Handled);
+        let note = last_note(&ui);
+        assert!(note.contains("one word too many"), "{note}");
+        assert!(
+            note.contains("`/vendor save groq llama-3.3-70b-versatile`"),
+            "the suggestion dropped the save: {note}"
+        );
+    }
+
     #[test]
     fn no_row_is_wider_than_the_terminal_at_any_width() {
         for cols in MIN_COLS..130u16 {
@@ -2368,3 +2727,4 @@ mod tests {
         }
     }
 }
+

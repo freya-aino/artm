@@ -1,0 +1,209 @@
+//! Writing a choice back: the one thing in artm that edits a user's config.
+//!
+//! Everything else in this crate reads. This module exists because of what
+//! `/vendor` and `/key save` are between them: a user who picks a vendor in the
+//! interface and writes its key down has done the whole of the configuration,
+//! and if the *vendor* half of that does not survive the restart then the key
+//! half is a file nothing ever reaches for — `resolve_provider_in` looks for a
+//! saved credential under the vendor the configuration names, so a key saved
+//! for a vendor nothing names is a secret on disk with no reader. A command
+//! that silently produces one is worse than a command that refuses.
+//!
+//! ## Four rules, each with a failure behind it
+//!
+//! 1. **`provider.toml`, never `config.toml`.** It is a layer of its own, after
+//!    `config.toml` and before a project's overlay (see [`crate::LAYER_FILES`]),
+//!    and it is the file this crate's own documentation describes as the one a
+//!    user keeps out of what they share. Writing the user's main file would
+//!    mean reformatting a document artm did not write.
+//! 2. **Only the keys named are touched.** The file is parsed, the keys are
+//!    set, and every other key -- in `[provider]` and in every other table --
+//!    is written back with its value. An unparseable file is an error and not
+//!    an overwrite: somebody's `[provider]` section is not artm's to replace
+//!    because artm could not read it.
+//!
+//!    *Keys*, not the document. This parses to a `toml::Table` and re-renders,
+//!    so comments and blank-line structure are lost. The alternative is a
+//!    `toml_edit` dependency for one function, and the loss is bounded by whose
+//!    file this is: `provider.toml` is the layer artm writes, and the file a
+//!    user annotates is `config.toml`, which rule 1 keeps this away from.
+//! 3. **Keys the new choice contradicts are removed**, which is the subtle one.
+//!    A `base_url` left over from the previous vendor beats the new vendor's own
+//!    endpoint — that is [`crate::schema::ProviderConfig`]'s documented
+//!    precedence and it is right — so a switch that left it behind would send
+//!    the next turn to the old vendor with the new vendor's key. Same for
+//!    `credential`.
+//! 4. **Nothing here holds a secret.** The key goes to its own 0600 file
+//!    through `artm-run`; this writes a vendor id and a model id, both of which
+//!    are public facts about a configuration.
+//!
+//! What this cannot do is see the *other* layers. A `base_url` in
+//! `config.toml`, or in a trusted project overlay, still wins after this has
+//! run, and the caller is expected to say so by comparing the endpoint it
+//! resolved against the one the vendor publishes rather than by assuming this
+//! function settled the question.
+
+use std::path::Path;
+
+use artm_core::{Error, Result};
+
+use crate::schema::ProviderKind;
+
+/// Record a vendor — and optionally a model — in a `provider.toml`.
+///
+/// `kind` is written explicitly rather than left to the vendor's wire, because
+/// an explicit `kind` beats a vendor in `resolve_provider_in` and a stale one
+/// from a previous choice would otherwise decide the wire for a vendor that
+/// speaks another.
+///
+/// Returns the keys it set, in the order it set them, for a caller that wants
+/// to tell the user what changed. The file is created, with its directory, if
+/// it is not there.
+pub fn record_provider(
+    path: &Path,
+    kind: ProviderKind,
+    vendor: &str,
+    model: Option<&str>,
+) -> Result<Vec<String>> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(Error::Io(e)),
+    };
+    let mut doc: toml::Table = toml::from_str(&text).map_err(|e| {
+        Error::Config(format!(
+            "{} cannot be parsed, so artm will not rewrite it: {e}",
+            path.display()
+        ))
+    })?;
+
+    let table = match doc.entry("provider".to_owned()).or_insert_with(|| {
+        toml::Value::Table(toml::Table::new())
+    }) {
+        toml::Value::Table(t) => t,
+        other => {
+            return Err(Error::Config(format!(
+                "{} has `provider` as {}, not a table, so artm will not rewrite it",
+                path.display(),
+                other.type_str()
+            )));
+        }
+    };
+
+    let mut set = Vec::new();
+    table.insert("kind".to_owned(), toml::Value::String(kind.name().to_owned()));
+    set.push(format!("kind = {:?}", kind.name()));
+    table.insert("vendor".to_owned(), toml::Value::String(vendor.to_owned()));
+    set.push(format!("vendor = {vendor:?}"));
+    if let Some(model) = model {
+        table.insert("model".to_owned(), toml::Value::String(model.to_owned()));
+        set.push(format!("model = {model:?}"));
+    }
+    // Rule 3: an endpoint or a credential the previous choice left behind beats
+    // the vendor just chosen, so choosing a vendor removes them.
+    for contradicted in ["base_url", "credential"] {
+        if table.remove(contradicted).is_some() {
+            set.push(format!("{contradicted} removed"));
+        }
+    }
+
+    let rendered = toml::to_string_pretty(&doc)
+        .map_err(|e| Error::Config(format!("writing {}: {e}", path.display())))?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(Error::Io)?;
+    }
+    // Written beside and renamed, as the trust store is: an interrupted write
+    // must not leave half a `[provider]` section, which is a configuration that
+    // fails to load rather than one that is merely out of date.
+    let tmp = path.with_extension("toml.tmp");
+    std::fs::write(&tmp, rendered.as_bytes()).map_err(Error::Io)?;
+    std::fs::rename(&tmp, path).map_err(Error::Io)?;
+    Ok(set)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dir() -> std::path::PathBuf {
+        let base = std::env::temp_dir().join(format!(
+            "artm-record-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::create_dir_all(&base).expect("a scratch directory");
+        base
+    }
+
+    #[test]
+    fn a_vendor_is_written_into_a_file_that_was_not_there() {
+        let path = dir().join("provider.toml");
+        let _ = std::fs::remove_file(&path);
+        let set = record_provider(&path, ProviderKind::OpenAiCompatible, "groq", Some("llama"))
+            .expect("written");
+        let text = std::fs::read_to_string(&path).expect("the file");
+        assert!(text.contains("vendor = \"groq\""), "{text}");
+        assert!(text.contains("model = \"llama\""), "{text}");
+        assert!(text.contains("kind = \"openai-compatible\""), "{text}");
+        assert_eq!(set.len(), 3);
+        // And it loads as the section it claims to be.
+        let back: toml::Table = toml::from_str(&text).expect("parses");
+        assert_eq!(back["provider"]["vendor"].as_str(), Some("groq"));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Rule 2. A user's other keys are theirs.
+    #[test]
+    fn every_other_key_in_the_file_survives() {
+        let path = dir().join("keeps.toml");
+        std::fs::write(
+            &path,
+            "[provider]\nmax_tokens = 4096\neffort = \"high\"\n\n[sandbox]\nprofile = \"strict\"\n",
+        )
+        .expect("a file");
+        record_provider(&path, ProviderKind::Anthropic, "anthropic", None).expect("written");
+        let back: toml::Table =
+            toml::from_str(&std::fs::read_to_string(&path).expect("the file")).expect("parses");
+        assert_eq!(back["provider"]["max_tokens"].as_integer(), Some(4096));
+        assert_eq!(back["provider"]["effort"].as_str(), Some("high"));
+        assert_eq!(back["sandbox"]["profile"].as_str(), Some("strict"));
+        assert_eq!(back["provider"]["vendor"].as_str(), Some("anthropic"));
+        assert!(back["provider"].get("model").is_none(), "no model was given, none was invented");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Rule 3, and the reason this module has a third rule at all: the leftover
+    /// endpoint would have sent the next turn to the previous vendor.
+    #[test]
+    fn a_base_url_and_a_credential_the_new_vendor_contradicts_are_removed() {
+        let path = dir().join("contradicted.toml");
+        std::fs::write(
+            &path,
+            "[provider]\nbase_url = \"http://localhost:11434/v1\"\n\
+             credential = { env = { var = \"OLD_KEY\" } }\n",
+        )
+        .expect("a file");
+        let set = record_provider(&path, ProviderKind::OpenAiCompatible, "groq", None)
+            .expect("written");
+        let text = std::fs::read_to_string(&path).expect("the file");
+        assert!(!text.contains("base_url"), "{text}");
+        assert!(!text.contains("OLD_KEY"), "{text}");
+        assert!(set.iter().any(|s| s == "base_url removed"), "{set:?}");
+        assert!(set.iter().any(|s| s == "credential removed"), "{set:?}");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Rule 2's other half: a file artm cannot read is a file artm does not
+    /// replace.
+    #[test]
+    fn an_unparseable_file_is_an_error_and_is_left_exactly_as_it_was() {
+        let path = dir().join("broken.toml");
+        let original = "[provider\nvendor = ";
+        std::fs::write(&path, original).expect("a file");
+        let e = record_provider(&path, ProviderKind::Anthropic, "anthropic", None)
+            .expect_err("refused");
+        assert!(format!("{e}").contains("will not rewrite"), "{e}");
+        assert_eq!(std::fs::read_to_string(&path).expect("the file"), original);
+        let _ = std::fs::remove_file(&path);
+    }
+}

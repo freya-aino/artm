@@ -241,7 +241,16 @@ pub struct ResolvedProvider {
     pub wire: artm_provider::Wire,
     pub base_url: String,
     pub model: artm_provider::Model,
-    pub credential: artm_config::CredentialSource,
+    /// Where the key comes from, or `None` when this endpoint wants none.
+    ///
+    /// `None` is a *resolution* and not an absence of one: a vendor the
+    /// catalogue marks `needs_key = false` is a local server, and the only
+    /// honest answer to "which credential" there is "no credential". It was a
+    /// plain `CredentialSource` once, and because the type could not say that,
+    /// the fallback below said `ANTHROPIC_API_KEY` instead -- which is how
+    /// `/vendor ollama` on a machine with that variable set came to put a real
+    /// Anthropic key in an `Authorization` header bound for `localhost`.
+    pub credential: Option<artm_config::CredentialSource>,
     /// The catalogue entry this came from, if a vendor was named.
     pub vendor: Option<&'static artm_provider::Vendor>,
 }
@@ -337,7 +346,7 @@ pub fn resolve_provider_in(
     let default = artm_config::CredentialSource::default();
     let configured = cfg.credential != default;
     let credential = if configured {
-        cfg.credential.clone()
+        Some(cfg.credential.clone())
     } else {
         let from_env = vendor
             .and_then(|v| v.env_vars.first().copied())
@@ -355,8 +364,19 @@ pub fn resolve_provider_in(
             .map(|path| artm_config::CredentialSource::File { path });
 
         match from_env {
-            Some(env) if is_set(&env) => env,
-            other => saved.or(other).unwrap_or_else(|| cfg.credential.clone()),
+            Some(env) if is_set(&env) => Some(env),
+            // Step 4, which is the one that says *no*. A keyless vendor with
+            // nothing configured, nothing in the environment and nothing saved
+            // has no credential, and must not inherit the global default: that
+            // default is `ANTHROPIC_API_KEY`, and handing it to the `base_url`
+            // two fields up would send an Anthropic key to whatever is
+            // listening on a local port. A key the user did save under the
+            // vendor still wins -- they wrote it down for this endpoint.
+            other => match saved {
+                Some(file) => Some(file),
+                None if !vendor.is_none_or(|v| v.needs_key) => None,
+                None => Some(other.unwrap_or_else(|| cfg.credential.clone())),
+            },
         }
     };
 
@@ -368,14 +388,26 @@ pub fn resolve_provider_in(
 /// The one place that chooses a backend. `artmd` and `artm-agent` both call it,
 /// because a daemon and a bare agent picking their provider by different routes
 /// is how the two start disagreeing about what a configuration means.
+/// `credential` is an `Option` because a local server is a vendor too. Ollama
+/// and llama.cpp are in the catalogue with `needs_key = false`, and a turn
+/// against one is not waiting on anything — so the alternative to this
+/// `Option` was inventing a value to satisfy a parameter, which is how a
+/// placeholder ends up in an `Authorization` header. The Anthropic wire has no
+/// such case and says so by name rather than by sending an empty key and
+/// reading the 401.
 pub fn build_provider(
     cfg: &ProviderConfig,
-    credential: artm_provider::Credential,
+    credential: Option<artm_provider::Credential>,
     seed: u64,
 ) -> artm_core::Result<Box<dyn artm_provider::Provider>> {
     let resolved = resolve_provider(cfg)?;
     match resolved.wire {
         artm_provider::Wire::Anthropic => {
+            let credential = credential.ok_or_else(|| {
+                artm_core::Error::Missing(
+                    "the Anthropic API needs a credential and this run has none".to_owned(),
+                )
+            })?;
             let mut config = anthropic_config(cfg)?;
             config.base_url = resolved.base_url;
             config.model = resolved.model;
@@ -383,9 +415,24 @@ pub fn build_provider(
         }
         artm_provider::Wire::OpenAi => {
             let config = openai_config(cfg, &resolved)?;
-            Ok(Box::new(artm_provider::OpenAiProvider::new(config, Some(credential), seed)?))
+            Ok(Box::new(artm_provider::OpenAiProvider::new(config, credential, seed)?))
         }
     }
+}
+
+/// Whether a turn against this configuration is waiting on a credential.
+///
+/// `false` only for a vendor the catalogue marks as needing none — a local
+/// server. Everything else, including a configuration that names no vendor at
+/// all, is treated as needing one: artm does not know what an unnamed endpoint
+/// wants, and guessing "none" there would turn a missing key into a 401 whose
+/// message does not mention that the key was never sent.
+#[must_use]
+pub fn needs_a_credential(cfg: &ProviderConfig) -> bool {
+    cfg.vendor
+        .as_deref()
+        .and_then(artm_provider::vendor::find)
+        .is_none_or(|vendor| vendor.needs_key)
 }
 
 /// `ProviderConfig` -> `OpenAiConfig`.
@@ -663,6 +710,56 @@ mod tests {
         ProviderConfig::default()
     }
 
+    /// A local server is a vendor too, and nothing about it is waiting on a
+    /// key. The catalogue says so; this is the question the launcher asks of
+    /// it, and the answer is what keeps the agent from opening a credential
+    /// prompt for an endpoint that would reject what was typed into it.
+    #[test]
+    fn only_a_vendor_that_wants_no_key_needs_no_credential() {
+        let mut cfg = provider();
+        assert!(needs_a_credential(&cfg), "an unnamed endpoint is assumed to want one");
+
+        cfg.vendor = Some("ollama".into());
+        cfg.kind = artm_config::schema::ProviderKind::OpenAiCompatible;
+        assert!(!needs_a_credential(&cfg));
+
+        cfg.vendor = Some("groq".into());
+        assert!(needs_a_credential(&cfg));
+
+        // A vendor nothing in the catalogue matches is not a licence to send a
+        // turn with no credential: `resolve_provider_in` refuses the name
+        // outright, and this must not be the one place that waves it through.
+        cfg.vendor = Some("nope".into());
+        assert!(needs_a_credential(&cfg));
+    }
+
+    /// And the wire that cannot do without one says so by name.
+    #[test]
+    fn the_anthropic_wire_refuses_to_be_built_without_a_credential() {
+        let e = match build_provider(&provider(), None, 0) {
+            Err(e) => e,
+            // Spelled out rather than `expect_err`, which wants a `Debug` the
+            // boxed provider does not have and must not be given: a provider
+            // that printed itself would print its credential.
+            Ok(_) => panic!("the Anthropic wire must not be built without a credential"),
+        };
+        assert!(e.is_missing(), "{e:?}");
+        assert!(format!("{e}").contains("credential"), "{e}");
+
+        // The OpenAI wire takes the same `None` and builds, because a local
+        // server is reached without one.
+        let cfg = ProviderConfig {
+            kind: artm_config::schema::ProviderKind::OpenAiCompatible,
+            vendor: Some("ollama".into()),
+            model: "qwen3:32b".into(),
+            ..provider()
+        };
+        assert!(
+            build_provider(&cfg, None, 0).is_ok(),
+            "a keyless local server must be reachable"
+        );
+    }
+
     /// The configuration everybody had before any of this existed still means
     /// exactly what it meant.
     #[test]
@@ -673,7 +770,7 @@ mod tests {
         assert!(r.base_url.contains("api.anthropic.com"));
         assert_eq!(
             r.credential,
-            artm_config::CredentialSource::Env { var: "ANTHROPIC_API_KEY".into() }
+            Some(artm_config::CredentialSource::Env { var: "ANTHROPIC_API_KEY".into() })
         );
         assert!(r.vendor.is_none());
     }
@@ -692,7 +789,7 @@ mod tests {
         assert_eq!(r.base_url, "https://api.groq.com/openai/v1");
         assert_eq!(
             r.credential,
-            artm_config::CredentialSource::Env { var: "GROQ_API_KEY".into() }
+            Some(artm_config::CredentialSource::Env { var: "GROQ_API_KEY".into() })
         );
         assert_eq!(r.model.id(), "llama-3.3-70b-versatile");
     }
@@ -722,7 +819,7 @@ mod tests {
             model: "llama-3.3-70b-versatile".into(),
             ..provider()
         };
-        assert_eq!(resolve_provider(&cfg).expect("resolved").credential, mine);
+        assert_eq!(resolve_provider(&cfg).expect("resolved").credential, Some(mine));
     }
 
     /// The saved-credential fallback, and the precedence that keeps it from
@@ -747,7 +844,7 @@ mod tests {
         let r = resolve_provider_in(&cfg, Some(&paths)).expect("resolved");
         assert_eq!(
             r.credential,
-            artm_config::CredentialSource::Env { var: "GROQ_API_KEY".into() },
+            Some(artm_config::CredentialSource::Env { var: "GROQ_API_KEY".into() }),
             "with nothing saved it is the vendor's variable"
         );
 
@@ -758,7 +855,7 @@ mod tests {
             let r = resolve_provider_in(&cfg, Some(&paths)).expect("resolved");
             assert_eq!(
                 r.credential,
-                artm_config::CredentialSource::File { path: saved.clone() },
+                Some(artm_config::CredentialSource::File { path: saved.clone() }),
                 "a saved key is used when the environment has none"
             );
         }
@@ -768,15 +865,78 @@ mod tests {
         let explicit = ProviderConfig { credential: mine.clone(), ..cfg.clone() };
         assert_eq!(
             resolve_provider_in(&explicit, Some(&paths)).expect("resolved").credential,
-            mine,
+            Some(mine),
             "what the user wrote beats what artm saved"
         );
 
         // And a caller that did not ask about saved credentials never sees one.
         assert_eq!(
             resolve_provider(&cfg).expect("resolved").credential,
-            artm_config::CredentialSource::Env { var: "GROQ_API_KEY".into() },
+            Some(artm_config::CredentialSource::Env { var: "GROQ_API_KEY".into() }),
             "the plain form answers from the file and the environment alone"
+        );
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// The fallback that must *not* happen: a local server never inherits the
+    /// global default credential.
+    ///
+    /// `CredentialSource::default()` is `ANTHROPIC_API_KEY`, so before the
+    /// resolution could answer "none" at all, `/vendor ollama` on a machine
+    /// with that variable set resolved to it -- and the next turn put a real
+    /// Anthropic key in an `Authorization` header bound for `localhost:11434`,
+    /// reachable by any process on the box.
+    #[test]
+    fn a_keyless_vendor_resolves_to_no_credential_and_never_the_default() {
+        for id in ["ollama", "llama-cpp"] {
+            let cfg = ProviderConfig {
+                kind: artm_config::schema::ProviderKind::OpenAiCompatible,
+                vendor: Some(id.into()),
+                model: "qwen3:32b".into(),
+                ..provider()
+            };
+            let r = resolve_provider(&cfg).expect("resolved");
+            assert_eq!(r.credential, None, "{id} wants no credential and must be given none");
+            assert!(r.base_url.starts_with("http://localhost"), "{}", r.base_url);
+        }
+    }
+
+    /// The other half of it: a key the user saved *for* the local server is
+    /// still theirs to have, because they wrote it down for this endpoint.
+    #[test]
+    fn a_keyless_vendor_still_uses_a_credential_that_was_saved_for_it() {
+        let root = std::env::temp_dir().join(format!(
+            "artm-settings-keyless-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let paths = artm_config::Paths::rooted(&root);
+        let cfg = ProviderConfig {
+            kind: artm_config::schema::ProviderKind::OpenAiCompatible,
+            vendor: Some("ollama".into()),
+            model: "qwen3:32b".into(),
+            ..provider()
+        };
+        assert_eq!(
+            resolve_provider_in(&cfg, Some(&paths)).expect("resolved").credential,
+            None,
+            "nothing saved, nothing resolved"
+        );
+
+        let saved = paths.credential_file("ollama");
+        crate::credential::save(&saved, "sk-local").expect("saved");
+        assert_eq!(
+            resolve_provider_in(&cfg, Some(&paths)).expect("resolved").credential,
+            Some(artm_config::CredentialSource::File { path: saved }),
+            "a key saved for this vendor is used"
+        );
+
+        // And one written in the configuration, which beats everything.
+        let mine = artm_config::CredentialSource::File { path: "/home/u/.key".into() };
+        let explicit = ProviderConfig { credential: mine.clone(), ..cfg };
+        assert_eq!(
+            resolve_provider_in(&explicit, Some(&paths)).expect("resolved").credential,
+            Some(mine)
         );
         std::fs::remove_dir_all(&root).ok();
     }

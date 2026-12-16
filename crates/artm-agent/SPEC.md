@@ -175,7 +175,7 @@ what the program can do.
 | `/cost` | what this conversation has spent, from the ledger artm-provider already keeps | no |
 | `/transcript` | where `conversation.jsonl` is, and how many turns are in it | no |
 | `/clear` | start a new conversation in the same worktree, keeping the old transcript | no |
-| `/vendor` | which vendors artm can reach, and which have a key | no |
+| `/vendor` | the vendors artm can reach and which have a key; `/vendor <id>` sends turns there, `/vendor save <id>` writes the choice down, and a model id may follow either | no |
 | `/key` | type a credential; `/key save` also writes it, 0600 | no |
 | `/retry` | rewind to just before the last turn and ask again | yes |
 | `/stop` | interrupt the turn in flight, the same rung as the multiplexer's | no |
@@ -197,6 +197,22 @@ Requirements on the set, which matter more than the set:
   never from the composer's, and never appears over the credential prompt.
 - **Completion on `<Tab>`** over the same table, because a command nobody can
   find is a command nobody uses.
+- **Configuring a vendor is one command, and it finishes the job.** `/vendor
+  <id>` rebuilds the provider around the catalogue entry -- the wire, the
+  endpoint, the credential variable -- and **clears what the previous choice
+  implied**, because an explicit `base_url` beats a vendor and a leftover one
+  would send the next turn to the old endpoint carrying the new vendor's key.
+  If no key for the new vendor resolves, the credential prompt opens on the
+  spot rather than leaving the user to find `/key`. `save` writes the choice to
+  `provider.toml` *and* tells that prompt to write the key: a key saved for a
+  vendor no configuration names is a secret on disk with no reader, because
+  `resolve_provider_in` looks for a saved credential under the vendor the
+  configuration names. A vendor the catalogue marks as needing no key -- a
+  local server -- is not asked for one and is not reported as missing one.
+- **A model id is never guessed for a new vendor.** The model may be given on
+  the same line, and when it is not it is left exactly as it was with a note
+  saying whose it is. A vendor's catalogue is the vendor's, and the one id
+  compiled in is labelled an example.
 - **A command that needs no model works without a credential.** That is the
   whole point of opening first: `/worktree` and `/sandbox` are exactly what a
   user wants when something is wrong.

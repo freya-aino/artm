@@ -22,6 +22,7 @@
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Command {
     Help,
+    Keys,
     Model,
     Vendor,
     Key,
@@ -50,11 +51,13 @@ impl Command {
     /// Every command, in the order `/help` lists them.
     ///
     /// The order is by what a user reaches for, not alphabetical: `/help`
-    /// first because it is how the rest are found, then the four questions
+    /// first because it is how the rest are found, `/keys` beside it because
+    /// it is the other half of the same question, then the four questions
     /// about the current state, then the three that act, then the two that
     /// end things.
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 13] = [
         Self::Help,
+        Self::Keys,
         Self::Model,
         Self::Vendor,
         Self::Key,
@@ -73,6 +76,7 @@ impl Command {
     pub const fn name(self) -> &'static str {
         match self {
             Self::Help => "help",
+            Self::Keys => "keys",
             Self::Model => "model",
             Self::Vendor => "vendor",
             Self::Key => "key",
@@ -92,6 +96,7 @@ impl Command {
     pub const fn summary(self) -> &'static str {
         match self {
             Self::Help => "every command, one line each",
+            Self::Keys => "the keys this line answers",
             Self::Model => "which model answers; with an argument, change it",
             Self::Vendor => "the vendors artm can reach; with one named, use it",
             Self::Key => "type a credential; `/key save` also writes it, 0600",

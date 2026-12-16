@@ -915,6 +915,17 @@ pub fn mode_destination(action: &str) -> Option<Mode> {
 /// one of these: `d` is live only with the sidebar focused. It is a column
 /// rather than a second table because a default whose condition lived
 /// somewhere else would be a default `artm keys list` could not print.
+///
+/// **Nothing here is bound in insert mode, and nothing should be.** Every mode
+/// named below is one `<C-Space>` opens; insert mode is where the program in
+/// the pane is typing, and a default binding there takes a key away from it
+/// with no way for it to ask for it back. The agent in the next pane answers
+/// `^A`, `^E`, `^K`, `^L` and the rest exactly because this table leaves them
+/// alone, and so do a shell, a pager and vim. `artm`'s
+/// `ctrl_space_is_the_only_key_the_multiplexer_takes_in_insert_mode` sweeps
+/// every control byte and fails if one of them is ever taken. A *user* may
+/// still bind insert mode in their own `keymap.toml` — that is their pane to
+/// spend — but the defaults may not spend it for them.
 pub const DEFAULT_BINDINGS: &[(&str, &str, &str, When, &str)] = &[
     // --- modes ---
     ("normal", "i", "mode.insert", When::EVERYWHERE, "type into the pane again"),

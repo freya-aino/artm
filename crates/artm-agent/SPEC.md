@@ -169,6 +169,7 @@ what the program can do.
 | Command | Does | Needs a model? |
 |---|---|---|
 | `/help` | every command, one line each, from the same table the parser uses | no |
+| `/keys` | every editing key, one line each, from the same table the keys are answered against | no |
 | `/model` | what it is; with an argument, change it for the next turn | no |
 | `/sandbox` | the profile in force, and what degraded it | no |
 | `/worktree` | the path, the branch, and what is uncommitted in it | no |
@@ -226,6 +227,49 @@ Requirements on the set, which matter more than the set:
   spells them `DEL`, `BS` and `ESC DEL`, which the decoder tells apart;
   `<C-h>` cannot be told from `<C-BS>` under legacy encoding and is the word
   key too, which is the same trade a shell makes.
+
+  The whole set is the one every other single line of text on the machine
+  answers, and it is a set rather than a handful because a composer that
+  answers four of them and ignores the rest is worse than one that answers
+  none: the user stops trusting the keys they do know.
+
+  | Key | Does |
+  |---|---|
+  | `<C-a>` / `Home` | to the start of the line |
+  | `<C-e>` / `End` | to the end of it |
+  | `<C-b>` / `<C-f>` | back or forward one character, as the arrows do |
+  | `<M-b>` / `<M-f>` / `<C-Left>` / `<C-Right>` | back or forward one word |
+  | `<C-w>` / `<C-BS>` / `<M-BS>` | rub out the word behind the cursor |
+  | `<C-k>` | delete to the end of the line |
+  | `<C-u>` | throw the whole line away |
+  | `Delete` / `<C-d>` on a line with something on it | delete the character under the cursor |
+  | `<C-l>` | clear the screen, keeping the conversation |
+  | `PageUp` / `PageDown` | read back through the transcript |
+
+  Two of these carry a decision rather than a convention:
+
+  - **`<C-d>` is answered by the line, not by a mode.** On an empty composer it
+    ends the agent, as it has from the start; on a line with something on it it
+    deletes forward. A key that quits out from under a half-typed message is the
+    worse reading of an ambiguous key, and it is the reading a shell rejects
+    too.
+  - **`<C-l>` clears the screen and not the conversation.** `/clear` is the one
+    that puts a conversation aside; `<C-l>` is the terminal's gesture, and a
+    terminal's `<C-l>` scrolls what was there up out of the way rather than
+    destroying it. So the entries above the fold are still rendered, still in
+    the transcript, and still reachable with `PageUp` — the screen is blank
+    because a screenful of blank lines was left where the fold is, which is
+    what the terminal does and the only version of this that cannot lose
+    anything. The status row says the conversation is intact, because a key
+    that appears to have thrown a transcript away is worth one sentence.
+- **Every key but `<C-Space>` belongs to this program, and that is the
+  multiplexer's promise rather than this one's.** artm is modal: its own keys
+  live in normal mode and `<C-Space>` is the only door to it, so nothing in the
+  default keymap is bound in insert mode and every other byte reaches the pane
+  untouched. That is what makes the table above possible — `<C-l>` can mean
+  something here only because the multiplexer does not want it — and it is
+  tested from the other side, in `artm`'s `keys.rs`, by sweeping every control
+  byte and asserting that exactly one of them is taken.
 
 ### The pane beside the transcript
 

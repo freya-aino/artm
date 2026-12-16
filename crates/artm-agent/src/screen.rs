@@ -70,6 +70,27 @@ const ROWS_FOR_RULES: u16 = 12;
 /// How many rows the transcript keeps for itself when the command menu is up.
 const MIN_TRANSCRIPT_ROWS: usize = 2;
 
+/// The editing keys `/help` prints, in the order it prints them.
+///
+/// A table rather than prose, for the same reason the command summaries are one
+/// per row: this is a list a reader scans for the one key they wanted, and a
+/// paragraph makes them read all of it to find out it is not there.
+///
+/// Each of these is answered in [`Ui::key_inner`], and the pairing is checked:
+/// `every_key_help_row_is_a_key_that_does_something` presses every row.
+const KEY_HELP: &[(&str, &str)] = &[
+    ("^A / Home", "go to the start of the line"),
+    ("^E / End", "go to the end of the line"),
+    ("^B / ^F", "back or forward one character, as the arrows do"),
+    ("Alt+B / Alt+F", "back or forward one word, as Ctrl+arrow does"),
+    ("^W / Ctrl+Backspace", "rub out the word behind the cursor"),
+    ("^K", "delete to the end of the line"),
+    ("^U", "throw the whole line away"),
+    ("Delete", "delete the character under the cursor"),
+    ("^L", "clear the screen, keeping the conversation"),
+    ("PageUp / PageDown", "read back through the transcript"),
+];
+
 /// How wide the name-and-usage column is in `/help` and in the command menu.
 ///
 /// Fixed rather than measured, and shared by both so they line up. The
@@ -498,9 +519,15 @@ impl Ui {
                 Action::Handled
             }
             (KeyCode::Char('c'), true) => Action::Send(Control::Interrupt),
+            // `^D` is two keys in one, and the line decides which: a shell ends
+            // on it only at an empty prompt, and deletes forward otherwise.
+            // Quitting out from under a half-typed message would be the worse
+            // reading of an ambiguous key.
             (KeyCode::Char('d'), true) => {
                 if self.composer.is_empty() {
                     Action::Quit
+                } else if self.composer.delete() {
+                    Action::Handled
                 } else {
                     Action::Ignored
                 }
@@ -513,7 +540,88 @@ impl Ui {
                 self.composer.delete_word();
                 Action::Handled
             }
-            (KeyCode::Char(c), false) => {
+            // ---- the keys every single line of text already answers ----
+            //
+            // `^A`/`^E` and `^B`/`^F` are emacs' and readline's, which is to
+            // say they are the terminal's: a composer that answered `^A` by
+            // doing nothing would not be minimal, it would be the one text
+            // field on the machine that is broken. `Home`/`End` and the arrows
+            // below are the same four motions for a hand that reaches for those
+            // instead, and neither spelling is the canonical one.
+            (KeyCode::Char('a'), true) => {
+                self.composer.home();
+                Action::Handled
+            }
+            (KeyCode::Char('e'), true) => {
+                self.composer.end();
+                Action::Handled
+            }
+            (KeyCode::Char('b'), true) => {
+                self.composer.left();
+                Action::Handled
+            }
+            (KeyCode::Char('f'), true) => {
+                self.composer.right();
+                Action::Handled
+            }
+            (KeyCode::Char('k'), true) => {
+                if self.composer.kill_to_end() {
+                    Action::Handled
+                } else {
+                    Action::Ignored
+                }
+            }
+            // `^L` clears the screen and keeps the conversation, which is the
+            // whole distinction between it and `/clear`: a terminal's `^L`
+            // scrolls what was there up out of the way rather than destroying
+            // it, so this does too and `PageUp` reads straight back into it.
+            // The status row says so, because a key that appears to have
+            // thrown a transcript away is worth one sentence of reassurance.
+            (KeyCode::Char('l'), true) => {
+                self.chat.clear_view();
+                self.scroll = 0;
+                self.note("screen cleared - the conversation is intact, scroll up for it");
+                Action::Handled
+            }
+            // Word motions, in both spellings a terminal sends: `Esc b` arrives
+            // as Alt+B, and a terminal that encodes the chord sends
+            // Ctrl/Alt+Left. `^W` already deletes a word, so these are the
+            // motions that make its boundary useful.
+            (KeyCode::Char('b' | 'B'), false) if key.mods.contains(Mods::ALT) => {
+                self.composer.word_left();
+                Action::Handled
+            }
+            (KeyCode::Char('f' | 'F'), false) if key.mods.contains(Mods::ALT) => {
+                self.composer.word_right();
+                Action::Handled
+            }
+            (KeyCode::Left, _) if ctrl || key.mods.contains(Mods::ALT) => {
+                self.composer.word_left();
+                Action::Handled
+            }
+            (KeyCode::Right, _) if ctrl || key.mods.contains(Mods::ALT) => {
+                self.composer.word_right();
+                Action::Handled
+            }
+            // The key the composer never answered at all: `Backspace` had a
+            // branch and `Delete` fell through to `Action::Ignored`, so the
+            // only way to remove a character ahead of the cursor was to walk
+            // past it and come back.
+            (KeyCode::Delete, _) => {
+                if self.composer.delete() {
+                    Action::Handled
+                } else {
+                    Action::Ignored
+                }
+            }
+            // Not Alt+letter, which is a chord and not typing. Until the two
+            // word motions above existed nothing cared, and this arm typed the
+            // letter out of a modified key -- so Alt+F moved the cursor and
+            // Alt+G quietly inserted a `g`. SHIFT is deliberately still
+            // allowed through: a capital arrives as `Char('X')`, and a
+            // terminal that also reports the modifier must not thereby stop
+            // being able to type one.
+            (KeyCode::Char(c), false) if !key.mods.contains(Mods::ALT) => {
                 self.composer.insert(c);
                 Action::Handled
             }
@@ -634,9 +742,27 @@ impl Ui {
                     ));
                 }
                 text.push_str(
-                    "\n  A `/` opens this list under the line you are typing; each letter \
-                     narrows it,\n  the arrows move the mark, and <Tab> or Enter takes the \
-                     command it is on.\n  ^C interrupts a turn, ^D on an empty line leaves.",
+                    "\n  `/` opens this list as you type; letters narrow it, the arrows \
+                     move\n  the mark, <Tab> or Enter takes it. `/keys` lists the editing \
+                     keys.\n  ^C interrupts a turn, ^D on an empty line leaves.",
+                );
+                self.answer(text);
+            }
+            Command::Keys => {
+                // A command of its own rather than a paragraph in `/help`,
+                // because `/help` has to fit on a screen: twelve commands and
+                // ten keys is two screens, and the half that scrolled off was
+                // whichever one the reader was not looking for.
+                let mut text = String::from(
+                    "keys, answered by the line you type into and never sent:\n",
+                );
+                for (keys, what) in KEY_HELP {
+                    text.push_str(&format!("  {keys:<width$} {what}\n", width = HELP_NAME_COL));
+                }
+                text.push_str(
+                    "\n  ^C interrupts the turn in flight, ^D on an empty line leaves.\n  \
+                     artm's own panes and tabs are <C-Space> and nothing else,\n  so every \
+                     other key reaches this agent.",
                 );
                 self.answer(text);
             }
@@ -915,7 +1041,10 @@ impl Ui {
         let body = if self.setup {
             self.setup_lines(body_width)
         } else {
-            self.chat.lines(body_width, self.palette, self.glyphs)
+            // `room` is the gap `^L` leaves: a screenful, so the entries above
+            // the fold are pushed exactly off the top of a bottom-anchored
+            // view and `PageUp` reads back into them. See `Chat::clear_view`.
+            self.chat.lines(body_width, self.palette, self.glyphs, room)
         };
 
         // The transcript region, assembled before anything is pushed, because
@@ -2192,6 +2321,149 @@ mod tests {
 
     /// Nothing is drawn wider than the terminal, at any width worth drawing in,
     /// in either the transcript or the vendor list.
+    /// Every key `/keys` promises is a key that answers.
+    ///
+    /// The pairing `KEY_HELP`'s own doc comment claims. A documented key that
+    /// does nothing is worse than an undocumented one: the user stops looking
+    /// for the real spelling because they have been told this is it.
+    #[test]
+    fn every_key_help_row_is_a_key_that_does_something() {
+        let rows: &[(&str, &[Key])] = &[
+            ("^A / Home", &[Key::ctrl('a'), Key::plain(KeyCode::Home)]),
+            ("^E / End", &[Key::ctrl('e'), Key::plain(KeyCode::End)]),
+            ("^B / ^F", &[Key::ctrl('b'), Key::ctrl('f')]),
+            (
+                "Alt+B / Alt+F",
+                &[
+                    Key::new(KeyCode::Char('b'), Mods::ALT),
+                    Key::new(KeyCode::Char('f'), Mods::ALT),
+                    Key::new(KeyCode::Left, Mods::CTRL),
+                    Key::new(KeyCode::Right, Mods::CTRL),
+                    Key::new(KeyCode::Left, Mods::ALT),
+                    Key::new(KeyCode::Right, Mods::ALT),
+                ],
+            ),
+            (
+                "^W / Ctrl+Backspace",
+                &[Key::ctrl('w'), Key::new(KeyCode::Backspace, Mods::CTRL)],
+            ),
+            ("^K", &[Key::ctrl('k')]),
+            ("^U", &[Key::ctrl('u')]),
+            ("Delete", &[Key::plain(KeyCode::Delete)]),
+            ("^L", &[Key::ctrl('l')]),
+            ("PageUp / PageDown", &[
+                Key::plain(KeyCode::PageUp),
+                Key::plain(KeyCode::PageDown),
+            ]),
+        ];
+        assert_eq!(
+            rows.len(),
+            KEY_HELP.len(),
+            "a row was added to `/keys` without a key pressed for it here"
+        );
+        for ((label, keys), (documented, _)) in rows.iter().zip(KEY_HELP) {
+            assert_eq!(label, documented, "the two tables are in different orders");
+            for key in *keys {
+                let mut ui = ui();
+                typed(&mut ui, "fix the build");
+                // One character in from the end, so the keys that need
+                // something *ahead* of the cursor have something.
+                ui.key(Key::plain(KeyCode::Left));
+                assert_ne!(ui.key(*key), Action::Ignored, "{label} ({key:?}) does nothing");
+            }
+        }
+    }
+
+    /// `^L` is the terminal's gesture and not `/clear`: the screen goes, the
+    /// conversation stays, and scrolling up reads straight back into it.
+    #[test]
+    fn ctrl_l_clears_the_screen_and_keeps_the_conversation() {
+        let mut ui = ui();
+        ui.push(Entry::You { text: "the first thing said".to_owned() });
+        ui.push(Entry::Said { text: "and the answer to it".to_owned() });
+        assert!(texts(&ui).join("\n").contains("the first thing said"));
+
+        assert_eq!(ui.key(Key::ctrl('l')), Action::Handled);
+        assert!(
+            !texts(&ui).join("\n").contains("the first thing said"),
+            "the screen still shows what was cleared: {:#?}",
+            texts(&ui)
+        );
+        assert_eq!(ui.chat().len(), 2, "nothing was deleted");
+        assert_eq!(ui.chat().cleared(), 2);
+
+        // Scrollback, which is the half that makes it `^L` rather than a
+        // deletion with a friendlier name.
+        ui.key(Key::plain(KeyCode::PageUp));
+        assert!(
+            texts(&ui).join("\n").contains("the first thing said"),
+            "scrolling up did not reach the cleared entries: {:#?}",
+            texts(&ui)
+        );
+
+        // And what is said next appears on the fresh screen.
+        ui.key(Key::plain(KeyCode::PageDown));
+        ui.push(Entry::Said { text: "something after the clear".to_owned() });
+        let drawn = texts(&ui).join("\n");
+        assert!(drawn.contains("something after the clear"), "{drawn}");
+        assert!(!drawn.contains("the first thing said"), "{drawn}");
+    }
+
+    /// The editing keys, against a line with a cursor in the middle of it.
+    #[test]
+    fn the_editing_keys_move_and_cut_the_line_the_way_a_shell_does() {
+        let mut ui = ui();
+        typed(&mut ui, "fix the build");
+
+        ui.key(Key::ctrl('a'));
+        assert_eq!(ui.composer().cursor_col(), 0, "^A goes to the start");
+        ui.key(Key::ctrl('f'));
+        assert_eq!(ui.composer().cursor_col(), 1, "^F goes forward one");
+        ui.key(Key::ctrl('b'));
+        assert_eq!(ui.composer().cursor_col(), 0, "^B goes back one");
+        ui.key(Key::new(KeyCode::Char('f'), Mods::ALT));
+        assert_eq!(ui.composer().cursor_col(), 3, "Alt+F goes to the end of the word");
+        ui.key(Key::ctrl('e'));
+        assert_eq!(ui.composer().cursor_col(), 13, "^E goes to the end");
+        ui.key(Key::new(KeyCode::Left, Mods::CTRL));
+        assert_eq!(ui.composer().cursor_col(), 8, "Ctrl+Left goes back a word");
+
+        ui.key(Key::ctrl('k'));
+        assert_eq!(ui.composer().text(), "fix the ", "^K cuts to the end of the line");
+        ui.key(Key::plain(KeyCode::Delete));
+        assert_eq!(ui.composer().text(), "fix the ", "and Delete at the end does nothing");
+        ui.key(Key::ctrl('a'));
+        ui.key(Key::plain(KeyCode::Delete));
+        assert_eq!(ui.composer().text(), "ix the ", "Delete takes the character under it");
+    }
+
+    /// An unbound chord does nothing, rather than typing the letter in it.
+    #[test]
+    fn alt_with_an_unbound_letter_types_nothing() {
+        let mut ui = ui();
+        typed(&mut ui, "fix");
+        assert_eq!(ui.key(Key::new(KeyCode::Char('g'), Mods::ALT)), Action::Ignored);
+        assert_eq!(ui.composer().text(), "fix", "Alt+G inserted a character");
+        // And a capital still types, modifier reported or not.
+        for key in [Key::plain(KeyCode::Char('X')), Key::new(KeyCode::Char('X'), Mods::SHIFT)] {
+            let mut fresh = Ui::with_facts(SIZE, caps(), ready_facts());
+            assert_eq!(fresh.key(key), Action::Handled);
+            assert_eq!(fresh.composer().text(), "X");
+        }
+    }
+
+    /// `^D` is the one key with two meanings, and the line picks.
+    #[test]
+    fn ctrl_d_deletes_forward_on_a_line_with_something_on_it_and_leaves_on_an_empty_one() {
+        let mut ui = ui();
+        typed(&mut ui, "abc");
+        ui.key(Key::ctrl('a'));
+        assert_eq!(ui.key(Key::ctrl('d')), Action::Handled);
+        assert_eq!(ui.composer().text(), "bc", "^D did not quit out from under a typed line");
+        ui.key(Key::ctrl('u'));
+        assert_eq!(ui.key(Key::ctrl('d')), Action::Quit, "and an empty line still leaves");
+    }
+
     /// One long usage line must not spend every other row's summary.
     ///
     /// `/vendor`'s is 26 columns and it is a candidate the moment a `/` is

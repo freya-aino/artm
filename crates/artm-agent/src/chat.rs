@@ -243,6 +243,15 @@ pub const TAIL_LINES: usize = 16;
 #[derive(Debug, Default, Clone)]
 pub struct Chat {
     entries: Vec<Entry>,
+    /// How many entries `^L` has pushed above the top of the screen.
+    ///
+    /// A count and not a truncation, because `^L` in a terminal clears the
+    /// *view* and keeps the scrollback: what it does is scroll the screen's
+    /// worth of content up out of the way. This is the same gesture spelled for
+    /// a transcript -- the entries are all still here, still rendered, still
+    /// reachable by scrolling up -- and it is the reason `^L` is not `/clear`,
+    /// which puts a conversation aside and starts another.
+    cleared: usize,
 }
 
 impl Chat {
@@ -253,6 +262,21 @@ impl Chat {
 
     pub fn push(&mut self, entry: Entry) {
         self.entries.push(entry);
+    }
+
+    /// `^L`: put everything said so far above the top of the screen.
+    ///
+    /// Nothing is deleted. The next call to [`Self::lines`] leaves a blank gap
+    /// where the fold is, which the bottom-anchored transcript shows as an
+    /// empty screen, and scrolling up reads straight back into what was there.
+    pub fn clear_view(&mut self) {
+        self.cleared = self.entries.len();
+    }
+
+    /// Where the fold is, as a count of entries above it.
+    #[must_use]
+    pub const fn cleared(&self) -> usize {
+        self.cleared
     }
 
     #[must_use]
@@ -287,14 +311,35 @@ impl Chat {
     /// that is this workspace's rule, and a user whose terminal artm cannot see
     /// the colours of is the reason for it — so every assertion about what a
     /// transcript says can still be made against [`StyledLine::text`].
+    ///
+    /// `gap` is how many blank lines to leave where `^L` cleared the screen --
+    /// one screenful, which the caller knows and this does not. It is what
+    /// makes the fold behave the way a terminal's does: the rows above it are
+    /// pushed out of a bottom-anchored view rather than dropped, so `PageUp`
+    /// still reaches them. Zero when nothing has been cleared, and zero is also
+    /// what a caller passes when it wants the transcript whole.
     #[must_use]
-    pub fn lines(&self, width: u16, palette: Palette, glyphs: Glyphs) -> Vec<StyledLine> {
+    pub fn lines(
+        &self,
+        width: u16,
+        palette: Palette,
+        glyphs: Glyphs,
+        gap: usize,
+    ) -> Vec<StyledLine> {
         let mut out = Vec::new();
         for (i, entry) in self.entries.iter().enumerate() {
             if i > 0 {
                 out.push(StyledLine::default());
             }
+            // Before this entry rather than after the last cleared one, so a
+            // `^L` with nothing said since still leaves its gap at the end.
+            if i == self.cleared {
+                out.extend(std::iter::repeat_n(StyledLine::default(), gap));
+            }
             out.extend(render(entry, width, palette, glyphs));
+        }
+        if self.cleared >= self.entries.len() {
+            out.extend(std::iter::repeat_n(StyledLine::default(), gap));
         }
         out
     }
@@ -498,7 +543,7 @@ mod tests {
     /// styling would be carrying meaning, and this workspace's rule is that it
     /// must not.
     fn rendered(chat: &Chat, width: u16) -> Vec<String> {
-        chat.lines(width, Palette::default(), Glyphs::default())
+        chat.lines(width, Palette::default(), Glyphs::default(), 0)
             .iter()
             .map(StyledLine::text)
             .collect()

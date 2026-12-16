@@ -7,11 +7,19 @@
 //! release as surely as in debug, and the way to be sure it never does is to
 //! test it without a terminal in the way.
 //!
-//! What it deliberately is not: multi-line, history-browsing, or
-//! readline-compatible. A composer that grew those would be a small editor
-//! nobody asked for, and the keys it would need (`Up` for history) are the keys
-//! a transcript wants for scrolling. The one gesture it does owe is submitting,
-//! and `Enter` is it.
+//! What it deliberately is not: multi-line or history-browsing. A composer that
+//! grew those would be a small editor nobody asked for, and the keys it would
+//! need (`Up` for history) are the keys a transcript wants for scrolling. The
+//! one gesture it does owe is submitting, and `Enter` is it.
+//!
+//! The *editing* keys are another matter, and this used to disclaim them too.
+//! `^A`, `^E`, `^K`, `^W`, `^U` and Alt+B/F are not a feature a line editor
+//! adds, they are what a hand that has used a shell, a browser address bar or
+//! any other single line of text already knows -- a composer that answers
+//! `^A` by typing nothing is not minimal, it is broken. So the motions and the
+//! kills are here, one method each, and `screen.rs` is the only thing that
+//! decides which key reaches which. What is still refused is anything that
+//! needs a second line or a history.
 
 /// One line of input, and where the cursor is in it.
 #[derive(Debug, Default, Clone)]
@@ -77,6 +85,23 @@ impl Composer {
         true
     }
 
+    /// Delete the character under the cursor. `false` when there was none.
+    ///
+    /// `Delete`, and `^D` on a line that is not empty -- which is why `^D`'s
+    /// other meaning is reachable only on an empty one: a key that both edits
+    /// and quits has to pick by something, and "there is nothing left to edit"
+    /// is the same rule a shell uses.
+    pub fn delete(&mut self) -> bool {
+        if self.text[self.cursor..].chars().next().is_none() {
+            return false;
+        }
+        // `String::remove` takes a byte index on a character boundary and
+        // removes the whole character there, which is exactly the invariant
+        // `cursor` carries.
+        self.text.remove(self.cursor);
+        true
+    }
+
     /// Delete the word before the cursor, as `^W` does in a shell.
     pub fn delete_word(&mut self) {
         let head = &self.text[..self.cursor];
@@ -86,7 +111,35 @@ impl Composer {
         self.cursor = start;
     }
 
-    /// Throw the line away, as `^U` does.
+    /// Delete from the cursor to the end of the line, as `^K` does.
+    /// `false` when the cursor was already at the end.
+    pub fn kill_to_end(&mut self) -> bool {
+        if self.cursor == self.text.len() {
+            return false;
+        }
+        self.text.truncate(self.cursor);
+        true
+    }
+
+    /// Move to the start of the word before the cursor, as `Alt+B` does.
+    ///
+    /// The same boundary [`Self::delete_word`] deletes to, deliberately: a
+    /// motion and a kill that disagreed about where a word starts would make
+    /// `Alt+B` then `^K` delete something other than what `^W` does.
+    pub fn word_left(&mut self) {
+        let head = &self.text[..self.cursor];
+        let trimmed = head.trim_end_matches(' ');
+        self.cursor = trimmed.rfind(' ').map_or(0, |i| i + 1);
+    }
+
+    /// Move past the word after the cursor, as `Alt+F` does.
+    pub fn word_right(&mut self) {
+        let tail = &self.text[self.cursor..];
+        let spaces = tail.len() - tail.trim_start_matches(' ').len();
+        let rest = &tail[spaces..];
+        self.cursor += spaces + rest.find(' ').unwrap_or(rest.len());
+    }
+
     /// Replace what is typed, putting the cursor at the end.
     ///
     /// For `<Tab>` completion, which is the only thing that writes into the
@@ -98,6 +151,7 @@ impl Composer {
         self.insert_str(&text.into());
     }
 
+    /// Throw the line away, as `^U` does.
     pub fn clear(&mut self) {
         self.text.clear();
         self.cursor = 0;
@@ -212,6 +266,91 @@ mod tests {
         assert_eq!(c.text(), "");
         c.delete_word();
         assert_eq!(c.text(), "", "and an empty line survives being asked again");
+    }
+
+    #[test]
+    fn deleting_forward_takes_the_character_under_the_cursor() {
+        let mut c = with("abc");
+        assert!(!c.delete(), "nothing is under a cursor at the end");
+        c.home();
+        assert!(c.delete());
+        assert_eq!(c.text(), "bc");
+        assert_eq!(c.cursor_col(), 0, "and the cursor stays where it was");
+    }
+
+    /// The operation a byte-indexed cursor would panic on, which is why this
+    /// module exists at all.
+    #[test]
+    fn deleting_forward_never_splits_a_multi_byte_character() {
+        let mut c = with("héllo ✓ wörld");
+        c.home();
+        while c.delete() {}
+        assert!(c.is_empty(), "{:?}", c.text());
+        assert_eq!(c.cursor_col(), 0);
+    }
+
+    #[test]
+    fn killing_to_the_end_leaves_what_is_behind_the_cursor() {
+        let mut c = with("fix the build");
+        assert!(!c.kill_to_end(), "there is nothing ahead of a cursor at the end");
+        for _ in 0..5 {
+            c.left();
+        }
+        assert!(c.kill_to_end());
+        assert_eq!(c.text(), "fix the ");
+        assert_eq!(c.cursor_col(), 8, "the cursor is where the line now ends");
+    }
+
+    /// The motions and `^W` have to agree about where a word starts, or
+    /// Alt+B then `^K` would cut something other than the word `^W` deletes.
+    #[test]
+    fn the_word_motions_land_on_the_same_boundary_delete_word_uses() {
+        let mut c = with("fix the build   ");
+        c.word_left();
+        assert_eq!(c.cursor_col(), 8, "past the trailing spaces and onto `build`");
+        c.word_left();
+        assert_eq!(c.cursor_col(), 4);
+        c.word_left();
+        assert_eq!(c.cursor_col(), 0);
+        c.word_left();
+        assert_eq!(c.cursor_col(), 0, "and the start of the line is a floor");
+
+        c.word_right();
+        assert_eq!(c.cursor_col(), 3, "the end of `fix`");
+        c.word_right();
+        assert_eq!(c.cursor_col(), 7);
+        c.word_right();
+        assert_eq!(c.cursor_col(), 13);
+        c.word_right();
+        assert_eq!(c.cursor_col(), 16, "and the end of the line is a ceiling");
+
+        // The same boundary, reached the other way: a word motion followed by
+        // a kill to the end cuts exactly the word `^W` would have deleted.
+        let mut a = with("fix the build");
+        a.word_left();
+        a.kill_to_end();
+        let mut b = with("fix the build");
+        b.delete_word();
+        assert_eq!(a.text(), b.text());
+    }
+
+    #[test]
+    fn the_word_motions_never_split_a_multi_byte_character() {
+        let mut c = with("héllo wörld ✓✓");
+        c.home();
+        for _ in 0..5 {
+            c.word_right();
+        }
+        assert_eq!(c.cursor_col(), 14, "at the end, in characters");
+        for _ in 0..5 {
+            c.word_left();
+        }
+        assert_eq!(c.cursor_col(), 0);
+        // The invariant itself: the cursor is always on a boundary, which an
+        // insert at that position would panic on if it were not.
+        c.word_right();
+        c.insert('→');
+        assert_eq!(c.text(), "héllo→ wörld ✓✓");
     }
 
     /// Pasting a stack trace into a one-line composer is an ordinary thing to

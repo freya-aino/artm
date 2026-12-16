@@ -1081,6 +1081,70 @@ mod tests {
         assert_eq!(only_pane(&r.feed(b"\x1b[A")), b"\x1b[A".to_vec());
     }
 
+    /// **`<C-Space>` is the only key the multiplexer takes in insert mode.**
+    ///
+    /// Swept rather than asserted one key at a time, because this is a property
+    /// of the whole default keymap and not of a list somebody remembered to
+    /// extend. Every C0 control byte is fed to a fresh router, and exactly one
+    /// of them -- NUL, which is `<C-Space>` -- is allowed to be anything other
+    /// than bytes on their way to the pane.
+    ///
+    /// What it protects is the program in the pane. An agent, a shell, a pager
+    /// and vim all expect `^A`, `^E`, `^K`, `^L`, `^R` to mean what they mean
+    /// everywhere else, and a default binding in insert mode would take one of
+    /// them away with no way for the program to ask for it back. Normal mode is
+    /// where artm's own keys live, and `<C-Space>` is the door to it.
+    #[test]
+    fn ctrl_space_is_the_only_key_the_multiplexer_takes_in_insert_mode() {
+        for byte in 0x00..=0x1fu8 {
+            // `ESC` is the front of every escape sequence, so a lone one is
+            // held by the decoder rather than dispatched; it has its own test
+            // (`escape_does_not_switch_modes_because_vim_runs_inside_panes`).
+            if byte == 0x1b {
+                continue;
+            }
+            let mut r = router();
+            let d = r.feed(&[byte]);
+            if byte == 0x00 {
+                assert_eq!(
+                    d,
+                    vec![Dispatch::Pending("<C-Space>".to_owned())],
+                    "<C-Space> is artm's one key and must still open a chord"
+                );
+                continue;
+            }
+            assert_eq!(
+                only_pane(&d),
+                vec![byte],
+                "the multiplexer took control byte {byte:#04x} in insert mode; \
+                 only <C-Space> may be taken"
+            );
+            assert_eq!(r.mode(), Mode::Insert, "and nothing may change the mode");
+        }
+    }
+
+    /// The same promise, for the keys this costs most: the ones an agent's own
+    /// line editor answers.
+    #[test]
+    fn the_agents_editing_keys_reach_it_untouched() {
+        let mut r = router();
+        for (bytes, name) in [
+            (&b"\x01"[..], "^A"),
+            (&b"\x05"[..], "^E"),
+            (&b"\x0b"[..], "^K"),
+            (&b"\x0c"[..], "^L"),
+            (&b"\x15"[..], "^U"),
+            (&b"\x17"[..], "^W"),
+            (&b"\x1bb"[..], "Alt+B"),
+            (&b"\x1bf"[..], "Alt+F"),
+            (&b"\x1b[3~"[..], "Delete"),
+            (&b"\x1b[1;5D"[..], "Ctrl+Left"),
+        ] {
+            let d = r.feed(bytes);
+            assert_eq!(only_pane(&d), bytes.to_vec(), "{name} must reach the agent");
+        }
+    }
+
     // ---- passthrough ----
 
     /// The reason passthrough is checked before the keymap: artm eating a

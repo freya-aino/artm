@@ -222,6 +222,13 @@ impl InputDecoder {
                     out.push(InputEvent::Key(Key::plain(KeyCode::Esc)));
                     self.pending.clear();
                     self.pending.push(0x1b);
+                } else if b == 0x7f || b == 0x08 {
+                    // Alt+Backspace, the other key hands reach for to rub out
+                    // a word. Without this it decoded as Alt+<DEL>, a
+                    // character nobody can type and nothing matches.
+                    self.state = State::Ground;
+                    self.pending.clear();
+                    out.push(InputEvent::Key(Key::new(KeyCode::Backspace, Mods::ALT)));
                 } else {
                     // ESC followed by a character is Alt+character.
                     self.state = State::Ground;
@@ -311,7 +318,13 @@ impl InputDecoder {
             b'\r' => out.push(InputEvent::Key(Key::plain(KeyCode::Enter))),
             b'\n' => out.push(InputEvent::Key(Key::plain(KeyCode::Enter))),
             b'\t' => out.push(InputEvent::Key(Key::plain(KeyCode::Tab))),
-            0x7f | 0x08 => out.push(InputEvent::Key(Key::plain(KeyCode::Backspace))),
+            0x7f => out.push(InputEvent::Key(Key::plain(KeyCode::Backspace))),
+            // `BS` is what a terminal sends for Ctrl+Backspace, where plain
+            // Backspace is `DEL`. They used to be folded together here, which
+            // cost the composer its delete-the-last-word key. The ambiguity
+            // this leaves is Ctrl+H, which legacy encoding cannot tell apart
+            // from Ctrl+Backspace at all; a shell makes the same trade.
+            0x08 => out.push(InputEvent::Key(Key::new(KeyCode::Backspace, Mods::CTRL))),
             // Other C0 controls are Ctrl+letter.
             0x01..=0x1a => {
                 let c = (b - 1 + b'a') as char;
@@ -489,6 +502,8 @@ pub fn encode(key: Key, app_cursor_keys: bool) -> Vec<u8> {
         (KeyCode::Esc, _) => vec![0x1b],
         (KeyCode::Tab, m) if m.contains(Mods::SHIFT) => b"\x1b[Z".to_vec(),
         (KeyCode::Tab, _) => vec![b'\t'],
+        (KeyCode::Backspace, m) if m.contains(Mods::ALT) => vec![0x1b, 0x7f],
+        (KeyCode::Backspace, m) if m.contains(Mods::CTRL) => vec![0x08],
         (KeyCode::Backspace, _) => vec![0x7f],
         (KeyCode::Up, _) => vec![0x1b, csi, b'A'],
         (KeyCode::Down, _) => vec![0x1b, csi, b'B'],
@@ -566,6 +581,33 @@ mod tests {
         assert_eq!(keys(b"\r"), vec![Key::plain(KeyCode::Enter)]);
         assert_eq!(keys(b"\t"), vec![Key::plain(KeyCode::Tab)]);
         assert_eq!(keys(&[0x7f]), vec![Key::plain(KeyCode::Backspace)]);
+    }
+
+    /// `DEL` and `BS` are two keys, not one spelling of one key: a terminal
+    /// sends `DEL` for Backspace and `BS` for Ctrl+Backspace, and folding them
+    /// together left the composer with no way to rub out a word.
+    #[test]
+    fn backspace_and_ctrl_backspace_are_told_apart() {
+        assert_eq!(keys(&[0x7f]), vec![Key::plain(KeyCode::Backspace)]);
+        assert_eq!(keys(&[0x08]), vec![Key::new(KeyCode::Backspace, Mods::CTRL)]);
+        assert_eq!(
+            keys(&[0x1b, 0x7f]),
+            vec![Key::new(KeyCode::Backspace, Mods::ALT)],
+            "readline's spelling of the same gesture"
+        );
+    }
+
+    /// Each of the three round-trips through `encode`, so a pane's child is
+    /// told which key was pressed rather than being told Backspace three times.
+    #[test]
+    fn the_backspaces_round_trip_through_encode() {
+        for key in [
+            Key::plain(KeyCode::Backspace),
+            Key::new(KeyCode::Backspace, Mods::CTRL),
+            Key::new(KeyCode::Backspace, Mods::ALT),
+        ] {
+            assert_eq!(keys(&encode(key, false)), vec![key], "{key:?}");
+        }
     }
 
     #[test]

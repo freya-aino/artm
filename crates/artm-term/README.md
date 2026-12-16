@@ -31,7 +31,7 @@ declares `artm-proto` and uses nothing from it. The design is in
 | `appearance` | `Appearance`, `AppearanceProbe` — asking the terminal whether it is light or dark, and the luminance fallback when it will not say | 10 |
 | `render_prof` | Opt-in diff counters: scanned cells, changed cells, changed runs, bytes emitted | 4 |
 
-**122 tests, all passing** on 2026-12-12 through `./scripts/test.sh artm-term`,
+**136 tests, all passing** on 2026-12-16 through `./scripts/test.sh artm-term`,
 which runs the suite under the memory cap. Sixteen of those are new, and they
 cover the three things copy-on-select needed from this crate and did not have:
 

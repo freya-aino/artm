@@ -196,6 +196,13 @@ Requirements on the set, which matter more than the set:
 - **Commands are not the keymap.** This program is not the multiplexer and has
   no modes; `<C-c>` interrupts, `<C-d>` on an empty composer quits, and both
   say so on the status row rather than being discovered.
+- **The editing keys are a shell's, in both spellings.** `<C-w>` rubs out the
+  word behind the cursor and so do `<C-BS>` and `<M-BS>`, because the hands
+  arriving at this composer have come from a shell *and* from every other text
+  field. The two are one gesture and not two bindings to learn. A terminal
+  spells them `DEL`, `BS` and `ESC DEL`, which the decoder tells apart;
+  `<C-h>` cannot be told from `<C-BS>` under legacy encoding and is the word
+  key too, which is the same trade a shell makes.
 
 ### Carrying on an interrupted run
 

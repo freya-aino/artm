@@ -349,6 +349,18 @@ impl Ui {
                 self.composer.insert(' ');
                 Action::Handled
             }
+            // Ctrl+Backspace rubs out the word behind the cursor, which is
+            // what a hand that has used any other text field expects; `^W` is
+            // the same key for a hand that has used a shell. Alt+Backspace is
+            // readline's spelling of it, and costs nothing to accept.
+            (KeyCode::Backspace, _) if ctrl || key.mods.contains(Mods::ALT) => {
+                if self.composer.cursor_col() == 0 {
+                    Action::Ignored
+                } else {
+                    self.composer.delete_word();
+                    Action::Handled
+                }
+            }
             (KeyCode::Backspace, _) => {
                 if self.composer.backspace() {
                     Action::Handled
@@ -1742,6 +1754,41 @@ mod tests {
             );
             assert_eq!(pos.row, ui.composer_row(), "and on the composer's row");
         }
+    }
+
+    /// `^W` is a shell's spelling and Ctrl+Backspace is everything else's; both
+    /// rub out the word behind the cursor.
+    #[test]
+    fn ctrl_backspace_deletes_the_word_behind_the_cursor() {
+        for key in [
+            Key::ctrl('w'),
+            Key::new(KeyCode::Backspace, Mods::CTRL),
+            Key::new(KeyCode::Backspace, Mods::ALT),
+        ] {
+            let mut ui = ui();
+            typed(&mut ui, "fix the build");
+            assert_eq!(ui.key(key), Action::Handled, "{key:?}");
+            assert_eq!(ui.composer().text(), "fix the ", "{key:?}");
+            assert_eq!(ui.key(key), Action::Handled, "{key:?}");
+            assert_eq!(ui.composer().text(), "fix ", "{key:?}");
+        }
+    }
+
+    #[test]
+    fn ctrl_backspace_on_an_empty_line_does_nothing() {
+        let mut ui = ui();
+        assert_eq!(ui.key(Key::new(KeyCode::Backspace, Mods::CTRL)), Action::Ignored);
+        assert!(ui.composer().is_empty());
+    }
+
+    /// Plain Backspace is still one character, which is the binding that a
+    /// too-eager Ctrl+Backspace would have eaten.
+    #[test]
+    fn plain_backspace_is_still_one_character() {
+        let mut ui = ui();
+        typed(&mut ui, "fix the build");
+        assert_eq!(ui.key(Key::plain(KeyCode::Backspace)), Action::Handled);
+        assert_eq!(ui.composer().text(), "fix the buil");
     }
 
     #[test]

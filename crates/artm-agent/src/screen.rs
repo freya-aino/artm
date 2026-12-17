@@ -133,10 +133,29 @@ pub enum Action {
     /// [`artm_provider::vendor`] opens with, so an example is shown and never
     /// silently used.
     SetVendor {
-        vendor: &'static artm_provider::Vendor,
+        vendor: artm_provider::Vendor,
         model: Option<artm_provider::Model>,
         save: bool,
     },
+    /// Put this text on the clipboard.
+    ///
+    /// Carried out by the binary because the clipboard is the terminal's, and
+    /// this type does not own one: what reaches it is an `OSC 52`, written by
+    /// the backend, which is also the only thing that can report whether the
+    /// write was refused for being too large. Never empty — a selection with no
+    /// text in it is not a copy, because a terminal that honoured one would
+    /// erase whatever the user copied before it.
+    Copy(String),
+    /// `/model list`: ask the vendors what they serve.
+    ///
+    /// Carried out by the binary because answering it is a request per vendor
+    /// over a network, and this type draws a screen — the same division
+    /// [`Self::SetVendor`] is on. What comes back arrives as ordinary notes, in
+    /// the transcript, where every other answer to a command lands.
+    ///
+    /// `vendor` is `Some` when the line named one, which is how a catalogue too
+    /// long to read whole is read one vendor at a time.
+    ListModels { vendor: Option<String> },
     /// A credential the person typed, and whether to write it down.
     ///
     /// Carried out to the binary rather than handled here because applying one
@@ -150,6 +169,67 @@ pub enum Action {
     Handled,
     /// Nothing happened, so nothing needs drawing.
     Ignored,
+}
+
+/// One line, drawn as marked.
+///
+/// Reverse video rather than a colour, and that is the project's rule rather
+/// than a preference: a distinction a reader must not miss is carried by
+/// something other than a hue, and a selection highlight drawn as a background
+/// colour is invisible in a terminal whose theme happens to use that colour.
+/// The spans keep their own colours and attributes, so a marked command still
+/// reads as a command.
+fn reversed(line: &StyledLine) -> StyledLine {
+    StyledLine::new(line.spans().iter().cloned().map(|s| s.with(Attrs::REVERSE)).collect())
+}
+
+/// Where the transcript sits on the screen.
+///
+/// Rows from the top of the terminal, and how many columns of each one belong
+/// to the transcript rather than to the pane beside it. Both halves matter to a
+/// pointer: the first says which transcript row was clicked, the second says
+/// where the text stops and the padding starts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Layout {
+    /// The first screen row the transcript occupies.
+    pub top: u16,
+    /// How many rows it occupies.
+    pub rows: u16,
+    /// How many columns of each row are the transcript's.
+    pub cols: u16,
+}
+
+impl Layout {
+    /// Which transcript row a screen row is, if it is one at all.
+    #[must_use]
+    pub const fn row_at(self, screen_row: u16) -> Option<u16> {
+        if self.rows == 0 || screen_row < self.top || screen_row >= self.top + self.rows {
+            return None;
+        }
+        Some(screen_row - self.top)
+    }
+
+    /// The same, clamped into the transcript.
+    ///
+    /// The difference between the two is the difference between a press and a
+    /// drag: a drag that leaves the transcript means "keep going to the edge",
+    /// which is what every terminal does and what somebody who overshot
+    /// expects, while a press outside it is not a selection in it and clamping
+    /// one invents a gesture nobody made. The same division `artm`'s own
+    /// selection draws, for the same reason.
+    #[must_use]
+    pub const fn clamped_row(self, screen_row: u16) -> Option<u16> {
+        if self.rows == 0 {
+            return None;
+        }
+        if screen_row < self.top {
+            return Some(0);
+        }
+        if screen_row >= self.top + self.rows {
+            return Some(self.rows - 1);
+        }
+        Some(screen_row - self.top)
+    }
 }
 
 /// The whole interface.
@@ -177,6 +257,14 @@ pub struct Ui {
     glyphs: Glyphs,
     /// Whether the vendor list is showing instead of the transcript.
     setup: bool,
+    /// The vendors this agent can be pointed at: artm's own, plus whatever
+    /// `[[provider.vendors]]` added.
+    ///
+    /// Held rather than looked up globally because the catalogue is built from
+    /// the configuration in force — see `artm_provider::vendor` — so the list
+    /// `/vendor` draws and the list `resolve_provider_in` resolves against are
+    /// the same list by construction.
+    catalogue: artm_provider::Catalogue,
     /// A credential is being typed. `Some(save)` while the composer is masked.
     ///
     /// The composer is reused rather than given a second buffer, so there is
@@ -192,6 +280,13 @@ pub struct Ui {
     /// from the composer on every frame and a stored copy of it would be a
     /// second source of truth for what is on the screen.
     selected: usize,
+    /// What the pointer has marked in the transcript, if anything.
+    ///
+    /// Dropped whenever what is on the screen moves under it — a new entry, a
+    /// scroll, a resize — because a highlight over rows that have shifted is a
+    /// highlight over text the user did not mark, and the copy taken from it
+    /// would be of whatever moved into its place.
+    marked: Option<crate::select::Selection>,
     /// The standing facts drawn down the right-hand side. See [`crate::pane`].
     pane: Pane,
     compositor: Compositor,
@@ -207,6 +302,21 @@ impl Ui {
 
     #[must_use]
     pub fn with_facts(size: Size, caps: TermCaps, facts: Facts) -> Self {
+        Self::with_catalogue(size, caps, facts, artm_provider::Catalogue::builtin())
+    }
+
+    /// The whole interface, told which vendors exist.
+    ///
+    /// What the binary calls, because the binary is where the configuration is
+    /// read. [`Self::with_facts`] keeps the built-in catalogue, which is what a
+    /// test wants and what an interface opened without a configuration shows.
+    #[must_use]
+    pub fn with_catalogue(
+        size: Size,
+        caps: TermCaps,
+        facts: Facts,
+        catalogue: artm_provider::Catalogue,
+    ) -> Self {
         // The setup view opens by itself exactly when a turn could not be
         // taken. Not a dialog and not a modal: the composer stays usable, the
         // commands all work, and typing a message dismisses it.
@@ -224,8 +334,10 @@ impl Ui {
             palette: Palette::default(),
             glyphs: Glyphs::new(caps.unicode),
             setup,
+            catalogue,
             secret: None,
             selected: 0,
+            marked: None,
             pane: Pane::new(),
             compositor: Compositor::new(size, caps),
             size,
@@ -236,6 +348,15 @@ impl Ui {
     #[must_use]
     pub const fn chat(&self) -> &Chat {
         &self.chat
+    }
+
+    /// The vendors this agent can be pointed at.
+    ///
+    /// Read by the binary, which is what carries out an
+    /// [`Action::ListModels`]: the list it asks is the list this screen drew.
+    #[must_use]
+    pub const fn catalogue(&self) -> &artm_provider::Catalogue {
+        &self.catalogue
     }
 
     #[must_use]
@@ -342,7 +463,7 @@ impl Ui {
     /// debugging a 404 needs to see is the one turns are actually sent to.
     pub fn vendor_changed(
         &mut self,
-        vendor: &'static artm_provider::Vendor,
+        vendor: artm_provider::Vendor,
         endpoint: String,
         credential: Credential,
     ) {
@@ -353,6 +474,10 @@ impl Ui {
     }
 
     pub fn push(&mut self, entry: Entry) {
+        // What was marked was marked over the rows as they were. An entry
+        // arriving moves them, so the mark goes rather than sliding onto text
+        // nobody pointed at.
+        self.marked = None;
         self.chat.push(entry);
         // An arriving entry means there is something to read, so the vendor
         // list stops being the most useful thing on the screen.
@@ -389,6 +514,16 @@ impl Ui {
                 self.push(Entry::Note { text: format!("artm stopped: {reason}") });
             }
             Update::Running(command) => self.pane.set_running(command),
+            // The same gesture `^L` is, for the same reason: the conversation
+            // this screen was drawing has been put aside, so what is drawn of
+            // it goes above the fold rather than staying under a note that says
+            // a new one has started. Answers to commands go with it — they were
+            // answers about the old conversation.
+            Update::Cleared => {
+                self.chat.clear_view();
+                self.scroll = 0;
+                self.setup = false;
+            }
             Update::Changes(changes) => self.pane.set_changes(changes),
             Update::Ended => {
                 // Whatever it was running, it is not running it now.
@@ -767,6 +902,16 @@ impl Ui {
                 self.answer(text);
             }
             Command::Model => {
+                // `list` is a word rather than a flag because this interface
+                // has no flags, and it is checked before the id is parsed:
+                // `list` is also a perfectly legal model id at some vendor, and
+                // the one a user who typed it meant is the command.
+                let (word, rest) = argument
+                    .split_once(char::is_whitespace)
+                    .unwrap_or((argument, ""));
+                if word.eq_ignore_ascii_case("list") {
+                    return self.model_list(rest.trim());
+                }
                 if argument.is_empty() {
                     self.answer(format!(
                         "{} at {}{}",
@@ -844,6 +989,45 @@ impl Ui {
         Action::Handled
     }
 
+    /// `/model list`: which vendor, or all of them.
+    ///
+    /// Nothing is listed here, because nothing here can ask: the ids come from
+    /// the endpoints themselves, one request each, which is the whole argument
+    /// of [`artm_provider::models`] — a model list that is written down is a
+    /// model list that is wrong within a month, and wrong silently. What this
+    /// does is check that a named vendor is one this agent has, so a typo is
+    /// answered on the spot instead of after ten seconds of network.
+    fn model_list(&mut self, named: &str) -> Action {
+        if named.is_empty() {
+            self.answer(
+                "asking every vendor with a key what it serves - the ids are the vendor's own, \
+                 not artm's, so this is what they publish today",
+            );
+            return Action::ListModels { vendor: None };
+        }
+        let mut words = named.split_whitespace();
+        let id = words.next().unwrap_or_default();
+        if let Some(extra) = words.next() {
+            self.answer(format!(
+                "/model list takes one vendor or nothing, so {extra:?} is one word too many: \
+                 `/model list {id}`."
+            ));
+            return Action::Handled;
+        }
+        let Some((vendor_id, label)) =
+            self.catalogue.find(id).map(|v| (v.id.clone(), v.label.clone()))
+        else {
+            self.answer(format!(
+                "there is no vendor {id:?}: this agent knows {}. `/model list` with nothing \
+                 after it asks all of them.",
+                self.catalogue.ids().join(", ")
+            ));
+            return Action::Handled;
+        };
+        self.answer(format!("asking {label} what it serves"));
+        Action::ListModels { vendor: Some(vendor_id) }
+    }
+
     /// `/vendor`: the catalogue, or a vendor to use.
     ///
     /// Three forms, and the reason there are three rather than one is that
@@ -887,14 +1071,15 @@ impl Ui {
             );
             return Action::Handled;
         };
-        let Some(vendor) = artm_provider::vendor::find(id) else {
+        let Some(vendor) = self.catalogue.find(id).cloned() else {
             // Named back, with the alternatives, in the same words
             // `resolve_provider_in` uses for the same mistake in a
             // configuration file -- one error for one error.
             self.answer(format!(
-                "there is no vendor {id:?}: artm knows {}. Any other endpoint speaking the \
-                 OpenAI shape works too, by setting provider.base_url in artm's config.",
-                artm_provider::vendor::ids().join(", ")
+                "there is no vendor {id:?}: this agent knows {}. Any other endpoint is one \
+                 [[provider.vendors]] entry in artm's config away - an id, a base_url and the \
+                 name of the variable its key is in.",
+                self.catalogue.ids().join(", ")
             ));
             return Action::Handled;
         };
@@ -918,11 +1103,105 @@ impl Ui {
                  many: `/vendor {}{} {}`.",
                 if save { "save " } else { "" },
                 vendor.id,
-                model.map_or_else(|| vendor.example_model.to_owned(), |m| m.id().to_owned())
+                model.map_or_else(
+                    || {
+                        if vendor.example_model.is_empty() {
+                            "<model-id>".to_owned()
+                        } else {
+                            vendor.example_model.clone()
+                        }
+                    },
+                    |m| m.id().to_owned()
+                )
             ));
             return Action::Handled;
         }
         Action::SetVendor { vendor, model, save }
+    }
+
+    /// One mouse report: press to mark a line, drag to mark more, release to
+    /// copy.
+    ///
+    /// **Copy on select, which is the request.** There is no second gesture and
+    /// no key to press afterwards: the line somebody dragged over is on the
+    /// clipboard by the time they have let go. A wheel notch is not a gesture
+    /// here — scrolling is `PageUp` and `PageDown`, and acting on a wheel as
+    /// though it were a click is what makes a scroll replace a selection.
+    ///
+    /// The transcript is the only surface this marks. The header, the composer,
+    /// the status row and the pane are artm's own furniture: a selection of a
+    /// status row is a different feature with no demand behind it, and a
+    /// selection of the pane would be a selection of a file list whose text is
+    /// already in `git status`.
+    pub fn mouse(&mut self, m: artm_term::MouseEvent) -> Action {
+        if m.wheel.is_some() {
+            return Action::Ignored;
+        }
+        let placed = self.layout();
+        if m.is_press() {
+            // A press replaces whatever was marked, and a press outside the
+            // transcript marks nothing rather than marking its nearest row.
+            self.marked = placed.row_at(m.row).map(crate::select::Selection::begin);
+            self.dirty = true;
+            return Action::Handled;
+        }
+        if m.is_drag() {
+            let Some(row) = placed.clamped_row(m.row) else { return Action::Ignored };
+            let Some(marked) = self.marked.as_mut() else { return Action::Ignored };
+            marked.extend(row);
+            self.dirty = true;
+            return Action::Handled;
+        }
+        if !m.is_release() {
+            return Action::Ignored;
+        }
+        let Some(row) = placed.clamped_row(m.row) else { return Action::Ignored };
+        let Some(marked) = self.marked.as_mut() else { return Action::Ignored };
+        if marked.is_settled() {
+            return Action::Ignored;
+        }
+        marked.extend(row);
+        marked.settle();
+        self.dirty = true;
+        let text = self.selected_text();
+        if text.is_empty() {
+            // A click on the blank space below a short transcript. Not a copy:
+            // see `crate::select`. The mark is dropped, because a highlight
+            // over nothing is a highlight that says something was taken.
+            self.marked = None;
+            return Action::Handled;
+        }
+        Action::Copy(text)
+    }
+
+    /// The text under the mark, taken at the transcript's own edge.
+    ///
+    /// The rows are re-rendered rather than read back out of the compositor,
+    /// because the compositor holds the *screen* — the transcript, the padding
+    /// and the pane in one row of cells — and the padding is exactly what must
+    /// not be copied. Narrowing to `layout().cols` here is the other half of
+    /// what `crate::select` does with the gutter.
+    #[must_use]
+    pub fn selected_text(&self) -> String {
+        let Some(marked) = self.marked else { return String::new() };
+        let placed = self.layout();
+        let all = self.rows();
+        let rows: Vec<String> = (0..placed.rows)
+            .map(|row| {
+                all.get(usize::from(placed.top) + usize::from(row))
+                    .map(|line| {
+                        line.text().chars().take(usize::from(placed.cols)).collect::<String>()
+                    })
+                    .unwrap_or_default()
+            })
+            .collect();
+        marked.text(&rows, self.glyphs.rail())
+    }
+
+    /// What is marked, for a test and for the renderer.
+    #[must_use]
+    pub const fn marked(&self) -> Option<crate::select::Selection> {
+        self.marked
     }
 
     /// Paste arrives as text rather than as keys, so it never submits.
@@ -932,6 +1211,9 @@ impl Ui {
     }
 
     pub fn resize(&mut self, size: Size) {
+        // The transcript is re-wrapped at the new width, so the rows a mark
+        // named are not the rows it was made of.
+        self.marked = None;
         self.size = size;
         self.compositor.resize(size);
         self.dirty = true;
@@ -982,6 +1264,29 @@ impl Ui {
         Ok(ops)
     }
 
+    /// Where the transcript is on the screen, in rows and columns.
+    ///
+    /// One function, read by [`Self::rows`] when it draws and by
+    /// [`Self::mouse`] when it interprets a pointer, because the alternative is
+    /// the same arithmetic written twice and a highlight that lands one row off
+    /// the text it is highlighting the first time the header yields.
+    fn layout(&self) -> Layout {
+        let (header, rules) = self.chrome();
+        let top = u16::from(header) + u16::from(header && rules);
+        let height = usize::from(self.size.rows);
+        let used = usize::from(top) + 2 + usize::from(rules);
+        let room = height.saturating_sub(used);
+        // The menu stands between the transcript and the composer and takes its
+        // rows from the transcript's, so it is part of this arithmetic and not
+        // a correction applied afterwards.
+        let menu = self.menu_lines(self.size.cols, room.saturating_sub(MIN_TRANSCRIPT_ROWS)).len();
+        Layout {
+            top,
+            rows: u16::try_from(room.saturating_sub(menu)).unwrap_or(u16::MAX),
+            cols: self.size.cols.saturating_sub(self.pane_width()),
+        }
+    }
+
     /// Which rows of chrome this terminal is tall enough for.
     ///
     /// The yielding order, written down because it is a decision rather than an
@@ -1019,24 +1324,26 @@ impl Ui {
         }
 
         // What is left after the chrome above and the composer and status row
-        // below.
+        // below, and after the command menu — which stands between the
+        // transcript and the composer and takes its rows from the transcript's:
+        // the transcript keeps two, whatever the menu would like, because a
+        // menu that pushed the transcript off the screen would answer a
+        // question nobody asked by hiding the answer to the one they did.
+        //
+        // The same arithmetic a pointer is resolved through, so the highlight
+        // and the text cannot be a row apart. See `Self::layout`.
         let used = rows.len() + 2 + usize::from(rules);
-        let room = height.saturating_sub(used);
-
-        // The command menu stands between the transcript and the composer, and
-        // takes its rows from the transcript's: the transcript keeps two,
-        // whatever the menu would like, because a menu that pushed the
-        // transcript off the screen would answer a question nobody asked by
-        // hiding the answer to the one they did.
-        let menu = self.menu_lines(width, room.saturating_sub(MIN_TRANSCRIPT_ROWS));
-        let room = room.saturating_sub(menu.len());
+        let menu = self
+            .menu_lines(width, height.saturating_sub(used).saturating_sub(MIN_TRANSCRIPT_ROWS));
+        let placed = self.layout();
+        let room = usize::from(placed.rows);
 
         // The pane takes a fixed column off the right of the transcript, and
         // of nothing else: the header and the status row are about the whole
         // agent, the composer is the full width of what you can type, and a
         // divider through any of them would be dividing one thing from itself.
         let pane_width = self.pane_width();
-        let body_width = width.saturating_sub(pane_width);
+        let body_width = placed.cols;
 
         let body = if self.setup {
             self.setup_lines(body_width)
@@ -1082,6 +1389,17 @@ impl Ui {
             middle.push(StyledLine::default());
         }
         middle.truncate(room);
+
+        // The highlight goes on *before* the pane is merged in, so what is
+        // marked is the transcript and never the standing facts beside it — the
+        // same boundary the copied text is taken at. See `crate::select`.
+        if let Some(marked) = self.marked {
+            for row in marked.rows() {
+                if let Some(line) = middle.get_mut(usize::from(row)) {
+                    *line = reversed(line);
+                }
+            }
+        }
 
         let pane = if pane_width > 0 {
             self.pane.lines(pane_width, middle.len(), self.palette, self.glyphs)
@@ -1500,8 +1818,7 @@ impl Ui {
         // The ones whose key is already in this environment come first and are
         // marked. Somebody with OPENAI_API_KEY already exported should be told
         // that, not asked to go and find a key they have.
-        let ready: Vec<&artm_provider::Vendor> =
-            artm_provider::VENDORS.iter().filter(|v| v.is_ready() && v.needs_key).collect();
+        let ready: Vec<&artm_provider::Vendor> = self.catalogue.ready();
         if !ready.is_empty() {
             out.push(StyledLine::new(vec![
                 Span::fg("ready in this shell", p.success).with(Attrs::BOLD),
@@ -1512,7 +1829,7 @@ impl Ui {
             out.push(StyledLine::default());
             out.push(StyledLine::new(vec![Span::plain("the rest").with(Attrs::DIM)]));
         }
-        for v in artm_provider::VENDORS {
+        for v in &self.catalogue {
             if v.is_ready() && v.needs_key {
                 continue;
             }
@@ -1550,9 +1867,13 @@ impl Ui {
         // rendering of this list did.
         const LABEL: usize = 22;
         const VARIABLE: usize = 22;
-        line.push(Span::plain(pad(&clip(v.label, LABEL, self.glyphs), LABEL)));
+        line.push(Span::plain(pad(&clip(&v.label, LABEL, self.glyphs), LABEL)));
 
-        let variable = v.env_vars.first().copied().unwrap_or("no key needed");
+        let variable = match v.env_vars.first() {
+            Some(var) => var.as_str(),
+            None if v.needs_key => "a saved key",
+            None => "no key needed",
+        };
         line.push(Span::maybe(
             pad(&clip(variable, VARIABLE, self.glyphs), VARIABLE),
             colour.and(Some(p.accent)),
@@ -1560,7 +1881,7 @@ impl Ui {
 
         let room = usize::from(width).saturating_sub(line.len() + 2);
         if room > 8 {
-            line.push(Span::plain(clip(v.note, room, self.glyphs)).with(Attrs::DIM));
+            line.push(Span::plain(clip(&v.note, room, self.glyphs)).with(Attrs::DIM));
         }
         line
     }
@@ -1753,6 +2074,270 @@ mod tests {
             Some(Entry::Note { text }) => text.clone(),
             other => panic!("the last entry is not a note: {other:#?}"),
         }
+    }
+
+    fn at(row: u16, col: u16, pressed: bool, motion: bool) -> artm_term::MouseEvent {
+        artm_term::MouseEvent {
+            button: 0,
+            col,
+            row,
+            pressed,
+            motion,
+            wheel: None,
+            mods: Mods::empty(),
+        }
+    }
+
+    fn press(row: u16) -> artm_term::MouseEvent {
+        at(row, 4, true, false)
+    }
+
+    fn drag(row: u16) -> artm_term::MouseEvent {
+        at(row, 4, true, true)
+    }
+
+    fn release(row: u16) -> artm_term::MouseEvent {
+        at(row, 4, false, false)
+    }
+
+    /// Where the transcript's first row is on screen, for a test that wants to
+    /// click on a particular entry rather than on a particular row.
+    fn first_transcript_row(ui: &Ui) -> u16 {
+        let placed = ui.layout();
+        placed.top + placed.rows - 1
+    }
+
+    /// **Select a line and it is copied** — the request, end to end, through
+    /// the interface rather than through the model underneath it.
+    #[test]
+    fn a_press_and_a_release_on_a_line_of_the_transcript_copy_it() {
+        let mut ui = ui();
+        ui.push(Entry::You { text: "fix the build".to_owned() });
+        let row = first_transcript_row(&ui);
+        assert_eq!(ui.mouse(press(row)), Action::Handled);
+        assert!(ui.marked().is_some(), "the press marked the row it landed on");
+        match ui.mouse(release(row)) {
+            Action::Copy(text) => assert_eq!(text, "fix the build"),
+            other => panic!("a release on a line must copy it: {other:?}"),
+        }
+    }
+
+    /// **The bug, at the layer it was reported from.** The transcript is drawn
+    /// beside a pane of standing facts and padded to the terminal's width, and
+    /// what comes back must be neither the padding nor the pane.
+    #[test]
+    fn what_is_copied_carries_none_of_the_padding_the_row_was_drawn_with() {
+        let mut ui = ui();
+        ui.apply(Update::Running(Some("cargo test -p artm-agent".to_owned())));
+        ui.push(Entry::Said { text: "looking at the failure".to_owned() });
+        // Drawn, because the row this test reads back is the row the terminal
+        // was given — which is the one with the padding in it.
+        ui.draw(&mut NullBackend::new(SIZE)).expect("a frame");
+        let row = first_transcript_row(&ui);
+        ui.mouse(press(row));
+        let Action::Copy(text) = ui.mouse(release(row)) else { panic!("nothing was copied") };
+        assert_eq!(text, "looking at the failure");
+        // The row as the *screen* holds it is the thing that must not be
+        // copied, and this is what it looks like: the prose, then padding, then
+        // the pane's divider and whatever it says.
+        let drawn = ui.row_text(row);
+        assert!(drawn.len() > text.len(), "the drawn row is padded: {drawn:?}");
+        assert!(
+            drawn.contains("cargo test"),
+            "the pane really is on this row, so the copy avoided it: {drawn:?}"
+        );
+    }
+
+    /// A drag marks every row it crosses, and the text comes back in reading
+    /// order whichever way the pointer went.
+    #[test]
+    fn a_drag_upwards_copies_the_same_lines_as_a_drag_downwards() {
+        let mut down = ui();
+        down.push(Entry::You { text: "one".to_owned() });
+        down.push(Entry::Said { text: "two".to_owned() });
+        let last = first_transcript_row(&down);
+        let first = last - 2;
+        down.mouse(press(first));
+        down.mouse(drag(last));
+        let Action::Copy(forwards) = down.mouse(release(last)) else { panic!("no copy") };
+
+        let mut up = ui();
+        up.push(Entry::You { text: "one".to_owned() });
+        up.push(Entry::Said { text: "two".to_owned() });
+        up.mouse(press(last));
+        up.mouse(drag(first));
+        let Action::Copy(backwards) = up.mouse(release(first)) else { panic!("no copy") };
+
+        assert_eq!(forwards, backwards);
+        assert_eq!(forwards, "one\n\ntwo", "the gap between two entries is kept");
+    }
+
+    /// A click on the blank space below a short transcript is not a copy. A
+    /// terminal that honoured one would erase what the user copied a minute
+    /// ago, for a click they made to put the pointer somewhere.
+    #[test]
+    fn a_click_on_nothing_copies_nothing_and_leaves_no_highlight() {
+        let mut ui = ui();
+        ui.push(Entry::You { text: "one".to_owned() });
+        let blank = ui.layout().top;
+        assert_eq!(ui.mouse(press(blank)), Action::Handled);
+        assert_eq!(ui.mouse(release(blank)), Action::Handled, "handled, and not a copy");
+        assert!(ui.marked().is_none(), "nothing stays marked over nothing");
+    }
+
+    /// The composer, the header and the status row are artm's own furniture,
+    /// and a press on one marks nothing rather than marking the nearest line.
+    #[test]
+    fn a_press_outside_the_transcript_marks_nothing() {
+        let mut ui = ui();
+        ui.push(Entry::You { text: "one".to_owned() });
+        for row in [0, SIZE.rows - 2, SIZE.rows - 1] {
+            ui.mouse(press(row));
+            assert!(ui.marked().is_none(), "row {row} is not the transcript");
+        }
+    }
+
+    /// A wheel notch is not a gesture here: scrolling is `PageUp`, and acting
+    /// on a wheel as though it were a click is what makes a scroll silently
+    /// replace a selection.
+    #[test]
+    fn the_wheel_is_not_a_click_and_does_not_disturb_what_is_marked() {
+        let mut ui = ui();
+        ui.push(Entry::You { text: "one".to_owned() });
+        let row = first_transcript_row(&ui);
+        ui.mouse(press(row));
+        let wheel = artm_term::MouseEvent {
+            wheel: Some(artm_term::Wheel::Up),
+            ..at(row, 4, true, false)
+        };
+        assert_eq!(ui.mouse(wheel), Action::Ignored);
+        assert!(ui.marked().is_some(), "the mark survived the notch");
+    }
+
+    /// What was marked was marked over the rows as they were. Anything that
+    /// moves them drops it, rather than letting it slide onto text nobody
+    /// pointed at.
+    #[test]
+    fn an_arriving_entry_or_a_resize_drops_what_was_marked() {
+        let mut ui = ui();
+        ui.push(Entry::You { text: "one".to_owned() });
+        let row = first_transcript_row(&ui);
+
+        ui.mouse(press(row));
+        ui.push(Entry::Said { text: "two".to_owned() });
+        assert!(ui.marked().is_none(), "the transcript moved under it");
+
+        ui.mouse(press(first_transcript_row(&ui)));
+        assert!(ui.marked().is_some());
+        ui.resize(Size { cols: 120, rows: 40 });
+        assert!(ui.marked().is_none(), "the transcript was re-wrapped under it");
+    }
+
+    /// **`/clear` leaves nothing of the old conversation on the screen**, the
+    /// answers to commands included. That was the bug: the conversation was put
+    /// aside and `/cost`, `/worktree` and the rest went on sitting under a note
+    /// that said a new one had started.
+    #[test]
+    fn clearing_folds_every_answer_away_with_the_conversation_it_belonged_to() {
+        let mut ui = ui();
+        ui.push(Entry::You { text: "fix the build".to_owned() });
+        assert_eq!(ui.key_for("/worktree"), Action::Handled);
+        let answered = last_note(&ui);
+        assert!(answered.contains("/tmp/wt"), "the answer landed: {answered:?}");
+        assert!(texts(&ui).iter().any(|r| r.contains("/tmp/wt")), "and is on the screen");
+
+        // What the loop sends when it has put the conversation aside.
+        ui.apply(Update::Cleared);
+        assert_eq!(ui.chat().cleared(), ui.chat().len(), "everything is above the fold");
+        assert!(
+            !texts(&ui).iter().any(|r| r.contains("/tmp/wt")),
+            "the answer went with it: {:#?}",
+            texts(&ui)
+        );
+        assert!(
+            !texts(&ui).iter().any(|r| r.contains("fix the build")),
+            "and so did what was said"
+        );
+
+        // Folded, not destroyed: `^L`'s bargain, which is why `/clear` says so.
+        ui.push(Entry::Note { text: "cleared.".to_owned() });
+        assert!(ui.chat().len() > ui.chat().cleared(), "the entries are all still here");
+    }
+
+    /// `/model list` asks rather than answers, because nothing in the interface
+    /// can know what a vendor serves without asking it.
+    #[test]
+    fn model_list_asks_the_vendors_and_names_the_one_it_was_given() {
+        let mut all = ui();
+        assert_eq!(all.key_for("/model list"), Action::ListModels { vendor: None });
+        assert!(last_note(&all).contains("every vendor"), "{}", last_note(&all));
+
+        let mut one = ui();
+        assert_eq!(
+            one.key_for("/model list groq"),
+            Action::ListModels { vendor: Some("groq".to_owned()) }
+        );
+
+        // A vendor that is not in the catalogue is answered on the spot, rather
+        // than after ten seconds of network.
+        let mut nope = ui();
+        assert_eq!(nope.key_for("/model list nope"), Action::Handled);
+        assert!(last_note(&nope).contains("no vendor"), "{}", last_note(&nope));
+
+        // And an id is still an id: `list` is checked first because it is also
+        // a legal model id somewhere, and the one a user who typed it meant is
+        // the command.
+        let mut id = ui();
+        assert!(matches!(id.key_for("/model gpt-5"), Action::SetModel(_)));
+    }
+
+    /// A vendor the user declared is a vendor this interface can be pointed at,
+    /// listed beside artm's own and switched to by the same command. The point
+    /// of the whole catalogue change.
+    #[test]
+    fn a_configured_vendor_is_listed_and_can_be_switched_to_like_any_other() {
+        let lumo = artm_provider::Vendor::config(
+            "lumo",
+            "https://api.lumo.example/v1",
+            artm_provider::Wire::OpenAi,
+        )
+        .with_env(["LUMO_API_KEY".to_owned()]);
+        let catalogue = artm_provider::Catalogue::with_config([lumo]).expect("a good entry");
+        let mut ui = Ui::with_catalogue(SIZE, caps(), ready_facts(), catalogue);
+
+        match ui.key_for("/vendor lumo") {
+            Action::SetVendor { vendor, model, save } => {
+                assert_eq!(vendor.id, "lumo");
+                assert_eq!(vendor.base_url, "https://api.lumo.example/v1");
+                assert!(model.is_none() && !save);
+            }
+            other => panic!("a declared vendor must be switchable: {other:?}"),
+        }
+
+        // And it is on the page somebody reads when nothing works yet, with the
+        // variable its key comes from, because that is the question that page
+        // exists to answer.
+        assert_eq!(ui.key_for("/vendor"), Action::Handled);
+        let drawn = texts(&ui).join("\n");
+        assert!(drawn.contains("lumo"), "the entry is not on the setup page: {drawn}");
+        assert!(drawn.contains("LUMO_API_KEY"), "nor the variable it reads: {drawn}");
+    }
+
+    /// An unknown vendor names the alternatives, and the alternatives are the
+    /// ones *this* agent has rather than the ones artm shipped.
+    #[test]
+    fn an_unknown_vendor_names_the_catalogue_this_agent_actually_has() {
+        let mine = artm_provider::Vendor::config(
+            "work-gw",
+            "http://10.0.0.4:8080",
+            artm_provider::Wire::OpenAi,
+        );
+        let catalogue = artm_provider::Catalogue::with_config([mine]).expect("a good entry");
+        let mut ui = Ui::with_catalogue(SIZE, caps(), ready_facts(), catalogue);
+        assert_eq!(ui.key_for("/vendor nope"), Action::Handled);
+        let note = last_note(&ui);
+        assert!(note.contains("work-gw"), "the user's own entry is an alternative: {note}");
+        assert!(note.contains("provider.vendors"), "and the way to add another: {note}");
     }
 
     /// The gesture the whole program is for.
@@ -2064,7 +2649,8 @@ mod tests {
     #[test]
     fn a_vendor_the_binary_accepted_is_shown_as_the_vendor_in_force() {
         let mut ui = Ui::new(SIZE, caps());
-        let groq = artm_provider::vendor::find("groq").expect("groq is in the catalogue");
+        let catalogue = artm_provider::Catalogue::builtin();
+        let groq = catalogue.find("groq").expect("groq is in the catalogue").clone();
         ui.vendor_changed(
             groq,
             "https://api.groq.com/openai/v1".to_owned(),
@@ -2072,7 +2658,7 @@ mod tests {
         );
         assert!(ui.facts().can_take_a_turn());
         assert_eq!(ui.facts().endpoint, "https://api.groq.com/openai/v1");
-        assert_eq!(ui.facts().vendor.map(|v| v.id), Some("groq"));
+        assert_eq!(ui.facts().vendor.as_ref().map(|v| v.id.as_str()), Some("groq"));
     }
 
     /// And a switch to a vendor with no key opens the prompt rather than

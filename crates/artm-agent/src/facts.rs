@@ -60,7 +60,11 @@ pub struct Workspace {
 pub struct Facts {
     pub model: Model,
     /// The vendor's catalogue entry, when one was named or matched.
-    pub vendor: Option<&'static Vendor>,
+    ///
+    /// Owned, because the catalogue is built from the configuration rather
+    /// than compiled in: `[[provider.vendors]]` puts a user's own endpoint in
+    /// it, and an entry of theirs is the same kind of thing as one of artm's.
+    pub vendor: Option<Vendor>,
     /// Where turns are sent. Shown because a user debugging a 404 needs it and
     /// nothing else in the interface would say it.
     pub endpoint: String,
@@ -75,7 +79,7 @@ impl Default for Facts {
     fn default() -> Self {
         Self {
             model: Model::default(),
-            vendor: artm_provider::vendor::find("anthropic"),
+            vendor: artm_provider::Catalogue::builtin().find("anthropic").cloned(),
             endpoint: "https://api.anthropic.com".to_owned(),
             credential: Credential::Missing {
                 source: "environment variable $ANTHROPIC_API_KEY".to_owned(),

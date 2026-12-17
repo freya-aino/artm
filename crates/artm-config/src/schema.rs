@@ -300,10 +300,45 @@ pub enum MouseMode {
     Auto,
 }
 
+/// How a copy reaches the clipboard.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClipboardMode {
+    /// **The default.** Write the `OSC 52`, and *also* hand the text to a local
+    /// clipboard command when this machine has one and the session is not
+    /// remote.
+    ///
+    /// Both, because they fail in opposite situations and neither can be
+    /// detected from here. An `OSC 52` crosses ssh and another multiplexer and
+    /// needs nothing installed, and is switched off by default in several
+    /// terminals — for the good reason that the same mechanism can be used to
+    /// *read* a clipboard. A helper (`wl-copy`, `xclip`, `pbcopy`) always works
+    /// and only ever on the machine it runs on, which is the wrong machine the
+    /// moment artm is a client at the far end of an ssh connection.
+    #[default]
+    Auto,
+    /// The sequence and nothing else. No process is ever spawned.
+    Osc52,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct UiConfig {
     pub mouse: MouseMode,
+    /// Whether a copy may also be handed to a local clipboard command.
+    pub clipboard: ClipboardMode,
+    /// The clipboard command to use, instead of the one artm would detect.
+    ///
+    /// The text is written to the command's **standard input**, which is the
+    /// one interface every clipboard tool on every platform agrees on: no
+    /// placeholder to substitute, no quoting to get wrong, and no way for a
+    /// selection containing a quote to become part of a command line.
+    ///
+    /// Empty means "detect": `wl-copy` under Wayland, `xclip` or `xsel` under
+    /// X11, `pbcopy` on macOS, and nothing at all in a remote session. Set it
+    /// when the detection is wrong or when you want something else entirely —
+    /// a password manager, a tmux buffer, a file.
+    pub clipboard_command: Vec<String>,
     /// The most scrollback rows a pane retains. A backstop against a pathological
     /// row *count*, not a memory bound — see `scrollback_bytes_max`.
     pub scrollback_lines: usize,
@@ -345,6 +380,8 @@ impl Default for UiConfig {
     fn default() -> Self {
         Self {
             mouse: MouseMode::Auto,
+            clipboard: ClipboardMode::Auto,
+            clipboard_command: Vec::new(),
             scrollback_lines: 50_000,
             scrollback_bytes_max: Bytes(10 * 1024 * 1024),
             pane_border: "single".into(),
@@ -371,6 +408,14 @@ impl UiConfig {
     /// therefore be silently disobeyed, and naming the key is better than that.
     /// Someone who wants no history has `ui.scrollback_lines = 1`.
     pub fn validate(&self) -> Result<(), String> {
+        if self.clipboard_command.iter().any(|word| word.trim().is_empty()) {
+            return Err(
+                "ui.clipboard_command has an empty word in it: the first word is the program \
+                 and the rest are its arguments, and an empty one would be an argument the \
+                 program cannot read"
+                    .into(),
+            );
+        }
         if self.scrollback_lines == 0 {
             return Err(
                 "ui.scrollback_lines = 0 cannot be honoured: a pane always retains its last \
@@ -388,10 +433,20 @@ impl UiConfig {
         Ok(())
     }
 
-    /// Scrollback settings artm will honour but the user may not have meant.
+    /// Settings artm will honour but the user may not have meant.
     #[must_use]
     pub fn warnings(&self) -> Vec<String> {
         let mut out = Vec::new();
+        // A command written down and then switched off is the one that costs a
+        // debugging session: the key is right, the value is right, and nothing
+        // runs it.
+        if self.clipboard == ClipboardMode::Osc52 && !self.clipboard_command.is_empty() {
+            out.push(format!(
+                "ui.clipboard_command = {:?} is set and ui.clipboard = \"osc52\" means no \
+                 command is ever run: set ui.clipboard = \"auto\" to use it",
+                self.clipboard_command
+            ));
+        }
         // One row of a wide pane is a couple of kilobytes once its interned
         // clusters are counted, so this is "a handful of lines", not "a page".
         if self.scrollback_bytes_max.0 < 64 * 1024 && self.scrollback_lines > 1 {
@@ -656,6 +711,165 @@ pub struct ProviderConfig {
     pub credential: CredentialSource,
     pub system_prompt: PromptSource,
     pub retry: RetryConfig,
+    /// Endpoints of the user's own, added to the catalogue `vendor` names.
+    ///
+    /// The catalogue in `artm-provider` is a convenience and not a boundary:
+    /// each entry is a word that stands for an endpoint, a wire and the name of
+    /// a variable, and the set of endpoints worth naming is not artm's to
+    /// decide. An entry here is the same kind of thing as one of artm's own —
+    /// listed by the same code, chosen with the same `/vendor`, resolved by the
+    /// same rules — and an entry whose `id` matches a built-in replaces it,
+    /// which is how a gateway standing in front of a known vendor is expressed
+    /// without inventing a second name for it.
+    ///
+    /// Empty by default, which is what every configuration written before this
+    /// key existed means.
+    pub vendors: Vec<VendorEntry>,
+}
+
+/// One endpoint the user has named.
+///
+/// Three fields carry the configuration — `id`, `base_url` and the name of the
+/// variable the key is read from — and the rest exist to make the interface's
+/// list as informative for a user's entry as for artm's own.
+///
+/// **There is no `models` key, and that is deliberate.** A list of model ids
+/// written in a configuration file is stale the same way a list compiled into
+/// the binary is stale, and `artm-provider`'s `models` module asks the endpoint
+/// instead. `example_model` is one id for the interface to show *as an
+/// example*, which is a different claim.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct VendorEntry {
+    /// The word `provider.vendor` and `/vendor` take. Lower case, one word.
+    pub id: String,
+    /// What a human reads. The id when left out.
+    pub label: Option<String>,
+    /// The API root, without a trailing slash. The wire appends its own path.
+    pub base_url: String,
+    /// Which request shape this endpoint speaks: `"openai"` (the default, and
+    /// what almost every gateway speaks) or `"anthropic"`.
+    pub wire: String,
+    /// The environment variable this endpoint's key is read from.
+    ///
+    /// **This is "name the API key".** Naming one is also what says the
+    /// endpoint needs a key at all, so a local server simply leaves it out. A
+    /// second spelling may be given as `api_key_env_fallback` for an ecosystem
+    /// that cannot agree with itself, the way Google's libraries read two.
+    pub api_key_env: Option<String>,
+    /// A second variable to try, after `api_key_env`.
+    pub api_key_env_fallback: Option<String>,
+    /// Whether this endpoint wants a key when no variable is named.
+    ///
+    /// Left out, it follows `api_key_env`: naming a variable means a key is
+    /// needed and naming none means it is not. Setting it to `true` with no
+    /// variable is the way to say "a key, typed at `/key save`, and no variable
+    /// holds it" — the saved credential lives under this entry's own id.
+    pub needs_key: Option<bool>,
+    /// One model id that exists at this endpoint, shown as an example and never
+    /// used on its own. See the type's note about there being no `models` key.
+    pub example_model: Option<String>,
+    /// One line for the interface, saying what is distinctive about it.
+    pub note: Option<String>,
+}
+
+impl Default for VendorEntry {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            label: None,
+            base_url: String::new(),
+            // The shape every gateway speaks. A user adding an endpoint is
+            // overwhelmingly adding an OpenAI-compatible one, and an entry that
+            // defaulted to the Anthropic wire would fail with a 404 on a path
+            // the user never wrote.
+            wire: "openai".to_owned(),
+            api_key_env: None,
+            api_key_env_fallback: None,
+            needs_key: None,
+            example_model: None,
+            note: None,
+        }
+    }
+}
+
+impl VendorEntry {
+    /// Whether this entry's endpoint wants a key.
+    ///
+    /// The rule the field's doc states, in one place so the loader and the
+    /// catalogue cannot disagree about it.
+    #[must_use]
+    pub fn wants_key(&self) -> bool {
+        self.needs_key.unwrap_or_else(|| self.env_vars().next().is_some())
+    }
+
+    /// The variables to try, most canonical first.
+    pub fn env_vars(&self) -> impl Iterator<Item = &str> {
+        [self.api_key_env.as_deref(), self.api_key_env_fallback.as_deref()]
+            .into_iter()
+            .flatten()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+    }
+
+    /// What this entry says it is, for a warning or a `config dump`. Never a
+    /// secret: the variable's **name** and nothing read out of it.
+    #[must_use]
+    pub fn describe(&self) -> String {
+        format!(
+            "{} at {} ({}{})",
+            self.id,
+            self.base_url,
+            self.wire,
+            match self.api_key_env.as_deref() {
+                Some(var) => format!(", ${var}"),
+                None if self.wants_key() => ", a saved key".to_owned(),
+                None => ", no key".to_owned(),
+            }
+        )
+    }
+
+    /// Problems that make this entry unusable.
+    ///
+    /// Only the ones this crate can see: the spelling of the wire, and that the
+    /// two fields nothing can be guessed from are there. Whether the endpoint
+    /// is one artm's backend can reach is `artm_provider::Vendor::validate`'s
+    /// question, asked when the catalogue is built — `artm-config` does not
+    /// depend on `artm-provider`, and duplicating those rules here is how the
+    /// two come to disagree about which URL is acceptable.
+    fn validate(&self) -> Result<(), String> {
+        if self.id.trim().is_empty() {
+            return Err(
+                "a [[provider.vendors]] entry needs an id: it is the word provider.vendor takes"
+                    .to_owned(),
+            );
+        }
+        if self.base_url.trim().is_empty() {
+            return Err(format!(
+                "provider.vendors {:?} has no base_url, so nothing can be sent to it",
+                self.id
+            ));
+        }
+        if !matches!(
+            self.wire.trim().to_ascii_lowercase().as_str(),
+            "anthropic" | "openai" | "openai-compatible" | "openai_compatible"
+        ) {
+            return Err(format!(
+                "provider.vendors {:?}: wire = {:?} is not a shape artm speaks. It speaks \
+                 anthropic and openai (also spelled openai-compatible).",
+                self.id, self.wire
+            ));
+        }
+        if self.needs_key == Some(true) && self.api_key_env.is_none() {
+            // Not an error. `/key save <id>` writes a credential under this
+            // entry's id and the resolver reaches for it, so this is an
+            // ordinary way to configure an endpoint whose key is not in a
+            // variable. It only means the entry cannot be listed as "ready in
+            // this shell" until that key exists.
+            return Ok(());
+        }
+        Ok(())
+    }
 }
 
 impl Default for ProviderConfig {
@@ -679,6 +893,7 @@ impl Default for ProviderConfig {
             credential: CredentialSource::default(),
             system_prompt: PromptSource::Builtin,
             retry: RetryConfig::default(),
+            vendors: Vec::new(),
         }
     }
 }
@@ -834,6 +1049,20 @@ impl ProviderConfig {
         if self.retry.max_attempts == 0 {
             return Err("provider.retry.max_attempts = 0 would never call the provider".into());
         }
+        // Every entry is checked, and a duplicate id is refused here rather
+        // than resolved: two entries with one id is a configuration with two
+        // answers to one word, and whichever came second would silently win.
+        let mut seen: Vec<&str> = Vec::new();
+        for entry in &self.vendors {
+            entry.validate()?;
+            let id = entry.id.trim();
+            if seen.contains(&id) {
+                return Err(format!(
+                    "provider.vendors declares {id:?} twice: one id is one endpoint"
+                ));
+            }
+            seen.push(id);
+        }
         self.credential.validate()
     }
 
@@ -846,6 +1075,19 @@ impl ProviderConfig {
                 "provider.model {:?} is not one this build knows about; it understands {}",
                 self.model,
                 KNOWN_MODELS.join(", ")
+            ));
+        }
+        // A vendor named and not declared is the mistake worth catching early:
+        // the resolver refuses it with the alternatives, but it refuses at the
+        // moment a turn is being built, and this is read when the file is.
+        if let Some(named) = self.vendor.as_deref()
+            && self.vendors.iter().any(|v| v.id.eq_ignore_ascii_case(named))
+            && self.base_url.is_some()
+        {
+            out.push(format!(
+                "provider.vendor = {named:?} names one of your own [[provider.vendors]] \
+                 entries and provider.base_url is also set, so the entry's endpoint is not \
+                 the one turns go to"
             ));
         }
         out
@@ -1880,6 +2122,80 @@ mod tests {
             command: vec![name.to_owned()],
             ..HarnessSpec::default()
         }
+    }
+
+    fn entry(id: &str, base_url: &str) -> VendorEntry {
+        VendorEntry { id: id.to_owned(), base_url: base_url.to_owned(), ..VendorEntry::default() }
+    }
+
+    /// The whole of "name the API key": one variable, and naming it is what
+    /// says the endpoint wants one.
+    #[test]
+    fn naming_a_variable_is_what_makes_a_declared_endpoint_need_a_key() {
+        let mut lumo = entry("lumo", "https://api.lumo.example/v1");
+        lumo.api_key_env = Some("LUMO_API_KEY".to_owned());
+        assert!(lumo.wants_key());
+        assert_eq!(lumo.env_vars().collect::<Vec<_>>(), vec!["LUMO_API_KEY"]);
+        assert!(lumo.describe().contains("$LUMO_API_KEY"), "{}", lumo.describe());
+
+        // A local gateway names none, and is not waiting for one.
+        let gw = entry("work-gw", "http://10.0.0.4:8080");
+        assert!(!gw.wants_key());
+        assert!(gw.env_vars().next().is_none());
+        assert!(gw.describe().contains("no key"), "{}", gw.describe());
+
+        // And a key that is not in any variable is declared by saying so: it is
+        // typed once at `/key save` and read back from under this id.
+        let mut typed = entry("private", "https://private.example/v1");
+        typed.needs_key = Some(true);
+        assert!(typed.wants_key());
+        assert!(typed.describe().contains("a saved key"), "{}", typed.describe());
+    }
+
+    /// The default wire is the one every gateway speaks. An entry that defaulted
+    /// to the Anthropic wire would fail with a 404 on a path its author never
+    /// wrote.
+    #[test]
+    fn a_declared_endpoint_speaks_the_openai_shape_unless_it_says_otherwise() {
+        assert_eq!(VendorEntry::default().wire, "openai");
+        let mut provider = ProviderConfig { vendors: vec![entry("x", "https://x.example/v1")], ..ProviderConfig::default() };
+        provider.validate().expect("the default wire is a wire artm speaks");
+
+        provider.vendors[0].wire = "anthropic".to_owned();
+        provider.validate().expect("and so is the other one");
+
+        provider.vendors[0].wire = "ollama".to_owned();
+        let e = provider.validate().expect_err("a shape artm does not speak");
+        assert!(e.contains("openai"), "the error names what it does speak: {e}");
+    }
+
+    /// The two fields nothing can be guessed from are required, and a duplicate
+    /// id is refused rather than resolved: two entries with one id is a
+    /// configuration with two answers to one word.
+    #[test]
+    fn a_declared_endpoint_is_refused_when_it_cannot_be_reached_or_cannot_be_named() {
+        let cases: [(Vec<VendorEntry>, &str); 3] = [
+            (vec![entry("", "https://x.example")], "id"),
+            (vec![entry("lumo", "  ")], "base_url"),
+            (
+                vec![entry("lumo", "https://a.example/v1"), entry("lumo", "https://b.example/v1")],
+                "twice",
+            ),
+        ];
+        for (vendors, wanted) in cases {
+            let provider = ProviderConfig { vendors, ..ProviderConfig::default() };
+            let e = provider.validate().expect_err("must be refused");
+            assert!(e.contains(wanted), "{e:?} does not mention {wanted:?}");
+        }
+    }
+
+    /// Every configuration written before this key existed means exactly what it
+    /// meant: no declared endpoints, and nothing about the rest changed.
+    #[test]
+    fn declaring_no_endpoints_is_the_default_and_validates() {
+        let provider = ProviderConfig::default();
+        assert!(provider.vendors.is_empty());
+        provider.validate().expect("the default configuration is usable");
     }
 
     /// The common configuration is the empty one: nothing names a harness and

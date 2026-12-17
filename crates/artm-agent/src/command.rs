@@ -97,7 +97,7 @@ impl Command {
         match self {
             Self::Help => "every command, one line each",
             Self::Keys => "the keys this line answers",
-            Self::Model => "which model answers; with an argument, change it",
+            Self::Model => "which model answers; `list` asks the vendors, an id changes it",
             Self::Vendor => "the vendors artm can reach; with one named, use it",
             Self::Key => "type a credential; `/key save` also writes it, 0600",
             Self::Sandbox => "the sandbox in force, and what degraded it",
@@ -126,15 +126,18 @@ impl Command {
     ///
     /// The brackets are part of the string rather than added by whatever draws
     /// it, because the three commands that take an argument do not take the
-    /// same *shape* of one: `/model` requires its id, `/key` takes an optional
-    /// word, and `/vendor` takes a word, an id and another id, each optional in
-    /// its own way. A renderer that wrapped every one of them in `<>` said
+    /// same *shape* of one: `/model` takes an id or the word `list`, `/key`
+    /// takes an optional word, and `/vendor` takes a word, an id and another
+    /// id, each optional in its own way. A renderer that wrapped every one of them in `<>` said
     /// `/vendor <[save] vendor [model-id]>`, which is a usage line that teaches
     /// the wrong syntax.
     #[must_use]
     pub const fn argument(self) -> Option<&'static str> {
         match self {
-            Self::Model => Some("<model-id>"),
+            // Two shapes, like `/vendor`'s three: an id changes the model, and
+            // `list` asks the vendors what they serve -- optionally one vendor,
+            // because an aggregator's catalogue is longer than a screen.
+            Self::Model => Some("<model-id> | list [vendor]"),
             // The three forms this takes, in one field, because `/help` is
             // generated from it: no argument lists the catalogue, a vendor id
             // switches to it for this session, and `save` in front of the id

@@ -340,6 +340,31 @@ Four translations are easy to get wrong and each has a test named for it:
   tool type there — so one has to be written out here, and it has to produce
   exactly the `{"command": "..."}` the interpreter reads.
 
+## The catalogue is configuration, and the model list is asked for
+
+`vendor.rs` holds **endpoints and the names of environment variables** -- things
+that do not change -- and refuses to hold model ids, which turn over every few
+weeks. Two consequences, and both of them are the point:
+
+- **A `Catalogue` is a value built from a configuration, not a `static`.** The
+  built-in table is thirteen entries of convenience; `[[provider.vendors]]` adds
+  the user's own, and an entry whose id matches a built-in replaces it in place,
+  so a gateway standing in front of a known vendor is expressible without a
+  second name for it. `Vendor` is owned rather than `&'static` for exactly this
+  reason -- a `&'static` into a `const` table is what a table nobody can add to
+  looks like in the type system. `Vendor::validate` holds every entry, artm's
+  own included, to the rule that makes Azure absent: a vendor the setup page
+  offers and the backend cannot reach is worse than a vendor that is missing.
+- **`models.rs` asks the endpoint what it serves.** One `GET /models` per
+  vendor, one parser for both wires -- they differ in the auth header and in
+  nothing this reads -- and five verdicts rather than a boolean, because *no key
+  on this machine*, *this gateway has no catalogue* and *this key was refused*
+  send a user to three different places. A 200 carrying no `data` array is
+  `Unreachable` and never an empty catalogue: a proxy answering every path
+  returns one, and "this vendor serves nothing" is the one answer it must not
+  give. Nothing retries: a listing is a question about now, asked while somebody
+  waits.
+
 ## A model id is open, and an unknown one is not priced
 
 `Model` is any id up to 64 bytes, still `Copy`, with the four Anthropic ids as

@@ -77,6 +77,22 @@ pub enum Update {
     /// finished, so a transcript can say what an agent did and never what it
     /// is doing. The transcript is a record; this is a light.
     Running(Option<String>),
+    /// A new conversation has begun: what is on the screen belongs to the old
+    /// one.
+    ///
+    /// Sent by `/clear`, and the reason it is an update rather than a note with
+    /// a special meaning is that the interface owns the screen and the loop
+    /// owns the conversation. The loop puts the conversation aside; the screen
+    /// folds what was drawn of it, the way `^L` does — the entries are still
+    /// there, still reachable by scrolling up, because a command that destroyed
+    /// the record of the last twenty minutes on a keystroke would be a command
+    /// people learn not to type.
+    ///
+    /// Everything on the screen goes above the fold, command answers included.
+    /// That is the whole of the bug this fixed: the conversation was put aside
+    /// and `/cost`, `/worktree` and the rest of the answers from before it went
+    /// on sitting under a note that said a new one had started.
+    Cleared,
     /// Every uncommitted file in the worktree, as a sample taken outside this
     /// loop. Carried here so one channel describes the whole agent rather than
     /// two, and so the interface stays a thing that is told rather than a thing
@@ -460,11 +476,15 @@ fn run_command<P: Provider, S: ShellSide>(
                 // told to wait, and the next message typed becomes the new
                 // conversation's first message.
                 *awaiting_new_task = true;
+                // The fold first, so the note that says what happened is the
+                // first thing under it rather than the last thing above it.
+                say(updates, Update::Cleared);
                 say(
                     updates,
                     Update::Entry(Entry::Note {
                         text: "cleared. The worktree, the shell and the turn budget are kept; \
-                               the old transcript is put aside rather than deleted. Type what \
+                               the old transcript is put aside rather than deleted, and what \
+                               was on screen is above the fold - scroll up for it. Type what \
                                this agent should do now."
                             .to_owned(),
                     }),

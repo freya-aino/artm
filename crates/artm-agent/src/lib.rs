@@ -58,6 +58,7 @@ pub mod facts;
 pub mod pane;
 pub mod report;
 pub mod screen;
+pub mod select;
 pub mod theme;
 
 pub use chat::{Chat, Entry};

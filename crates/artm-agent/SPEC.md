@@ -170,13 +170,13 @@ what the program can do.
 |---|---|---|
 | `/help` | every command, one line each, from the same table the parser uses | no |
 | `/keys` | every editing key, one line each, from the same table the keys are answered against | no |
-| `/model` | what it is; with an argument, change it for the next turn | no |
+| `/model` | what it is; an id changes it for the next turn, `list [vendor]` asks the vendors what they serve | no |
 | `/sandbox` | the profile in force, and what degraded it | no |
 | `/worktree` | the path, the branch, and what is uncommitted in it | no |
 | `/cost` | what this conversation has spent, from the ledger artm-provider already keeps | no |
 | `/transcript` | where `conversation.jsonl` is, and how many turns are in it | no |
-| `/clear` | start a new conversation in the same worktree, keeping the old transcript | no |
-| `/vendor` | the vendors artm can reach and which have a key; `/vendor <id>` sends turns there, `/vendor save <id>` writes the choice down, and a model id may follow either | no |
+| `/clear` | start a new conversation in the same worktree, keeping the old transcript, and fold the screen the way `<C-l>` does | no |
+| `/vendor` | the vendors artm can reach and which have a key, artm's own and every `[[provider.vendors]]` entry; `/vendor <id>` sends turns there, `/vendor save <id>` writes the choice down, and a model id may follow either | no |
 | `/key` | type a credential; `/key save` also writes it, 0600 | no |
 | `/retry` | rewind to just before the last turn and ask again | yes |
 | `/stop` | interrupt the turn in flight, the same rung as the multiplexer's | no |
@@ -210,6 +210,27 @@ Requirements on the set, which matter more than the set:
   `resolve_provider_in` looks for a saved credential under the vendor the
   configuration names. A vendor the catalogue marks as needing no key -- a
   local server -- is not asked for one and is not reported as missing one.
+- **The catalogue is the configuration's, not the binary's.** `[[provider.vendors]]`
+  adds an endpoint -- an id, a `base_url`, a wire and the name of the variable
+  its key is read from -- and an entry whose id matches a built-in replaces it.
+  The interface is handed that catalogue at construction (`Ui::with_catalogue`),
+  so the list `/vendor` draws and the list a switch resolves against are the
+  same list by construction rather than by agreement. An entry artm's backend
+  could not reach -- a `base_url` with a query string, a trailing slash, no
+  scheme -- is refused when the catalogue is built, by the same function that
+  holds artm's own table to that rule: a vendor the setup page offers and the
+  backend cannot reach is the one thing that page must not contain, which is
+  also why Azure is absent from the built-ins.
+- **No model list is written down anywhere, in the binary or in a
+  configuration.** `/model list` asks each vendor with a resolvable key what it
+  serves, one `GET /models` apiece, and reports what came back with the endpoint
+  it came from. A vendor with no key is reported as *unasked* rather than asked
+  without one; a gateway with no models endpoint is reported as having none,
+  which is not the same as a bad credential and must not be shown as one. An id
+  that appears is one the vendor published, never a promise that this
+  organisation may call it. Thirty ids per vendor, then a count and the command
+  that lists that one whole -- an aggregator publishes hundreds, and a command
+  that fills four screens has answered a different question.
 - **A model id is never guessed for a new vendor.** The model may be given on
   the same line, and when it is not it is left exactly as it was with a note
   saying whose it is. A vendor's catalogue is the vendor's, and the one id
@@ -635,10 +656,28 @@ made the worktree. The rules, in the order they matter:
 
 ## Open decisions
 
-- **Scrollback has no search and copy mode has no keys here.** The transcript is
-  a `Vec<String>` and the only motions are page up and page down. A chat whose
-  history you cannot search is a chat you re-read; the shape of the answer is
-  `artm`'s own copy mode, which is also unbuilt.
+- **Scrollback has no search, and the mouse selects whole lines rather than
+  characters.** The only keyboard motions are page up and page down, and a chat
+  whose history you cannot search is a chat you re-read; the shape of that
+  answer is `artm`'s own copy mode. What does exist is select-to-copy: a press
+  marks a transcript line, a drag marks more, and a release puts them on the
+  clipboard with no second gesture. Three properties are the point --
+  **the text is taken at the transcript's own edge**, so none of the padding and
+  none of the pane beside it comes along; **the gutter the line was drawn with
+  comes off**, the two-column marker or the four-column rail, and nothing else
+  does, because a log whose leading spaces were trimmed no longer lines up; and
+  **a click on blank space copies nothing**, because a terminal that honoured
+  one would erase what the user copied a minute ago. The clipboard is reached by
+  `OSC 52` **and** by a local clipboard command when this machine has one and
+  the session is not remote (`wl-copy`, `xclip`, `pbcopy`, or whatever
+  `ui.clipboard_command` names). Both, because they fail in opposite
+  situations: the sequence crosses ssh and is switched off in several terminals,
+  and a helper always works and only on the machine it runs on. Neither failure
+  is visible from here, so what the interface reports is what artm did on each
+  rather than what became of the clipboard. Claiming the mouse is what takes
+  the host terminal's own selection away, so it is asked for by configuration:
+  `ui.mouse` at `off` or `passthrough` leaves the drag to the terminal, and the
+  guard's leave sequences give the mouse back however the process ends.
 - **One line of input.** `Enter` submits, so a multi-line message needs a key
   this does not bind yet. The composer deliberately does not grow history
   browsing: `Up` belongs to the transcript.

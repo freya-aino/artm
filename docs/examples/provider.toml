@@ -37,7 +37,9 @@ kind = "anthropic"
 # the backend cannot reach.
 #
 # Model ids belong to the vendor and change often, so the ones in artm's
-# catalogue are examples rather than a list to pick from.
+# catalogue are examples rather than a list to pick from. `/model list` in the
+# agent asks each vendor what it serves today, which is the only answer that
+# cannot be stale.
 # vendor = "groq"
 
 # For kind = "anthropic": claude-opus-5-5, claude-sonnet-5-5, claude-haiku-5-5,
@@ -80,6 +82,41 @@ var = "ANTHROPIC_API_KEY"
 #   [provider.credential]
 #   kind = "file"
 #   path = "/home/you/.secrets/anthropic"
+
+# ------------------------------------------------- endpoints of your own
+#
+# The catalogue above is a convenience, not a boundary. Each entry here adds a
+# word that `vendor` and `/vendor` take, and it is the same kind of thing as one
+# of artm's own: listed on the same page, switched to by the same command,
+# resolved by the same rules. An entry whose `id` matches a built-in **replaces**
+# it, which is how a gateway standing in front of a known vendor is expressed
+# without inventing a second name for it.
+#
+# `api_key_env` is the whole of "name the API key". Naming one is also what says
+# the endpoint wants a key, so a local server simply leaves it out. A key that
+# lives in no variable is declared with `needs_key = true` and typed once at
+# `/key save`, which files it under this entry's own id.
+#
+# There is deliberately **no `models` key**. A list of ids written here would go
+# stale exactly as a list compiled into the binary does; `/model list` asks the
+# endpoint instead. `example_model` is one id for the interface to show *as an
+# example*, which is a different claim.
+#
+#   [[provider.vendors]]
+#   id = "lumo"
+#   label = "Lumo"
+#   base_url = "https://api.lumo.example/v1"   # no trailing slash
+#   wire = "openai"                            # or "anthropic"; openai is the default
+#   api_key_env = "LUMO_API_KEY"
+#   example_model = "lumo-1-large"
+#   note = "the one with the long context"
+#
+#   [[provider.vendors]]
+#   id = "work-gw"
+#   base_url = "http://10.0.0.4:8080/v1"
+#   # No variable named, so no key is sent -- which is what you want for
+#   # something on your own network, and what stops an Anthropic key being
+#   # handed to it.
 
 [provider.system_prompt]
 # artm's own prompt teaches the bash-only tool surface and the shape of a turn

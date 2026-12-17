@@ -610,8 +610,14 @@ wire and reuses the interpreter**: one decision logic, two wires, so the rule
 about two actionable calls being a refusal cannot drift between them.
 
 A vendor is therefore a base URL, a wire and an environment variable.
-`provider.vendor = "groq"` is the whole configuration, and a vendor not in the
-catalogue is one `base_url` away. See
+`provider.vendor = "groq"` is the whole configuration, and a vendor not in
+artm's own table is one `[[provider.vendors]]` entry away — an id, a
+`base_url`, and `api_key_env` naming the variable its key is in — listed on the
+same page, switched to by the same `/vendor`, resolved by the same rules, and
+replacing a built-in when it takes a built-in's id. Which models any of them
+serves is **not written down anywhere**: `/model list` asks each vendor with a
+key what it publishes today, because a catalogue in a binary or in a config file
+is stale within a month and stale silently. See
 [ADR-0048](SPEC.md#adr-0048--a-model-id-is-open-and-a-vendor-is-a-base-url).
 **Still untested against any live service**, like everything else in this
 column.

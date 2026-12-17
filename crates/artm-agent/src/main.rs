@@ -168,7 +168,7 @@ fn run(cli: Cli) -> Result<()> {
         None => (
             None,
             artm_agent::facts::Credential::Ready {
-                source: resolved.vendor.map_or_else(
+                source: resolved.vendor.as_ref().map_or_else(
                     || "none: this endpoint wants no credential".to_owned(),
                     |v| format!("none: {} wants no credential", v.label),
                 ),
@@ -453,7 +453,7 @@ fn run(cli: Cli) -> Result<()> {
         // *next* turn asks is still the configuration's, and `/model` changes
         // it.
         model: resumed_model.unwrap_or(resolved.model),
-        vendor: resolved.vendor,
+        vendor: resolved.vendor.clone(),
         endpoint: resolved.base_url.clone(),
         credential: credential_fact,
         sandbox: sandbox_fact,
@@ -504,6 +504,7 @@ fn run(cli: Cli) -> Result<()> {
                 },
                 reporter,
                 loaded.paths.clone(),
+                loaded.config.ui.clone(),
             ),
         )
     })();
@@ -614,7 +615,7 @@ struct Switched {
 fn switch_vendor(
     assembly: &mut Assembly,
     paths: &artm_config::Paths,
-    vendor: &'static artm_provider::Vendor,
+    vendor: &artm_provider::Vendor,
     model: Option<artm_provider::Model>,
     save: bool,
 ) -> Result<Switched> {
@@ -675,11 +676,17 @@ fn switch_vendor(
     ));
     // A model id belongs to the vendor that published it, and artm is not the
     // authority on anyone's catalogue -- so this is said rather than acted on.
-    if model.is_none() && was.as_deref() != Some(vendor.id) {
+    if model.is_none() && was.as_deref() != Some(vendor.id.as_str()) {
         notes.push(format!(
             "the model is still {}, which {} did not publish: `/model <id>` changes it, and \
              {} is an example of one of theirs rather than a recommendation",
-            cfg.model, vendor.label, vendor.example_model
+            cfg.model,
+            vendor.label,
+            if vendor.example_model.is_empty() {
+                "`/model list` asks them what they serve, and any id".to_owned()
+            } else {
+                vendor.example_model.clone()
+            }
         ));
     }
     // The one thing this function cannot settle, and the reason
@@ -693,7 +700,7 @@ fn switch_vendor(
     // cleared two statements ago, so it always equals the vendor's and the
     // warning never fired. What the user wrote is what has to be compared.
     if let Some(url) = &assembly.configured_base_url
-        && url != vendor.base_url
+        && *url != vendor.base_url
     {
         notes.push(format!(
             "this session goes to {}, but provider.base_url = {url:?} is set in artm's \
@@ -707,7 +714,7 @@ fn switch_vendor(
         match artm_config::record_provider(
             &paths.provider_file(),
             kind,
-            vendor.id,
+            &vendor.id,
             model.map(|m| m.id().to_owned()).as_deref(),
         ) {
             Ok(keys) => notes.push(format!(
@@ -846,6 +853,176 @@ const CHANGES_POLL: Duration = Duration::from_secs(15);
 /// know which it was.
 const CHANGES_GIVE_UP: u8 = 3;
 
+/// Put text on the terminal's clipboard and say what artm did.
+///
+/// **What comes back is a statement about artm, not about the clipboard.** An
+/// `OSC 52` has no reply, so a terminal that does not implement it — or has it
+/// switched off, which is both a sensible default and a common one, since the
+/// same mechanism can be used to *read* a clipboard — is indistinguishable
+/// from one that obliged. `Copied::describe` is worded for that, and claiming
+/// the text was copied would be a claim nothing in this process is in a
+/// position to make. The same bargain `artm`'s own client makes, in the same
+/// words, because it is the same mechanism.
+///
+/// **Both routes are taken**, because they fail in opposite situations and
+/// neither failure can be seen from here: the sequence crosses ssh and needs
+/// nothing installed and may be switched off at the terminal, and a helper
+/// always works and only ever on the machine it runs on. What the status row
+/// says is what artm did on each.
+fn copy<B: artm_term::RenderBackend>(
+    backend: &mut B,
+    helper: Option<&mut artm_term::clipboard::Helper>,
+    text: &str,
+) -> Result<String> {
+    let sent = backend.set_clipboard(text)?.describe();
+    let handed = helper.map(|helper| helper.write(text));
+    Ok(match handed.as_ref().and_then(artm_term::clipboard::Handoff::describe) {
+        Some(via) => format!("{via}; {sent}"),
+        None => sent,
+    })
+}
+
+/// How many ids one vendor contributes to `/model list` before the rest are
+/// counted instead of printed.
+///
+/// Thirty. An aggregator publishes hundreds — OpenRouter's catalogue is three
+/// figures — and a command that answers a question by filling the transcript
+/// with four screens of ids has answered a different question. The count that
+/// replaces them names the command that lists that vendor whole, so nothing is
+/// hidden, only folded.
+const MODEL_LIST_CAP: usize = 30;
+
+/// Ask the vendors what they serve, and say what each one answered.
+///
+/// A task of its own, for the reason every other blocking thing here is: each
+/// vendor is a request over a network with a ten-second ceiling, and the
+/// drawing path must not wait on one. Notes are sent as each answer arrives, so
+/// a vendor that is quick is on the screen while a vendor that is slow is still
+/// being waited for.
+///
+/// Asked **in catalogue order, one at a time**, which is the slow way round and
+/// the right one here: the vendors that take a request are the ones with a key
+/// on this machine, which is normally one or two, and a burst of thirteen
+/// parallel requests to thirteen endpoints is a thing a user did not ask for
+/// the first time they type a command to see what it does.
+///
+/// Nothing in this function is a claim about artm: an id is listed because the
+/// vendor published it, and whether this organisation may call it is the next
+/// request's business.
+async fn list_models(
+    catalogue: artm_provider::Catalogue,
+    only: Option<String>,
+    paths: artm_config::Paths,
+    out: mpsc::UnboundedSender<Update>,
+) {
+    let say = |text: String| {
+        let _ = out.send(Update::Entry(Entry::Note { text }));
+    };
+    let http = match artm_provider::models::client() {
+        Ok(http) => http,
+        Err(e) => return say(format!("no models were listed: {e}")),
+    };
+    let wanted: Vec<artm_provider::Vendor> = catalogue
+        .iter()
+        .filter(|v| only.as_deref().is_none_or(|id| v.id.eq_ignore_ascii_case(id)))
+        .cloned()
+        .collect();
+    let mut listed = 0_usize;
+    // The vendors that could not be asked, named together at the end rather
+    // than one note each. Asked for one vendor the line is the answer and
+    // belongs where it was asked; asked for all of them, twelve notes saying
+    // "no key in this shell" is a wall of text in front of the one vendor that
+    // answered.
+    let mut unasked: Vec<String> = Vec::new();
+    for vendor in &wanted {
+        // The key this vendor would use, resolved the way a turn would resolve
+        // it, so a vendor that cannot be asked is reported as unasked rather
+        // than asked without one. An endpoint that wants no key is asked
+        // anyway: that is what a local server is for.
+        let credential = match artm_run::settings::vendor_credential(vendor, Some(&paths)) {
+            None if vendor.needs_key => {
+                let var = vendor.env_vars.first().cloned();
+                if only.is_some() {
+                    say(one_vendor(vendor, &artm_provider::Listing::NoCredential { wanted: var }));
+                } else {
+                    unasked.push(match var {
+                        Some(var) => format!("{} (${var})", vendor.id),
+                        None => vendor.id.clone(),
+                    });
+                }
+                continue;
+            }
+            None => None,
+            Some(source) => match artm_run::resolve_credential(&source) {
+                Ok(credential) => Some(credential),
+                // A key that is named and unreadable is the vendor's line, not
+                // a failure of the command: the other twelve still answer.
+                Err(e) => {
+                    say(format!("  {} - its key could not be read: {e}", vendor.label));
+                    continue;
+                }
+            },
+        };
+        let listing = artm_provider::models::list(
+            &http,
+            &vendor.base_url,
+            vendor.wire,
+            credential.as_ref(),
+        )
+        .await;
+        if !listing.ids().is_empty() {
+            listed += 1;
+        }
+        say(one_vendor(vendor, &listing));
+    }
+    if !unasked.is_empty() {
+        say(format!(
+            "not asked, because no key for them is on this machine: {}. `/key` takes one for \
+             the vendor in force and `/key save` writes it down; `/vendor save <id>` switches \
+             first, so the key is filed where a turn will look for it.",
+            unasked.join(", ")
+        ));
+    }
+    // The closing line exists because the interesting outcome of this command
+    // is often that *nothing* answered, and a transcript of twelve "no key in
+    // this shell" lines does not say what to do about it.
+    match (wanted.len(), listed) {
+        (0, _) => say("there are no vendors to ask".to_owned()),
+        (_, 0) => say(
+            "no vendor published a catalogue. A key makes one answer: `/key` takes one for the \
+             vendor in force, `/vendor <id>` switches first, and [[provider.vendors]] in artm's \
+             config adds an endpoint of your own."
+                .to_owned(),
+        ),
+        (_, n) => say(format!(
+            "{n} vendor(s) answered. `/model <id>` takes any of these ids - artm does not check \
+             it against the list, because the list is theirs and this one is a reading of today"
+        )),
+    }
+}
+
+/// One vendor's answer as the note it becomes.
+///
+/// The ids are indented under a heading that names the vendor and its endpoint,
+/// because the endpoint is the thing a user debugging an unexpected list needs
+/// and nothing else in this interface would say it.
+fn one_vendor(vendor: &artm_provider::Vendor, listing: &artm_provider::Listing) -> String {
+    let ids = listing.ids();
+    let mut text = format!("{} at {} - {}", vendor.label, vendor.base_url, listing.why());
+    for id in ids.iter().take(MODEL_LIST_CAP) {
+        text.push_str("\n    ");
+        text.push_str(id);
+    }
+    if ids.len() > MODEL_LIST_CAP {
+        text.push_str(&format!(
+            "\n    ... and {} more: `/model list {}` lists them all",
+            ids.len() - MODEL_LIST_CAP,
+            vendor.id
+        ));
+    }
+    text
+}
+
 /// Watch one worktree and report what is uncommitted in it.
 ///
 /// Returns what the chat loop reads and the handle it nudges. The sampling is
@@ -917,6 +1094,7 @@ async fn chat<B: artm_term::RenderBackend>(
     mut assembly: Assembly,
     reporter: Reporter,
     paths: artm_config::Paths,
+    ui_config: artm_config::schema::UiConfig,
 ) -> Result<TaskState> {
     // Mutable, because `/key` can make it true after the interface has opened.
     // That is the whole point of opening first.
@@ -925,8 +1103,18 @@ async fn chat<B: artm_term::RenderBackend>(
     // because `/vendor` can change which vendor this agent is talking to after
     // the interface has opened -- and a key saved after that switch has to land
     // in the new vendor's file rather than the one this process started on.
-    let mut vendor_id = facts.vendor.map_or_else(|| "default".to_owned(), |v| v.id.to_owned());
-    let mut ui = Ui::with_facts(size, caps, facts);
+    let mut vendor_id =
+        facts.vendor.as_ref().map_or_else(|| "default".to_owned(), |v| v.id.clone());
+    // The vendors this agent can be pointed at: artm's own table plus every
+    // `[[provider.vendors]]` entry in the configuration that is in force. Built
+    // from the same `ProviderConfig` the resolver reads, so the list `/vendor`
+    // draws and the list a switch resolves against cannot disagree. A
+    // catalogue that will not build has already failed the resolution above,
+    // so this cannot be the first thing to notice it -- and if it somehow is,
+    // the interface opens on artm's own entries rather than not at all, which
+    // is ADR-0045's division applied once more.
+    let catalogue = artm_run::settings::catalogue(&assembly.provider).unwrap_or_default();
+    let mut ui = Ui::with_catalogue(size, caps, facts, catalogue);
     // What this loop will answer with, and what a `run.post_finish` hook will
     // be told. It is the last state the loop *saw*, never a verdict of its own:
     // `Unknown` until a run starts is the honest value for a chat nobody has
@@ -984,6 +1172,52 @@ async fn chat<B: artm_term::RenderBackend>(
     // The pane's file list, sampled outside this loop. Started before the
     // first draw so the pane is populated by the time anybody looks at it.
     let (mut changes, nudge) = watch_changes(ui.facts().workspace.path.clone());
+    // What a command answers with when answering it means waiting on something.
+    // `/model list` is the only one so far: it asks every vendor what it
+    // serves, which is a request each, and its answers arrive as ordinary notes
+    // in the transcript rather than as a screen of their own.
+    let (asides, mut aside) = mpsc::unbounded_channel::<Update>();
+
+    // **Claiming the mouse is what makes select-to-copy possible, and it is
+    // also what takes the host terminal's own selection away**, so it is asked
+    // for by configuration rather than assumed. `ui.mouse` is the key artm's
+    // own client reads for the same decision: `off` and `passthrough` leave the
+    // drag to the terminal, `artm` and `auto` give it to this interface.
+    //
+    // `auto` resolves to claiming it here, and that is not the same answer
+    // `artm` gives for a pane: there, `auto` means "whoever the child is not
+    // using it", and the child is this program. This *is* the child, it has no
+    // child of its own, and a full-screen interface that wants the mouse is the
+    // case `auto` hands it over for. `TtyGuard`'s leave sequences give it back,
+    // including when this process dies in a way it did not plan for.
+    let claims_mouse = matches!(
+        ui_config.mouse,
+        artm_config::schema::MouseMode::Artm | artm_config::schema::MouseMode::Auto
+    );
+    if claims_mouse {
+        use artm_grid::ModeFlags;
+        backend.set_input_modes(
+            ModeFlags::MOUSE_CLICK | ModeFlags::MOUSE_DRAG | ModeFlags::MOUSE_SGR,
+        )?;
+    }
+    // Decoding follows the claim. With tracking off no terminal should send a
+    // report at all, and one that arrives anyway -- from a terminal that had it
+    // on already, or from a stale mode this process did not set -- must not
+    // silently start marking lines in an interface the user asked to keep the
+    // mouse out of.
+    decoder.set_decode_mouse(claims_mouse);
+
+    // A local clipboard command, when there is one to have. Resolved once:
+    // detection is a `PATH` walk, and the answer cannot change while this
+    // interface is open. `None` leaves the `OSC 52` to do the job alone, which
+    // is the whole story in a remote session.
+    let mut clipboard = match ui_config.clipboard {
+        artm_config::schema::ClipboardMode::Osc52 => None,
+        artm_config::schema::ClipboardMode::Auto => artm_term::clipboard::Helper::detect(
+            &ui_config.clipboard_command,
+            artm_term::clipboard::Place::from_env(),
+        ),
+    };
 
     let mut buf = [0u8; 4096];
     let mut ticker = tokio::time::interval(TICK);
@@ -1021,6 +1255,9 @@ async fn chat<B: artm_term::RenderBackend>(
                 }
             }
             Some(update) = changes.recv() => {
+                ui.apply(update);
+            }
+            Some(update) = aside.recv() => {
                 ui.apply(update);
             }
             _ = ticker.tick() => {
@@ -1125,12 +1362,12 @@ async fn chat<B: artm_term::RenderBackend>(
                                             match switch_vendor(
                                                 &mut assembly,
                                                 &paths,
-                                                vendor,
+                                                &vendor,
                                                 model,
                                                 save,
                                             ) {
                                                 Ok(switched) => {
-                                                    vendor_id = vendor.id.to_owned();
+                                                    vendor_id = vendor.id.clone();
                                                     can_take_a_turn =
                                                         switched.credential.is_ready();
                                                     let ask = !can_take_a_turn;
@@ -1160,6 +1397,21 @@ async fn chat<B: artm_term::RenderBackend>(
                                             }
                                         }
                                     }
+                                    Action::ListModels { vendor } => {
+                                        // Spawned rather than awaited: a turn
+                                        // may be in flight, the keyboard has
+                                        // to stay live, and the slowest vendor
+                                        // must not decide how long a keystroke
+                                        // takes. The catalogue and the paths
+                                        // are cloned into it because the task
+                                        // outlives this match arm.
+                                        tokio::spawn(list_models(
+                                            ui.catalogue().clone(),
+                                            vendor,
+                                            paths.clone(),
+                                            asides.clone(),
+                                        ));
+                                    }
                                     Action::Credential { secret, save } => {
                                         let note = accept_credential(
                                             &mut assembly,
@@ -1187,6 +1439,15 @@ async fn chat<B: artm_term::RenderBackend>(
                                             }),
                                         }
                                     }
+                                    // No key marks anything today, so this is
+                                    // reachable only if one ever does. Answered
+                                    // rather than ignored, because an arm that
+                                    // silently drops a copy is how a binding
+                                    // added later appears to do nothing.
+                                    Action::Copy(text) => {
+                                        let said = copy(backend, clipboard.as_mut(), &text)?;
+                                        ui.note(said);
+                                    }
                                     Action::Quit => return Ok(last),
                                     Action::Handled | Action::Ignored => {}
                                 }
@@ -1194,10 +1455,21 @@ async fn chat<B: artm_term::RenderBackend>(
                             artm_term::InputEvent::Paste(bytes) => {
                                 ui.paste(&String::from_utf8_lossy(&bytes));
                             }
-                            // A mouse report, a focus change, bytes nothing
-                            // recognised: a chat has nothing to do with any of
-                            // them, and forwarding them nowhere is the whole
-                            // of the handling they need.
+                            // Select a line and it is copied. The interface
+                            // decides what was marked; this hands the text to
+                            // the terminal, because the clipboard is the
+                            // terminal's and `OSC 52` is how a program that is
+                            // not the terminal reaches it.
+                            artm_term::InputEvent::Mouse(m) => {
+                                if let Action::Copy(text) = ui.mouse(m) {
+                                    let said = copy(backend, clipboard.as_mut(), &text)?;
+                                    ui.note(said);
+                                }
+                            }
+                            // A focus change, or bytes nothing recognised: a
+                            // chat has nothing to do with either, and
+                            // forwarding them nowhere is the whole of the
+                            // handling they need.
                             _ => {}
                         }
                     }

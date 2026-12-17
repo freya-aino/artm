@@ -969,6 +969,13 @@ pub struct Attachment<D: Duplex> {
     note: Option<(String, Instant)>,
     /// What `ui.mouse` says the mouse is for. See [`Attachment::follow_modes`].
     mouse: artm_config::schema::MouseMode,
+    /// A local clipboard command, when this machine has one and the session is
+    /// not remote. `None` leaves the `OSC 52` to do the job alone.
+    ///
+    /// Resolved once, at attach, because detection is a `PATH` walk and the
+    /// answer cannot change while a client is attached. See
+    /// [`artm_term::clipboard::Helper`].
+    clipboard: Option<artm_term::clipboard::Helper>,
     /// `[notify]`, which nothing read until this client did.
     ///
     /// See [`Attachment::queue_notification`]. The half served here is the half
@@ -1091,6 +1098,13 @@ impl<D: Duplex> Attachment<D> {
             follow_new_session: false,
             note: Self::opening_note(loaded).map(|n| (n, Instant::now())),
             mouse: loaded.config.ui.mouse,
+            clipboard: match loaded.config.ui.clipboard {
+                artm_config::schema::ClipboardMode::Osc52 => None,
+                artm_config::schema::ClipboardMode::Auto => artm_term::clipboard::Helper::detect(
+                    &loaded.config.ui.clipboard_command,
+                    artm_term::clipboard::Place::from_env(),
+                ),
+            },
             notify_protocol: match loaded.config.notify.protocol {
                 artm_config::schema::NotifyProtocol::Detect => {
                     artm_term::notify::Protocol::from_env()
@@ -2065,7 +2079,18 @@ impl<D: Duplex> Attachment<D> {
             self.needs_paint = true;
         }
         match d {
-            Dispatch::ToPane(bytes) => self.forward_to_pane(bytes)?,
+            Dispatch::ToPane(bytes) => {
+                // In the pane's own frame, not the screen's. Only a stream the
+                // child holds the mouse for can carry a report at all — when
+                // artm holds it the decoder turns them into events and they
+                // never reach here — so this is the path where a click has to
+                // be moved into the window it was aimed at. See
+                // `select::in_pane_coordinates`.
+                let bytes = self.in_pane_coordinates(bytes);
+                if !bytes.is_empty() {
+                    self.forward_to_pane(bytes)?;
+                }
+            }
             Dispatch::Paste(content) => {
                 // Re-wrapped rather than forwarded bare: the decoder consumed
                 // the markers, and a program in the pane that distinguishes a
@@ -2575,6 +2600,21 @@ impl<D: Duplex> Attachment<D> {
         }
     }
 
+    /// Move any mouse report in a stream bound for the pane into the pane's own
+    /// coordinates.
+    ///
+    /// The translation itself is a pure function with its own tests; this is
+    /// the half that knows where the pane is. With no view rect to translate
+    /// against the bytes go as they are: a client that dropped a keystroke
+    /// because it could not find a rectangle would be a worse bug than an
+    /// untranslated click.
+    fn in_pane_coordinates(&self, bytes: Vec<u8>) -> Vec<u8> {
+        let Ok(rect) = self.bench.content_rect(self.screen, PaneRole::View) else {
+            return bytes;
+        };
+        crate::select::in_pane_coordinates(&bytes, Pos::new(rect.x, rect.y), rect.size())
+    }
+
     /// Whether this client, rather than the pane's child, is interpreting the
     /// mouse right now.
     ///
@@ -2695,7 +2735,16 @@ impl<D: Duplex> Attachment<D> {
     /// nothing in this process is in a position to make.
     fn flush_copy<B: RenderBackend>(&mut self, backend: &mut B) -> Result<()> {
         let Some(text) = self.copy_request.take() else { return Ok(()) };
-        self.note(backend.set_clipboard(&text)?.describe());
+        // Both routes, because they fail in opposite situations: the sequence
+        // crosses ssh and may be switched off at the terminal, and the helper
+        // always works and only on this machine. Neither failure is visible
+        // from here, so what the row says is what artm did on each.
+        let sent = backend.set_clipboard(&text)?.describe();
+        let handed = self.clipboard.as_mut().map(|helper| helper.write(&text));
+        self.note(match handed.as_ref().and_then(artm_term::clipboard::Handoff::describe) {
+            Some(via) => format!("{via}; {sent}"),
+            None => sent,
+        });
         self.needs_paint = true;
         Ok(())
     }
@@ -5194,11 +5243,20 @@ mod tests {
         // `DEFAULT_BINDINGS` and nothing else: a test that read the developer's
         // own `~/.config/artm` would pass or fail depending on whose machine it
         // ran on.
-        artm_config::Loader::new(artm_config::Paths::rooted(std::path::Path::new(
-            "/nonexistent/artm-attach-tests",
-        )))
+        let mut loaded = artm_config::Loader::new(artm_config::Paths::rooted(
+            std::path::Path::new("/nonexistent/artm-attach-tests"),
+        ))
         .load()
-        .expect("the defaults must load with no files present")
+        .expect("the defaults must load with no files present");
+        // **No test in this crate runs a clipboard tool.** `ui.clipboard` is
+        // `auto` by default, which on a developer's own machine finds `wl-copy`
+        // or `xclip` on `PATH` and would hand it the text on every copy test --
+        // a suite whose behaviour depends on what is installed, spawning real
+        // processes from a client that owns a terminal. The sequence is what
+        // these tests are about; the helper has its own, in `artm-term`, which
+        // spawns nothing either.
+        loaded.config.ui.clipboard = artm_config::schema::ClipboardMode::Osc52;
+        loaded
     }
 
     /// The defaults, with warnings bolted on. `Loaded::warnings` is a plain
@@ -7974,6 +8032,12 @@ mod tests {
     /// No longer the default — see
     /// `a_pane_that_wants_no_mouse_leaves_the_selection_to_artm` — so the mode
     /// is set explicitly here, which is also the point: it still works.
+    ///
+    /// What the pane receives is the report **in its own coordinates**, which
+    /// is the one thing this used to get wrong: the bytes went out verbatim, in
+    /// screen coordinates, so a child that handled the mouse saw every click
+    /// offset by wherever the pane happened to start. See
+    /// `select::in_pane_coordinates`.
     #[test]
     fn passthrough_makes_no_selection_and_sends_the_report_to_the_pane() {
         let g = grid_with("not mine", Size::new(60, 39));
@@ -7986,9 +8050,10 @@ mod tests {
         assert!(a.mouse_selection().is_none(), "passthrough means artm does not act on the mouse");
         assert!(backend.clipboard.is_empty());
         let sent = peer.received().expect("decode");
+        let in_frame = sgr(0, 0, 0, true);
         assert!(
-            sent.iter().any(|m| matches!(m, ClientMsg::Input { bytes, .. } if *bytes == press)),
-            "and the report reaches the pane byte for byte"
+            sent.iter().any(|m| matches!(m, ClientMsg::Input { bytes, .. } if *bytes == in_frame)),
+            "the pane's own first cell, not the screen cell the pane starts at: {sent:#?}"
         );
     }
 

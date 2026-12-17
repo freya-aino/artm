@@ -1097,9 +1097,15 @@ select, release to copy. Requirements, in the order they bite:
   another. One field holds whichever gesture was last made, which makes the
   state unrepresentable rather than merely avoided; it is the same mechanism
   `Attachment::overlay` uses to keep two panels from being open.
-- **The copy is an OSC 52, and the status row says what artm *sent*.** Nothing
-  replies, so a terminal without the feature is indistinguishable from one that
-  obliged, and artm must not claim otherwise. Too much text is refused rather
+- **The copy is an OSC 52 *and* a local clipboard command, and the status row
+  says what artm did on each.** Nothing replies to the sequence, so a terminal
+  without the feature — or with it switched off, which several are by default —
+  is indistinguishable from one that obliged, and artm must not claim otherwise.
+  The helper (`wl-copy`, `xclip`, `pbcopy`, or `ui.clipboard_command`) covers
+  exactly that case and only on the machine it runs on, so it is **not** tried
+  in a remote session, where the clipboard the user means is at the other end.
+  `ui.clipboard = "osc52"` turns it off; the rules are artm-term's and
+  [specified there](../artm-term/SPEC.md#and-a-local-command-because-the-sequence-is-not-always-enough). Too much text is refused rather
   than truncated. Both rules are artm-term's and
   [specified there](../artm-term/SPEC.md#the-clipboard-is-an-osc-52-and-nothing-comes-back);
   a selection of one viewport cannot reach the limit, which is why the limit
@@ -1111,6 +1117,17 @@ select, release to copy. Requirements, in the order they bite:
 - **artm's own selection never crosses a pane**, which is a requirement and not
   an implementation detail: a drag that leaves the pane it began in extends to
   that pane's edge and stops.
+- **A report handed to a child arrives in that child's coordinates.** When the
+  pane's program holds the mouse the reports are forwarded to it, and the
+  terminal wrote them in *screen* coordinates — so a pane that starts at column
+  35 used to hand its child a click on its own first cell as a click
+  thirty-five columns away, and every selection inside a full-screen program
+  landed on text the user had not pointed at. `select::in_pane_coordinates`
+  rewrites the SGR parameters into the view's frame on the way out and **drops**
+  a report from outside the view rather than clamping one, which is what the
+  host terminal would have done with a click outside a window. The offset is the
+  identity in a full-screen layout, which is why it survived as long as it did:
+  artm's own sidebar is exactly the thing that exposes it.
 - **The host terminal's selection is a rectangle of the terminal's screen, and
   no renderer artm could write changes that.** With two panes side by side, a
   drag in the view splices the sidebar into every line. artm's answers are: the

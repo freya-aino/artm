@@ -221,7 +221,7 @@ sharing a divider, which is right for a screen of many agent panes — a shared
 edge makes two agents look like one pane split in half — and wrong for a screen
 of two, where sharing costs nothing in legibility and buys the view a column.
 
-## The clipboard is an OSC 52, and nothing comes back
+## The clipboard is an OSC 52, and a local command beside it
 
 `RenderBackend::set_clipboard` asks the terminal to set the user's clipboard.
 OSC 52 rather than a clipboard library because artm is routinely a client at
@@ -245,6 +245,45 @@ needs nothing but the terminal the client already owns.
 > limit is derived from the longest sequence this crate will emit, so the two
 > cannot drift, and it is enforced in the backend rather than at the call site
 > so a caller cannot bypass it by forgetting.
+
+### And a local command, because the sequence is not always enough
+
+The normative rule above is also the complaint it produces: a terminal with
+OSC 52 switched off reports a copy every time and leaves the clipboard
+unchanged every time, and artm cannot tell the two apart. `clipboard::Helper` is
+the other route — `wl-copy`, `xclip`, `xsel`, `pbcopy`, or whatever
+`ui.clipboard_command` names — and the two are used **together**, not as
+alternatives, because they fail in opposite situations and neither failure is
+visible from here. `ui.clipboard = "osc52"` turns the helper off; `auto`, the
+default, uses both.
+
+> **Normative.** A **remote session gets no helper.** `clipboard::candidates`
+> returns nothing when `SSH_CONNECTION` or `SSH_TTY` is set, because the local
+> clipboard is then the wrong machine's: putting the text there while reporting
+> success is worse than not trying, and the OSC 52 is the only route that
+> crosses. This is the same reasoning the sequence was chosen for, applied to
+> its companion.
+
+> **Normative.** The text goes to the command's **standard input**, and its
+> standard output and standard error go to `null`. Stdin is the one interface
+> every clipboard tool agrees on, so there is no placeholder to substitute and
+> no way for a selection containing a quote to become part of a command line.
+> The redirection is what keeps a child of a process holding a terminal in raw
+> mode away from that terminal — a tool that printed a warning into it would
+> scribble over the frame, and one that inherited stdin would compete for the
+> user's keystrokes. `tests/safety.rs` fails the build if either goes away, and
+> if anything else in this crate grows a spawn.
+
+> **Normative.** The child is **never waited for in a way that can block.**
+> `xclip` and `xsel` own the X selection by staying alive until something else
+> takes it, so a `wait()` would hang the interface until the user's next copy;
+> `wl-copy` and `pbcopy` exit at once, and which one a machine has is not
+> knowable in advance. The helper writes the text, closes the pipe, and asks
+> `try_wait` once: a child that has already failed is reported with its status,
+> and one still running is reported as having taken the text, because it read
+> the pipe. Unreaped children are collected on the next copy and a helper that
+> never drains stops being spawned, so a long session cannot become a process
+> table.
 
 The base64 is written here rather than taken from a crate: the workspace has a
 dependency ceiling (`scripts/check-deps.sh`), this is twenty lines, and the

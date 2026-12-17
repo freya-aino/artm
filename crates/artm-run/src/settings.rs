@@ -252,7 +252,11 @@ pub struct ResolvedProvider {
     /// Anthropic key in an `Authorization` header bound for `localhost`.
     pub credential: Option<artm_config::CredentialSource>,
     /// The catalogue entry this came from, if a vendor was named.
-    pub vendor: Option<&'static artm_provider::Vendor>,
+    ///
+    /// Owned rather than borrowed because the catalogue is now built from the
+    /// configuration — `[[provider.vendors]]` adds to it — so there is no
+    /// `&'static` table for this to point into. See `artm_provider::vendor`.
+    pub vendor: Option<artm_provider::Vendor>,
 }
 
 /// Resolve the provider settings, or say which one is wrong.
@@ -273,17 +277,29 @@ pub fn resolve_provider_in(
 ) -> artm_core::Result<ResolvedProvider> {
     use artm_config::schema::ProviderKind;
 
+    // The catalogue is artm's table plus the user's own entries, so it is built
+    // from the configuration being resolved rather than read out of a global.
+    // That is what makes `provider.vendor = "lumo"` work with nothing compiled
+    // in: see `artm_provider::vendor`'s header.
+    let catalogue = catalogue(cfg)?;
     let vendor = match cfg.vendor.as_deref() {
         None => None,
-        Some(name) => Some(artm_provider::vendor::find(name).ok_or_else(|| {
-            artm_core::Error::Config(format!(
-                "provider.vendor = {name:?} is not a vendor artm knows: expected one of {}. \
-                 Any other endpoint speaking the OpenAI shape works without this key — set \
-                 provider.kind = \"openai-compatible\" and provider.base_url.",
-                artm_provider::vendor::ids().join(", ")
-            ))
-        })?),
+        Some(name) => Some(
+            catalogue
+                .find(name)
+                .ok_or_else(|| {
+                    artm_core::Error::Config(format!(
+                        "provider.vendor = {name:?} is not a vendor artm knows: expected one of \
+                         {}. Any other endpoint is one [[provider.vendors]] entry away — an id, \
+                         a base_url and the name of the variable its key is in — or set \
+                         provider.kind = \"openai-compatible\" and provider.base_url.",
+                        catalogue.ids().join(", ")
+                    ))
+                })?
+                .clone(),
+        ),
     };
+    let vendor = vendor.as_ref();
 
     // The wire. An explicit `kind` wins, and a vendor is only consulted when
     // the kind is still the default -- otherwise naming a vendor would
@@ -349,8 +365,8 @@ pub fn resolve_provider_in(
         Some(cfg.credential.clone())
     } else {
         let from_env = vendor
-            .and_then(|v| v.env_vars.first().copied())
-            .map(|var| artm_config::CredentialSource::Env { var: var.to_owned() });
+            .and_then(|v| v.env_vars.first())
+            .map(|var| artm_config::CredentialSource::Env { var: var.clone() });
         let is_set = |source: &artm_config::CredentialSource| match source {
             artm_config::CredentialSource::Env { var } => {
                 std::env::var(var).is_ok_and(|v| !v.trim().is_empty())
@@ -359,7 +375,7 @@ pub fn resolve_provider_in(
         };
         let saved = paths
             .zip(vendor)
-            .map(|(p, v)| p.credential_file(v.id))
+            .map(|(p, v)| p.credential_file(&v.id))
             .filter(|path| path.exists())
             .map(|path| artm_config::CredentialSource::File { path });
 
@@ -380,7 +396,7 @@ pub fn resolve_provider_in(
         }
     };
 
-    Ok(ResolvedProvider { wire, base_url, model, credential, vendor })
+    Ok(ResolvedProvider { wire, base_url, model, credential, vendor: vendor.cloned() })
 }
 
 /// Build the provider a configuration asks for.
@@ -429,10 +445,90 @@ pub fn build_provider(
 /// message does not mention that the key was never sent.
 #[must_use]
 pub fn needs_a_credential(cfg: &ProviderConfig) -> bool {
-    cfg.vendor
-        .as_deref()
-        .and_then(artm_provider::vendor::find)
-        .is_none_or(|vendor| vendor.needs_key)
+    // A catalogue that cannot be built is a configuration that cannot name a
+    // keyless vendor either, so the conservative answer is the right one: a
+    // turn is waiting on a credential until something says otherwise.
+    catalogue(cfg).ok().is_none_or(|c| {
+        cfg.vendor.as_deref().and_then(|id| c.find(id).cloned()).is_none_or(|v| v.needs_key)
+    })
+}
+
+/// Where one vendor's key would come from, without building a provider.
+///
+/// `resolve_provider_in` answers this for the vendor a *configuration* names,
+/// as one part of resolving an endpoint. This answers it for any vendor in the
+/// catalogue, which is what something asking every vendor a question needs —
+/// `/model list` asks each one what it serves, and a vendor whose key is not on
+/// this machine is one it must not send an unauthenticated request for.
+///
+/// The precedence is the same as the resolver's, minus the step that cannot
+/// apply: the vendor's own variable if it is set, then a credential artm wrote
+/// itself under that vendor's id. A configured `provider.credential` is **not**
+/// consulted, because it belongs to the vendor the configuration names and
+/// handing it to another one is exactly how an Anthropic key ends up in a
+/// request to somebody else's endpoint.
+///
+/// `None` means nothing would be sent: either the vendor wants no key, or there
+/// is no key to send. The caller tells those apart with `vendor.needs_key`.
+#[must_use]
+pub fn vendor_credential(
+    vendor: &artm_provider::Vendor,
+    paths: Option<&artm_config::Paths>,
+) -> Option<artm_config::CredentialSource> {
+    if !vendor.needs_key {
+        return None;
+    }
+    if let Some(var) = vendor.resolved_from() {
+        return Some(artm_config::CredentialSource::Env { var: var.to_owned() });
+    }
+    paths
+        .map(|p| p.credential_file(&vendor.id))
+        .filter(|path| path.exists())
+        .map(|path| artm_config::CredentialSource::File { path })
+}
+
+/// The vendors this configuration can name: artm's table plus the user's own.
+///
+/// `[[provider.vendors]]` is turned into `artm_provider::Vendor` values here
+/// because this crate is the one that depends on both halves — `artm-config`
+/// does not know what a `Wire` is and `artm-provider` does not know what a
+/// configuration layer is, which is the same separation the mirrored
+/// `artm-shell` types exist for. A bad entry is a configuration error naming
+/// the entry, not a vendor quietly missing from the list.
+pub fn catalogue(cfg: &ProviderConfig) -> artm_core::Result<artm_provider::Catalogue> {
+    let mut extra = Vec::with_capacity(cfg.vendors.len());
+    for entry in &cfg.vendors {
+        let wire = artm_provider::Wire::parse(&entry.wire).ok_or_else(|| {
+            artm_core::Error::Config(format!(
+                "provider.vendors {:?}: wire = {:?} is not a shape artm speaks. It speaks {}.",
+                entry.id,
+                entry.wire,
+                artm_provider::Wire::spellings()
+            ))
+        })?;
+        let mut vendor = artm_provider::Vendor::config(entry.id.trim(), entry.base_url.trim(), wire)
+            .with_env(entry.env_vars().map(ToOwned::to_owned));
+        // `needs_key` is the entry's answer when it gave one, and `with_env`'s
+        // otherwise: naming a variable is what says a key is needed, and
+        // `needs_key = true` with no variable is how a key typed at `/key save`
+        // is declared.
+        vendor.needs_key = entry.wants_key();
+        if let Some(label) = entry.label.as_deref().map(str::trim).filter(|l| !l.is_empty()) {
+            vendor.label = label.to_owned();
+        }
+        if let Some(example) = entry.example_model.as_deref().map(str::trim) {
+            vendor.example_model = example.to_owned();
+        }
+        vendor.note = match entry.note.as_deref().map(str::trim).filter(|n| !n.is_empty()) {
+            Some(note) => note.to_owned(),
+            // Not left empty: the note is the column that says what is
+            // distinctive about an entry, and for one of the user's own the
+            // most useful thing it can say is that it is theirs.
+            None => "your own endpoint, from provider.vendors".to_owned(),
+        };
+        extra.push(vendor);
+    }
+    artm_provider::Catalogue::with_config(extra).map_err(artm_core::Error::Config)
 }
 
 /// `ProviderConfig` -> `OpenAiConfig`.
@@ -451,7 +547,7 @@ pub fn openai_config(
         // recognise is a 400 on the strict implementations and silently
         // ignored on the lenient ones, and artm cannot tell which it has.
         send_effort: matches!(
-            resolved.vendor.map(|v| v.id),
+            resolved.vendor.as_ref().map(|v| v.id.as_str()),
             Some("openai" | "xai" | "deepseek" | "openrouter")
         ),
         ..artm_provider::OpenAiConfig::default()
@@ -792,6 +888,114 @@ mod tests {
             Some(artm_config::CredentialSource::Env { var: "GROQ_API_KEY".into() })
         );
         assert_eq!(r.model.id(), "llama-3.3-70b-versatile");
+    }
+
+    fn declared(id: &str, base_url: &str) -> artm_config::schema::VendorEntry {
+        artm_config::schema::VendorEntry {
+            id: id.to_owned(),
+            base_url: base_url.to_owned(),
+            ..artm_config::schema::VendorEntry::default()
+        }
+    }
+
+    /// **An endpoint artm has never heard of, reached by name.** The whole
+    /// point of `[[provider.vendors]]`: the user's entry resolves to the same
+    /// three things a built-in does — a wire, an endpoint and the variable its
+    /// key is in.
+    #[test]
+    fn an_endpoint_the_user_declared_resolves_exactly_as_a_built_in_one_does() {
+        let mut lumo = declared("lumo", "https://api.lumo.example/v1");
+        lumo.api_key_env = Some("LUMO_API_KEY".to_owned());
+        let cfg = ProviderConfig {
+            vendor: Some("lumo".into()),
+            model: "lumo-1-large".into(),
+            vendors: vec![lumo],
+            ..provider()
+        };
+        let r = resolve_provider(&cfg).expect("resolved");
+        assert_eq!(r.wire, artm_provider::Wire::OpenAi);
+        assert_eq!(r.base_url, "https://api.lumo.example/v1");
+        assert_eq!(
+            r.credential,
+            Some(artm_config::CredentialSource::Env { var: "LUMO_API_KEY".into() })
+        );
+        assert_eq!(r.model.id(), "lumo-1-large", "and the id is the user's, unchecked");
+        assert_eq!(r.vendor.as_ref().map(|v| v.id.as_str()), Some("lumo"));
+        assert!(needs_a_credential(&cfg), "it named a variable, so it wants a key");
+    }
+
+    /// A declared endpoint with no variable is a local server: nothing is
+    /// waiting on a key, and the global default must not be handed to it. That
+    /// default is `ANTHROPIC_API_KEY`, and sending it to somebody's gateway is
+    /// the failure `ResolvedProvider::credential`'s `Option` exists for.
+    #[test]
+    fn a_declared_endpoint_with_no_variable_is_sent_no_credential_at_all() {
+        let cfg = ProviderConfig {
+            vendor: Some("work-gw".into()),
+            model: "local".into(),
+            vendors: vec![declared("work-gw", "http://10.0.0.4:8080")],
+            ..provider()
+        };
+        let r = resolve_provider(&cfg).expect("resolved");
+        assert_eq!(r.credential, None, "no key is a resolution, not an absence of one");
+        assert!(!needs_a_credential(&cfg));
+    }
+
+    /// Declaring a built-in's id points that word at your own endpoint, rather
+    /// than adding a second answer to it.
+    #[test]
+    fn a_declared_endpoint_may_stand_in_for_a_built_in_vendor() {
+        let mut gw = declared("openai", "http://localhost:9000/v1");
+        gw.api_key_env = Some("GATEWAY_KEY".to_owned());
+        let cfg = ProviderConfig {
+            vendor: Some("openai".into()),
+            model: "gpt-5".into(),
+            vendors: vec![gw],
+            ..provider()
+        };
+        let r = resolve_provider(&cfg).expect("resolved");
+        assert_eq!(r.base_url, "http://localhost:9000/v1");
+        assert_eq!(
+            r.credential,
+            Some(artm_config::CredentialSource::Env { var: "GATEWAY_KEY".into() })
+        );
+        assert_eq!(catalogue(&cfg).expect("a catalogue").len(), artm_provider::Catalogue::builtin().len());
+    }
+
+    /// An entry artm's backend could not reach is a configuration error naming
+    /// the entry, not a vendor quietly missing from the list.
+    #[test]
+    fn an_unreachable_declared_endpoint_is_refused_by_name() {
+        let cfg = ProviderConfig {
+            vendor: Some("lumo".into()),
+            vendors: vec![declared("lumo", "api.lumo.example/v1")],
+            ..provider()
+        };
+        let e = resolve_provider(&cfg).expect_err("not an http endpoint");
+        assert!(e.to_string().contains("lumo"), "{e}");
+    }
+
+    /// Which key one vendor would use, asked of a vendor the configuration does
+    /// not name — what `/model list` needs, and the step it must not take: a
+    /// configured credential belongs to the vendor the configuration names, and
+    /// handing it to another is how one vendor's key reaches another's endpoint.
+    #[test]
+    fn a_vendors_own_key_is_found_without_borrowing_the_configured_one() {
+        let catalogue = artm_provider::Catalogue::builtin();
+        let ollama = catalogue.find("ollama").expect("ollama");
+        assert_eq!(vendor_credential(ollama, None), None, "a local server wants none");
+
+        let anthropic = catalogue.find("anthropic").expect("anthropic");
+        match vendor_credential(anthropic, None) {
+            // Whether this machine has the variable set decides which it is,
+            // and both answers are correct; what must never happen is a
+            // credential from somewhere else.
+            Some(artm_config::CredentialSource::Env { var }) => {
+                assert_eq!(var, "ANTHROPIC_API_KEY");
+            }
+            None => {}
+            other => panic!("no other source may be invented: {other:?}"),
+        }
     }
 
     /// The precedence rule, in the field where getting it wrong is worst: a

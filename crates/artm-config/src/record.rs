@@ -266,6 +266,25 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
+    /// What artm writes, artm reads back: every kind's spelling in the file
+    /// deserializes to that kind. `openai-compatible` did not, so choosing an
+    /// OpenAI-shaped vendor left a `provider.toml` artm refused to start on.
+    #[test]
+    fn every_kind_written_loads_back_as_itself() {
+        #[derive(serde::Deserialize)]
+        struct Section {
+            kind: ProviderKind,
+        }
+        for kind in [ProviderKind::Anthropic, ProviderKind::OpenAiCompatible, ProviderKind::Mock] {
+            let text = format!("kind = {:?}", kind.name());
+            let back: Section = toml::from_str(&text).unwrap_or_else(|e| panic!("{text}: {e}"));
+            assert_eq!(back.kind, kind, "{text}");
+        }
+        // The spelling the schema used to demand still loads.
+        let old: Section = toml::from_str("kind = \"open-ai-compatible\"").expect("the old one");
+        assert_eq!(old.kind, ProviderKind::OpenAiCompatible);
+    }
+
     /// Rule 2. A user's other keys are theirs.
     #[test]
     fn every_other_key_in_the_file_survives() {

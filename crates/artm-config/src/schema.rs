@@ -515,6 +515,12 @@ pub enum ProviderKind {
     Anthropic,
     /// Anything speaking the OpenAI chat-completions shape, including local
     /// servers. `base_url` is required for this kind.
+    ///
+    /// Spelled `openai-compatible`, as every document and message spells it
+    /// and as [`Self::name`] writes it into `provider.toml`. `kebab-case` alone
+    /// made it `open-ai-compatible`, so artm refused the file it had just
+    /// written; the old spelling is still read.
+    #[serde(rename = "openai-compatible", alias = "open-ai-compatible")]
     OpenAiCompatible,
     /// A scripted provider for tests and dry runs. Never makes a request.
     Mock,

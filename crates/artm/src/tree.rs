@@ -31,7 +31,7 @@
 //!   ([`crate::status::CHANGED`]) appears only where a count is both *known*
 //!   and non-zero. Unknown and clean look the same on the row — and they have
 //!   to, because the alternative is a row asserting a repository is clean when
-//!   no `git status` has been taken. The difference is still carried: `] w`
+//!   no `git status` has been taken. The difference is still carried: `}`
 //!   says something different for each.
 //! - **Whatever is waiting on you is at the top**, projects included: the
 //!   project holding a certainly-waiting agent sorts first, which is the same
@@ -130,7 +130,7 @@ pub struct View<'a> {
     ///
     /// **Read rather than written down**, which is the only design that does
     /// not drift: `crate::help`'s panel already proves it, and the empty view's
-    /// own sentence used to say `<leader> n` -- naming a key by a name only the
+    /// own sentence used to say `<C-Space> n` -- naming a key by a name only the
     /// configuration uses, to the user reading the first sentence artm shows
     /// them. A rebound leader now moves that sentence with it.
     pub keys: &'a Keymap,
@@ -464,7 +464,7 @@ impl AgentTree {
 
     /// Put the cursor on an agent, and on nothing else.
     ///
-    /// What `<leader> n` lands with: the run is what the caller found, and the
+    /// What `<C-Space> n` lands with: the run is what the caller found, and the
     /// tree's job is only to agree with it so the view and the sidebar cannot
     /// disagree about what is selected.
     pub fn select_agent(&mut self, run: RunId) {
@@ -897,7 +897,7 @@ impl AgentTree {
     /// A tab's row: how many panes and agents are in it, and whether it is the
     /// one the session is showing.
     ///
-    /// The number is the tab's **position**, which is what `g t` moves through
+    /// The number is the tab's **position**, which is what `<Tab>` moves through
     /// and what the status row's `tabs 1 [2] 3` prints — not the window id. An
     /// id is a slot and a generation, and "window 7 of 3" is not a thing a user
     /// can act on. `crate::status::tabs` has the rest of that argument,
@@ -1245,7 +1245,7 @@ pub(crate) mod tests {
 
     /// With two tabs the hierarchy is project → tab → {agents, shells}, and
     /// each child is under the tab its *pane* is in. A child under the wrong
-    /// tab would be a sidebar that disagrees with `g t`.
+    /// tab would be a sidebar that disagrees with `<Tab>`.
     #[test]
     fn a_project_with_two_windows_nests_its_agents_and_shells_under_the_right_tabs() {
         let (spaces, roster) = populated();

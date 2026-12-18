@@ -196,7 +196,7 @@ fn a_clean_worktree_reports_an_answer_of_no_changes() {
 }
 
 /// An untracked file is the most common thing an agent's first minute produces,
-/// and it is invisible to every commit-based measure. If this regresses, `] w`
+/// and it is invisible to every commit-based measure. If this regresses, `}`
 /// skips exactly the agent that has just started writing.
 #[test]
 fn an_untracked_file_is_a_change() {

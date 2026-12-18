@@ -95,7 +95,7 @@ The requirements, in order of what breaks if they are dropped:
    requirement 3: artm's own cursor yields, a cursor the user moved does not.
 2. **One cursor, one answer.** The sidebar's cursor decides what the view
    shows, so the two cannot disagree about which agent you are looking at.
-   `<leader> n` moves the cursor to the next agent that wants you and focuses
+   `<C-Space> n` moves the cursor to the next agent that wants you and focuses
    the view.
 3. **A cursor artm chose yields; a cursor the user moved does not.** An attach
    opens on whatever is waiting, or failing that on the session's own focused
@@ -650,7 +650,7 @@ bound twelve chords to it since the first commit (`s` `v` `S` `V` `x` `o` `z`
    in them are **left alone**, because closing a pane kills its child, `o` sits
    next to `x` on the home row, and this client has no confirmation prompt to
    put in front of it; the status row says how many were spared and names
-   `<leader> K`.
+   `<C-Space> X`.
 6. **`z` is a toggle against what this client last asked for.** No message
    carries a session's zoom — not `SessionSnapshot`, not `SessionSummary` — and
    `LayoutOp::Zoom` carries `on`, so the toggle is taken against a belief. It is
@@ -844,28 +844,29 @@ using the shell, which is a different requirement from reaching both.
 **And one thing it does not fix.** The swap key works within the **attached**
 project. Only panes of the attached session can be mirrored — requirement 4 —
 so reaching another project's agent is attach-then-swap. That makes the key
-which crosses projects to whatever is waiting anywhere, `<leader> n`, the most
+which crosses projects to whatever is waiting anywhere, `<C-Space> n`, the most
 expensive keystroke in the interface rather than the cheapest, which is an
 awkward thing for the product whose whole premise is that signal.
 
-## With the cursor in the sidebar, the leader is implied
+## With the cursor in the sidebar, the run-scoped keys act on it
 
 The sidebar's cursor already names a run: `Attachment::selected_run` is what
-`<leader> i`, `<leader> K`, `<leader> r` and `<leader> l` act on. So in the
-sidebar the leader is **ceremony** — the cursor has already said which run, and
-the user is looking straight at it. The requirement:
+`I`, `X`, `R`, `m` and `p` act on (`<C-Space> I` and so on from insert mode).
 
-- **With focus on the sidebar, the run-scoped chords lose their leader.** `r`
-  restarts, `i` interrupts, `K` kills, `l` labels, `p` prompts — the same
-  actions, the same letters, one keystroke instead of two, acting on the
-  element under the cursor and on nothing else.
+**There is no leader to drop any more.** This section used to require that,
+with focus on the sidebar, the run-scoped chords lose their leader — `r`
+restarts, `i` interrupts, `K` kills, `l` labels — because the leader was
+ceremony when the cursor had already said which run. That was never built, and
+it no longer needs to be: every default is one key in normal mode and one key
+after `<C-Space>` anywhere, so the run-scoped keys cost the same in the
+sidebar as in the view and mean the same in both. The letters moved to make
+that possible — `R`, `I`, `X`, `m` — because `r`, `i`, `K` and `l` already meant
+pane-resize, insert, swap-up and focus-right.
+
 - **`<CR>` enters the element.** On a pane or an agent it focuses the view and
   returns to insert, which is what `i` used to be the only way to do and what
   everybody tries first. On a project it attaches, which is what it does today.
   One key, and what it means is what the cursor is on.
-- **The element-scoped keys are only live while the sidebar has focus.** In the
-  view, `i` is insert and `r` is `mode.pane_resize`, unchanged, because a key
-  that moved with the focus would be a key nobody could learn.
 
 **This is `keymap.bind`'s `when` clause getting its first consumer, and as of
 2026-12-15 it is built.** `BindSpec::when` was parsed, validated and read by
@@ -881,11 +882,10 @@ is a mode whose indicator lies.
 `(Mode, Chord)`, so one chord in one mode has exactly one binding. `when`
 therefore *narrows* a binding rather than overloading a chord, and the
 consequence is a real limitation: `d` is bound under `when = { focus = "tree" }`
-because `d` is bound to nothing else, while `r`, `i`, `K`, `l` and `p`
-**cannot** be expressed this way — binding them in the sidebar would take away
-their meaning in the view, which is exactly what the third bullet above forbids.
-Those keys are served inside the client's own action handlers, which already
-dispatch on the focus: `pane.focus_up` is the cursor in the sidebar and a
+because `d` is bound to nothing else in the view, and a key that already has
+a meaning in the view cannot be given a second one in the sidebar this way.
+Keys whose meaning depends on the focus are served inside the client's own
+action handlers, which already dispatch on it: `pane.focus_up` is the cursor in the sidebar and a
 geometric move in the view, and `tree.enter` is the whole of `<CR>` (below). The cost of the alternative — a
 map keyed by `(Mode, Chord, When)` — is booked in
 [artm-config's SPEC](../artm-config/SPEC.md#adr-0007--modal-not-prefix-bound): a
@@ -974,7 +974,7 @@ the overlay, so there is no half-applied state to undo because there was never
 any state but that value.
 
 **Two keys end the client, and neither is one letter.** `d` was
-`client.detach`, one keystroke away from `<leader> d`'s dashboard; the closing
+`client.detach`, one keystroke away from `<C-Space> D`'s dashboard; the closing
 sequence is `<C-d> <C-d>`. `<C-d>` is in `keymap.passthrough.always`, which
 costs nothing because that list is checked **only in insert mode** — a shell
 still gets its EOF byte for byte, and `artm keys check` reports a
@@ -982,14 +982,8 @@ still gets its EOF byte for byte, and `artm keys check` reports a
 a different mode. This replaced the detach and nothing else: `Q` still kills the
 session and `artm kill-server` still ends the daemon.
 
-The risk, stated because it is real: `i` means interrupt in the sidebar and
-insert everywhere else, and someone will press it meaning insert. The mitigation
-is that `<CR>` is the obvious way in and is what the pane's own placeholder
-names; the alternative — leaving the run-scoped keys under the leader in both
-places — costs the gesture this whole section is about.
-
 A full table of what each key means on each kind of row lives in
-[The keys, on screen](#the-keys-on-screen), which is also what `<leader> ?`
+[The keys, on screen](#the-keys-on-screen), which is also what `<C-Space> ?`
 draws, so the panel and this document cannot disagree.
 
 ## Controlling a run
@@ -999,7 +993,7 @@ cursor is on, else the first in the roster. One cursor, one answer — and "the 
 agent there is" is what a user means when there is one. A key pressed with no
 agent anywhere says so and sends nothing.
 
-`<leader> i` and `<leader> K` send `Interrupt` and `Kill`. `<leader> r` sends
+`<C-Space> I` and `<C-Space> X` send `Interrupt` and `Kill`. `<C-Space> R` sends
 `Restart`, which ends the run and starts the same harness again in the same pane
 with the same label; what that means precisely is the daemon's to define, and it
 is defined in [artmd's SPEC](../artmd/SPEC.md#restarting-a-run).
@@ -1016,7 +1010,7 @@ it:
   rather than letting `Client::request` return the error, and the reason is the
   *shape* of the failure, not the fact of it.
 
-`<leader> c` is bound to `run.cancel`, and **must not** become a wire verb while
+`<C-Space> c` is bound to `run.cancel`, and **must not** become a wire verb while
 the turn loop lives in the agent's own process: cancelling a turn would be
 `Interrupt` under a second name. The key must say that, naming `run.interrupt`,
 rather than doing nothing or sending something indistinguishable. See
@@ -1279,11 +1273,11 @@ A keyboard cursor over a pane's history, the selections it makes, and a search.
 
 ## Tabs, and the cursor
 
-`t` makes a tab, `g t` goes to the next one and `g T` to the previous one. All
+`t` makes a tab, `<Tab>` goes to the next one and `<S-Tab>` to the previous one. All
 three are **requests**: the active window is the session's, the daemon applies
 them, and every attached client is told in the same `Attached`. The argument for
 that, and what it costs, is
-[artmd's](../artmd/SPEC.md#tabs-whose-window-is-active) — one client's `g t`
+[artmd's](../artmd/SPEC.md#tabs-whose-window-is-active) — one client's `<Tab>`
 moves the other's screen, because a window is laid out into the attachment's own
 area and the grids are shared.
 
@@ -1325,10 +1319,10 @@ is the session's.**
   tab order; a client that resolved it would send a stale id the moment another
   client added a tab.
 
-## `] w` and `[ w` — where has an agent actually done something
+## `}` and `{` — where has an agent actually done something
 
-`<leader> n` moves the cursor to the next agent that is **waiting on you**.
-`] w` moves it to the next agent that has **changed something**, and `[ w` the
+`<C-Space> n` moves the cursor to the next agent that is **waiting on you**.
+`}` moves it to the next agent that has **changed something**, and `{` the
 other way. They are the same gesture pointed at a different question, and that
 is the whole of the design: one cursor, the view follows it, focus goes to the
 view. A second way of moving a cursor would be a second thing to learn about a
@@ -1337,8 +1331,8 @@ sidebar that has one.
 **What orders the list.** `Roster::sorted`, exactly as `next_awaiting` uses it,
 so the cursor lands where the eye already is. A traversal with an order of its
 own would look like a cursor jumping backwards. The two directions wrap and are
-inverses of each other, and a first `[ w` lands on the far end rather than where
-a first `] w` would.
+inverses of each other, and a first `{` lands on the far end rather than where
+a first `}` would.
 
 **What it is not filtered by.** State. An agent that has finished and left a
 diff behind is the most interesting row on the list, and a dead run with
@@ -1371,10 +1365,10 @@ around.** A worktree whose status has not been sampled draws exactly what a
 clean one draws: nothing. The alternative is a row asserting that a repository
 is clean when no `git status` has been taken, which is the one thing a client in
 a tree that forbids heuristics must not do. The distinction is still carried,
-and it is the *key* that says it: pressing `] w` with nothing to go to says one
+and it is the *key* that says it: pressing `}` with nothing to go to says one
 of three different things, because three different things are wrong.
 
-| What is true | What `] w` says |
+| What is true | What `}` says |
 |---|---|
 | No agent is in a worktree at all — a run in the session's own folder, the common case today | names that, and how to make one |
 | A worktree exists and nobody has sampled it | "no worktree has been looked at yet" |
@@ -1395,7 +1389,7 @@ daemon pays.
 
 **An arriving answer never moves the cursor.** It repaints, because a `±` may
 have appeared or gone. Moving the cursor on a poll would make the sidebar wander
-while somebody reads it; `] w` is the only thing that moves it.
+while somebody reads it; `}` is the only thing that moves it.
 
 **Changes belong to a worktree, not to an agent.** `RosterEntry.worktree` comes
 from the inventory, and the counts come from a separate message keyed by
@@ -1417,9 +1411,10 @@ per-client. See
 
 
 **A prefix that is also a binding of its own waits, then fires on the first key
-that cannot continue it.** `[` is `mode.copy` and the front of `[ a` and `[ w` —
-the only such collision in the default keymap, and one `artm keys check` has
-reported as `Ambiguous` since the keymap was written. The exact match used to
+that cannot continue it.** `[` is `mode.copy`, and it was the front of `[ a`
+and `[ w` until every default became one key after `<C-Space>` — then the only
+such collision in the default keymap, and one `artm keys check` had reported as
+`Ambiguous` since the keymap was written. A user's keymap can still make one. The exact match used to
 win on sight, so **the longer chords could not be typed at all**. Now the client
 holds the short binding's answer while the chord is open and spends it on the
 first key that cannot extend it, reading that key again afterwards in whatever
@@ -1452,7 +1447,7 @@ it for that and nothing else. The consequence is worth stating plainly — an
 and the alternative is making every `<Esc>` in `vim` laggy, which
 [ADR-0007](../artm-config/SPEC.md#adr-0007--modal-not-prefix-bound) already
 refused.
-`<leader> ?` draws the keymap. The binding is
+`<C-Space> ?` draws the keymap. The binding is
 [artm-config's](../artm-config/src/keymap.rs), it has been in
 `DEFAULT_BINDINGS` since the first commit, and the default keymap's own comment
 promises that the agentic bindings sit under `<leader>` "where they are
@@ -1522,7 +1517,7 @@ the rest of this loop does with an impossible request.
   draws at all (`MIN_COLS`×`MIN_ROWS`) still gets a panel, by giving up the
   box's margin rather than its content.
 - **The next keystroke closes it, and still does its job**, so the panel costs
-  nothing to dismiss; `<leader> ?` again closes it, so the binding is a
+  nothing to dismiss; `<C-Space> ?` again closes it, so the binding is a
   toggle; and a **half-typed chord leaves it up**, because pressing the leader
   with the panel open is somebody choosing from the panel. While it is up the
   terminal's cursor is hidden: a cursor under the panel is a cursor in a pane
@@ -1550,7 +1545,7 @@ claim on `<Esc>` is argued below rather than here, because it is the one place
 in the client where `<Esc>` is deliberately *not* the pane's.
 
 **A half-typed chord draws itself after `keymap.which_key_delay`.** The panel a
-user asks for with `<leader> ?` is no use to the user who does not yet know
+user asks for with `<C-Space> ?` is no use to the user who does not yet know
 what is under the leader, which is what the delay is for: a chord left
 half-typed raises the same panel unasked, showing the menu **under the prefix**
 rather than the whole mode's, because the question somebody who has pressed the
@@ -1636,18 +1631,18 @@ claims.
 
 | Key | Means |
 |---|---|
-| `<leader> l` | the label prompt, starting from the label it is replacing, sent as `RunAction::SetLabel` |
-| `<leader> p` | a line typed into the selected agent's **own pane**, with a `<CR>` after it. Every agent is a child process in a pane's pty, so prompting one *is* typing into it, and `ClientMsg::Input` is the message |
-| `<leader> S` | `CreateSession` with the name, in the attached session's folder, followed by an `Attach` of this client's own — the daemon answers with the session it made and leaves the attachment where it was |
-| `<leader> F`, `<leader> G` | the branch for a worktree session or a worktree agent, as `CreateSession { branch }` and `SpawnHarness { branch }` |
+| `<C-Space> m` | the label prompt, starting from the label it is replacing, sent as `RunAction::SetLabel` |
+| `<C-Space> p` | a line typed into the selected agent's **own pane**, with a `<CR>` after it. Every agent is a child process in a pane's pty, so prompting one *is* typing into it, and `ClientMsg::Input` is the message |
+| `<C-Space> O` | `CreateSession` with the name, in the attached session's folder, followed by an `Attach` of this client's own — the daemon answers with the session it made and leaves the attachment where it was |
+| `<C-Space> F`, `<C-Space> G` | the branch for a worktree session or a worktree agent, as `CreateSession { branch }` and `SpawnHarness { branch }` |
 | `:` | a command line over a **small, closed** set of commands, each spelled as the action it runs so there is one implementation per thing artm does. Anything else is refused by name, with the list. `:q` detaches and does not kill, which is the one place this differs from vim on purpose |
 | `/`, `?` | a pattern to look for in the pane's history, with the direction carried as the prompt's own `Intent` so the key that opened the box is still known when the line comes back. `<CR>` hands it to [copy mode's](#copy-mode) matcher; `<Esc>` abandons without searching |
-| `<leader> a`, `<leader> s` | the agent and session pickers |
-| `<leader> b` | **refused**, and the refusal names what is missing: there is no broadcast on the wire, and a client-side fan-out would reach only the attached session's agents — the daemon resolves a `PaneId` through the attachment — while typing into whatever the rest are running, on the strength of a `TaskState` the client is explicitly not allowed to treat as a certainty |
+| `<C-Space> a`, `<C-Space> P` | the agent and session pickers |
+| `<C-Space> b` | **refused**, and the refusal names what is missing: there is no broadcast on the wire, and a client-side fan-out would reach only the attached session's agents — the daemon resolves a `PaneId` through the attachment — while typing into whatever the rest are running, on the strength of a `TaskState` the client is explicitly not allowed to treat as a certainty |
 
 ## artm's own views
 
-`<leader> e` draws the recent events and `<leader> d` draws the dashboard.
+`<C-Space> e` draws the recent events and `<C-Space> D` draws the dashboard.
 Both bindings are artm-config's, both have been in `DEFAULT_BINDINGS` since the
 first commit, and both reported their own name on the status row until
 `src/views.rs` existed. Requirements:
@@ -1719,7 +1714,7 @@ first commit, and both reported their own name on the status row until
   `help`'s reason: the panel must never cover the status row, and a view drawn
   over the one line that says where you are is worse than no view.
 
-**`<leader> t` is still a promise, and this is exactly what is missing.** The
+**`<C-Space> T` is still a promise, and this is exactly what is missing.** The
 transcript of a run is `conversation.jsonl` in that run's directory on the
 *daemon's* host — written by `artm-agent` as the conversation grows, per
 [ADR-0040](../../SPEC.md#adr-0040--a-run-is-recoverable-and-the-transcript-is-what-makes-it-so)

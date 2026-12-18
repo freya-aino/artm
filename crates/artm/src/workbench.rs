@@ -16,7 +16,7 @@
 //!   frames at all. See [`crate::tree`].
 //! - [`PaneRole::View`] — whatever the sidebar's cursor is on, mirrored from
 //!   the daemon's grid: an agent's own screen, its question and its menu, or a
-//!   terminal in the project. `<leader> n` puts the cursor on the next agent
+//!   terminal in the project. `<C-Space> n` puts the cursor on the next agent
 //!   that wants you, and the view follows.
 //!
 //! ## Why the shell pane went

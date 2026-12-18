@@ -1,4 +1,4 @@
-//! The which-key panel: what `<leader> ?` puts on the screen.
+//! The which-key panel: what `<C-Space> ?` puts on the screen.
 //!
 //! `artm-config` has bound `<leader> ?` to `view.which_key` since the keymap
 //! was written, and the default keymap's own doc comment promises that the
@@ -84,6 +84,7 @@ pub fn menu(keymap: &Keymap, mode: Mode, prefix: &[Key], focus: Focus) -> Vec<En
         .filter(|(m, chord, _)| {
             *m == mode && chord.0.len() > prefix.len() && chord.0.starts_with(prefix)
         })
+        .filter(|(m, chord, b)| !is_alias(keymap, *m, chord, b, focus))
         .map(|(_, chord, binding)| Entry {
             keys: Chord(chord.0[prefix.len()..].to_vec()).to_string(),
             what: describe(binding),
@@ -102,10 +103,29 @@ pub fn all_of(keymap: &Keymap, mode: Mode, focus: Focus) -> Vec<Entry> {
     let mut rows: Vec<Entry> = keymap
         .iter_live(focus)
         .filter(|(m, _, _)| *m == mode)
+        .filter(|(m, chord, b)| !is_alias(keymap, *m, chord, b, focus))
         .map(|(_, chord, binding)| Entry { keys: chord.to_string(), what: describe(binding) })
         .collect();
     rows.sort_by(|a, b| order(&a.keys, &b.keys));
     rows
+}
+
+/// Whether a shorter chord in the same mode does exactly what this one does.
+///
+/// `<C-w> h` is `h` for vim's fingers, and a panel that lists both spends a row
+/// on a key nobody needs to be taught. The panel is a page of the keymap, not
+/// all of it — `artm keys list` still prints every binding.
+fn is_alias(keymap: &Keymap, mode: Mode, chord: &Chord, binding: &Binding, focus: Focus) -> bool {
+    // A user's own `<leader>` binding is deliberate, whatever else reaches it.
+    if chord.0.first() == Some(&keymap.leader) {
+        return false;
+    }
+    keymap.iter_live(focus).any(|(m, other, b)| {
+        m == mode
+            && other.0.len() < chord.0.len()
+            && b.action == binding.action
+            && b.args == binding.args
+    })
 }
 
 /// Order the rows the way a reader scans them: by the key,
@@ -190,7 +210,13 @@ impl Panel {
         } else {
             let own = all_of(keymap, mode, focus);
             if own.is_empty() {
-                (format!("keys · {} …", keymap.leader), menu(keymap, Mode::Normal, &leader, focus))
+                // Insert mode binds nothing, so this is what the prefix would
+                // reach from it: a user's leader menu if there is one, and
+                // otherwise normal mode's own keys, which is where every
+                // default is.
+                let led = menu(keymap, Mode::Normal, &leader, focus);
+                let rows = if led.is_empty() { all_of(keymap, Mode::Normal, focus) } else { led };
+                (format!("keys · {} …", keymap.leader), rows)
             } else {
                 (format!("keys · {} mode", mode.name()), own)
             }
@@ -419,31 +445,38 @@ mod tests {
     /// The area an 80x24 terminal leaves for the panes.
     const AREA: Rect = Rect::new(0, 0, 80, 23);
 
+    /// No default lives under the leader: the prefix reaches normal mode's
+    /// bare keys, so that is the menu, and `h` sits beside `n` in it.
     #[test]
-    fn the_menu_is_the_leader_bindings_with_the_leader_taken_off() {
+    fn the_default_menu_is_normal_modes_own_keys() {
         let km = keymap();
-        let rows = menu(&km, Mode::Normal, &[km.leader], Focus::View);
+        assert!(
+            menu(&km, Mode::Normal, &[km.leader], Focus::View).is_empty(),
+            "nothing is under the leader by default"
+        );
+        let rows = all_of(&km, Mode::Normal, Focus::View);
         assert!(
             rows.iter().any(|e| e.keys == "n" && e.what == "jump to the next agent waiting on you")
         );
-        assert!(
-            rows.iter().all(|e| !e.keys.contains("C-Space")),
-            "the leader is the prefix, not part of what you still have to type: {rows:?}"
-        );
-        assert!(
-            !rows.iter().any(|e| e.keys == "h"),
-            "`h` is bound bare, not under the leader, so it is a different menu"
-        );
+        assert!(rows.iter().any(|e| e.keys == "h"), "{rows:?}");
     }
 
     /// The whole reason the rows come from the keymap rather than from a list
     /// written out here: rebinding the leader has to move the menu with it.
     #[test]
     fn a_rebound_leader_moves_the_whole_menu() {
-        let cfg = KeymapConfig { leader: "<C-a>".to_owned(), ..KeymapConfig::default() };
+        let cfg = KeymapConfig {
+            leader: "<C-a>".to_owned(),
+            bind: vec![BindSpec {
+                keys: "<leader> z".to_owned(),
+                action: "run.restart".to_owned(),
+                ..BindSpec::default()
+            }],
+            ..KeymapConfig::default()
+        };
         let km = Keymap::resolve(&cfg).unwrap();
         let rows = menu(&km, Mode::Normal, &[km.leader], Focus::View);
-        assert!(rows.iter().any(|e| e.what == "jump to the next agent waiting on you"));
+        assert!(rows.iter().any(|e| e.keys == "z"), "{rows:?}");
         assert!(
             menu(&km, Mode::Normal, &[Key::parse("<C-Space>").unwrap()], Focus::View).is_empty(),
             "nothing is under the old leader once it is not the leader"
@@ -476,7 +509,8 @@ mod tests {
         // Every built-in binding carries one (see `DEFAULT_BINDINGS`), so the
         // fallback in `describe` is reached only by a binding a *user* added
         // without describing it -- which is the right place for it.
-        let r = rows.iter().find(|e| e.keys == "r").expect("the default is still there");
+        let all = all_of(&km, Mode::Normal, Focus::View);
+        let r = all.iter().find(|e| e.keys == "R").expect("the default is still there");
         assert_eq!(
             r.what, "start this agent again",
             "the built-in description, which the user's own `z` row overrides for its own key"
@@ -535,7 +569,7 @@ mod tests {
     #[test]
     fn what_does_not_fit_is_counted_rather_than_dropped_silently() {
         let km = keymap();
-        let all = menu(&km, Mode::Normal, &[km.leader], Focus::View).len();
+        let all = all_of(&km, Mode::Normal, Focus::View).len();
         let short =
             Panel::for_mode(&km, Mode::Normal, Rect::new(0, 0, 60, 8), Focus::View).unwrap();
         let footer = &short.lines[short.lines.len() - 2];
@@ -550,7 +584,7 @@ mod tests {
         assert_eq!(shown + hidden, all, "every row is either drawn or counted");
 
         let roomy =
-            Panel::for_mode(&km, Mode::Normal, Rect::new(0, 0, 120, 40), Focus::View).unwrap();
+            Panel::for_mode(&km, Mode::Normal, Rect::new(0, 0, 220, 60), Focus::View).unwrap();
         assert!(
             roomy.lines[roomy.lines.len() - 2].contains("any key closes"),
             "with room for every row there is nothing to count"
@@ -558,13 +592,14 @@ mod tests {
     }
 
     /// Insert mode binds nothing — that is the point of it — so the panel a
-    /// one-shot `<C-Space> ?` opens has to be the leader menu rather than an
-    /// empty box. See [`Panel::for_mode`].
+    /// one-shot `<C-Space> ?` opens has to be normal mode's keys rather than
+    /// an empty box. See [`Panel::for_mode`].
     #[test]
     fn insert_mode_shows_the_menu_a_one_shot_chord_would_reach() {
         let km = keymap();
         assert!(all_of(&km, Mode::Insert, Focus::View).is_empty(), "insert mode binds nothing");
-        let panel = Panel::for_mode(&km, Mode::Insert, AREA, Focus::View).unwrap();
+        let panel =
+            Panel::for_mode(&km, Mode::Insert, Rect::new(0, 0, 200, 60), Focus::View).unwrap();
         let text = panel.lines.join("\n");
         assert!(text.contains("jump to the next agent waiting on you"), "{text}");
         assert!(panel.lines[1].contains(&km.leader.to_string()));
@@ -585,7 +620,7 @@ mod tests {
     #[test]
     fn rows_are_ordered_by_key_with_the_unshifted_one_first() {
         let km = keymap();
-        let rows = menu(&km, Mode::Normal, &[km.leader], Focus::View);
+        let rows = all_of(&km, Mode::Normal, Focus::View);
         let keys: Vec<&str> = rows.iter().map(|e| e.keys.as_str()).collect();
         let n = keys.iter().position(|k| *k == "n").unwrap();
         assert_eq!(keys[n + 1], "N", "a key and its shifted twin sit together, lowercase first");

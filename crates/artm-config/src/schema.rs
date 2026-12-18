@@ -2050,6 +2050,10 @@ pub struct KeymapConfig {
     /// depended on where you were. With the leader *being* the prefix there is
     /// one answer: `<C-Space>` then the key, from either mode.
     ///
+    /// No default binding is under it any more: every default is a bare
+    /// normal-mode key, which the prefix reaches directly, so the leader is
+    /// for a user's own `<leader> …` bindings, which the prefix tries first.
+    ///
     /// Space is still the better leader in an editor, where normal mode is
     /// where you live and a printable key costs nothing. artm is the other
     /// way round: a session is mostly insert mode with bursts of navigation,
@@ -2061,11 +2065,12 @@ pub struct KeymapConfig {
     pub mode_switch: String,
     /// A one-shot prefix, reached from insert mode.
     ///
-    /// Pressing it in insert mode starts a chord against the **normal** mode's
-    /// leader bindings and returns to insert when the chord resolves, so
-    /// `<C-Space> n` from a shell prompt costs two keystrokes rather than the
-    /// three that leaving insert mode, pressing the leader and coming back
-    /// would.
+    /// Pressing it starts a chord against the **normal** mode's bindings — a
+    /// user's `<leader>` ones first, then the bare keys every default is bound
+    /// to — and returns to the mode it was pressed in when the chord resolves,
+    /// so `<C-Space> h` from a shell prompt costs two keystrokes rather than
+    /// the three that leaving insert mode, pressing the key and coming back
+    /// would. It works the same from normal mode, where `<C-Space> h` is `h`.
     ///
     /// `<C-Space>`, which is also [`Self::mode_switch`] and
     /// [`Self::leader`], and none of the three collide: pressing it twice is

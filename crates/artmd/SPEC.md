@@ -344,7 +344,7 @@ What that buys, and what it costs:
 ## Tabs: whose window is active
 
 **The active window is the *session's*, not the client's.** One client pressing
-`g t` moves every attached client's screen, and that is the decision rather than
+`<Tab>` moves every attached client's screen, and that is the decision rather than
 a limitation of where the field happens to live.
 
 The argument is [Session geometry](#session-geometry). A session has **one** size and the daemon

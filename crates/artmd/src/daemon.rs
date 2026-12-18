@@ -6775,7 +6775,7 @@ pub(crate) mod tests {
         }
     }
 
-    /// `g t` on the last tab must land on the first. A daemon that clamped
+    /// `<Tab>` on the last tab must land on the first. A daemon that clamped
     /// would make the key do nothing exactly where a user expects it to wrap.
     #[test]
     fn cycling_past_the_last_window_wraps_to_the_first() {
@@ -6797,7 +6797,7 @@ pub(crate) mod tests {
         );
         assert_eq!(active_window(&d, session), second, "and backwards from the first");
 
-        // The op the client sends for `g T`, and the one that proves the
+        // The op the client sends for `<S-Tab>`, and the one that proves the
         // daemon does the arithmetic: the client never names the target.
         d.handle(
             c,

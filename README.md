@@ -136,9 +136,11 @@ the shell's own echo reaches the composed screen.
 Typing goes to your shell — `$SHELL`, not bash — because insert mode forwards
 every byte untouched. Commands are reached with **`<C-Space>`**, which does two
 things and lets no timeout decide between them: **one tap** opens a chord
-against the leader bindings and returns you to the shell when it resolves, so
-`<C-Space> n` jumps to whichever agent is waiting on you; **two taps** enter
-the sticky normal mode, where `h j k l` move focus — and `j`/`k` move the
+against normal mode's keys and returns you to the shell when it resolves, so
+`<C-Space> h` moves to the pane on the left and `<C-Space> n` jumps to whichever
+agent is waiting on you — **every default is one key after `<C-Space>`**;
+**two taps** toggle the sticky normal mode, where the same keys work without
+the prefix: `h j k l` move focus — and `j`/`k` move the
 sidebar's cursor when the sidebar has it — `<CR>` attaches to the project the
 cursor is in, `=` puts the layout back, `<C-d> <C-d>` detaches and `Q` kills the
 session. **`d` closes what the sidebar's cursor is on** — a project, a tab, an
@@ -146,12 +148,10 @@ agent or a shell — and asks first if the thing is still running, naming what
 will go with it; a dead one closes without a question. `d` used to be the
 detach, one keystroke and no confirmation, one letter from the `<C-Space> d`
 that opens the dashboard, which is why it is two keys now and why the letter
-went to the key that needs it. `<C-Space>` is the leader too, so that same `<C-Space>
-n` is what a leader binding costs in normal mode — one sequence to learn, not
-one per mode. **`<C-Space> ?` draws the keys themselves**: a box over the panes
-listing what is under the leader, read out of the keymap the client is actually
-running, so a binding you added is in it and a leader you rebound moves the
-whole menu. That one-tap prefix is ADR-0007's amendment: the ADR's
+went to the key that needs it. `<C-Space> h` is the same in normal mode as at a
+shell prompt — one sequence to learn, not one per mode. **`<C-Space> ?` draws
+the keys themselves**: a box over the panes listing what may follow, read out of
+the keymap the client is actually running, so a binding you added is in it. That one-tap prefix is ADR-0007's amendment: the ADR's
 case against a prefix was about a *burst* of ten navigations, and it still
 holds, but it said nothing about the single operation that is the common case
 from a prompt.
@@ -316,7 +316,7 @@ locking anywhere in `artmd`, and every crate below it owns its state behind
 2. **`artm attach` has no `SIGWINCH`.** What stood here — "serves twelve chords"
    — stopped being true on 2026-12-13: the loop has an arm for 159 of the
    keymap's 160 chords, nine of them refusals that name what is missing, and the
-   one chord with no arm is `<leader> t`, whose transcript no message carries.
+   one chord with no arm is `<C-Space> T`, whose transcript no message carries.
    Copy mode is served, search included; see gap 3. **The `SIGWINCH` half of
    this heading is closed** as of 2026-12-15: what stood here — that a resize is
    noticed on a 100 ms tick "because `rustix`'s `sigaction` is `unsafe` and this

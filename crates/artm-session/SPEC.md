@@ -138,7 +138,7 @@ A window is a tab, and the tab order **is** `windows`' order:
   not an implementation detail: no wire type carries a window's *name* or its
   *position*, so a client infers tab order from the ids in a snapshot. Appending
   a window anywhere but the end would renumber the tabs a user can see.
-- Cycling **wraps** in both directions and takes a signed count, because `g t`
+- Cycling **wraps** in both directions and takes a signed count, because `<Tab>`
   is how you get round a session and a last tab that swallowed the key would be
   indistinguishable from a key that is not bound.
 - Changing which window is active **cancels zoom**, for the reason splitting

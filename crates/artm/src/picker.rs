@@ -1,7 +1,7 @@
 //! The list picker: rows, a cursor, and one key that takes what it is on.
 //!
-//! Four bindings ask for a chooser — `<leader> a`, `<leader> s`, `<leader> w`
-//! and `<leader> f` — and all four were served by *focusing the sidebar*,
+//! Four bindings ask for a chooser — `<C-Space> a`, `<C-Space> P`, `<C-Space> M`
+//! and `<C-Space> f` — and all four were served by *focusing the sidebar*,
 //! which was the honest answer while there was no list to draw and is not any
 //! more for the two of them whose rows this client already holds. This module
 //! is the chooser: text and arithmetic over rows somebody else assembled, with
@@ -95,7 +95,7 @@ impl Picker {
 
     /// The rows the filter admits, in the order they were given.
     ///
-    /// Order preserved rather than ranked: the caller chose it -- `<leader> a`
+    /// Order preserved rather than ranked: the caller chose it -- `<C-Space> a`
     /// lists agents in roster order so the list matches the sidebar -- and a
     /// filter that reordered the rows would make the list jump under the user
     /// as they type.
@@ -116,7 +116,7 @@ impl Picker {
 
     /// Put the cursor on the row about `choice`, if there is one.
     ///
-    /// What makes `<leader> a` open *where you are*: a picker that always
+    /// What makes `<C-Space> a` open *where you are*: a picker that always
     /// started at the top would make the agent you are looking at one more
     /// thing to find.
     #[must_use]

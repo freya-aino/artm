@@ -801,9 +801,31 @@ impl Keymap {
     ///
     /// `None` is a real answer -- a user may have unbound the action -- so the
     /// sentence must still read without it rather than printing an empty chord.
+    ///
+    /// A normal-mode chord is spelled **as typed through the prefix**, because
+    /// that spelling works from every mode and the sentence is usually read
+    /// at a shell prompt: `n` comes back as `<C-Space> n`. The shortest chord
+    /// wins, so `h` is named rather than its `<C-w> h` alias.
     #[must_use]
-    pub fn chord_for(&self, mode: Mode, action: &str) -> Option<&Chord> {
-        self.iter().find(|(m, _, b)| *m == mode && b.action == action).map(|(_, c, _)| c)
+    pub fn chord_for(&self, mode: Mode, action: &str) -> Option<Chord> {
+        let chord = self
+            .iter()
+            .filter(|(m, _, b)| *m == mode && b.action == action)
+            .map(|(_, c, _)| c)
+            .min_by_key(|c| c.len())?;
+        match self.prefix {
+            Some(prefix) if mode == Mode::Normal => {
+                let rest = if chord.0.first() == Some(&self.leader) {
+                    &chord.0[1..]
+                } else {
+                    &chord.0[..]
+                };
+                let mut keys = vec![prefix];
+                keys.extend_from_slice(rest);
+                Some(Chord(keys))
+            }
+            _ => Some(chord.clone()),
+        }
     }
 
     /// Everything `artm keys check` reports.
@@ -908,8 +930,18 @@ pub fn mode_destination(action: &str) -> Option<Mode> {
 
 /// The default keymap: `(mode, keys, action, when)`.
 ///
-/// Deliberately `<C-w>`-flavoured so vim knowledge transfers, with the agentic
-/// bindings under `<leader>` where they are discoverable via which-key.
+/// Deliberately `<C-w>`-flavoured so vim knowledge transfers.
+///
+/// **One flat namespace, and no default lives under `<leader>`.** The one-shot
+/// prefix resolves the key after it against these bare normal-mode bindings,
+/// so every action here is two keys from anywhere: `<C-Space> h` moves left
+/// from a shell prompt, and `h` does it in normal mode. The agentic bindings
+/// used to sit under `<leader>`, which made pane motion `<C-Space> <C-Space> h`
+/// from insert — three keys for the most common thing artm does — and put two
+/// meanings on letters like `l` (focus right, or rename). Chords longer than
+/// one key are the exceptions and are kept few: `<C-d> <C-d>` is long on
+/// purpose, and `<C-w> …` duplicates single keys for vim's sake. A user's own
+/// `<leader>` bindings still work; the prefix tries them first.
 ///
 /// The fourth element is [`When`], which is [`When::EVERYWHERE`] for all but
 /// one of these: `d` is live only with the sidebar focused. It is a column
@@ -929,7 +961,6 @@ pub fn mode_destination(action: &str) -> Option<Mode> {
 pub const DEFAULT_BINDINGS: &[(&str, &str, &str, When, &str)] = &[
     // --- modes ---
     ("normal", "i", "mode.insert", When::EVERYWHERE, "type into the pane again"),
-    ("normal", "a", "mode.insert", When::EVERYWHERE, "type into the pane again"),
     ("normal", "<Esc>", "mode.insert", When::EVERYWHERE, "type into the pane again"),
     ("normal", "[", "mode.copy", When::EVERYWHERE, "read back what has scrolled past"),
     ("normal", ":", "mode.command", When::EVERYWHERE, "type an artm command"),
@@ -1010,8 +1041,8 @@ pub const DEFAULT_BINDINGS: &[(&str, &str, &str, When, &str)] = &[
     ("normal", "<C-w> -", "pane.resize_down", When::EVERYWHERE, "make this pane taller"),
     // --- tabs and sessions ---
     ("normal", "t", "tab.new", When::EVERYWHERE, "open a new tab"),
-    ("normal", "g t", "tab.next", When::EVERYWHERE, "go to the next tab"),
-    ("normal", "g T", "tab.prev", When::EVERYWHERE, "go to the previous tab"),
+    ("normal", "<Tab>", "tab.next", When::EVERYWHERE, "go to the next tab"),
+    ("normal", "<S-Tab>", "tab.prev", When::EVERYWHERE, "go to the previous tab"),
     // **Detaching takes two keys, and neither of them is `d`.**
     //
     // `d` used to be `client.detach`: one keystroke, no confirmation, and it
@@ -1053,9 +1084,9 @@ pub const DEFAULT_BINDINGS: &[(&str, &str, &str, When, &str)] = &[
     // is the one gesture that costs something — attaching re-sends a size, and
     // the daemon applies it to the whole session.
     ("normal", "<CR>", "tree.enter", When::EVERYWHERE, "open what the cursor is on"),
-    ("normal", "<leader> s", "session.picker", When::EVERYWHERE, "switch to another project"),
-    ("normal", "<leader> S", "session.new", When::EVERYWHERE, "start a new project"),
-    ("normal", "<leader> w", "workspace.picker", When::EVERYWHERE, "switch to another workspace"),
+    ("normal", "P", "session.picker", When::EVERYWHERE, "switch to another project"),
+    ("normal", "O", "session.new", When::EVERYWHERE, "start a new project"),
+    ("normal", "M", "workspace.picker", When::EVERYWHERE, "switch to another workspace"),
     // --- copy mode motions ---
     ("copy", "h", "copy.left", When::EVERYWHERE, "left one column"),
     ("copy", "j", "copy.down", When::EVERYWHERE, "down one line"),
@@ -1163,83 +1194,70 @@ pub const DEFAULT_BINDINGS: &[(&str, &str, &str, When, &str)] = &[
     ("visual-block", "n", "search.next", When::EVERYWHERE, "go to the next match"),
     ("visual-block", "N", "search.prev", When::EVERYWHERE, "go to the previous match"),
     // --- the agentic bindings, which are the point of the product ---
-    ("normal", "<leader> a", "agent.picker", When::EVERYWHERE, "pick an agent from a list"),
+    ("normal", "a", "agent.picker", When::EVERYWHERE, "pick an agent from a list"),
+    ("normal", "D", "view.dashboard", When::EVERYWHERE, "show every run and what it is doing"),
     (
         "normal",
-        "<leader> d",
-        "view.dashboard",
-        When::EVERYWHERE,
-        "show every run and what it is doing",
-    ),
-    (
-        "normal",
-        "<leader> n",
+        "n",
         "agent.focus_next_awaiting",
         When::EVERYWHERE,
         "jump to the next agent waiting on you",
     ),
     (
         "normal",
-        "<leader> N",
+        "N",
         "agent.focus_prev_awaiting",
         When::EVERYWHERE,
         "jump back to the previous agent waiting on you",
     ),
-    ("normal", "] a", "agent.next_pane", When::EVERYWHERE, "show the next agent's screen"),
-    ("normal", "[ a", "agent.prev_pane", When::EVERYWHERE, "show the previous agent's screen"),
+    ("normal", ".", "agent.next_pane", When::EVERYWHERE, "show the next agent's screen"),
+    ("normal", ",", "agent.prev_pane", When::EVERYWHERE, "show the previous agent's screen"),
     (
         "normal",
-        "] w",
+        "}",
         "agent.next_changed",
         When::EVERYWHERE,
         "jump to the next worktree with changes in it",
     ),
     (
         "normal",
-        "[ w",
+        "{",
         "agent.prev_changed",
         When::EVERYWHERE,
         "jump back to the previous worktree with changes",
     ),
-    ("normal", "<leader> g", "agent.spawn", When::EVERYWHERE, "start an agent"),
+    ("normal", "g", "agent.spawn", When::EVERYWHERE, "start an agent"),
     (
         "normal",
-        "<leader> G",
+        "G",
         "agent.spawn_in_new_worktree",
         When::EVERYWHERE,
         "start an agent on a branch of its own",
     ),
-    ("normal", "<leader> r", "run.restart", When::EVERYWHERE, "start this agent again"),
-    ("normal", "<leader> i", "run.interrupt", When::EVERYWHERE, "interrupt this agent's turn"),
-    ("normal", "<leader> K", "run.kill", When::EVERYWHERE, "end this agent"),
-    ("normal", "<leader> l", "run.set_label", When::EVERYWHERE, "rename this agent"),
-    ("normal", "<leader> p", "run.send_prompt", When::EVERYWHERE, "type a prompt to this agent"),
-    ("normal", "<leader> b", "agent.broadcast", When::EVERYWHERE, "send one prompt to every agent"),
+    ("normal", "R", "run.restart", When::EVERYWHERE, "start this agent again"),
+    ("normal", "I", "run.interrupt", When::EVERYWHERE, "interrupt this agent's turn"),
+    ("normal", "X", "run.kill", When::EVERYWHERE, "end this agent"),
+    ("normal", "m", "run.set_label", When::EVERYWHERE, "rename this agent"),
+    ("normal", "p", "run.send_prompt", When::EVERYWHERE, "type a prompt to this agent"),
+    ("normal", "b", "agent.broadcast", When::EVERYWHERE, "send one prompt to every agent"),
     (
         "normal",
-        "<leader> t",
+        "T",
         "view.transcript",
         When::EVERYWHERE,
         "show this agent's turn, as artm recorded it",
     ),
     (
         "normal",
-        "<leader> e",
+        "e",
         "view.event_log",
         When::EVERYWHERE,
         "show what has happened since you attached",
     ),
-    ("normal", "<leader> f", "worktree.picker", When::EVERYWHERE, "go to a worktree artm made"),
-    (
-        "normal",
-        "<leader> F",
-        "worktree.new_session",
-        When::EVERYWHERE,
-        "start a project on a new branch",
-    ),
-    ("normal", "<leader> c", "run.cancel", When::EVERYWHERE, "cancel what this agent is doing"),
-    ("normal", "<leader> ?", "view.which_key", When::EVERYWHERE, "show these keys"),
-    ("normal", "<leader> :", "mode.command", When::EVERYWHERE, "type an artm command"),
+    ("normal", "f", "worktree.picker", When::EVERYWHERE, "go to a worktree artm made"),
+    ("normal", "F", "worktree.new_session", When::EVERYWHERE, "start a project on a new branch"),
+    ("normal", "c", "run.cancel", When::EVERYWHERE, "cancel what this agent is doing"),
+    ("normal", "?", "view.which_key", When::EVERYWHERE, "show these keys"),
 ];
 
 #[cfg(test)]
@@ -1314,13 +1332,14 @@ mod tests {
         assert_eq!(map.leader, ctrl_space);
         assert_eq!(map.mode_switch, ctrl_space);
         assert_eq!(map.prefix, Some(ctrl_space));
-        // And the leader bindings are reachable with it: `<leader> n` is
-        // `<C-Space> n` now, in normal mode as well as through the prefix.
-        let chord = Chord::parse("<C-Space> n", Some(&ctrl_space)).expect("a two-key chord");
+        // No default is under the leader any more: the prefix reaches the
+        // bare keys, so `<C-Space> n` is `n`, from either mode.
         assert!(
-            map.get(Mode::Normal, &chord).is_some(),
-            "the leader substitution must land on a real binding"
+            map.iter().all(|(_, c, _)| c.0.first() != Some(&ctrl_space)),
+            "every default is a bare key the prefix reaches"
         );
+        let n = Chord::parse("n", Some(&ctrl_space)).expect("a key");
+        assert!(map.get(Mode::Normal, &n).is_some());
     }
 
     #[test]
@@ -1492,6 +1511,16 @@ mod tests {
         let l = map.leader;
         let bare = Chord::parse("[", Some(&l)).unwrap();
         let longer = Chord::parse("[ a", Some(&l)).unwrap();
+        let mut map = map;
+        map.bindings.insert(
+            (Mode::Normal, longer.clone()),
+            Binding {
+                action: "agent.prev_pane".into(),
+                args: toml::Table::new(),
+                when: When::EVERYWHERE,
+                desc: None,
+            },
+        );
         assert_eq!(map.get(Mode::Normal, &bare).unwrap().action, "mode.copy");
         assert_eq!(map.get(Mode::Normal, &longer).unwrap().action, "agent.prev_pane");
         assert!(map.is_partial(Mode::Normal, &[Key::char('[')]), "input must wait for more");
@@ -1846,14 +1875,19 @@ mod tests {
         assert_eq!(chord.to_string(), "<C-Space> e");
 
         let moved = crate::schema::KeymapConfig {
-            leader: "<C-a>".into(),
+            prefix: "<C-a>".into(),
             ..crate::schema::KeymapConfig::default()
         };
         let map = Keymap::resolve(&moved).unwrap();
         assert_eq!(
-            map.chord_for(Mode::Normal, "view.event_log").map(ToString::to_string).as_deref(),
+            map.chord_for(Mode::Normal, "view.event_log").map(|c| c.to_string()).as_deref(),
             Some("<C-a> e"),
-            "the sentence follows the leader rather than restating it"
+            "the sentence follows the prefix rather than restating it"
+        );
+        assert_eq!(
+            map.chord_for(Mode::Normal, "pane.focus_left").map(|c| c.to_string()).as_deref(),
+            Some("<C-a> h"),
+            "and names the one key, not its `<C-w>` alias"
         );
 
         assert!(

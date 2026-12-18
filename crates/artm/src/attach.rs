@@ -1042,7 +1042,7 @@ pub struct Attachment<D: Duplex> {
     /// When the chord in progress started, so the timeout is measured rather
     /// than approximated by a poll's own deadline. Those are different numbers:
     /// the poll wakes on a tick to re-measure the terminal, and a tick that
-    /// fired a half-typed chord would make `g t` unusable on any machine whose
+    /// fired a half-typed chord would make `<Tab>` unusable on any machine whose
     /// user types slower than [`IDLE_TICK`].
     pending_since: Option<Instant>,
     /// When this client last asked which worktrees have changes.
@@ -1587,7 +1587,7 @@ impl<D: Duplex> Attachment<D> {
     /// Draw the keys on their own once a chord has been half-typed for a while.
     ///
     /// `keymap.which_key_delay` was configured and read by nothing: the panel
-    /// could only be asked for with `<leader> ?`, which is no use to the person
+    /// could only be asked for with `<C-Space> ?`, which is no use to the person
     /// who does not yet know what is under the leader. This is the other half,
     /// and it is a wiring rather than a rewrite — [`crate::help::menu`] and
     /// [`crate::help::Panel::place`] take an arbitrary prefix, and
@@ -1603,7 +1603,9 @@ impl<D: Duplex> Attachment<D> {
     /// panel appearing over it would be the worst kind of surprise, and the
     /// chord that opened the prompt resolved before it opened.
     fn raise_chord_hint(&mut self) {
-        if self.overlay.is_some() || self.router.pending_keys().is_empty() {
+        if self.overlay.is_some()
+            || (self.router.pending_keys().is_empty() && !self.router.in_oneshot())
+        {
             return;
         }
         let Some(since) = self.pending_since else { return };
@@ -1718,7 +1720,7 @@ impl<D: Duplex> Attachment<D> {
             DaemonMsg::WorktreeChanges(changes) => {
                 // A whole answer, so it replaces rather than merges, and a
                 // repaint because a `±` may have appeared or gone. No cursor
-                // movement: `] w` moves the cursor and an arriving poll must
+                // movement: `}` moves the cursor and an arriving poll must
                 // not, or the sidebar would wander while somebody reads it.
                 self.roster.adopt_changes(changes);
                 self.needs_paint = true;
@@ -2004,7 +2006,7 @@ impl<D: Duplex> Attachment<D> {
         // focus move: a `when` clause evaluated against last frame's focus
         // would be a key that worked one keystroke late. One assignment per
         // read, which is cheaper than noticing every path that moves the focus
-        // — `h`, `l`, a click, `<leader> n`, an attach — and impossible to
+        // — `h`, `l`, a click, `<C-Space> n`, an attach — and impossible to
         // forget from one of them.
         self.router.set_focus(self.bench.focus().focus());
         for d in self.router.feed(&buf[..n]) {
@@ -2058,11 +2060,11 @@ impl<D: Duplex> Attachment<D> {
         // The which-key panel is dismissed by the next thing you do, and the
         // key that dismissed it still does whatever it does. That is the
         // cheaper of the two rules: a panel that swallowed one keystroke would
-        // make `<leader> ?` cost a key to close, and a panel closed only by a
+        // make `<C-Space> ?` cost a key to close, and a panel closed only by a
         // dedicated key would be a mode.
         //
         // Three things are not "the next thing you did". An action closes it
-        // in [`Self::action`] instead, which is what lets `<leader> ?` toggle
+        // in [`Self::action`] instead, which is what lets `<C-Space> ?` toggle
         // rather than close-and-reopen. A **half-typed chord** leaves it up:
         // pressing the leader again with the panel open is somebody reading
         // the panel and choosing from it, and closing it on the first key of
@@ -2461,7 +2463,7 @@ impl<D: Duplex> Attachment<D> {
     /// Act on a row somebody took out of a picker.
     fn take(&mut self, choice: Choice) -> Result<()> {
         match choice {
-            // The same thing `<leader> n` does when it lands on an agent: one
+            // The same thing `<C-Space> n` does when it lands on an agent: one
             // cursor, one answer, and focus goes to the view because what you
             // came to do is answer it.
             Choice::Agent(run) => {
@@ -2872,7 +2874,7 @@ impl<D: Duplex> Attachment<D> {
         let Some(pane) = self.bench.bound_pane(role) else {
             self.note(match self.tree.cursor() {
                 None => {
-                    "nothing is selected; <leader> n jumps to an agent that is waiting".to_owned()
+                    "nothing is selected; <C-Space> n jumps to an agent that is waiting".to_owned()
                 }
                 Some(_) => "the view is not on something you can type into".to_owned(),
             });
@@ -2913,7 +2915,7 @@ impl<D: Duplex> Attachment<D> {
         // Every action closes whatever overlay is up; the three `view.*`
         // actions are the ones that then open their own, which is what makes
         // each binding a toggle rather than a key that redraws what is already
-        // there — and what makes `<leader> e` with the dashboard up a switch
+        // there — and what makes `<C-Space> e` with the dashboard up a switch
         // rather than two panels. What it closes is always one of those three:
         // an action cannot arrive while a prompt or a picker is up, because
         // those have the keyboard.
@@ -3011,13 +3013,13 @@ impl<D: Duplex> Attachment<D> {
             // client's focus rather than the session's: see `move_cursor`.
             "pane.next" => self.move_cursor(i32::try_from(count.max(1)).unwrap_or(1)),
             "pane.prev" => self.move_cursor(-i32::try_from(count.max(1)).unwrap_or(1)),
-            // `t`, `g t`, `g T`. All three are requests, not local changes:
+            // `t`, `<Tab>`, `<S-Tab>`. All three are requests, not local changes:
             // **the active window is the session's**, so the daemon applies
             // them and every attached client is told in the same `Attached`.
             //
             // The same stance as the splits above, and it is the expensive
             // half of the decision. Two clients on one session share a tab, so
-            // one of them pressing `g t` moves the other's screen — where a
+            // one of them pressing `<Tab>` moves the other's screen — where a
             // **scroll** position, decided the other way in root ADR-0041, is
             // this client's alone. The difference is what the state costs: a
             // scroll position is an offset into a pane's own history and
@@ -3220,7 +3222,7 @@ impl<D: Duplex> Attachment<D> {
                 self.note(
                     "there is no cancel rung: an agent's turn loop runs in its own \
                              process and a signal is all the daemon can send it, so cancelling a \
-                             turn is <leader> i (run.interrupt). <leader> K (run.kill) ends the \
+                             turn is <C-Space> I (run.interrupt). <C-Space> X (run.kill) ends the \
                              run instead."
                         .to_owned(),
                 );
@@ -3659,7 +3661,7 @@ impl<D: Duplex> Attachment<D> {
 
     /// Put the cursor on the next agent that has changed something.
     ///
-    /// `<leader> n`'s sibling, and the same movement exactly: one cursor, the
+    /// `<C-Space> n`'s sibling, and the same movement exactly: one cursor, the
     /// view follows it, focus goes to the view. The difference is only which
     /// question orders the list, and that is on purpose — a second way of
     /// moving a cursor would be a second thing to learn about a sidebar that
@@ -3936,7 +3938,7 @@ impl<D: Duplex> Attachment<D> {
             } else {
                 format!(
                     "the other {spared} pane(s) in this window have agents in them and were left \
-                     alone; <leader> K kills a run"
+                     alone; <C-Space> X kills a run"
                 )
             });
             return Ok(());
@@ -3949,7 +3951,7 @@ impl<D: Duplex> Attachment<D> {
         self.note(match spared {
             0 => format!("closing {} pane(s)", doomed.len()),
             n => format!(
-                "closing {} pane(s); {n} with agents in them were left alone (<leader> K kills a \
+                "closing {} pane(s); {n} with agents in them were left alone (<C-Space> X kills a \
                  run)",
                 doomed.len()
             ),
@@ -3997,7 +3999,7 @@ impl<D: Duplex> Attachment<D> {
         // The active window is the **session's** and not this client's
         // (`artmd/SPEC.md` § "Tabs: whose window is active"), so this moves
         // every attached client's screen. That is the documented trade and the
-        // same one `g t` already makes; the cursor-follow on the next
+        // same one `<Tab>` already makes; the cursor-follow on the next
         // `Attached` whose `active_window` differs does the rest.
         if let Some(window) = self.tree.selected_tab() {
             if !self.agreed(artm_proto::Features::TABS) {
@@ -4731,7 +4733,7 @@ impl<D: Duplex> Attachment<D> {
         match self.overlay.as_ref()? {
             Overlay::WhichKey => {
                 let keys = self.router.pending_keys();
-                if keys.is_empty() {
+                if keys.is_empty() && !self.router.in_oneshot() {
                     return crate::help::Panel::for_mode(
                         self.router.keymap(),
                         self.router.mode(),
@@ -4741,8 +4743,9 @@ impl<D: Duplex> Attachment<D> {
                 }
                 // A one-shot chord resolves against normal mode's bindings
                 // whatever mode it was started from, so the menu has to be
-                // looked up there too or `<C-Space> g` at a shell prompt would
-                // draw an empty box.
+                // looked up there too or `<C-Space>` at a shell prompt would
+                // draw an empty box. Right after the prefix `keys` is empty,
+                // and the menu is the whole of normal mode.
                 let mode = if self.router.in_oneshot() { Mode::Normal } else { self.router.mode() };
                 let mut rows = crate::help::menu(
                     self.router.keymap(),
@@ -4751,9 +4754,9 @@ impl<D: Duplex> Attachment<D> {
                     self.bench.focus().focus(),
                 );
                 // A prefix that is *also* a binding has something to say that
-                // no continuation lists: what happens if you stop here. `[` is
+                // no continuation lists: what happens if you stop here. `[` was
                 // the case — `mode.copy`, and the front of `[ a` and `[ w` —
-                // and without this row the panel shows two continuations for a
+                // and a user's keymap can still make one; without this row the panel shows two continuations for a
                 // key whose own meaning is the one most people pressed it for.
                 // It leads, because it is what the key alone does.
                 if let Some(binding) =
@@ -5104,7 +5107,7 @@ fn unserved_mode(mode: Mode) -> Option<String> {
         // `copy::Scan` looks through the rows — so what is left to say about
         // the *mode* is that it is not where search lives.
         Mode::Search => "search is a key rather than a mode; / and ? open its prompt in copy mode",
-        Mode::Picker => "a picker is a key rather than a mode; try <leader> a",
+        Mode::Picker => "a picker is a key rather than a mode; try <C-Space> a",
         Mode::Dashboard => "the dashboard is `artm dash`; this mode draws nothing",
         Mode::PaneResize => "resizing is `<C-w>` plus a direction in normal mode",
         Mode::Insert
@@ -5812,7 +5815,7 @@ mod tests {
         let (mut a, mut peer, _g) = plain_shell();
         let _ = peer.received();
         // `<C-Space>` leaves insert mode, `d` is `client.detach`.
-        let (exit, _b) = drive(&mut a, &[b"\x00", b"d"]);
+        let (exit, _b) = drive(&mut a, &[b"\x00", b"D"]);
         assert_eq!(exit, Exit::Detached);
         let sent = peer.received().expect("decode");
         assert!(sent.iter().any(|m| matches!(m, ClientMsg::Detach)));
@@ -5974,7 +5977,7 @@ mod tests {
         assert!(a.workbench().lease().could_claim(), "so typing may take it");
     }
 
-    // ------------------------------------------------- `] w` and `[ w`
+    // ------------------------------------------------- `}` and `{`
 
     fn with_worktree(
         run: artm_core::RunId,
@@ -6050,7 +6053,7 @@ mod tests {
         assert!(a.note_text().contains("nothing has changed"), "{:?}", a.note_text());
     }
 
-    /// And the movement itself: the same landing as `<leader> n`, because it is
+    /// And the movement itself: the same landing as `<C-Space> n`, because it is
     /// the same gesture pointed at a different question.
     #[test]
     fn next_changed_lands_the_cursor_and_the_view_on_the_agent_that_did_something() {
@@ -6798,9 +6801,9 @@ mod tests {
     #[test]
     fn an_action_the_loop_does_not_serve_names_itself_rather_than_doing_nothing() {
         let (mut a, _peer, _g) = plain_shell();
-        // `<C-Space> t` is `<leader> t` — `view.transcript`, which needs a
+        // `<C-Space> T` is `view.transcript`, which needs a
         // transcript view this client does not draw.
-        let (_exit, _b) = drive(&mut a, &[b"\x00", b"t"]);
+        let (_exit, _b) = drive(&mut a, &[b"\x00", b"T"]);
         let line = a.status_line();
         assert!(line.contains("view.transcript"), "the action must name itself: {line}");
         assert!(line.contains("not wired"), "{line}");
@@ -6808,7 +6811,7 @@ mod tests {
 
     // ------------------------------------------------ restart and cancel
 
-    /// `<leader> r` was in the default keymap with nothing behind it, so the
+    /// `<C-Space> R` was in the default keymap with nothing behind it, so the
     /// client answered a key the product advertises by naming the action at the
     /// user. This is the wire reaching the daemon instead.
     #[test]
@@ -6818,7 +6821,7 @@ mod tests {
         let (mut a, mut peer) =
             attached(vec![pane(0, None), pane(1, Some(run))], &[(pane_id(0), &g)]);
         peer.say(&DaemonMsg::Events(waiting_events(1, run, pane_id(1)))).expect("say");
-        let (_exit, _b) = drive(&mut a, &[b"\x00", b"r"]);
+        let (_exit, _b) = drive(&mut a, &[b"\x00", b"R"]);
 
         let controls: Vec<ClientMsg> = peer
             .received()
@@ -6864,7 +6867,7 @@ mod tests {
         a.attach(None, false).expect("attach");
         peer.say(&DaemonMsg::Events(waiting_events(1, run, pane_id(1)))).expect("say");
 
-        let (exit, _b) = drive(&mut a, &[b"\x00", b"r"]);
+        let (exit, _b) = drive(&mut a, &[b"\x00", b"R"]);
         assert_eq!(exit, Exit::Detached, "the refusal must not end the attachment");
         let line = a.status_line();
         assert!(line.contains("RUN_RESTART"), "the bit must be named: {line}");
@@ -6944,7 +6947,7 @@ mod tests {
     #[test]
     fn g_t_cycles_through_the_daemon_and_a_count_rides_the_op() {
         let (mut a, mut peer, _g) = plain_shell();
-        let (_exit, _b) = drive(&mut a, &[b"\x00\x00", b"g", b"t", b"g", b"T", b"3", b"g", b"t"]);
+        let (_exit, _b) = drive(&mut a, &[b"\x00\x00", b"\t", b"\x1b[Z", b"3", b"\t"]);
         let window = WindowId::from_parts(0, 1);
         assert_eq!(
             layout_ops(&mut peer),
@@ -7025,7 +7028,7 @@ mod tests {
         let mut a = Attachment::new(client, &cfg, SCREEN, TermCaps::minimal());
         a.attach(None, false).expect("attach must succeed");
 
-        let (_exit, _b) = drive(&mut a, &[b"\x00\x00", b"t", b"g", b"t"]);
+        let (_exit, _b) = drive(&mut a, &[b"\x00\x00", b"t", b"\t"]);
         assert!(layout_ops(&mut peer).is_empty(), "an unnegotiated op must not go on the wire");
         assert!(a.status_line().contains("does not serve tabs"), "{}", a.status_line());
     }
@@ -7176,7 +7179,7 @@ mod tests {
     }
 
     /// The trap this whole change exists to remove: `d` ended the session you
-    /// were looking at in one keystroke, one letter from `<leader> d`'s
+    /// were looking at in one keystroke, one letter from `<C-Space> D`'s
     /// dashboard. If this regresses, a slip of a finger detaches again.
     #[test]
     fn d_in_normal_mode_with_the_view_focused_no_longer_detaches_and_does_nothing() {
@@ -7489,7 +7492,7 @@ mod tests {
 
     /// `<CR>` on a tab commits to the tab. The active window is the session's,
     /// so this moves every attached client's screen — the documented trade,
-    /// and the same one `g t` already makes.
+    /// and the same one `<Tab>` already makes.
     #[test]
     fn enter_on_a_tab_row_makes_it_the_sessions_active_window() {
         let (mut a, mut peer) = attached(vec![pane_in(0, 0), pane_in(1, 1)], &[]);
@@ -8135,7 +8138,7 @@ mod tests {
         );
     }
 
-    /// `<leader> n` and `<leader> N` must be inverses.
+    /// `<C-Space> n` and `<C-Space> N` must be inverses.
     #[test]
     fn stepping_backwards_through_what_is_waiting_undoes_stepping_forwards() {
         let mut roster = Roster::new();
@@ -8331,7 +8334,7 @@ mod tests {
         // to read `agent focus next awaiting` -- a de-punctuated action name,
         // because all 160 built-in bindings were inserted with `desc: None`.
         assert!(
-            screen.contains("jump to the next agent waiting on you"),
+            screen.contains("pick an agent from a list"),
             "and it says what the keys do, in words: {screen}"
         );
         assert!(
@@ -8413,7 +8416,7 @@ mod tests {
 
     // ------------------------------------------------ the event log and the dashboard
 
-    /// `<leader> e`, which used to report its own name. The events are the
+    /// `<C-Space> e`, which used to report its own name. The events are the
     /// ones the client folded on the way past, described by `dash`'s own
     /// function, so this asserts the whole path: a daemon message, the ring,
     /// the panel and the composed screen.
@@ -8447,14 +8450,14 @@ mod tests {
         );
     }
 
-    /// `<leader> d`: the same run state `artm dash` prints, on a screen.
+    /// `<C-Space> D`: the same run state `artm dash` prints, on a screen.
     #[test]
     fn leader_d_draws_the_run_states_the_stream_folded() {
         let (mut a, mut p, _g) = plain_shell();
         let run = RunId::from_parts(7, 1);
         p.say(&DaemonMsg::Events(waiting_events(1, run, pane_id(0)))).expect("say");
         let mut backend = NullBackend::new(SCREEN);
-        let mut driver = Scripted::new(&[b"\x00d"]);
+        let mut driver = Scripted::new(&[b"\x00D"]);
         let _ = a.step(&mut driver, &mut backend).expect("step");
         assert_eq!(a.overlay(), Some(&Overlay::Dashboard));
         let _ = a.step(&mut Scripted::empty(), &mut backend).expect("step");
@@ -8478,8 +8481,8 @@ mod tests {
         for (keys, expect) in [
             (&b"\x00?"[..], Some(Overlay::WhichKey)),
             (&b"\x00e"[..], Some(Overlay::EventLog)),
-            (&b"\x00d"[..], Some(Overlay::Dashboard)),
-            (&b"\x00d"[..], None),
+            (&b"\x00D"[..], Some(Overlay::Dashboard)),
+            (&b"\x00D"[..], None),
             (&b"\x00e"[..], Some(Overlay::EventLog)),
             (&b"\x00?"[..], Some(Overlay::WhichKey)),
         ] {
@@ -8513,14 +8516,14 @@ mod tests {
         );
     }
 
-    /// `<leader> t` is still a promise. It stays a named note rather than an
+    /// `<C-Space> T` is still a promise. It stays a named note rather than an
     /// empty box, because no protocol message carries a transcript: see
     /// `SPEC.md`.
     #[test]
     fn the_transcript_view_still_names_itself_because_nothing_carries_one() {
         let (mut a, _p, _g) = plain_shell();
         let mut backend = NullBackend::new(SCREEN);
-        let mut driver = Scripted::new(&[b"\x00t"]);
+        let mut driver = Scripted::new(&[b"\x00T"]);
         let _ = a.step(&mut driver, &mut backend).expect("step");
         assert_eq!(a.overlay(), None, "nothing is drawn for it");
         assert!(a.status_line().contains("view.transcript"), "{}", a.status_line());
@@ -8541,12 +8544,10 @@ mod tests {
     /// Two taps of `<C-Space>` reach normal mode — one tap is the one-shot
     /// leader chord — and `[` is copy mode, where the scroll bindings live.
     ///
-    /// `[` is followed by a key here, and that is the `[` rule rather than
-    /// ceremony: `[` is `mode.copy` *and* the front of `[ a` and `[ w`, so it
-    /// waits for the first key that cannot continue it and then fires. In real
-    /// use that key is whatever you came to copy mode to press — `[ j`, `[ G`,
-    /// `[ /`. Here it is `x`, chosen because copy mode binds nothing to it, so
-    /// the helper enters the mode and moves nothing.
+    /// `[` is followed by `x`, which copy mode binds nothing to, so the helper
+    /// enters the mode and moves nothing. `[` used to be the front of longer
+    /// chords and wait for that key; it fires on its own now, and the `x` is
+    /// harmless either way.
     fn into_copy_mode(a: &mut Attachment<Loopback>, backend: &mut NullBackend) {
         let mut driver = Scripted::new(&[b"\x00", b"\x00", b"[", b"x"]);
         for _ in 0..4 {
@@ -9154,7 +9155,7 @@ mod tests {
             "the panel names the chord it is answering: {screen}"
         );
         assert!(
-            screen.contains("jump to the next agent waiting on you"),
+            screen.contains("move to the pane on the left"),
             "and shows what may follow it: {screen}"
         );
     }
@@ -9199,7 +9200,7 @@ mod tests {
     #[test]
     fn the_label_key_opens_a_prompt_that_takes_the_typing_and_sends_a_rename() {
         let (mut a, mut peer, run) = with_agent();
-        press(&mut a, b"\x00l");
+        press(&mut a, b"\x00m");
         assert!(a.overlay_has_keyboard(), "the prompt has the keyboard");
         assert_eq!(a.prompt_text().as_deref(), Some("fix"), "and starts from the label it renames");
 
@@ -9227,7 +9228,7 @@ mod tests {
     #[test]
     fn escape_abandons_a_prompt_and_sends_nothing() {
         let (mut a, mut peer, _run) = with_agent();
-        press(&mut a, b"\x00l");
+        press(&mut a, b"\x00m");
         press(&mut a, b"whatever");
         assert_eq!(a.prompt_text().as_deref(), Some("fixwhatever"));
         let _ = peer.received().expect("decode");
@@ -9287,7 +9288,7 @@ mod tests {
     fn the_new_session_key_names_a_session_and_then_moves_this_client_to_it() {
         let (mut a, mut peer, _g) = plain_shell();
         let _ = peer.received().expect("drain the attach");
-        press(&mut a, b"\x00S");
+        press(&mut a, b"\x00O");
         assert_eq!(a.prompt_text().as_deref(), Some(""), "an empty field, waiting for a name");
         press(&mut a, b"review");
         press(&mut a, b"\r");
@@ -9419,7 +9420,7 @@ mod tests {
 
     // -------------------------------------------------------- the list picker
 
-    /// `<leader> a` offers the roster rather than focusing the sidebar, and
+    /// `<C-Space> a` offers the roster rather than focusing the sidebar, and
     /// `<CR>` puts the cursor on the agent it was on.
     #[test]
     fn the_agent_picker_lists_the_roster_and_enter_selects_the_row() {
@@ -9477,7 +9478,7 @@ mod tests {
         ]);
         let _ = peer.received().expect("drain the attach");
 
-        press(&mut a, b"\x00s");
+        press(&mut a, b"\x00P");
         let rows = a.picker_rows().expect("a picker is open");
         assert_eq!(rows.len(), 2, "{rows:?}");
         assert!(rows[0].contains("work"), "the attached session is first: {rows:?}");
@@ -9496,7 +9497,7 @@ mod tests {
     #[test]
     fn the_two_pickers_with_no_rows_to_draw_still_point_at_the_sidebar() {
         let (mut a, _p, _g) = plain_shell();
-        for (keys, expect) in [(&b"\x00w"[..], "workspace"), (&b"\x00f"[..], "worktree")] {
+        for (keys, expect) in [(&b"\x00M"[..], "workspace"), (&b"\x00f"[..], "worktree")] {
             press(&mut a, keys);
             assert!(a.picker_rows().is_none(), "no box for {expect}");
             assert_eq!(a.bench.focus(), PaneRole::Tree, "the sidebar is the chooser");
@@ -9511,7 +9512,7 @@ mod tests {
         let (mut a, _p, run) = with_agent();
         press(&mut a, b"\x00?");
         assert!(a.help_is_open());
-        press(&mut a, b"\x00l");
+        press(&mut a, b"\x00m");
         assert!(!a.help_is_open(), "the panel went when the prompt arrived");
         assert_eq!(a.prompt_text().as_deref(), Some("fix"));
         assert_eq!(a.selected_run(), Some(run));
@@ -9540,7 +9541,7 @@ mod tests {
         assert!(!a.overlay_has_keyboard(), "a view is read, not typed into");
         let _ = peer.received().expect("drain");
 
-        press(&mut a, b"\x00l");
+        press(&mut a, b"\x00m");
         assert!(matches!(a.overlay(), Some(Overlay::Prompt { .. })), "{:?}", a.overlay());
         assert!(a.overlay_has_keyboard(), "and it took the keyboard with it");
         // Which is the half a second flag would not have caught: with the log

@@ -250,7 +250,7 @@ impl Session {
 
     /// Move the active window along the tab order, wrapping, and return it.
     ///
-    /// Wrapping rather than stopping, because `g t` is how you get round a
+    /// Wrapping rather than stopping, because `<Tab>` is how you get round a
     /// session and a last tab that swallowed the key would be indistinguishable
     /// from a key that is not bound. `None` only for a session with no windows,
     /// which no other method in this crate can produce.
@@ -631,7 +631,7 @@ mod tests {
         assert_eq!(s.zoomed, None);
     }
 
-    /// `g t` past the last tab must land on the first, not stop: a key that
+    /// `<Tab>` past the last tab must land on the first, not stop: a key that
     /// does nothing at the end is indistinguishable from a key that is not
     /// bound.
     #[test]

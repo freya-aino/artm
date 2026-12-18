@@ -487,7 +487,7 @@ pub enum LayoutOp {
     /// Move the active window along the session's tab order, wrapping.
     ///
     /// `delta` is signed and counted in tabs: `1` is the next one, `-1` the
-    /// previous, `3` is `3 g t`. The daemon does the arithmetic because the
+    /// previous, `3` is `3 <Tab>`. The daemon does the arithmetic because the
     /// daemon owns the order — "next" is a position in a list the client only
     /// infers from the window ids in its snapshot, and a client that computed
     /// the target itself would send a stale id the moment another client added

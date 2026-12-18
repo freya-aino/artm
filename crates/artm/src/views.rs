@@ -1,6 +1,6 @@
 //! The two views the keymap promises: the event log and the dashboard.
 //!
-//! `<leader> e` has been bound to `view.event_log` and `<leader> d` to
+//! `<C-Space> e` has been bound to `view.event_log` and `<C-Space> D` to
 //! `view.dashboard` since the keymap was written, and both reported their own
 //! name on the status row — which is the right stand-in for an action nobody
 //! served, and a poor substitute for the thing itself. This module is what

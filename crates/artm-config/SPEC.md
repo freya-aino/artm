@@ -584,8 +584,8 @@ Requirements on the keymap itself:
   must remain reachable. Partial chords are recognised so input waits for more
   rather than firing early.
 - **A binding that is a prefix of another is reachable from both ends.** The
-  shorter one does not fire on sight — that made `[ a` and `[ w` untypable,
-  because `[` is `mode.copy` — and it does not wait for ever either. The client
+  shorter one does not fire on sight — that made `[ a` and `[ w` untypable
+  when they were defaults, because `[` is `mode.copy` — and it does not wait for ever either. The client
   holds its answer while the chord is open and spends it on the first key that
   cannot continue, then reads that key again in the mode the short binding left
   behind. `KeyProblem::Ambiguous` still reports the collision, because a prefix
@@ -673,7 +673,7 @@ Requirements on the keymap itself:
   would have an indicator that lies.
 - **The default keymap has two endings under the keyboard, and neither is one
   letter.** `d` was `client.detach`: one keystroke, no confirmation, and it
-  ended the session the user was looking at — one letter from `<leader> d`,
+  ended the session the user was looking at — one letter from `<C-Space> D`,
   which opens the dashboard. The closing sequence is `<C-d> <C-d>`, and the
   doubling is what makes it deliberate: a chord waits for the user rather than
   for a clock, so one `<C-d>` in normal mode opens a chord and the next key

@@ -6,14 +6,15 @@
 //! with nothing consuming them. This module is the consumer.
 //!
 //! It also serves a **one-shot prefix**, `keymap.prefix`, which the ADR's
-//! amendment admits and which is `<C-Space>` by default. Pressing it in insert
-//! mode opens a chord against normal mode's *leader* bindings and returns to
-//! insert when the chord resolves: `<C-Space> n` at a shell prompt is the same
-//! action as `<C-Space> n` in normal mode, and two keystrokes rather than the
-//! three that leaving insert mode and coming back would cost. The prefix, the
+//! amendment admits and which is `<C-Space>` by default. Pressing it opens a
+//! chord against normal mode's bindings — a user's `<leader>` ones first, then
+//! the bare keys every default is bound to — and the mode it was pressed in
+//! resumes when the chord resolves: `<C-Space> h` at a shell prompt moves left
+//! and goes back to typing, and `<C-Space> h` in normal mode does the same as
+//! `h`. **Two keys is the most any default costs**, from any mode, rather than
+//! the three that leaving insert mode and coming back would. The prefix, the
 //! leader and the mode switch are **all `<C-Space>`**, and they do not fight:
-//! one tap opens a chord, two is the sticky switch, and the chord a tap opens
-//! is spelled the same as the one normal mode would have. Nothing is decided
+//! one tap opens a chord, two is the sticky switch between insert and normal. Nothing is decided
 //! by a timeout, because a mode that depends on how fast you type is a mode you
 //! cannot trust. Setting `prefix = ""` takes it away and leaves artm purely
 //! modal.
@@ -136,10 +137,10 @@ pub struct InputRouter {
     count_overflowed: bool,
     /// Armed by `literal_next`: the next key goes to the pane whatever it is.
     literal_armed: bool,
-    /// Inside a one-shot prefix chord started from insert mode. The keys so far
-    /// are in `pending`, and they resolve against the **normal** mode's leader
-    /// bindings; when the chord resolves, insert mode resumes. See the module
-    /// doc.
+    /// Inside a one-shot prefix chord, started from insert or normal mode. The
+    /// keys so far are in `pending`, and they resolve against the **normal**
+    /// mode's bindings, leader ones first; when the chord resolves, the mode it
+    /// was started in resumes. See the module doc.
     oneshot: bool,
     /// Keys the program in the focused pane has declared it needs, by source.
     reserved: BTreeMap<String, Vec<Key>>,
@@ -276,13 +277,21 @@ impl InputRouter {
     /// [`crate::help::menu`] filters on, and the keymap has the leader's
     /// bindings under the leader whichever mode the chord was started from.
     /// Empty when nothing is half-typed, which is how a caller tells a chord in
-    /// progress from a decoder holding the front of an escape sequence.
+    /// progress from a decoder holding the front of an escape sequence — and
+    /// also right after the prefix, where the chord is open but has no keys
+    /// yet, so a caller asks [`Self::in_oneshot`] as well.
     #[must_use]
     pub fn pending_keys(&self) -> Vec<Key> {
         if self.oneshot {
             let mut keys = vec![self.keymap.leader];
             keys.extend(self.pending.iter().copied());
-            return keys;
+            if self.keymap.is_partial_live(Mode::Normal, &keys, self.focus) {
+                return keys;
+            }
+            // No `<leader>` binding continues it, so the chord is the bare
+            // normal-mode one — which, with the defaults, it always is. Empty
+            // right after the prefix: everything in normal mode follows.
+            return self.pending.clone();
         }
         self.pending.clone()
     }
@@ -390,20 +399,35 @@ impl InputRouter {
             return KeyOutcome::Consumed(Some(Dispatch::Cancelled(chord)));
         }
         // The prefix again (which is the mode switch by default) is the sticky
-        // switch: one tap is a chord, two is normal mode. No timeout decides
-        // it, because a mode that depends on how fast you type is a mode you
-        // cannot trust.
-        if Some(key) == self.keymap.prefix || key == self.keymap.mode_switch {
+        // switch: one tap is a chord, two toggles between insert and normal.
+        // No timeout decides it, because a mode that depends on how fast you
+        // type is a mode you cannot trust.
+        if self.pending.is_empty()
+            && (Some(key) == self.keymap.prefix || key == self.keymap.mode_switch)
+        {
             self.oneshot = false;
-            self.set_mode(Mode::Normal);
-            return KeyOutcome::Consumed(Some(Dispatch::ModeChanged(Mode::Normal)));
+            let next = if self.mode == Mode::Insert { Mode::Normal } else { Mode::Insert };
+            self.set_mode(next);
+            return KeyOutcome::Consumed(Some(Dispatch::ModeChanged(next)));
         }
         self.pending.push(key);
-        let mut keys = vec![self.keymap.leader];
-        keys.extend(self.pending.iter().copied());
-        let chord = Chord(keys);
+        // A user's own `<leader> …` binding first, then the bare normal-mode
+        // binding, which is where every default lives: `<C-Space> h` is `h`.
+        // A leader chord still being typed holds the chord open rather than
+        // letting a bare binding of its first key fire underneath it.
+        let mut led = vec![self.keymap.leader];
+        led.extend(self.pending.iter().copied());
+        let led = Chord(led);
+        let bare = Chord(self.pending.clone());
+        let found = self.keymap.live(Mode::Normal, &led, self.focus).or_else(|| {
+            if self.keymap.is_partial_live(Mode::Normal, &led.0, self.focus) {
+                None
+            } else {
+                self.keymap.live(Mode::Normal, &bare, self.focus)
+            }
+        });
 
-        if let Some(binding) = self.keymap.live(Mode::Normal, &chord, self.focus) {
+        if let Some(binding) = found {
             let action = binding.action.clone();
             self.oneshot = false;
             self.pending.clear();
@@ -416,7 +440,9 @@ impl InputRouter {
             }
             return KeyOutcome::Consumed(Some(Dispatch::Action { action, count: 1 }));
         }
-        if self.keymap.is_partial_live(Mode::Normal, &chord.0, self.focus) {
+        if self.keymap.is_partial_live(Mode::Normal, &led.0, self.focus)
+            || self.keymap.is_partial_live(Mode::Normal, &bare.0, self.focus)
+        {
             return KeyOutcome::Consumed(Some(Dispatch::Pending(self.pending_chord())));
         }
         let text = self.pending_chord();
@@ -640,6 +666,20 @@ impl InputRouter {
             if self.is_passthrough(key) {
                 return KeyOutcome::Pass;
             }
+        } else if self.mode == Mode::Normal && self.oneshot {
+            return self.oneshot_key(key);
+        } else if self.mode == Mode::Normal
+            && self.pending.is_empty()
+            && Some(key) == self.keymap.prefix
+            && self.keymap.live(Mode::Normal, &Chord(vec![key]), self.focus).is_none()
+        {
+            // The same two keys in normal mode as from a shell prompt:
+            // `<C-Space> h` moves left wherever you are, and a second tap goes
+            // back to insert. A user who bound the prefix itself in normal
+            // mode keeps that binding.
+            self.oneshot = true;
+            self.count = None;
+            return KeyOutcome::Consumed(Some(Dispatch::Pending(self.pending_chord())));
         } else if let Some(literal) = self.keymap.literal_next
             && key == literal
         {
@@ -835,6 +875,33 @@ mod tests {
         r
     }
 
+    /// Normal mode under a keymap with multi-key chords in it, for the tests
+    /// about how chords wait and resolve.
+    ///
+    /// The defaults have almost none left — every action is one key after the
+    /// prefix — but a user's `keymap.toml` can add them, and `[` being both a
+    /// binding and the front of `[ a` is the case the fallback exists for.
+    fn chorded() -> InputRouter {
+        let bind = |keys: &str, action: &str| artm_config::schema::BindSpec {
+            keys: keys.to_owned(),
+            action: action.to_owned(),
+            ..artm_config::schema::BindSpec::default()
+        };
+        let cfg = artm_config::KeymapConfig {
+            bind: vec![
+                bind("g t", "tab.next"),
+                bind("g T", "tab.prev"),
+                bind("[ a", "agent.prev_pane"),
+                bind("] a", "agent.next_pane"),
+                bind("<leader> x", "run.kill"),
+            ],
+            ..artm_config::KeymapConfig::default()
+        };
+        let mut r = InputRouter::new(Keymap::resolve(&cfg).expect("resolves"), true, true);
+        r.set_mode(Mode::Normal);
+        r
+    }
+
     fn only_pane(d: &[Dispatch]) -> Vec<u8> {
         match d {
             [Dispatch::ToPane(b)] => b.clone(),
@@ -925,9 +992,9 @@ mod tests {
 
     // ------------------------------------------------- the one-shot prefix
 
-    /// The point of it: a leader action, from the shell, in two keys.
+    /// The point of it: a normal-mode action, from the shell, in two keys.
     #[test]
-    fn the_prefix_runs_a_leader_action_from_insert_mode_and_stays_in_insert() {
+    fn the_prefix_runs_a_normal_mode_action_from_insert_mode_and_stays_in_insert() {
         let mut r = router();
         assert_eq!(r.mode(), Mode::Insert, "a client starts where the typing goes");
         let opened = r.feed(b"\x00");
@@ -943,10 +1010,92 @@ mod tests {
                 assert_eq!(action, "agent.focus_next_awaiting");
                 assert_eq!(*count, 1);
             }
-            other => panic!("expected the leader's action, got {other:?}"),
+            other => panic!("expected the action, got {other:?}"),
         }
         assert_eq!(r.mode(), Mode::Insert, "and typing resumes without asking");
         assert!(!r.is_pending());
+    }
+
+    /// What the flat keymap is for: pane motion is two keys from a shell
+    /// prompt, not three. `<C-Space> h`, and typing resumes.
+    #[test]
+    fn the_prefix_then_hjkl_moves_between_panes_from_insert_mode() {
+        for (byte, action) in [
+            (b'h', "pane.focus_left"),
+            (b'j', "pane.focus_down"),
+            (b'k', "pane.focus_up"),
+            (b'l', "pane.focus_right"),
+        ] {
+            let mut r = router();
+            let _ = r.feed(b"\x00");
+            assert_eq!(
+                r.feed(&[byte]),
+                vec![Dispatch::Action { action: action.to_owned(), count: 1 }],
+                "<C-Space> {}",
+                byte as char
+            );
+            assert_eq!(r.mode(), Mode::Insert);
+            assert!(!r.in_oneshot());
+        }
+    }
+
+    /// Every default is at most two keys from insert mode: the prefix and one
+    /// key. The exceptions are named here rather than discovered: the detach,
+    /// which is long on purpose, and `<C-w> …`, which only repeats single keys
+    /// for vim's sake.
+    #[test]
+    fn every_default_in_normal_mode_is_one_key_after_the_prefix() {
+        let km = keymap();
+        for (mode, chord, binding) in km.iter() {
+            if mode != Mode::Normal || chord.0.len() == 1 {
+                continue;
+            }
+            let first = chord.0[0].to_string();
+            assert!(
+                first == "<C-w>" || binding.action == "client.detach",
+                "{chord} ({}) is more than one key after <C-Space>",
+                binding.action
+            );
+        }
+    }
+
+    /// The prefix means the same thing in normal mode: `<C-Space> h` is `h`,
+    /// and the mode stays normal.
+    #[test]
+    fn the_prefix_then_a_key_in_normal_mode_is_that_key() {
+        let mut r = normal();
+        assert!(matches!(r.feed(b"\x00").as_slice(), [Dispatch::Pending(_)]));
+        assert_eq!(
+            r.feed(b"l"),
+            vec![Dispatch::Action { action: "pane.focus_right".into(), count: 1 }]
+        );
+        assert_eq!(r.mode(), Mode::Normal);
+        assert!(!r.in_oneshot());
+    }
+
+    /// And two taps in normal mode go back to insert, so the sticky switch is
+    /// a toggle rather than a door.
+    #[test]
+    fn pressing_the_prefix_twice_in_normal_mode_returns_to_insert() {
+        let mut r = normal();
+        let _ = r.feed(b"\x00");
+        assert_eq!(r.feed(b"\x00"), vec![Dispatch::ModeChanged(Mode::Insert)]);
+        assert_eq!(r.mode(), Mode::Insert);
+    }
+
+    /// A user's own `<leader>` binding wins over the bare key it shadows.
+    #[test]
+    fn a_users_leader_binding_is_tried_before_the_bare_key() {
+        let mut r = chorded();
+        r.set_mode(Mode::Insert);
+        let _ = r.feed(b"\x00");
+        assert_eq!(r.feed(b"x"), vec![Dispatch::Action { action: "run.kill".into(), count: 1 }]);
+        // And a key with no leader binding still reaches the bare one.
+        let _ = r.feed(b"\x00");
+        assert_eq!(
+            r.feed(b"z"),
+            vec![Dispatch::Action { action: "pane.zoom_toggle".into(), count: 1 }]
+        );
     }
 
     /// Two taps is the sticky switch, and no timeout decides it.
@@ -1027,9 +1176,8 @@ mod tests {
         let d = r.feed(b"abc\x00h");
         assert_eq!(d[0], Dispatch::ToPane(b"abc".to_vec()));
         assert!(matches!(&d[1], Dispatch::Pending(c) if c == "<C-Space>"), "{d:?}");
-        // `<leader> h` is bound to nothing, so the chord resolves to nothing
-        // and the `h` is not typed either.
-        assert!(matches!(&d[2], Dispatch::Unbound(c) if c == "<C-Space> h"), "{d:?}");
+        // `<C-Space> h` is normal mode's `h`, and the `h` is not typed.
+        assert_eq!(d[2], Dispatch::Action { action: "pane.focus_left".into(), count: 1 }, "{d:?}");
         assert_eq!(r.mode(), Mode::Insert);
     }
 
@@ -1253,8 +1401,8 @@ mod tests {
 
     #[test]
     fn mode_actions_are_applied_by_the_router_so_its_mode_cannot_drift() {
-        let mut r = normal();
-        // `[` is `mode.copy` and the front of `[ a`/`[ w`, so it waits; the
+        let mut r = chorded();
+        // `[` is `mode.copy` and the front of `[ a`, so it waits; the
         // next key that cannot continue it fires the mode change and is then
         // read again in copy mode, where `x` is bound to nothing.
         assert_eq!(r.feed(b"["), vec![Dispatch::Pending("[".into())]);
@@ -1291,11 +1439,10 @@ mod tests {
 
     /// The binding the product is for: jump to whatever is waiting.
     ///
-    /// `<C-Space> n`, which is the default leader followed by the key, and the
-    /// same two bytes that serve it from insert mode through the one-shot
-    /// prefix.
+    /// `n` in normal mode, and `<C-Space> n` too — the same two bytes that
+    /// serve it from insert mode through the one-shot prefix.
     #[test]
-    fn the_leader_chord_for_the_next_awaiting_run_resolves() {
+    fn the_prefix_chord_for_the_next_awaiting_run_resolves_in_normal_mode() {
         let mut r = normal();
         let pending = r.feed(b"\x00");
         assert!(matches!(pending.as_slice(), [Dispatch::Pending(_)]), "{pending:?}");
@@ -1309,7 +1456,7 @@ mod tests {
 
     #[test]
     fn a_two_key_chord_reports_its_prefix_before_it_completes() {
-        let mut r = normal();
+        let mut r = chorded();
         let d = r.feed(b"g");
         assert_eq!(d, vec![Dispatch::Pending("g".into())]);
         assert_eq!(r.pending_chord(), "g");
@@ -1323,7 +1470,7 @@ mod tests {
     /// keeps waiting rather than that it is discarded.
     #[test]
     fn a_chord_prefix_never_fires_on_its_own_and_is_not_discarded() {
-        let mut r = normal();
+        let mut r = chorded();
         r.feed(b"g");
         let d = r.flush_timeout();
         assert_eq!(d, vec![], "a flush resolves no chord, so it fires no prefix");
@@ -1480,7 +1627,7 @@ mod tests {
 
     #[test]
     fn switching_mode_explicitly_abandons_a_chord_in_progress() {
-        let mut r = normal();
+        let mut r = chorded();
         r.feed(b"g");
         assert!(r.is_pending());
         r.set_mode(Mode::Insert);
@@ -1626,7 +1773,7 @@ mod tests {
     /// The overlay gives the keyboard back, and the mode is where it was.
     #[test]
     fn turning_capture_off_leaves_the_mode_alone_and_abandons_what_was_half_typed() {
-        let mut r = normal();
+        let mut r = chorded();
         let _ = r.feed(b"3g");
         assert!(r.is_pending());
         r.set_capture(true);
@@ -1644,19 +1791,24 @@ mod tests {
     /// *lookup* spelling, which puts the leader in front of a one-shot chord.
     #[test]
     fn the_pending_keys_are_the_chord_as_the_keymap_resolves_it() {
-        let mut r = normal();
+        let mut r = chorded();
         assert!(r.pending_keys().is_empty(), "nothing half-typed");
         let _ = r.feed(b"g");
         assert_eq!(r.pending_keys(), vec![Key::char('g')]);
 
+        // Right after the prefix nothing is typed yet, and every default is a
+        // bare normal-mode key: the menu is all of normal mode.
         let mut r = router();
         let _ = r.feed(b"\x00");
-        assert_eq!(
-            r.pending_keys(),
-            vec![r.keymap().leader],
-            "a one-shot chord resolves against the leader's bindings, so that is its prefix"
-        );
+        assert!(r.in_oneshot());
+        assert!(r.pending_keys().is_empty(), "no leader binding to put in front");
         assert_eq!(r.pending_chord(), "<C-Space>", "while the status row shows what was typed");
+
+        // A user's `<leader>` binding puts the leader back in front, because
+        // that is the menu the prefix would resolve against first.
+        let mut r = chorded();
+        let _ = r.feed(b"\x00");
+        assert_eq!(r.pending_keys(), vec![r.keymap().leader]);
 
         // An escape sequence the decoder is still holding is not a chord.
         let mut r = router();
@@ -1671,8 +1823,8 @@ mod tests {
     #[test]
     fn a_half_typed_chord_takes_one_more_press_to_escape() {
         let mut r = normal();
-        // `[` waits for a key that cannot continue it (`[ a`/`[ w` exist), and
-        // `x` is unbound in copy mode, so this enters the mode and moves nothing.
+        // `[` is copy mode, and `x` is unbound there, so this enters the mode
+        // and moves nothing.
         let _ = r.feed(b"[x");
         assert_eq!(r.mode(), Mode::Copy);
         let d = r.feed(b"g");
@@ -1697,7 +1849,7 @@ mod tests {
         // Whatever the loop does while nothing is typed, the chord survives it.
         for _ in 0..50 {
             assert_eq!(r.flush_timeout(), vec![], "a flush must not resolve a chord");
-            assert!(!r.pending_keys().is_empty(), "the chord is still waiting");
+            assert!(r.in_oneshot(), "the chord is still waiting");
         }
 
         // And it still completes, minutes later, as the same chord.
@@ -1783,13 +1935,13 @@ mod tests {
 
     // ------------------------------- a prefix that is also a binding of its own
 
-    /// The whole of the `[` ambiguity, which `artm keys check` has reported
-    /// since the keymap was written: `[` is `mode.copy` **and** the front of
-    /// `[ a` and `[ w`. Firing the short one on sight made the long ones
-    /// unreachable.
+    /// The `[` ambiguity, which the default keymap had until every default
+    /// became one key and a user's keymap can still make: `[` is `mode.copy`
+    /// **and** the front of `[ a`. Firing the short one on sight made the long
+    /// one unreachable.
     #[test]
     fn a_longer_chord_is_reachable_through_a_prefix_that_is_itself_bound() {
-        let mut r = normal();
+        let mut r = chorded();
         assert!(
             matches!(r.feed(b"[").as_slice(), [Dispatch::Pending(c)] if c == "["),
             "`[` waits, because something longer starts with it"
@@ -1808,7 +1960,7 @@ mod tests {
     /// is eaten and nothing waits on a clock.
     #[test]
     fn a_key_that_cannot_continue_fires_the_prefix_and_is_then_read_again() {
-        let mut r = normal();
+        let mut r = chorded();
         let _ = r.feed(b"[");
         let out = r.feed(b"j");
         assert_eq!(
@@ -1826,7 +1978,7 @@ mod tests {
     /// mind about `[` does not get copy mode as a parting gift.
     #[test]
     fn escape_abandons_the_prefix_as_well_as_the_chord() {
-        let mut r = normal();
+        let mut r = chorded();
         let _ = r.feed(b"[");
         assert_eq!(r.feed(b"\x1b"), vec![], "the decoder holds a lone `<Esc>`");
         let d = r.flush_timeout();
@@ -1839,7 +1991,7 @@ mod tests {
     /// wait rather than being spent by the prefix that is still undecided.
     #[test]
     fn a_count_survives_a_prefix_that_is_waiting() {
-        let mut r = normal();
+        let mut r = chorded();
         let _ = r.feed(b"3");
         let _ = r.feed(b"[");
         assert_eq!(
@@ -1853,7 +2005,7 @@ mod tests {
     /// would spend the old mode's binding on the new mode's first key.
     #[test]
     fn a_mode_switch_drops_a_waiting_prefix() {
-        let mut r = normal();
+        let mut r = chorded();
         let _ = r.feed(b"[");
         r.set_mode(Mode::Normal);
         let out = r.feed(b"j");

@@ -553,7 +553,7 @@ the strongest thing a daemon can say to an agent mid-turn is `SIGINT`, and
 **Therefore a synonym, and therefore refused.** Every variant tag becomes
 permanent at 1.0 whether or not anything ever sends it, so a second name for the
 first rung would be a wire value this crate is obliged to carry forever in
-exchange for nothing. The client answers `<leader> c` with a sentence naming
+exchange for nothing. The client answers `<C-Space> c` with a sentence naming
 `run.interrupt` instead, which costs a line of prose and no bytes.
 
 **What would change the answer.** A gated turn message from the reserved range
@@ -756,7 +756,7 @@ reads `0` and draws a repository as examined and clean when nobody has examined
 it. Omitting the entry means a client holding a map keyed by id cannot make that
 mistake: it never learns of the worktree at all. A *sampled* worktree with
 nothing in it is present, with zeros, because that is a different fact — and the
-difference is what lets `artm`'s `] w` say "nothing has changed" in one case and
+difference is what lets `artm`'s `}` say "nothing has changed" in one case and
 "no worktree has been looked at yet" in the other.
 
 `TopicSet` is the same kind of object — an integer exchanged inside

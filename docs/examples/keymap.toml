@@ -4,17 +4,18 @@
 # — not one — so everything you type reaches the pane untouched.
 #
 # `<C-Space>` does two things, and no timeout decides between them: one tap
-# opens a one-shot chord against the leader bindings below and drops you back
-# into insert when it resolves (`<C-Space> n` from a shell prompt), and two taps
-# enter the sticky normal mode where keys are cheap and composable (`h j k l`,
-# `=`, `d`). Set `prefix = ""` to keep only the second.
+# opens a one-shot chord against normal mode's keys and drops you back where you
+# were when it resolves (`<C-Space> h` from a shell prompt moves left, `<C-Space>
+# n` jumps to the agent waiting on you), and two taps toggle the sticky normal
+# mode, where the same keys work without the prefix. Every default is one key
+# after `<C-Space>`. Set `prefix = ""` to keep only the second.
 
 [keymap]
 base = "extend"
-# The same key as the prefix and the mode switch, on purpose: a leader chord is
-# then the same two keys from insert mode and from normal mode. A printable
-# leader like <Space> cannot be pressed from insert mode at all, which is where
-# an artm session mostly lives.
+# What `<leader>` means in your own bindings. No default uses it; the prefix
+# tries `<leader> …` bindings before the bare key, so one of yours can shadow a
+# default. The same key as the prefix, so a leader chord is the same two keys
+# from insert mode and from normal mode.
 leader = "<C-Space>"
 # Not <Esc>: vim runs inside panes, and an <Esc>-based mode switch forces a
 # disambiguation timeout that makes every <Esc> feel laggy.
@@ -31,7 +32,7 @@ prefix = "<C-Space>"
 # nothing, and is gone.
 timeout = "600ms"
 # How long a half-typed chord waits before the panel appears on its own, showing
-# what may follow the keys you have pressed. `<leader> ?` asks for the same panel
+# what may follow the keys you have pressed. `<C-Space> ?` asks for the same panel
 # outright. Keep this under `timeout`, or the chord expires before the panel that
 # was meant to explain it can appear.
 which_key_delay = "400ms"
@@ -64,7 +65,7 @@ action = "pane.split_vertical"
 # artm has ever had; it loaded because nothing read the clause at all.
 [[keymap.bind]]
 mode = ["normal"]
-keys = "p"
+keys = "u"
 action = "run.send_prompt"
 when = { focus = "tree" }
 desc = "type a prompt into the agent the cursor is on"
@@ -72,4 +73,4 @@ desc = "type a prompt into the agent the cursor is on"
 # Remove a default you dislike.
 [[keymap.unbind]]
 mode = ["normal"]
-keys = "<leader> b"
+keys = "b"

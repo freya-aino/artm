@@ -2952,7 +2952,7 @@ mod tests {
         assert!(lines.iter().any(|l| l.contains("agent.focus_next_awaiting")), "{lines:?}");
         assert!(
             lines.iter().any(|l| l.contains("run.cancel")),
-            "`<leader> c` is run.cancel since Group F: {lines:?}"
+            "`<C-Space> c` is run.cancel since Group F: {lines:?}"
         );
         assert!(lines.iter().all(|l| l.split('\t').count() == 3));
     }

@@ -468,7 +468,7 @@ pub struct RosterEntry {
     /// that has not arrived, and an agent running in the session's own folder
     /// — which is the common case today and not a worktree at all. Neither can
     /// have changes attributed to it, so neither is ever drawn with a change
-    /// marker, and `] w` passes over both.
+    /// marker, and `}` passes over both.
     pub worktree: Option<artm_core::WorktreeId>,
 }
 
@@ -610,7 +610,7 @@ pub(crate) fn clip(s: &str, width: u16) -> String {
 /// field for the name would be as breaking as an inserted variant under
 /// postcard (artm-proto's ADR-0004), so it is a message of its own when
 /// somebody wants it, and until then a number is the honest label. The number
-/// is the tab's **position**, which is what `g t` moves through, and not the
+/// is the tab's **position**, which is what `<Tab>` moves through, and not the
 /// window id — an id is a slot and a generation, and "window 7 of 3" is not a
 /// thing a user can act on.
 /// A session's windows in tab order, as a client can infer it from its panes.
@@ -1365,7 +1365,7 @@ impl Roster {
     /// The run `agent.focus_prev_awaiting` should jump to.
     ///
     /// The same ordering as [`Self::next_awaiting`], walked the other way, so
-    /// `<leader> n` and `<leader> N` are inverses of each other rather than two
+    /// `<C-Space> n` and `<C-Space> N` are inverses of each other rather than two
     /// traversals that disagree at the ends of the list.
     #[must_use]
     pub fn prev_awaiting(&self, before: Option<RunId>) -> Option<RunId> {
@@ -1380,9 +1380,9 @@ impl Roster {
         }
         match before.and_then(|r| ordered.iter().position(|x| *x == r)) {
             Some(i) => Some(ordered[(i + ordered.len() - 1) % ordered.len()]),
-            // Nothing selected yet: the last one, so that a first `<leader> N`
+            // Nothing selected yet: the last one, so that a first `<C-Space> N`
             // lands on the far end of the list rather than on the same entry a
-            // first `<leader> n` would.
+            // first `<C-Space> n` would.
             None => ordered.last().copied(),
         }
     }
@@ -1419,7 +1419,7 @@ impl Roster {
 
     /// Whether any agent is working in a worktree at all.
     ///
-    /// What `] w` asks before saying nothing has changed, because the two cases
+    /// What `}` asks before saying nothing has changed, because the two cases
     /// read completely differently: "nothing has changed" is news about the
     /// agents, and "no agent is in a worktree" is news about this daemon's
     /// configuration.
@@ -1440,8 +1440,8 @@ impl Roster {
 
     /// The run `agent.prev_changed` should jump to.
     ///
-    /// [`Self::next_changed`]'s ordering walked the other way, so `] w` and
-    /// `[ w` are inverses rather than two traversals that disagree at the ends.
+    /// [`Self::next_changed`]'s ordering walked the other way, so `}` and
+    /// `{` are inverses rather than two traversals that disagree at the ends.
     #[must_use]
     pub fn prev_changed(&self, before: Option<RunId>) -> Option<RunId> {
         let ordered = self.changed_order();
@@ -1454,7 +1454,7 @@ impl Roster {
         }
     }
 
-    /// The run `] w` should jump to: the next agent that has done something.
+    /// The run `}` should jump to: the next agent that has done something.
     ///
     /// The same shape as [`Self::next_awaiting`] down to the wrap, because it
     /// is the same gesture pointed at a different question and two keys that
@@ -1955,7 +1955,7 @@ mod tests {
 
     /// A tab you cannot see is a tab that does not exist, and the one you are
     /// on has to be the one that is marked — a tab bar that marked the wrong
-    /// one would be worse than none, because `g t` would then look broken.
+    /// one would be worse than none, because `<Tab>` would then look broken.
     #[test]
     fn the_tab_bar_numbers_by_position_and_marks_the_one_you_are_on() {
         let ids: Vec<artm_core::WindowId> =
@@ -1972,7 +1972,7 @@ mod tests {
         assert_eq!(tabs(&[], None), "tabs");
     }
 
-    // ---- `] w` and `[ w` ----
+    // ---- `}` and `{` ----
 
     fn worktree(n: u32) -> artm_core::WorktreeId {
         <artm_core::WorktreeId as Key>::from_parts(n, 1)
@@ -1998,7 +1998,7 @@ mod tests {
 
     /// The one case the whole mechanism is shaped around. A worktree nobody has
     /// sampled must not be jumped to and must not be reported as clean: if this
-    /// regresses, `] w` sends somebody to a repository on the strength of no
+    /// regresses, `}` sends somebody to a repository on the strength of no
     /// information at all.
     #[test]
     fn an_unsampled_worktree_is_neither_jumped_to_nor_called_clean() {
@@ -2034,8 +2034,8 @@ mod tests {
         assert_eq!(r.prev_changed(None), None);
     }
 
-    /// The traversal itself, and the invariant it shares with `<leader> n`: the
-    /// two directions are inverses, and both wrap. A `] w` that stopped at the
+    /// The traversal itself, and the invariant it shares with `<C-Space> n`: the
+    /// two directions are inverses, and both wrap. A `}` that stopped at the
     /// end would leave the last changed agent unreachable from the first.
     #[test]
     fn the_two_directions_are_inverses_and_the_cycle_wraps() {
@@ -2053,7 +2053,7 @@ mod tests {
         assert_eq!(
             r.prev_changed(None),
             Some(second),
-            "a first `[ w` lands on the far end, not where `] w` would"
+            "a first `{{` lands on the far end, not where `}}` would"
         );
     }
 

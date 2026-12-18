@@ -25,8 +25,8 @@ own echo arrives as a delta and is composed onto the screen.
 | `tree` | The sidebar: projects, their agents, the attached project's terminals, and how many shells are in the projects you are not in | Complete |
 | `dash` | `artm dash`: the event stream folded into a roster and printed as lines | Complete |
 | `attach` | The loop: one poll over the terminal and the socket, and what each wake means | Complete; the session's layout, the run controls, the views, the prompts, the pickers and the tabs among the actions served |
-| `help` | The which-key panel `<leader> ?` draws, and the box every overlay is drawn in | Complete |
-| `views` | The event log `<leader> e` draws and the dashboard `<leader> d` draws, as boxes over the panes | Complete |
+| `help` | The which-key panel `<C-Space> ?` draws, and the box every overlay is drawn in | Complete |
+| `views` | The event log `<C-Space> e` draws and the dashboard `<C-Space> D` draws, as boxes over the panes | Complete |
 | `prompt` | The line editor: a caption, one editable line, `<CR>` and `<Esc>` | Complete |
 | `picker` | The list picker: rows, a cursor, `<CR>` takes one | Complete for the two lists the client holds |
 | `select` | A selection in the view: anchor, head, phase, the rects to highlight and the text under them | Complete |
@@ -72,9 +72,9 @@ that was *twelve* on 2026-12-13 before nine parallel passes landed, and the
 count is a measurement rather than a claim: the script behind it diffs the
 action names `action()` and [`copy`](src/copy.rs) match against the keymap's
 own table. Nine of those arms are **refusals that name what is missing** rather
-than keys that work: `<leader> c` (there is no cancel rung — see
-[artm-proto's SPEC](../artm-proto/SPEC.md)), `<leader> b` (no broadcast on the
-wire), `<leader> w` and `<leader> f` (nothing names a workspace; the only
+than keys that work: `<C-Space> c` (there is no cancel rung — see
+[artm-proto's SPEC](../artm-proto/SPEC.md)), `<C-Space> b` (no broadcast on the
+wire), `<C-Space> M` and `<C-Space> f` (nothing names a workspace; the only
 message taking a `WorktreeId` deletes it), `g p`/`g n` and `g o` (artm-shell
 marks prompts with a nonce-signed OSC 133 and nothing carries the mark to a
 client; and artm starts no processes), and `S`/`V`, which do the agent half of
@@ -84,23 +84,23 @@ one-shot prefix (which [`keys`](src/keys.rs) handles on its own),
 `h`/`j`/`k`/`l` focus, `w`/`W` to move the cursor, `=` and `<C-w>`-flavoured
 resize, `s`/`v` split, `x` close, `o` close-others, `z` zoom, `<C-d> <C-d>` detach
 (`d` was the detach until 2026-12-15 — one keystroke, no confirmation, and one
-letter from `<leader> d`'s dashboard — and `d` now closes what the sidebar's
-cursor is on), `Q` session kill, `<leader> n`/`<leader> N` to jump to whatever is waiting,
-`<leader> i`/`<leader> K` to interrupt or kill the selected run, `<leader> r`
-to restart it — same pane, same harness, same label — `<leader> ?`
-which draws the keys themselves (see [`help`](src/help.rs)), `<leader> e` and
-`<leader> d` which draw the event log and the dashboard (see
+letter from `<C-Space> D`'s dashboard — and `d` now closes what the sidebar's
+cursor is on), `Q` session kill, `<C-Space> n`/`<C-Space> N` to jump to whatever is waiting,
+`<C-Space> I`/`<C-Space> X` to interrupt or kill the selected run, `<C-Space> R`
+to restart it — same pane, same harness, same label — `<C-Space> ?`
+which draws the keys themselves (see [`help`](src/help.rs)), `<C-Space> e` and
+`<C-Space> D` which draw the event log and the dashboard (see
 [`views`](src/views.rs)), and the whole of copy mode — its cursor, every
 motion, the three visual modes, `y`, `Y`, and `/`, `?`, `n`, `N` (see
-[`copy`](src/copy.rs)), the prompt and the pickers behind `<leader> l`, `p`,
-`S`, `F`, `G`, `a`, `s` and `:` (see [`prompt`](src/prompt.rs) and
-[`picker`](src/picker.rs)), and `t`/`g t`/`g T` for tabs. Each leader chord is
-reachable from insert mode as `<C-Space> <key>`. A key that silently does
+[`copy`](src/copy.rs)), the prompt and the pickers behind `m`, `p`,
+`O`, `F`, `G`, `a`, `P` and `:` (see [`prompt`](src/prompt.rs) and
+[`picker`](src/picker.rs)), and `t`/`<Tab>`/`<S-Tab>` for tabs. Every one of these is
+one key in normal mode and reachable from insert mode as `<C-Space> <key>`. A key that silently does
 nothing is indistinguishable from a key artm never received, which is why even
 the refusals say something.
 
 **The transcript view, and it is a protocol gap rather than a client one.**
-`<leader> t` still names itself. A run's transcript is `conversation.jsonl` in
+`<C-Space> T` still names itself. A run's transcript is `conversation.jsonl` in
 its directory on the *daemon's* host and no message carries a line of it, so
 serving it means either reading a path the client may not share a filesystem
 with — artm is routinely attached over ssh — or inventing a wire format here.
@@ -125,13 +125,13 @@ on a line of text or a list. [`prompt`](src/prompt.rs) is the line editor and
 [`picker`](src/picker.rs) is the chooser; both are pure models drawn in
 [`help`](src/help.rs)'s box, and an open one owns the keyboard outright —
 `InputRouter::set_capture`, which overrides even the passthrough list, for the
-reasons [`prompt`](src/prompt.rs)'s module doc argues. Served now: `<leader> l`
-(`run.set_label`), `<leader> p` (`run.send_prompt`, which types the line into the
-agent's own pane and submits it), `<leader> S` (`session.new`), `<leader> F` and
-`<leader> G` (the branch for a worktree session or a worktree agent), `:`
+reasons [`prompt`](src/prompt.rs)'s module doc argues. Served now: `<C-Space> m`
+(`run.set_label`), `<C-Space> p` (`run.send_prompt`, which types the line into the
+agent's own pane and submits it), `<C-Space> O` (`session.new`), `<C-Space> F` and
+`<C-Space> G` (the branch for a worktree session or a worktree agent), `:`
 (a command line over `:detach`, `:new`, `:label`, `:kill-session` and `:keys`,
 with anything else refused by name), and the agent and session pickers
-(`<leader> a`, `<leader> s`). `keymap.which_key_delay` is read as well: a chord
+(`<C-Space> a`, `<C-Space> P`). `keymap.which_key_delay` is read as well: a chord
 left half-typed raises the keys on its own, showing the menu under the prefix.
 
 Three of the twelve still name themselves, each for a stated reason.
@@ -140,13 +140,13 @@ client-side fan-out would reach only the attached session's agents while typing
 into whatever the rest are running (see `BROADCAST_REFUSAL` in
 [`attach`](src/attach.rs)). `workspace.picker` and `worktree.picker` keep the
 sidebar redirect, because nothing on the wire names a workspace and nothing
-takes a `WorktreeId` but a removal. And `<leader> F`'s message goes out intact
+takes a `WorktreeId` but a removal. And `<C-Space> F`'s message goes out intact
 but **this daemon refuses it** — `CreateSession { branch }` is answered with
 "this daemon does not create worktrees yet", because artm-worktree's create path
 is not wired to session creation — so the key works as far as this crate's half
 goes and the refusal arrives on the status row.
 
-**Tabs exist in two places and tab *names* do not.** `t`, `g t` and `g T` send
+**Tabs exist in two places and tab *names* do not.** `t`, `<Tab>` and `<S-Tab>` send
 `LayoutOp::NewWindow` and `LayoutOp::CycleWindow` to the daemon — the active
 window is the session's, so a tab change is a request and not a local move — and
 the tabs are drawn on the status row as `tabs 1 [2] 3`, numbered by position
@@ -339,10 +339,10 @@ that, a run streaming output would defer the deadline for exactly as long as
 there was something to show, which is the "UI stops updating while input keeps
 arriving" failure under a different name.
 
-## `] w`, and the rule under it
+## `}`, and the rule under it
 
-`] w` and `[ w` move the sidebar's cursor to the next agent that has changed
-something, the way `<leader> n` moves it to the next one waiting on you. A
+`}` and `{` move the sidebar's cursor to the next agent that has changed
+something, the way `<C-Space> n` moves it to the next one waiting on you. A
 project or an agent with changes carries `±n` on its row — after the agent
 states and the shell count, in that order, so it is the first thing a narrowing
 pane gives up.
@@ -351,7 +351,7 @@ The rule worth knowing before reading the code: **unknown draws nothing, and so
 does clean.** A worktree nobody has sampled and a worktree with nothing in it
 look identical on the row, because the alternative is a row claiming a
 repository is clean when no `git status` has been taken. The difference is
-carried by the key instead — pressing `] w` with nowhere to go says something
+carried by the key instead — pressing `}` with nowhere to go says something
 different for "no agent is in a worktree", "nobody has looked yet" and "nothing
 has changed".
 

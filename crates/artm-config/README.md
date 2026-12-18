@@ -162,7 +162,7 @@ is the clause doing its job, and
 The two endings have tests too.
 `plain_d_in_normal_mode_no_longer_detaches` is the trap being gone —
 `d` was `client.detach`, one keystroke and no confirmation, a letter from
-`<leader> d`'s dashboard — and
+`<C-Space> D`'s dashboard — and
 `the_closing_sequence_is_c_d_twice_and_the_other_endings_are_unchanged` is what
 replaced it, together with the two endings that did not move (`Q` and
 `artm kill-server`).

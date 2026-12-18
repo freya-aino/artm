@@ -117,7 +117,7 @@ can exist rather than a field nothing writes. A new window arrives active with a
 pane and a shell in it, started in the session's own directory; cycling wraps and
 the arithmetic is the daemon's, because the tab order is; closing a window ends
 its panes' children with the same ladder a kill uses. The active window is the
-**session's**, so one client's `g t` moves every attached client's screen — the
+**session's**, so one client's `<Tab>` moves every attached client's screen — the
 argument, and what it costs, are in
 [SPEC.md](SPEC.md#tabs-whose-window-is-active).
 
@@ -320,7 +320,7 @@ somebody is attached, `2n` per 15 s in the steady state.
 A failed sample is an **unknown**, not a zero: it keeps whatever was last known,
 and a worktree nobody has sampled is left out of the answer altogether. A
 sampled, empty worktree is sent with zeros, because that is a different fact —
-and it is the difference that lets `artm`'s `] w` tell a user "nothing has
+and it is the difference that lets `artm`'s `}` tell a user "nothing has
 changed" rather than "nobody has looked yet".
 
 [SPEC.md](SPEC.md#the-one-thing-this-daemon-polls) argues each bound and states

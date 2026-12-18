@@ -98,7 +98,7 @@ impl Status {
 ///
 /// A deliberately different question from [`Status`], which exists to answer
 /// *may this be deleted*. This one answers *is there anything here to look at*,
-/// which is what somebody pressing `] w` is asking, and the two definitions come
+/// which is what somebody pressing `}` is asking, and the two definitions come
 /// apart in both directions:
 ///
 /// - **Uncommitted changes count, untracked files included.** A file an agent
@@ -1515,7 +1515,7 @@ u UU N... 100644 100644 100644 100644 aaa bbb ccc conflict.rs
     }
 
     /// A stash and being behind are not things the agent did, and counting
-    /// either would send `] w` to a worktree whose only news is somebody else's.
+    /// either would send `}` to a worktree whose only news is somebody else's.
     #[test]
     fn a_stash_and_being_behind_are_not_changes() {
         let st = Status { stash_count: 3, behind: 9, has_upstream: true, ..Default::default() };

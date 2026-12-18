@@ -115,7 +115,7 @@ this crate under `setsid`.
 ## Two questions, two types
 
 `Status` answers *may this be deleted*. `Changes` answers *has an agent done
-anything here* — the question behind `] w`, `[ w` and the sidebar's `±` marker.
+anything here* — the question behind `}`, `{` and the sidebar's `±` marker.
 They are not a summary of one another:
 
 - A worktree whose branch is **pushed** has no unpushed work and plenty of

@@ -146,7 +146,7 @@ right place for it.
 confused because they are consulted by different things for opposite purposes.
 `Status` exists to decide **whether a worktree may be deleted**. `Changes` exists
 to decide **whether an agent has done anything worth looking at** — it is what
-`] w` and `[ w` traverse, and what the sidebar's `±` marker draws.
+`}` and `{` traverse, and what the sidebar's `±` marker draws.
 
 The definition is a union of two things, and both halves are argued from the
 user's question rather than from what is cheap to ask git:
@@ -165,7 +165,7 @@ user's question rather than from what is cheap to ask git:
    pushed has still done the work.
 
 Two things deliberately do **not** count. A **stash** is work somebody chose to
-put aside, and `] w` sending you to it would be answering a question nobody
+put aside, and `}` sending you to it would be answering a question nobody
 asked. Being **behind** the base ref is something the base did, not something
 the agent did.
 

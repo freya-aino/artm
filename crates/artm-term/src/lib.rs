@@ -25,7 +25,7 @@ pub mod render_prof;
 pub mod tty;
 
 pub use ansi::AnsiBackend;
-pub use appearance::{Appearance, AppearanceProbe, Rgb};
+pub use appearance::{Appearance, AppearanceProbe, Rgb, relative_luminance};
 pub use clipboard::{Copied, osc52};
 pub use compositor::{Chrome, Compositor, Frame, FrameStats, Restyle, Screen, Weight};
 pub use input::{InputDecoder, InputEvent, MouseEvent, Wheel, bracketed_paste, encode};

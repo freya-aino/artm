@@ -23,7 +23,7 @@
 //!   `cat`. Control characters are dropped rather than escaped, because there is
 //!   no legitimate reason for one to be in a line of a transcript.
 
-use artm_grid::Attrs;
+use artm_grid::{Attrs, Color};
 use artm_term::{Span, StyledLine};
 
 use crate::theme::{Glyphs, Palette};
@@ -318,6 +318,17 @@ impl Chat {
     /// pushed out of a bottom-anchored view rather than dropped, so `PageUp`
     /// still reaches them. Zero when nothing has been cleared, and zero is also
     /// what a caller passes when it wants the transcript whole.
+    ///
+    /// `opening` is the one-time session block, which goes **immediately above
+    /// the first entry** -- below the fold and therefore on the screen, rather
+    /// than above it and therefore already scrolled away. That is why it is a
+    /// parameter here instead of something the caller prepends: the fold is the
+    /// thing it has to be placed relative to, and only this method knows where
+    /// the fold is. The gap shrinks by its height so the two together still
+    /// come to one screenful, which is what makes `^L` move the view by exactly
+    /// one screen whether or not the block is still in it. After a `^L` the
+    /// block is above the fold, like everything else that was said before it,
+    /// and the gap is left at its full height so the screen clears completely.
     #[must_use]
     pub fn lines(
         &self,
@@ -325,7 +336,12 @@ impl Chat {
         palette: Palette,
         glyphs: Glyphs,
         gap: usize,
+        opening: &[StyledLine],
     ) -> Vec<StyledLine> {
+        // The block is below the gap only when nothing has been cleared; a `^L`
+        // puts it above, where it costs the gap nothing.
+        let below = self.cleared == 0;
+        let gap = if below { gap.saturating_sub(opening.len()) } else { gap };
         let mut out = Vec::new();
         for (i, entry) in self.entries.iter().enumerate() {
             if i > 0 {
@@ -336,36 +352,70 @@ impl Chat {
             if i == self.cleared {
                 out.extend(std::iter::repeat_n(StyledLine::default(), gap));
             }
+            if i == 0 {
+                out.extend(opening.iter().cloned());
+            }
             out.extend(render(entry, width, palette, glyphs));
         }
         if self.cleared >= self.entries.len() {
             out.extend(std::iter::repeat_n(StyledLine::default(), gap));
+            // A conversation nobody has started yet: the block is the only
+            // thing there is to read, so it goes where the first entry would.
+            if self.entries.is_empty() {
+                out.extend(opening.iter().cloned());
+            }
         }
         out
     }
 }
 
 /// One entry as styled lines.
+///
+/// **The whole entry takes the entry's colour, not only its marker.** A
+/// transcript whose colour lived in two columns and whose text was all the
+/// terminal's default foreground read as a grey wall with specks in it; the
+/// review in `SPEC.md` calls that the stricter-than-written reading of the
+/// colour rule and retires it. Nothing about the rule itself moves — every kind
+/// is still a distinct glyph, and
+/// `theme::tests::every_entry_kind_is_distinguishable_with_colour_stripped`
+/// still holds — but the agreement is now visible at the width of a sentence
+/// rather than of a character.
+///
+/// Two kinds keep the default foreground for their text: the model's prose,
+/// which is the bulk of a transcript and the thing everything else stands out
+/// against, and a note, which is artm's own aside and is dim. See
+/// [`Palette::entry_text`].
 fn render(entry: &Entry, width: u16, palette: Palette, glyphs: Glyphs) -> Vec<StyledLine> {
     let marker = glyphs.marker(entry);
     let colour = palette.entry_colour(entry);
+    let text_colour = palette.entry_text(entry);
     match entry {
-        Entry::You { text } => marked(marker, text, width, colour, Attrs::BOLD),
-        Entry::Said { text } => marked(marker, text, width, colour, Attrs::empty()),
-        Entry::Note { text } => marked(marker, text, width, colour, Attrs::DIM),
+        Entry::You { text } => marked(marker, text, width, colour, text_colour, Attrs::BOLD),
+        Entry::Said { text } => marked(marker, text, width, colour, text_colour, Attrs::empty()),
+        Entry::Note { text } => marked(marker, text, width, colour, text_colour, Attrs::DIM),
         // A question is the state the whole product exists to surface, so it is
         // the one entry drawn in a weight of its own as well as a colour.
-        Entry::Asked { question: text } => marked(marker, text, width, colour, Attrs::BOLD),
-        Entry::Done { summary: text } => marked(marker, text, width, colour, Attrs::empty()),
-        Entry::Stopped { reason: text } => marked(marker, text, width, colour, Attrs::BOLD),
+        Entry::Asked { question: text } => {
+            marked(marker, text, width, colour, text_colour, Attrs::BOLD)
+        }
+        // A finish is the other end of the same question, and takes a weight
+        // with its colour for the same reason: these are the two rows somebody
+        // coming back to a run they left is looking for.
+        Entry::Done { summary: text } => {
+            marked(marker, text, width, colour, text_colour, Attrs::BOLD)
+        }
+        Entry::Stopped { reason: text } => {
+            marked(marker, text, width, colour, text_colour, Attrs::BOLD)
+        }
         Entry::Ran { command, outcome, failed } => {
-            let mut lines = marked(marker, command, width, colour, Attrs::empty());
+            let mut lines =
+                marked(marker, command, width, colour, text_colour, Attrs::empty());
             if *failed {
                 // Said once, where the eye already is, rather than left for the
                 // reader to infer from an exit status buried in the output.
                 lines.push(StyledLine::new(vec![
                     Span::plain("  "),
-                    Span::fg("(failed)", palette.failure).with(Attrs::BOLD),
+                    Span::colour("(failed)", palette.failure).with(Attrs::BOLD),
                 ]));
             }
             lines.extend(output_lines(outcome, width, palette, glyphs));
@@ -377,14 +427,21 @@ fn render(entry: &Entry, width: u16, palette: Palette, glyphs: Glyphs) -> Vec<St
 /// A marker, a space, and wrapped text indented under it.
 ///
 /// The marker is drawn in the entry's colour, so the first column reads as a
-/// spine down the transcript. Continuation lines carry a blank where the marker
-/// was rather than repeating it: a repeated marker reads as a new entry each
-/// time, which is exactly what wrapping must not look like.
+/// spine down the transcript, and the text beside it is drawn in
+/// `text_colour` — the same hue for every kind that has one, so the spine and
+/// the sentence agree. Continuation lines carry a blank where the marker was
+/// rather than repeating it: a repeated marker reads as a new entry each time,
+/// which is exactly what wrapping must not look like.
+///
+/// `colour` and `text_colour` are separate parameters because two kinds —
+/// the model's prose and artm's own notes — want a marker that says who spoke
+/// and a body in the terminal's own foreground.
 fn marked(
     marker: char,
     text: &str,
     width: u16,
-    colour: Option<u8>,
+    colour: Color,
+    text_colour: Color,
     attrs: Attrs,
 ) -> Vec<StyledLine> {
     let indent = 2;
@@ -394,15 +451,15 @@ fn marked(
         for (j, line) in wrap(para, body).into_iter().enumerate() {
             let first = i == 0 && j == 0;
             let lead = if first {
-                Span::maybe(format!("{marker} "), colour).with(Attrs::BOLD)
+                Span::colour(format!("{marker} "), colour).with(Attrs::BOLD)
             } else {
                 Span::plain("  ")
             };
-            out.push(StyledLine::new(vec![lead, Span::plain(line).with(attrs)]));
+            out.push(StyledLine::new(vec![lead, Span::colour(line, text_colour).with(attrs)]));
         }
     }
     if out.is_empty() {
-        out.push(StyledLine::new(vec![Span::maybe(format!("{marker} "), colour)]));
+        out.push(StyledLine::new(vec![Span::colour(format!("{marker} "), colour)]));
     }
     out
 }
@@ -420,7 +477,10 @@ fn output_lines(outcome: &str, width: u16, palette: Palette, glyphs: Glyphs) -> 
     let clean = sanitize(outcome);
     let all: Vec<&str> = clean.lines().collect();
     let mut out = Vec::new();
-    let rail = || Span::plain(glyphs.rail()).with(Attrs::DIM);
+    // The rail is **structure**, so it takes the chrome colour rather than the
+    // `DIM` attribute: it is on every row of every block of output, and an
+    // attribute shared with the output it brackets cannot be told from it.
+    let rail = || palette.chrome_span(glyphs.rail());
     let push = |text: &str, out: &mut Vec<StyledLine>| {
         for line in wrap(text, body) {
             out.push(StyledLine::new(vec![rail(), Span::plain(line).with(Attrs::DIM)]));
@@ -440,7 +500,7 @@ fn output_lines(outcome: &str, width: u16, palette: Palette, glyphs: Glyphs) -> 
         rail(),
         // Not dim: an elision is a fact about what is missing, and a fact the
         // reader must not miss cannot be the quietest thing on the row.
-        Span::fg(format!("{} {elided} lines elided", glyphs.ellipsis()), palette.elision),
+        Span::colour(format!("{} {elided} lines elided", glyphs.ellipsis()), palette.elision),
     ]));
     for line in &all[all.len() - TAIL_LINES..] {
         push(line, &mut out);
@@ -543,7 +603,7 @@ mod tests {
     /// styling would be carrying meaning, and this workspace's rule is that it
     /// must not.
     fn rendered(chat: &Chat, width: u16) -> Vec<String> {
-        chat.lines(width, Palette::default(), Glyphs::default(), 0)
+        chat.lines(width, Palette::default(), Glyphs::default(), 0, &[])
             .iter()
             .map(StyledLine::text)
             .collect()

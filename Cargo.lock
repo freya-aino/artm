@@ -109,6 +109,7 @@ dependencies = [
  "artm-provider",
  "artm-shell",
  "artm-term",
+ "artm-worktree",
  "clap",
  "serde_json",
 ]

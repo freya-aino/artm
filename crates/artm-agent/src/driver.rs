@@ -65,6 +65,18 @@ pub enum Update {
     State(TaskState),
     /// What the run has spent, in nanodollars, as the provider's ledger has it.
     Spent(u64),
+    /// What the last turn put in front of the model, and the window it had.
+    ///
+    /// Separate from [`Self::Spent`] because it answers a different question
+    /// and can be answered when that one cannot: a model artm has no price list
+    /// for still reports its tokens, which is a fact the response carried
+    /// rather than a figure artm would be guessing at. The footer shows it as
+    /// context *remaining*.
+    ///
+    /// The **last** turn's prompt rather than a running total, because that is
+    /// what the context window actually holds: a sum over turns is a number
+    /// about the bill, and this is a number about how much room is left.
+    Context { used: u64, window: u32 },
     /// artm is wrong and the loop has stopped. Not a model refusal — those are
     /// an [`Entry`] — but a credential that cannot be read, a malformed
     /// conversation, a shell that is gone.
@@ -346,7 +358,17 @@ pub async fn drive<P: Provider, S: ShellSide>(
             fault_told = true;
             say(updates, Update::Entry(Entry::Note { text }));
         }
-        say(updates, Update::Spent(provider.ledger().cost.nanodollars()));
+        let ledger = provider.ledger();
+        say(updates, Update::Spent(ledger.cost.nanodollars()));
+        if let Some(last) = &ledger.last {
+            say(
+                updates,
+                Update::Context {
+                    used: last.usage.prompt_tokens(),
+                    window: last.model.context_window(),
+                },
+            );
+        }
         announce(updates, reporter, &mut announced, run.state(), question_of(&run));
     }
     say(

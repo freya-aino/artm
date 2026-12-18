@@ -174,7 +174,7 @@ fn write_scene(
     format: Format,
     out: Option<&std::path::Path>,
 ) -> Result<(), String> {
-    let screen = scene.compose(size)?;
+    let screen = scene.compose(size, theme)?;
     match format {
         Format::Png => {
             let path = out.ok_or_else(|| {
@@ -223,12 +223,13 @@ mod tests {
     fn every_scene_rasterises_to_a_png_in_both_themes() {
         let size = Size::new(120, 36);
         for scene in Scene::ALL {
-            let screen = scene.compose(size).expect("composed");
             for theme in [Theme::Dark, Theme::Light] {
+                let screen = scene.compose(size, theme).expect("composed");
                 let bytes = raster::to_png(&screen, theme, 2).to_png();
                 assert_eq!(&bytes[1..4], b"PNG", "{} is not a PNG", scene.name());
                 assert!(bytes.len() > 1000, "{} came out suspiciously small", scene.name());
             }
+            let screen = scene.compose(size, Theme::Dark).expect("composed");
             let text = raster::to_text(&screen);
             assert_eq!(
                 text.lines().count(),

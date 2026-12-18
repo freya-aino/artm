@@ -95,6 +95,16 @@ enum Shape {
     Chevrons { dir: Dir, count: u32 },
     /// Dots along the baseline.
     Dots(u32),
+    /// A braille cell: the low eight bits of the codepoint, as a 2x4 grid of
+    /// dots.
+    ///
+    /// Computed rather than tabulated, which is this module's whole argument
+    /// applied to the one block where it is least arguable: there are 256 of
+    /// these and they *are* a bit pattern, so a table would be 256 pictures of
+    /// something the codepoint already says. The agent's working spinner is
+    /// spelled in them, and a spinner that rendered as a hollow box is the one
+    /// glyph a still picture cannot show is wrong.
+    Braille(u8),
     /// Nothing this module knows: drawn as a hollow box on purpose.
     Unknown,
 }
@@ -176,6 +186,7 @@ pub(crate) fn draw(img: &mut Rgb, ox: u32, oy: u32, scale: u32, ch: char, fg: (u
                 img.fill_rect(x, oy + h * 6 / 10, s, s, fg);
             }
         }
+        Shape::Braille(bits) => braille(img, ox, oy, w, h, scale, bits, fg),
         Shape::Unknown => {
             // A hollow box, inset, so it reads as "this glyph is missing"
             // rather than as a character.
@@ -186,6 +197,48 @@ pub(crate) fn draw(img: &mut Rgb, ox: u32, oy: u32, scale: u32, ch: char, fg: (u
             img.fill_rect(x, y, scale, bh, fg);
             img.fill_rect(x + bw.saturating_sub(scale), y, scale, bh, fg);
         }
+    }
+}
+
+/// A braille cell: two columns of four dots, lit by the codepoint's low bits.
+///
+/// The bit order is Unicode's and not the obvious one — dots 1, 2, 3 are the
+/// left column's top three and dot 7 is its bottom, because the 8-dot cell was
+/// added under the 6-dot one. Writing the mapping out as a table of
+/// `(bit, column, row)` is the only way this stays readable, and it is the
+/// thing a reader checks against the chart rather than derives.
+#[allow(clippy::too_many_arguments)]
+fn braille(
+    img: &mut Rgb,
+    ox: u32,
+    oy: u32,
+    w: u32,
+    h: u32,
+    scale: u32,
+    bits: u8,
+    fg: (u8, u8, u8),
+) {
+    const DOTS: [(u8, u32, u32); 8] = [
+        (0x01, 0, 0),
+        (0x02, 0, 1),
+        (0x04, 0, 2),
+        (0x40, 0, 3),
+        (0x08, 1, 0),
+        (0x10, 1, 1),
+        (0x20, 1, 2),
+        (0x80, 1, 3),
+    ];
+    // A dot is a square of one scaled pixel at the centre of its eighth of the
+    // cell -- two columns across, four rows down -- so the pattern stays
+    // legible at scale 1 and grows with the cell rather than drifting off it.
+    let s = scale.max(1);
+    for (bit, col, row) in DOTS {
+        if bits & bit == 0 {
+            continue;
+        }
+        let x = ox + (w * (2 * col + 1)) / 4 - s / 2;
+        let y = oy + (h * (2 * row + 1)) / 8 - s / 2;
+        img.fill_rect(x, y, s, s, fg);
     }
 }
 
@@ -558,6 +611,10 @@ fn shape_of(ch: char) -> Shape {
         '›' => Shape::Chevrons { dir: Dir::Right, count: 1 },
         '‹' => Shape::Chevrons { dir: Dir::Left, count: 1 },
         '—' | '–' => Shape::Lines { arms: Arms::h(Light), rounded: false },
+        // ---- braille, the whole block ----
+        c @ '\u{2800}'..='\u{28ff}' => {
+            Shape::Braille(u8::try_from((c as u32) & 0xff).unwrap_or(0))
+        }
         // ---- the letters ----
         c if (' '..='~').contains(&c) => {
             let i = (c as usize) - 0x20;
@@ -717,6 +774,45 @@ mod tests {
                           ▸▶◂◀▾▼▴▲→←↑↓»«›‹—–";
         for c in vocabulary.chars() {
             assert!(can_draw(c), "{c:?} (U+{:04X}) renders as a hollow box", c as u32);
+        }
+
+        // And the agent's own table, walked rather than transcribed. The string
+        // above is a list somebody has to remember to extend; this is the thing
+        // the interface actually draws with, so a glyph added there cannot
+        // reach a picture as a hollow box without failing here first. The
+        // spinner is why: it was added to the interface, it was not in the
+        // string, and the first rendered frame had a rectangle where the state
+        // was.
+        let g = artm_agent::theme::Glyphs::new(true);
+        let b = g.box_parts();
+        let (m1, m2, m3) = g.vendor_marks();
+        let mut from_the_table: String = [
+            g.rail(),
+            g.rule(),
+            g.mark(),
+            g.prompt(),
+            g.select(),
+            g.divider(),
+            g.separator(),
+            g.ellipsis(),
+            m1,
+            m2,
+            m3,
+            b.top_left,
+            b.top_right,
+            b.bottom_left,
+            b.bottom_right,
+            b.horizontal,
+            b.vertical,
+        ]
+        .concat();
+        from_the_table.push_str(&g.spinner().concat());
+        for c in from_the_table.chars() {
+            assert!(
+                can_draw(c),
+                "{c:?} (U+{:04X}) is in artm_agent::theme and renders as a hollow box",
+                c as u32
+            );
         }
     }
 

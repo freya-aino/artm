@@ -40,12 +40,20 @@ use crate::compositor::Screen;
 
 /// A run of text drawn in one style.
 ///
-/// The colour is an **SGR index**, not an RGB triple, and that is a decision
-/// rather than a limitation: an index means the user's own terminal theme picks
-/// the hue, so artm never fights a theme it cannot see. `None` is the
-/// terminal's own foreground rather than a neutral grey, which is not an
-/// omission — a grey that looks right on one background is invisible on the
-/// other.
+/// The colour is an [`artm_grid::Color`], so it may be an **SGR index** or an
+/// **RGB triple**, and the choice between them is a choice rather than a
+/// ceiling. An index means the user's own terminal theme picks the hue, which
+/// is what a *status* wants: a closed set of states mapped onto the eight slots
+/// a reader has already learned. An RGB triple is what artm's own *brand*
+/// wants, because a brand is one hue and borrowing the terminal's cyan for it
+/// makes artm look like whatever the terminal thinks cyan is. The hue has to be
+/// readable against the background it lands on, which `artm_term::Appearance`
+/// can probe rather than guess, and `artm_term::ansi` degrades RGB to the
+/// 256-colour cube on a terminal with no truecolour.
+///
+/// [`Color::DEFAULT`] is the terminal's own foreground rather than a neutral
+/// grey, which is not an omission — a grey that looks right on one background
+/// is invisible on the other.
 ///
 /// The text is **not** sanitised here. It is sanitised where it becomes cells,
 /// so that there is one boundary rather than one per constructor, and so a span
@@ -53,7 +61,7 @@ use crate::compositor::Screen;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Span {
     pub text: String,
-    pub fg: Option<u8>,
+    pub fg: Color,
     /// Weight and emphasis. Kept separate from the colour because the project's
     /// rule is that a distinction a reader must not miss is carried by
     /// something other than a hue, and this is the other thing.
@@ -63,27 +71,45 @@ pub struct Span {
 impl Span {
     /// A span in the terminal's own foreground.
     pub fn plain(text: impl Into<String>) -> Self {
-        Self { text: text.into(), fg: None, attrs: Attrs::empty() }
+        Self { text: text.into(), fg: Color::DEFAULT, attrs: Attrs::empty() }
     }
 
     /// A span in one SGR colour index.
     pub fn fg(text: impl Into<String>, fg: u8) -> Self {
-        Self { text: text.into(), fg: Some(fg), attrs: Attrs::empty() }
+        Self { text: text.into(), fg: Color::indexed(fg), attrs: Attrs::empty() }
+    }
+
+    /// A span in any colour, index or triple.
+    ///
+    /// The constructor artm's own palette goes through, because a palette that
+    /// picks its accent from the terminal's reported background has an RGB
+    /// value to hand and no index to reduce it to.
+    pub fn colour(text: impl Into<String>, fg: Color) -> Self {
+        Self { text: text.into(), fg, attrs: Attrs::empty() }
     }
 
     /// A span in a colour that may be the terminal's own.
     pub fn maybe(text: impl Into<String>, fg: Option<u8>) -> Self {
-        Self { text: text.into(), fg, attrs: Attrs::empty() }
+        Self {
+            text: text.into(),
+            fg: fg.map_or(Color::DEFAULT, Color::indexed),
+            attrs: Attrs::empty(),
+        }
     }
 
     /// Pushed back: for text that is present but not what anybody is reading.
+    ///
+    /// **Reserved for genuinely disposable text.** `DIM` is one attribute and
+    /// it was for a while carrying three jobs — quiet, chrome and command
+    /// output — which left none of them distinguishable from the others. Chrome
+    /// takes a muted *colour* instead; see `artm_agent::theme`.
     pub fn dim(text: impl Into<String>) -> Self {
-        Self { text: text.into(), fg: None, attrs: Attrs::DIM }
+        Self { text: text.into(), fg: Color::DEFAULT, attrs: Attrs::DIM }
     }
 
     /// Brought forward.
     pub fn bold(text: impl Into<String>) -> Self {
-        Self { text: text.into(), fg: None, attrs: Attrs::BOLD }
+        Self { text: text.into(), fg: Color::DEFAULT, attrs: Attrs::BOLD }
     }
 
     /// This span, with attributes added.
@@ -107,11 +133,7 @@ impl Span {
     /// The cell style this span paints with.
     #[must_use]
     pub fn cell(&self) -> Cell {
-        Cell {
-            fg: self.fg.map_or(Color::DEFAULT, Color::indexed),
-            attrs: self.attrs,
-            ..Cell::BLANK
-        }
+        Cell { fg: self.fg, attrs: self.attrs, ..Cell::BLANK }
     }
 }
 

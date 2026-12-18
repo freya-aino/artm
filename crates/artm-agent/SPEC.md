@@ -93,11 +93,156 @@ byte at a time. The multiplexer's view of a pane is where live bytes are, and a
   - every assertion in this crate about what a transcript *says* is made
     against text with no colour in it, so the styling cannot start carrying
     meaning without a test noticing;
-  - the palette avoids the bright range entirely and never uses grey 8 — bright
-    yellow is unreadable on white and grey 8 vanishes on both, so quiet text
-    uses the `DIM` *attribute* against the terminal's own foreground;
   - every glyph has an ASCII stand-in (`theme::Glyphs`), walked by a test,
     because the ASCII path is the one that rots silently.
+
+  Two rules that used to stand here are **retired**, because a review of the
+  interface against its peers found they were being applied far more strictly
+  than the principle above states, and the stricter reading is what left the
+  interface colourless. The review and what it changed are in
+  [the visual identity](#the-visual-identity), which is now the normative section
+  for how this interface looks.
+
+## The visual identity
+
+**Status: the review is done and the work it called for has landed.** This
+section records a review of the interface against the agent CLIs it names as its
+peers — Claude Code, Codex, Junie — and the gap it found between what artm's own
+rules require and what the code actually draws. The findings are normative: they
+are what this interface is *meant* to look like, and each item below is checked
+off against the code that implements it. Where this section and an older bullet
+elsewhere in this document disagree, this section wins and the older text is
+retracted.
+
+### What the review found
+
+Written in the tense it was written in: this is the state of the interface
+*before* the corrections below, kept because the reasoning is the part worth
+keeping and an argument rewritten into the past loses the thing it was arguing
+against. The peers that read as designed shared a pattern artm did not follow:
+
+- **They use truecolour, not the 8 SGR indices.** Claude Code ships named
+  themes built from full hex palettes; Codex renders in truecolour with no
+  16-colour constraint. artm's own renderer already supports `Color::rgb` and
+  already degrades it to the 256-colour cube when a terminal has no truecolour
+  (`artm_term::ansi`), so the 8-colour ceiling in `theme.rs` is a decision, not
+  a limitation.
+- **Each spends one brand accent.** Claude Code fixes a single orange
+  (`#d77757`) over its themes; artm spread its one accent across the wordmark,
+  pane headings, the divider, menu names, the prompt, the "scrolled back" token
+  and the status note — a hue used for everything identifies nothing. The menu's
+  fourteen command names were the largest single thing wearing it, and are now
+  the terminal's own foreground with the typed prefix bold inside each name,
+  which was always the distinction that mattered there.
+- **Their working state moves.** Claude Code's activity line shimmers; Codex
+  shows a spinner and an explicit action-required message. artm's state row is
+  a static glyph, a word and an elapsed time, and it sits still while the one
+  thing the product exists to surface — "waiting on you" — needs to draw the
+  eye.
+- **Their footer is dense and current.** Codex shows run state, a thread title,
+  the git branch, a `+12 -3` diffstat, context remaining and tokens — always
+  visible. artm's status row shows model, sandbox, branch and cost as uniformly
+  dim tokens, with the only coloured things being bad news.
+
+Against that, artm's interface applies its own colour rule far more strictly
+than the rule is written. The rule is that colour must *agree* with a glyph and
+never *carry* a distinction. The code reads it as "colour is only ever a hint on
+one glyph", and the result is:
+
+- **Colour lives in ~2 columns of the transcript.** `Palette::entry_colour`
+  colours only the marker glyph at column 0; the text span beside it is plain.
+  A whole entry — what the person typed, what the agent answered — is the
+  terminal's default foreground with one coloured speck in front of it.
+- **Command output is the dominant thing on screen and it is fully dim** —
+  both the rail and the body — so the resting face of the interface is a grey
+  wall.
+- **The `DIM` attribute is overloaded as the only quiet channel.** It is used
+  for the pane divider on every row, every status token, menu summaries,
+  placeholders and filler, so "quiet", "chrome" and "output" are the same
+  attribute and none of them can be told apart at a glance.
+- **The chrome has no edges.** The header is three spans on one row, the rule
+  is used only between transcript and menu, and the status row is dot-separated
+  tokens at column 0 — the four regions of the screen bleed together.
+
+### The corrections, and where each one lives
+
+None of these weakens the colour-never-carries rule, which stays in force above
+and is still enforced by the tests that assert on `StyledLine::text`. Every one
+of them had to leave the whole interface legible with the colour stripped, and
+the test that walks every glyph's ASCII stand-in grew to cover what they added.
+
+- [x] **Spend a truecolour brand accent.** One hue — a teal, where the accent
+  already was in spirit — on the wordmark, the composer prompt, the session
+  block, the branch the agent is writing to and the command the composer is
+  being typed, with a dark value and a light one picked from the terminal's
+  reported background. **Nowhere else**: the menu's fourteen command names, the
+  pane's headings and artm's own status note each gave it up, because a hue
+  spent on everything identifies nothing. `theme::Palette::new` takes an
+  `artm_term::Appearance` and `TermCaps::truecolor`; the agent's loop feeds it
+  an `AppearanceProbe`, which is the same probe the multiplexer reads and
+  therefore the second caller rather than a second implementation. The probe
+  also carries `DEC 2031`'s unasked reports, so a terminal that goes light at
+  six in the evening is answered rather than argued with. A terminal that
+  reports nothing, or cannot draw a triple, keeps SGR index 6 — the fallback
+  is the whole of what the retired "no bright range, no grey" rules were ever
+  about: the constraint was never the index set, it was readability against a
+  background artm could not see, and
+  `the_brand_accent_is_readable_on_the_background_it_was_chosen_for` checks it
+  at WCAG 4.5:1 rather than by eye.
+  **Every state keeps its index**, because a state maps onto a closed set the
+  reader has already learned from the rest of their terminal, and the right hue
+  for *green means done* is the one their theme picked.
+- [x] **Make the working state move.** `Glyphs::spinner` is driven from the
+  loop's existing 100 ms tick by `Ui::tick`, which marks the screen dirty *only*
+  while a turn is in flight — so `a_frame_that_changed_nothing_writes_nothing`
+  still holds for an interface waiting on a person, which a clock ticking ten
+  times a second is the obvious way to break. The states that are not in motion
+  keep their static glyph, which is the point: motion means the one thing. The
+  same tick now drives the elapsed time beside it, which nothing outside the
+  screenshot scenes had ever set.
+- [x] **Colour the whole entry, not only its marker.** `Palette::entry_text`
+  beside `entry_colour`: the two agree on every kind that has a hue, and differ
+  on the two whose body must stay the terminal's own foreground — the model's
+  prose, which is the bulk of a transcript and the thing the rest stands out
+  against, and a note, which is artm's own aside and is therefore dim. Output
+  stays dim behind its rail, so the contrast between a command and its output is
+  what reads the output as attached.
+- [x] **Tint the quiet chrome instead of dimming it.** `Palette::chrome` is the
+  muted member of the accent's family and `Palette::chrome_span` is the one
+  place it is combined with `Palette::chrome_attrs`, which carries the `DIM` it
+  falls back to where there is no triple to spend. The pane divider, the pane's
+  section headings, the output rail, the rules, the status separators and the
+  status row's quiet figures all go through it, and `Span::dim` is now
+  documented as reserved for text that is genuinely disposable. The headings
+  kept their weight, which is what separates them from the rows beneath and the
+  thing that survives a terminal with no colour at all.
+- [x] **Give the footer codex's density.** The status row gained the workspace
+  diffstat — summed by `Pane::diffstat` from the sample the pane already holds,
+  so the footer and the file list cannot disagree about the same tree — and
+  context *remaining*, from a new `Update::Context` carrying the last turn's
+  prompt size and the model's window. Remaining rather than spent, because the
+  question a footer is asked is how much room is left. The branch takes the
+  accent, the quiet figures take the chrome tint, and the additions and
+  deletions take green and red over text that already says `+24` and `-6`.
+  artm's own note is dim: it is an aside, and it used to be the loudest thing on
+  a row it is not the subject of.
+- [x] **Open with a bordered session block.** `Ui::session_block` draws a
+  `╭─` panel with the task, the model, the sandbox and the branch, in the
+  accent. It is **one-time by being part of the transcript** rather than a
+  region of the chrome: `Chat::lines` places it immediately above the first
+  entry and below the fold, so the first screenful of conversation pushes it off
+  the top and `PageUp` reads back to it, exactly as for the first thing anybody
+  said. The fold's gap shrinks by its height so `^L` still moves the view by
+  exactly one screen. It is the **first** thing the interface gives up on a
+  narrow terminal — before the pane, before any chrome — because it is the one
+  part whose whole content is also on the status row.
+
+The same retraction applied wherever the 8-colour constraint was stated as a
+decision rather than a fallback, and those three places have been edited: the
+multiplexer sidebar's colour table in [`artm`'s SPEC](../artm/SPEC.md),
+`artm_term::Span`'s doc comment, and `artm-agent`'s own `theme.rs` module docs.
+Each now reads as "a state takes an index, the brand takes a triple, and an
+index is what the brand falls back to".
 
 ## The interface
 

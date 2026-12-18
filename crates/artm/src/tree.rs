@@ -2110,7 +2110,7 @@ pub(crate) mod tests {
             .styled(&v, 44, 20)
             .iter()
             .flat_map(|l| l.spans().to_vec())
-            .filter(|s| s.fg.is_some())
+            .filter(|s| !s.fg.is_default())
             .map(|s| s.text)
             .collect();
         assert!(!coloured.is_empty(), "something is coloured");
@@ -2146,7 +2146,7 @@ pub(crate) mod tests {
             .find(|l| l.text().contains("zsh"))
             .expect("the shell's row");
         assert!(
-            row.spans().iter().all(|s| s.fg.is_none()),
+            row.spans().iter().all(|s| s.fg.is_default()),
             "a shell has no status to reinforce: {row:?}"
         );
     }

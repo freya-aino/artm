@@ -1124,6 +1124,22 @@ async fn chat<B: artm_term::RenderBackend>(
         ui.push(Entry::Note { text: note });
     }
     let mut decoder = artm_term::InputDecoder::new();
+    // Which kind of terminal this is, which is what the brand accent is picked
+    // against. The queries went out with `backend.enter()`; the replies arrive
+    // here with everything else the terminal sends, and `DEC 2031` keeps
+    // sending them when the user changes their theme. The multiplexer reads the
+    // same probe for the same reason -- see `artm::keys` -- and this is the
+    // second caller rather than a second implementation.
+    let mut appearance = artm_term::AppearanceProbe::new();
+    // When the turn in flight started, for the elapsed time beside the state.
+    // `None` between turns, which is what makes the clock disappear rather than
+    // freeze at whatever the last turn took.
+    //
+    // Here rather than in `Ui` because a clock is a thing that is *read*, and
+    // the interface is a thing that is *told*: the rule the rest of this file
+    // follows -- see `Update` -- is that nothing on the drawing path reads a
+    // clock or a repository, so the loop that already has a tick owns this.
+    let mut turn_started: Option<std::time::Instant> = None;
     let mut agent: Option<Agent> = None;
     let mut ever_started = false;
 
@@ -1242,6 +1258,17 @@ async fn chat<B: artm_term::RenderBackend>(
                 let ended = matches!(update, Update::Ended);
                 if let Update::State(state) = &update {
                     last = *state;
+                    // A turn in flight is the one thing with a clock on it. It
+                    // starts when the state becomes one that is working and
+                    // stops when it becomes one that is not -- so a run that
+                    // comes back to the user keeps no stale duration beside a
+                    // question it is waiting on the answer to.
+                    turn_started = match state {
+                        TaskState::Working | TaskState::Starting => {
+                            Some(turn_started.unwrap_or_else(std::time::Instant::now))
+                        }
+                        _ => None,
+                    };
                 }
                 // A command that has just finished is the moment the worktree
                 // is most likely to have changed, and the moment a person is
@@ -1261,6 +1288,12 @@ async fn chat<B: artm_term::RenderBackend>(
                 ui.apply(update);
             }
             _ = ticker.tick() => {
+                // The spinner's clock. It only marks the screen dirty while
+                // there is something in motion, so an idle interface still
+                // composes an identical frame and still writes nothing --
+                // `Ui::tick` is where that is argued.
+                ui.tick();
+                ui.set_elapsed(turn_started.map(|at| at.elapsed()));
                 if readable(tty)? {
                     let n = read(tty, &mut buf)?;
                     if n == 0 {
@@ -1465,6 +1498,16 @@ async fn chat<B: artm_term::RenderBackend>(
                                     let said = copy(backend, clipboard.as_mut(), &text)?;
                                     ui.note(said);
                                 }
+                            }
+                            // The terminal answering what kind of terminal it
+                            // is, asked for in the enter sequences and pushed
+                            // again whenever the user changes their theme. It
+                            // never reaches the interface as an event; it
+                            // changes the palette the interface draws with.
+                            ref event @ (artm_term::InputEvent::Appearance(_)
+                            | artm_term::InputEvent::Background(_)) => {
+                                appearance.observe(event);
+                                ui.set_appearance(appearance.appearance());
                             }
                             // A focus change, or bytes nothing recognised: a
                             // chat has nothing to do with either, and

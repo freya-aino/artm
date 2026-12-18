@@ -27,5 +27,6 @@ artm-term.workspace = true
 artm-agent.workspace = true
 artm-provider.workspace = true
 artm-shell.workspace = true
+artm-worktree.workspace = true
 serde_json.workspace = true
 clap.workspace = true

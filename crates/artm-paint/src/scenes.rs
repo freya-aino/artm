@@ -21,6 +21,8 @@ use artm_grid::Cell;
 use artm_term::compositor::Screen;
 use artm_term::{NullBackend, TermCaps};
 
+use crate::theme::Theme;
+
 /// What a caller may ask to be drawn.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Scene {
@@ -81,19 +83,49 @@ impl Scene {
         })
     }
 
-    /// Compose this scene at a size.
-    pub(crate) fn compose(self, size: Size) -> Result<Screen, String> {
+    /// Compose this scene at a size, for a terminal of a kind.
+    ///
+    /// `theme` reaches the *composition* and not only the rasteriser, because
+    /// the agent's interface picks its brand accent from the terminal's
+    /// reported background: a screen composed without being told would be the
+    /// no-answer fallback, rendered in the hues of a theme it never saw. See
+    /// [`Theme::appearance`].
+    pub(crate) fn compose(self, size: Size, theme: Theme) -> Result<Screen, String> {
         match self {
             Self::Specimen => Ok(specimen(size)),
-            Self::AgentWorking => agent(size, Fixture::Working),
-            Self::AgentAsking => agent(size, Fixture::Asking),
-            Self::AgentFailed => agent(size, Fixture::Failed),
-            Self::AgentEmpty => agent(size, Fixture::Empty),
-            Self::AgentSetup => agent(size, Fixture::Setup),
-            Self::AgentKey => agent(size, Fixture::Key),
-            Self::AgentResumed => agent(size, Fixture::Resumed),
+            Self::AgentWorking => agent(size, Fixture::Working, theme),
+            Self::AgentAsking => agent(size, Fixture::Asking, theme),
+            Self::AgentFailed => agent(size, Fixture::Failed, theme),
+            Self::AgentEmpty => agent(size, Fixture::Empty, theme),
+            Self::AgentSetup => agent(size, Fixture::Setup, theme),
+            Self::AgentKey => agent(size, Fixture::Key, theme),
+            Self::AgentResumed => agent(size, Fixture::Resumed, theme),
         }
     }
+}
+
+/// A worktree the agent has been writing in, for the pane's file list and the
+/// footer's diffstat -- which are the same sample, so a picture cannot show
+/// them disagreeing.
+fn sampled_changes() -> artm_agent::driver::Update {
+    use artm_worktree::worktree::{FileChange, FileKind};
+    artm_agent::driver::Update::Changes(vec![
+        FileChange {
+            path: "crates/artm-term/src/compositor.rs".to_owned(),
+            kind: FileKind::Modified,
+            lines: Some((18, 4)),
+        },
+        FileChange {
+            path: "crates/artm-term/src/line.rs".to_owned(),
+            kind: FileKind::Modified,
+            lines: Some((6, 2)),
+        },
+        FileChange {
+            path: "notes/diff-termination.md".to_owned(),
+            kind: FileKind::Untracked,
+            lines: None,
+        },
+    ])
 }
 
 /// Which transcript to put in the chat.
@@ -109,7 +141,7 @@ enum Fixture {
 }
 
 /// Drive the real [`Ui`] and take what it composed.
-fn agent(size: Size, fixture: Fixture) -> Result<Screen, String> {
+fn agent(size: Size, fixture: Fixture, theme: Theme) -> Result<Screen, String> {
     let caps = TermCaps { unicode: true, truecolor: true, ..TermCaps::minimal() };
     // A fully configured agent for every scene but the setup one, which is
     // about what the interface does when it is *not* configured.
@@ -130,6 +162,10 @@ fn agent(size: Size, fixture: Fixture) -> Result<Screen, String> {
         }
     };
     let mut ui = Ui::with_facts(size, caps, facts);
+    // What the terminal would have answered. Without it the interface draws in
+    // the palette it keeps for a terminal that said nothing, which is not the
+    // palette any of these pictures is meant to be of.
+    ui.set_appearance(theme.appearance());
     let mut backend = NullBackend::new(size);
     ui.set_task("the artm-term suite is failing on main, find out why");
 
@@ -200,6 +236,11 @@ fn agent(size: Size, fixture: Fixture) -> Result<Screen, String> {
             }
             ui.apply(artm_agent::driver::Update::State(TaskState::Working));
             ui.apply(artm_agent::driver::Update::Spent(24_100_000));
+            ui.apply(sampled_changes());
+            ui.apply(artm_agent::driver::Update::Context {
+                used: 184_000,
+                window: 1_000_000,
+            });
             ui.set_elapsed(Some(std::time::Duration::from_secs(134)));
         }
         Fixture::Asking => {
@@ -213,6 +254,11 @@ fn agent(size: Size, fixture: Fixture) -> Result<Screen, String> {
             });
             ui.apply(artm_agent::driver::Update::State(TaskState::AwaitingInput));
             ui.apply(artm_agent::driver::Update::Spent(41_900_000));
+            ui.apply(sampled_changes());
+            ui.apply(artm_agent::driver::Update::Context {
+                used: 311_000,
+                window: 1_000_000,
+            });
             ui.set_elapsed(Some(std::time::Duration::from_secs(41)));
         }
         Fixture::Failed => {
@@ -324,7 +370,7 @@ mod tests {
             for cols in [60u16, 80, 120, 200] {
                 let size = Size::new(cols, 36);
                 scene
-                    .compose(size)
+                    .compose(size, Theme::Dark)
                     .unwrap_or_else(|e| panic!("{} at {cols} columns: {e}", scene.name()));
             }
         }
@@ -343,7 +389,7 @@ mod tests {
     #[test]
     fn a_composed_scene_is_the_size_it_was_asked_for() {
         let size = Size::new(100, 30);
-        let screen = Scene::AgentAsking.compose(size).expect("composed");
+        let screen = Scene::AgentAsking.compose(size, Theme::Dark).expect("composed");
         assert_eq!(screen.size(), size);
     }
 }

@@ -335,8 +335,10 @@ spent saying nothing.
   **The colours are drawn, and the two columns are why the appearance
   capability exists.** `crate::status::RowStatus::colour` takes an
   `artm_term::Appearance` and answers the table above; the sidebar reaches the
-  screen as `crate::paint::StyledLine`s — sequences of spans, each with at most
-  one SGR index — and `crate::paint` writes cells through `Compositor::patch`
+  screen as `crate::paint::StyledLine`s — sequences of spans, each carrying one
+  `artm_grid::Color`, which the sidebar fills with an SGR index and the agent's
+  own accent fills with a triple — and `crate::paint` writes cells through
+  `Compositor::patch`
   rather than feeding a per-pane terminal emulator. That is what made the two
   possible at once: a row's *text* still carries a label a model chose, so it is
   still sanitized on the way to a cell, but artm's own styling is a field beside
@@ -345,8 +347,15 @@ spent saying nothing.
   table was normative and undrawn.
 
   These are SGR indices, so the terminal's theme supplies the hues and artm
-  supplies only which slot each state takes. Most slots survive either
-  background. Two do not:
+  supplies only which slot each state takes. That is a fallback, not a ceiling:
+  the same review that opened artm-agent's
+  [visual identity](../artm-agent/SPEC.md#the-visual-identity) work retires the
+  8-colour constraint for *artm's own accent* — which is chosen and probed
+  against the terminal's background, so an RGB hue is safe where a state's
+  index is not. The state colours below stay indices for now, because they map
+  to a closed set and the terminal's theme is the right hue for a *status*;
+  the brand accent is the thing that is allowed to be a fixed hue. Most slots
+  survive either background. Two do not:
 
   - **Bright yellow (11) on a white background is unreadable**, and it is also
     the one colour that has to be seen from across a room, so it cannot simply

@@ -70,6 +70,15 @@ const ROWS_FOR_RULES: u16 = 12;
 /// How many rows the transcript keeps for itself when the command menu is up.
 const MIN_TRANSCRIPT_ROWS: usize = 2;
 
+/// The narrowest transcript that gets an opening session block.
+///
+/// Below this the border has taken four of the columns the facts needed and the
+/// values wrap inside a box that is mostly box. The block is the **first** thing
+/// this interface gives up, before the pane and before any chrome, because it is
+/// the one part whose whole content is also on the status row — see
+/// [`Ui::session_block`].
+const COLS_FOR_SESSION_BLOCK: u16 = 48;
+
 /// The editing keys `/help` prints, in the order it prints them.
 ///
 /// A table rather than prose, for the same reason the command summaries are one
@@ -247,13 +256,28 @@ pub struct Ui {
     task: String,
     /// How long the current turn has been running.
     elapsed: Option<std::time::Duration>,
+    /// How many 100 ms ticks this interface has seen, for the spinner.
+    ///
+    /// A counter rather than a stored frame, so the animation is a pure
+    /// function of it and the drawing path has nothing to keep in step. It is
+    /// only advanced while there is something to animate — see [`Self::tick`] —
+    /// so an idle interface still composes an identical frame and still writes
+    /// nothing.
+    tick: u64,
     /// How many lines up from the bottom the transcript is scrolled.
     scroll: usize,
+    /// What the last turn's prompt took, and the model's window, for the
+    /// footer's context token. `None` until a turn reports usage — a figure
+    /// artm would have to invent is a figure it does not draw.
+    context: Option<(u64, u32)>,
     /// artm's last word to the user, on the status row.
     note: String,
     /// What this agent is made of, and what it is missing.
     facts: Facts,
     palette: Palette,
+    /// Whether this terminal can draw a triple at all, kept so the palette can
+    /// be re-picked when the terminal says — or changes — which kind it is.
+    truecolor: bool,
     glyphs: Glyphs,
     /// Whether the vendor list is showing instead of the transcript.
     setup: bool,
@@ -328,10 +352,19 @@ impl Ui {
             spent: None,
             task: String::new(),
             elapsed: None,
+            tick: 0,
             scroll: 0,
+            context: None,
             note: String::new(),
             facts,
+            // The honest palette for a terminal that has not answered yet. The
+            // queries go out with the enter sequences and the replies arrive
+            // with everything else the keyboard sends, so the first frame or
+            // two are drawn in the terminal's own cyan and then the brand hue
+            // lands. Picking a hue before the answer and correcting it after
+            // would be the same two frames with a guess in the first one.
             palette: Palette::default(),
+            truecolor: caps.truecolor,
             glyphs: Glyphs::new(caps.unicode),
             setup,
             catalogue,
@@ -400,6 +433,60 @@ impl Ui {
     /// What this agent was asked to do, for the header.
     pub fn set_task(&mut self, task: impl Into<String>) {
         self.task = task.into();
+        self.dirty = true;
+    }
+
+    /// Which kind of terminal this is, as it has now reported itself.
+    ///
+    /// Drives [`Palette::new`], which is the whole of what the answer is for:
+    /// the brand accent is picked against the background it will land on. Also
+    /// the path a *theme change* arrives by — `DEC 2031` pushes an unasked
+    /// report when a user switches their terminal to light at six in the
+    /// evening, and an interface that only asked once would spend the rest of
+    /// the evening unreadable.
+    pub fn set_appearance(&mut self, appearance: artm_term::Appearance) {
+        let palette = Palette::new(appearance, self.truecolor);
+        if palette != self.palette {
+            self.palette = palette;
+            self.dirty = true;
+        }
+    }
+
+    /// The colours this interface is drawing in, for a test.
+    #[must_use]
+    pub const fn palette(&self) -> Palette {
+        self.palette
+    }
+
+    /// One frame of the clock, from the loop's existing 100 ms tick.
+    ///
+    /// **Only marks the screen dirty when something on it moves**, which is the
+    /// property that keeps `a_frame_that_changed_nothing_writes_nothing` true:
+    /// an interface waiting on a person is a frame identical to the last one,
+    /// and ten diffs a second over a frame that did not change is what a
+    /// compositor exists to make free. A turn in flight is the one state with an
+    /// animation in it, so it is the one state that redraws on a tick.
+    pub fn tick(&mut self) {
+        self.tick = self.tick.wrapping_add(1);
+        if matches!(self.state, TaskState::Working | TaskState::Starting) {
+            self.dirty = true;
+        }
+    }
+
+    /// Which frame of the spinner is showing, for a test.
+    #[must_use]
+    pub const fn frame(&self) -> u64 {
+        self.tick
+    }
+
+    /// What the last turn put in front of the model, and the window it had.
+    ///
+    /// `None` until a turn has reported usage. Shown as context *remaining*
+    /// rather than tokens spent, because the question a person asks a footer is
+    /// how much room is left before a conversation has to be cut, not how many
+    /// tokens went past.
+    pub fn set_context(&mut self, used: u64, window: u32) {
+        self.context = Some((used, window));
         self.dirty = true;
     }
 
@@ -510,6 +597,7 @@ impl Ui {
             Update::Entry(entry) => self.push(entry),
             Update::State(state) => self.state = state,
             Update::Spent(n) => self.spent = Some(n),
+            Update::Context { used, window } => self.set_context(used, window),
             Update::Failed(reason) => {
                 self.push(Entry::Note { text: format!("artm stopped: {reason}") });
             }
@@ -1319,7 +1407,7 @@ impl Ui {
         if header {
             rows.push(self.header_line());
             if rules {
-                rows.push(rule(width, self.glyphs));
+                rows.push(rule(width, self.glyphs, self.palette));
             }
         }
 
@@ -1348,10 +1436,18 @@ impl Ui {
         let body = if self.setup {
             self.setup_lines(body_width)
         } else {
+            // The opening block goes in the *transcript* rather than into the
+            // chrome, which is what makes it one-time without anything having
+            // to remember that it has been shown: the transcript is
+            // bottom-anchored, so the block is pushed off the top by the first
+            // screenful of conversation and `PageUp` reads back to it, exactly
+            // as it does for the first thing anybody said.
             // `room` is the gap `^L` leaves: a screenful, so the entries above
             // the fold are pushed exactly off the top of a bottom-anchored
-            // view and `PageUp` reads back into them. See `Chat::clear_view`.
-            self.chat.lines(body_width, self.palette, self.glyphs, room)
+            // view and `PageUp` reads back into them. See `Chat::clear_view`,
+            // which also places the opening block relative to that fold.
+            let opening = self.session_block(body_width);
+            self.chat.lines(body_width, self.palette, self.glyphs, room, &opening)
         };
 
         // The transcript region, assembled before anything is pushed, because
@@ -1414,7 +1510,7 @@ impl Ui {
         }
 
         if rules {
-            rows.push(rule(width, self.glyphs));
+            rows.push(rule(width, self.glyphs, self.palette));
         }
         for line in menu {
             rows.push(line);
@@ -1428,14 +1524,156 @@ impl Ui {
         rows
     }
 
+    /// The opening block: a bordered panel saying what this session is.
+    ///
+    /// **A session should read as a page, not as a header row.** Three spans on
+    /// one row have no edges, and a screen whose four regions have no edges
+    /// between them bleeds together — which is the last of the four things the
+    /// review in `SPEC.md` found. A box is the one gesture that says *this is
+    /// the top of something* without spending a word on it, and the peers that
+    /// read as designed all open with one.
+    ///
+    /// It is drawn in the accent, because this is artm introducing itself and
+    /// the accent is artm's own hue; it is drawn **once**, by being the first
+    /// thing in the transcript rather than a region of the chrome, so it
+    /// scrolls away with everything else that was said at the start. See
+    /// [`Self::rows`].
+    ///
+    /// Four facts, one per row, and none of them repeated from the status row's
+    /// job of saying what is true *now*: this is what the session was started
+    /// as. A terminal with no room for the block gets no block — it is the
+    /// first thing to go, before any chrome, because it is the one part of the
+    /// interface whose whole content is also somewhere else.
+    fn session_block(&self, width: u16) -> Vec<StyledLine> {
+        if width < COLS_FOR_SESSION_BLOCK {
+            return Vec::new();
+        }
+        // One column short of the transcript, so the block's right edge does
+        // not sit flush against the pane's divider -- two vertical rules in
+        // adjacent columns read as one thick rule, which is a shape neither of
+        // them means.
+        let inner = usize::from(width).saturating_sub(5);
+        let b = self.glyphs.box_parts();
+        let p = self.palette;
+
+        let mut facts: Vec<(&str, String)> = Vec::new();
+        if !self.task.is_empty() {
+            facts.push(("task", self.task.clone()));
+        }
+        facts.push(("model", self.facts.model.id().to_owned()));
+        facts.push((
+            "sandbox",
+            match &self.facts.sandbox.degraded {
+                Some(why) => format!("{} - {why}", self.facts.sandbox.name),
+                None => self.facts.sandbox.name.clone(),
+            },
+        ));
+        if !self.facts.workspace.branch.is_empty() {
+            facts.push((
+                "branch",
+                format!(
+                    "{}{}",
+                    self.facts.workspace.branch,
+                    if self.facts.workspace.is_worktree { "  (worktree)" } else { "" }
+                ),
+            ));
+        }
+
+        // The widest label plus a gap, so the values line up in a column. Over
+        // four labels this is cheap to measure and the alternative -- a fixed
+        // width -- would be a constant to keep in step with the labels above.
+        let label_col = facts.iter().map(|(l, _)| l.len()).max().unwrap_or(0) + 2;
+
+        let mut out = Vec::new();
+        let edge = |left: &str, right: &str| {
+            StyledLine::new(vec![Span::colour(
+                format!("{left}{}{right}", b.horizontal.repeat(inner + 2)),
+                p.accent,
+            )])
+        };
+        out.push(edge(b.top_left, b.top_right));
+
+        // The wordmark inside the box, which is where it does the most work:
+        // what this program is, said once, at the top of the page.
+        out.push(self.boxed(
+            StyledLine::new(vec![Span::colour("artm", p.accent).with(Attrs::BOLD)]),
+            inner,
+        ));
+        for (label, value) in &facts {
+            // Two rows a fact, at most. A task is the one value here with no
+            // length anybody controls, and a block that grew with it would take
+            // the transcript's rows to say something the header already says
+            // across the top -- so the fifth row of a paragraph is elided, the
+            // way a command's output is.
+            let room = inner.saturating_sub(label_col);
+            let mut parts = wrap(value, room);
+            if parts.len() > 2 {
+                // The second row carries as much of the remainder as fits, and
+                // `clip` puts the marker on it -- which is why the rest is
+                // rejoined rather than dropped: a value cut at a wrap boundary
+                // and a value cut because it was too long look the same, and
+                // only one of them has told the reader so.
+                let rest = parts[1..].join(" ");
+                parts.truncate(1);
+                parts.push(clip(&rest, room, self.glyphs));
+            }
+            for (i, part) in parts.into_iter().enumerate() {
+                let mut row = StyledLine::default();
+                row.push(if i == 0 {
+                    p.chrome_span(pad(label, label_col))
+                } else {
+                    Span::plain(" ".repeat(label_col))
+                });
+                row.push(Span::plain(part));
+                out.push(self.boxed(row, inner));
+            }
+        }
+        out.push(edge(b.bottom_left, b.bottom_right));
+        // A blank row under it, so the first entry does not sit against the
+        // border. The transcript puts one between entries for the same reason.
+        out.push(StyledLine::default());
+        out
+    }
+
+    /// One row of the session block: a vertical edge, the content, padding, and
+    /// the other edge.
+    ///
+    /// Padded to `inner` rather than left ragged, because a box with a right
+    /// edge only on the rows that happened to be long enough is not a box.
+    fn boxed(&self, content: StyledLine, inner: usize) -> StyledLine {
+        let b = self.glyphs.box_parts();
+        let p = self.palette;
+        let mut row = StyledLine::default();
+        row.push(Span::colour(format!("{} ", b.vertical), p.accent));
+        let mut used = 0usize;
+        for span in content.spans() {
+            // Clipped span by span, so a long value cannot push the right edge
+            // past the width the caller was given -- the invariant
+            // `no_row_is_wider_than_the_terminal_at_any_width` holds this file
+            // to at every width down to 32.
+            let room = inner.saturating_sub(used);
+            if room == 0 {
+                break;
+            }
+            let text = clip(&span.text, room, self.glyphs);
+            used += text.chars().count();
+            let mut copy = span.clone();
+            copy.text = text;
+            row.push(copy);
+        }
+        row.push(Span::plain(" ".repeat(inner.saturating_sub(used))));
+        row.push(Span::colour(format!(" {}", b.vertical), p.accent));
+        row
+    }
+
     /// The header: who this is, what it was asked, and what it is doing.
     fn header_line(&self) -> StyledLine {
         let width = usize::from(self.size.cols);
         let mut line = StyledLine::default();
         // The wordmark. A solid bar rather than a letterform, because it has to
         // read at one column and survive a terminal with no Unicode.
-        line.push(Span::fg(self.glyphs.mark(), self.palette.accent).with(Attrs::BOLD));
-        line.push(Span::fg("artm", self.palette.accent).with(Attrs::BOLD));
+        line.push(Span::colour(self.glyphs.mark(), self.palette.accent).with(Attrs::BOLD));
+        line.push(Span::colour("artm", self.palette.accent).with(Attrs::BOLD));
 
         // The right-hand side is built first, because it is what the task
         // yields to.
@@ -1457,15 +1695,34 @@ impl Ui {
     }
 
     /// The state glyph, its name, and how long it has been that way.
+    ///
+    /// **While a turn is in flight the glyph is a spinner**, driven from the
+    /// same 100 ms tick the rest of the loop already runs on. This is the one
+    /// line the product exists for, and a static glyph beside the word
+    /// `working` is indistinguishable from an interface that has stopped
+    /// updating — the state a user most needs to tell apart from "still
+    /// thinking". The states that are *not* in motion keep their static glyph,
+    /// which is the whole point: motion means the one thing, so the one thing
+    /// is findable without reading.
+    ///
+    /// The word stays beside it. The spinner is reinforcement, exactly as a
+    /// colour is, and a reader on a terminal that drew the frames as boxes
+    /// loses nothing but the animation.
     fn state_text(&self) -> StyledLine {
         let mut line = StyledLine::default();
-        let glyph =
-            if self.glyphs.unicode() { self.state.glyph() } else { self.state.ascii_glyph() };
         let colour = self.palette.state_colour(self.state);
-        line.push(Span::maybe(format!("{glyph} "), colour).with(Attrs::BOLD));
-        line.push(Span::maybe(self.state.as_str(), colour));
+        let spinning = matches!(self.state, TaskState::Working | TaskState::Starting);
+        let glyph = if spinning {
+            self.glyphs.spinner_frame(self.tick).to_owned()
+        } else if self.glyphs.unicode() {
+            self.state.glyph().to_string()
+        } else {
+            self.state.ascii_glyph().to_string()
+        };
+        line.push(Span::colour(format!("{glyph} "), colour).with(Attrs::BOLD));
+        line.push(Span::colour(self.state.as_str(), colour));
         if let Some(elapsed) = self.elapsed {
-            line.push(Span::plain(format!("  {}", duration(elapsed))).with(Attrs::DIM));
+            line.push(self.palette.chrome_span(format!("  {}", duration(elapsed))));
         }
         line
     }
@@ -1540,7 +1797,9 @@ impl Ui {
             let is_selected = first + i == selected;
             let mut line = StyledLine::default();
             if is_selected {
-                line.push(Span::fg(self.glyphs.select(), self.palette.accent).with(Attrs::BOLD));
+                line.push(
+                    Span::colour(self.glyphs.select(), self.palette.accent).with(Attrs::BOLD),
+                );
             } else {
                 line.push(Span::plain("  "));
             }
@@ -1548,14 +1807,18 @@ impl Ui {
             // rest of it. Split on characters because the name is what was
             // compared, and a count of bytes here would put the boundary
             // inside one.
+            //
+            // The name is the terminal's own foreground rather than the accent.
+            // The accent is one hue spent on the brand, and a menu of fourteen
+            // command names in it was the largest single thing wearing artm's
+            // colour — which is how a hue used for everything comes to identify
+            // nothing. What the user typed is still bold inside the name, which
+            // was always the distinction that mattered here.
             let name: Vec<char> = c.name().chars().collect();
             let at = typed.min(name.len());
-            line.push(Span::fg("/", self.palette.accent));
-            line.push(
-                Span::fg(name[..at].iter().collect::<String>(), self.palette.accent)
-                    .with(Attrs::BOLD),
-            );
-            line.push(Span::fg(name[at..].iter().collect::<String>(), self.palette.accent));
+            line.push(self.palette.chrome_span("/"));
+            line.push(Span::bold(name[..at].iter().collect::<String>()));
+            line.push(Span::plain(name[at..].iter().collect::<String>()));
             // The argument is clipped, the padding after it is not. Both are
             // bounded by what the row has left, which the column does not know
             // about: this menu is drawn at every width down to 32, so a row
@@ -1638,7 +1901,7 @@ impl Ui {
         let shown: String = text[start..(start + room).min(text.len())].iter().collect();
 
         let mut line = StyledLine::default();
-        line.push(Span::fg(lead, self.palette.accent).with(Attrs::BOLD));
+        line.push(Span::colour(lead, self.palette.accent).with(Attrs::BOLD));
         if let Some(save) = self.secret {
             // One dot per character, and the count is deliberate: a paste that
             // silently truncated is otherwise invisible, and the length is the
@@ -1646,12 +1909,12 @@ impl Ui {
             let dot = if self.glyphs.unicode() { '\u{2022}' } else { '*' };
             let typed = self.composer.text().chars().count();
             let room = room.saturating_sub(12);
-            line.push(Span::fg(
+            line.push(Span::colour(
                 dot.to_string().repeat(typed.min(room)),
                 self.palette.attention,
             ));
             if typed > room {
-                line.push(Span::fg(format!("+{}", typed - room), self.palette.attention));
+                line.push(Span::colour(format!("+{}", typed - room), self.palette.attention));
             }
             line.push(
                 Span::plain(if save { "  (will be saved)" } else { "  (this session)" })
@@ -1682,68 +1945,119 @@ impl Ui {
             // possible confirmation that artm will answer it rather than
             // sending it to a model.
             let is_command = !matches!(Command::parse(&shown), Parsed::Message(_));
-            let colour = is_command.then_some(self.palette.accent);
-            line.push(Span::maybe(shown, colour));
+            line.push(if is_command {
+                Span::colour(shown, self.palette.accent)
+            } else {
+                Span::plain(shown)
+            });
         }
         line
     }
 
-    /// The status row: what this agent is made of, and the last thing artm had
-    /// to say.
+    /// The status row: what this agent is made of, what it has changed, and the
+    /// last thing artm had to say.
     ///
     /// **The tokens yield from the right**, which is the policy the
     /// multiplexer's sidebar arrived at and the reason it is repeated here: the
     /// leftmost token is the one a user is most likely to need, and a row that
     /// squeezed everything equally would make all of it unreadable at once
     /// rather than some of it readable.
+    ///
+    /// ## Why there are more of them than there were
+    ///
+    /// The row used to be the model, the sandbox, the branch and the cost, all
+    /// of them uniformly dim, with the only coloured things on it being bad
+    /// news. The review in `SPEC.md` measures that against the peers' footers —
+    /// which carry run state, branch, a diffstat, context remaining and tokens,
+    /// always visible — and finds artm's answering fewer questions than it
+    /// already knows the answers to. So the **diffstat** is here, from the
+    /// sample the pane already holds, and so is **context remaining**, when a
+    /// turn has reported usage.
+    ///
+    /// They are *tokens* rather than one dim sentence, which is what the colour
+    /// is for: the branch in the accent, the counts in their own green and red,
+    /// the separators in chrome. None of it carries anything — every token says
+    /// in words what it is — and a reader with no colour at all reads the same
+    /// row.
     fn status_line(&self) -> StyledLine {
         let width = usize::from(self.size.cols);
+        let p = self.palette;
         let mut tokens: Vec<StyledLine> = Vec::new();
 
         // The model, always. A user who cannot see which model is answering
         // cannot audit the bill.
         let mut model = StyledLine::default();
-        model.push(Span::plain(self.facts.short_model()).with(Attrs::DIM));
+        model.push(Span::plain(self.facts.short_model()));
         tokens.push(model);
 
         // The credential, but only when it is missing — a working key is not
         // news, and a row that always said so would spend a token on nothing.
         if !self.facts.can_take_a_turn() {
             let mut cred = StyledLine::default();
-            cred.push(Span::fg("no key", self.palette.attention).with(Attrs::BOLD));
+            cred.push(Span::colour("no key", p.attention).with(Attrs::BOLD));
             tokens.push(cred);
         }
 
         let mut sandbox = StyledLine::default();
         let degraded = self.facts.sandbox.degraded.is_some() || self.facts.sandbox.name == "none";
         sandbox.push(if degraded {
-            Span::fg(self.facts.sandbox.name.clone(), self.palette.attention)
+            Span::colour(self.facts.sandbox.name.clone(), p.attention)
         } else {
-            Span::plain(self.facts.sandbox.name.clone()).with(Attrs::DIM)
+            p.chrome_span(self.facts.sandbox.name.clone())
         });
         tokens.push(sandbox);
 
+        // The branch takes the accent. It is where this agent is *writing*,
+        // which is the fact on this row a person checks before they trust
+        // anything else on it, and artm's own hue is what the review asks be
+        // spent on the thing a reader goes looking for.
         if !self.facts.workspace.branch.is_empty() {
             let mut branch = StyledLine::default();
-            branch.push(Span::plain(self.facts.workspace.branch.clone()).with(Attrs::DIM));
+            branch.push(Span::colour(self.facts.workspace.branch.clone(), p.accent));
             tokens.push(branch);
+        }
+
+        // What this agent has done to the tree, from the pane's own sample, so
+        // the footer and the file list cannot disagree. Additions green and
+        // deletions red *at the text level* — `+12` and `-3` already say which
+        // is which, so the colour agrees and carries nothing.
+        if let Some((added, removed)) = self.pane.diffstat()
+            && (added > 0 || removed > 0)
+        {
+            let mut diff = StyledLine::default();
+            diff.push(Span::colour(format!("+{added}"), p.success));
+            diff.push(Span::plain(" "));
+            diff.push(Span::colour(format!("-{removed}"), p.failure));
+            tokens.push(diff);
         }
 
         if let Some(spent) = self.spent {
             let mut cost = StyledLine::default();
-            cost.push(Span::plain(format!("{}", artm_provider::Cost(spent))).with(Attrs::DIM));
+            cost.push(p.chrome_span(format!("{}", artm_provider::Cost(spent))));
             tokens.push(cost);
         } else if !self.facts.model.is_known() {
             let mut cost = StyledLine::default();
-            cost.push(Span::plain("uncosted").with(Attrs::DIM));
+            cost.push(p.chrome_span("uncosted"));
             tokens.push(cost);
+        }
+
+        // Context *remaining*, and only once a turn has said what it used. The
+        // figure turns attention-coloured as it runs out, which is the one
+        // place on this row where a number becomes something to act on.
+        if let Some(left) = self.context_left() {
+            let mut ctx = StyledLine::default();
+            let text = format!("{left}% ctx");
+            ctx.push(if left <= 15 {
+                Span::colour(text, p.attention).with(Attrs::BOLD)
+            } else {
+                p.chrome_span(text)
+            });
+            tokens.push(ctx);
         }
 
         if self.scroll > 0 {
             let mut scrolled = StyledLine::default();
-            scrolled.push(
-                Span::fg(format!("scrolled back {}", self.scroll), self.palette.accent),
-            );
+            scrolled.push(Span::colour(format!("scrolled back {}", self.scroll), p.attention));
             tokens.push(scrolled);
         }
 
@@ -1763,7 +2077,7 @@ impl Ui {
         let mut line = StyledLine::default();
         for (i, token) in tokens.iter().enumerate() {
             if i > 0 {
-                line.push(Span::plain(sep).with(Attrs::DIM));
+                line.push(p.chrome_span(sep));
             }
             for span in token.spans() {
                 line.push(span.clone());
@@ -1772,11 +2086,31 @@ impl Ui {
         if !self.note.is_empty() {
             let room = width.saturating_sub(line.len() + 3);
             if room > 3 {
-                line.push(Span::plain(sep).with(Attrs::DIM));
-                line.push(Span::fg(clip(&self.note, room, self.glyphs), self.palette.accent));
+                line.push(p.chrome_span(sep));
+                // artm's last word is an aside, and an aside is the definition
+                // of disposable text. It used to wear the accent, which made the
+                // brand hue the loudest thing on a row it is not the subject of.
+                line.push(Span::dim(clip(&self.note, room, self.glyphs)));
             }
         }
         line
+    }
+
+    /// How much of the model's context window the last turn left, as a whole
+    /// percentage.
+    ///
+    /// `None` when no turn has reported usage, which is the honest answer and
+    /// not a hundred: a conversation nobody has sent yet has not *used* nothing
+    /// so much as not been measured. Saturates at zero rather than going
+    /// negative, because a prompt larger than the window artm believes in is a
+    /// stale window and not a negative amount of room.
+    fn context_left(&self) -> Option<u64> {
+        let (used, window) = self.context?;
+        let window = u64::from(window);
+        if window == 0 {
+            return None;
+        }
+        Some(100 - (used.min(window) * 100 / window))
     }
 
     /// The vendor list, which is what the interface shows before it has a key.
@@ -1793,14 +2127,14 @@ impl Ui {
 
         if let Credential::Missing { source, why } = &self.facts.credential {
             out.push(StyledLine::new(vec![
-                Span::fg("no credential", p.attention).with(Attrs::BOLD),
+                Span::colour("no credential", p.attention).with(Attrs::BOLD),
                 // A hyphen rather than an em dash: this is prose artm composes
                 // and an em dash is one more glyph a Linux VT cannot draw.
                 Span::plain(format!("  {source} - {why}")).with(Attrs::DIM),
             ]));
         } else {
             out.push(StyledLine::new(vec![
-                Span::fg("vendors", p.accent).with(Attrs::BOLD),
+                Span::colour("vendors", p.accent).with(Attrs::BOLD),
                 Span::plain("  artm can send a turn to any of these").with(Attrs::DIM),
             ]));
         }
@@ -1821,7 +2155,7 @@ impl Ui {
         let ready: Vec<&artm_provider::Vendor> = self.catalogue.ready();
         if !ready.is_empty() {
             out.push(StyledLine::new(vec![
-                Span::fg("ready in this shell", p.success).with(Attrs::BOLD),
+                Span::colour("ready in this shell", p.success).with(Attrs::BOLD),
             ]));
             for v in &ready {
                 out.push(self.vendor_line(v, width, true));
@@ -1854,13 +2188,13 @@ impl Ui {
         // The mark is a glyph before it is a colour, which is the rule.
         let (ready_mark, local_mark, waiting_mark) = self.glyphs.vendor_marks();
         let (glyph, colour) = if ready {
-            (ready_mark, Some(p.success))
+            (ready_mark, p.success)
         } else if !v.needs_key {
-            (local_mark, Some(p.accent))
+            (local_mark, p.accent)
         } else {
-            (waiting_mark, None)
+            (waiting_mark, artm_grid::Color::DEFAULT)
         };
-        line.push(Span::maybe(format!("  {glyph} "), colour));
+        line.push(Span::colour(format!("  {glyph} "), colour));
         // Padded *and* clipped. Padding alone is not a column: three of these
         // labels are longer than the field, and one of them is long enough to
         // push the variable off the right-hand edge — which is what the first
@@ -1874,10 +2208,11 @@ impl Ui {
             None if v.needs_key => "a saved key",
             None => "no key needed",
         };
-        line.push(Span::maybe(
-            pad(&clip(variable, VARIABLE, self.glyphs), VARIABLE),
-            colour.and(Some(p.accent)),
-        ));
+        line.push(if colour.is_default() {
+            Span::plain(pad(&clip(variable, VARIABLE, self.glyphs), VARIABLE))
+        } else {
+            Span::colour(pad(&clip(variable, VARIABLE, self.glyphs), VARIABLE), p.accent)
+        });
 
         let room = usize::from(width).saturating_sub(line.len() + 2);
         if room > 8 {
@@ -1948,11 +2283,15 @@ fn beside(line: StyledLine, at: u16, right: &StyledLine) -> StyledLine {
     out
 }
 
-/// A full-width horizontal rule, pushed back.
-fn rule(width: u16, glyphs: Glyphs) -> StyledLine {
-    StyledLine::new(vec![
-        Span::plain(glyphs.rule().repeat(usize::from(width))).with(Attrs::DIM),
-    ])
+/// A full-width horizontal rule: an **edge**, in the chrome colour.
+///
+/// Not dim. A rule is pure structure — it is the only thing on its row and it
+/// separates two regions of the screen — and structure is the job the chrome
+/// colour exists for. Drawn with `DIM` it shared an attribute with command
+/// output, menu summaries, placeholders and filler, which is how four regions
+/// of a screen come to bleed into one another.
+fn rule(width: u16, glyphs: Glyphs, palette: Palette) -> StyledLine {
+    StyledLine::new(vec![palette.chrome_span(glyphs.rule().repeat(usize::from(width)))])
 }
 
 /// Pad to a column count. Never truncates: clipping is [`clip`]'s job, and a
@@ -3258,11 +3597,31 @@ mod tests {
     #[test]
     fn an_ascii_terminal_gets_no_glyph_it_cannot_draw() {
         let ascii = TermCaps { unicode: false, ..TermCaps::minimal() };
-        let mut ui = Ui::with_facts(SIZE, ascii, Facts::default());
-        ui.set_task("a task");
-        for row in ui.rows() {
-            for c in row.text().chars() {
-                assert!(c.is_ascii(), "{c:?} is not drawable without Unicode: {:?}", row.text());
+        // Both the setup page and a configured agent: they draw different
+        // things, and the session block -- which is only on the second -- is the
+        // newest piece of box drawing in the interface.
+        for facts in [Facts::default(), ready_facts()] {
+            let mut ui = Ui::with_facts(SIZE, ascii, facts);
+            ui.set_task("a task");
+            ui.apply(Update::State(TaskState::Working));
+            ui.push(Entry::Ran {
+                command: "cargo test".to_owned(),
+                outcome: "ok".to_owned(),
+                failed: false,
+            });
+            // Every frame of the spinner, because the ASCII fallback for a
+            // thing that changes every tick is the one a single draw misses.
+            for _ in 0..12 {
+                ui.tick();
+                for row in ui.rows() {
+                    for c in row.text().chars() {
+                        assert!(
+                            c.is_ascii(),
+                            "{c:?} is not drawable without Unicode: {:?}",
+                            row.text()
+                        );
+                    }
+                }
             }
         }
     }
@@ -3567,6 +3926,257 @@ mod tests {
         assert_eq!(ui.composer().text(), "one two ");
     }
 
+    /// **The one line the product exists for is the one line that moves.** A
+    /// static glyph beside the word `working` cannot be told from an interface
+    /// that has stopped being updated, which is the state a person most needs
+    /// to distinguish from "still thinking".
+    #[test]
+    fn a_turn_in_flight_spins_and_a_turn_that_is_over_sits_still() {
+        let mut ui = ui();
+        ui.apply(Update::State(TaskState::Working));
+        let mut seen = std::collections::BTreeSet::new();
+        for _ in 0..12 {
+            seen.insert(ui.state_text().text());
+            ui.tick();
+        }
+        assert!(seen.len() > 1, "the working row never changed: {seen:?}");
+        assert!(seen.iter().all(|row| row.contains("working")), "{seen:?}");
+
+        // And every state that is not in motion is still, so motion means the
+        // one thing rather than meaning "a state row".
+        for state in [TaskState::AwaitingInput, TaskState::Finished, TaskState::Failed] {
+            ui.apply(Update::State(state));
+            let before = ui.state_text().text();
+            for _ in 0..12 {
+                ui.tick();
+                assert_eq!(ui.state_text().text(), before, "{state:?} moved");
+            }
+        }
+    }
+
+    /// The companion to `a_frame_that_changed_nothing_writes_nothing`, which a
+    /// clock ticking ten times a second is the obvious way to break: an
+    /// interface waiting on a person must still cost nothing.
+    #[test]
+    fn a_tick_with_nothing_in_motion_does_not_ask_for_a_redraw() {
+        let mut ui = ui();
+        let mut backend = NullBackend::new(SIZE);
+        ui.apply(Update::State(TaskState::AwaitingInput));
+        ui.draw(&mut backend).expect("a frame");
+        for _ in 0..30 {
+            ui.tick();
+            assert!(!ui.needs_draw(), "an idle tick asked for a redraw");
+        }
+
+        // A turn in flight is the exception, and the only one.
+        ui.apply(Update::State(TaskState::Working));
+        ui.draw(&mut backend).expect("a frame");
+        ui.tick();
+        assert!(ui.needs_draw(), "a working tick has an animation to draw");
+    }
+
+    /// The brand accent is picked against the background the terminal reported,
+    /// and falls back to the terminal's own cyan when it reported nothing.
+    #[test]
+    fn the_palette_follows_what_the_terminal_says_it_is() {
+        let truecolor = TermCaps { unicode: true, truecolor: true, ..TermCaps::minimal() };
+        let mut ui = Ui::with_facts(SIZE, truecolor, ready_facts());
+        assert_eq!(ui.palette().accent.as_indexed(), Some(6), "nothing asked yet");
+
+        ui.set_appearance(artm_term::Appearance::Dark);
+        let dark = ui.palette().accent.as_rgb().expect("a triple");
+        ui.set_appearance(artm_term::Appearance::Light);
+        let light = ui.palette().accent.as_rgb().expect("a triple");
+        assert_ne!(dark, light, "a light terminal gets the readable value, not the same one");
+
+        // A terminal that cannot draw a triple keeps the index whatever it says
+        // about its background, because there is nothing to spend.
+        let mut plain = Ui::with_facts(SIZE, caps(), ready_facts());
+        plain.set_appearance(artm_term::Appearance::Dark);
+        assert_eq!(plain.palette().accent.as_indexed(), Some(6));
+    }
+
+    /// A theme change arrives unasked, and an interface that only asked once
+    /// would spend the evening unreadable.
+    #[test]
+    fn a_terminal_that_goes_light_is_redrawn() {
+        let truecolor = TermCaps { unicode: true, truecolor: true, ..TermCaps::minimal() };
+        let mut ui = Ui::with_facts(SIZE, truecolor, ready_facts());
+        let mut backend = NullBackend::new(SIZE);
+        ui.set_appearance(artm_term::Appearance::Dark);
+        ui.draw(&mut backend).expect("a frame");
+        assert!(!ui.needs_draw());
+        ui.set_appearance(artm_term::Appearance::Light);
+        assert!(ui.needs_draw(), "the palette changed and nothing asked to redraw");
+        // The same answer twice is not a change.
+        ui.draw(&mut backend).expect("a frame");
+        ui.set_appearance(artm_term::Appearance::Light);
+        assert!(!ui.needs_draw());
+    }
+
+    /// **The colour reaches the text, not only the marker.** The specific thing
+    /// the review found: a transcript with colour in two columns and the
+    /// terminal's default foreground everywhere else.
+    #[test]
+    fn an_entry_is_coloured_along_its_whole_length() {
+        let mut ui = ui();
+        ui.push(Entry::You { text: "a thing I typed".to_owned() });
+        let row = ui
+            .rows()
+            .into_iter()
+            .find(|l| l.text().contains("a thing I typed"))
+            .expect("the row");
+        let p = ui.palette();
+        assert!(
+            row.spans().iter().any(|s| s.text.contains("a thing I typed") && s.fg == p.you),
+            "the text is not in the entry's colour: {:?}",
+            row.spans()
+        );
+
+        // The model's prose stays the terminal's own foreground: it is the bulk
+        // of a transcript and the thing everything else stands out against.
+        ui.push(Entry::Said { text: "what the model said".to_owned() });
+        let row = ui
+            .rows()
+            .into_iter()
+            .find(|l| l.text().contains("what the model said"))
+            .expect("the row");
+        assert!(
+            row.spans()
+                .iter()
+                .filter(|s| s.text.contains("what the model said"))
+                .all(|s| s.fg.is_default()),
+            "the model's prose was coloured: {:?}",
+            row.spans()
+        );
+    }
+
+    /// Quiet and chrome are different things. `DIM` carrying both left none of
+    /// them tellable from the other.
+    #[test]
+    fn the_structure_is_tinted_and_not_merely_dimmed() {
+        let truecolor = TermCaps { unicode: true, truecolor: true, ..TermCaps::minimal() };
+        let mut ui = Ui::with_facts(SIZE, truecolor, ready_facts());
+        ui.set_appearance(artm_term::Appearance::Dark);
+        let chrome = ui.palette().chrome;
+        assert!(!chrome.is_default(), "there is a structure colour to find");
+
+        let rows = ui.rows();
+        let divider = Glyphs::default().divider();
+        let found = rows.iter().flat_map(StyledLine::spans).any(|s| {
+            s.text.starts_with(divider) && s.fg == chrome && !s.attrs.contains(Attrs::DIM)
+        });
+        assert!(found, "the pane divider is not drawn in the structure colour");
+
+        let rule = Glyphs::default().rule();
+        let found = rows
+            .iter()
+            .flat_map(StyledLine::spans)
+            .any(|s| s.text.starts_with(rule) && s.len() > 8 && s.fg == chrome);
+        assert!(found, "the rule is not drawn in the structure colour");
+    }
+
+    /// The footer answers the questions artm already knows the answers to.
+    #[test]
+    fn the_footer_carries_the_diffstat_and_what_is_left_of_the_context() {
+        use artm_worktree::worktree::{FileChange, FileKind};
+        let mut ui = Ui::with_facts(Size::new(120, 30), caps(), ready_facts());
+        ui.apply(Update::Changes(vec![
+            FileChange {
+                path: "src/screen.rs".to_owned(),
+                kind: FileKind::Modified,
+                lines: Some((40, 12)),
+            },
+            FileChange {
+                path: "src/theme.rs".to_owned(),
+                kind: FileKind::Modified,
+                lines: Some((2, 0)),
+            },
+            // A binary file contributes nothing rather than a zero.
+            FileChange { path: "logo.png".to_owned(), kind: FileKind::Modified, lines: None },
+        ]));
+        ui.apply(Update::Context { used: 250_000, window: 1_000_000 });
+        let s = ui.status();
+        assert!(s.contains("+42"), "the additions are summed: {s}");
+        assert!(s.contains("-12"), "and the deletions: {s}");
+        assert!(s.contains("75% ctx"), "and what is left of the window: {s}");
+        assert!(s.contains("artm/fix"), "{s}");
+
+        // A tree nobody has sampled is not a clean one, and says nothing rather
+        // than `+0 -0`.
+        let fresh = Ui::with_facts(Size::new(120, 30), caps(), ready_facts());
+        assert!(!fresh.status().contains("+0"), "{}", fresh.status());
+        assert!(!fresh.status().contains("ctx"), "an unmeasured window: {}", fresh.status());
+    }
+
+    /// Context is shown as what is *left*, saturating rather than going
+    /// negative: a prompt bigger than the window artm believes in is a stale
+    /// window, not a negative amount of room.
+    #[test]
+    fn a_window_smaller_than_the_prompt_reads_as_empty_rather_than_as_nonsense() {
+        let mut ui = ui();
+        ui.apply(Update::Context { used: 400_000, window: 128_000 });
+        assert_eq!(ui.context_left(), Some(0));
+        assert!(ui.status().contains("0% ctx"), "{}", ui.status());
+
+        ui.apply(Update::Context { used: 0, window: 0 });
+        assert_eq!(ui.context_left(), None, "a window of zero is not a window");
+    }
+
+    /// **A session reads as a page.** The block is drawn once, in the
+    /// transcript, so it scrolls away with everything else said at the start.
+    #[test]
+    fn a_session_opens_with_a_block_that_says_what_it_is_and_then_scrolls_away() {
+        let mut ui = ui();
+        ui.set_task("make the interface look designed");
+        let b = Glyphs::default().box_parts();
+        let drawn = texts(&ui).join("\n");
+        assert!(drawn.contains(b.top_left), "no block: {drawn}");
+        assert!(drawn.contains("make the interface look designed"), "{drawn}");
+        assert!(drawn.contains("claude-opus-5-5"), "{drawn}");
+        assert!(drawn.contains("bubblewrap"), "{drawn}");
+        assert!(drawn.contains("artm/fix"), "{drawn}");
+
+        // A screenful of conversation pushes it off the top, and `PageUp` reads
+        // back to it -- which is the whole of what makes it one-time.
+        for n in 0..60 {
+            ui.push(Entry::Said { text: format!("line {n}") });
+        }
+        assert!(!texts(&ui).join("\n").contains(b.top_left), "the block did not scroll away");
+        for _ in 0..12 {
+            ui.key(Key::plain(KeyCode::PageUp));
+        }
+        assert!(texts(&ui).join("\n").contains(b.top_left), "and scrolling back does not reach it");
+    }
+
+    /// A task nobody bounded is the one value in the block with no length
+    /// anybody controls, and a block that grew with it would spend the
+    /// transcript's rows on it.
+    #[test]
+    fn a_long_task_does_not_let_the_session_block_eat_the_transcript() {
+        let mut ui = ui();
+        ui.set_task("a".repeat(600));
+        let block = ui.session_block(68);
+        assert!(block.len() <= 10, "the block is {} rows: {block:#?}", block.len());
+        let text = block.iter().map(StyledLine::text).collect::<Vec<_>>().join("\n");
+        assert!(text.contains(Glyphs::default().ellipsis()), "nothing says it was cut: {text}");
+        for line in &block {
+            assert!(line.len() <= 68, "{:?} is {} wide", line.text(), line.len());
+        }
+    }
+
+    /// The block is the first thing to go when there is no room: its whole
+    /// content is also on the status row, which no narrow terminal loses.
+    #[test]
+    fn a_narrow_terminal_gets_no_session_block() {
+        let mut ui = Ui::with_facts(Size::new(MIN_COLS, 24), caps(), ready_facts());
+        ui.set_task("a task");
+        assert!(ui.session_block(MIN_COLS).is_empty());
+        // And nothing it would have drawn is half-drawn instead.
+        let b = Glyphs::default().box_parts();
+        assert!(!texts(&ui).join("\n").contains(b.top_left));
+    }
+
     #[test]
     fn an_elapsed_turn_reads_as_a_duration_and_not_as_seconds() {
         assert_eq!(duration(std::time::Duration::from_secs(41)), "41s");
@@ -3585,4 +4195,5 @@ mod tests {
         }
     }
 }
+
 

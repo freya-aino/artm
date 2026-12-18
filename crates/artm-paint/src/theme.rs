@@ -37,6 +37,22 @@ impl Theme {
         }
     }
 
+    /// What a program drawing into this terminal would learn if it asked.
+    ///
+    /// The scenes drive the real `artm_agent::Ui`, and that interface now picks
+    /// its brand accent from the terminal's reported background — so a scene
+    /// that did not answer would be rendered with the no-answer fallback and
+    /// the pictures would show an interface nobody gets. This is the same
+    /// fiction the rest of this type is: a `--theme` is a claim about what kind
+    /// of terminal the picture is of.
+    #[must_use]
+    pub(crate) const fn appearance(self) -> artm_term::Appearance {
+        match self {
+            Self::Dark => artm_term::Appearance::Dark,
+            Self::Light => artm_term::Appearance::Light,
+        }
+    }
+
     /// The default background: what an unstyled cell is drawn on.
     #[must_use]
     pub(crate) const fn background(self) -> (u8, u8, u8) {

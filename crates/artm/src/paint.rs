@@ -613,8 +613,8 @@ fn cells_of(rect: Rect, lines: &[StyledLine]) -> Vec<Cell> {
                 &mut cells[row * w + col..(row + 1) * w],
                 &sanitize(&span.text),
                 |cell, _| {
-                    if let Some(i) = fg {
-                        cell.fg = artm_grid::Color::indexed(i);
+                    if !fg.is_default() {
+                        cell.fg = fg;
                     }
                 },
             );

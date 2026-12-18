@@ -80,6 +80,26 @@ impl Pane {
         self.changes = Some(changes);
     }
 
+    /// What the whole worktree has done to its line counts, summed.
+    ///
+    /// `None` until the first sample lands, which is the same distinction the
+    /// pane itself draws: *not known yet* is not *nothing changed*. Binary
+    /// files and files no diff covers contribute nothing rather than a zero —
+    /// see [`FileChange::lines`] — so this is a sum over what `git` could
+    /// count and never a claim about what it could not.
+    ///
+    /// Here rather than in the status row because this is the one place that
+    /// already holds the sample, and two places computing it from two copies of
+    /// the file list is how the pane and the footer start disagreeing about the
+    /// same tree.
+    #[must_use]
+    pub fn diffstat(&self) -> Option<(u32, u32)> {
+        let changes = self.changes.as_ref()?;
+        Some(changes.iter().filter_map(|c| c.lines).fold((0, 0), |(a, d), (added, removed)| {
+            (a.saturating_add(added), d.saturating_add(removed))
+        }))
+    }
+
     /// What the shell is running, or `None` now it has stopped.
     ///
     /// A command that ends becomes the last one rather than vanishing, and it
@@ -133,7 +153,12 @@ impl Pane {
         body.into_iter()
             .map(|line| {
                 let mut out = StyledLine::default();
-                out.push(Span::plain(format!("{} ", glyphs.divider())).with(Attrs::DIM));
+                // The divider is the pane's **edge**, and an edge is structure:
+                // it takes the chrome colour rather than the `DIM` attribute it
+                // used to share with every quiet thing on the screen. It is on
+                // every row, blank ones included, so it is the single biggest
+                // consumer of whichever channel it is drawn in.
+                out.push(palette.chrome_span(format!("{} ", glyphs.divider())));
                 for span in line.spans() {
                     out.push(span.clone());
                 }
@@ -213,14 +238,14 @@ impl Pane {
         };
 
         let mut line = StyledLine::default();
-        line.push(Span::fg(change.kind.marker().to_string(), colour));
+        line.push(Span::colour(change.kind.marker().to_string(), colour));
         line.push(Span::plain(" "));
         let for_path = inner.saturating_sub(2 + tail.chars().count() + 1);
         line.push(Span::plain(clip_front(&change.path, for_path, glyphs)));
         if !tail.is_empty() {
             let pad = inner.saturating_sub(line.len() + tail.chars().count());
             line.push(Span::plain(" ".repeat(pad)));
-            line.push(Span::plain(tail).with(Attrs::DIM));
+            line.push(palette.chrome_span(tail));
         }
         line
     }
@@ -268,7 +293,7 @@ impl Pane {
             let mut line = StyledLine::default();
             if i == 0 {
                 line.push(if running {
-                    Span::fg(marker, palette.attention).with(Attrs::BOLD)
+                    Span::colour(marker, palette.attention).with(Attrs::BOLD)
                 } else {
                     Span::plain(marker)
                 });
@@ -276,17 +301,16 @@ impl Pane {
             } else {
                 line.push(Span::plain("  "));
             }
-            let text = Span::fg(part.clone(), palette.command);
+            let text = Span::colour(part.clone(), palette.command);
             line.push(if running { text.with(Attrs::BOLD) } else { text.with(Attrs::DIM) });
             lines.push(line);
         }
         if !fits {
             lines.push(StyledLine::new(vec![
-                Span::fg(
+                Span::colour(
                     format!("  {} {} more", glyphs.ellipsis(), wrapped.len() - shown),
                     palette.elision,
-                )
-                .with(Attrs::DIM),
+                ),
             ]));
         }
         lines
@@ -298,9 +322,17 @@ fn count_of(n: usize) -> String {
     if n == 1 { "1 file".to_owned() } else { format!("{n} files") }
 }
 
-/// A section heading: artm's own voice, so it does not read as content.
+/// A section heading: **structure**, in the chrome colour, with the weight
+/// doing the work.
+///
+/// It used to take the accent. The accent is one hue spent on artm speaking as
+/// itself, and two headings on every frame of every session were part of what
+/// made that hue mean nothing in particular -- a heading is a label on a region
+/// of the screen, which is the same kind of thing as the divider beside it and
+/// the rule above it. The bold is what separates it from the rows under it, and
+/// bold survives a terminal with no colour at all.
 fn heading(text: &str, palette: Palette) -> StyledLine {
-    StyledLine::new(vec![Span::fg(text.to_owned(), palette.accent).with(Attrs::BOLD)])
+    StyledLine::new(vec![palette.chrome_span(text.to_owned()).with(Attrs::BOLD)])
 }
 
 /// Clip a path from the **front**, keeping the end.

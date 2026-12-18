@@ -1,7 +1,7 @@
 # artm-provider — specification
 
 **Status: to-be.** The crate that makes artm a harness rather than a watcher: it
-calls a model, receives a structured decision, and reports what the turn cost.
+calls a model, receives a structured decision, and reports the tokens the turn used.
 For what exists today, see [README.md](README.md).
 
 ## Why this crate exists
@@ -184,30 +184,21 @@ agents. A derived one is still a line.
 
 ---
 
-# 5. Cost is reported, never estimated
+# 5. Usage is reported, never estimated
 
 > **Normative.** Every figure in a `Ledger` came out of a response's `usage`
 > object. artm does not tokenize, does not keep a local tokenizer to disagree
-> with the server's, and does not estimate a bill.
+> with the server's, and does not turn tokens into money: a vendor reports
+> usage, not a price.
 
-Three decisions behind that:
-
-**Integer nanodollars.** Every published rate is a whole number of them —
-`$4.00 / MTok` is 4000, `$0.10 / MTok` is 100, a cache read at `$0.20 / MTok` is
-200 — so a thousand turns add up exactly. A sum of `f64` dollars produces a
-total that does not quite match the invoice, which is worse than no ledger.
-
-**Summed per turn, not multiplied at the end.** A run may change model
-mid-flight, and a server-side refusal fallback changes it without being asked.
-The response's own `model` field prices the turn, not the request's.
+**Summed per turn.** A run may change model mid-flight, and a server-side
+refusal fallback changes it without being asked. The response's own `model`
+field is what a turn is recorded against, not the request's.
 
 **`input_tokens` is the uncached remainder only.** The prompt's real size is
 `input_tokens + cache_creation_input_tokens + cache_read_input_tokens`. A run
 that has been going for hours and reports 4K input tokens is not cheap; it is
-cached. That sum is also what selects a long-context pricing tier — Haiku 5.5
-costs five times as much above a 100K prompt, and it reprices the **whole**
-request rather than the overflow, which for a harness whose context grows every
-turn is not a footnote.
+cached.
 
 ---
 
@@ -318,7 +309,7 @@ turns a conversation into the OpenAI request shape, assembles the stream, and
 turns the result back into the Anthropic-shaped `MessagesResponse` that
 `interpret` already consumes. Every decision — which tool was called, whether
 exactly one was, whether the stop reason means the answer can be trusted, what
-it cost — is then made once, by the same code, for both vendors.
+it used — is then made once, by the same code, for both vendors.
 
 A second copy of that logic would have drifted, and in the direction nobody
 notices: the Anthropic path would keep the rule that two actionable calls in one
@@ -365,26 +356,15 @@ weeks. Two consequences, and both of them are the point:
   give. Nothing retries: a listing is a question about now, asked while somebody
   waits.
 
-## A model id is open, and an unknown one is not priced
+## A model id is open
 
 `Model` is any id up to 64 bytes, still `Copy`, with the four Anthropic ids as
 associated constants. The near-miss check the closed enum existed for lives in
 `Model::anthropic_checked`, which fires on an unrecognised `claude-*` id and is
 silent about everything else: a 404 from a typo'd Claude id says nothing useful,
-and artm is not the authority on anybody else's catalogue.
-
-**`Usage::cost` returns `Option<Cost>`, and `None` is the answer rather than a
-gap.** artm has price lists for four models and cannot maintain one for every
-vendor — it would be wrong within a month and wrong silently. An unpriced turn
-reports its tokens, which the response carried, and declines to turn them into
-money. `Ledger` counts `unpriced_turns` separately, and `total_cost()` is `None`
-as soon as one turn is unpriced, because a partial total presented as a total is
-the lie rather than the absence.
-
-This also removed a quieter bug. `interpret` used to bill a model id it could
-not parse at the rates of the model that had been *asked for* — a number that
-looked authoritative and was invented, in the one module whose whole premise is
-that nothing in a ledger is estimated.
+and artm is not the authority on anybody else's catalogue. A turn served by any
+model is counted in tokens and recorded against that model, including one
+`interpret` could not parse.
 
 ## The retry rails
 
@@ -558,10 +538,6 @@ written to cost as little as possible: Haiku, low effort, one trivial turn.
 - **Nothing calls this crate.** `artm-run` is empty, so no loop assembles tool
   results, applies a run budget, or decides when to stop. That is the next
   crate's job.
-- **No run-level spend budget.** `Ledger` reports; nothing refuses a turn for
-  being the thousandth, and nothing stops a run at a dollar ceiling. The
-  decision function belongs here (it is a pure function of the ledger), the
-  enforcement belongs in the run loop, and neither exists.
 - **One provider.** The trait is the point of the crate and there is one
   implementation of it plus a replay harness. A second backend is not planned;
   the trait exists so that the run loop is not written against `reqwest`.

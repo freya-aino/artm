@@ -23,13 +23,13 @@ use std::time::{Duration, Instant};
 use artm_core::{Error, Result};
 use serde_json::{Value, json};
 
-use crate::cost::{Ledger, TurnSpend, Usage};
 use crate::decision::{Decision, Refusal, StopReason, TurnDecision, confidence_for};
 use crate::interpret::{CallFacts, CommandPolicy, interpret};
 use crate::model::{Effort, Model};
 use crate::provider::{Provider, TurnFuture, TurnPrompt};
 use crate::retry::{Attempt, RetryPolicy, WireFailure, classify};
 use crate::sse::{Assembler, MessagesResponse, SseDecoder};
+use crate::usage::{Ledger, TurnSpend, Usage};
 
 /// The API version this build speaks.
 ///
@@ -416,7 +416,7 @@ impl AnthropicProvider {
                             tracing::debug!(
                                 state = %decision.task_state(),
                                 confidence = ?decision.confidence,
-                                cost = ?decision.spend.cost,
+                                output_tokens = decision.spend.usage.output_tokens,
                                 request_id = ?decision.request_id,
                                 "turn decided"
                             );

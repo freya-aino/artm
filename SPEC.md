@@ -1812,14 +1812,11 @@ is calling.
    `Model::anthropic_checked`, which fires on an unrecognised `claude-*` id and
    is silent about everything else. artm is not the authority on anybody else's
    catalogue, and a new model release must not need an artm release.
-2. **Cost is `Option<Cost>`.** artm has price lists for four models and cannot
-   maintain one for every vendor's catalogue — it would be wrong within a month
-   and wrong *silently*. So an unpriced turn reports its **tokens**, which the
-   response carried, and declines to turn them into money. `Ledger` counts
-   `unpriced_turns` separately and `total_cost()` is `None` as soon as one turn
-   is unpriced, because a partial total presented as a total is the lie. This
-   also removed a quieter bug: `interpret` used to bill a model id it could not
-   parse at the rates of the model that was *asked for*.
+2. **Usage is tokens, never money.** A vendor reports usage, not a price, and
+   a price list for every vendor's catalogue would be wrong within a month and
+   wrong *silently*. So every turn reports its **tokens**, which the response
+   carried, and nothing turns them into money. A turn is recorded against the
+   model that served it, including an id `interpret` could not parse.
 3. **A vendor is a base URL, a wire and an environment variable** —
    `artm_provider::vendor`, and `provider.vendor = "groq"` is the whole
    configuration. Explicit settings beat the vendor's; the vendor beats the

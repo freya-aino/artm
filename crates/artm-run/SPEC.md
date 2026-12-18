@@ -117,7 +117,7 @@ admission is explicit, the thing that spends money has exactly one door.
 
 **Status: accepted.** Implemented in `limits.rs` (10 tests).
 
-**Context.** artm-provider's `Ledger` counts turns, tokens and nanodollars
+**Context.** artm-provider's `Ledger` counts turns and tokens
 honestly and refuses nothing — its README says the decision function belongs
 there and enforcement belongs here. So this crate enforces three ceilings:
 `run.max_turns`, `run.max_wall`, `run.max_tokens`.

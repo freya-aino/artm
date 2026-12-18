@@ -23,9 +23,9 @@
 //! - **A header that says what this agent is**, and a status row that says what
 //!   it is made of. Between them they answer the four questions somebody has
 //!   when they look at an agent they left running: what was it asked, what is
-//!   it doing, which model is spending my money, and where is it writing.
+//!   it doing, which model is answering, and where is it writing.
 //! - **Chrome yields before content.** At eighty columns the status row carries
-//!   the model, the sandbox, the branch and the cost; at forty it carries the
+//!   the model, the sandbox, the branch and the tokens used; at forty it carries the
 //!   model. The rules and the header go before the transcript loses a row. See
 //!   [`Ui::rows`], where the yielding order is written down as a list because
 //!   that is what it is.
@@ -291,11 +291,9 @@ pub struct Ui {
     chat: Chat,
     composer: Composer,
     state: TaskState,
-    /// Nanodollars, as the provider's ledger reported them. `None` when the
-    /// model that served the turns is one artm has no price list for — see
-    /// [`artm_provider::Usage::cost`], where the decision not to invent a
-    /// figure is argued.
-    spent: Option<u64>,
+    /// The tokens this conversation has used, as the vendor reported them.
+    /// `None` until a turn has come back.
+    tokens: Option<crate::driver::Tokens>,
     /// What the agent was asked to do, for the header.
     task: String,
     /// How long the current turn has been running.
@@ -401,7 +399,7 @@ impl Ui {
             chat: Chat::new(),
             composer: Composer::new(),
             state: TaskState::Starting,
-            spent: None,
+            tokens: None,
             task: String::new(),
             elapsed: None,
             tick: 0,
@@ -579,15 +577,7 @@ impl Ui {
         if self.facts.can_take_a_turn() {
             self.setup = false;
         }
-        self.answer(format!(
-            "the next turn will ask {}{}",
-            model.id(),
-            if model.is_known() {
-                ""
-            } else {
-                " - artm has no price list for it, so its turns are counted and not costed"
-            }
-        ));
+        self.answer(format!("the next turn will ask {}", model.id()));
     }
 
     /// Record that a credential arrived after the interface opened.
@@ -667,7 +657,7 @@ impl Ui {
     /// The difference from [`Self::push`] is the setup page. A note that
     /// answers something the person has just typed lands in the transcript,
     /// and the vendor list is drawn *over* the transcript — so `/help`,
-    /// `/cost`, `/worktree` and `/sandbox` under a missing key each wrote a
+    /// `/tokens`, `/worktree` and `/sandbox` under a missing key each wrote a
     /// perfectly good answer onto a screen nobody could see, which is
     /// indistinguishable from a command that does nothing. Every command
     /// answers through here for that reason, and `/vendor` is the one that
@@ -684,7 +674,7 @@ impl Ui {
         match update {
             Update::Entry(entry) => self.push(entry),
             Update::State(state) => self.state = state,
-            Update::Spent(n) => self.spent = Some(n),
+            Update::Tokens(t) => self.tokens = Some(t),
             Update::Context { used, window } => self.set_context(used, window),
             Update::Failed(reason) => {
                 self.push(Entry::Note { text: format!("artm stopped: {reason}") });
@@ -1151,7 +1141,7 @@ impl Ui {
     /// The marked one rather than the longest shared prefix, which is what
     /// this used to do: a prefix completion and a menu with a cursor in it are
     /// two different answers to the same keypress, and the one the user can see
-    /// wins. `<Tab>` on `/c` now puts `/cost ` in the line, because `/cost` is
+    /// wins. `<Tab>` on `/c` now puts `/tokens ` in the line, because `/tokens` is
     /// the row with the mark against it — and `Down` is how you say you meant
     /// the other one.
     fn complete(&mut self) -> Action {
@@ -1263,15 +1253,23 @@ impl Ui {
                     if w.branch.is_empty() { String::new() } else { format!(" on {}", w.branch) };
                 self.answer(format!("{kind} {}{branch}", w.path.display()));
             }
-            Command::Cost => {
-                let text = match self.spent {
-                    Some(n) => format!("{}", artm_provider::Cost(n)),
-                    None if self.facts.model.is_known() => "nothing yet".to_owned(),
-                    None => format!(
-                        "artm has no price list for {}, so this run's turns are counted and \
-                         not costed",
-                        self.facts.model.id()
-                    ),
+            Command::Tokens => {
+                let text = match self.tokens {
+                    Some(t) => {
+                        let cached = if t.cached > 0 {
+                            format!(" ({} cached)", grouped(t.cached))
+                        } else {
+                            String::new()
+                        };
+                        format!(
+                            "{} tokens in{cached}, {} out, over {} turn{}",
+                            grouped(t.input),
+                            grouped(t.output),
+                            t.turns,
+                            if t.turns == 1 { "" } else { "s" }
+                        )
+                    }
+                    None => "no tokens yet - nothing has been sent".to_owned(),
                 };
                 self.answer(text);
             }
@@ -1298,16 +1296,7 @@ impl Ui {
     /// configuration is not anybody's choice.
     fn model_current(&mut self) -> Action {
         let current = if self.facts.chosen.model {
-            format!(
-                "{} at {}{}",
-                self.facts.model.id(),
-                self.facts.endpoint,
-                if self.facts.model.is_known() {
-                    ""
-                } else {
-                    " - artm has no price list for it, so its turns are counted and not costed"
-                }
-            )
+            format!("{} at {}{}", self.facts.model.id(), self.facts.endpoint, "")
         } else {
             "no model is chosen yet".to_owned()
         };
@@ -2570,7 +2559,7 @@ impl Ui {
     ///
     /// ## Why there are more of them than there were
     ///
-    /// The row used to be the model, the sandbox, the branch and the cost, all
+    /// The row used to be the model, the sandbox, the branch and a dollar figure, all
     /// of them uniformly dim, with the only coloured things on it being bad
     /// news. The review in `SPEC.md` measures that against the peers' footers —
     /// which carry run state, branch, a diffstat, context remaining and tokens,
@@ -2653,14 +2642,14 @@ impl Ui {
             tokens.push(diff);
         }
 
-        if let Some(spent) = self.spent {
-            let mut cost = StyledLine::default();
-            cost.push(p.chrome_span(format!("{}", artm_provider::Cost(spent))));
-            tokens.push(cost);
-        } else if self.facts.chosen.model && !self.facts.model.is_known() {
-            let mut cost = StyledLine::default();
-            cost.push(p.chrome_span("uncosted"));
-            tokens.push(cost);
+        if let Some(used) = self.tokens {
+            let mut count = StyledLine::default();
+            count.push(p.chrome_span(format!(
+                "{} in {} out",
+                compact(used.input),
+                compact(used.output)
+            )));
+            tokens.push(count);
         }
 
         // Context *remaining*, and only once a turn has said what it used. The
@@ -3054,6 +3043,29 @@ fn duration(d: std::time::Duration) -> String {
 /// column, because the ASCII stand-in for an ellipsis is three characters and a
 /// version of this that assumed one overflowed every row it clipped on a
 /// terminal with no Unicode.
+/// A count with thousands separated, the way `/tokens` writes it: `48,210`.
+fn grouped(n: u64) -> String {
+    let digits = n.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// A count short enough for the status row: `950`, `48k`, `1.2M`.
+fn compact(n: u64) -> String {
+    match n {
+        0..1_000 => n.to_string(),
+        1_000..10_000 => format!("{:.1}k", n as f64 / 1e3),
+        10_000..1_000_000 => format!("{}k", n / 1_000),
+        _ => format!("{:.1}M", n as f64 / 1e6),
+    }
+}
+
 fn clip(text: &str, width: usize, glyphs: Glyphs) -> String {
     if text.chars().count() <= width {
         return text.to_owned();
@@ -3074,6 +3086,7 @@ fn clip(text: &str, width: usize, glyphs: Glyphs) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::driver::Tokens;
     use crate::theme::Glyphs;
     use artm_term::NullBackend;
 
@@ -3293,7 +3306,7 @@ mod tests {
 
     /// **`/clear` leaves nothing of the old conversation on the screen**, the
     /// answers to commands included. That was the bug: the conversation was put
-    /// aside and `/cost`, `/worktree` and the rest went on sitting under a note
+    /// aside and `/tokens`, `/worktree` and the rest went on sitting under a note
     /// that said a new one had started.
     #[test]
     fn clearing_folds_every_answer_away_with_the_conversation_it_belonged_to() {
@@ -3949,17 +3962,17 @@ mod tests {
         // mark against one row, and <Tab> takes that row. Stopping at the
         // shared prefix would be a second answer to the same keypress.
         let mut second = ui();
-        typed(&mut second, "/c");
+        typed(&mut second, "/s");
         second.key(Key::plain(KeyCode::Tab));
-        assert_eq!(second.composer().text(), "/cost ", "the marked row, taken whole");
+        assert_eq!(second.composer().text(), "/sandbox ", "the marked row, taken whole");
 
         // And the mark can be moved first, which is how you say you meant the
         // other one.
         let mut third = ui();
-        typed(&mut third, "/c");
+        typed(&mut third, "/s");
         assert_eq!(third.key(Key::plain(KeyCode::Down)), Action::Handled);
         third.key(Key::plain(KeyCode::Tab));
-        assert_eq!(third.composer().text(), "/clear ");
+        assert_eq!(third.composer().text(), "/stop ");
     }
 
     /// The whole of the complaint this menu answers: typing `/he` and pressing
@@ -3980,8 +3993,8 @@ mod tests {
     #[test]
     fn a_name_typed_in_full_runs_itself() {
         let mut ui = ui();
-        typed(&mut ui, "/cost");
-        // `/cost` matches only itself, so the mark cannot be anywhere else;
+        typed(&mut ui, "/tokens");
+        // `/tokens` matches only itself, so the mark cannot be anywhere else;
         // what this pins is that the line survives the menu untouched.
         ui.key(Key::plain(KeyCode::Enter));
         assert!(ui.composer().is_empty());
@@ -4035,11 +4048,9 @@ mod tests {
             "no promise is made here"
         );
 
-        // Once the binary agrees, the interface says so and the status row
-        // stops claiming a cost it cannot compute.
+        // Once the binary agrees, the interface says so.
         ui.model_changed(artm_provider::Model::new("deepseek-reasoner").expect("a model"));
         assert_eq!(ui.facts().model.id(), "deepseek-reasoner");
-        assert!(ui.status().contains("uncosted"), "{}", ui.status());
     }
 
     /// A bad id is answered here, because there is nothing to carry out.
@@ -4526,13 +4537,13 @@ mod tests {
     #[test]
     fn the_status_row_yields_from_the_right() {
         let mut wide = Ui::with_facts(Size::new(100, 24), caps(), ready_facts());
-        wide.apply(Update::Spent(24_100_000));
+        wide.apply(Update::Tokens(Tokens { input: 48_210, cached: 0, output: 3_904, turns: 3 }));
         let s = wide.status();
         assert!(s.contains("opus-5-5"), "{s}");
         assert!(s.contains("bubblewrap"), "{s}");
 
         let mut narrow = Ui::with_facts(Size::new(34, 24), caps(), ready_facts());
-        narrow.apply(Update::Spent(24_100_000));
+        narrow.apply(Update::Tokens(Tokens { input: 48_210, cached: 0, output: 3_904, turns: 3 }));
         let s = narrow.status();
         assert!(s.contains("opus-5-5"), "the model survives: {s}");
         assert!(s.len() <= 34, "{s}");
@@ -4682,7 +4693,7 @@ mod tests {
     #[test]
     fn the_menu_marks_what_was_typed_and_what_tab_would_take() {
         let mut ui = ui();
-        typed(&mut ui, "/c");
+        typed(&mut ui, "/s");
         let row = |ui: &Ui, name: &str| {
             ui.rows()
                 .into_iter()
@@ -4693,33 +4704,33 @@ mod tests {
         // The mark against the row <Tab> would take, in the margin every other
         // row leaves blank.
         assert!(
-            row(&ui, "/cost").text().starts_with(Glyphs::default().select()),
+            row(&ui, "/sandbox").text().starts_with(Glyphs::default().select()),
             "the marked row carries the mark: {:?}",
-            row(&ui, "/cost").text()
+            row(&ui, "/sandbox").text()
         );
         assert!(
-            row(&ui, "/clear").text().starts_with("  "),
+            row(&ui, "/stop").text().starts_with("  "),
             "and the others do not: {:?}",
-            row(&ui, "/clear").text()
+            row(&ui, "/stop").text()
         );
 
         // The typed letter is brought forward inside each name, and the rest
         // of the name is not.
-        let bold: String = row(&ui, "/clear")
+        let bold: String = row(&ui, "/stop")
             .spans()
             .iter()
             .filter(|s| s.attrs.contains(Attrs::BOLD))
             .map(|s| s.text.as_str())
             .collect();
-        assert_eq!(bold, "c", "only what was typed is bold");
+        assert_eq!(bold, "s", "only what was typed is bold");
 
         // The mark follows the selection, which is what makes it worth
         // drawing.
         ui.key(Key::plain(KeyCode::Down));
         assert!(
-            row(&ui, "/clear").text().starts_with(Glyphs::default().select()),
+            row(&ui, "/stop").text().starts_with(Glyphs::default().select()),
             "the mark moved: {:?}",
-            row(&ui, "/clear").text()
+            row(&ui, "/stop").text()
         );
     }
 
@@ -4729,7 +4740,7 @@ mod tests {
     /// cannot see the answer to is a command that does not work.
     #[test]
     fn a_command_answers_where_it_can_be_read_even_under_the_vendor_list() {
-        for command in [Command::Help, Command::Cost, Command::Worktree, Command::Sandbox] {
+        for command in [Command::Help, Command::Tokens, Command::Worktree, Command::Sandbox] {
             let mut ui = Ui::new(SIZE, caps());
             assert!(ui.in_setup(), "the vendor list opens by itself with no key");
             ui.key_for(&format!("/{}", command.name()));

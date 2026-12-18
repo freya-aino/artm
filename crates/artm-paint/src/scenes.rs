@@ -216,7 +216,12 @@ fn agent(size: Size, fixture: Fixture, theme: Theme) -> Result<Screen, String> {
                 ui.push(entry);
             }
             ui.apply(artm_agent::driver::Update::State(TaskState::AwaitingInput));
-            ui.apply(artm_agent::driver::Update::Spent(18_600_000));
+            ui.apply(artm_agent::driver::Update::Tokens(artm_agent::driver::Tokens {
+                input: 41200,
+                cached: 0,
+                output: 2900,
+                turns: 4,
+            }));
         }
         Fixture::Key => {
             use artm_config::{Key, KeyCode};
@@ -235,7 +240,12 @@ fn agent(size: Size, fixture: Fixture, theme: Theme) -> Result<Screen, String> {
                 ui.push(entry);
             }
             ui.apply(artm_agent::driver::Update::State(TaskState::Working));
-            ui.apply(artm_agent::driver::Update::Spent(24_100_000));
+            ui.apply(artm_agent::driver::Update::Tokens(artm_agent::driver::Tokens {
+                input: 48210,
+                cached: 0,
+                output: 3904,
+                turns: 6,
+            }));
             ui.apply(sampled_changes());
             ui.apply(artm_agent::driver::Update::Context { used: 184_000, window: 1_000_000 });
             ui.set_elapsed(Some(std::time::Duration::from_secs(134)));
@@ -250,7 +260,12 @@ fn agent(size: Size, fixture: Fixture, theme: Theme) -> Result<Screen, String> {
                     .to_owned(),
             });
             ui.apply(artm_agent::driver::Update::State(TaskState::AwaitingInput));
-            ui.apply(artm_agent::driver::Update::Spent(41_900_000));
+            ui.apply(artm_agent::driver::Update::Tokens(artm_agent::driver::Tokens {
+                input: 96400,
+                cached: 0,
+                output: 7150,
+                turns: 11,
+            }));
             ui.apply(sampled_changes());
             ui.apply(artm_agent::driver::Update::Context { used: 311_000, window: 1_000_000 });
             ui.set_elapsed(Some(std::time::Duration::from_secs(41)));
@@ -260,10 +275,15 @@ fn agent(size: Size, fixture: Fixture, theme: Theme) -> Result<Screen, String> {
                 ui.push(entry);
             }
             ui.push(Entry::Stopped {
-                reason: "the turn budget for this run is spent: 40 turns, $1.80".to_owned(),
+                reason: "the turn budget for this run is spent: 40 turns".to_owned(),
             });
             ui.apply(artm_agent::driver::Update::State(TaskState::Failed));
-            ui.apply(artm_agent::driver::Update::Spent(1_804_000_000));
+            ui.apply(artm_agent::driver::Update::Tokens(artm_agent::driver::Tokens {
+                input: 2410000,
+                cached: 0,
+                output: 184000,
+                turns: 212,
+            }));
         }
     }
     ui.draw(&mut backend).map_err(|e| e.to_string())?;

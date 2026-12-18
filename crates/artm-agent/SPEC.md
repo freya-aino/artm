@@ -141,7 +141,7 @@ against. The peers that read as designed shared a pattern artm did not follow:
   eye.
 - **Their footer is dense and current.** Codex shows run state, a thread title,
   the git branch, a `+12 -3` diffstat, context remaining and tokens — always
-  visible. artm's status row shows model, sandbox, branch and cost as uniformly
+  visible. artm's status row showed model, sandbox, branch and a dollar figure as uniformly
   dim tokens, with the only coloured things being bad news.
 
 Against that, artm's interface applies its own colour rule far more strictly
@@ -318,7 +318,7 @@ what the program can do.
 | `/model` | what it is, and a picker over what the vendor in force serves: a box of its own above the composer that has the keyboard while it is open — arrows (or `j`/`k`) move, Enter takes, Esc leaves, and nothing is typed; an id changes it, and either is written down; `list [vendor]` prints what the vendors serve | no |
 | `/sandbox` | the profile in force, and what degraded it | no |
 | `/worktree` | the path, the branch, and what is uncommitted in it | no |
-| `/cost` | what this conversation has spent, from the ledger artm-provider already keeps | no |
+| `/tokens` | the tokens this conversation has used — in, cached, out, and over how many turns — as the vendor reported them. Never money: vendors report usage, not prices | no |
 | `/transcript` | where `conversation.jsonl` is, and how many turns are in it | no |
 | `/clear` | start a new conversation in the same worktree, keeping the old transcript, and fold the screen the way `<C-l>` does | no |
 | `/vendor` | the same picker over the vendors artm can reach, artm's own and every `[[provider.vendors]]` entry, the ones with a key in reach first; taking one, or `/vendor <id>`, sends turns there and writes the choice down, so it is made once; a different vendor clears the model, and the model picker follows when the key is already there. `/vendor add <id> <url> [field=value ...]`, `/vendor set <id> field=value ...` and `/vendor remove <id>` change the catalogue itself | no |
@@ -631,7 +631,7 @@ and the set of kinds is closed because `artm-run`'s turn decision is:
 | the model's prose | `·` and the text, wrapped to the terminal |
 | a command it ran | `$` and the argv, then its output elided per the chat's rules, then its exit status |
 | a question | `?` and the question, with the composer armed and the state `awaiting_input` |
-| an end | `✓` or `✗`, the reason, and what it cost |
+| an end | `✓` or `✗`, and the reason |
 | artm's own voice | `~`, and never anything a model wrote |
 
 - **The status row always says the model, the worktree and the sandbox**, and

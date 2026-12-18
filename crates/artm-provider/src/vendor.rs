@@ -451,7 +451,7 @@ const BUILTIN: &[Builtin] = &[
         env_vars: &["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"],
         example_model: "claude-opus-5-5",
         needs_key: true,
-        note: "the only vendor artm has price lists for, so only here is the cost figure real",
+        note: "artm's own wire, and the one every optional parameter is sent to",
     },
     Builtin {
         id: "openai",
@@ -635,9 +635,8 @@ mod tests {
         assert_eq!(Catalogue::builtin().find("azure"), None, "listed and unreachable is worse");
     }
 
-    /// Anthropic is the only vendor artm has a price list for, and the note has
-    /// to say so — a cost figure that silently stops being real is the failure
-    /// `Usage::cost` returning `None` exists to prevent.
+    /// Anthropic is the only built-in vendor on the Anthropic wire, and the
+    /// only one whose example model artm has a parameter table for.
     #[test]
     fn exactly_one_built_in_vendor_speaks_the_anthropic_wire() {
         let c = Catalogue::builtin();

@@ -13,7 +13,7 @@ is free, unmetered and unstreamed, so it is the one call this crate can make
 without spending anything, and it is five verdicts rather than a boolean
 because the four failures send a user to four different places.
 Everything that decides something — the request body, the SSE state machine, the
-response interpretation, the retry rails, the cost ledger — is implemented and
+response interpretation, the retry rails, the token ledger — is implemented and
 tested with no network anywhere. One backend exists (Anthropic, over `reqwest`),
 plus a replay harness that drives the same code from a recorded fixture, and a
 transcript format so a conversation outlives the process holding it
@@ -28,8 +28,8 @@ it. The design and the decision records are in [SPEC.md](SPEC.md).
 
 | Module | Contents | Tests |
 |---|---|---|
-| `model` | `Model`, `Effort`, `Pricing`, `Price` — ids, rates and the 400s | 11 |
-| `cost` | `Cost`, `Usage`, `TurnSpend`, `Ledger` — integer nanodollars | 9 |
+| `model` | `Model`, `Effort` — ids, limits and the 400s | 9 |
+| `usage` | `Usage`, `TurnSpend`, `Ledger` — tokens, as the vendor reported them | 5 |
 | `decision` | `Decision`, `TurnDecision`, `Refusal`, `Derivation`, `StopReason` | 12 |
 | `conv` | `Conversation`, `Message`, `SystemPrompt`, `ToolSet`, `OutputBrief` | 16 |
 | `interpret` | `interpret` — the pure function that replaced the classifier | 20 |
@@ -129,11 +129,9 @@ miss: `the_assistant_turn_is_replayed_unchanged_so_thinking_signatures_survive`,
 `a_delta_for_a_block_that_never_started_is_ignored_rather_than_fatal`,
 `a_recorded_json_body_and_its_stream_assemble_to_the_same_response`.
 
-**Cost arithmetic, worked by hand** so a wrong total shows up as wrong rather
-than plausible: `a_turn_is_priced_from_the_reported_usage_alone`,
-`the_prompt_size_is_the_sum_and_not_the_input_token_field`,
-`crossing_haikus_long_context_threshold_reprices_the_whole_request`,
-`a_run_that_changes_model_is_billed_at_each_turns_own_rates`,
+**Token arithmetic, worked by hand** so a wrong total shows up as wrong rather
+than plausible: `the_prompt_size_is_the_sum_and_not_the_input_token_field`,
+`a_run_that_changes_model_sums_each_turns_usage`,
 `the_ledger_reports_what_the_fixture_said_it_spent_and_not_an_estimate`.
 
 **And that a credential never reaches a log**:
@@ -168,8 +166,7 @@ thinking block bound to one account's conversation.
   nothing, which is this crate's decision; the refusing is
   [`artm-run`'s](../artm-run/SPEC.md#adr-0028--a-ceiling-stops-a-run-as-failed-and-names-the-key-to-raise),
   against `run.max_turns`, `run.max_wall` and `run.max_tokens`, checked before
-  the call rather than after it. What is still missing is a *spend* ceiling in
-  nanodollars: the ledger counts them and no ceiling consults them.
+  the call rather than after it.
 - **`bash` restart is refused, not implemented.** `{"restart": true}` comes back
   as `RefusalKind::UnsupportedToolInput` with a reason the model can act on. It
   needs a `TurnIntent::RestartShell` in artm-shell, which is a change in someone

@@ -1,4 +1,4 @@
-//! Which model artm calls, and what it costs and refuses.
+//! Which model artm calls, and what it accepts and refuses.
 //!
 //! ## Why this is not an enum any more
 //!
@@ -29,19 +29,11 @@
 //! artm knows **nothing**, and each accessor says so in the way that cannot
 //! cause a bad request:
 //!
-//! - [`Model::pricing`] returns `None`. A ledger reports tokens and declines to
-//!   invent a dollar figure, which is the only honest option — see
-//!   [`crate::cost`].
 //! - The `accepts_*` predicates return `false`, so the request builder omits
 //!   every optional parameter rather than sending one a foreign endpoint will
 //!   reject with a 400.
 //! - The limits fall back to conservative figures that no real endpoint is
 //!   smaller than.
-//!
-//! The prices are integers. A rate of `$4.00 / MTok` is exactly 4000
-//! nanodollars per token, every rate in the table divides evenly at that scale,
-//! and cumulative cost over a long run therefore adds up without a float's
-//! drift.
 
 use std::fmt;
 
@@ -103,50 +95,6 @@ impl std::str::FromStr for Effort {
     }
 }
 
-/// A price list, in nanodollars per token.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Price {
-    pub input: u64,
-    pub output: u64,
-    /// Serving a prompt from cache. Published per model rather than derived,
-    /// because the ratio is not uniform.
-    pub cache_read: u64,
-}
-
-impl Price {
-    /// Writing a 5-minute cache entry: 1.25x the input rate.
-    #[must_use]
-    pub const fn cache_write_5m(&self) -> u64 {
-        self.input * 5 / 4
-    }
-
-    /// Writing a 1-hour cache entry: 2x the input rate.
-    #[must_use]
-    pub const fn cache_write_1h(&self) -> u64 {
-        self.input * 2
-    }
-}
-
-/// A model's full price list, including any long-context tier.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Pricing {
-    pub base: Price,
-    /// `(threshold, price)`: once the *prompt* exceeds `threshold` tokens, the
-    /// whole request is billed at `price`.
-    pub long_context: Option<(u64, Price)>,
-}
-
-impl Pricing {
-    /// The rates that apply to a request whose prompt was `prompt_tokens` long.
-    #[must_use]
-    pub const fn tier_for(&self, prompt_tokens: u64) -> Price {
-        match self.long_context {
-            Some((threshold, price)) if prompt_tokens > threshold => price,
-            _ => self.base,
-        }
-    }
-}
-
 /// The longest model id artm will hold.
 ///
 /// Sixty-four bytes is comfortably more than any published id — the longest in
@@ -180,9 +128,9 @@ impl Model {
     pub const Opus55: Self = Self::literal("claude-opus-5-5");
     /// `claude-sonnet-5-5`.
     pub const Sonnet55: Self = Self::literal("claude-sonnet-5-5");
-    /// `claude-haiku-5-5`. Cheap below a 100K prompt; see [`Pricing`].
+    /// `claude-haiku-5-5`. The smallest and fastest tier.
     pub const Haiku55: Self = Self::literal("claude-haiku-5-5");
-    /// `claude-fable-5-2`. The most capable tier, at twice Opus 5.5's price.
+    /// `claude-fable-5-2`. The most capable tier.
     pub const Fable52: Self = Self::literal("claude-fable-5-2");
 }
 
@@ -242,9 +190,9 @@ impl Model {
 
     /// Whether artm has published facts for this model.
     ///
-    /// False does not mean the model is wrong — it means artm has no price
-    /// list and no parameter table for it, and every accessor below will
-    /// answer conservatively rather than guess.
+    /// False does not mean the model is wrong — it means artm has no
+    /// parameter table for it, and every accessor below will answer
+    /// conservatively rather than guess.
     #[must_use]
     pub fn is_known(&self) -> bool {
         Self::ALL.iter().any(|m| m.id() == self.id())
@@ -269,46 +217,6 @@ impl Model {
             )));
         }
         Ok(model)
-    }
-
-    /// Published rates, verified 2026-12-11. `None` for a model artm does not
-    /// price, which is every model that is not Anthropic's.
-    #[must_use]
-    pub fn pricing(&self) -> Option<Pricing> {
-        let id = self.id();
-        if id == Self::Opus55.id() {
-            // $4 / $20 per MTok, cache reads $0.20.
-            return Some(Pricing {
-                base: Price { input: 4_000, output: 20_000, cache_read: 200 },
-                long_context: None,
-            });
-        }
-        if id == Self::Sonnet55.id() {
-            // $2 / $10 per MTok, cache reads $0.10.
-            return Some(Pricing {
-                base: Price { input: 2_000, output: 10_000, cache_read: 100 },
-                long_context: None,
-            });
-        }
-        if id == Self::Haiku55.id() {
-            // $0.10 / $0.50 per MTok up to a 100K prompt, $0.50 / $2.50 above.
-            //
-            // The cache-read rate is the one figure here that is NOT published
-            // per model; the generic rule is ~0.1x base input, which is $0.01 /
-            // MTok = 10 nanodollars. Recorded as a derivation, not as a fact.
-            return Some(Pricing {
-                base: Price { input: 100, output: 500, cache_read: 10 },
-                long_context: Some((100_000, Price { input: 500, output: 2_500, cache_read: 50 })),
-            });
-        }
-        if id == Self::Fable52.id() {
-            // $8 / $40 per MTok, cache reads $0.20.
-            return Some(Pricing {
-                base: Price { input: 8_000, output: 40_000, cache_read: 200 },
-                long_context: None,
-            });
-        }
-        None
     }
 
     /// Context window, in tokens. All four Anthropic models are 1M.
@@ -512,7 +420,6 @@ mod tests {
             let m = Model::anthropic_checked(id).unwrap_or_else(|e| panic!("{id}: {e}"));
             assert_eq!(m.id(), id);
             assert!(!m.is_known(), "{id} must not claim artm knows it");
-            assert_eq!(m.pricing(), None, "{id} must not claim a price");
         }
     }
 
@@ -582,32 +489,6 @@ mod tests {
         assert!(Model::new("   ").is_err());
         assert!(Model::new(&"x".repeat(ID_CAP + 1)).is_err());
         assert!(Model::new(&"x".repeat(ID_CAP)).is_ok(), "exactly the cap must fit");
-    }
-
-    /// Every rate divides evenly at nanodollar scale, which is the premise the
-    /// integer ledger rests on.
-    #[test]
-    fn the_cache_write_premium_is_exact_at_nanodollar_scale() {
-        for m in Model::ALL {
-            let p = m.pricing().expect("a known model is priced");
-            for price in [Some(p.base), p.long_context.map(|(_, q)| q)].into_iter().flatten() {
-                assert_eq!(price.input % 4, 0, "{m}: input rate must divide by 4");
-                assert_eq!(price.cache_write_5m(), price.input + price.input / 4);
-                assert_eq!(price.cache_write_1h(), price.input * 2);
-            }
-        }
-    }
-
-    #[test]
-    fn haiku_crosses_into_a_long_context_tier_and_the_others_do_not() {
-        let haiku = Model::Haiku55.pricing().expect("priced");
-        assert_eq!(haiku.tier_for(100_000).input, 100, "at the threshold, still cheap");
-        assert_eq!(haiku.tier_for(100_001).input, 500, "one token over costs 5x");
-        for m in [Model::Opus55, Model::Sonnet55, Model::Fable52] {
-            let p = m.pricing().expect("priced");
-            assert!(p.long_context.is_none(), "{m} has no long-context tier");
-            assert_eq!(p.tier_for(999_999), p.base);
-        }
     }
 
     #[test]

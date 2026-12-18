@@ -212,7 +212,7 @@ is a `grep -c '#[test]'`.
 | [artm-shell](crates/artm-shell/README.md) | The framed bash: dispatch, capture, the lease | 141 |
 | [artm-sandbox](crates/artm-sandbox/README.md) | The bubblewrap profile, its rails and its argv | 59 |
 | [artm-term](crates/artm-term/README.md) | The local terminal: TTY, compositor, input, the clipboard | 122 |
-| [artm-provider](crates/artm-provider/README.md) | The model call, SSE, interpretation, cost, the probe, the transcript | 161 |
+| [artm-provider](crates/artm-provider/README.md) | The model call, SSE, interpretation, token usage, the probe, the transcript | 161 |
 | [artm-run](crates/artm-run/README.md) | The turn loop, the floor queue, the ceilings, the transcript it writes | 105 |
 | [artm-agent](crates/artm-agent/README.md) | The harness: one agent, one context, one chat | 41 |
 | [artm](crates/artm/README.md) | The client: CLI, protocol, the sidebar and the view, the attach loop, the selection | 562 |
@@ -604,8 +604,8 @@ The second backend was never an HTTP problem. The turn decision is read out of
 Anthropic `tool_use` blocks and the confidence rules depend on them, so the
 obstacle was that `Model` was a closed enum of four Anthropic ids and the
 `Provider` trait returns one — a closed set of model ids is a closed set of
-vendors. `Model` is an open identifier now, cost is an `Option` for models artm
-has no price list for, and `artm-provider`'s OpenAI backend **translates the
+vendors. `Model` is an open identifier now, usage is counted in tokens for every
+model, and `artm-provider`'s OpenAI backend **translates the
 wire and reuses the interpreter**: one decision logic, two wires, so the rule
 about two actionable calls being a refusal cannot drift between them.
 

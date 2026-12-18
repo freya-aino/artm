@@ -24,7 +24,7 @@
 //!   loudly instead.
 //! - **No secrets and no model.** The credential is resolved per process from
 //!   a reference, which is [ADR-0021], and the model is already in the
-//!   transcript's header where the conversation it priced can be seen next to
+//!   transcript's header where the conversation it served can be seen next to
 //!   it.
 //!
 //! [ADR-0040]: ../../../SPEC.md

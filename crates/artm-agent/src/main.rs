@@ -462,7 +462,7 @@ fn run(cli: Cli) -> Result<()> {
     };
     let facts = artm_agent::Facts {
         // A resumed run shows the model its conversation was written against,
-        // because that is what priced the turns already in it. Which model the
+        // because that is what served the turns already in it. Which model the
         // *next* turn asks is still the configuration's, and `/model` changes
         // it.
         model: resumed_model.unwrap_or(resolved.model),

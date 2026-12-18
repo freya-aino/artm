@@ -28,7 +28,7 @@ pub enum Command {
     Key,
     Sandbox,
     Worktree,
-    Cost,
+    Tokens,
     Transcript,
     Clear,
     Retry,
@@ -63,7 +63,7 @@ impl Command {
         Self::Key,
         Self::Sandbox,
         Self::Worktree,
-        Self::Cost,
+        Self::Tokens,
         Self::Transcript,
         Self::Clear,
         Self::Retry,
@@ -82,7 +82,7 @@ impl Command {
             Self::Key => "key",
             Self::Sandbox => "sandbox",
             Self::Worktree => "worktree",
-            Self::Cost => "cost",
+            Self::Tokens => "tokens",
             Self::Transcript => "transcript",
             Self::Clear => "clear",
             Self::Retry => "retry",
@@ -106,7 +106,7 @@ impl Command {
             Self::Key => "type a credential; `/key save` also writes it, 0600",
             Self::Sandbox => "the sandbox in force, and what degraded it",
             Self::Worktree => "where this agent is working, and on what branch",
-            Self::Cost => "what this conversation has spent",
+            Self::Tokens => "the tokens this conversation has used",
             Self::Transcript => "where the conversation is written down",
             Self::Clear => "start a new conversation, keeping the old transcript",
             Self::Retry => "take the last turn again",
@@ -264,7 +264,7 @@ mod tests {
     #[test]
     fn completion_is_over_the_same_table() {
         let c = Command::completions("/c");
-        assert_eq!(c, vec![Command::Cost, Command::Clear]);
+        assert_eq!(c, vec![Command::Clear]);
 
         let s = Command::completions("/s");
         assert_eq!(s, vec![Command::Sandbox, Command::Stop]);

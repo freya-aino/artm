@@ -33,7 +33,7 @@ use std::time::Duration;
 use artm_core::{Confidence, TaskState};
 use artm_shell::TurnIntent;
 
-use crate::cost::TurnSpend;
+use crate::usage::TurnSpend;
 
 /// What one model call decided.
 ///
@@ -379,8 +379,8 @@ pub fn confidence_for(derivations: &[Derivation]) -> Confidence {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cost::Usage;
     use crate::model::Model;
+    use crate::usage::Usage;
 
     fn spend() -> TurnSpend {
         TurnSpend::new(Model::Opus55, Usage::default())

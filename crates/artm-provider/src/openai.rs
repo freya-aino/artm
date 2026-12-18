@@ -10,7 +10,7 @@
 //! ## The one design decision: translate the wire, reuse the interpreter
 //!
 //! artm's turn decision — which tool was called, whether exactly one was,
-//! whether the stop reason means the answer is trustworthy, what it cost — is
+//! whether the stop reason means the answer is trustworthy, what it used — is
 //! [`crate::interpret`], and it is the most carefully tested thing in this
 //! crate. A second backend could have grown its own copy of that logic. It
 //! would have drifted, and it would have drifted in the direction nobody
@@ -58,13 +58,13 @@ use serde_json::{Value, json};
 
 use crate::anthropic::Credential;
 use crate::conv::{ASK_TOOL, BASH_TOOL, Conversation, FINISH_TOOL, Role, ToolSet};
-use crate::cost::{Ledger, TurnSpend, Usage};
 use crate::decision::{Decision, Refusal, StopReason, TurnDecision, confidence_for};
 use crate::interpret::{CallFacts, CommandPolicy, interpret};
 use crate::model::{Effort, Model};
 use crate::provider::{Provider, TurnFuture, TurnPrompt};
 use crate::retry::{Attempt, RetryPolicy, WireFailure, classify};
 use crate::sse::{MessagesResponse, SseDecoder};
+use crate::usage::{Ledger, TurnSpend, Usage};
 
 /// How the backend is configured.
 #[derive(Debug, Clone)]
@@ -338,7 +338,7 @@ pub fn build_request(config: &OpenAiConfig, prompt: &TurnPrompt<'_>) -> Value {
     body.insert("max_completion_tokens".into(), json!(config.max_tokens));
     body.insert("stream".into(), json!(true));
     // Ask for usage on the final chunk. Without it a streamed response reports
-    // no usage at all and every turn would be unpriced and uncounted.
+    // no usage at all and every turn would be uncounted.
     body.insert("stream_options".into(), json!({ "include_usage": true }));
     if config.send_effort
         && let Some(effort) = config.effort
@@ -743,7 +743,7 @@ impl OpenAiProvider {
                                     tracing::debug!(
                                         state = %decision.task_state(),
                                         confidence = ?decision.confidence,
-                                        cost = ?decision.spend.cost,
+                                        output_tokens = decision.spend.usage.output_tokens,
                                         "turn decided"
                                     );
                                     return Ok(decision);
@@ -1128,7 +1128,7 @@ mod tests {
     /// An unknown model must not drag an Anthropic-only parameter along with
     /// it. This is the cross-check between the open model id and this wire.
     #[test]
-    fn a_turn_against_an_unknown_model_is_counted_and_not_priced() {
+    fn a_turn_against_an_unknown_model_is_counted() {
         let c = Completion {
             model: "deepseek-reasoner".into(),
             finish_reason: Some("tool_calls".into()),
@@ -1150,7 +1150,6 @@ mod tests {
         )
         .expect("a decision");
         assert_eq!(d.spend.model.id(), "deepseek-reasoner");
-        assert_eq!(d.spend.cost, None, "artm has no price list for it and must not invent one");
         assert_eq!(d.spend.usage.output_tokens, 10, "the tokens are still counted");
     }
 

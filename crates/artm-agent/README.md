@@ -36,7 +36,7 @@ $ cargo doc --workspace --no-deps
 ? Green. Shall I commit this as "Point the doc links at items a reader can
   reach"?
 » yes, and push it
-◐ awaiting_input · $0.0412
+◐ awaiting_input · 48k in 3.9k out
 ```
 
 ## What is here

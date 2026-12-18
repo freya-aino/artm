@@ -20,13 +20,13 @@ use std::time::Duration;
 use artm_core::{Error, Result};
 use serde_json::Value;
 
-use crate::cost::{Ledger, TurnSpend, Usage};
 use crate::decision::{Decision, Refusal, StopReason, TurnDecision, confidence_for};
 use crate::interpret::{CallFacts, interpret};
 use crate::model::{Effort, Model};
 use crate::provider::{Provider, TurnFuture, TurnPrompt};
 use crate::retry::{Attempt, RetryPolicy, WireFailure, classify};
 use crate::sse::{Assembler, MessagesResponse, SseDecoder};
+use crate::usage::{Ledger, TurnSpend, Usage};
 
 /// One canned answer.
 #[derive(Debug, Clone)]
@@ -330,9 +330,8 @@ mod tests {
             ]
         );
         assert_eq!(p.ledger().turns, 4);
-        // 4 turns at 1000 in / 100 out on Opus 5.5:
-        // 4 * (1000*4000 + 100*20000) = 4 * 6_000_000
-        assert_eq!(p.ledger().cost.nanodollars(), 24_000_000);
+        // 4 turns at 1000 in / 100 out.
+        assert_eq!(p.ledger().usage.output_tokens, 400);
         assert_eq!(p.remaining(), 0);
     }
 
@@ -493,7 +492,7 @@ mod tests {
             a.decision,
             Decision::Act(TurnIntent::Command { command: "cargo test".into(), async_after: None })
         );
-        assert_eq!(a.spend.cost, b.spend.cost);
+        assert_eq!(a.spend.usage, b.spend.usage);
     }
 
     #[test]

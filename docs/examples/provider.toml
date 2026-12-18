@@ -50,10 +50,6 @@ kind = "anthropic"
 # command, so the default should be the cheap one -- was overtaken: what is
 # being defaulted is a coding harness's judgement about what to run next, and
 # capability there is what stops a run walking into a wall.
-#
-# artm has price lists for those four and for nothing else, so a turn served by
-# any other model is counted in tokens and reported without a cost rather than
-# billed at a rate artm would be inventing.
 model = "claude-opus-5-5"
 max_tokens = 8192
 # The only quality-for-spend knob this model generation has: sampling

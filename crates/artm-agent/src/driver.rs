@@ -57,21 +57,35 @@ pub enum Control {
 }
 
 /// What the loop tells the interface.
+/// Running token totals for a conversation, as the vendor reported them.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Tokens {
+    /// Every prompt token sent, cached or not.
+    pub input: u64,
+    /// The part of `input` the vendor served from its cache. Zero from a
+    /// vendor that does not say.
+    pub cached: u64,
+    pub output: u64,
+    /// Turns that came back with usage on them.
+    pub turns: u32,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Update {
     /// Something to put in the transcript.
     Entry(Entry),
     /// Where the run has got to, for the status row.
     State(TaskState),
-    /// What the run has spent, in nanodollars, as the provider's ledger has it.
-    Spent(u64),
+    /// The tokens this run has used so far, as the vendor reported them.
+    ///
+    /// Tokens and nothing else: a vendor reports usage, and that is what is
+    /// shown.
+    Tokens(Tokens),
     /// What the last turn put in front of the model, and the window it had.
     ///
-    /// Separate from [`Self::Spent`] because it answers a different question
-    /// and can be answered when that one cannot: a model artm has no price list
-    /// for still reports its tokens, which is a fact the response carried
-    /// rather than a figure artm would be guessing at. The footer shows it as
-    /// context *remaining*.
+    /// Separate from [`Self::Tokens`] because it answers a different question:
+    /// that is a running total, and this is the last prompt. The footer shows
+    /// it as context *remaining*.
     ///
     /// The **last** turn's prompt rather than a running total, because that is
     /// what the context window actually holds: a sum over turns is a number
@@ -102,7 +116,7 @@ pub enum Update {
     ///
     /// Everything on the screen goes above the fold, command answers included.
     /// That is the whole of the bug this fixed: the conversation was put aside
-    /// and `/cost`, `/worktree` and the rest of the answers from before it went
+    /// and `/tokens`, `/worktree` and the rest of the answers from before it went
     /// on sitting under a note that said a new one had started.
     Cleared,
     /// Every uncommitted file in the worktree, as a sample taken outside this
@@ -360,7 +374,15 @@ pub async fn drive<P: Provider, S: ShellSide>(
             say(updates, Update::Entry(Entry::Note { text }));
         }
         let ledger = provider.ledger();
-        say(updates, Update::Spent(ledger.cost.nanodollars()));
+        say(
+            updates,
+            Update::Tokens(Tokens {
+                input: ledger.usage.prompt_tokens(),
+                cached: ledger.usage.cache_read_input_tokens,
+                output: ledger.usage.output_tokens,
+                turns: ledger.turns,
+            }),
+        );
         if let Some(last) = &ledger.last {
             say(
                 updates,
@@ -917,20 +939,21 @@ mod tests {
         );
     }
 
-    /// What the model spends is reported as it is spent, from the provider's
-    /// own ledger rather than from an estimate here.
+    /// The tokens a turn used are reported as they are used, from the
+    /// provider's own ledger rather than from an estimate here.
     #[test]
-    fn what_a_turn_cost_comes_from_the_providers_ledger() {
+    fn what_a_turn_used_comes_from_the_providers_ledger() {
         let updates = transcript(vec![finishes("nothing to do")], vec![], vec![]);
-        let spent: Vec<u64> = updates
+        let used: Vec<Tokens> = updates
             .iter()
             .filter_map(|u| match u {
-                Update::Spent(n) => Some(*n),
+                Update::Tokens(t) => Some(*t),
                 _ => None,
             })
             .collect();
-        assert_eq!(spent.len(), 1, "one per turn: {spent:?}");
-        assert!(spent[0] > 0, "a turn with usage on it costs something: {spent:?}");
+        assert_eq!(used.len(), 1, "one per turn: {used:?}");
+        assert_eq!(used[0].turns, 1);
+        assert!(used[0].input > 0 || used[0].output > 0, "{used:?}");
     }
 
     /// A step's entries are the model's prose first, then what it did, because

@@ -150,7 +150,7 @@ impl Command {
             // from it: `add <id> <url>`, `set <id> field=value` and `remove
             // <id>`. Named after the shape rather than spelled out, because
             // their own usage lines are what `/vendor add` alone answers with.
-            Self::Vendor => Some("[save] <vendor> [model-id] | add | set | remove"),
+            Self::Vendor => Some("<vendor> | add | set | remove"),
             Self::Key => Some("[save]"),
             _ => None,
         }
@@ -172,9 +172,7 @@ impl Command {
             return Parsed::Message(line.to_owned());
         }
         match Self::ALL.into_iter().find(|c| c.name() == name) {
-            Some(command) => {
-                Parsed::Command { command, argument: argument.trim().to_owned() }
-            }
+            Some(command) => Parsed::Command { command, argument: argument.trim().to_owned() },
             None => Parsed::Unknown(name.to_owned()),
         }
     }
@@ -209,10 +207,7 @@ mod tests {
         );
         assert_eq!(
             Command::parse("/model claude-opus-5-5"),
-            Parsed::Command {
-                command: Command::Model,
-                argument: "claude-opus-5-5".into()
-            }
+            Parsed::Command { command: Command::Model, argument: "claude-opus-5-5".into() }
         );
     }
 

@@ -271,7 +271,7 @@ pub fn candidate(
     {
         return Err(format!(
             "this agent is using {in_force}, and removing it would leave the configuration \
-             naming a vendor that does not exist. `/vendor save <other>` first."
+             naming a vendor that does not exist. `/vendor <other>` first."
         ));
     }
     Ok((next, catalogue))

@@ -110,6 +110,9 @@ pub enum Update {
     /// two, and so the interface stays a thing that is told rather than a thing
     /// that asks.
     Changes(Vec<artm_worktree::worktree::FileChange>),
+    /// What a vendor said it serves, for the model picker a bare `/model`
+    /// opens. `vendor` is its label, for the picker's heading.
+    Models { vendor: String, ids: Vec<String> },
     /// The loop is over and nothing further will arrive.
     Ended,
 }

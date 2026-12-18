@@ -610,6 +610,9 @@ struct Switched {
     /// that could not write the vendor down is exactly the case that produces
     /// one.
     may_save_credential: bool,
+    /// Whether the model chosen before the switch still stands: only when the
+    /// vendor is the one it was chosen for.
+    model_kept: bool,
 }
 
 /// Point this agent at another vendor, and optionally write the choice down.
@@ -630,7 +633,6 @@ fn switch_vendor(
     assembly: &mut Assembly,
     paths: &artm_config::Paths,
     vendor: &artm_provider::Vendor,
-    model: Option<artm_provider::Model>,
     save: bool,
     model_chosen: bool,
 ) -> Result<Switched> {
@@ -646,9 +648,6 @@ fn switch_vendor(
     cfg.vendor = Some(vendor.id.to_owned());
     cfg.base_url = None;
     cfg.credential = artm_config::CredentialSource::default();
-    if let Some(model) = model {
-        cfg.model = model.id().to_owned();
-    }
 
     // Both of these fail the *switch* and not the process, which is ADR-0045's
     // division applied one level down: the interface is open, and an endpoint
@@ -689,34 +688,15 @@ fn switch_vendor(
         resolved.base_url,
         vendor.wire.as_str()
     ));
-    // A model id belongs to the vendor that published it, and artm is not the
-    // authority on anyone's catalogue -- so this is said rather than acted on.
-    //
-    // And when no model was ever chosen there is no "still" about it: the
-    // configuration's default is not the user's, and naming it would be the
-    // assumption `Chosen` exists to stop making.
-    if model.is_none() && !model_chosen {
+    // A model id belongs to the vendor that published it, so another vendor
+    // leaves none chosen: `record_provider` drops it from `provider.toml` and
+    // the interface stops counting it. Picking one is the next step, and the
+    // caller opens the picker for it when the vendor can be asked.
+    let model_kept = model_chosen && was.as_deref() == Some(vendor.id.as_str());
+    if !model_kept {
         notes.push(format!(
-            "no model is chosen yet: `/model <id>` picks one{}, and `/model list` asks {} what \
-             it serves",
-            if vendor.example_model.is_empty() {
-                String::new()
-            } else {
-                format!(" - {} is an example of theirs", vendor.example_model)
-            },
+            "no model is chosen for {} yet: `/model` lists what they serve to pick from",
             vendor.label
-        ));
-    } else if model.is_none() && was.as_deref() != Some(vendor.id.as_str()) {
-        notes.push(format!(
-            "the model is still {}, which {} did not publish: `/model <id>` changes it, and \
-             {} is an example of one of theirs rather than a recommendation",
-            cfg.model,
-            vendor.label,
-            if vendor.example_model.is_empty() {
-                "`/model list` asks them what they serve, and any id".to_owned()
-            } else {
-                vendor.example_model.clone()
-            }
         ));
     }
     // The one thing this function cannot settle, and the reason
@@ -741,12 +721,7 @@ fn switch_vendor(
     }
     let mut may_save_credential = save;
     if save {
-        match artm_config::record_provider(
-            &paths.provider_file(),
-            kind,
-            &vendor.id,
-            model.map(|m| m.id().to_owned()).as_deref(),
-        ) {
+        match artm_config::record_provider(&paths.provider_file(), kind, &vendor.id, None) {
             Ok(keys) => notes.push(format!(
                 "written to {}: {}",
                 paths.provider_file().display(),
@@ -773,7 +748,7 @@ fn switch_vendor(
 
     let endpoint = resolved.base_url;
     assembly.provider = cfg;
-    Ok(Switched { endpoint, credential, notes, may_save_credential })
+    Ok(Switched { endpoint, credential, notes, may_save_credential, model_kept })
 }
 
 /// What `/vendor add`, `set` or `remove` settled, for the interface to draw.
@@ -1091,6 +1066,61 @@ fn copy_note(
 /// hidden, only folded.
 const MODEL_LIST_CAP: usize = 30;
 
+/// Ask one vendor what it serves, for the model picker.
+///
+/// What comes back is an [`Update::Models`] when the vendor listed anything,
+/// and otherwise the note `/model list` would have written for it, with the
+/// way round: an id typed out works whether or not the vendor publishes a
+/// list. Spawned, for [`list_models`]'s reason.
+async fn pick_model(
+    vendor: artm_provider::Vendor,
+    paths: artm_config::Paths,
+    out: mpsc::UnboundedSender<Update>,
+) {
+    let say = |text: String| {
+        let _ = out.send(Update::Entry(Entry::Note { text }));
+    };
+    let http = match artm_provider::models::client() {
+        Ok(http) => http,
+        Err(e) => return say(format!("no models were listed: {e}")),
+    };
+    let credential = match artm_run::settings::vendor_credential(&vendor, Some(&paths)) {
+        None if vendor.needs_key => {
+            let wanted = vendor.env_vars.first().cloned();
+            return say(format!(
+                "{} `/key` takes one.",
+                one_vendor(&vendor, &artm_provider::Listing::NoCredential { wanted })
+            ));
+        }
+        None => None,
+        Some(source) => match artm_run::resolve_credential(&source) {
+            Ok(credential) => Some(credential),
+            Err(e) => {
+                return say(format!(
+                    "{} was not asked - its key could not be read: {e}",
+                    vendor.label
+                ));
+            }
+        },
+    };
+    let listing =
+        artm_provider::models::list(&http, &vendor.base_url, vendor.wire, credential.as_ref())
+            .await;
+    if listing.ids().is_empty() {
+        say(format!(
+            "{}\nthere is nothing to pick from, but `/model <id>` takes an id typed out{}",
+            one_vendor(&vendor, &listing),
+            if vendor.example_model.is_empty() {
+                String::new()
+            } else {
+                format!(" - {} is an example of theirs", vendor.example_model)
+            }
+        ));
+        return;
+    }
+    let _ = out.send(Update::Models { vendor: vendor.label.clone(), ids: listing.ids().to_vec() });
+}
+
 /// Ask the vendors what they serve, and say what each one answered.
 ///
 /// A task of its own, for the reason every other blocking thing here is: each
@@ -1173,7 +1203,7 @@ async fn list_models(
     if !unasked.is_empty() {
         say(format!(
             "not asked, because no key for them is on this machine: {}. `/key` takes one for \
-             the vendor in force and `/key save` writes it down; `/vendor save <id>` switches \
+             the vendor in force and `/key save` writes it down; `/vendor <id>` switches \
              first, so the key is filed where a turn will look for it.",
             unasked.join(", ")
         ));
@@ -1563,9 +1593,22 @@ async fn chat<B: artm_term::RenderBackend>(
                                         } else {
                                             assembly.provider.model = model.id().to_owned();
                                             ui.model_changed(model);
+                                            // Kept, as the vendor is: a model
+                                            // is chosen once, not every start.
+                                            if let Err(e) = artm_config::record_model(
+                                                &paths.provider_file(),
+                                                model.id(),
+                                            ) {
+                                                ui.answer(format!(
+                                                    "this session uses {}, but it was not \
+                                                     written down, so the next start will \
+                                                     ask again: {e}",
+                                                    model.id()
+                                                ));
+                                            }
                                         }
                                     }
-                                    Action::SetVendor { vendor, model, save } => {
+                                    Action::SetVendor { vendor } => {
                                         // The same refusal `/model` makes, for
                                         // the same reason: the provider is
                                         // built inside the task that owns the
@@ -1584,31 +1627,38 @@ async fn chat<B: artm_term::RenderBackend>(
                                                 &mut assembly,
                                                 &paths,
                                                 &vendor,
-                                                model,
-                                                save,
+                                                true,
                                                 ui.facts().chosen.model,
                                             ) {
                                                 Ok(switched) => {
                                                     vendor_id = vendor.id.clone();
-                                                    let ask = !switched.credential.is_ready();
+                                                    let ready = switched.credential.is_ready();
                                                     ui.vendor_changed(
-                                                        vendor,
+                                                        vendor.clone(),
                                                         switched.endpoint,
                                                         switched.credential,
                                                     );
-                                                    if let Some(model) = model {
-                                                        ui.model_changed(model);
-                                                    }
                                                     for note in switched.notes {
                                                         ui.answer(note);
                                                     }
-                                                    // The prompt last, so the
+                                                    // The next step, taken for
+                                                    // the person: a key if
+                                                    // there is none, else the
+                                                    // model, picked from what
+                                                    // the vendor serves. The
+                                                    // prompt last, so the
                                                     // status row it writes is
                                                     // the one left on screen.
-                                                    if ask {
+                                                    if !ready {
                                                         ui.ask_for_credential(
                                                             switched.may_save_credential,
                                                         );
+                                                    } else if !switched.model_kept {
+                                                        tokio::spawn(pick_model(
+                                                            vendor,
+                                                            paths.clone(),
+                                                            asides.clone(),
+                                                        ));
                                                     }
                                                 }
                                                 Err(e) => ui.answer(format!(
@@ -1645,7 +1695,6 @@ async fn chat<B: artm_term::RenderBackend>(
                                                             &mut assembly,
                                                             &paths,
                                                             &vendor,
-                                                            None,
                                                             false,
                                                             ui.facts().chosen.model,
                                                         ) {
@@ -1670,6 +1719,21 @@ async fn chat<B: artm_term::RenderBackend>(
                                             }
                                             Err(e) => ui.answer(format!(
                                                 "the vendors were not changed: {e}"
+                                            )),
+                                        }
+                                    }
+                                    Action::PickModel { vendor } => {
+                                        match ui.catalogue().find(&vendor).cloned() {
+                                            Some(vendor) => {
+                                                tokio::spawn(pick_model(
+                                                    vendor,
+                                                    paths.clone(),
+                                                    asides.clone(),
+                                                ));
+                                            }
+                                            None => ui.answer(format!(
+                                                "{vendor} is no longer in the catalogue: \
+                                                 `/vendor` lists what is"
                                             )),
                                         }
                                     }
@@ -1703,6 +1767,24 @@ async fn chat<B: artm_term::RenderBackend>(
                                         match note {
                                             Ok(where_it_went) => {
                                                 ui.credential_resolved(where_it_went);
+                                                // The key was the step before
+                                                // the model, so the model is
+                                                // the one after it.
+                                                let next = ui
+                                                    .facts()
+                                                    .vendor
+                                                    .clone()
+                                                    .filter(|_| {
+                                                        ui.facts().chosen.vendor
+                                                            && !ui.facts().chosen.model
+                                                    });
+                                                if let Some(vendor) = next {
+                                                    tokio::spawn(pick_model(
+                                                        vendor,
+                                                        paths.clone(),
+                                                        asides.clone(),
+                                                    ));
+                                                }
                                                 ui.push(Entry::Note {
                                                     text: ui.facts().why_no_turn().map_or_else(
                                                         || "credential accepted - say what \

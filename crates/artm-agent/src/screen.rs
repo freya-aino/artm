@@ -50,8 +50,8 @@ use crate::chat::{Chat, Entry};
 use crate::command::{Command, Parsed};
 use crate::composer::Composer;
 use crate::driver::{Control, Update};
-use crate::pane::{self, Pane};
 use crate::facts::{Credential, Facts};
+use crate::pane::{self, Pane};
 use crate::theme::{Glyphs, Palette};
 
 /// The narrowest terminal this interface is honest at.
@@ -136,16 +136,16 @@ pub enum Action {
     /// configuration file -- is answerable only where the paths and the
     /// assembly are.
     ///
-    /// `model` is `None` when the line named none, and the model is then left
-    /// exactly as it was. Not defaulted to the vendor's example: a compiled-in
-    /// catalogue is stale within a month, which is the argument
-    /// [`artm_provider::vendor`] opens with, so an example is shown and never
-    /// silently used.
-    SetVendor {
-        vendor: artm_provider::Vendor,
-        model: Option<artm_provider::Model>,
-        save: bool,
-    },
+    /// Always written down: a vendor is chosen once, and the model is chosen
+    /// after it, from what the vendor serves -- see [`Self::PickModel`].
+    SetVendor { vendor: artm_provider::Vendor },
+    /// A bare `/model`: ask the vendor in force what it serves, and open the
+    /// picker on the answer.
+    ///
+    /// Carried out by the binary for [`Self::ListModels`]'s reason; what comes
+    /// back is an [`Update::Models`], which opens the picker, or a note saying
+    /// why there is nothing to pick from.
+    PickModel { vendor: String },
     /// `/vendor add`, `/vendor set` and `/vendor remove`: change the
     /// catalogue, in artm's `provider.toml`.
     ///
@@ -187,6 +187,18 @@ pub enum Action {
     Handled,
     /// Nothing happened, so nothing needs drawing.
     Ignored,
+}
+
+/// The vendor's model ids, and which of the ones matching the filter is
+/// marked.
+#[derive(Debug, Clone)]
+struct Picker {
+    /// The vendor's label, for the heading.
+    vendor: String,
+    ids: Vec<String>,
+    /// An index into the *filtered* ids, clamped where it is read, for the
+    /// command menu's reason: the list is recomputed from the composer.
+    selected: usize,
 }
 
 /// One line, drawn as marked.
@@ -313,6 +325,14 @@ pub struct Ui {
     /// from the composer on every frame and a stored copy of it would be a
     /// second source of truth for what is on the screen.
     selected: usize,
+    /// The model picker, while it is open: what the vendor said it serves.
+    ///
+    /// Drawn where the command menu is, and answered by the same keys -- the
+    /// arrows move, `Enter` takes, `Esc` leaves -- with the composer as its
+    /// filter, because an aggregator serves hundreds and typing narrows them
+    /// faster than scrolling does. A line that starts with `/` is a command
+    /// again, so the picker never stands between a person and `/help`.
+    picker: Option<Picker>,
     /// What the pointer has marked in the transcript, if anything.
     ///
     /// Dropped whenever what is on the screen moves under it — a new entry, a
@@ -379,6 +399,7 @@ impl Ui {
             catalogue,
             secret: None,
             selected: 0,
+            picker: None,
             marked: None,
             pane: Pane::new(),
             compositor: Compositor::new(size, caps),
@@ -585,6 +606,14 @@ impl Ui {
         endpoint: String,
         credential: Credential,
     ) {
+        // A model id is its vendor's, so a different vendor leaves none chosen
+        // -- the binary has removed it from `provider.toml` for the same reason
+        // -- and a list of the old vendor's ids is no longer a list to pick
+        // from.
+        if self.facts.vendor.as_ref().is_none_or(|was| was.id != vendor.id) {
+            self.facts.chosen.model = false;
+        }
+        self.picker = None;
         self.facts.vendor = Some(vendor);
         self.facts.endpoint = endpoint;
         self.facts.credential = credential;
@@ -648,6 +677,7 @@ impl Ui {
                 self.setup = false;
             }
             Update::Changes(changes) => self.pane.set_changes(changes),
+            Update::Models { vendor, ids } => self.open_picker(vendor, ids),
             Update::Ended => {
                 // Whatever it was running, it is not running it now.
                 self.pane.set_running(None);
@@ -674,11 +704,89 @@ impl Ui {
         let action = self.key_inner(key, ctrl);
         if self.composer.text() != before {
             self.selected = 0;
+            if let Some(picker) = &mut self.picker {
+                picker.selected = 0;
+            }
         }
         if !matches!(action, Action::Ignored) {
             self.dirty = true;
         }
         action
+    }
+
+    /// Open the model picker on what a vendor said it serves.
+    ///
+    /// The model in force is marked first, when the vendor lists it, so
+    /// `Enter` straight away changes nothing.
+    fn open_picker(&mut self, vendor: String, ids: Vec<String>) {
+        if ids.is_empty() {
+            return;
+        }
+        self.setup = false;
+        self.composer.clear();
+        let current = self.facts.model.id();
+        let selected = if self.facts.chosen.model {
+            ids.iter().position(|id| id == current).unwrap_or(0)
+        } else {
+            0
+        };
+        self.note(format!(
+            "pick a model from {vendor}'s {} - type to narrow, Enter takes it, Esc leaves",
+            ids.len()
+        ));
+        self.picker = Some(Picker { vendor, ids, selected });
+    }
+
+    /// The picker's ids that match what is typed, while the picker is the
+    /// thing the keys go to.
+    ///
+    /// `None` when it is closed, over a credential prompt, or while the line
+    /// is a command.
+    fn picking(&self) -> Option<(&Picker, Vec<&str>)> {
+        let picker = self.picker.as_ref()?;
+        let typed = self.composer.text().trim();
+        if self.secret.is_some() || typed.starts_with('/') {
+            return None;
+        }
+        let needle = typed.to_ascii_lowercase();
+        let ids = picker
+            .ids
+            .iter()
+            .filter(|id| id.to_ascii_lowercase().contains(&needle))
+            .map(String::as_str)
+            .collect();
+        Some((picker, ids))
+    }
+
+    /// Move the picker's mark, wrapping.
+    fn move_pick(&mut self, down: bool) -> Action {
+        let len = self.picking().map_or(0, |(_, ids)| ids.len());
+        let Some(picker) = &mut self.picker else { return Action::Ignored };
+        if len == 0 {
+            return Action::Ignored;
+        }
+        let at = picker.selected.min(len - 1);
+        picker.selected = if down { (at + 1) % len } else { (at + len - 1) % len };
+        Action::Handled
+    }
+
+    /// `Enter` in the picker: the marked id, as a model to use and keep.
+    fn take_pick(&mut self) -> Action {
+        let Some((picker, ids)) = self.picking() else { return Action::Ignored };
+        let Some(id) = ids.get(picker.selected.min(ids.len().saturating_sub(1))) else {
+            self.note("nothing the vendor serves matches that - Esc leaves the picker");
+            return Action::Handled;
+        };
+        let picked = artm_provider::Model::new(id);
+        self.picker = None;
+        self.composer.clear();
+        match picked {
+            Ok(model) => Action::SetModel(model),
+            Err(e) => {
+                self.answer(e.to_string());
+                Action::Handled
+            }
+        }
     }
 
     /// The commands the menu is offering, and `None` when it is closed.
@@ -720,6 +828,16 @@ impl Ui {
 
     fn key_inner(&mut self, key: Key, ctrl: bool) -> Action {
         match (key.code, ctrl) {
+            // The picker, while it is open, has the keys a menu has.
+            (KeyCode::Enter, _) if self.picking().is_some() => self.take_pick(),
+            (KeyCode::Up, _) if self.picking().is_some() => self.move_pick(false),
+            (KeyCode::Down, _) if self.picking().is_some() => self.move_pick(true),
+            (KeyCode::Esc, _) | (KeyCode::Char('c'), true) if self.picking().is_some() => {
+                self.picker = None;
+                self.composer.clear();
+                self.note("the model was not changed");
+                Action::Handled
+            }
             // A menu row is what `Enter` takes, the same row `<Tab>` would:
             // typing `/he` and pressing Enter means `/help`, not "there is no
             // /he". A name typed in full is left exactly as typed, so `Enter`
@@ -939,6 +1057,8 @@ impl Ui {
     /// A command is answered here and never reaches the model: `/moddel` is a
     /// typo, and sending it costs money to be told so.
     fn submit(&mut self, text: String) -> Action {
+        // Whatever was submitted, it was not a pick, so the list goes.
+        self.picker = None;
         match Command::parse(&text) {
             Parsed::Message(message) => {
                 self.setup = false;
@@ -1009,9 +1129,8 @@ impl Ui {
                 // because `/help` has to fit on a screen: twelve commands and
                 // ten keys is two screens, and the half that scrolled off was
                 // whichever one the reader was not looking for.
-                let mut text = String::from(
-                    "keys, answered by the line you type into and never sent:\n",
-                );
+                let mut text =
+                    String::from("keys, answered by the line you type into and never sent:\n");
                 for (keys, what) in KEY_HELP {
                     text.push_str(&format!("  {keys:<width$} {what}\n", width = HELP_NAME_COL));
                 }
@@ -1027,9 +1146,8 @@ impl Ui {
                 // has no flags, and it is checked before the id is parsed:
                 // `list` is also a perfectly legal model id at some vendor, and
                 // the one a user who typed it meant is the command.
-                let (word, rest) = argument
-                    .split_once(char::is_whitespace)
-                    .unwrap_or((argument, ""));
+                let (word, rest) =
+                    argument.split_once(char::is_whitespace).unwrap_or((argument, ""));
                 if word.eq_ignore_ascii_case("list") {
                     return self.model_list(rest.trim());
                 }
@@ -1100,14 +1218,15 @@ impl Ui {
         Action::Handled
     }
 
-    /// `/model` with nothing after it: what answers now, and what else could.
+    /// `/model` with nothing after it: what answers now, and the vendor's
+    /// list to pick another from.
     ///
-    /// It lists, because the person who types a bare `/model` is almost always
-    /// about to pick one, and an answer of one id sends them back for a second
-    /// command. The list is the current vendor's, and only when the vendor was
-    /// chosen: an unchosen vendor is the defaults' placeholder, and asking it
-    /// would be the same assumption the status row refuses to make. The same
-    /// goes for the model: an unchosen one is said to be unchosen, not named.
+    /// The person who types a bare `/model` is almost always about to pick
+    /// one, so the answer is a picker rather than an id they would have to
+    /// type back. It is the chosen vendor's list and only that: a vendor is
+    /// chosen first, with `/vendor`, and a model id is that vendor's. An
+    /// unchosen model is said to be unchosen, not named -- the default in the
+    /// configuration is not anybody's choice.
     fn model_current(&mut self) -> Action {
         let current = if self.facts.chosen.model {
             format!(
@@ -1123,20 +1242,21 @@ impl Ui {
         } else {
             "no model is chosen yet".to_owned()
         };
-        let vendor = self
+        let Some((id, label)) = self
             .facts
             .vendor
             .as_ref()
             .filter(|_| self.facts.chosen.vendor)
-            .map(|v| (v.id.clone(), v.label.clone()));
-        if let Some((id, label)) = vendor {
-            self.answer(format!("{current}. Asking {label} what it serves - `/model <id>` picks one"));
-            return Action::ListModels { vendor: Some(id) };
-        }
-        self.answer(format!(
-            "{current}. Asking every vendor with a key what it serves - `/model <id>` picks one"
-        ));
-        Action::ListModels { vendor: None }
+            .map(|v| (v.id.clone(), v.label.clone()))
+        else {
+            self.answer(format!(
+                "{current}, and no vendor is either: `/vendor <id>` picks one, and then \
+                 `/model` lists what it serves"
+            ));
+            return Action::Handled;
+        };
+        self.answer(format!("{current}. Asking {label} what it serves..."));
+        Action::PickModel { vendor: id }
     }
 
     /// `/model list`: which vendor, or all of them.
@@ -1180,50 +1300,40 @@ impl Ui {
 
     /// `/vendor`: the catalogue, or a vendor to use.
     ///
-    /// Three forms, and the reason there are three rather than one is that
-    /// "configure a vendor" is three separate questions a user arrives with:
+    /// Two forms, besides the catalogue edits:
     ///
     /// - **`/vendor`** lists what artm can reach and which entries already have
-    ///   a key. This is the one that existed first, and it is still what the
-    ///   interface opens with when a turn cannot be taken.
-    /// - **`/vendor <id>`** sends this agent's turns there. If a key for it is
-    ///   already resolvable the switch is complete; if not, the key prompt opens
-    ///   on the spot, because the next thing that user was going to type is
-    ///   `/key` and making them find out is a round trip for nothing.
-    /// - **`/vendor save <id>`** also writes the choice to artm's
-    ///   `provider.toml`, and tells the key prompt to write the key too. The
-    ///   pair is the point: a key saved for a vendor no configuration names is
-    ///   a secret on disk that nothing ever reads, because
-    ///   `resolve_provider_in` reaches for a saved credential *under the vendor
-    ///   the configuration names*. `save` spelled the way `/key save` spells
-    ///   it, so there is one word for "and write it down" in this interface.
+    ///   a key. It is what the interface opens with when a turn cannot be
+    ///   taken.
+    /// - **`/vendor <id>`** sends this agent's turns there, and writes the
+    ///   choice to artm's `provider.toml`, so a vendor is chosen once rather
+    ///   than every session. If a key for it is not resolvable the key prompt
+    ///   opens on the spot; if one is, the model picker follows.
     ///
-    /// A model id may follow the vendor, for the switch that would otherwise
-    /// need two commands. Nothing is guessed when it is absent: the model stays
-    /// as it was, and the binary says so when it is the previous vendor's.
+    /// It takes a vendor and nothing else. The model is chosen after, from
+    /// what the vendor says it serves, which is a list this line could only
+    /// guess at. `save` in front is still accepted, as the word that used to
+    /// be needed for what now always happens.
     fn vendor(&mut self, argument: &str) -> Action {
         let mut words = argument.split_whitespace();
         let first = words.next();
-        let (save, id) = match first {
+        let id = match first {
             // No argument: the catalogue, drawn over the transcript.
             None => {
                 self.setup = true;
                 self.scroll = 0;
                 return Action::Handled;
             }
-            Some(word) if word.eq_ignore_ascii_case("save") => (true, words.next()),
+            Some(word) if word.eq_ignore_ascii_case("save") => words.next(),
             Some(word) if word.eq_ignore_ascii_case("add") => return self.vendor_add(argument),
             Some(word) if word.eq_ignore_ascii_case("set") => return self.vendor_set(argument),
             Some(word) if word.eq_ignore_ascii_case("remove") => {
                 return self.vendor_remove(argument);
             }
-            Some(word) => (false, Some(word)),
+            Some(word) => Some(word),
         };
         let Some(id) = id else {
-            self.answer(
-                "`/vendor save` needs a vendor to save: `/vendor save groq`. `/vendor` with \
-                 nothing after it lists them.",
-            );
+            self.answer("`/vendor <id>` picks a vendor: `/vendor groq`. `/vendor` lists them.");
             return Action::Handled;
         };
         let Some(vendor) = self.catalogue.find(id).cloned() else {
@@ -1238,40 +1348,15 @@ impl Ui {
             ));
             return Action::Handled;
         };
-        let model = match words.next() {
-            None => None,
-            Some(id) => match artm_provider::Model::new(id) {
-                Ok(model) => Some(model),
-                Err(e) => {
-                    self.answer(e.to_string());
-                    return Action::Handled;
-                }
-            },
-        };
         if let Some(extra) = words.next() {
-            // `save` is carried into the suggestion rather than dropped from
-            // it: a line the user can copy has to mean what they asked for, and
-            // a correction that quietly turns a saved switch into a
-            // session-only one is a worse answer than the error it replaces.
             self.answer(format!(
-                "/vendor takes a vendor and at most a model, so {extra:?} is one word too \
-                 many: `/vendor {}{} {}`.",
-                if save { "save " } else { "" },
-                vendor.id,
-                model.map_or_else(
-                    || {
-                        if vendor.example_model.is_empty() {
-                            "<model-id>".to_owned()
-                        } else {
-                            vendor.example_model.clone()
-                        }
-                    },
-                    |m| m.id().to_owned()
-                )
+                "/vendor takes a vendor and nothing else, so {extra:?} was not used: \
+                 `/vendor {}` picks it, and `/model` then lists what it serves.",
+                vendor.id
             ));
             return Action::Handled;
         }
-        Action::SetVendor { vendor, model, save }
+        Action::SetVendor { vendor }
     }
 
     /// The words after `/vendor <verb>`, or `None` having said what was wrong.
@@ -1724,7 +1809,8 @@ impl Ui {
         // people have already read a thousand times. The branch yields first, then the
         // directory is clipped from the left, keeping the end of the path --
         // the part that differs between two checkouts.
-        let mut bottom = StyledLine::new(vec![p.chrome_span(format!("{}{} ", b.bottom_left, b.horizontal))]);
+        let mut bottom =
+            StyledLine::new(vec![p.chrome_span(format!("{}{} ", b.bottom_left, b.horizontal))]);
         let room = inner.saturating_sub(4);
         let ws = &self.facts.workspace;
         let branch = ws.branch.clone();
@@ -1777,8 +1863,8 @@ impl Ui {
         // The same arithmetic a pointer is resolved through, so the highlight
         // and the text cannot be a row apart. See `Self::layout`.
         let used = rows.len() + self.bottom_rows();
-        let menu = self
-            .menu_lines(width, height.saturating_sub(used).saturating_sub(MIN_TRANSCRIPT_ROWS));
+        let menu =
+            self.menu_lines(width, height.saturating_sub(used).saturating_sub(MIN_TRANSCRIPT_ROWS));
         let placed = self.layout();
         let room = usize::from(placed.rows);
 
@@ -1959,10 +2045,12 @@ impl Ui {
 
         // The wordmark inside the box, which is where it does the most work:
         // what this program is, said once, at the top of the page.
-        out.push(self.boxed(
-            StyledLine::new(vec![Span::colour("artm", p.accent).with(Attrs::BOLD)]),
-            inner,
-        ));
+        out.push(
+            self.boxed(
+                StyledLine::new(vec![Span::colour("artm", p.accent).with(Attrs::BOLD)]),
+                inner,
+            ),
+        );
         for (label, value) in &facts {
             // Two rows a fact, at most. A task is the one value here with no
             // length anybody controls, and a block that grew with it would take
@@ -2091,6 +2179,58 @@ impl Ui {
         line
     }
 
+    /// The model picker, as rows above the composer: a heading, then the ids
+    /// that match what is typed, the marked one carrying the menu's mark.
+    ///
+    /// The window follows the mark, and a list that does not fit says how much
+    /// is left out, both for the command menu's reasons.
+    fn picker_lines(&self, width: u16, cap: usize) -> Vec<StyledLine> {
+        let Some((picker, ids)) = self.picking() else { return Vec::new() };
+        let width = usize::from(width);
+        let mut lines = Vec::new();
+        let heading = if ids.is_empty() {
+            format!("{}: nothing matches - Esc leaves", picker.vendor)
+        } else {
+            format!("{}: {} of {}", picker.vendor, ids.len(), picker.ids.len())
+        };
+        lines.push(StyledLine::new(vec![
+            Span::plain(clip(&heading, width, self.glyphs)).with(Attrs::DIM),
+        ]));
+        let rows = cap.saturating_sub(1);
+        if rows == 0 || ids.is_empty() {
+            return lines;
+        }
+        let selected = picker.selected.min(ids.len() - 1);
+        let fits = ids.len() <= rows;
+        let shown = if fits { ids.len() } else { rows.saturating_sub(1).max(1) };
+        let first = if selected < shown { 0 } else { selected + 1 - shown };
+        let current = self.facts.chosen.model.then(|| self.facts.model.id());
+        for (i, id) in ids[first..first + shown].iter().enumerate() {
+            let is_selected = first + i == selected;
+            let mut line = StyledLine::default();
+            if is_selected {
+                line.push(
+                    Span::colour(self.glyphs.select(), self.palette.accent).with(Attrs::BOLD),
+                );
+            } else {
+                line.push(Span::plain("  "));
+            }
+            let room = width.saturating_sub(line.len());
+            let in_force = current == Some(*id);
+            let text = if in_force { format!("{id}  (in use)") } else { (*id).to_owned() };
+            let span = Span::plain(clip(&text, room, self.glyphs));
+            line.push(if is_selected { span.with(Attrs::BOLD) } else { span });
+            lines.push(line);
+        }
+        if !fits && first + shown < ids.len() {
+            let rest = ids.len() - first - shown;
+            lines.push(StyledLine::new(vec![
+                Span::plain(format!("  +{rest} more")).with(Attrs::DIM),
+            ]));
+        }
+        lines
+    }
+
     /// The commands that match what is being typed, as rows above the
     /// composer.
     ///
@@ -2117,6 +2257,9 @@ impl Ui {
         // work there, so the list of them has to be reachable there.
         if cap == 0 {
             return Vec::new();
+        }
+        if self.picking().is_some() {
+            return self.picker_lines(width, cap);
         }
         let candidates = self.menu();
         if candidates.is_empty() {
@@ -2295,7 +2438,7 @@ impl Ui {
             // used to say "say what this agent is for" to a resumed run that
             // was waiting on an answer to a question already above it.
             let hint = if !self.facts.chosen.vendor {
-                "choose a vendor to start - /vendor <id> <model-id>, /help for the rest"
+                "choose a vendor to start - /vendor <id>, then /model"
             } else if !self.facts.chosen.model {
                 "choose a model to start - /model <id>, or /model list"
             } else if !self.facts.can_take_a_turn() {
@@ -2518,7 +2661,7 @@ impl Ui {
         } else if !self.facts.chosen.model {
             out.push(StyledLine::new(vec![
                 Span::colour("no model chosen", p.attention).with(Attrs::BOLD),
-                Span::plain("  `/model <id>` picks one, `/model list` asks the vendor")
+                Span::plain("  `/model` lists what the vendor serves to pick from")
                     .with(Attrs::DIM),
             ]));
         } else if let Credential::Missing { source, why } = &self.facts.credential {
@@ -2539,32 +2682,20 @@ impl Ui {
         // other vendor already in their shell needs the switch and nothing
         // else, and the list below shows the id that goes after it.
         let ready_one = self.catalogue.ready().first().copied();
+        let example = ready_one
+            .or_else(|| self.catalogue.iter().next())
+            .map_or_else(|| "<id>".to_owned(), |v| v.id.clone());
         let switch = if self.facts.chosen.vendor {
-            match ready_one {
-                Some(v) => format!(
-                    "Switch vendor with `/vendor <id>`, using the id in the first column - \
-                     `/vendor {}` for one whose key is already here, `/vendor save {}` to keep \
-                     it.",
-                    v.id, v.id
-                ),
-                None => "Switch vendor with `/vendor <id>`, using the id in the first column; \
-                         `/vendor save <id>` also keeps it for next time."
-                    .to_owned(),
-            }
-        } else {
-            // Nothing to switch *from*. The example is a ready vendor with its
-            // own example model, so the line is one that would work as typed.
-            let example = ready_one.or_else(|| self.catalogue.iter().next()).map_or_else(
-                String::new,
-                |v| {
-                    let model =
-                        if v.example_model.is_empty() { "<model-id>" } else { &v.example_model };
-                    format!(" - for example `/vendor {} {model}`", v.id)
-                },
-            );
             format!(
-                "Choose one with `/vendor <id> <model-id>`, using the id in the first \
-                 column{example}. `/vendor save` in front keeps the choice for next time."
+                "Switch vendor with `/vendor <id>`, using the id in the first column - \
+                 `/vendor {example}`, say. The choice is kept for next time, and `/model` then \
+                 lists what that vendor serves."
+            )
+        } else {
+            format!(
+                "Choose one with `/vendor <id>`, using the id in the first column - \
+                 `/vendor {example}`, say. It is kept for next time, and `/model` then lists \
+                 what that vendor serves to pick from."
             )
         };
         for line in wrap(&switch, usize::from(width)) {
@@ -3041,10 +3172,8 @@ mod tests {
         ui.push(Entry::You { text: "one".to_owned() });
         let row = first_transcript_row(&ui);
         ui.mouse(press(row));
-        let wheel = artm_term::MouseEvent {
-            wheel: Some(artm_term::Wheel::Up),
-            ..at(row, 4, true, false)
-        };
+        let wheel =
+            artm_term::MouseEvent { wheel: Some(artm_term::Wheel::Up), ..at(row, 4, true, false) };
         assert_eq!(ui.mouse(wheel), Action::Ignored);
         assert!(ui.marked().is_some(), "the mark survived the notch");
     }
@@ -3141,10 +3270,9 @@ mod tests {
         let mut ui = Ui::with_catalogue(SIZE, caps(), ready_facts(), catalogue);
 
         match ui.key_for("/vendor lumo") {
-            Action::SetVendor { vendor, model, save } => {
+            Action::SetVendor { vendor } => {
                 assert_eq!(vendor.id, "lumo");
                 assert_eq!(vendor.base_url, "https://api.lumo.example/v1");
-                assert!(model.is_none() && !save);
             }
             other => panic!("a declared vendor must be switchable: {other:?}"),
         }
@@ -3338,8 +3466,7 @@ mod tests {
         assert!(!ui.in_secret(), "and the prompt is down");
         assert!(ui.composer().is_empty(), "the composer does not keep it");
 
-        let transcript =
-            ui.chat().entries().iter().map(|e| format!("{e:?}")).collect::<String>();
+        let transcript = ui.chat().entries().iter().map(|e| format!("{e:?}")).collect::<String>();
         assert!(!transcript.contains("sk-ant"), "it must not be an entry: {transcript}");
         let after = texts(&ui).join("\n");
         assert!(!after.contains("sk-ant"), "nor on the screen afterwards: {after}");
@@ -3540,11 +3667,7 @@ mod tests {
     fn a_named_vendor_is_carried_out_to_the_binary() {
         let mut ui = ui();
         match ui.key_for("/vendor groq") {
-            Action::SetVendor { vendor, model, save } => {
-                assert_eq!(vendor.id, "groq");
-                assert_eq!(model, None, "none was named, so none is invented");
-                assert!(!save, "writing it down is asked for, never assumed");
-            }
+            Action::SetVendor { vendor } => assert_eq!(vendor.id, "groq"),
             other => panic!("a named vendor must reach the binary: {other:?}"),
         }
         // And the case it was typed in is not the case the catalogue uses.
@@ -3554,22 +3677,25 @@ mod tests {
         }
     }
 
-    /// `save` spelled as `/key save` spells it, and a model after the vendor,
-    /// because arriving at a new vendor with the previous one's model is a 404.
+    /// `save` is the word that used to be needed, and still means what it did.
     #[test]
-    fn save_and_a_model_are_both_carried_in_the_one_command() {
+    fn save_in_front_is_still_accepted() {
         let mut ui = ui();
-        match ui.key_for("/vendor save groq llama-3.3-70b-versatile") {
-            Action::SetVendor { vendor, model, save } => {
-                assert_eq!(vendor.id, "groq");
-                assert_eq!(
-                    model.map(|m| m.id().to_owned()).as_deref(),
-                    Some("llama-3.3-70b-versatile")
-                );
-                assert!(save);
-            }
+        match ui.key_for("/vendor save groq") {
+            Action::SetVendor { vendor } => assert_eq!(vendor.id, "groq"),
             other => panic!("{other:?}"),
         }
+    }
+
+    /// A model is picked after the vendor, not on its line: the line is
+    /// refused and says what to type instead.
+    #[test]
+    fn a_model_on_the_vendor_line_is_refused() {
+        let mut ui = ui();
+        assert_eq!(ui.key_for("/vendor groq llama-3.3-70b-versatile"), Action::Handled);
+        let text = last_note(&ui);
+        assert!(text.contains("`/vendor groq`"), "{text}");
+        assert!(text.contains("/model"), "{text}");
     }
 
     /// A vendor artm does not have is answered here, with the alternatives, and
@@ -3591,28 +3717,8 @@ mod tests {
     fn save_with_no_vendor_after_it_asks_for_one() {
         let mut ui = ui();
         assert_eq!(ui.key_for("/vendor save"), Action::Handled);
-        assert!(last_note(&ui).contains("needs a vendor"), "{}", last_note(&ui));
+        assert!(last_note(&ui).contains("`/vendor <id>`"), "{}", last_note(&ui));
         assert!(!ui.in_setup(), "the answer is in the transcript, where it can be read");
-    }
-
-    /// Two ids and a third word is a typo, and a typo that reached the binary
-    /// would switch vendors on the strength of a misreading.
-    #[test]
-    fn a_word_too_many_is_refused_and_shows_the_line_that_was_meant() {
-        let mut ui = ui();
-        assert_eq!(ui.key_for("/vendor groq llama oops"), Action::Handled);
-        let text = last_note(&ui);
-        assert!(text.contains("one word too many"), "{text}");
-        assert!(text.contains("/vendor groq llama"), "{text}");
-    }
-
-    /// A model id this interface cannot hold is caught before the switch, not
-    /// after it.
-    #[test]
-    fn a_model_that_is_not_a_usable_id_stops_the_switch() {
-        let mut ui = ui();
-        assert_eq!(ui.key_for(&format!("/vendor groq {}", "x".repeat(300))), Action::Handled);
-        assert!(!last_note(&ui).is_empty());
     }
 
     /// The switch the binary carried out is what the status row then says.
@@ -3626,7 +3732,9 @@ mod tests {
             "https://api.groq.com/openai/v1".to_owned(),
             Credential::Ready { source: "environment variable $GROQ_API_KEY".to_owned() },
         );
-        assert!(ui.facts().can_take_a_turn());
+        // Ready but for the model: the one before was another vendor's.
+        assert!(!ui.facts().can_take_a_turn());
+        assert!(ui.facts().why_no_turn().is_some_and(|w| w.contains("no model")));
         assert_eq!(ui.facts().endpoint, "https://api.groq.com/openai/v1");
         assert_eq!(ui.facts().vendor.as_ref().map(|v| v.id.as_str()), Some("groq"));
     }
@@ -3832,24 +3940,102 @@ mod tests {
         assert!(format!("{:?}", ui.chat().last().expect("an answer")).contains("64"));
     }
 
-    /// `/model` with no argument says what is chosen and lists the vendor's.
+    /// `/model` with no argument says what is chosen and asks the vendor.
     #[test]
-    fn model_with_no_argument_lists_the_current_vendor() {
+    fn model_with_no_argument_asks_the_vendor_in_force() {
         let mut ui = ui();
-        assert_eq!(ui.key_for("/model"), Action::ListModels { vendor: Some("anthropic".to_owned()) });
+        assert_eq!(ui.key_for("/model"), Action::PickModel { vendor: "anthropic".to_owned() });
         let text = format!("{:?}", ui.chat().last().expect("an answer"));
         assert!(text.contains("opus-5-5"), "{text}");
     }
 
-    /// An unchosen model is not named, and an unchosen vendor is not asked.
+    /// An unchosen model is not named, and with no vendor there is nobody to
+    /// ask: the answer says which comes first.
     #[test]
-    fn model_with_no_argument_names_nothing_unchosen() {
+    fn model_with_no_vendor_says_to_choose_one_first() {
         let mut ui = ui();
         ui.facts.chosen = crate::facts::Chosen::NEITHER;
-        assert_eq!(ui.key_for("/model"), Action::ListModels { vendor: None });
+        assert_eq!(ui.key_for("/model"), Action::Handled);
         let text = format!("{:?}", ui.chat().last().expect("an answer"));
         assert!(text.contains("no model is chosen"), "{text}");
+        assert!(text.contains("/vendor <id>"), "{text}");
         assert!(!text.contains("opus"), "{text}");
+    }
+
+    fn models(ids: &[&str]) -> Update {
+        Update::Models {
+            vendor: "Kimi Coding".to_owned(),
+            ids: ids.iter().map(|&id| id.to_owned()).collect(),
+        }
+    }
+
+    /// The vendor's answer opens a picker: the arrows move, Enter takes.
+    #[test]
+    fn the_picker_takes_the_marked_id() {
+        let mut ui = ui();
+        ui.facts.chosen.model = false;
+        ui.apply(models(&["kimi-for-coding", "kimi-k2", "kimi-k2-turbo"]));
+        let drawn = texts(&ui).join("\n");
+        assert!(drawn.contains("kimi-k2-turbo"), "the ids are on the screen: {drawn}");
+        assert_eq!(ui.key(Key::plain(KeyCode::Down)), Action::Handled);
+        match ui.key(Key::plain(KeyCode::Enter)) {
+            Action::SetModel(model) => assert_eq!(model.id(), "kimi-k2"),
+            other => panic!("{other:?}"),
+        }
+        assert!(ui.picker.is_none(), "taking one closes it");
+    }
+
+    /// Typing narrows the list, and the mark goes back to its head.
+    #[test]
+    fn typing_narrows_the_picker() {
+        let mut ui = ui();
+        ui.facts.chosen.model = false;
+        ui.apply(models(&["kimi-for-coding", "kimi-k2", "kimi-k2-turbo"]));
+        typed(&mut ui, "turbo");
+        match ui.key(Key::plain(KeyCode::Enter)) {
+            Action::SetModel(model) => assert_eq!(model.id(), "kimi-k2-turbo"),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// Esc leaves the model as it was, and a `/` makes the line a command again.
+    #[test]
+    fn the_picker_gives_way_to_esc_and_to_commands() {
+        let mut ui = ui();
+        ui.apply(models(&["a", "b"]));
+        assert_eq!(ui.key(Key::plain(KeyCode::Esc)), Action::Handled);
+        assert!(ui.picker.is_none());
+
+        ui.apply(models(&["a", "b"]));
+        typed(&mut ui, "/help");
+        assert_eq!(ui.key(Key::plain(KeyCode::Enter)), Action::Handled);
+        assert!(ui.picker.is_none(), "a command closes it");
+    }
+
+    /// The model in force is where the mark starts.
+    #[test]
+    fn the_picker_starts_on_the_model_in_force() {
+        let mut ui = ui();
+        let current = ui.facts.model.id().to_owned();
+        ui.apply(models(&["first", &current, "last"]));
+        match ui.key(Key::plain(KeyCode::Enter)) {
+            Action::SetModel(model) => assert_eq!(model.id(), current),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// Another vendor's model is not a choice: the switch leaves none chosen.
+    #[test]
+    fn another_vendor_leaves_no_model_chosen() {
+        let mut ui = ui();
+        assert!(ui.facts.chosen.model);
+        let groq = ui.catalogue().find("groq").cloned().expect("groq");
+        ui.vendor_changed(
+            groq,
+            "https://api.groq.com/openai/v1".to_owned(),
+            ui.facts.credential.clone(),
+        );
+        assert!(!ui.facts.chosen.model);
     }
 
     // ---- layout ----
@@ -3910,18 +4096,12 @@ mod tests {
                     Key::new(KeyCode::Right, Mods::ALT),
                 ],
             ),
-            (
-                "^W / Ctrl+Backspace",
-                &[Key::ctrl('w'), Key::new(KeyCode::Backspace, Mods::CTRL)],
-            ),
+            ("^W / Ctrl+Backspace", &[Key::ctrl('w'), Key::new(KeyCode::Backspace, Mods::CTRL)]),
             ("^K", &[Key::ctrl('k')]),
             ("^U", &[Key::ctrl('u')]),
             ("Delete", &[Key::plain(KeyCode::Delete)]),
             ("^L", &[Key::ctrl('l')]),
-            ("PageUp / PageDown", &[
-                Key::plain(KeyCode::PageUp),
-                Key::plain(KeyCode::PageDown),
-            ]),
+            ("PageUp / PageDown", &[Key::plain(KeyCode::PageUp), Key::plain(KeyCode::PageDown)]),
         ];
         assert_eq!(
             rows.len(),
@@ -4073,20 +4253,6 @@ mod tests {
                 "at {cols} columns the /help row is name and padding alone: {row:?}"
             );
         }
-    }
-
-    /// A correction the user can copy has to mean what they asked for.
-    #[test]
-    fn one_word_too_many_keeps_the_save_the_user_typed() {
-        let mut ui = ui();
-        typed(&mut ui, "/vendor save groq llama-3.3-70b-versatile oops");
-        assert_eq!(ui.key(Key::plain(KeyCode::Enter)), Action::Handled);
-        let note = last_note(&ui);
-        assert!(note.contains("one word too many"), "{note}");
-        assert!(
-            note.contains("`/vendor save groq llama-3.3-70b-versatile`"),
-            "the suggestion dropped the save: {note}"
-        );
     }
 
     #[test]
@@ -4361,7 +4527,11 @@ mod tests {
         typed(&mut ui, "/");
         let listed = texts(&ui).join("\n");
         for c in Command::ALL {
-            assert!(listed.contains(&format!("/{}", c.name())), "{} is missing: {listed}", c.name());
+            assert!(
+                listed.contains(&format!("/{}", c.name())),
+                "{} is missing: {listed}",
+                c.name()
+            );
         }
         assert!(listed.contains(Command::Help.summary()), "with what each does: {listed}");
 
@@ -4699,11 +4869,8 @@ mod tests {
     fn an_entry_is_coloured_along_its_whole_length() {
         let mut ui = ui();
         ui.push(Entry::You { text: "a thing I typed".to_owned() });
-        let row = ui
-            .rows()
-            .into_iter()
-            .find(|l| l.text().contains("a thing I typed"))
-            .expect("the row");
+        let row =
+            ui.rows().into_iter().find(|l| l.text().contains("a thing I typed")).expect("the row");
         let p = ui.palette();
         assert!(
             row.spans().iter().any(|s| s.text.contains("a thing I typed") && s.fg == p.you),
@@ -4876,5 +5043,3 @@ mod tests {
         }
     }
 }
-
-

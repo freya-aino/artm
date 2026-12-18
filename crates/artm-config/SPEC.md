@@ -38,13 +38,13 @@ A workspace overlay lives in `<workspace>/.artm/config.toml`. The runtime
 directory fallback must never be world-writable `/tmp`.
 
 `provider.toml` in the user's own directory is also the **one file this crate
-writes**: `record::record_provider` puts a vendor there when `/vendor save`
-asks it to, because a key saved for a vendor no configuration names is a secret
+writes**: `record::record_provider` puts a vendor there when `/vendor`
+chooses one, and `record::record_model` the model `/model` picks, because a key saved for a vendor no configuration names is a secret
 on disk that nothing ever reads. It parses the file, sets `kind`, `vendor` and
-optionally `model`, removes a `base_url` or a `credential` the new vendor
+optionally `model` (dropping a saved one when the vendor changes), removes a `base_url` or a `credential` the new vendor
 contradicts, and keeps every other key, in every other table, with its value.
 What it does not keep is the *document*: the file is parsed to a table and
-re-rendered, so comments and blank lines in it do not survive a `/vendor save`.
+re-rendered, so comments and blank lines in it do not survive a `/vendor`.
 That is the price of not taking a `toml_edit` dependency for one function, and
 it is bounded by whose file this is -- `provider.toml` is the layer artm itself
 writes, and a user with something to say about their configuration says it in

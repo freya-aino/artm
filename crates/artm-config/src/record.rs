@@ -69,6 +69,11 @@ pub fn record_provider(
     let table = provider_table(&mut doc, path)?;
 
     let mut set = Vec::new();
+    // A model id is the vendor's, so the one written for another vendor goes
+    // when the vendor changes: kept, it would start the next session on a
+    // model the new vendor never published, and call that a choice.
+    let other_vendor =
+        table.get("vendor").and_then(toml::Value::as_str).is_some_and(|was| was != vendor);
     table.insert("kind".to_owned(), toml::Value::String(kind.name().to_owned()));
     set.push(format!("kind = {:?}", kind.name()));
     table.insert("vendor".to_owned(), toml::Value::String(vendor.to_owned()));
@@ -76,6 +81,8 @@ pub fn record_provider(
     if let Some(model) = model {
         table.insert("model".to_owned(), toml::Value::String(model.to_owned()));
         set.push(format!("model = {model:?}"));
+    } else if other_vendor && table.remove("model").is_some() {
+        set.push("model removed".to_owned());
     }
     // Rule 3: an endpoint or a credential the previous choice left behind beats
     // the vendor just chosen, so choosing a vendor removes them.
@@ -87,6 +94,18 @@ pub fn record_provider(
 
     write(path, &doc)?;
     Ok(set)
+}
+
+/// Record the model in a `provider.toml`, and nothing else.
+///
+/// The second half of choosing: `/vendor` writes the vendor, and this writes
+/// the model picked from what that vendor serves. Every other key is left as
+/// it was, by rule 2.
+pub fn record_model(path: &Path, model: &str) -> Result<()> {
+    let mut doc = read(path)?;
+    provider_table(&mut doc, path)?
+        .insert("model".to_owned(), toml::Value::String(model.to_owned()));
+    write(path, &doc)
 }
 
 /// Write one `[[provider.vendors]]` entry into a `provider.toml`, replacing
@@ -285,6 +304,35 @@ mod tests {
         assert!(!text.contains("OLD_KEY"), "{text}");
         assert!(set.iter().any(|s| s == "base_url removed"), "{set:?}");
         assert!(set.iter().any(|s| s == "credential removed"), "{set:?}");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// A model belongs to its vendor: switching vendor drops it, and naming
+    /// the same vendor again keeps it.
+    #[test]
+    fn a_model_goes_with_the_vendor_it_was_chosen_for() {
+        let path = dir().join("model-goes.toml");
+        std::fs::write(&path, "[provider]\nvendor = \"groq\"\nmodel = \"llama\"\n")
+            .expect("a file");
+        record_provider(&path, ProviderKind::OpenAiCompatible, "groq", None).expect("written");
+        assert!(std::fs::read_to_string(&path).expect("the file").contains("llama"));
+        let set = record_provider(&path, ProviderKind::OpenAiCompatible, "kimi-coding", None)
+            .expect("written");
+        assert!(!std::fs::read_to_string(&path).expect("the file").contains("llama"));
+        assert!(set.iter().any(|s| s == "model removed"), "{set:?}");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// The model is written beside the vendor, and the vendor is left alone.
+    #[test]
+    fn a_model_is_written_without_touching_the_rest() {
+        let path = dir().join("model-only.toml");
+        std::fs::write(&path, "[provider]\nvendor = \"groq\"\n").expect("a file");
+        record_model(&path, "kimi-for-coding").expect("written");
+        let back: toml::Table =
+            toml::from_str(&std::fs::read_to_string(&path).expect("the file")).expect("parses");
+        assert_eq!(back["provider"]["vendor"].as_str(), Some("groq"));
+        assert_eq!(back["provider"]["model"].as_str(), Some("kimi-for-coding"));
         let _ = std::fs::remove_file(&path);
     }
 

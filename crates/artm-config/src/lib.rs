@@ -26,7 +26,7 @@ use artm_core::{Error, Result};
 pub use discover::Paths;
 pub use keymap::{Chord, Focus, Key, KeyCode, KeyProblem, Keymap, Mode, Mods, When};
 pub use layer::{Document, Layer, Merged, Origin};
-pub use record::{forget_vendor, record_provider, record_vendor};
+pub use record::{forget_vendor, record_model, record_provider, record_vendor};
 pub use schema::{
     BudgetConfig, Bytes, Config, CredentialSource, CwdPolicy, DaemonConfig, Defaults, EffortLevel,
     FailurePolicy, HarnessAsserts, HarnessReport, HarnessSpec, HookFailure, HookSpec, InterruptMax,

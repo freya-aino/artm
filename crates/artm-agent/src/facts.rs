@@ -137,7 +137,7 @@ impl Facts {
     pub fn why_no_turn(&self) -> Option<String> {
         if !self.chosen.vendor {
             return Some(
-                "no vendor is chosen: `/vendor <id> <model-id>` picks one, and `/vendor` lists \
+                "no vendor is chosen: `/vendor <id>` picks one, and `/vendor` lists \
                  them"
                     .to_owned(),
             );

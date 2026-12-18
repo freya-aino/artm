@@ -197,9 +197,9 @@ pub async fn list(
 ) -> Listing {
     match tokio::time::timeout(LIST_TIMEOUT, list_once(http, base_url, wire, credential)).await {
         Ok(listing) => listing,
-        Err(_) => Listing::Unreachable {
-            detail: format!("no answer in {}s", LIST_TIMEOUT.as_secs()),
-        },
+        Err(_) => {
+            Listing::Unreachable { detail: format!("no answer in {}s", LIST_TIMEOUT.as_secs()) }
+        }
     }
 }
 
@@ -274,7 +274,9 @@ mod tests {
     #[test]
     fn a_two_hundred_with_no_list_in_it_is_unreachable_and_not_an_empty_catalogue() {
         match parse(200, "<html>hello</html>") {
-            Listing::Unreachable { detail } => assert!(detail.contains("no model list"), "{detail}"),
+            Listing::Unreachable { detail } => {
+                assert!(detail.contains("no model list"), "{detail}")
+            }
             other => panic!("{other:?}"),
         }
         // And an endpoint that really does serve nothing says so in the shape,
@@ -324,7 +326,10 @@ mod tests {
             url_for("https://api.anthropic.com", Wire::Anthropic),
             "https://api.anthropic.com/v1/models"
         );
-        assert_eq!(url_for("https://api.openai.com/v1", Wire::OpenAi), "https://api.openai.com/v1/models");
+        assert_eq!(
+            url_for("https://api.openai.com/v1", Wire::OpenAi),
+            "https://api.openai.com/v1/models"
+        );
         assert_eq!(
             url_for("http://localhost:11434/v1/", Wire::OpenAi),
             "http://localhost:11434/v1/models",

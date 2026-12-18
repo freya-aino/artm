@@ -2574,8 +2574,7 @@ impl<D: Duplex> Attachment<D> {
             // whether the pointer is actually in the view, and the drag clamps.
             // This is also what makes ADR-0044's "a selection never crosses a
             // pane" true at the start of a gesture and not only at its end.
-            self.marked =
-                self.view_pos_strict(m).map(Selection::begin).map(Marked::Mouse);
+            self.marked = self.view_pos_strict(m).map(Selection::begin).map(Marked::Mouse);
             self.needs_paint = true;
             return;
         }

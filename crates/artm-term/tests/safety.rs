@@ -103,8 +103,10 @@ fn the_only_process_this_crate_spawns_is_the_clipboard_helper_with_its_stdio_red
         }
     }
 
-    let names: Vec<String> =
-        spawning.iter().map(|p| p.file_name().unwrap_or_default().to_string_lossy().into_owned()).collect();
+    let names: Vec<String> = spawning
+        .iter()
+        .map(|p| p.file_name().unwrap_or_default().to_string_lossy().into_owned())
+        .collect();
     assert_eq!(
         names,
         vec!["clipboard.rs".to_owned()],
@@ -112,8 +114,7 @@ fn the_only_process_this_crate_spawns_is_the_clipboard_helper_with_its_stdio_red
     );
 
     let helper = std::fs::read_to_string(crate_dir().join("src/clipboard.rs")).expect("read");
-    for required in [".stdout(Stdio::null())", ".stderr(Stdio::null())", ".stdin(Stdio::piped())"]
-    {
+    for required in [".stdout(Stdio::null())", ".stderr(Stdio::null())", ".stdin(Stdio::piped())"] {
         assert!(
             helper.contains(required),
             "the clipboard helper must set {required}: a child of a process in raw mode \

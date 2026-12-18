@@ -542,10 +542,10 @@ mod pane_coordinates_tests {
     fn everything_that_is_not_a_report_passes_through_untouched() {
         for bytes in [
             &b"hello"[..],
-            &b"\x1b[A"[..],                 // an arrow key
-            &b"\x1b[<0;36"[..],             // a report cut in half by a read
-            &b"\x1b[<0;36;2;9M"[..],        // four parameters: not this encoding
-            &b"\x1b[M\x20\x44\x22"[..],     // the old X10 encoding
+            &b"\x1b[A"[..],             // an arrow key
+            &b"\x1b[<0;36"[..],         // a report cut in half by a read
+            &b"\x1b[<0;36;2;9M"[..],    // four parameters: not this encoding
+            &b"\x1b[M\x20\x44\x22"[..], // the old X10 encoding
         ] {
             assert_eq!(
                 in_pane_coordinates(bytes, ORIGIN, VIEW),

@@ -513,8 +513,9 @@ pub fn catalogue(cfg: &ProviderConfig) -> artm_core::Result<artm_provider::Catal
                 artm_provider::Wire::spellings()
             ))
         })?;
-        let mut vendor = artm_provider::Vendor::config(entry.id.trim(), entry.base_url.trim(), wire)
-            .with_env(entry.env_vars().map(ToOwned::to_owned));
+        let mut vendor =
+            artm_provider::Vendor::config(entry.id.trim(), entry.base_url.trim(), wire)
+                .with_env(entry.env_vars().map(ToOwned::to_owned));
         // `needs_key` is the entry's answer when it gave one, and `with_env`'s
         // otherwise: naming a variable is what says a key is needed, and
         // `needs_key = true` with no variable is how a key typed at `/key save`
@@ -857,10 +858,7 @@ mod tests {
             model: "qwen3:32b".into(),
             ..provider()
         };
-        assert!(
-            build_provider(&cfg, None, 0).is_ok(),
-            "a keyless local server must be reachable"
-        );
+        assert!(build_provider(&cfg, None, 0).is_ok(), "a keyless local server must be reachable");
     }
 
     /// The configuration everybody had before any of this existed still means
@@ -966,7 +964,10 @@ mod tests {
             r.credential,
             Some(artm_config::CredentialSource::Env { var: "GATEWAY_KEY".into() })
         );
-        assert_eq!(catalogue(&cfg).expect("a catalogue").len(), artm_provider::Catalogue::builtin().len());
+        assert_eq!(
+            catalogue(&cfg).expect("a catalogue").len(),
+            artm_provider::Catalogue::builtin().len()
+        );
     }
 
     /// An entry artm's backend could not reach is a configuration error naming
@@ -1041,7 +1042,9 @@ mod tests {
         let root = std::env::temp_dir().join(format!(
             "artm-settings-cred-{}-{:?}",
             std::process::id(),
-            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos())
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
         ));
         let paths = artm_config::Paths::rooted(&root);
         let cfg = ProviderConfig {
@@ -1205,11 +1208,8 @@ mod tests {
     /// parameter a strict server does not recognise is a 400.
     #[test]
     fn the_effort_knob_is_sent_only_where_it_is_known_to_be_understood() {
-        let on = ProviderConfig {
-            vendor: Some("openai".into()),
-            model: "gpt-5".into(),
-            ..provider()
-        };
+        let on =
+            ProviderConfig { vendor: Some("openai".into()), model: "gpt-5".into(), ..provider() };
         let r = resolve_provider(&on).expect("resolved");
         assert!(openai_config(&on, &r).expect("config").send_effort);
 
@@ -1225,8 +1225,7 @@ mod tests {
     /// `mock` is still refused, and the message says what to use instead.
     #[test]
     fn the_mock_kind_is_still_not_reachable_from_a_configuration() {
-        let cfg =
-            ProviderConfig { kind: artm_config::schema::ProviderKind::Mock, ..provider() };
+        let cfg = ProviderConfig { kind: artm_config::schema::ProviderKind::Mock, ..provider() };
         let e = resolve_provider(&cfg).expect_err("mock is not configurable");
         assert!(e.to_string().contains("--no-runs"), "{e}");
     }

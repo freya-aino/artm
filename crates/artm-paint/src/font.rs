@@ -278,8 +278,8 @@ fn lines(
         for &off in offsets {
             match dir {
                 Dir::Left | Dir::Right => {
-                    let y = u32::try_from((i64::from(cy) - i64::from(t) / 2 + off).max(0))
-                        .unwrap_or(0);
+                    let y =
+                        u32::try_from((i64::from(cy) - i64::from(t) / 2 + off).max(0)).unwrap_or(0);
                     // Rounded corners stop the arm short of the centre and the
                     // curve joins it; a square join runs the arm through.
                     let x = if matches!(dir, Dir::Left) { ox } else { cx };
@@ -287,8 +287,8 @@ fn lines(
                     img.fill_rect(x, y, len, t, fg);
                 }
                 Dir::Up | Dir::Down => {
-                    let x = u32::try_from((i64::from(cx) - i64::from(t) / 2 + off).max(0))
-                        .unwrap_or(0);
+                    let x =
+                        u32::try_from((i64::from(cx) - i64::from(t) / 2 + off).max(0)).unwrap_or(0);
                     let y = if matches!(dir, Dir::Up) { oy } else { cy };
                     let len = if matches!(dir, Dir::Up) { cy - oy + t } else { oy + h - cy };
                     img.fill_rect(x, y, t, len, fg);
@@ -397,11 +397,8 @@ fn diamond(
             // The L1 metric: a square rotated by a quarter turn is a diamond.
             let d = dx * f64::from(h) / f64::from(w) + dy;
             let edge = r * f64::from(h) / f64::from(w) + r;
-            let on = if filled {
-                d <= edge
-            } else {
-                d <= edge && d >= edge - f64::from(scale) * 1.5
-            };
+            let on =
+                if filled { d <= edge } else { d <= edge && d >= edge - f64::from(scale) * 1.5 };
             if on {
                 img.fill_rect(ox + x, oy + y, 1, 1, fg);
             }
@@ -612,9 +609,7 @@ fn shape_of(ch: char) -> Shape {
         '‹' => Shape::Chevrons { dir: Dir::Left, count: 1 },
         '—' | '–' => Shape::Lines { arms: Arms::h(Light), rounded: false },
         // ---- braille, the whole block ----
-        c @ '\u{2800}'..='\u{28ff}' => {
-            Shape::Braille(u8::try_from((c as u32) & 0xff).unwrap_or(0))
-        }
+        c @ '\u{2800}'..='\u{28ff}' => Shape::Braille(u8::try_from((c as u32) & 0xff).unwrap_or(0)),
         // ---- the letters ----
         c if (' '..='~').contains(&c) => {
             let i = (c as usize) - 0x20;

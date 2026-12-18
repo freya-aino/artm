@@ -109,8 +109,7 @@ fn main() -> std::process::ExitCode {
     match run(Cli::parse()) {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(e) => {
-            let _ =
-                rustix_write(format!("artm-paint: {e}\n").as_bytes());
+            let _ = rustix_write(format!("artm-paint: {e}\n").as_bytes());
             std::process::ExitCode::FAILURE
         }
     }
@@ -131,9 +130,8 @@ fn run(cli: Cli) -> Result<(), String> {
     }
 
     if cli.all {
-        let dir = cli
-            .out_dir
-            .ok_or_else(|| "--all needs --out-dir: one file per scene".to_owned())?;
+        let dir =
+            cli.out_dir.ok_or_else(|| "--all needs --out-dir: one file per scene".to_owned())?;
         std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         for scene in Scene::ALL {
             let path = dir.join(format!("{}.{}", scene.name(), format.extension()));
@@ -195,9 +193,7 @@ fn write_scene(
                 Some(path) => {
                     std::fs::write(path, text).map_err(|e| format!("{}: {e}", path.display()))
                 }
-                None => {
-                    std::io::stdout().write_all(text.as_bytes()).map_err(|e| e.to_string())
-                }
+                None => std::io::stdout().write_all(text.as_bytes()).map_err(|e| e.to_string()),
             }
         }
     }

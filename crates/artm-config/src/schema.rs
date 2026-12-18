@@ -1039,12 +1039,10 @@ impl ProviderConfig {
             && self.base_url.as_ref().is_none_or(|u| u.trim().is_empty())
             && self.vendor.is_none()
         {
-            return Err(
-                "provider.kind = \"openai-compatible\" needs provider.base_url or \
+            return Err("provider.kind = \"openai-compatible\" needs provider.base_url or \
                  provider.vendor: there is no default endpoint, and guessing one would send \
                  this conversation somewhere nobody chose."
-                    .to_owned(),
-            );
+                .to_owned());
         }
         if self.retry.max_attempts == 0 {
             return Err("provider.retry.max_attempts = 0 would never call the provider".into());
@@ -2158,7 +2156,10 @@ mod tests {
     #[test]
     fn a_declared_endpoint_speaks_the_openai_shape_unless_it_says_otherwise() {
         assert_eq!(VendorEntry::default().wire, "openai");
-        let mut provider = ProviderConfig { vendors: vec![entry("x", "https://x.example/v1")], ..ProviderConfig::default() };
+        let mut provider = ProviderConfig {
+            vendors: vec![entry("x", "https://x.example/v1")],
+            ..ProviderConfig::default()
+        };
         provider.validate().expect("the default wire is a wire artm speaks");
 
         provider.vendors[0].wire = "anthropic".to_owned();
@@ -2563,10 +2564,7 @@ run = ["pass", "show", "anthropic"]"#,
 
         assert!(ProviderKind::Anthropic.is_implemented());
         assert!(ProviderKind::OpenAiCompatible.is_implemented(), "there is a backend now");
-        assert!(
-            ProviderConfig::default().validate().is_ok(),
-            "and the default must still load"
-        );
+        assert!(ProviderConfig::default().validate().is_ok(), "and the default must still load");
     }
 
     /// The one thing an OpenAI-compatible provider cannot be given a default

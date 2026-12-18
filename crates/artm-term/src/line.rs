@@ -260,11 +260,8 @@ mod tests {
 
     #[test]
     fn spans_are_written_one_after_another() {
-        let line = StyledLine::new(vec![
-            Span::fg("> ", 4),
-            Span::plain("hello "),
-            Span::dim("world"),
-        ]);
+        let line =
+            StyledLine::new(vec![Span::fg("> ", 4), Span::plain("hello "), Span::dim("world")]);
         let mut s = screen();
         line.write_into(&mut s, 0, 0);
         assert_eq!(row_text(&s, 0), "> hello world");

@@ -335,9 +335,7 @@ impl Catalogue {
     /// Every entry is checked before any is installed, and the first bad one
     /// stops the whole merge: a half-applied catalogue is a configuration whose
     /// meaning depends on which entry failed.
-    pub fn with_config(
-        extra: impl IntoIterator<Item = Vendor>,
-    ) -> Result<Self, String> {
+    pub fn with_config(extra: impl IntoIterator<Item = Vendor>) -> Result<Self, String> {
         let mut out = Self::builtin();
         let mut seen: Vec<String> = Vec::new();
         for vendor in extra {

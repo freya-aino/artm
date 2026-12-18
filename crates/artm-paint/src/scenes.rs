@@ -76,10 +76,7 @@ impl Scene {
 
     pub(crate) fn parse(s: &str) -> Result<Self, String> {
         Self::ALL.into_iter().find(|v| v.name() == s).ok_or_else(|| {
-            format!(
-                "unknown scene {s:?}: expected one of {}",
-                Self::ALL.map(Self::name).join(", ")
-            )
+            format!("unknown scene {s:?}: expected one of {}", Self::ALL.map(Self::name).join(", "))
         })
     }
 
@@ -240,10 +237,7 @@ fn agent(size: Size, fixture: Fixture, theme: Theme) -> Result<Screen, String> {
             ui.apply(artm_agent::driver::Update::State(TaskState::Working));
             ui.apply(artm_agent::driver::Update::Spent(24_100_000));
             ui.apply(sampled_changes());
-            ui.apply(artm_agent::driver::Update::Context {
-                used: 184_000,
-                window: 1_000_000,
-            });
+            ui.apply(artm_agent::driver::Update::Context { used: 184_000, window: 1_000_000 });
             ui.set_elapsed(Some(std::time::Duration::from_secs(134)));
         }
         Fixture::Asking => {
@@ -258,10 +252,7 @@ fn agent(size: Size, fixture: Fixture, theme: Theme) -> Result<Screen, String> {
             ui.apply(artm_agent::driver::Update::State(TaskState::AwaitingInput));
             ui.apply(artm_agent::driver::Update::Spent(41_900_000));
             ui.apply(sampled_changes());
-            ui.apply(artm_agent::driver::Update::Context {
-                used: 311_000,
-                window: 1_000_000,
-            });
+            ui.apply(artm_agent::driver::Update::Context { used: 311_000, window: 1_000_000 });
             ui.set_elapsed(Some(std::time::Duration::from_secs(41)));
         }
         Fixture::Failed => {
@@ -282,7 +273,9 @@ fn agent(size: Size, fixture: Fixture, theme: Theme) -> Result<Screen, String> {
 /// A transcript with every shape of entry in it, in a plausible order.
 fn working_transcript() -> Vec<Entry> {
     vec![
-        Entry::Note { text: "worktree ~/.local/share/artm/wt/artm-fix-build on artm/fix-build".to_owned() },
+        Entry::Note {
+            text: "worktree ~/.local/share/artm/wt/artm-fix-build on artm/fix-build".to_owned(),
+        },
         Entry::Note { text: "sandbox: bubblewrap".to_owned() },
         Entry::You { text: "the artm-term suite is failing on main, find out why".to_owned() },
         Entry::Said {
@@ -306,7 +299,8 @@ fn working_transcript() -> Vec<Entry> {
                 .to_owned(),
         },
         Entry::Ran {
-            command: "rg -n 'trailing run of matching cells' crates/artm-term/src/compositor.rs".to_owned(),
+            command: "rg -n 'trailing run of matching cells' crates/artm-term/src/compositor.rs"
+                .to_owned(),
             outcome: "  741:            // subtract the trailing run of matching cells".to_owned(),
             failed: false,
         },

@@ -80,14 +80,14 @@
 //! it.
 
 pub mod credential;
-pub mod facts;
-pub mod resume;
 #[cfg(feature = "tokio")]
 pub mod driver;
+pub mod facts;
 pub mod floor;
 pub mod hooks;
 pub mod lifecycle;
 pub mod limits;
+pub mod resume;
 pub mod settings;
 pub mod state;
 pub mod transcript;
@@ -96,6 +96,7 @@ pub mod turn;
 pub use credential::resolve as resolve_credential;
 #[cfg(feature = "tokio")]
 pub use driver::DriverShell;
+pub use facts::{FACTS_FILE, RunFacts, resumable};
 pub use floor::{FloorEffect, FloorQueue, Wait};
 pub use hooks::{HookExecutor, HookOutcome, HookRecord, HookVars, Venue};
 pub use lifecycle::{
@@ -103,9 +104,8 @@ pub use lifecycle::{
     teardown_error,
 };
 pub use limits::{LimitStop, Limits, Spent};
+pub use resume::{Resumed, resume};
 pub use settings::{LeasePolicy, RunSettings, TurnPolicy};
 pub use state::{Run, ToolResult};
-pub use facts::{FACTS_FILE, RunFacts, resumable};
-pub use resume::{Resumed, resume};
 pub use transcript::{RunTranscript, TRANSCRIPT_FILE, is_sweepable, transcript_path};
 pub use turn::{DispatchFuture, Shape, ShellSide, Step, TurnReport, drive, render_outcome, step};

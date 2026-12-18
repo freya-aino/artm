@@ -376,9 +376,11 @@ mod tests {
     #[test]
     fn only_your_own_vendors_can_be_removed_and_never_the_one_in_use() {
         let mut provider = ProviderConfig::default();
-        assert!(candidate(&provider, &Change::Forget("groq".into()))
-            .expect_err("built in")
-            .contains("not one of your own"));
+        assert!(
+            candidate(&provider, &Change::Forget("groq".into()))
+                .expect_err("built in")
+                .contains("not one of your own")
+        );
 
         provider.vendors.push(lumo());
         provider.vendor = Some("lumo".into());

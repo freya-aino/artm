@@ -64,9 +64,9 @@ pub mod vendors;
 
 pub use chat::{Chat, Entry};
 pub use command::{Command, Parsed};
-pub use facts::Facts;
 pub use composer::Composer;
 pub use driver::{Control, Harness, Update};
+pub use facts::Facts;
 pub use pane::Pane;
 pub use report::Reporter;
 pub use screen::{Action, Ui};

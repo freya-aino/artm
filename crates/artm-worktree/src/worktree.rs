@@ -1385,8 +1385,7 @@ u UU N... 100644 100644 100644 100644 fff ggg hhh clash.rs
 # branch.head main
 ";
         let files = parse_status_files(out);
-        let seen: Vec<(&str, FileKind)> =
-            files.iter().map(|f| (f.path.as_str(), f.kind)).collect();
+        let seen: Vec<(&str, FileKind)> = files.iter().map(|f| (f.path.as_str(), f.kind)).collect();
         assert_eq!(
             seen,
             vec![

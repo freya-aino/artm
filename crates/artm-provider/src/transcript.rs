@@ -298,8 +298,8 @@ mod tests {
     #[test]
     fn a_transcript_that_ends_mid_turn_is_recovered_with_its_question_intact() {
         let mut out = Vec::new();
-        let mut w = Writer::create(&mut out, &Header::new(Model::default(), &system()))
-            .expect("created");
+        let mut w =
+            Writer::create(&mut out, &Header::new(Model::default(), &system())).expect("created");
         w.append(&Message::user_text("fix the build")).expect("appended");
         w.append(&Message::assistant(vec![
             json!({"type": "text", "text": "I need a decision."}),
@@ -329,8 +329,8 @@ mod tests {
     #[test]
     fn a_transcript_that_ends_between_turns_has_nothing_pending() {
         let mut out = Vec::new();
-        let mut w = Writer::create(&mut out, &Header::new(Model::default(), &system()))
-            .expect("created");
+        let mut w =
+            Writer::create(&mut out, &Header::new(Model::default(), &system())).expect("created");
         w.append(&Message::user_text("fix the build")).expect("appended");
         let restored = read(std::io::Cursor::new(out)).expect("recovered");
         assert!(restored.pending.is_empty());
@@ -342,8 +342,8 @@ mod tests {
     #[test]
     fn a_transcript_whose_roles_do_not_alternate_is_still_refused() {
         let mut out = Vec::new();
-        let mut w = Writer::create(&mut out, &Header::new(Model::default(), &system()))
-            .expect("created");
+        let mut w =
+            Writer::create(&mut out, &Header::new(Model::default(), &system())).expect("created");
         w.append(&Message::user_text("one")).expect("appended");
         w.append(&Message::user_text("two")).expect("appended");
         let e = read(std::io::Cursor::new(out)).expect_err("two user messages in a row");

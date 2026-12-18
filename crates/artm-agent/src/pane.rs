@@ -182,7 +182,8 @@ impl Pane {
         let Some(changes) = &self.changes else {
             lines.push(heading("changes", palette));
             if height > 1 {
-                lines.push(StyledLine::new(vec![Span::plain("  not sampled yet").with(Attrs::DIM)]));
+                lines
+                    .push(StyledLine::new(vec![Span::plain("  not sampled yet").with(Attrs::DIM)]));
             }
             return lines;
         };
@@ -274,9 +275,8 @@ impl Pane {
             palette,
         ));
         let Some(command) = command else {
-            lines.push(StyledLine::new(vec![
-                Span::plain("  nothing has run yet").with(Attrs::DIM),
-            ]));
+            lines
+                .push(StyledLine::new(vec![Span::plain("  nothing has run yet").with(Attrs::DIM)]));
             return lines;
         };
 
@@ -306,12 +306,10 @@ impl Pane {
             lines.push(line);
         }
         if !fits {
-            lines.push(StyledLine::new(vec![
-                Span::colour(
-                    format!("  {} {} more", glyphs.ellipsis(), wrapped.len() - shown),
-                    palette.elision,
-                ),
-            ]));
+            lines.push(StyledLine::new(vec![Span::colour(
+                format!("  {} {} more", glyphs.ellipsis(), wrapped.len() - shown),
+                palette.elision,
+            )]));
         }
         lines
     }
@@ -478,11 +476,7 @@ mod tests {
 
     #[test]
     fn a_long_path_keeps_its_filename() {
-        let clipped = clip_front(
-            "crates/artm-agent/src/screen.rs",
-            20,
-            Glyphs::default(),
-        );
+        let clipped = clip_front("crates/artm-agent/src/screen.rs", 20, Glyphs::default());
         assert!(clipped.ends_with("screen.rs"), "{clipped}");
         assert_eq!(clipped.chars().count(), 20, "{clipped}");
     }
@@ -492,7 +486,11 @@ mod tests {
     fn no_row_is_wider_than_the_pane() {
         let mut pane = Pane::new();
         pane.set_changes(vec![
-            changed("a/very/deep/path/that/will/not/fit/at/all/file.rs", FileKind::Modified, Some((99_999, 99_999))),
+            changed(
+                "a/very/deep/path/that/will/not/fit/at/all/file.rs",
+                FileKind::Modified,
+                Some((99_999, 99_999)),
+            ),
             changed("short.rs", FileKind::Deleted, None),
         ]);
         pane.set_running(Some(

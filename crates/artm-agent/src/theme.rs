@@ -168,8 +168,8 @@ impl Glyphs {
     pub const fn spinner(self) -> &'static [&'static str] {
         if self.unicode {
             &[
-                "\u{280b}", "\u{2819}", "\u{2839}", "\u{2838}", "\u{283c}", "\u{2834}",
-                "\u{2826}", "\u{2827}", "\u{2807}", "\u{280f}",
+                "\u{280b}", "\u{2819}", "\u{2839}", "\u{2838}", "\u{283c}", "\u{2834}", "\u{2826}",
+                "\u{2827}", "\u{2807}", "\u{280f}",
             ]
         } else {
             &["|", "/", "-", "\\"]
@@ -515,14 +515,8 @@ mod tests {
     /// rather than guessing when nothing was reported.
     #[test]
     fn the_brand_accent_is_a_triple_only_where_one_can_be_chosen_safely() {
-        assert_eq!(
-            Palette::new(Appearance::Dark, true).accent.as_rgb(),
-            Some((0x45, 0xC3, 0xB0)),
-        );
-        assert_eq!(
-            Palette::new(Appearance::Light, true).accent.as_rgb(),
-            Some((0x0A, 0x6B, 0x5E)),
-        );
+        assert_eq!(Palette::new(Appearance::Dark, true).accent.as_rgb(), Some((0x45, 0xC3, 0xB0)),);
+        assert_eq!(Palette::new(Appearance::Light, true).accent.as_rgb(), Some((0x0A, 0x6B, 0x5E)),);
         for (what, p) in [
             ("no truecolour", Palette::new(Appearance::Dark, false)),
             ("nothing reported", Palette::new(Appearance::Unknown, true)),
@@ -560,8 +554,7 @@ mod tests {
         // enough not to compete with text, loud enough to be seen at all. 3:1
         // is WCAG's bar for a graphical object, which is what a divider is.
         for (bg, appearance) in [(black, Appearance::Dark), (white, Appearance::Light)] {
-            let chrome =
-                Palette::new(appearance, true).chrome.as_rgb().expect("a triple");
+            let chrome = Palette::new(appearance, true).chrome.as_rgb().expect("a triple");
             let ratio = contrast(chrome, bg);
             assert!(ratio >= 3.0, "{appearance}: chrome is {ratio:.2} against its background");
             assert!(ratio < 7.0, "{appearance}: chrome is {ratio:.2} and is not quiet");

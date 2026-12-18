@@ -118,10 +118,7 @@ impl OpenAiConfig {
             );
         }
         if !self.base_url.starts_with("http://") && !self.base_url.starts_with("https://") {
-            return Err(format!(
-                "provider.base_url = {:?} is not an http(s) URL",
-                self.base_url
-            ));
+            return Err(format!("provider.base_url = {:?} is not an http(s) URL", self.base_url));
         }
         self.retry.validate()
     }
@@ -450,12 +447,11 @@ impl Assembler {
             self.done = true;
             return Ok(());
         }
-        let chunk: Value = serde_json::from_str(data).map_err(|e| {
-            WireFailure::MalformedToolUse {
+        let chunk: Value =
+            serde_json::from_str(data).map_err(|e| WireFailure::MalformedToolUse {
                 tool: "stream".into(),
                 detail: format!("a chunk was not JSON: {e}"),
-            }
-        })?;
+            })?;
 
         if let Some(id) = chunk.get("id").and_then(Value::as_str)
             && self.completion.id.is_empty()
@@ -638,8 +634,7 @@ impl OpenAiProvider {
         &self,
         body: &Value,
     ) -> std::result::Result<(Completion, Option<String>), WireFailure> {
-        let url =
-            format!("{}/chat/completions", self.config.base_url.trim_end_matches('/'));
+        let url = format!("{}/chat/completions", self.config.base_url.trim_end_matches('/'));
         let mut req = self.client.post(&url).header("content-type", "application/json");
         if let Some(credential) = &self.credential {
             // Always `Authorization: Bearer`, for both credential forms. This
@@ -651,18 +646,14 @@ impl OpenAiProvider {
             req = req.header("authorization", format!("Bearer {secret}"));
         }
 
-        let response = req
-            .json(body)
-            .send()
-            .await
-            .map_err(|e| crate::anthropic::transport_failure(&e, self.config.connect_timeout))?;
+        let response =
+            req.json(body).send().await.map_err(|e| {
+                crate::anthropic::transport_failure(&e, self.config.connect_timeout)
+            })?;
 
         let status = response.status();
-        let request_id = response
-            .headers()
-            .get("x-request-id")
-            .and_then(|v| v.to_str().ok())
-            .map(str::to_owned);
+        let request_id =
+            response.headers().get("x-request-id").and_then(|v| v.to_str().ok()).map(str::to_owned);
         let retry_after = response
             .headers()
             .get("retry-after")
@@ -1052,7 +1043,8 @@ mod tests {
     /// rather than as a panic or as a silently empty command.
     #[test]
     fn arguments_that_are_not_json_are_a_malformed_tool_use() {
-        let mut c = Completion { finish_reason: Some("tool_calls".into()), ..Completion::default() };
+        let mut c =
+            Completion { finish_reason: Some("tool_calls".into()), ..Completion::default() };
         c.calls.push(PartialCall {
             id: "c1".into(),
             name: BASH_TOOL.into(),
@@ -1099,8 +1091,11 @@ mod tests {
     fn effort_is_sent_only_when_the_endpoint_is_known_to_take_it() {
         let conv = conversation();
         let prompt = TurnPrompt::new(&conv);
-        let config =
-            OpenAiConfig { send_effort: true, effort: Some(Effort::High), ..OpenAiConfig::default() };
+        let config = OpenAiConfig {
+            send_effort: true,
+            effort: Some(Effort::High),
+            ..OpenAiConfig::default()
+        };
         let body = build_request(&config, &prompt);
         assert_eq!(body["reasoning_effort"], "high");
     }
@@ -1122,8 +1117,10 @@ mod tests {
     /// misconfiguration.
     #[test]
     fn a_local_endpoint_needs_no_credential() {
-        let config =
-            OpenAiConfig { base_url: "http://localhost:11434/v1".into(), ..OpenAiConfig::default() };
+        let config = OpenAiConfig {
+            base_url: "http://localhost:11434/v1".into(),
+            ..OpenAiConfig::default()
+        };
         let p = OpenAiProvider::new(config, None, 1).expect("a provider with no key");
         assert_eq!(p.name(), "openai-compatible");
     }

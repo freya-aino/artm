@@ -220,10 +220,8 @@ pub async fn drive<P: Provider, S: ShellSide>(
                     // time.
                     if awaiting_new_task {
                         say(updates, Update::Entry(Entry::You { text: text.clone() }));
-                        let conversation = Conversation::new(
-                            run.conversation().system().clone(),
-                            text,
-                        );
+                        let conversation =
+                            Conversation::new(run.conversation().system().clone(), text);
                         match run.restart(conversation, provider.model(), Instant::now()) {
                             Ok(()) => {
                                 awaiting_new_task = false;

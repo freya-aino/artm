@@ -214,16 +214,17 @@ fn run(cli: Cli) -> Result<()> {
     // what makes the resumed conversation recoverable in turn.
     let resuming = match &cli.resume {
         None => None,
-        Some(name) if name.is_empty() => {
-            artm_run::resumable(&loaded.paths.runs_dir()).into_iter().next().ok_or_else(|| {
+        Some(name) if name.is_empty() => artm_run::resumable(&loaded.paths.runs_dir())
+            .into_iter()
+            .next()
+            .ok_or_else(|| {
                 Error::NotFound(
                     "no run on this machine has a transcript to carry on. \
                      `artm-agent --list-resumable` says what there is."
                         .to_owned(),
                 )
             })?
-            .into()
-        }
+            .into(),
         Some(name) => {
             let dir = loaded.paths.run_dir(name);
             if !artm_run::transcript_path(&dir).exists() {
@@ -268,11 +269,7 @@ fn run(cli: Cli) -> Result<()> {
         notes.push(format!(
             "carrying on the run in {}{}",
             prior.worktree.display(),
-            if prior.branch.is_empty() {
-                String::new()
-            } else {
-                format!(" on {}", prior.branch)
-            }
+            if prior.branch.is_empty() { String::new() } else { format!(" on {}", prior.branch) }
         ));
         if !prior.worktree.exists() {
             return Err(Error::NotFound(format!(
@@ -309,13 +306,13 @@ fn run(cli: Cli) -> Result<()> {
             }
             Ok(path) => {
                 notes.push(format!("worktree {} on {branch}", path.display()));
-        // On the host, not in a sandbox: the point of a `worktree.post_create`
-        // hook is to touch the worktree that was just made — `direnv allow`,
-        // `npm ci`, a symlink into a shared cache — and a sandbox whose whole
-        // purpose is to hide the host from the run would hide the thing the
-        // hook is for. That is why these points are gated on exec trust rather
-        // than merely sandboxed, which `artm-config`'s SPEC says in as many
-        // words.
+                // On the host, not in a sandbox: the point of a `worktree.post_create`
+                // hook is to touch the worktree that was just made — `direnv allow`,
+                // `npm ci`, a symlink into a shared cache — and a sandbox whose whole
+                // purpose is to hide the host from the run would hide the thing the
+                // hook is for. That is why these points are gated on exec trust rather
+                // than merely sandboxed, which `artm-config`'s SPEC says in as many
+                // words.
                 let vars = hook_vars(run_id, &run_dir, &path, &branch, "starting");
                 let ran = hooks.run_point(
                     "worktree.post_create",
@@ -440,8 +437,10 @@ fn run(cli: Cli) -> Result<()> {
         }
     };
     // What the person reads before they read what happens next.
-    let restored: Vec<Entry> =
-        resumed.as_ref().map(|r| artm_agent::chat::replay(r.run.conversation())).unwrap_or_default();
+    let restored: Vec<Entry> = resumed
+        .as_ref()
+        .map(|r| artm_agent::chat::replay(r.run.conversation()))
+        .unwrap_or_default();
     let resumed_model = resumed.as_ref().map(|r| r.model);
 
     // Everything the status row and the setup view draw, assembled once from
@@ -453,9 +452,8 @@ fn run(cli: Cli) -> Result<()> {
     // when anything that picks an endpoint was written: `vendor`, `kind` or
     // `base_url`. A resumed conversation has a model, because its turns were
     // asked of one.
-    let written = |key: &str| {
-        loaded.origin_of(key).is_some_and(|o| o.layer != artm_config::Layer::Defaults)
-    };
+    let written =
+        |key: &str| loaded.origin_of(key).is_some_and(|o| o.layer != artm_config::Layer::Defaults);
     let chosen = artm_agent::facts::Chosen {
         vendor: ["provider.vendor", "provider.kind", "provider.base_url"]
             .iter()
@@ -909,7 +907,9 @@ fn edit_vendors(
 /// a new label or note is not worth clearing a configured credential for,
 /// which [`switch_vendor`] does.
 fn reaches_differently(a: &artm_provider::Vendor, b: &artm_provider::Vendor) -> bool {
-    a.base_url != b.base_url || a.wire != b.wire || a.env_vars != b.env_vars
+    a.base_url != b.base_url
+        || a.wire != b.wire
+        || a.env_vars != b.env_vars
         || a.needs_key != b.needs_key
 }
 
@@ -1162,13 +1162,9 @@ async fn list_models(
                 }
             },
         };
-        let listing = artm_provider::models::list(
-            &http,
-            &vendor.base_url,
-            vendor.wire,
-            credential.as_ref(),
-        )
-        .await;
+        let listing =
+            artm_provider::models::list(&http, &vendor.base_url, vendor.wire, credential.as_ref())
+                .await;
         if !listing.ids().is_empty() {
             listed += 1;
         }
@@ -1973,7 +1969,10 @@ mod copy_note_tests {
     fn a_copy_is_reported_in_a_few_words() {
         let handed = Handoff::Handed { bytes: 5, via: "wl-copy".to_owned() };
         assert_eq!(copy_note("hello", Copied::Sent(5), &handed), "copied 5 chars");
-        assert_eq!(copy_note("a\nb\nc", Copied::Sent(5), &Handoff::None), "copied 3 lines (unconfirmed)");
+        assert_eq!(
+            copy_note("a\nb\nc", Copied::Sent(5), &Handoff::None),
+            "copied 3 lines (unconfirmed)"
+        );
         assert_eq!(copy_note("", Copied::Nothing, &Handoff::None), "nothing selected");
         let failed = Handoff::Failed { via: "xclip".to_owned(), why: "a long reason".to_owned() };
         let said = copy_note("x", Copied::Sent(1), &failed);

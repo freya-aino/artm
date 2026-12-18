@@ -29,7 +29,7 @@ pub use appearance::{Appearance, AppearanceProbe, Rgb, relative_luminance};
 pub use clipboard::{Copied, osc52};
 pub use compositor::{Chrome, Compositor, Frame, FrameStats, Restyle, Screen, Weight};
 pub use input::{InputDecoder, InputEvent, MouseEvent, Wheel, bracketed_paste, encode};
-pub use notify::{Notified, Protocol as NotifyProtocol};
 pub use line::{Span, StyledLine};
+pub use notify::{Notified, Protocol as NotifyProtocol};
 pub use render::{NullBackend, RenderBackend, RenderOp, TermCaps};
 pub use tty::{RealTerminal, TtyGuard};

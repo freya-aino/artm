@@ -234,11 +234,8 @@ mod tests {
     /// leading spaces is a log that no longer lines up.
     #[test]
     fn the_rail_comes_off_and_the_indentation_under_it_stays() {
-        let drawn = rows(&[
-            "$ cargo test",
-            "  \u{2502} running 3 tests",
-            "  \u{2502}     test one ... ok",
-        ]);
+        let drawn =
+            rows(&["$ cargo test", "  \u{2502} running 3 tests", "  \u{2502}     test one ... ok"]);
         let mut s = Selection::begin(0);
         s.extend(2);
         assert_eq!(s.text(&drawn, RAIL), "cargo test\nrunning 3 tests\n    test one ... ok");

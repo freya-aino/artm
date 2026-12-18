@@ -387,8 +387,7 @@ pub(crate) mod tests {
         drop(first);
 
         let fresh = Conversation::new(system(), "a different objective");
-        let second =
-            RunTranscript::restart(&s.0, Model::default(), &fresh).expect("the second");
+        let second = RunTranscript::restart(&s.0, Model::default(), &fresh).expect("the second");
         assert_eq!(second.path(), transcript_path(&s.0), "the live one keeps the name");
 
         let aside = s.0.join("conversation.1.jsonl");

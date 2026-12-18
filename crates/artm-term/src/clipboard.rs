@@ -509,8 +509,7 @@ mod helper_tests {
     /// and the `OSC 52` — which crosses — is left to do the job.
     #[test]
     fn a_remote_session_is_offered_no_local_clipboard_command() {
-        let remote =
-            Place { wayland: true, x11: true, remote: true, macos: false };
+        let remote = Place { wayland: true, x11: true, remote: true, macos: false };
         assert!(candidates(remote).is_empty());
         assert!(Helper::detect(&[], remote).is_none());
     }
@@ -561,8 +560,8 @@ mod helper_tests {
     /// clipboard tool that would then clear the clipboard.
     #[test]
     fn empty_text_is_handed_to_nothing() {
-        let mut helper = Helper::from_argv(vec!["definitely-not-a-program".to_owned()])
-            .expect("a helper");
+        let mut helper =
+            Helper::from_argv(vec!["definitely-not-a-program".to_owned()]).expect("a helper");
         assert_eq!(helper.write(""), Handoff::None);
         assert!(helper.running.is_empty(), "and no child was made");
     }
@@ -574,8 +573,7 @@ mod helper_tests {
         assert_eq!(Handoff::None.describe(), None);
         let handed = Handoff::Handed { bytes: 12, via: "wl-copy".to_owned() };
         assert_eq!(handed.describe().as_deref(), Some("12 bytes taken by wl-copy"));
-        let failed =
-            Handoff::Failed { via: "xclip".to_owned(), why: "No such file".to_owned() };
+        let failed = Handoff::Failed { via: "xclip".to_owned(), why: "No such file".to_owned() };
         assert!(failed.describe().is_some_and(|d| d.contains("xclip")));
     }
 

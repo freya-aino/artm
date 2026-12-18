@@ -134,9 +134,9 @@ pub fn save(path: &Path, secret: &str) -> Result<()> {
     }
     if let Some(parent) = path.parent() {
         if !parent.exists() {
-            std::fs::DirBuilder::new().recursive(true).mode(0o700).create(parent).map_err(
-                |e| Error::Io(std::io::Error::new(e.kind(), format!("{}: {e}", parent.display()))),
-            )?;
+            std::fs::DirBuilder::new().recursive(true).mode(0o700).create(parent).map_err(|e| {
+                Error::Io(std::io::Error::new(e.kind(), format!("{}: {e}", parent.display())))
+            })?;
         }
         // An existing directory may have been made by something else with a
         // looser mode, so it is tightened rather than trusted.
@@ -154,8 +154,9 @@ pub fn save(path: &Path, secret: &str) -> Result<()> {
     // An existing file keeps its old mode through `create`, so it is set
     // explicitly too.
     let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
-    writeln!(file, "{secret}")
-        .map_err(|e| Error::Io(std::io::Error::new(e.kind(), format!("{}: {e}", path.display()))))?;
+    writeln!(file, "{secret}").map_err(|e| {
+        Error::Io(std::io::Error::new(e.kind(), format!("{}: {e}", path.display())))
+    })?;
     tracing::info!(path = %path.display(), "a credential was written");
     Ok(())
 }
@@ -355,8 +356,8 @@ mod tests {
         .expect_err("not set");
         assert!(unset.is_missing(), "an unset variable is the machine's fault: {unset:?}");
 
-        let absent = resolve(&CredentialSource::File { path: scratch("category") })
-            .expect_err("absent");
+        let absent =
+            resolve(&CredentialSource::File { path: scratch("category") }).expect_err("absent");
         assert!(absent.is_missing(), "an unreadable file is the machine's fault: {absent:?}");
 
         // The one that is genuinely a bad file: no argv at all is not something

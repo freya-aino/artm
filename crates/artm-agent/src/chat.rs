@@ -203,7 +203,9 @@ fn tool_entry(
         // A tool this build does not know. Named rather than dropped: a
         // transcript written by a newer artm must not come back looking like a
         // conversation with holes in it.
-        other => Some(Entry::Note { text: format!("a {other} call, which this build cannot show") }),
+        other => {
+            Some(Entry::Note { text: format!("a {other} call, which this build cannot show") })
+        }
     }
 }
 
@@ -408,8 +410,7 @@ fn render(entry: &Entry, width: u16, palette: Palette, glyphs: Glyphs) -> Vec<St
             marked(marker, text, width, colour, text_colour, Attrs::BOLD)
         }
         Entry::Ran { command, outcome, failed } => {
-            let mut lines =
-                marked(marker, command, width, colour, text_colour, Attrs::empty());
+            let mut lines = marked(marker, command, width, colour, text_colour, Attrs::empty());
             if *failed {
                 // Said once, where the eye already is, rather than left for the
                 // reader to infer from an exit status buried in the output.
@@ -724,8 +725,7 @@ mod tests {
         })]);
         c.push(artm_provider::Message::tool_result("t1", "a b c", false));
         let entries = replay(&c);
-        let from_the_person =
-            entries.iter().filter(|e| matches!(e, Entry::You { .. })).count();
+        let from_the_person = entries.iter().filter(|e| matches!(e, Entry::You { .. })).count();
         assert_eq!(from_the_person, 1, "only the task, not the result: {entries:#?}");
         assert!(matches!(entries.last(), Some(Entry::Ran { .. })), "{entries:#?}");
     }

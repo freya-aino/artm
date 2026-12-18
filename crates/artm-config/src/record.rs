@@ -175,9 +175,7 @@ fn read(path: &Path) -> Result<toml::Table> {
 }
 
 fn provider_table<'a>(doc: &'a mut toml::Table, path: &Path) -> Result<&'a mut toml::Table> {
-    match doc
-        .entry("provider".to_owned())
-        .or_insert_with(|| toml::Value::Table(toml::Table::new()))
+    match doc.entry("provider".to_owned()).or_insert_with(|| toml::Value::Table(toml::Table::new()))
     {
         toml::Value::Table(t) => Ok(t),
         other => Err(Error::Config(format!(
@@ -192,10 +190,7 @@ fn vendors_array<'a>(
     provider: &'a mut toml::Table,
     path: &Path,
 ) -> Result<&'a mut Vec<toml::Value>> {
-    match provider
-        .entry("vendors".to_owned())
-        .or_insert_with(|| toml::Value::Array(Vec::new()))
-    {
+    match provider.entry("vendors".to_owned()).or_insert_with(|| toml::Value::Array(Vec::new())) {
         toml::Value::Array(a) => Ok(a),
         other => Err(Error::Config(format!(
             "{} has `provider.vendors` as {}, not an array of tables, so artm will not \
@@ -283,8 +278,8 @@ mod tests {
              credential = { env = { var = \"OLD_KEY\" } }\n",
         )
         .expect("a file");
-        let set = record_provider(&path, ProviderKind::OpenAiCompatible, "groq", None)
-            .expect("written");
+        let set =
+            record_provider(&path, ProviderKind::OpenAiCompatible, "groq", None).expect("written");
         let text = std::fs::read_to_string(&path).expect("the file");
         assert!(!text.contains("base_url"), "{text}");
         assert!(!text.contains("OLD_KEY"), "{text}");

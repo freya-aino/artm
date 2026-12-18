@@ -308,9 +308,9 @@ to the model is `artm-run`'s to decide; that it must be said is this section's.
 
 artm speaks the Anthropic Messages API and the OpenAI chat-completions shape.
 The second is not a second provider so much as a second *vendor list*: xAI,
-Groq, DeepSeek, Mistral, Together, Fireworks, OpenRouter, Cerebras, Google's
-compatibility endpoint, Ollama, vLLM and llama.cpp are all that one shape with a
-different base URL. See
+Groq, DeepSeek, Kimi Coding, Mistral, Together, Fireworks, OpenRouter, Cerebras,
+Google's compatibility endpoint, Ollama, vLLM and llama.cpp are all that one
+shape with a different base URL. See
 [ADR-0048](../../SPEC.md#adr-0048--a-model-id-is-open-and-a-vendor-is-a-base-url).
 
 **The rule that keeps them honest: `openai.rs` has no judgement in it.** It
@@ -347,7 +347,7 @@ that do not change -- and refuses to hold model ids, which turn over every few
 weeks. Two consequences, and both of them are the point:
 
 - **A `Catalogue` is a value built from a configuration, not a `static`.** The
-  built-in table is thirteen entries of convenience; `[[provider.vendors]]` adds
+  built-in table is fourteen entries of convenience; `[[provider.vendors]]` adds
   the user's own, and an entry whose id matches a built-in replaces it in place,
   so a gateway standing in front of a known vendor is expressible without a
   second name for it. `Vendor` is owned rather than `&'static` for exactly this

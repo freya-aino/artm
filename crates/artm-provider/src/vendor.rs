@@ -99,7 +99,7 @@ impl Wire {
 /// Who put a vendor in the catalogue.
 ///
 /// Carried so the interface can say "this one is yours". A list where the
-/// user's own four entries are indistinguishable from artm's thirteen is a list
+/// user's own four entries are indistinguishable from artm's fourteen is a list
 /// in which a typo in a `base_url` looks like a vendor artm is wrong about.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Source {
@@ -408,7 +408,7 @@ impl<'a> IntoIterator for &'a Catalogue {
 /// One row of the compiled-in table.
 ///
 /// A separate type from [`Vendor`] so the table below stays a `const` of string
-/// literals that can be read as data, rather than thirteen calls to a builder.
+/// literals that can be read as data, rather than fourteen calls to a builder.
 /// It is converted once, when a [`Catalogue`] is built.
 struct Builtin {
     id: &'static str,
@@ -494,6 +494,16 @@ const BUILTIN: &[Builtin] = &[
         example_model: "deepseek-reasoner",
         needs_key: true,
         note: "cheap, and strong at code",
+    },
+    Builtin {
+        id: "kimi-coding",
+        label: "Kimi Coding",
+        base_url: "https://api.kimi.ai/coding/v1",
+        wire: Wire::OpenAi,
+        env_vars: &["KIMI_API_KEY"],
+        example_model: "kimi-for-coding",
+        needs_key: true,
+        note: "Moonshot's coding plan endpoint",
     },
     Builtin {
         id: "mistral",

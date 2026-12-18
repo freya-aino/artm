@@ -1034,17 +1034,7 @@ impl Ui {
                     return self.model_list(rest.trim());
                 }
                 if argument.is_empty() {
-                    self.answer(format!(
-                        "{} at {}{}",
-                        self.facts.model.id(),
-                        self.facts.endpoint,
-                        if self.facts.model.is_known() {
-                            ""
-                        } else {
-                            " - artm has no price list for it, so its turns are counted and \
-                             not costed"
-                        }
-                    ));
+                    return self.model_current();
                 } else {
                     // Parsed here, applied by the binary. Nothing is said about
                     // what will happen until something has: this used to set
@@ -1108,6 +1098,45 @@ impl Ui {
             Command::Quit => return Action::Quit,
         }
         Action::Handled
+    }
+
+    /// `/model` with nothing after it: what answers now, and what else could.
+    ///
+    /// It lists, because the person who types a bare `/model` is almost always
+    /// about to pick one, and an answer of one id sends them back for a second
+    /// command. The list is the current vendor's, and only when the vendor was
+    /// chosen: an unchosen vendor is the defaults' placeholder, and asking it
+    /// would be the same assumption the status row refuses to make. The same
+    /// goes for the model: an unchosen one is said to be unchosen, not named.
+    fn model_current(&mut self) -> Action {
+        let current = if self.facts.chosen.model {
+            format!(
+                "{} at {}{}",
+                self.facts.model.id(),
+                self.facts.endpoint,
+                if self.facts.model.is_known() {
+                    ""
+                } else {
+                    " - artm has no price list for it, so its turns are counted and not costed"
+                }
+            )
+        } else {
+            "no model is chosen yet".to_owned()
+        };
+        let vendor = self
+            .facts
+            .vendor
+            .as_ref()
+            .filter(|_| self.facts.chosen.vendor)
+            .map(|v| (v.id.clone(), v.label.clone()));
+        if let Some((id, label)) = vendor {
+            self.answer(format!("{current}. Asking {label} what it serves - `/model <id>` picks one"));
+            return Action::ListModels { vendor: Some(id) };
+        }
+        self.answer(format!(
+            "{current}. Asking every vendor with a key what it serves - `/model <id>` picks one"
+        ));
+        Action::ListModels { vendor: None }
     }
 
     /// `/model list`: which vendor, or all of them.
@@ -3803,13 +3832,24 @@ mod tests {
         assert!(format!("{:?}", ui.chat().last().expect("an answer")).contains("64"));
     }
 
-    /// `/model` with no argument reports and promises nothing.
+    /// `/model` with no argument says what is chosen and lists the vendor's.
     #[test]
-    fn model_with_no_argument_only_reports() {
+    fn model_with_no_argument_lists_the_current_vendor() {
         let mut ui = ui();
-        assert_eq!(ui.key_for("/model"), Action::Handled);
+        assert_eq!(ui.key_for("/model"), Action::ListModels { vendor: Some("anthropic".to_owned()) });
         let text = format!("{:?}", ui.chat().last().expect("an answer"));
         assert!(text.contains("opus-5-5"), "{text}");
+    }
+
+    /// An unchosen model is not named, and an unchosen vendor is not asked.
+    #[test]
+    fn model_with_no_argument_names_nothing_unchosen() {
+        let mut ui = ui();
+        ui.facts.chosen = crate::facts::Chosen::NEITHER;
+        assert_eq!(ui.key_for("/model"), Action::ListModels { vendor: None });
+        let text = format!("{:?}", ui.chat().last().expect("an answer"));
+        assert!(text.contains("no model is chosen"), "{text}");
+        assert!(!text.contains("opus"), "{text}");
     }
 
     // ---- layout ----

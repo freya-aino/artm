@@ -97,7 +97,7 @@ impl Command {
         match self {
             Self::Help => "every command, one line each",
             Self::Keys => "the keys this line answers",
-            Self::Model => "which model answers; `list` asks the vendors, an id changes it",
+            Self::Model => "which model answers and what else the vendor serves; an id changes it",
             Self::Vendor => "the vendors artm can reach; name one to use it, or add, set, remove",
             Self::Key => "type a credential; `/key save` also writes it, 0600",
             Self::Sandbox => "the sandbox in force, and what degraded it",
@@ -137,7 +137,7 @@ impl Command {
             // Two shapes, like `/vendor`'s three: an id changes the model, and
             // `list` asks the vendors what they serve -- optionally one vendor,
             // because an aggregator's catalogue is longer than a screen.
-            Self::Model => Some("<model-id> | list [vendor]"),
+            Self::Model => Some("[<model-id> | list [vendor]]"),
             // The three forms this takes, in one field, because `/help` is
             // generated from it: no argument lists the catalogue, a vendor id
             // switches to it for this session, and `save` in front of the id

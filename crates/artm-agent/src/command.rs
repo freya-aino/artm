@@ -97,8 +97,12 @@ impl Command {
         match self {
             Self::Help => "every command, one line each",
             Self::Keys => "the keys this line answers",
-            Self::Model => "which model answers and what else the vendor serves; an id changes it",
-            Self::Vendor => "the vendors artm can reach; name one to use it, or add, set, remove",
+            Self::Model => {
+                "which model answers; pick another from what the vendor serves, or name one"
+            }
+            Self::Vendor => {
+                "pick a vendor from those artm can reach, or name one; add, set, remove"
+            }
             Self::Key => "type a credential; `/key save` also writes it, 0600",
             Self::Sandbox => "the sandbox in force, and what degraded it",
             Self::Worktree => "where this agent is working, and on what branch",
@@ -150,7 +154,7 @@ impl Command {
             // from it: `add <id> <url>`, `set <id> field=value` and `remove
             // <id>`. Named after the shape rather than spelled out, because
             // their own usage lines are what `/vendor add` alone answers with.
-            Self::Vendor => Some("<vendor> | add | set | remove"),
+            Self::Vendor => Some("[<vendor> | add | set | remove]"),
             Self::Key => Some("[save]"),
             _ => None,
         }

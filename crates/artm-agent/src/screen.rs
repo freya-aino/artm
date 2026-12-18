@@ -111,6 +111,9 @@ const KEY_HELP: &[(&str, &str)] = &[
 /// measuring costs twelve.
 const HELP_NAME_COL: usize = 22;
 
+/// How far `PageUp` and `PageDown` move a picker's mark.
+const PICKER_PAGE: usize = 10;
+
 /// What a keystroke meant.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
@@ -189,15 +192,35 @@ pub enum Action {
     Ignored,
 }
 
-/// The vendor's model ids, and which of the ones matching the filter is
-/// marked.
+/// What a picker's rows are, which decides what taking one does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Picking {
+    /// A vendor's model ids: taking one is [`Action::SetModel`].
+    Model,
+    /// The vendor catalogue: taking one is [`Action::SetVendor`].
+    Vendor,
+}
+
+/// A list to choose one row from, drawn in a box of its own above the
+/// composer.
+///
+/// **Modal, and nothing is typed while it is open.** It used to read the
+/// composer as a filter, which put a list and a text field under the same keys:
+/// a letter meant "narrow" to one and "type" to the other, and the line a
+/// person was writing became a search they had not asked for. Now the arrows
+/// move, `Enter` takes, `Esc` leaves, and every other key does nothing until it
+/// closes -- the composer is left exactly as it was.
 #[derive(Debug, Clone)]
 struct Picker {
-    /// The vendor's label, for the heading.
-    vendor: String,
+    what: Picking,
+    /// The box's heading: what is being chosen, and from whom.
+    title: String,
+    /// What taking a row sends: a model id or a vendor id.
     ids: Vec<String>,
-    /// An index into the *filtered* ids, clamped where it is read, for the
-    /// command menu's reason: the list is recomputed from the composer.
+    /// A dim note after each id, the same length as `ids`; empty for none.
+    notes: Vec<String>,
+    /// The id in force, marked in the list.
+    current: Option<String>,
     selected: usize,
 }
 
@@ -584,6 +607,7 @@ impl Ui {
     /// put into its masked state and one sentence describing where the key
     /// goes.
     pub fn ask_for_credential(&mut self, save: bool) {
+        self.picker = None;
         self.secret = Some(save);
         self.composer.clear();
         let where_to = if save {
@@ -701,12 +725,13 @@ impl Ui {
         // in each of the eight branches that can change the line -- one of
         // which would eventually forget.
         let before = self.composer.text().to_owned();
-        let action = self.key_inner(key, ctrl);
+        let action = if self.picker.is_some() {
+            self.picker_key(key, ctrl)
+        } else {
+            self.key_inner(key, ctrl)
+        };
         if self.composer.text() != before {
             self.selected = 0;
-            if let Some(picker) = &mut self.picker {
-                picker.selected = 0;
-            }
         }
         if !matches!(action, Action::Ignored) {
             self.dirty = true;
@@ -722,70 +747,124 @@ impl Ui {
         if ids.is_empty() {
             return;
         }
-        self.setup = false;
-        self.composer.clear();
-        let current = self.facts.model.id();
-        let selected = if self.facts.chosen.model {
-            ids.iter().position(|id| id == current).unwrap_or(0)
-        } else {
-            0
-        };
-        self.note(format!(
-            "pick a model from {vendor}'s {} - type to narrow, Enter takes it, Esc leaves",
-            ids.len()
-        ));
-        self.picker = Some(Picker { vendor, ids, selected });
+        let current = self.facts.chosen.model.then(|| self.facts.model.id().to_owned());
+        let notes = vec![String::new(); ids.len()];
+        self.open(Picker {
+            what: Picking::Model,
+            title: format!("model - {vendor}, {} served", ids.len()),
+            ids,
+            notes,
+            current,
+            selected: 0,
+        });
     }
 
-    /// The picker's ids that match what is typed, while the picker is the
-    /// thing the keys go to.
-    ///
-    /// `None` when it is closed, over a credential prompt, or while the line
-    /// is a command.
-    fn picking(&self) -> Option<(&Picker, Vec<&str>)> {
-        let picker = self.picker.as_ref()?;
-        let typed = self.composer.text().trim();
-        if self.secret.is_some() || typed.starts_with('/') {
-            return None;
+    /// Open the vendor picker on the catalogue: the ones with a key in reach
+    /// first, as the setup page orders them, each with its name and whether
+    /// it is ready.
+    fn open_vendor_picker(&mut self) {
+        let mut vendors: Vec<&artm_provider::Vendor> = self.catalogue.ready();
+        vendors.extend(self.catalogue.iter().filter(|v| !(v.is_ready() && v.needs_key)));
+        vendors.dedup_by(|a, b| a.id == b.id);
+        if vendors.is_empty() {
+            self.answer("this agent knows no vendors: add one with `/vendor add <id> <url>`");
+            return;
         }
-        let needle = typed.to_ascii_lowercase();
-        let ids = picker
-            .ids
+        let ids = vendors.iter().map(|v| v.id.clone()).collect();
+        let notes = vendors
             .iter()
-            .filter(|id| id.to_ascii_lowercase().contains(&needle))
-            .map(String::as_str)
+            .map(|v| {
+                let reach = if !v.needs_key {
+                    "no key needed".to_owned()
+                } else if v.is_ready() {
+                    "key ready".to_owned()
+                } else {
+                    v.env_vars
+                        .first()
+                        .map_or_else(|| "needs a key".to_owned(), |var| format!("needs ${var}"))
+                };
+                format!("{} - {reach}", v.label)
+            })
             .collect();
-        Some((picker, ids))
+        let current =
+            self.facts.vendor.as_ref().filter(|_| self.facts.chosen.vendor).map(|v| v.id.clone());
+        self.open(Picker {
+            what: Picking::Vendor,
+            title: "vendor".to_owned(),
+            ids,
+            notes,
+            current,
+            selected: 0,
+        });
     }
 
-    /// Move the picker's mark, wrapping.
-    fn move_pick(&mut self, down: bool) -> Action {
-        let len = self.picking().map_or(0, |(_, ids)| ids.len());
+    /// Put a picker on the screen, its mark on the row in force.
+    fn open(&mut self, mut picker: Picker) {
+        picker.selected = picker
+            .current
+            .as_ref()
+            .and_then(|c| picker.ids.iter().position(|id| id == c))
+            .unwrap_or(0);
+        self.setup = false;
+        self.secret = None;
+        self.picker = Some(picker);
+        self.dirty = true;
+    }
+
+    /// A key while a picker is open. It has the keyboard: what it does not
+    /// answer is dropped rather than typed.
+    fn picker_key(&mut self, key: Key, ctrl: bool) -> Action {
         let Some(picker) = &mut self.picker else { return Action::Ignored };
-        if len == 0 {
-            return Action::Ignored;
-        }
-        let at = picker.selected.min(len - 1);
-        picker.selected = if down { (at + 1) % len } else { (at + len - 1) % len };
+        let len = picker.ids.len();
+        let at = picker.selected.min(len.saturating_sub(1));
+        let page = PICKER_PAGE.min(len.max(1));
+        let to = match (key.code, ctrl) {
+            (KeyCode::Up | KeyCode::Char('k'), false) | (KeyCode::Char('p'), true) => {
+                (at + len - 1) % len
+            }
+            (KeyCode::Down | KeyCode::Char('j'), false) | (KeyCode::Char('n'), true) => {
+                (at + 1) % len
+            }
+            (KeyCode::PageUp, _) => at.saturating_sub(page),
+            (KeyCode::PageDown, _) => (at + page).min(len - 1),
+            (KeyCode::Home | KeyCode::Char('g'), false) => 0,
+            (KeyCode::End | KeyCode::Char('G'), false) => len - 1,
+            (KeyCode::Enter, _) => return self.take_pick(),
+            (KeyCode::Esc | KeyCode::Char('q'), false) | (KeyCode::Char('c'), true) => {
+                let what = picker.what;
+                self.picker = None;
+                self.note(match what {
+                    Picking::Model => "the model was not changed",
+                    Picking::Vendor => "the vendor was not changed",
+                });
+                return Action::Handled;
+            }
+            _ => return Action::Ignored,
+        };
+        picker.selected = to;
         Action::Handled
     }
 
-    /// `Enter` in the picker: the marked id, as a model to use and keep.
+    /// `Enter` in a picker: the marked row, as a model or a vendor to use and
+    /// keep.
     fn take_pick(&mut self) -> Action {
-        let Some((picker, ids)) = self.picking() else { return Action::Ignored };
-        let Some(id) = ids.get(picker.selected.min(ids.len().saturating_sub(1))) else {
-            self.note("nothing the vendor serves matches that - Esc leaves the picker");
-            return Action::Handled;
-        };
-        let picked = artm_provider::Model::new(id);
-        self.picker = None;
-        self.composer.clear();
-        match picked {
-            Ok(model) => Action::SetModel(model),
-            Err(e) => {
-                self.answer(e.to_string());
-                Action::Handled
-            }
+        let Some(picker) = self.picker.take() else { return Action::Ignored };
+        let Some(id) = picker.ids.get(picker.selected) else { return Action::Handled };
+        match picker.what {
+            Picking::Model => match artm_provider::Model::new(id) {
+                Ok(model) => Action::SetModel(model),
+                Err(e) => {
+                    self.answer(e.to_string());
+                    Action::Handled
+                }
+            },
+            Picking::Vendor => match self.catalogue.find(id).cloned() {
+                Some(vendor) => Action::SetVendor { vendor },
+                None => {
+                    self.answer(format!("there is no vendor {id:?} any more"));
+                    Action::Handled
+                }
+            },
         }
     }
 
@@ -828,16 +907,6 @@ impl Ui {
 
     fn key_inner(&mut self, key: Key, ctrl: bool) -> Action {
         match (key.code, ctrl) {
-            // The picker, while it is open, has the keys a menu has.
-            (KeyCode::Enter, _) if self.picking().is_some() => self.take_pick(),
-            (KeyCode::Up, _) if self.picking().is_some() => self.move_pick(false),
-            (KeyCode::Down, _) if self.picking().is_some() => self.move_pick(true),
-            (KeyCode::Esc, _) | (KeyCode::Char('c'), true) if self.picking().is_some() => {
-                self.picker = None;
-                self.composer.clear();
-                self.note("the model was not changed");
-                Action::Handled
-            }
             // A menu row is what `Enter` takes, the same row `<Tab>` would:
             // typing `/he` and pressing Enter means `/help`, not "there is no
             // /he". A name typed in full is left exactly as typed, so `Enter`
@@ -1302,9 +1371,10 @@ impl Ui {
     ///
     /// Two forms, besides the catalogue edits:
     ///
-    /// - **`/vendor`** lists what artm can reach and which entries already have
-    ///   a key. It is what the interface opens with when a turn cannot be
-    ///   taken.
+    /// - **`/vendor`** opens a picker over what artm can reach, the ones with a
+    ///   key in reach first, in a box that has the keyboard until a row is
+    ///   taken or `Esc` leaves. The setup page the interface opens with when a
+    ///   turn cannot be taken lists the same vendors.
     /// - **`/vendor <id>`** sends this agent's turns there, and writes the
     ///   choice to artm's `provider.toml`, so a vendor is chosen once rather
     ///   than every session. If a key for it is not resolvable the key prompt
@@ -1318,10 +1388,9 @@ impl Ui {
         let mut words = argument.split_whitespace();
         let first = words.next();
         let id = match first {
-            // No argument: the catalogue, drawn over the transcript.
+            // No argument: the catalogue, to pick from.
             None => {
-                self.setup = true;
-                self.scroll = 0;
+                self.open_vendor_picker();
                 return Action::Handled;
             }
             Some(word) if word.eq_ignore_ascii_case("save") => words.next(),
@@ -1611,10 +1680,12 @@ impl Ui {
         // The cursor's column inside the *window* the composer drew, not its
         // index in the text: a long line scrolls under the cursor.
         let (col, row) = self.composer_cursor();
+        // Hidden while a picker has the keyboard: a cursor in the composer
+        // would say the next key is typed there, and it is not.
         self.compositor.set_cursor(
             Pos::new(col.min(self.size.cols.saturating_sub(1)), row),
             CursorShape::Bar,
-            true,
+            self.picker.is_none(),
         );
 
         let ops = self.compositor.diff();
@@ -2179,55 +2250,78 @@ impl Ui {
         line
     }
 
-    /// The model picker, as rows above the composer: a heading, then the ids
-    /// that match what is typed, the marked one carrying the menu's mark.
+    /// The open picker, as a box above the composer: its title on the top
+    /// edge, a row per id with the marked one carrying the menu's mark, and
+    /// the keys it answers on the bottom edge.
     ///
-    /// The window follows the mark, and a list that does not fit says how much
-    /// is left out, both for the command menu's reasons.
+    /// A box of its own rather than rows under the composer's, because it has
+    /// the keyboard and the composer does not: the edge is what says which of
+    /// the two a key goes to. The window follows the mark, and a list that
+    /// does not fit says how much is above and below it.
     fn picker_lines(&self, width: u16, cap: usize) -> Vec<StyledLine> {
-        let Some((picker, ids)) = self.picking() else { return Vec::new() };
+        let Some(picker) = &self.picker else { return Vec::new() };
+        let b = self.glyphs.box_parts();
+        let p = self.palette;
         let width = usize::from(width);
-        let mut lines = Vec::new();
-        let heading = if ids.is_empty() {
-            format!("{}: nothing matches - Esc leaves", picker.vendor)
-        } else {
-            format!("{}: {} of {}", picker.vendor, ids.len(), picker.ids.len())
+        let inner = width.saturating_sub(2);
+        let edge = |left: &str, text: &str, right: &str| {
+            let text = clip(text, inner.saturating_sub(3), self.glyphs);
+            let fill = inner.saturating_sub(text.chars().count() + 3);
+            StyledLine::new(vec![
+                p.chrome_span(format!("{left}{} ", b.horizontal)),
+                Span::plain(text).with(Attrs::BOLD),
+                p.chrome_span(format!(" {}{right}", b.horizontal.repeat(fill))),
+            ])
         };
-        lines.push(StyledLine::new(vec![
-            Span::plain(clip(&heading, width, self.glyphs)).with(Attrs::DIM),
-        ]));
-        let rows = cap.saturating_sub(1);
-        if rows == 0 || ids.is_empty() {
-            return lines;
-        }
-        let selected = picker.selected.min(ids.len() - 1);
-        let fits = ids.len() <= rows;
-        let shown = if fits { ids.len() } else { rows.saturating_sub(1).max(1) };
-        let first = if selected < shown { 0 } else { selected + 1 - shown };
-        let current = self.facts.chosen.model.then(|| self.facts.model.id());
-        for (i, id) in ids[first..first + shown].iter().enumerate() {
-            let is_selected = first + i == selected;
-            let mut line = StyledLine::default();
-            if is_selected {
-                line.push(
-                    Span::colour(self.glyphs.select(), self.palette.accent).with(Attrs::BOLD),
-                );
+        let len = picker.ids.len();
+        let rows = cap.saturating_sub(2).min(len);
+        let selected = picker.selected.min(len.saturating_sub(1));
+        let first = if selected < rows { 0 } else { selected + 1 - rows };
+        let above = first;
+        let below = len - (first + rows).min(len);
+
+        let title = if above > 0 {
+            format!("{} - {above} more above", picker.title)
+        } else {
+            picker.title.clone()
+        };
+        let mut lines = vec![edge(b.top_left, &title, b.top_right)];
+        let id_col = picker.ids.iter().map(|id| id.chars().count()).max().unwrap_or(0);
+        for i in first..first + rows {
+            let id = &picker.ids[i];
+            let is_selected = i == selected;
+            let mut row = StyledLine::new(vec![p.chrome_span(b.vertical), Span::plain(" ")]);
+            row.push(if is_selected {
+                Span::colour(self.glyphs.select(), p.accent).with(Attrs::BOLD)
             } else {
-                line.push(Span::plain("  "));
+                Span::plain("  ")
+            });
+            let in_force = picker.current.as_deref() == Some(id.as_str());
+            let mut text = format!("{id:<id_col$}");
+            let note = picker.notes.get(i).map_or("", String::as_str);
+            let mut tail = String::new();
+            if in_force {
+                tail.push_str("  (in use)");
             }
-            let room = width.saturating_sub(line.len());
-            let in_force = current == Some(*id);
-            let text = if in_force { format!("{id}  (in use)") } else { (*id).to_owned() };
-            let span = Span::plain(clip(&text, room, self.glyphs));
-            line.push(if is_selected { span.with(Attrs::BOLD) } else { span });
-            lines.push(line);
+            if !note.is_empty() {
+                tail.push_str("  ");
+                tail.push_str(note);
+            }
+            let room = inner.saturating_sub(row.len());
+            text = clip(&text, room, self.glyphs);
+            let tail = clip(&tail, room.saturating_sub(text.chars().count()), self.glyphs);
+            let id_span = Span::plain(text.clone());
+            row.push(if is_selected { id_span.with(Attrs::BOLD) } else { id_span });
+            row.push(Span::plain(tail.clone()).with(Attrs::DIM));
+            let fill = (inner + 1).saturating_sub(row.len());
+            row.push(Span::plain(" ".repeat(fill)));
+            row.push(p.chrome_span(b.vertical));
+            lines.push(row);
         }
-        if !fits && first + shown < ids.len() {
-            let rest = ids.len() - first - shown;
-            lines.push(StyledLine::new(vec![
-                Span::plain(format!("  +{rest} more")).with(Attrs::DIM),
-            ]));
-        }
+        let sep = self.glyphs.separator();
+        let keys = format!("Up/Down move{sep}Enter takes{sep}Esc leaves");
+        let foot = if below > 0 { format!("{below} more below{sep}{keys}") } else { keys };
+        lines.push(edge(b.bottom_left, &foot, b.bottom_right));
         lines
     }
 
@@ -2258,7 +2352,7 @@ impl Ui {
         if cap == 0 {
             return Vec::new();
         }
-        if self.picking().is_some() {
+        if self.picker.is_some() {
             return self.picker_lines(width, cap);
         }
         let candidates = self.menu();
@@ -2687,15 +2781,15 @@ impl Ui {
             .map_or_else(|| "<id>".to_owned(), |v| v.id.clone());
         let switch = if self.facts.chosen.vendor {
             format!(
-                "Switch vendor with `/vendor <id>`, using the id in the first column - \
-                 `/vendor {example}`, say. The choice is kept for next time, and `/model` then \
-                 lists what that vendor serves."
+                "Switch vendor with `/vendor`, which opens a list to pick from, or name one \
+                 by the id in the first column - `/vendor {example}`, say. The choice is kept \
+                 for next time, and `/model` then lists what that vendor serves."
             )
         } else {
             format!(
-                "Choose one with `/vendor <id>`, using the id in the first column - \
-                 `/vendor {example}`, say. It is kept for next time, and `/model` then lists \
-                 what that vendor serves to pick from."
+                "Choose one with `/vendor`, which opens a list to pick from, or name one by \
+                 the id in the first column - `/vendor {example}`, say. It is kept for next \
+                 time, and `/model` then lists what that vendor serves to pick from."
             )
         };
         for line in wrap(&switch, usize::from(width)) {
@@ -3277,12 +3371,11 @@ mod tests {
             other => panic!("a declared vendor must be switchable: {other:?}"),
         }
 
-        // And it is on the page somebody reads when nothing works yet, with the
-        // variable its key comes from, because that is the question that page
-        // exists to answer.
+        // And it is in the picker `/vendor` opens, with the variable its key
+        // comes from, because that is the question a vendor without one raises.
         assert_eq!(ui.key_for("/vendor"), Action::Handled);
         let drawn = texts(&ui).join("\n");
-        assert!(drawn.contains("lumo"), "the entry is not on the setup page: {drawn}");
+        assert!(drawn.contains("lumo"), "the entry is not in the picker: {drawn}");
         assert!(drawn.contains("LUMO_API_KEY"), "nor the variable it reads: {drawn}");
     }
 
@@ -3387,7 +3480,8 @@ mod tests {
         let ui = Ui::new(SIZE, caps());
         let all: Vec<String> = ui.setup_lines(SIZE.cols).iter().map(StyledLine::text).collect();
         let all = all.join("\n");
-        assert!(all.contains("/vendor <id>"), "{all}");
+        assert!(all.contains("`/vendor`, which opens a list"), "{all}");
+        assert!(all.contains("`/vendor anthropic`"), "and the id form, by example: {all}");
         let kimi = all.lines().find(|l| l.contains("kimi-coding")).expect("listed by id");
         assert!(kimi.contains("KIMI_API_KEY"), "{kimi}");
         assert!(ui.status().contains("no key for anthropic"), "{}", ui.status());
@@ -3423,6 +3517,7 @@ mod tests {
             // forwarded to the loop. What it must not do is refuse.
             let answered = ui.chat().len() > before
                 || ui.in_setup()
+                || ui.picker.is_some()
                 || matches!(action, Action::Send(Control::Command(..)));
             assert!(answered, "/{} was not answered", command.name());
         }
@@ -3558,16 +3653,32 @@ mod tests {
 
     // ---- /vendor: the catalogue, and choosing from it ----
 
-    /// The form that existed first, and still the one the interface opens
-    /// with: no argument, so the list.
+    /// No argument: a picker over the catalogue, which chooses nothing until
+    /// a row is taken.
     #[test]
-    fn vendor_with_no_argument_shows_the_catalogue_and_chooses_nothing() {
+    fn vendor_with_no_argument_opens_a_picker_and_chooses_nothing() {
         let mut ui = ui();
-        assert!(!ui.in_setup(), "a ready agent is not on the setup page");
         assert_eq!(ui.key_for("/vendor"), Action::Handled);
-        assert!(ui.in_setup(), "the list is what `/vendor` alone is for");
+        assert!(ui.picker.is_some(), "the list is what `/vendor` alone is for");
         let all = texts(&ui).join("\n");
         assert!(all.contains("Groq"), "{all}");
+        assert!(all.contains("(in use)"), "the vendor in force is marked: {all}");
+        assert_eq!(ui.key(Key::plain(KeyCode::Esc)), Action::Handled);
+        assert!(ui.picker.is_none());
+    }
+
+    /// Taking a row is the same switch `/vendor <id>` makes.
+    #[test]
+    fn the_vendor_picker_takes_the_marked_vendor() {
+        let mut ui = ui();
+        ui.key_for("/vendor");
+        let first = ui.picker.as_ref().expect("open").ids[0].clone();
+        assert_eq!(ui.key(Key::plain(KeyCode::Home)), Action::Handled);
+        match ui.key(Key::plain(KeyCode::Enter)) {
+            Action::SetVendor { vendor } => assert_eq!(vendor.id, first),
+            other => panic!("{other:?}"),
+        }
+        assert!(ui.picker.is_none());
     }
 
     // ---- /vendor add, set, remove: the catalogue, edited ----
@@ -3985,31 +4096,46 @@ mod tests {
         assert!(ui.picker.is_none(), "taking one closes it");
     }
 
-    /// Typing narrows the list, and the mark goes back to its head.
+    /// Nothing is typed while the picker is open: a letter is not a filter
+    /// and not text, and the composer is left as it was.
     #[test]
-    fn typing_narrows_the_picker() {
+    fn typing_does_nothing_while_the_picker_is_open() {
         let mut ui = ui();
         ui.facts.chosen.model = false;
         ui.apply(models(&["kimi-for-coding", "kimi-k2", "kimi-k2-turbo"]));
-        typed(&mut ui, "turbo");
+        for c in "turbo/help".chars() {
+            assert_eq!(ui.key(Key::plain(KeyCode::Char(c))), Action::Ignored, "{c:?}");
+        }
+        assert_eq!(ui.composer.text(), "", "nothing reached the composer");
         match ui.key(Key::plain(KeyCode::Enter)) {
-            Action::SetModel(model) => assert_eq!(model.id(), "kimi-k2-turbo"),
+            Action::SetModel(model) => assert_eq!(model.id(), "kimi-for-coding"),
             other => panic!("{other:?}"),
         }
     }
 
-    /// Esc leaves the model as it was, and a `/` makes the line a command again.
+    /// The picker is a box of its own, with the keys on its edge, and the
+    /// composer's cursor is hidden while it has the keyboard.
     #[test]
-    fn the_picker_gives_way_to_esc_and_to_commands() {
+    fn the_picker_is_drawn_in_a_box_of_its_own() {
+        let mut ui = ui();
+        ui.apply(models(&["a-model", "b-model"]));
+        let drawn = texts(&ui);
+        let top = drawn.iter().position(|l| l.contains("model - Kimi Coding")).expect("a title");
+        assert!(drawn[top].starts_with('\u{256d}'), "a top edge: {:?}", drawn[top]);
+        assert!(drawn[top + 1].contains("a-model") && drawn[top + 1].starts_with('\u{2502}'));
+        assert!(drawn[top + 3].contains("Esc leaves"), "{:?}", drawn[top + 3]);
+        let widths: Vec<usize> = drawn[top..=top + 3].iter().map(|l| l.chars().count()).collect();
+        assert!(widths.iter().all(|w| *w == usize::from(SIZE.cols)), "{widths:?}");
+    }
+
+    /// Esc leaves the model as it was.
+    #[test]
+    fn the_picker_gives_way_to_esc() {
         let mut ui = ui();
         ui.apply(models(&["a", "b"]));
         assert_eq!(ui.key(Key::plain(KeyCode::Esc)), Action::Handled);
         assert!(ui.picker.is_none());
-
-        ui.apply(models(&["a", "b"]));
-        typed(&mut ui, "/help");
-        assert_eq!(ui.key(Key::plain(KeyCode::Enter)), Action::Handled);
-        assert!(ui.picker.is_none(), "a command closes it");
+        assert!(ui.note.contains("not changed"), "{}", ui.note);
     }
 
     /// The model in force is where the mark starts.
@@ -4618,11 +4744,11 @@ mod tests {
             );
         }
 
-        // And `/vendor` is the one that puts the page back.
+        // And `/vendor` brings the vendors back, as a picker.
         let mut ui = Ui::new(SIZE, caps());
         ui.key_for("/help");
         ui.key_for("/vendor");
-        assert!(ui.in_setup(), "/vendor is how the list comes back");
+        assert!(ui.picker.is_some(), "/vendor is how the list comes back");
     }
 
     /// The menu is drawn over the setup page, because the page is a page and

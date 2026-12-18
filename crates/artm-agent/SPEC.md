@@ -315,13 +315,13 @@ what the program can do.
 |---|---|---|
 | `/help` | every command, one line each, from the same table the parser uses | no |
 | `/keys` | every editing key, one line each, from the same table the keys are answered against | no |
-| `/model` | what it is, and a picker over what the vendor in force serves (arrows move, typing narrows, Enter takes, Esc leaves); an id changes it, and either is written down; `list [vendor]` prints what the vendors serve | no |
+| `/model` | what it is, and a picker over what the vendor in force serves: a box of its own above the composer that has the keyboard while it is open — arrows (or `j`/`k`) move, Enter takes, Esc leaves, and nothing is typed; an id changes it, and either is written down; `list [vendor]` prints what the vendors serve | no |
 | `/sandbox` | the profile in force, and what degraded it | no |
 | `/worktree` | the path, the branch, and what is uncommitted in it | no |
 | `/cost` | what this conversation has spent, from the ledger artm-provider already keeps | no |
 | `/transcript` | where `conversation.jsonl` is, and how many turns are in it | no |
 | `/clear` | start a new conversation in the same worktree, keeping the old transcript, and fold the screen the way `<C-l>` does | no |
-| `/vendor` | the vendors artm can reach and which have a key, artm's own and every `[[provider.vendors]]` entry; `/vendor <id>` sends turns there and writes the choice down, so it is made once; a different vendor clears the model, and the model picker follows when the key is already there. `/vendor add <id> <url> [field=value ...]`, `/vendor set <id> field=value ...` and `/vendor remove <id>` change the catalogue itself | no |
+| `/vendor` | the same picker over the vendors artm can reach, artm's own and every `[[provider.vendors]]` entry, the ones with a key in reach first; taking one, or `/vendor <id>`, sends turns there and writes the choice down, so it is made once; a different vendor clears the model, and the model picker follows when the key is already there. `/vendor add <id> <url> [field=value ...]`, `/vendor set <id> field=value ...` and `/vendor remove <id>` change the catalogue itself | no |
 | `/key` | type a credential; `/key save` also writes it, 0600 | no |
 | `/retry` | rewind to just before the last turn and ask again | yes |
 | `/stop` | interrupt the turn in flight, the same rung as the multiplexer's | no |

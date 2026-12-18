@@ -136,11 +136,7 @@ impl Facts {
     #[must_use]
     pub fn why_no_turn(&self) -> Option<String> {
         if !self.chosen.vendor {
-            return Some(
-                "no vendor is chosen: `/vendor <id>` picks one, and `/vendor` lists \
-                 them"
-                    .to_owned(),
-            );
+            return Some("no vendor is chosen: `/vendor` picks one from a list".to_owned());
         }
         if !self.chosen.model {
             let example = self
@@ -191,7 +187,7 @@ mod tests {
             ..Facts::default()
         };
         assert!(!f.can_take_a_turn());
-        assert!(f.why_no_turn().is_some_and(|w| w.contains("/vendor <id>")));
+        assert!(f.why_no_turn().is_some_and(|w| w.contains("`/vendor`")));
         f.chosen.vendor = true;
         assert!(f.why_no_turn().is_some_and(|w| w.contains("/model <id>")));
         f.chosen.model = true;

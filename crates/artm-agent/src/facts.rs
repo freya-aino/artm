@@ -44,6 +44,28 @@ pub struct Sandbox {
     pub degraded: Option<String>,
 }
 
+/// Which of the two choices a turn needs the user has actually made.
+///
+/// **artm assumes neither.** The configuration's built-in defaults still name
+/// Anthropic and Opus, because a `ProviderConfig` has to hold *something*, but
+/// a value nobody wrote down is not a choice: an agent that opened on "no
+/// credential for ANTHROPIC_API_KEY" told a user who had never asked for
+/// Anthropic that they had. Until a configuration layer, `/vendor` or `/model`
+/// names one, the interface says it is unchosen and no turn is taken.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Chosen {
+    pub vendor: bool,
+    pub model: bool,
+}
+
+impl Chosen {
+    /// Both made: what a configured agent, and every test that is not about
+    /// this, starts with.
+    pub const BOTH: Self = Self { vendor: true, model: true };
+    /// Neither made: a fresh machine with no configuration.
+    pub const NEITHER: Self = Self { vendor: false, model: false };
+}
+
 /// Where the agent is working.
 #[derive(Debug, Clone)]
 pub struct Workspace {
@@ -71,6 +93,8 @@ pub struct Facts {
     pub credential: Credential,
     pub sandbox: Sandbox,
     pub workspace: Workspace,
+    /// Whether `vendor` and `model` were chosen or are only the defaults'.
+    pub chosen: Chosen,
 }
 
 impl Default for Facts {
@@ -91,6 +115,7 @@ impl Default for Facts {
                 branch: String::new(),
                 is_worktree: false,
             },
+            chosen: Chosen::BOTH,
         }
     }
 }
@@ -99,7 +124,44 @@ impl Facts {
     /// Whether a turn could be taken right now.
     #[must_use]
     pub const fn can_take_a_turn(&self) -> bool {
-        self.credential.is_ready()
+        self.chosen.vendor && self.chosen.model && self.credential.is_ready()
+    }
+
+    /// Why no turn can be taken, as one sentence that says what to type, or
+    /// `None` when one can.
+    ///
+    /// In the order a user has to fix them: a key is for a vendor, so the
+    /// vendor comes first, and a model id belongs to a vendor, so it comes
+    /// second.
+    #[must_use]
+    pub fn why_no_turn(&self) -> Option<String> {
+        if !self.chosen.vendor {
+            return Some(
+                "no vendor is chosen: `/vendor <id> <model-id>` picks one, and `/vendor` lists \
+                 them"
+                    .to_owned(),
+            );
+        }
+        if !self.chosen.model {
+            let example = self
+                .vendor
+                .as_ref()
+                .filter(|v| !v.example_model.is_empty())
+                .map(|v| format!(" - {} is one of {}'s", v.example_model, v.label))
+                .unwrap_or_default();
+            return Some(format!(
+                "no model is chosen: `/model <id>` picks one{example}, and `/model list` asks \
+                 the vendor what it serves"
+            ));
+        }
+        match &self.credential {
+            Credential::Ready { .. } => None,
+            Credential::Missing { .. } => Some(
+                "there is no credential: `/key` takes one, and `/vendor` lists what artm can \
+                 reach"
+                    .to_owned(),
+            ),
+        }
     }
 
     /// A short name for the model, for a status row with no room.
@@ -119,6 +181,23 @@ impl Facts {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A value nobody chose is not a choice, whatever else is ready.
+    #[test]
+    fn an_unchosen_vendor_or_model_prevents_a_turn_and_says_what_to_type() {
+        let mut f = Facts {
+            credential: Credential::Ready { source: "x".to_owned() },
+            chosen: Chosen::NEITHER,
+            ..Facts::default()
+        };
+        assert!(!f.can_take_a_turn());
+        assert!(f.why_no_turn().is_some_and(|w| w.contains("/vendor <id>")));
+        f.chosen.vendor = true;
+        assert!(f.why_no_turn().is_some_and(|w| w.contains("/model <id>")));
+        f.chosen.model = true;
+        assert!(f.can_take_a_turn());
+        assert_eq!(f.why_no_turn(), None);
+    }
 
     #[test]
     fn a_default_set_of_facts_cannot_take_a_turn_and_says_which_variable() {

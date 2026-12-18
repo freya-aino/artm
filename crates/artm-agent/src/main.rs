@@ -447,6 +447,21 @@ fn run(cli: Cli) -> Result<()> {
     // Everything the status row and the setup view draw, assembled once from
     // the facts gathered above. Built here rather than inside the interface
     // because this is the only place that has all of them.
+    // What the user actually chose, as opposed to what the configuration's
+    // built-in defaults fill in. A key set only by the `Defaults` layer is not
+    // a choice; see `artm_agent::facts::Chosen`. The vendor counts as chosen
+    // when anything that picks an endpoint was written: `vendor`, `kind` or
+    // `base_url`. A resumed conversation has a model, because its turns were
+    // asked of one.
+    let written = |key: &str| {
+        loaded.origin_of(key).is_some_and(|o| o.layer != artm_config::Layer::Defaults)
+    };
+    let chosen = artm_agent::facts::Chosen {
+        vendor: ["provider.vendor", "provider.kind", "provider.base_url"]
+            .iter()
+            .any(|k| written(k)),
+        model: written("provider.model") || resumed_model.is_some(),
+    };
     let facts = artm_agent::Facts {
         // A resumed run shows the model its conversation was written against,
         // because that is what priced the turns already in it. Which model the
@@ -462,6 +477,7 @@ fn run(cli: Cli) -> Result<()> {
             branch: branch.clone(),
             is_worktree: worktree != here,
         },
+        chosen,
     };
 
     // ---- the terminal is ours from here, and must be given back ----
@@ -618,6 +634,7 @@ fn switch_vendor(
     vendor: &artm_provider::Vendor,
     model: Option<artm_provider::Model>,
     save: bool,
+    model_chosen: bool,
 ) -> Result<Switched> {
     use artm_config::schema::ProviderKind;
 
@@ -676,7 +693,22 @@ fn switch_vendor(
     ));
     // A model id belongs to the vendor that published it, and artm is not the
     // authority on anyone's catalogue -- so this is said rather than acted on.
-    if model.is_none() && was.as_deref() != Some(vendor.id.as_str()) {
+    //
+    // And when no model was ever chosen there is no "still" about it: the
+    // configuration's default is not the user's, and naming it would be the
+    // assumption `Chosen` exists to stop making.
+    if model.is_none() && !model_chosen {
+        notes.push(format!(
+            "no model is chosen yet: `/model <id>` picks one{}, and `/model list` asks {} what \
+             it serves",
+            if vendor.example_model.is_empty() {
+                String::new()
+            } else {
+                format!(" - {} is an example of theirs", vendor.example_model)
+            },
+            vendor.label
+        ));
+    } else if model.is_none() && was.as_deref() != Some(vendor.id.as_str()) {
         notes.push(format!(
             "the model is still {}, which {} did not publish: `/model <id>` changes it, and \
              {} is an example of one of theirs rather than a recommendation",
@@ -1263,9 +1295,6 @@ async fn chat<B: artm_term::RenderBackend>(
     paths: artm_config::Paths,
     ui_config: artm_config::schema::UiConfig,
 ) -> Result<TaskState> {
-    // Mutable, because `/key` can make it true after the interface has opened.
-    // That is the whole point of opening first.
-    let mut can_take_a_turn = facts.can_take_a_turn();
     // Mutable, and a `String` rather than the catalogue's `&'static str`,
     // because `/vendor` can change which vendor this agent is talking to after
     // the interface has opened -- and a key saved after that switch has to land
@@ -1322,30 +1351,28 @@ async fn chat<B: artm_term::RenderBackend>(
         // given one. Whether it then takes a turn or blocks is the run's own
         // business: `Run::resumed` is `AwaitingInput` when it owes an answer
         // to a call interrupted mid-flight, and ready otherwise.
-        if can_take_a_turn {
+        if ui.facts().can_take_a_turn() {
             agent = Some(start(&mut assembly, &reporter, "")?);
             ever_started = true;
         } else {
+            let why = ui.facts().why_no_turn().unwrap_or_default();
             ui.push(Entry::Note {
-                text: "this conversation is back and there is no credential, so no turn has \
-                       been taken. `/key` accepts one."
-                    .to_owned(),
+                text: format!("this conversation is back and no turn has been taken: {why}"),
             });
         }
     } else if let Some(task) = task {
         ui.set_task(task.clone());
         ui.push(Entry::You { text: task.clone() });
-        if can_take_a_turn {
+        if ui.facts().can_take_a_turn() {
             agent = Some(start(&mut assembly, &reporter, &task)?);
             ever_started = true;
         } else {
             // The objective is kept, and the moment a credential exists the
             // run can start from it. Refusing the task outright would throw
             // away the one thing the user had already said.
+            let why = ui.facts().why_no_turn().unwrap_or_default();
             ui.push(Entry::Note {
-                text: "this agent has its objective and no credential, so no turn has been \
-                       taken. Set a key and start it again."
-                    .to_owned(),
+                text: format!("this agent has its objective and no turn has been taken: {why}"),
             });
         }
     } else {
@@ -1482,13 +1509,12 @@ async fn chat<B: artm_term::RenderBackend>(
                                         None if ever_started => ui.push(Entry::Note {
                                             text: "this agent has stopped; ^D to leave".to_owned(),
                                         }),
-                                        None if !can_take_a_turn => {
+                                        None if !ui.facts().can_take_a_turn() => {
+                                            let why =
+                                                ui.facts().why_no_turn().unwrap_or_default();
                                             ui.push(Entry::You { text: text.clone() });
                                             ui.push(Entry::Note {
-                                                text: "there is no credential, so there is no \
-                                                       turn to take. `/vendor` lists what artm \
-                                                       can reach."
-                                                    .to_owned(),
+                                                text: format!("no turn to take: {why}"),
                                             });
                                         }
                                         None => {
@@ -1514,12 +1540,11 @@ async fn chat<B: artm_term::RenderBackend>(
                                                 "/{} acts on a run, and this agent has no run \
                                                  yet. {}",
                                                 command.name(),
-                                                if can_take_a_turn {
-                                                    "Say what it is for and it starts."
-                                                } else {
-                                                    "`/key` takes a credential; `/vendor` lists \
-                                                     what artm can reach."
-                                                }
+                                                ui.facts().why_no_turn().map_or_else(
+                                                    || "Say what it is for and it starts."
+                                                        .to_owned(),
+                                                    |why| format!("And {why}."),
+                                                )
                                             ));
                                         }
                                         // `^C` with nothing running is not news.
@@ -1565,12 +1590,11 @@ async fn chat<B: artm_term::RenderBackend>(
                                                 &vendor,
                                                 model,
                                                 save,
+                                                ui.facts().chosen.model,
                                             ) {
                                                 Ok(switched) => {
                                                     vendor_id = vendor.id.clone();
-                                                    can_take_a_turn =
-                                                        switched.credential.is_ready();
-                                                    let ask = !can_take_a_turn;
+                                                    let ask = !switched.credential.is_ready();
                                                     ui.vendor_changed(
                                                         vendor,
                                                         switched.endpoint,
@@ -1627,10 +1651,9 @@ async fn chat<B: artm_term::RenderBackend>(
                                                             &vendor,
                                                             None,
                                                             false,
+                                                            ui.facts().chosen.model,
                                                         ) {
                                                             Ok(switched) => {
-                                                                can_take_a_turn =
-                                                                    switched.credential.is_ready();
                                                                 ui.vendor_changed(
                                                                     vendor,
                                                                     switched.endpoint,
@@ -1683,12 +1706,16 @@ async fn chat<B: artm_term::RenderBackend>(
                                         drop(secret);
                                         match note {
                                             Ok(where_it_went) => {
-                                                can_take_a_turn = true;
                                                 ui.credential_resolved(where_it_went);
                                                 ui.push(Entry::Note {
-                                                    text: "credential accepted - say what \
-                                                           this agent should do"
-                                                        .to_owned(),
+                                                    text: ui.facts().why_no_turn().map_or_else(
+                                                        || "credential accepted - say what \
+                                                            this agent should do"
+                                                            .to_owned(),
+                                                        |why| {
+                                                            format!("credential accepted; {why}")
+                                                        },
+                                                    ),
                                                 });
                                             }
                                             Err(e) => ui.push(Entry::Note {

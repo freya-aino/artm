@@ -145,7 +145,10 @@ fn agent(size: Size, fixture: Fixture, theme: Theme) -> Result<Screen, String> {
     let caps = TermCaps { unicode: true, truecolor: true, ..TermCaps::minimal() };
     // A fully configured agent for every scene but the setup one, which is
     // about what the interface does when it is *not* configured.
-    let facts = if matches!(fixture, Fixture::Setup | Fixture::Key) {
+    let facts = if matches!(fixture, Fixture::Setup) {
+        // Unconfigured is nothing chosen: artm assumes no vendor and no model.
+        Facts { chosen: artm_agent::facts::Chosen::NEITHER, ..Facts::default() }
+    } else if matches!(fixture, Fixture::Key) {
         Facts::default()
     } else {
         Facts {

@@ -530,6 +530,11 @@ impl Ui {
     /// is true, and this is only true after the binary has agreed to it.
     pub fn model_changed(&mut self, model: artm_provider::Model) {
         self.facts.model = model;
+        self.facts.chosen.model = true;
+        // The choice that completed the set closes the page that asked for it.
+        if self.facts.can_take_a_turn() {
+            self.setup = false;
+        }
         self.answer(format!(
             "the next turn will ask {}{}",
             model.id(),
@@ -583,6 +588,10 @@ impl Ui {
         self.facts.vendor = Some(vendor);
         self.facts.endpoint = endpoint;
         self.facts.credential = credential;
+        self.facts.chosen.vendor = true;
+        if self.facts.can_take_a_turn() {
+            self.setup = false;
+        }
         self.dirty = true;
     }
 
@@ -965,12 +974,10 @@ impl Ui {
 
     /// Answer one command.
     fn run_command(&mut self, command: Command, argument: &str) -> Action {
-        if command.needs_a_model() && !self.facts.can_take_a_turn() {
-            self.answer(format!(
-                "/{} needs a model, and there is no credential yet. `/vendor` lists what artm \
-                 can reach.",
-                command.name()
-            ));
+        if command.needs_a_model()
+            && let Some(why) = self.facts.why_no_turn()
+        {
+            self.answer(format!("/{} needs a model, and {why}.", command.name()));
             return Action::Handled;
         }
         match command {
@@ -1881,7 +1888,14 @@ impl Ui {
         if !self.task.is_empty() {
             facts.push(("task", self.task.clone()));
         }
-        facts.push(("model", self.facts.model.id().to_owned()));
+        facts.push((
+            "model",
+            if self.facts.chosen.model {
+                self.facts.model.id().to_owned()
+            } else {
+                "none chosen".to_owned()
+            },
+        ));
         facts.push((
             "sandbox",
             match &self.facts.sandbox.degraded {
@@ -2251,7 +2265,11 @@ impl Ui {
             // do, so it has to be true of the state actually on the screen. It
             // used to say "say what this agent is for" to a resumed run that
             // was waiting on an answer to a question already above it.
-            let hint = if !self.facts.can_take_a_turn() {
+            let hint = if !self.facts.chosen.vendor {
+                "choose a vendor to start - /vendor <id> <model-id>, /help for the rest"
+            } else if !self.facts.chosen.model {
+                "choose a model to start - /model <id>, or /model list"
+            } else if !self.facts.can_take_a_turn() {
                 "set a key to start a turn - /vendor lists them, /help for the rest"
             } else if self.state == TaskState::AwaitingInput {
                 "answer, or /help"
@@ -2307,8 +2325,17 @@ impl Ui {
 
         // The model, always. A user who cannot see which model is answering
         // cannot audit the bill.
+        // An unchosen vendor or model is said as such, in the colour of
+        // something to act on, and never as the default's name: a row reading
+        // `opus-5-5` on a machine where nobody picked Opus is a claim.
         let mut model = StyledLine::default();
-        model.push(Span::plain(self.facts.short_model()));
+        if !self.facts.chosen.vendor {
+            model.push(Span::colour("no vendor", p.attention).with(Attrs::BOLD));
+        } else if !self.facts.chosen.model {
+            model.push(Span::colour("no model", p.attention).with(Attrs::BOLD));
+        } else {
+            model.push(Span::plain(self.facts.short_model()));
+        }
         tokens.push(model);
 
         // The credential, but only when it is missing — a working key is not
@@ -2316,7 +2343,7 @@ impl Ui {
         //
         // It names whose key: with one vendor ready in this shell and another
         // in use, a bare "no key" reads as being about the ready one.
-        if !self.facts.can_take_a_turn() {
+        if self.facts.chosen.vendor && !self.facts.credential.is_ready() {
             let mut cred = StyledLine::default();
             let text = self
                 .facts
@@ -2364,7 +2391,7 @@ impl Ui {
             let mut cost = StyledLine::default();
             cost.push(p.chrome_span(format!("{}", artm_provider::Cost(spent))));
             tokens.push(cost);
-        } else if !self.facts.model.is_known() {
+        } else if self.facts.chosen.model && !self.facts.model.is_known() {
             let mut cost = StyledLine::default();
             cost.push(p.chrome_span("uncosted"));
             tokens.push(cost);
@@ -2454,7 +2481,18 @@ impl Ui {
         let mut out = Vec::new();
         let p = self.palette;
 
-        if let Credential::Missing { source, why } = &self.facts.credential {
+        if !self.facts.chosen.vendor {
+            out.push(StyledLine::new(vec![
+                Span::colour("no vendor chosen", p.attention).with(Attrs::BOLD),
+                Span::plain("  pick one below - artm does not assume one").with(Attrs::DIM),
+            ]));
+        } else if !self.facts.chosen.model {
+            out.push(StyledLine::new(vec![
+                Span::colour("no model chosen", p.attention).with(Attrs::BOLD),
+                Span::plain("  `/model <id>` picks one, `/model list` asks the vendor")
+                    .with(Attrs::DIM),
+            ]));
+        } else if let Credential::Missing { source, why } = &self.facts.credential {
             out.push(StyledLine::new(vec![
                 Span::colour("no credential", p.attention).with(Attrs::BOLD),
                 // A hyphen rather than an em dash: this is prose artm composes
@@ -2471,25 +2509,47 @@ impl Ui {
         // How to switch, before how to supply a key: a user with a key for some
         // other vendor already in their shell needs the switch and nothing
         // else, and the list below shows the id that goes after it.
-        let switch = match self.catalogue.ready().first() {
-            Some(v) => format!(
-                "Switch vendor with `/vendor <id>`, using the id in the first column - \
-                 `/vendor {}` for one whose key is already here, `/vendor save {}` to keep it.",
-                v.id, v.id
-            ),
-            None => "Switch vendor with `/vendor <id>`, using the id in the first column; \
-                     `/vendor save <id>` also keeps it for next time."
-                .to_owned(),
+        let ready_one = self.catalogue.ready().first().copied();
+        let switch = if self.facts.chosen.vendor {
+            match ready_one {
+                Some(v) => format!(
+                    "Switch vendor with `/vendor <id>`, using the id in the first column - \
+                     `/vendor {}` for one whose key is already here, `/vendor save {}` to keep \
+                     it.",
+                    v.id, v.id
+                ),
+                None => "Switch vendor with `/vendor <id>`, using the id in the first column; \
+                         `/vendor save <id>` also keeps it for next time."
+                    .to_owned(),
+            }
+        } else {
+            // Nothing to switch *from*. The example is a ready vendor with its
+            // own example model, so the line is one that would work as typed.
+            let example = ready_one.or_else(|| self.catalogue.iter().next()).map_or_else(
+                String::new,
+                |v| {
+                    let model =
+                        if v.example_model.is_empty() { "<model-id>" } else { &v.example_model };
+                    format!(" - for example `/vendor {} {model}`", v.id)
+                },
+            );
+            format!(
+                "Choose one with `/vendor <id> <model-id>`, using the id in the first \
+                 column{example}. `/vendor save` in front keeps the choice for next time."
+            )
         };
         for line in wrap(&switch, usize::from(width)) {
             out.push(StyledLine::new(vec![Span::plain(line).with(Attrs::DIM)]));
         }
-        for line in wrap(
+        // A key is for a vendor, so how to give one waits until there is one.
+        let key_help = if self.facts.chosen.vendor {
             "Type `/key` to paste one now - `/key save` also writes it down, 0600, so it is \
              still there next time. Or export one of the variables below and start again, or \
-             set provider.vendor in artm's config.",
-            usize::from(width),
-        ) {
+             set provider.vendor in artm's config."
+        } else {
+            ""
+        };
+        for line in wrap(key_help, usize::from(width)) {
             out.push(StyledLine::new(vec![Span::plain(line).with(Attrs::DIM)]));
         }
         out.push(StyledLine::default());
@@ -3131,6 +3191,36 @@ mod tests {
         assert!(all.contains("ANTHROPIC_API_KEY"), "it must name the variable: {all}");
         assert!(all.contains("OPENAI_API_KEY"), "and list the alternatives: {all}");
         assert!(ui.status().contains("no key"), "{}", ui.status());
+    }
+
+    /// A machine with nothing configured is not an Anthropic machine with a
+    /// key missing. The page, the status row and the composer say nothing is
+    /// chosen, and choosing a vendor then a model is what opens the turn.
+    #[test]
+    fn nothing_chosen_names_no_vendor_and_no_model_until_both_are_picked() {
+        let facts = Facts {
+            credential: Credential::Ready { source: "x".to_owned() },
+            chosen: crate::facts::Chosen::NEITHER,
+            ..ready_facts()
+        };
+        let mut ui = Ui::with_facts(SIZE, caps(), facts);
+        assert!(ui.in_setup(), "the vendor list is what to show");
+        let page = above_composer(&ui);
+        assert!(page.contains("no vendor chosen"), "{page}");
+        assert!(!page.contains("no credential"), "{page}");
+        assert!(ui.status().contains("no vendor"), "{}", ui.status());
+        assert!(!ui.status().contains("opus"), "the default is not named: {}", ui.status());
+        assert!(composer_text(&ui).contains("choose a vendor"), "{}", composer_text(&ui));
+
+        let kimi = ui.catalogue.find("kimi-coding").cloned().expect("kimi");
+        ui.vendor_changed(kimi, "https://x".to_owned(), Credential::Ready { source: "x".into() });
+        assert!(ui.status().contains("no model"), "{}", ui.status());
+        assert!(!ui.facts().can_take_a_turn());
+        assert!(ui.facts().why_no_turn().is_some_and(|w| w.contains("kimi-for-coding")));
+
+        ui.model_changed(artm_provider::Model::new("kimi-for-coding").expect("a model"));
+        assert!(ui.facts().can_take_a_turn(), "both chosen and a key: a turn");
+        assert!(!ui.in_setup(), "the page that asked is gone");
     }
 
     /// The list shows what `/vendor` takes, not only what a human calls it,

@@ -1489,12 +1489,9 @@ impl Ui {
 
         // The cursor's column inside the *window* the composer drew, not its
         // index in the text: a long line scrolls under the cursor.
-        let lead = self.composer_lead_cols();
-        let room = usize::from(self.size.cols).saturating_sub(lead);
-        let in_window = self.composer.cursor_col().min(room.saturating_sub(1));
-        let col = u16::try_from(lead + in_window).unwrap_or(u16::MAX);
+        let (col, row) = self.composer_cursor();
         self.compositor.set_cursor(
-            Pos::new(col.min(self.size.cols.saturating_sub(1)), self.composer_row()),
+            Pos::new(col.min(self.size.cols.saturating_sub(1)), row),
             CursorShape::Bar,
             true,
         );
@@ -1519,7 +1516,7 @@ impl Ui {
         let (header, rules) = self.chrome();
         let top = u16::from(header) + u16::from(header && rules);
         let height = usize::from(self.size.rows);
-        let used = usize::from(top) + 2 + usize::from(rules);
+        let used = usize::from(top) + self.bottom_rows();
         let room = height.saturating_sub(used);
         // The menu stands between the transcript and the composer and takes its
         // rows from the transcript's, so it is part of this arithmetic and not
@@ -1545,9 +1542,175 @@ impl Ui {
         (header, rules)
     }
 
-    /// Which row the composer is on.
+    /// The composer's first row: above the status row, and inside the box
+    /// when there is one.
     const fn composer_row(&self) -> u16 {
-        self.size.rows.saturating_sub(2)
+        if self.composer_boxed() {
+            let text = if self.size.rows >= ROWS_FOR_TALL_COMPOSER { 2 } else { 1 };
+            self.size.rows.saturating_sub(2 + text)
+        } else {
+            self.size.rows.saturating_sub(2)
+        }
+    }
+
+    /// Where the cursor goes: just past what was typed, in whichever of the
+    /// composer's rows that is on.
+    fn composer_cursor(&self) -> (u16, u16) {
+        let lead = self.composer_lead_cols();
+        let room = self.composer_width().saturating_sub(lead).max(1);
+        let cursor = self.composer.cursor_col();
+        let (col, row) = if self.composer_boxed() && self.secret.is_none() {
+            let (first, at) = composer_window(cursor, room, self.composer_text_rows());
+            (cursor % room, at - first)
+        } else {
+            (cursor.min(room.saturating_sub(1)), 0)
+        };
+        let col = u16::try_from(self.composer_inset() + lead + col).unwrap_or(u16::MAX);
+        let row = self.composer_row() + u16::try_from(row).unwrap_or(0);
+        (col, row)
+    }
+
+    /// Whether the composer is drawn in a box.
+    ///
+    /// Exactly when the rules are: the box's top edge *is* the rule above the
+    /// composer, and its bottom edge is the one row the box adds. A terminal
+    /// too short for a rule is too short for that row, and gets the bare line.
+    const fn composer_boxed(&self) -> bool {
+        self.chrome().1
+    }
+
+    /// The columns of edge and padding on each side of the composer's text:
+    /// `│ ` on the left, ` │` on the right.
+    const fn composer_inset(&self) -> usize {
+        if self.composer_boxed() { 2 } else { 0 }
+    }
+
+    /// How many columns the composer's line has, lead-in included.
+    fn composer_width(&self) -> usize {
+        usize::from(self.size.cols).saturating_sub(2 * self.composer_inset())
+    }
+
+    /// The rows below the transcript that are not the menu: the composer, the
+    /// status row, and the box's two edges or the one rule.
+    const fn bottom_rows(&self) -> usize {
+        let (_, rules) = self.chrome();
+        if rules { self.composer_text_rows() + 3 } else { 2 }
+    }
+
+    /// How many rows of text the composer's box holds: two where the terminal
+    /// is tall enough to spare one, and one where it is not.
+    const fn composer_text_rows(&self) -> usize {
+        if self.size.rows >= ROWS_FOR_TALL_COMPOSER { 2 } else { 1 }
+    }
+
+    /// The composer's rows inside the box: the text wrapped to the box, and
+    /// the window of [`Self::composer_text_rows`] that has the cursor in it.
+    ///
+    /// The box is a fixed height, which is what makes wrapping safe here: the
+    /// reason the bare composer scrolls sideways instead is that a composer
+    /// which grew as you typed would move the transcript under the reader's
+    /// eye. Wrapping *inside* rows that are always there moves nothing.
+    fn composer_rows(&self) -> Vec<StyledLine> {
+        let height = self.composer_text_rows();
+        let mut rows = Vec::with_capacity(height);
+        let text: Vec<char> = self.composer.text().chars().collect();
+        if self.secret.is_some() || text.is_empty() {
+            rows.push(self.composer_line());
+        } else {
+            let lead = self.composer_lead();
+            let lead_cols = self.composer_lead_cols();
+            let room = self.composer_width().saturating_sub(lead_cols).max(1);
+            let (first, _) =
+                composer_window(self.composer.cursor_col().min(text.len()), room, height);
+            let whole: String = text.iter().collect();
+            let is_command = !matches!(Command::parse(&whole), Parsed::Message(_));
+            for r in first..first + height {
+                let start = r * room;
+                if start > text.len() || (start == text.len() && r > first) {
+                    break;
+                }
+                let part: String = text[start..(start + room).min(text.len())].iter().collect();
+                let mut line = StyledLine::default();
+                line.push(if r == 0 {
+                    Span::colour(lead, self.palette.accent).with(Attrs::BOLD)
+                } else {
+                    Span::plain(" ".repeat(lead_cols))
+                });
+                line.push(if is_command {
+                    Span::colour(part, self.palette.accent)
+                } else {
+                    Span::plain(part)
+                });
+                rows.push(line);
+            }
+        }
+        while rows.len() < height {
+            rows.push(StyledLine::default());
+        }
+        rows
+    }
+
+    /// The composer's box: its top edge, the composer inside it, and a bottom
+    /// edge that carries where this agent is working.
+    ///
+    /// **The directory and the branch are on the box**, in the shape a shell
+    /// prompt gives them -- `~/src/artm git:(main)` -- because the box is where
+    /// the eye is when somebody is about to type, and "where will this run" is
+    /// the question they are about to need answered. A status row that yields
+    /// from the right had dropped the branch on every narrow terminal.
+    fn composer_box(&self) -> Vec<StyledLine> {
+        let b = self.glyphs.box_parts();
+        let p = self.palette;
+        let width = usize::from(self.size.cols);
+        let inner = width.saturating_sub(2);
+
+        let top = StyledLine::new(vec![p.chrome_span(format!(
+            "{}{}{}",
+            b.top_left,
+            b.horizontal.repeat(inner),
+            b.top_right
+        ))]);
+
+        let mut out = vec![top];
+        for content in self.composer_rows() {
+            let mut middle = StyledLine::new(vec![p.chrome_span(b.vertical), Span::plain(" ")]);
+            let fill = self.composer_width().saturating_sub(content.len());
+            for span in content.spans() {
+                middle.push(span.clone());
+            }
+            middle.push(Span::plain(" ".repeat(fill + 1)));
+            middle.push(p.chrome_span(b.vertical));
+            out.push(middle);
+        }
+
+        // `╰─ ~/src/artm git:(main) ─────╯`, the oh-my-zsh spelling: plain
+        // ASCII, so no font is missing a glyph for it, and the shape most
+        // people have already read a thousand times. The branch yields first, then the
+        // directory is clipped from the left, keeping the end of the path --
+        // the part that differs between two checkouts.
+        let mut bottom = StyledLine::new(vec![p.chrome_span(format!("{}{} ", b.bottom_left, b.horizontal))]);
+        let room = inner.saturating_sub(4);
+        let ws = &self.facts.workspace;
+        let branch = ws.branch.clone();
+        let tail = if ws.is_worktree { ") worktree" } else { ")" };
+        let joiner = " git:(";
+        let branch_cost =
+            if branch.is_empty() { 0 } else { joiner.len() + branch.chars().count() + tail.len() };
+        let show_branch = !branch.is_empty() && room >= branch_cost + 12;
+        let dir_room = room.saturating_sub(if show_branch { branch_cost } else { 0 });
+        let dir = short_path(&ws.path, dir_room, self.glyphs);
+        bottom.push(Span::plain(dir).with(Attrs::BOLD));
+        if show_branch {
+            bottom.push(p.chrome_span(joiner));
+            bottom.push(Span::colour(branch, p.accent).with(Attrs::BOLD));
+            bottom.push(p.chrome_span(tail));
+        }
+        bottom.push(Span::plain(" "));
+        let rest = width.saturating_sub(bottom.len() + 1);
+        bottom.push(p.chrome_span(format!("{}{}", b.horizontal.repeat(rest), b.bottom_right)));
+
+        out.push(bottom);
+        out
     }
 
     /// Every row of the screen, as styled lines.
@@ -1577,7 +1740,7 @@ impl Ui {
         //
         // The same arithmetic a pointer is resolved through, so the highlight
         // and the text cannot be a row apart. See `Self::layout`.
-        let used = rows.len() + 2 + usize::from(rules);
+        let used = rows.len() + self.bottom_rows();
         let menu = self
             .menu_lines(width, height.saturating_sub(used).saturating_sub(MIN_TRANSCRIPT_ROWS));
         let placed = self.layout();
@@ -1666,13 +1829,14 @@ impl Ui {
             });
         }
 
-        if rules {
-            rows.push(rule(width, self.glyphs, self.palette));
-        }
         for line in menu {
             rows.push(line);
         }
-        rows.push(self.composer_line());
+        if self.composer_boxed() {
+            rows.extend(self.composer_box());
+        } else {
+            rows.push(self.composer_line());
+        }
         rows.push(self.status_line());
         rows.truncate(height);
         while rows.len() < height {
@@ -2051,7 +2215,7 @@ impl Ui {
     /// show.
     fn composer_line(&self) -> StyledLine {
         let lead = self.composer_lead();
-        let room = usize::from(self.size.cols).saturating_sub(self.composer_lead_cols());
+        let room = self.composer_width().saturating_sub(self.composer_lead_cols());
         let text: Vec<char> = self.composer.text().chars().collect();
         let cursor = self.composer.cursor_col().min(text.len());
         let start = cursor.saturating_sub(room.saturating_sub(1));
@@ -2176,7 +2340,7 @@ impl Ui {
         // which is the fact on this row a person checks before they trust
         // anything else on it, and artm's own hue is what the review asks be
         // spent on the thing a reader goes looking for.
-        if !self.facts.workspace.branch.is_empty() {
+        if !self.facts.workspace.branch.is_empty() && !self.composer_boxed() {
             let mut branch = StyledLine::default();
             branch.push(Span::colour(self.facts.workspace.branch.clone(), p.accent));
             tokens.push(branch);
@@ -2485,6 +2649,42 @@ fn rule(width: u16, glyphs: Glyphs, palette: Palette) -> StyledLine {
     StyledLine::new(vec![palette.chrome_span(glyphs.rule().repeat(usize::from(width)))])
 }
 
+/// Below this many rows the composer's box holds one row of text, not two:
+/// the second is the transcript's, and on a short terminal the transcript is
+/// where an answer to `/help` has to fit.
+const ROWS_FOR_TALL_COMPOSER: u16 = 36;
+
+/// Which wrapped rows of the composer are shown, as (first shown, cursor's),
+/// for a cursor at `cursor` in text wrapped every `room` characters into a box
+/// `rows` tall. The window follows the cursor and otherwise stays at the top.
+const fn composer_window(cursor: usize, room: usize, rows: usize) -> (usize, usize) {
+    let at = cursor / if room == 0 { 1 } else { room };
+    (at.saturating_sub(rows.saturating_sub(1)), at)
+}
+
+/// A directory for the composer's box: under `$HOME` it is spelled `~/...`,
+/// and a path longer than `width` keeps its end, which is the part that tells
+/// two checkouts apart.
+fn short_path(path: &std::path::Path, width: usize, glyphs: Glyphs) -> String {
+    let shown = path.display().to_string();
+    let shown = match std::env::var("HOME") {
+        Ok(home) if !home.is_empty() && home != "/" => match shown.strip_prefix(&home) {
+            Some("") => "~".to_owned(),
+            Some(rest) if rest.starts_with('/') => format!("~{rest}"),
+            _ => shown,
+        },
+        _ => shown,
+    };
+    let len = shown.chars().count();
+    if len <= width {
+        return shown;
+    }
+    let mark = glyphs.ellipsis();
+    let keep = width.saturating_sub(mark.chars().count());
+    let tail: String = shown.chars().skip(len - keep).collect();
+    format!("{mark}{tail}")
+}
+
 /// Pad to a column count. Never truncates: clipping is [`clip`]'s job, and a
 /// function that did both would silently do the wrong one.
 fn pad(text: &str, width: usize) -> String {
@@ -2596,6 +2796,22 @@ mod tests {
 
     fn texts(ui: &Ui) -> Vec<String> {
         ui.rows().iter().map(StyledLine::text).collect()
+    }
+
+    /// Every row above the composer's box and the status row: the header, the
+    /// transcript and the menu. For a test about what the *transcript* shows,
+    /// which the box's corners and its working directory would otherwise answer.
+    fn above_composer(ui: &Ui) -> String {
+        let rows = texts(ui);
+        let end = rows.len().saturating_sub(ui.bottom_rows());
+        rows[..end].join("\n")
+    }
+
+    /// The composer's row as text, without the box's edge in front of it.
+    fn composer_text(ui: &Ui) -> String {
+        let row = texts(ui)[usize::from(ui.composer_row())].clone();
+        let b = Glyphs::default().box_parts();
+        row.strip_prefix(b.vertical).map_or(row.clone(), |r| r.trim_start().to_owned())
     }
 
     /// The last thing artm said in the transcript.
@@ -2780,7 +2996,7 @@ mod tests {
         ui.apply(Update::Cleared);
         assert_eq!(ui.chat().cleared(), ui.chat().len(), "everything is above the fold");
         assert!(
-            !texts(&ui).iter().any(|r| r.contains("/tmp/wt")),
+            !above_composer(&ui).contains("/tmp/wt"),
             "the answer went with it: {:#?}",
             texts(&ui)
         );
@@ -3346,25 +3562,25 @@ mod tests {
     #[test]
     fn the_composers_placeholder_says_what_this_screen_wants() {
         let mut fresh = ui();
-        assert!(texts(&fresh)[SIZE.rows as usize - 2].contains("what this agent is for"));
+        assert!(composer_text(&fresh).contains("what this agent is for"));
 
         fresh.apply(Update::State(TaskState::AwaitingInput));
         fresh.push(Entry::Asked { question: "May I commit?".to_owned() });
         assert!(
-            texts(&fresh)[SIZE.rows as usize - 2].contains("answer"),
+            composer_text(&fresh).contains("answer"),
             "a run waiting on an answer must not ask for an objective: {:?}",
-            texts(&fresh)[SIZE.rows as usize - 2]
+            composer_text(&fresh)
         );
 
         let mut going = ui();
         going.push(Entry::Said { text: "working".to_owned() });
-        let line = texts(&going)[SIZE.rows as usize - 2].clone();
+        let line = composer_text(&going);
         assert!(line.contains("say something"), "{line}");
 
         // And a missing credential outranks all of it, because nothing else is
         // possible until it is dealt with.
         let blocked = Ui::new(SIZE, caps());
-        assert!(texts(&blocked)[SIZE.rows as usize - 2].contains("set a key"));
+        assert!(composer_text(&blocked).contains("set a key"));
     }
 
     /// The four commands that act on the run are forwarded rather than
@@ -3518,7 +3734,7 @@ mod tests {
         ui.draw(&mut backend).expect("a frame");
         let rows = texts(&ui);
         assert!(rows.iter().any(|r| r.contains("line 40")), "{rows:#?}");
-        assert!(rows[usize::from(SIZE.rows) - 2].contains('\u{203a}'), "the composer: {rows:#?}");
+        assert!(composer_text(&ui).contains('\u{203a}'), "the composer: {rows:#?}");
     }
 
     /// A reader scrolled back is not yanked forward by an arriving entry.
@@ -3797,7 +4013,7 @@ mod tests {
     /// screen with blank rows beneath it. Every test passed, because none of
     /// them asked where the composer was.
     #[test]
-    fn the_composer_is_always_on_the_second_to_last_row() {
+    fn the_composer_is_always_directly_above_the_status_row() {
         let cases: Vec<(&str, Facts, usize)> = vec![
             ("a full transcript", ready_facts(), 40),
             ("an empty transcript", ready_facts(), 0),
@@ -3815,9 +4031,13 @@ mod tests {
                 // transcript -- never from the composer.
                 typed(&mut ui, "/");
                 let drawn = texts(&ui);
-                let composer = usize::from(rows) - 2;
+                let composer = usize::from(ui.composer_row());
+                // Directly over the status row, or over the box's bottom edge
+                // and nothing else.
+                let below = usize::from(rows) - 2 - composer;
+                assert_eq!(below, if ui.composer_boxed() { ui.composer_text_rows() } else { 0 });
                 assert!(
-                    drawn[composer].starts_with(Glyphs::default().prompt().trim_end()),
+                    composer_text(&ui).starts_with(Glyphs::default().prompt().trim_end()),
                     "{what} at {rows} rows: the composer is not on row {composer}: {drawn:#?}"
                 );
                 assert!(
@@ -3826,6 +4046,39 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// On a tall terminal the box holds two rows, and a long line wraps into
+    /// the second with the cursor following it -- without the box, and so the
+    /// transcript, moving.
+    #[test]
+    fn a_long_line_wraps_inside_a_box_that_does_not_grow() {
+        let size = Size::new(40, 40);
+        let mut ui = Ui::with_facts(size, caps(), ready_facts());
+        let before = ui.composer_row();
+        assert_eq!(ui.composer_text_rows(), 2);
+        typed(&mut ui, &"word ".repeat(12));
+        assert_eq!(ui.composer_row(), before, "the box did not grow");
+        let rows = texts(&ui);
+        let first = &rows[usize::from(before)];
+        let second = &rows[usize::from(before) + 1];
+        assert!(first.contains("word") && second.contains("word"), "{first:?} / {second:?}");
+        let (_, row) = ui.composer_cursor();
+        assert_eq!(row, before + 1, "the cursor is on the second row with the text");
+
+        // And a short terminal keeps the one row for the transcript.
+        let short = Ui::with_facts(Size::new(80, 24), caps(), ready_facts());
+        assert_eq!(short.composer_text_rows(), 1);
+    }
+
+    #[test]
+    fn a_long_directory_keeps_its_end() {
+        let g = Glyphs::default();
+        let p = std::path::Path::new("/srv/checkouts/artm-fix-build");
+        assert_eq!(short_path(p, 80, g), "/srv/checkouts/artm-fix-build");
+        let cut = short_path(p, 12, g);
+        assert_eq!(cut.chars().count(), 12, "{cut}");
+        assert!(cut.ends_with("fix-build"), "{cut}");
     }
 
     /// Chrome yields before content, in a stated order.
@@ -3855,7 +4108,6 @@ mod tests {
         let s = wide.status();
         assert!(s.contains("opus-5-5"), "{s}");
         assert!(s.contains("bubblewrap"), "{s}");
-        assert!(s.contains("artm/fix"), "{s}");
 
         let mut narrow = Ui::with_facts(Size::new(34, 24), caps(), ready_facts());
         narrow.apply(Update::Spent(24_100_000));
@@ -3960,7 +4212,7 @@ mod tests {
             // than two bytes.
             assert_eq!(
                 usize::from(pos.col),
-                2 + 3,
+                ui.composer_inset() + 2 + 3,
                 "unicode={unicode}: the cursor belongs just past what was typed"
             );
             assert_eq!(pos.row, ui.composer_row(), "and on the composer's row");
@@ -4396,7 +4648,10 @@ mod tests {
         assert!(s.contains("+42"), "the additions are summed: {s}");
         assert!(s.contains("-12"), "and the deletions: {s}");
         assert!(s.contains("75% ctx"), "and what is left of the window: {s}");
-        assert!(s.contains("artm/fix"), "{s}");
+        // The branch is on the composer's box now, with the directory.
+        let edge = &texts(&ui)[usize::from(ui.size.rows) - 2];
+        assert!(edge.contains("git:(artm/fix"), "{edge}");
+        assert!(!s.contains("artm/fix"), "and not twice: {s}");
 
         // A tree nobody has sampled is not a clean one, and says nothing rather
         // than `+0 -0`.
@@ -4438,11 +4693,11 @@ mod tests {
         for n in 0..60 {
             ui.push(Entry::Said { text: format!("line {n}") });
         }
-        assert!(!texts(&ui).join("\n").contains(b.top_left), "the block did not scroll away");
+        assert!(!above_composer(&ui).contains(b.top_left), "the block did not scroll away");
         for _ in 0..12 {
             ui.key(Key::plain(KeyCode::PageUp));
         }
-        assert!(texts(&ui).join("\n").contains(b.top_left), "and scrolling back does not reach it");
+        assert!(above_composer(&ui).contains(b.top_left), "and scrolling back does not reach it");
     }
 
     /// A task nobody bounded is the one value in the block with no length
@@ -4470,7 +4725,7 @@ mod tests {
         assert!(ui.session_block(MIN_COLS).is_empty());
         // And nothing it would have drawn is half-drawn instead.
         let b = Glyphs::default().box_parts();
-        assert!(!texts(&ui).join("\n").contains(b.top_left));
+        assert!(!above_composer(&ui).contains(b.top_left));
     }
 
     #[test]

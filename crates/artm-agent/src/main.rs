@@ -1009,12 +1009,44 @@ fn copy<B: artm_term::RenderBackend>(
     helper: Option<&mut artm_term::clipboard::Helper>,
     text: &str,
 ) -> Result<String> {
-    let sent = backend.set_clipboard(text)?.describe();
-    let handed = helper.map(|helper| helper.write(text));
-    Ok(match handed.as_ref().and_then(artm_term::clipboard::Handoff::describe) {
-        Some(via) => format!("{via}; {sent}"),
-        None => sent,
-    })
+    use artm_term::clipboard::Handoff;
+    let sent = backend.set_clipboard(text)?;
+    let handed = helper.map_or(Handoff::None, |helper| helper.write(text));
+    Ok(copy_note(text, sent, &handed))
+}
+
+/// The status row's note for a copy, a few words long.
+///
+/// It used to be the whole of what artm knew -- bytes, protocol, and why a
+/// terminal's silence cannot be read as a yes -- which is a paragraph on a row
+/// that has one line, after something the user does many times an hour. What
+/// is kept is what changes what they do next: whether it worked, how much, and
+/// when it is only *probably* there, the one word that says so.
+fn copy_note(
+    text: &str,
+    sent: artm_term::clipboard::Copied,
+    handed: &artm_term::clipboard::Handoff,
+) -> String {
+    use artm_term::clipboard::{Copied, Handoff};
+    let lines = text.lines().count().max(1);
+    let size = if lines > 1 {
+        format!("{lines} lines")
+    } else {
+        let n = text.chars().count();
+        if n == 1 { "1 char".to_owned() } else { format!("{n} chars") }
+    };
+    match (sent, handed) {
+        (Copied::Nothing, _) => "nothing selected".to_owned(),
+        (_, Handoff::Handed { .. }) => format!("copied {size}"),
+        (Copied::Sent(_), Handoff::None) => format!("copied {size} (unconfirmed)"),
+        (Copied::Sent(_), Handoff::Failed { via, .. }) => {
+            format!("copied {size} ({via} failed, unconfirmed)")
+        }
+        (Copied::TooLarge(_), Handoff::None) => format!("not copied: {size} is too large"),
+        (Copied::TooLarge(_), Handoff::Failed { via, .. }) => {
+            format!("not copied: too large, and {via} failed")
+        }
+    }
 }
 
 /// How many ids one vendor contributes to `/model list` before the rest are
@@ -1902,4 +1934,22 @@ fn dup(fd: std::os::fd::BorrowedFd<'_>) -> Result<std::os::fd::OwnedFd> {
 
 fn io(e: rustix::io::Errno) -> Error {
     Error::Io(std::io::Error::from(e))
+}
+
+#[cfg(test)]
+mod copy_note_tests {
+    use super::copy_note;
+    use artm_term::clipboard::{Copied, Handoff};
+
+    /// A few words, whatever happened -- the status row has one line.
+    #[test]
+    fn a_copy_is_reported_in_a_few_words() {
+        let handed = Handoff::Handed { bytes: 5, via: "wl-copy".to_owned() };
+        assert_eq!(copy_note("hello", Copied::Sent(5), &handed), "copied 5 chars");
+        assert_eq!(copy_note("a\nb\nc", Copied::Sent(5), &Handoff::None), "copied 3 lines (unconfirmed)");
+        assert_eq!(copy_note("", Copied::Nothing, &Handoff::None), "nothing selected");
+        let failed = Handoff::Failed { via: "xclip".to_owned(), why: "a long reason".to_owned() };
+        let said = copy_note("x", Copied::Sent(1), &failed);
+        assert!(said.contains("xclip") && said.len() < 50, "{said}");
+    }
 }

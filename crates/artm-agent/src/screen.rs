@@ -2149,9 +2149,17 @@ impl Ui {
 
         // The credential, but only when it is missing — a working key is not
         // news, and a row that always said so would spend a token on nothing.
+        //
+        // It names whose key: with one vendor ready in this shell and another
+        // in use, a bare "no key" reads as being about the ready one.
         if !self.facts.can_take_a_turn() {
             let mut cred = StyledLine::default();
-            cred.push(Span::colour("no key", p.attention).with(Attrs::BOLD));
+            let text = self
+                .facts
+                .vendor
+                .as_ref()
+                .map_or_else(|| "no key".to_owned(), |v| format!("no key for {}", v.id));
+            cred.push(Span::colour(text, p.attention).with(Attrs::BOLD));
             tokens.push(cred);
         }
 
@@ -2296,6 +2304,22 @@ impl Ui {
             ]));
         }
         out.push(StyledLine::default());
+        // How to switch, before how to supply a key: a user with a key for some
+        // other vendor already in their shell needs the switch and nothing
+        // else, and the list below shows the id that goes after it.
+        let switch = match self.catalogue.ready().first() {
+            Some(v) => format!(
+                "Switch vendor with `/vendor <id>`, using the id in the first column - \
+                 `/vendor {}` for one whose key is already here, `/vendor save {}` to keep it.",
+                v.id, v.id
+            ),
+            None => "Switch vendor with `/vendor <id>`, using the id in the first column; \
+                     `/vendor save <id>` also keeps it for next time."
+                .to_owned(),
+        };
+        for line in wrap(&switch, usize::from(width)) {
+            out.push(StyledLine::new(vec![Span::plain(line).with(Attrs::DIM)]));
+        }
         for line in wrap(
             "Type `/key` to paste one now - `/key save` also writes it down, 0600, so it is \
              still there next time. Or export one of the variables below and start again, or \
@@ -2338,7 +2362,11 @@ impl Ui {
         out
     }
 
-    /// One vendor: the mark, the name, the variable, the example.
+    /// One vendor: the mark, the id, the variable, then the name and note.
+    ///
+    /// The id leads because it is what `/vendor` takes. The label used to lead,
+    /// and "Kimi Coding" is not something `/vendor` answers to -- `kimi-coding`
+    /// is, and nothing on the page said so.
     fn vendor_line(&self, v: &artm_provider::Vendor, width: u16, ready: bool) -> StyledLine {
         let p = self.palette;
         let mut line = StyledLine::default();
@@ -2356,9 +2384,10 @@ impl Ui {
         // labels are longer than the field, and one of them is long enough to
         // push the variable off the right-hand edge — which is what the first
         // rendering of this list did.
-        const LABEL: usize = 22;
+        const ID: usize = 14;
         const VARIABLE: usize = 22;
-        line.push(Span::plain(pad(&clip(&v.label, LABEL, self.glyphs), LABEL)));
+        let id = pad(&clip(&v.id, ID - 1, self.glyphs), ID);
+        line.push(Span::plain(id).with(Attrs::BOLD));
 
         let variable = match v.env_vars.first() {
             Some(var) => var.as_str(),
@@ -2373,7 +2402,12 @@ impl Ui {
 
         let room = usize::from(width).saturating_sub(line.len() + 2);
         if room > 8 {
-            line.push(Span::plain(clip(&v.note, room, self.glyphs)).with(Attrs::DIM));
+            let about = if v.note.is_empty() {
+                v.label.clone()
+            } else {
+                format!("{} - {}", v.label, v.note)
+            };
+            line.push(Span::plain(clip(&about, room, self.glyphs)).with(Attrs::DIM));
         }
         line
     }
@@ -2881,6 +2915,19 @@ mod tests {
         assert!(all.contains("ANTHROPIC_API_KEY"), "it must name the variable: {all}");
         assert!(all.contains("OPENAI_API_KEY"), "and list the alternatives: {all}");
         assert!(ui.status().contains("no key"), "{}", ui.status());
+    }
+
+    /// The list shows what `/vendor` takes, not only what a human calls it,
+    /// and says how to switch.
+    #[test]
+    fn the_vendor_list_shows_the_id_to_type_and_how_to_switch() {
+        let ui = Ui::new(SIZE, caps());
+        let all: Vec<String> = ui.setup_lines(SIZE.cols).iter().map(StyledLine::text).collect();
+        let all = all.join("\n");
+        assert!(all.contains("/vendor <id>"), "{all}");
+        let kimi = all.lines().find(|l| l.contains("kimi-coding")).expect("listed by id");
+        assert!(kimi.contains("KIMI_API_KEY"), "{kimi}");
+        assert!(ui.status().contains("no key for anthropic"), "{}", ui.status());
     }
 
     /// And the composer still works, which is what makes it a page rather than

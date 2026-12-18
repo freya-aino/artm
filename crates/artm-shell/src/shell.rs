@@ -265,6 +265,18 @@ impl AgentShell {
         self.ready
     }
 
+    /// Whether the shell is back at a prompt, which is what [`Self::dispatch`]
+    /// requires.
+    ///
+    /// Not the same moment a turn ends: the end record comes from the command's
+    /// own trap and the prompt record from `PROMPT_COMMAND` after it, so for a
+    /// short while after [`ShellEvent::TurnEnded`] the shell is finished and
+    /// not yet at rest. A caller about to dispatch again waits for this.
+    #[must_use]
+    pub const fn at_prompt(&self) -> bool {
+        self.at_prompt
+    }
+
     #[must_use]
     pub fn cwd(&self) -> Option<&Path> {
         self.cwd.as_deref()

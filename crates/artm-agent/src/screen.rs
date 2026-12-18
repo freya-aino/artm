@@ -677,6 +677,10 @@ impl Ui {
             Update::Tokens(t) => self.tokens = Some(t),
             Update::Context { used, window } => self.set_context(used, window),
             Update::Failed(reason) => {
+                // The run is over, so the header says so rather than going on
+                // reading `working` under a note that it stopped.
+                self.state = TaskState::Failed;
+                self.elapsed = None;
                 self.push(Entry::Note { text: format!("artm stopped: {reason}") });
             }
             Update::Running(command) => self.pane.set_running(command),
@@ -3139,6 +3143,18 @@ mod tests {
         let row = texts(ui)[usize::from(ui.composer_row())].clone();
         let b = Glyphs::default().box_parts();
         row.strip_prefix(b.vertical).map_or(row.clone(), |r| r.trim_start().to_owned())
+    }
+
+    /// A run that artm stopped is over, and the header says so: it used to
+    /// go on reading `working` under a note that said it had stopped.
+    #[test]
+    fn a_failure_takes_the_header_out_of_working() {
+        let mut ui = Ui::new(SIZE, caps());
+        ui.apply(Update::State(TaskState::Working));
+        ui.set_elapsed(Some(std::time::Duration::from_secs(3)));
+        ui.apply(Update::Failed("refused: the shell is not at a prompt".into()));
+        assert_eq!(ui.state, TaskState::Failed);
+        assert_eq!(ui.elapsed, None, "no clock beside a run that is not running");
     }
 
     /// The last thing artm said in the transcript.

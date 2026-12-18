@@ -216,6 +216,19 @@ impl Harness {
         acted
     }
 
+    /// Run a dispatched turn to its end record and stop there, before bash
+    /// draws the prompt that follows it.
+    fn step_without_prompt(&mut self, seq: TurnSeq) {
+        let written = self.sup.written(self.handle).unwrap_or_default().to_vec();
+        self.consumed = written.len();
+        self.pty(format!(" __artm_turn {seq}\n").as_bytes());
+        self.ctl(&format!("C {seq} agent -"));
+        self.pty(format!("\x1b]133;C;artm={NONCE}:{seq}\x07").as_bytes());
+        self.pty(b"/tmp\n");
+        self.pty(format!("\x1b]133;D;0;artm={NONCE}:{seq}\x07").as_bytes());
+        self.ctl(&format!("E {seq} 0 -"));
+    }
+
     fn run_behaviour(&mut self, seq: TurnSeq, b: Behaviour) {
         match b {
             Behaviour::Output { text, exit } => {
@@ -766,4 +779,33 @@ fn the_cwd_is_tracked_from_the_control_channel() {
     assert_eq!(h.shell.cwd(), Some(PathBuf::from("/somewhere/else").as_path()));
     assert_ne!(h.shell.cwd().map(PathBuf::from), was);
     assert!(h.has_event(|e| matches!(e, ShellEvent::Cwd(_))));
+}
+
+/// A turn is over at its end record, and the shell is at rest only at the
+/// prompt record after it. In between, a second dispatch is refused — which
+/// is why `artm_run::DriverShell` steps the shell until `at_prompt` before it
+/// dispatches, rather than trusting that a finished turn means a free shell.
+#[test]
+fn a_finished_turn_is_not_a_shell_at_a_prompt_until_the_prompt_record() {
+    let mut h = Harness::new("settle", 4096);
+    h.start();
+    let seq = h.dispatch("pwd", None);
+    h.step_without_prompt(seq);
+    assert!(
+        h.events.iter().any(|e| matches!(e, ShellEvent::TurnEnded(s, _) if *s == seq)),
+        "the turn ended: {:?}",
+        h.events
+    );
+    assert!(!h.shell.at_prompt(), "but no prompt has been drawn yet");
+    let req = TurnRequest {
+        intent: TurnIntent::Command { command: "ls".into(), async_after: None },
+        description: "a turn".into(),
+        budget: Budget::default(),
+    };
+    let refused = h.shell.dispatch(&mut h.sup, &req, h.now);
+    assert!(matches!(&refused, Err(e) if e.to_string().contains("not at a prompt")), "{refused:?}");
+
+    h.prompt(seq.0, true);
+    assert!(h.shell.at_prompt());
+    h.shell.dispatch(&mut h.sup, &req, h.now).expect("at a prompt, the next turn goes");
 }

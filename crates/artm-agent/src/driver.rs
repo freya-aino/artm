@@ -354,7 +354,13 @@ pub async fn drive<P: Provider, S: ShellSide>(
                 // artm is wrong. The transcript keeps what happened up to here
                 // and the interface says so; retrying would spend money on a
                 // mistake that will not fix itself.
+                //
+                // Announced as `Failed` as well, to the header and to the
+                // multiplexer both: the error ends the run, and a state that
+                // still read `working` would be a light left on in an empty
+                // room.
                 say(updates, Update::Failed(e.to_string()));
+                announce(updates, reporter, &mut announced, TaskState::Failed, Some(e.to_string()));
                 say(updates, Update::Ended);
                 return;
             }

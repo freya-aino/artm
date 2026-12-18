@@ -738,7 +738,7 @@ pub struct ProviderConfig {
 /// the binary is stale, and `artm-provider`'s `models` module asks the endpoint
 /// instead. `example_model` is one id for the interface to show *as an
 /// example*, which is a different claim.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct VendorEntry {
     /// The word `provider.vendor` and `/vendor` take. Lower case, one word.

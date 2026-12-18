@@ -746,6 +746,141 @@ fn switch_vendor(
     Ok(Switched { endpoint, credential, notes, may_save_credential })
 }
 
+/// What `/vendor add`, `set` or `remove` settled, for the interface to draw.
+struct Edited {
+    /// The catalogue as the configuration now builds it, read back from disk.
+    catalogue: artm_provider::Catalogue,
+    notes: Vec<String>,
+    /// The vendor this agent is using, when it was the one changed and is
+    /// still there -- as the catalogue now lists it.
+    in_force: Option<artm_provider::Vendor>,
+}
+
+/// Change the catalogue in artm's `provider.toml`, and read back what it
+/// became.
+///
+/// Four steps, and the order is the point:
+///
+/// 1. **Checked before it is written**, against every rule the loader and the
+///    catalogue apply (`artm_agent::vendors::candidate`). A change that would
+///    stop the configuration loading is a command that says no, not a program
+///    that will not open next time.
+/// 2. **Written** by `artm_config::record_vendor` or `forget_vendor`, which
+///    touch the one entry and leave the rest of the file alone.
+/// 3. **Read back** through the loader, all layers, because arrays of tables
+///    merge by id: an entry with this id in `config.toml` still contributes
+///    the fields this one leaves out, and what is in force is the merge, not
+///    what was written. If the read fails anyway, the file is put back exactly
+///    as it was.
+/// 4. **Compared**, so a difference between what was asked for and what is in
+///    force is said rather than discovered.
+fn edit_vendors(
+    assembly: &mut Assembly,
+    paths: &artm_config::Paths,
+    change: &artm_agent::vendors::Change,
+) -> Result<Edited> {
+    use artm_agent::vendors::Change;
+
+    let id = change.id().to_owned();
+    artm_agent::vendors::candidate(&assembly.provider, change).map_err(Error::Config)?;
+
+    let file = paths.provider_file();
+    let before = match std::fs::read(&file) {
+        Ok(bytes) => Some(bytes),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(Error::Io(e)),
+    };
+    let mut notes = Vec::new();
+    match change {
+        Change::Define(entry) => {
+            let replaced = artm_config::record_vendor(&file, entry)?;
+            notes.push(format!(
+                "{} {} in {}",
+                if replaced { "rewrote" } else { "added" },
+                entry.describe(),
+                file.display()
+            ));
+        }
+        Change::Forget(_) => {
+            if !artm_config::forget_vendor(&file, &id)? {
+                return Err(Error::Config(format!(
+                    "{id} is declared in a configuration file other than {}, which artm does \
+                     not edit: remove its [[provider.vendors]] entry there",
+                    file.display()
+                )));
+            }
+            notes.push(format!("removed {id} from {}", file.display()));
+        }
+    }
+
+    let read_back = artm_config::Loader::new(paths.clone())
+        .with_trust_store()
+        .and_then(|loader| loader.load())
+        .and_then(|loaded| {
+            let mut next = assembly.provider.clone();
+            next.vendors = loaded.config.provider.vendors;
+            let catalogue = artm_run::settings::catalogue(&next)?;
+            Ok((next, catalogue))
+        });
+    let (next, catalogue) = match read_back {
+        Ok(both) => both,
+        Err(e) => {
+            // Put back byte for byte, or taken away if there was no file: what
+            // the user had was a configuration that loaded.
+            let restored = match &before {
+                Some(bytes) => std::fs::write(&file, bytes),
+                None => std::fs::remove_file(&file),
+            };
+            return Err(Error::Config(match restored {
+                Ok(()) => {
+                    format!("the configuration would not load with that, so it was undone: {e}")
+                }
+                Err(undo) => format!(
+                    "the configuration would not load with that, and {} could not be put \
+                     back ({undo}): {e}",
+                    file.display()
+                ),
+            }));
+        }
+    };
+
+    let merged = next.vendors.iter().find(|v| v.id.trim().eq_ignore_ascii_case(&id));
+    match (change, merged) {
+        (Change::Define(entry), Some(merged)) if merged != entry => notes.push(format!(
+            "another configuration file also declares {id}, so what is in force is {}",
+            merged.describe()
+        )),
+        (Change::Forget(_), Some(_)) => notes.push(format!(
+            "{id} is still declared in another configuration file, which artm does not edit"
+        )),
+        (Change::Forget(_), None) if catalogue.find(&id).is_some() => {
+            notes.push(format!("artm's built-in {id} is back"));
+        }
+        _ => {}
+    }
+
+    assembly.provider = next;
+    let in_force = assembly
+        .provider
+        .vendor
+        .as_deref()
+        .filter(|v| v.eq_ignore_ascii_case(&id))
+        .and_then(|v| catalogue.find(v))
+        .cloned();
+    Ok(Edited { catalogue, notes, in_force })
+}
+
+/// Whether two listings of one vendor send a turn to different places, or
+/// with a different key.
+///
+/// What decides whether an edit to the vendor in force rebuilds the provider:
+/// a new label or note is not worth clearing a configured credential for,
+/// which [`switch_vendor`] does.
+fn reaches_differently(a: &artm_provider::Vendor, b: &artm_provider::Vendor) -> bool {
+    a.base_url != b.base_url || a.wire != b.wire || a.env_vars != b.env_vars
+        || a.needs_key != b.needs_key
+}
+
 /// The part of a `Missing` error that is not the source it already names.
 ///
 /// `resolve_credential` produces one sentence naming both the source and what
@@ -1428,6 +1563,63 @@ async fn chat<B: artm_term::RenderBackend>(
                                                     "the vendor was not changed: {e}"
                                                 )),
                                             }
+                                        }
+                                    }
+                                    Action::EditVendors(change) => {
+                                        match edit_vendors(&mut assembly, &paths, &change) {
+                                            Ok(edited) => {
+                                                let was = ui.facts().vendor.clone();
+                                                ui.set_catalogue(edited.catalogue);
+                                                for note in edited.notes {
+                                                    ui.answer(note);
+                                                }
+                                                if let Some(vendor) = edited.in_force
+                                                    && was.as_ref().is_none_or(|was| {
+                                                        reaches_differently(was, &vendor)
+                                                    })
+                                                {
+                                                    if agent.is_some() {
+                                                        // As for `/vendor`: the
+                                                        // provider belongs to
+                                                        // the run in flight.
+                                                        ui.answer(format!(
+                                                            "this run keeps the endpoint it \
+                                                             started with; {} as it now is \
+                                                             is used from the next",
+                                                            vendor.id
+                                                        ));
+                                                    } else {
+                                                        match switch_vendor(
+                                                            &mut assembly,
+                                                            &paths,
+                                                            &vendor,
+                                                            None,
+                                                            false,
+                                                        ) {
+                                                            Ok(switched) => {
+                                                                can_take_a_turn =
+                                                                    switched.credential.is_ready();
+                                                                ui.vendor_changed(
+                                                                    vendor,
+                                                                    switched.endpoint,
+                                                                    switched.credential,
+                                                                );
+                                                                for note in switched.notes {
+                                                                    ui.answer(note);
+                                                                }
+                                                            }
+                                                            Err(e) => ui.answer(format!(
+                                                                "the change was written, but \
+                                                                 this agent could not be \
+                                                                 pointed at it: {e}"
+                                                            )),
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            Err(e) => ui.answer(format!(
+                                                "the vendors were not changed: {e}"
+                                            )),
                                         }
                                     }
                                     Action::ListModels { vendor } => {

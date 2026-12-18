@@ -487,6 +487,13 @@ pub fn vendor_credential(
         .map(|path| artm_config::CredentialSource::File { path })
 }
 
+/// The note a `[[provider.vendors]]` entry is listed with when it wrote none.
+///
+/// Public so that something turning a listed vendor back into an entry -- the
+/// interface's `/vendor set` -- can tell this apart from a note the user wrote,
+/// and does not write the placeholder down as though they had.
+pub const OWN_ENDPOINT_NOTE: &str = "your own endpoint, from provider.vendors";
+
 /// The vendors this configuration can name: artm's table plus the user's own.
 ///
 /// `[[provider.vendors]]` is turned into `artm_provider::Vendor` values here
@@ -524,7 +531,7 @@ pub fn catalogue(cfg: &ProviderConfig) -> artm_core::Result<artm_provider::Catal
             // Not left empty: the note is the column that says what is
             // distinctive about an entry, and for one of the user's own the
             // most useful thing it can say is that it is theirs.
-            None => "your own endpoint, from provider.vendors".to_owned(),
+            None => OWN_ENDPOINT_NOTE.to_owned(),
         };
         extra.push(vendor);
     }

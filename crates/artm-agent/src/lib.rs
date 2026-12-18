@@ -60,6 +60,7 @@ pub mod report;
 pub mod screen;
 pub mod select;
 pub mod theme;
+pub mod vendors;
 
 pub use chat::{Chat, Entry};
 pub use command::{Command, Parsed};

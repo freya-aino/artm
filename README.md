@@ -614,7 +614,9 @@ A vendor is therefore a base URL, a wire and an environment variable.
 artm's own table is one `[[provider.vendors]]` entry away — an id, a
 `base_url`, and `api_key_env` naming the variable its key is in — listed on the
 same page, switched to by the same `/vendor`, resolved by the same rules, and
-replacing a built-in when it takes a built-in's id. Which models any of them
+replacing a built-in when it takes a built-in's id. The agent's interface writes
+those entries too: `/vendor add`, `/vendor set` and `/vendor remove` edit
+`provider.toml` without leaving the chat. Which models any of them
 serves is **not written down anywhere**: `/model list` asks each vendor with a
 key what it publishes today, because a catalogue in a binary or in a config file
 is stale within a month and stale silently. See

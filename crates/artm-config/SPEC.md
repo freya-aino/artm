@@ -51,6 +51,15 @@ writes, and a user with something to say about their configuration says it in
 `config.toml`, which this crate never writes. A file it cannot parse is an error
 and never an overwrite.
 
+`record::record_vendor` and `record::forget_vendor` are the same rules applied
+to `[[provider.vendors]]`, for `/vendor add`, `set` and `remove`: one entry,
+found by `id`, is written whole or taken out, and nothing else in the file is
+touched. *Whole* because an edit from the interface says what the entry now
+is, and merging it over the old one would bring back a field the user cleared.
+Neither can see the other layers -- an entry with the same id in `config.toml`
+still merges with this one -- so the caller reads the configuration back and
+says when what is in force differs from what was written.
+
 Committed example layers live in [`docs/examples/`](../../docs/examples/) and are
 **loaded by this crate's tests**. An example that no longer parses is a build
 failure, not a stale document.

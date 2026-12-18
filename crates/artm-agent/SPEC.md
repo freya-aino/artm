@@ -321,7 +321,7 @@ what the program can do.
 | `/cost` | what this conversation has spent, from the ledger artm-provider already keeps | no |
 | `/transcript` | where `conversation.jsonl` is, and how many turns are in it | no |
 | `/clear` | start a new conversation in the same worktree, keeping the old transcript, and fold the screen the way `<C-l>` does | no |
-| `/vendor` | the vendors artm can reach and which have a key, artm's own and every `[[provider.vendors]]` entry; `/vendor <id>` sends turns there, `/vendor save <id>` writes the choice down, and a model id may follow either | no |
+| `/vendor` | the vendors artm can reach and which have a key, artm's own and every `[[provider.vendors]]` entry; `/vendor <id>` sends turns there, `/vendor save <id>` writes the choice down, and a model id may follow either. `/vendor add <id> <url> [field=value ...]`, `/vendor set <id> field=value ...` and `/vendor remove <id>` change the catalogue itself | no |
 | `/key` | type a credential; `/key save` also writes it, 0600 | no |
 | `/retry` | rewind to just before the last turn and ask again | yes |
 | `/stop` | interrupt the turn in flight, the same rung as the multiplexer's | no |
@@ -366,6 +366,27 @@ Requirements on the set, which matter more than the set:
   holds artm's own table to that rule: a vendor the setup page offers and the
   backend cannot reach is the one thing that page must not contain, which is
   also why Azure is absent from the built-ins.
+- **The catalogue can be edited from the line you type at.** `/vendor add
+  <id> <url> [field=value ...]` adds an endpoint, `/vendor set <id>
+  field=value ...` changes one -- a built-in included, which writes artm's
+  entry down as the user's with the named fields changed -- and `/vendor remove
+  <id>` takes one of the user's own away, or puts a replaced built-in back. The
+  fields are the `[[provider.vendors]]` keys, with short spellings for the
+  long ones (`url`, `key`, `key2`, `model`), and an empty value clears one.
+  What they produce is a `[[provider.vendors]]` entry in `provider.toml`,
+  written by `artm_config::record_vendor` and read back by the loader, so an
+  endpoint added here and one written by hand are the same thing. Three rules
+  keep that honest: a change is **checked before it is written**, against the
+  loader's and the catalogue's own rules (`vendors::candidate`), so it is
+  refused rather than discovered at the next start; it is **read back through
+  every layer** afterwards, because arrays of tables merge by id and an entry
+  in `config.toml` still contributes what this one leaves out -- a difference
+  is said, and a read that fails puts the file back byte for byte; and **the
+  vendor in use cannot be removed**, because the configuration would then name
+  one that does not exist. Editing the vendor in use rebuilds the provider
+  when the endpoint, the wire or the key changed, and only between runs. The
+  ids `save`, `add`, `set` and `remove` are refused for any vendor, because
+  `/vendor` takes them as words.
 - **No model list is written down anywhere, in the binary or in a
   configuration.** `/model list` asks each vendor with a resolvable key what it
   serves, one `GET /models` apiece, and reports what came back with the endpoint

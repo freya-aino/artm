@@ -153,6 +153,14 @@ pub struct Vendor {
 }
 
 impl Vendor {
+    /// Words `/vendor` takes in the place an id goes, which an id therefore
+    /// cannot be.
+    ///
+    /// `/vendor set` would otherwise be either a switch to a vendor called
+    /// `set` or an edit with its id missing, and whichever reading won, the
+    /// other entry would be one nobody could reach from the interface.
+    pub const RESERVED_IDS: [&'static str; 4] = ["save", "add", "set", "remove"];
+
     /// A vendor the user described, with everything else at its default.
     ///
     /// The three arguments are the three things an endpoint cannot be guessed
@@ -248,6 +256,12 @@ impl Vendor {
         if self.id != self.id.to_ascii_lowercase() || self.id.contains(char::is_whitespace) {
             return Err(format!(
                 "vendor id {:?} must be lower case and one word: it is typed at `/vendor`",
+                self.id
+            ));
+        }
+        if Self::RESERVED_IDS.contains(&self.id.as_str()) {
+            return Err(format!(
+                "vendor id {:?} is a word `/vendor` takes, so it cannot also be a vendor",
                 self.id
             ));
         }
@@ -729,6 +743,19 @@ mod tests {
     }
 
     /// Both spellings of the OpenAI shape, because both are in this tree.
+    /// A vendor called `set` could not be switched to: `/vendor set` is an
+    /// edit.
+    #[test]
+    fn an_id_that_is_a_word_vendor_takes_is_refused() {
+        for id in Vendor::RESERVED_IDS {
+            let e = Vendor::config(id, "https://x.example/v1", Wire::OpenAi)
+                .validate()
+                .expect_err("reserved");
+            assert!(e.contains("word `/vendor` takes"), "{e}");
+            assert!(Catalogue::builtin().find(id).is_none(), "and no built-in uses it");
+        }
+    }
+
     #[test]
     fn a_wire_is_read_from_either_spelling_and_an_unknown_one_is_refused() {
         assert_eq!(Wire::parse("anthropic"), Some(Wire::Anthropic));

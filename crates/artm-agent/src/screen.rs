@@ -146,6 +146,15 @@ pub enum Action {
         model: Option<artm_provider::Model>,
         save: bool,
     },
+    /// `/vendor add`, `/vendor set` and `/vendor remove`: change the
+    /// catalogue, in artm's `provider.toml`.
+    ///
+    /// Carried out by the binary for the reason every other change to the
+    /// configuration is: the paths and the configuration in force are there.
+    /// What this type has done is read the line into the entry it describes,
+    /// starting a `set` from the entry as it is listed, so the binary is handed
+    /// a whole entry and never a list of edits it would have to reinterpret.
+    EditVendors(crate::vendors::Change),
     /// Put this text on the clipboard.
     ///
     /// Carried out by the binary because the clipboard is the terminal's, and
@@ -390,6 +399,23 @@ impl Ui {
     #[must_use]
     pub const fn catalogue(&self) -> &artm_provider::Catalogue {
         &self.catalogue
+    }
+
+    /// Replace the vendors this agent can be pointed at, after `/vendor add`,
+    /// `set` or `remove` changed them.
+    ///
+    /// The vendor in force is looked up again so the status row describes the
+    /// entry as it now is, but its *endpoint* is left alone: that is what turns
+    /// are actually sent to, and only [`Self::vendor_changed`] -- called when
+    /// the binary has rebuilt the provider -- may say it moved.
+    pub fn set_catalogue(&mut self, catalogue: artm_provider::Catalogue) {
+        if let Some(current) = &self.facts.vendor
+            && let Some(listed) = catalogue.find(&current.id)
+        {
+            self.facts.vendor = Some(listed.clone());
+        }
+        self.catalogue = catalogue;
+        self.dirty = true;
     }
 
     #[must_use]
@@ -1150,6 +1176,11 @@ impl Ui {
                 return Action::Handled;
             }
             Some(word) if word.eq_ignore_ascii_case("save") => (true, words.next()),
+            Some(word) if word.eq_ignore_ascii_case("add") => return self.vendor_add(argument),
+            Some(word) if word.eq_ignore_ascii_case("set") => return self.vendor_set(argument),
+            Some(word) if word.eq_ignore_ascii_case("remove") => {
+                return self.vendor_remove(argument);
+            }
             Some(word) => (false, Some(word)),
         };
         let Some(id) = id else {
@@ -1205,6 +1236,132 @@ impl Ui {
             return Action::Handled;
         }
         Action::SetVendor { vendor, model, save }
+    }
+
+    /// The words after `/vendor <verb>`, or `None` having said what was wrong.
+    fn vendor_words(&mut self, argument: &str) -> Option<Vec<String>> {
+        match crate::vendors::words(argument) {
+            Ok(mut words) => {
+                words.remove(0);
+                Some(words)
+            }
+            Err(e) => {
+                self.answer(e);
+                None
+            }
+        }
+    }
+
+    /// `/vendor add <id> <url> [field=value ...]`: a new endpoint.
+    ///
+    /// The id and the URL are positional because an entry is nothing without
+    /// them; everything else is `field=value`, in the configuration's own
+    /// vocabulary. An id already in the catalogue is refused and pointed at
+    /// `set`, because `add` that silently replaced `openai` would be the
+    /// one way to lose a built-in without having said so.
+    fn vendor_add(&mut self, argument: &str) -> Action {
+        let Some(words) = self.vendor_words(argument) else { return Action::Handled };
+        let (Some(id), Some(url)) = (words.first(), words.get(1)) else {
+            self.answer(format!(
+                "`/vendor add <id> <url> [field=value ...]`, for example `/vendor add lumo \
+                 https://api.lumo.example/v1 key=LUMO_API_KEY`. The fields are {}; wire is \
+                 openai unless you say anthropic, and an endpoint with no key named is sent \
+                 none.",
+                crate::vendors::Field::spellings()
+            ));
+            return Action::Handled;
+        };
+        if let Some(existing) = self.catalogue.find(id) {
+            self.answer(format!(
+                "there is already a vendor {:?} ({}). `/vendor set {} field=value` changes it.",
+                existing.id, existing.base_url, existing.id
+            ));
+            return Action::Handled;
+        }
+        let mut entry = artm_config::VendorEntry {
+            id: id.clone(),
+            base_url: url.clone(),
+            ..artm_config::VendorEntry::default()
+        };
+        if let Err(e) = crate::vendors::apply(&mut entry, &words[2..]) {
+            self.answer(format!("nothing was added: {e}"));
+            return Action::Handled;
+        }
+        Action::EditVendors(crate::vendors::Change::Define(entry))
+    }
+
+    /// `/vendor set <id> field=value ...`: change an entry, the user's or
+    /// artm's.
+    ///
+    /// Starts from the entry as it is listed and changes only the fields
+    /// named. On a built-in that writes the whole of artm's entry down as the
+    /// user's, which is what replacing one means; `/vendor remove` puts the
+    /// built-in back.
+    fn vendor_set(&mut self, argument: &str) -> Action {
+        let Some(words) = self.vendor_words(argument) else { return Action::Handled };
+        let Some(id) = words.first() else {
+            self.answer(format!(
+                "`/vendor set <id> field=value ...`, for example `/vendor set lumo \
+                 key=LUMO_KEY`. The fields are {}; an empty value clears one.",
+                crate::vendors::Field::spellings()
+            ));
+            return Action::Handled;
+        };
+        let Some(vendor) = self.catalogue.find(id) else {
+            self.answer(format!(
+                "there is no vendor {id:?} to change: this agent knows {}. `/vendor add` makes \
+                 a new one.",
+                self.catalogue.ids().join(", ")
+            ));
+            return Action::Handled;
+        };
+        if words.len() == 1 {
+            self.answer(format!(
+                "{} - `/vendor set {} field=value` changes it. The fields are {}.",
+                crate::vendors::entry_of(vendor).describe(),
+                vendor.id,
+                crate::vendors::Field::spellings()
+            ));
+            return Action::Handled;
+        }
+        let mut entry = crate::vendors::entry_of(vendor);
+        if let Err(e) = crate::vendors::apply(&mut entry, &words[1..]) {
+            self.answer(format!("{} was not changed: {e}", vendor.id));
+            return Action::Handled;
+        }
+        if entry == crate::vendors::entry_of(vendor) {
+            self.answer(format!("{} already says that; nothing was written", vendor.id));
+            return Action::Handled;
+        }
+        Action::EditVendors(crate::vendors::Change::Define(entry))
+    }
+
+    /// `/vendor remove <id>`: take one of the user's entries away.
+    ///
+    /// A built-in is answered here rather than carried out: there is no entry
+    /// to remove, and the binary would only discover that after reading the
+    /// disk.
+    fn vendor_remove(&mut self, argument: &str) -> Action {
+        let Some(words) = self.vendor_words(argument) else { return Action::Handled };
+        let [id] = words.as_slice() else {
+            self.answer("`/vendor remove <id>` takes one of your own vendors and nothing else");
+            return Action::Handled;
+        };
+        match self.catalogue.find(id) {
+            None => {
+                self.answer(format!("there is no vendor {id:?} to remove"));
+                Action::Handled
+            }
+            Some(v) if !v.source.is_config() => {
+                self.answer(format!(
+                    "{} is built into artm and cannot be removed. `/vendor set {} \
+                     field=value` replaces it with your own entry, which can be.",
+                    v.id, v.id
+                ));
+                Action::Handled
+            }
+            Some(v) => Action::EditVendors(crate::vendors::Change::Forget(v.id.clone())),
+        }
     }
 
     /// One mouse report: press to mark a line, drag to mark more, release to
@@ -2902,6 +3059,98 @@ mod tests {
         assert!(ui.in_setup(), "the list is what `/vendor` alone is for");
         let all = texts(&ui).join("\n");
         assert!(all.contains("Groq"), "{all}");
+    }
+
+    // ---- /vendor add, set, remove: the catalogue, edited ----
+
+    /// `add` reads the line into a whole entry, in the configuration's own
+    /// vocabulary, and leaves writing it to the binary.
+    #[test]
+    fn vendor_add_carries_out_a_whole_entry() {
+        let mut ui = ui();
+        let line = r#"/vendor add lumo https://api.lumo.example/v1 key=LUMO_KEY label="Lumo AI""#;
+        match ui.key_for(line) {
+            Action::EditVendors(crate::vendors::Change::Define(entry)) => {
+                assert_eq!(entry.id, "lumo");
+                assert_eq!(entry.base_url, "https://api.lumo.example/v1");
+                assert_eq!(entry.api_key_env.as_deref(), Some("LUMO_KEY"));
+                assert_eq!(entry.label.as_deref(), Some("Lumo AI"), "a quoted value is one word");
+                assert_eq!(entry.wire, "openai", "the wire every gateway speaks, unless told");
+            }
+            other => panic!("an entry must reach the binary: {other:?}"),
+        }
+    }
+
+    /// `add` never replaces: that is `set`, and saying so is the difference
+    /// between editing `openai` and losing it.
+    #[test]
+    fn vendor_add_refuses_an_id_that_exists_and_teaches_the_one_it_is_missing() {
+        let mut ui = ui();
+        assert_eq!(ui.key_for("/vendor add openai https://gw.example/v1"), Action::Handled);
+        assert!(last_note(&ui).contains("/vendor set openai"), "{}", last_note(&ui));
+
+        assert_eq!(ui.key_for("/vendor add lumo"), Action::Handled);
+        assert!(last_note(&ui).contains("/vendor add <id> <url>"), "{}", last_note(&ui));
+
+        assert_eq!(ui.key_for("/vendor add lumo https://x.example/v1 colour=red"), Action::Handled);
+        assert!(last_note(&ui).contains("nothing was added"), "{}", last_note(&ui));
+    }
+
+    /// `set` starts from the entry as listed and changes only what it names,
+    /// so a built-in becomes the user's own with one field different.
+    #[test]
+    fn vendor_set_changes_only_the_fields_named() {
+        let mut ui = ui();
+        let groq = ui.catalogue().find("groq").expect("built in").clone();
+        match ui.key_for("/vendor set groq url=https://gw.example/groq/v1") {
+            Action::EditVendors(crate::vendors::Change::Define(entry)) => {
+                assert_eq!(entry.base_url, "https://gw.example/groq/v1");
+                assert_eq!(entry.api_key_env.as_ref(), groq.env_vars.first());
+                assert_eq!(entry.example_model.as_deref(), Some(groq.example_model.as_str()));
+            }
+            other => panic!("an edit must reach the binary: {other:?}"),
+        }
+        // With no fields it describes the entry rather than writing it.
+        assert_eq!(ui.key_for("/vendor set groq"), Action::Handled);
+        assert!(last_note(&ui).contains(&groq.base_url), "{}", last_note(&ui));
+        // And an edit that changes nothing writes nothing.
+        let same = format!("/vendor set groq url={}", groq.base_url);
+        assert_eq!(ui.key_for(&same), Action::Handled);
+        assert!(last_note(&ui).contains("nothing was written"), "{}", last_note(&ui));
+    }
+
+    #[test]
+    fn vendor_remove_takes_only_your_own() {
+        let lumo = artm_provider::Vendor::config(
+            "lumo",
+            "https://api.lumo.example/v1",
+            artm_provider::Wire::OpenAi,
+        );
+        let catalogue = artm_provider::Catalogue::with_config([lumo]).expect("a good entry");
+        let mut ui = Ui::with_catalogue(SIZE, caps(), ready_facts(), catalogue);
+        assert_eq!(
+            ui.key_for("/vendor remove lumo"),
+            Action::EditVendors(crate::vendors::Change::Forget("lumo".into()))
+        );
+        assert_eq!(ui.key_for("/vendor remove groq"), Action::Handled);
+        assert!(last_note(&ui).contains("built into artm"), "{}", last_note(&ui));
+        assert_eq!(ui.key_for("/vendor remove nope"), Action::Handled);
+        assert_eq!(ui.key_for("/vendor remove"), Action::Handled);
+    }
+
+    /// The list `/vendor` draws is the list the binary rebuilt, as soon as it
+    /// is handed over.
+    #[test]
+    fn a_new_catalogue_is_what_the_next_command_sees() {
+        let mut ui = ui();
+        assert!(ui.catalogue().find("lumo").is_none());
+        let lumo = artm_provider::Vendor::config(
+            "lumo",
+            "https://api.lumo.example/v1",
+            artm_provider::Wire::OpenAi,
+        );
+        ui.set_catalogue(artm_provider::Catalogue::with_config([lumo]).expect("a good entry"));
+        assert!(matches!(ui.key_for("/vendor lumo"), Action::SetVendor { .. }));
     }
 
     /// The form this command grew for: one word is the whole configuration.

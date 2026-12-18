@@ -47,7 +47,7 @@ use std::path::Path;
 
 use artm_core::{Error, Result};
 
-use crate::schema::ProviderKind;
+use crate::schema::{ProviderKind, VendorEntry};
 
 /// Record a vendor — and optionally a model — in a `provider.toml`.
 ///
@@ -65,30 +65,8 @@ pub fn record_provider(
     vendor: &str,
     model: Option<&str>,
 ) -> Result<Vec<String>> {
-    let text = match std::fs::read_to_string(path) {
-        Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(e) => return Err(Error::Io(e)),
-    };
-    let mut doc: toml::Table = toml::from_str(&text).map_err(|e| {
-        Error::Config(format!(
-            "{} cannot be parsed, so artm will not rewrite it: {e}",
-            path.display()
-        ))
-    })?;
-
-    let table = match doc.entry("provider".to_owned()).or_insert_with(|| {
-        toml::Value::Table(toml::Table::new())
-    }) {
-        toml::Value::Table(t) => t,
-        other => {
-            return Err(Error::Config(format!(
-                "{} has `provider` as {}, not a table, so artm will not rewrite it",
-                path.display(),
-                other.type_str()
-            )));
-        }
-    };
+    let mut doc = read(path)?;
+    let table = provider_table(&mut doc, path)?;
 
     let mut set = Vec::new();
     table.insert("kind".to_owned(), toml::Value::String(kind.name().to_owned()));
@@ -107,7 +85,129 @@ pub fn record_provider(
         }
     }
 
-    let rendered = toml::to_string_pretty(&doc)
+    write(path, &doc)?;
+    Ok(set)
+}
+
+/// Write one `[[provider.vendors]]` entry into a `provider.toml`, replacing
+/// the entry with the same id if the file already has one.
+///
+/// The entry is written **whole**: every field it has, and none of the fields
+/// a previous entry with that id had and this one does not. An edit made in
+/// the interface is a statement of what the entry now is, and merging it over
+/// what was there would make a field the user cleared come back.
+///
+/// Returns whether an entry was replaced, rather than added.
+///
+/// What this cannot do is the same thing [`record_provider`] cannot: see the
+/// other layers. Arrays of tables merge by `id` across layers, so an entry with
+/// this id in `config.toml` still contributes every field this one leaves out.
+/// A caller that wants to know what the entry *became* reloads and compares.
+pub fn record_vendor(path: &Path, entry: &VendorEntry) -> Result<bool> {
+    let id = entry.id.trim();
+    if id.is_empty() {
+        return Err(Error::Config("a vendor with no id cannot be written down".to_owned()));
+    }
+    let value = toml::Value::try_from(entry)
+        .map_err(|e| Error::Config(format!("vendor {id:?} cannot be written: {e}")))?;
+    let mut doc = read(path)?;
+    let vendors = vendors_array(provider_table(&mut doc, path)?, path)?;
+    let replaced = match vendors.iter_mut().find(|v| entry_id(v) == Some(id)) {
+        Some(slot) => {
+            *slot = value;
+            true
+        }
+        None => {
+            vendors.push(value);
+            false
+        }
+    };
+    write(path, &doc)?;
+    Ok(replaced)
+}
+
+/// Remove the `[[provider.vendors]]` entry with this id from a
+/// `provider.toml`.
+///
+/// Returns whether there was one. `false` leaves the file exactly as it was --
+/// it is not rewritten -- and is the answer for an entry that lives in another
+/// layer, which this module does not edit (rule 1).
+pub fn forget_vendor(path: &Path, id: &str) -> Result<bool> {
+    let id = id.trim();
+    let mut doc = read(path)?;
+    let Some(provider) = doc.get_mut("provider").and_then(toml::Value::as_table_mut) else {
+        return Ok(false);
+    };
+    let Some(vendors) = provider.get_mut("vendors").and_then(toml::Value::as_array_mut) else {
+        return Ok(false);
+    };
+    let before = vendors.len();
+    vendors.retain(|v| entry_id(v) != Some(id));
+    if vendors.len() == before {
+        return Ok(false);
+    }
+    // An empty array is left out rather than written as `vendors = []`, which
+    // would read as a statement where there is none.
+    if vendors.is_empty() {
+        provider.remove("vendors");
+    }
+    write(path, &doc)?;
+    Ok(true)
+}
+
+fn entry_id(v: &toml::Value) -> Option<&str> {
+    v.as_table()?.get("id")?.as_str().map(str::trim)
+}
+
+/// The file as a table, or an empty one if it is not there yet.
+fn read(path: &Path) -> Result<toml::Table> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(Error::Io(e)),
+    };
+    toml::from_str(&text).map_err(|e| {
+        Error::Config(format!(
+            "{} cannot be parsed, so artm will not rewrite it: {e}",
+            path.display()
+        ))
+    })
+}
+
+fn provider_table<'a>(doc: &'a mut toml::Table, path: &Path) -> Result<&'a mut toml::Table> {
+    match doc
+        .entry("provider".to_owned())
+        .or_insert_with(|| toml::Value::Table(toml::Table::new()))
+    {
+        toml::Value::Table(t) => Ok(t),
+        other => Err(Error::Config(format!(
+            "{} has `provider` as {}, not a table, so artm will not rewrite it",
+            path.display(),
+            other.type_str()
+        ))),
+    }
+}
+
+fn vendors_array<'a>(
+    provider: &'a mut toml::Table,
+    path: &Path,
+) -> Result<&'a mut Vec<toml::Value>> {
+    match provider
+        .entry("vendors".to_owned())
+        .or_insert_with(|| toml::Value::Array(Vec::new()))
+    {
+        toml::Value::Array(a) => Ok(a),
+        other => Err(Error::Config(format!(
+            "{} has `provider.vendors` as {}, not an array of tables, so artm will not \
+             rewrite it",
+            path.display(),
+            other.type_str()
+        ))),
+    }
+}
+
+fn write(path: &Path, doc: &toml::Table) -> Result<()> {
+    let rendered = toml::to_string_pretty(doc)
         .map_err(|e| Error::Config(format!("writing {}: {e}", path.display())))?;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(Error::Io)?;
@@ -118,7 +218,7 @@ pub fn record_provider(
     let tmp = path.with_extension("toml.tmp");
     std::fs::write(&tmp, rendered.as_bytes()).map_err(Error::Io)?;
     std::fs::rename(&tmp, path).map_err(Error::Io)?;
-    Ok(set)
+    Ok(())
 }
 
 #[cfg(test)]
@@ -204,6 +304,72 @@ mod tests {
             .expect_err("refused");
         assert!(format!("{e}").contains("will not rewrite"), "{e}");
         assert_eq!(std::fs::read_to_string(&path).expect("the file"), original);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    fn lumo() -> VendorEntry {
+        VendorEntry {
+            id: "lumo".to_owned(),
+            base_url: "https://api.lumo.example/v1".to_owned(),
+            api_key_env: Some("LUMO_API_KEY".to_owned()),
+            ..VendorEntry::default()
+        }
+    }
+
+    /// An entry added in the interface loads back as the entry it was, and
+    /// the rest of the file is left alone.
+    #[test]
+    fn a_vendor_is_added_beside_whatever_the_file_already_said() {
+        let path = dir().join("vendors-add.toml");
+        std::fs::write(&path, "[provider]\nvendor = \"groq\"\n").expect("a file");
+        assert!(!record_vendor(&path, &lumo()).expect("written"), "it was not there before");
+        let back: crate::Config = {
+            let text = std::fs::read_to_string(&path).expect("the file");
+            toml::from_str(&text).expect("parses as a configuration")
+        };
+        assert_eq!(back.provider.vendor.as_deref(), Some("groq"));
+        assert_eq!(back.provider.vendors, vec![lumo()]);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Written whole: a field the new entry leaves out is gone, not kept from
+    /// the entry it replaced.
+    #[test]
+    fn an_entry_with_the_same_id_is_replaced_whole() {
+        let path = dir().join("vendors-replace.toml");
+        let _ = std::fs::remove_file(&path);
+        let mut first = lumo();
+        first.note = Some("the old note".to_owned());
+        record_vendor(&path, &first).expect("written");
+        record_vendor(&path, &VendorEntry { id: "other".into(), ..lumo() }).expect("written");
+        let mut second = lumo();
+        second.base_url = "https://gw.lumo.example/v1".to_owned();
+        assert!(record_vendor(&path, &second).expect("written"), "it replaced one");
+        let text = std::fs::read_to_string(&path).expect("the file");
+        assert!(!text.contains("the old note"), "{text}");
+        let back: crate::Config = toml::from_str(&text).expect("parses");
+        assert_eq!(back.provider.vendors.len(), 2, "one replaced, one kept: {text}");
+        assert_eq!(back.provider.vendors[0], second, "and in the place it was");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn forgetting_a_vendor_removes_only_that_one_and_says_whether_it_was_there() {
+        let path = dir().join("vendors-forget.toml");
+        let _ = std::fs::remove_file(&path);
+        assert!(!forget_vendor(&path, "lumo").expect("no file is no entry"));
+        assert!(!path.exists(), "nothing to forget writes nothing");
+        record_vendor(&path, &lumo()).expect("written");
+        record_vendor(&path, &VendorEntry { id: "other".into(), ..lumo() }).expect("written");
+        assert!(forget_vendor(&path, "lumo").expect("forgotten"));
+        assert!(!forget_vendor(&path, "lumo").expect("and only once"));
+        let back: crate::Config =
+            toml::from_str(&std::fs::read_to_string(&path).expect("the file")).expect("parses");
+        assert_eq!(back.provider.vendors.len(), 1);
+        assert_eq!(back.provider.vendors[0].id, "other");
+        assert!(forget_vendor(&path, "other").expect("forgotten"));
+        let text = std::fs::read_to_string(&path).expect("the file");
+        assert!(!text.contains("vendors"), "an empty list is left out: {text}");
         let _ = std::fs::remove_file(&path);
     }
 }

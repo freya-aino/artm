@@ -98,7 +98,7 @@ impl Command {
             Self::Help => "every command, one line each",
             Self::Keys => "the keys this line answers",
             Self::Model => "which model answers; `list` asks the vendors, an id changes it",
-            Self::Vendor => "the vendors artm can reach; with one named, use it",
+            Self::Vendor => "the vendors artm can reach; name one to use it, or add, set, remove",
             Self::Key => "type a credential; `/key save` also writes it, 0600",
             Self::Sandbox => "the sandbox in force, and what degraded it",
             Self::Worktree => "where this agent is working, and on what branch",
@@ -145,7 +145,12 @@ impl Command {
             // switch that would otherwise need two commands -- a vendor's model
             // ids are its own, and arriving at a new vendor with the previous
             // one's model is a 404 rather than a configuration error.
-            Self::Vendor => Some("[save] <vendor> [model-id]"),
+            //
+            // And three verbs, which change the catalogue rather than choose
+            // from it: `add <id> <url>`, `set <id> field=value` and `remove
+            // <id>`. Named after the shape rather than spelled out, because
+            // their own usage lines are what `/vendor add` alone answers with.
+            Self::Vendor => Some("[save] <vendor> [model-id] | add | set | remove"),
             Self::Key => Some("[save]"),
             _ => None,
         }

@@ -329,21 +329,41 @@ fn run(cli: Cli) -> Result<()> {
         }
     };
 
+    // Isolation is first-class, so the default profile is *required*, not
+    // preferred: if bubblewrap cannot be built, the run fails rather than
+    // silently reaching the user's machine. The two ways to run unsandboxed are
+    // both deliberate and both say so — `--no-sandbox` on the command line, or
+    // `sandbox.profile = "none"` in config, which `artm-config` already warns
+    // about in plain language. Neither is a quiet downgrade, which is the state
+    // `Requirement::Preferred` would have left this path in.
     let requirement = if cli.no_sandbox {
         notes.push("no sandbox: this agent's commands reach your machine".to_owned());
         artm_sandbox::Requirement::Disabled
     } else {
         match loaded.config.sandbox.profile {
             artm_config::SandboxProfile::None => artm_sandbox::Requirement::Disabled,
-            artm_config::SandboxProfile::Bubblewrap => artm_sandbox::Requirement::Preferred,
+            artm_config::SandboxProfile::Bubblewrap => artm_sandbox::Requirement::Required,
         }
     };
-    let sandbox = artm_sandbox::detect(requirement)?;
+    // `detect` only errors for `Required`, and only when the sandbox cannot be
+    // built. Name the escape hatch rather than leaving the user with bubblewrap's
+    // own "unsupported" sentence and no idea what artm wants done about it.
+    let sandbox = artm_sandbox::detect(requirement).map_err(|e| {
+        Error::Unsupported(format!(
+            "the sandbox is required but could not be built: {e}. Install bubblewrap \
+             (bwrap), or run with --no-sandbox to let this agent's commands reach your \
+             machine."
+        ))
+    })?;
     notes.push(format!("sandbox: {}", sandbox.name()));
+    // No `degraded` message is reachable here any more: a required sandbox that
+    // could not be built failed the run above, and `name == "none"` now means
+    // only that the user deliberately turned the sandbox off, which is not a
+    // degrade. The field stays for `facts::Sandbox`'s shape; the off state is
+    // surfaced from `name` by the screen.
     let sandbox_fact = artm_agent::facts::Sandbox {
         name: sandbox.name().to_owned(),
-        degraded: (sandbox.name() == "none" && !cli.no_sandbox)
-            .then(|| "bwrap was not found, so this agent's commands reach your machine".to_owned()),
+        degraded: None,
     };
 
     let size = measure()?;

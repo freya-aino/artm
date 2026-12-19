@@ -29,9 +29,11 @@ Linux, Rust, 17 crates, 2,245 tests.
 
 ## Installing
 
-Linux, x86-64 or aarch64. Needs `bash` and `git` on `PATH`; `bwrap`
-(bubblewrap) is optional, and without it a run's sandbox degrades to no
-isolation and says so rather than pretending.
+Linux, x86-64 or aarch64. Needs `bash` and `git` on `PATH`, and `bwrap`
+(bubblewrap): isolation is first-class, so the default sandbox is *required*,
+and a run whose sandbox cannot be built fails rather than quietly reaching your
+machine. The two ways to run unsandboxed are both deliberate and both say so —
+`--no-sandbox` on the command line, or `sandbox.profile = "none"` in config.
 
 **A release tarball** — two statically linked binaries, no toolchain, no glibc
 floor:

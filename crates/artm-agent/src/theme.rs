@@ -145,6 +145,19 @@ impl Glyphs {
         if self.unicode { " \u{b7} " } else { " | " }
     }
 
+    /// A command that exited 0, beside it. The same pair a finish and a stop
+    /// use, so "ended well" and "ended badly" have one spelling each.
+    #[must_use]
+    pub const fn ok(self) -> &'static str {
+        if self.unicode { "\u{2713}" } else { "+" }
+    }
+
+    /// A command that did not.
+    #[must_use]
+    pub const fn failed(self) -> &'static str {
+        if self.unicode { "\u{2717}" } else { "!" }
+    }
+
     /// The elision marker's leader.
     #[must_use]
     pub const fn ellipsis(self) -> &'static str {

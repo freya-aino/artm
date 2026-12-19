@@ -975,6 +975,8 @@ struct Assembly {
 struct Agent {
     control: mpsc::UnboundedSender<Control>,
     updates: mpsc::UnboundedReceiver<Update>,
+    /// Yes or no to a command the mode stopped; see `artm_agent::mode`.
+    approve: mpsc::UnboundedSender<bool>,
 }
 
 /// How often the worktree is asked what has changed in it.
@@ -1378,7 +1380,7 @@ async fn chat<B: artm_term::RenderBackend>(
         // business: `Run::resumed` is `AwaitingInput` when it owes an answer
         // to a call interrupted mid-flight, and ready otherwise.
         if ui.facts().can_take_a_turn() {
-            agent = Some(start(&mut assembly, &reporter, "")?);
+            agent = Some(start(&mut assembly, &reporter, "", ui.mode_handle())?);
             ever_started = true;
         } else {
             let why = ui.facts().why_no_turn().unwrap_or_default();
@@ -1390,7 +1392,7 @@ async fn chat<B: artm_term::RenderBackend>(
         ui.set_task(task.clone());
         ui.push(Entry::You { text: task.clone() });
         if ui.facts().can_take_a_turn() {
-            agent = Some(start(&mut assembly, &reporter, &task)?);
+            agent = Some(start(&mut assembly, &reporter, &task, ui.mode_handle())?);
             ever_started = true;
         } else {
             // The objective is kept, and the moment a credential exists the
@@ -1546,8 +1548,12 @@ async fn chat<B: artm_term::RenderBackend>(
                                         None => {
                                             ui.set_task(text.clone());
                                             ui.push(Entry::You { text: text.clone() });
-                                            agent =
-                                                Some(start(&mut assembly, &reporter, &text)?);
+                                            agent = Some(start(
+                                                &mut assembly,
+                                                &reporter,
+                                                &text,
+                                                ui.mode_handle(),
+                                            )?);
                                             ever_started = true;
                                         }
                                     },
@@ -1576,6 +1582,11 @@ async fn chat<B: artm_term::RenderBackend>(
                                         // `^C` with nothing running is not news.
                                         (None, _) => {}
                                     },
+                                    Action::Approve(yes) => {
+                                        if let Some(a) = &agent {
+                                            let _ = a.approve.send(yes);
+                                        }
+                                    }
                                     Action::SetModel(model) => {
                                         // A provider is built once, inside the
                                         // task that owns the run, so a model
@@ -1863,7 +1874,12 @@ async fn chat<B: artm_term::RenderBackend>(
 /// is why the only thing that can go wrong in the task is the fork itself — and
 /// that arrives in the chat as artm admitting it, rather than as a process that
 /// vanished.
-fn start(assembly: &mut Assembly, reporter: &Reporter, task: &str) -> Result<Agent> {
+fn start(
+    assembly: &mut Assembly,
+    reporter: &Reporter,
+    task: &str,
+    mode: artm_agent::mode::Shared,
+) -> Result<Agent> {
     let ctl = assembly.ctl.take().ok_or_else(|| {
         Error::Unsupported(
             "this process has already started its agent; one artm-agent is one agent".to_owned(),
@@ -1871,6 +1887,7 @@ fn start(assembly: &mut Assembly, reporter: &Reporter, task: &str) -> Result<Age
     })?;
     let (control, control_rx) = mpsc::unbounded_channel();
     let (updates_tx, updates) = mpsc::unbounded_channel();
+    let (approve, approvals) = mpsc::unbounded_channel();
 
     let reporter = reporter.clone();
     let task = task.to_owned();
@@ -1926,7 +1943,9 @@ fn start(assembly: &mut Assembly, reporter: &Reporter, task: &str) -> Result<Age
             let resuming = resumed.is_some();
             let mut run = match resumed {
                 Some(r) => r.run,
-                None => artm_agent::driver::run_for(run_id, settings, &task, shape),
+                None => {
+                    artm_agent::driver::run_for(run_id, settings, &mode.get().wrap(&task), shape)
+                }
             };
 
             // ADR-0040: the conversation is written down as it grows, in the
@@ -1959,7 +1978,8 @@ fn start(assembly: &mut Assembly, reporter: &Reporter, task: &str) -> Result<Age
                 }
             }
 
-            let harness = Harness { run, provider, shell: side, shape };
+            let gate = Some(artm_agent::driver::Gate { mode, approvals });
+            let harness = Harness { run, provider, shell: side, shape, gate };
             harness.run(&reporter, control_rx, &updates).await;
             Ok::<(), Error>(())
         }
@@ -1969,7 +1989,7 @@ fn start(assembly: &mut Assembly, reporter: &Reporter, task: &str) -> Result<Age
             let _ = updates.send(Update::Ended);
         }
     });
-    Ok(Agent { control, updates })
+    Ok(Agent { control, updates, approve })
 }
 
 /// Where artm would put this agent's worktree, made.

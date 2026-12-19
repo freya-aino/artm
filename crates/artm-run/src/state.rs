@@ -506,6 +506,9 @@ impl Run {
             TurnOutcome::ShellUnavailable { holder } => {
                 tracing::info!(run = %self.id, %holder, "nothing was dispatched");
             }
+            TurnOutcome::Declined { reason } => {
+                tracing::info!(run = %self.id, %reason, "the person declined the command");
+            }
             TurnOutcome::Finished { .. } | TurnOutcome::Detached { .. } => {}
         }
         if let Some(text) = outcome.text()

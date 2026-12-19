@@ -109,16 +109,14 @@ pub enum Update {
     /// Sent by `/clear`, and the reason it is an update rather than a note with
     /// a special meaning is that the interface owns the screen and the loop
     /// owns the conversation. The loop puts the conversation aside; the screen
-    /// folds what was drawn of it, the way `^L` does — the entries are still
-    /// there, still reachable by scrolling up, because a command that destroyed
-    /// the record of the last twenty minutes on a keystroke would be a command
-    /// people learn not to type.
-    ///
-    /// Everything on the screen goes above the fold, command answers included.
-    /// That is the whole of the bug this fixed: the conversation was put aside
-    /// and `/tokens`, `/worktree` and the rest of the answers from before it went
-    /// on sitting under a note that said a new one had started.
+    /// drops what was drawn of it, command answers included. The record of it
+    /// survives on disk, where `/clear` rotates the transcript file.
     Cleared,
+    /// A command is waiting for a person's yes or no before it runs, because
+    /// the mode in force asks. See [`crate::mode`]. Answered on the gate's own
+    /// channel, not the control channel, because the loop is in the middle of
+    /// a turn and does not read that one until the turn is over.
+    Approve(String),
     /// Every uncommitted file in the worktree, as a sample taken outside this
     /// loop. Carried here so one channel describes the whole agent rather than
     /// two, and so the interface stays a thing that is told rather than a thing
@@ -161,6 +159,19 @@ pub const MAX_STEPS: u32 = 10_000;
 struct Watched<S> {
     inner: S,
     updates: mpsc::UnboundedSender<Update>,
+    gate: Option<Gate>,
+}
+
+/// What stands between a command and the shell when a person wants a say.
+///
+/// `None` in a [`Harness`] means no gate at all: every command runs, which is
+/// what a test that is not about approvals wants and what `auto` means.
+#[derive(Debug)]
+pub struct Gate {
+    /// The mode in force, read at the moment a command is about to run.
+    pub mode: crate::mode::Shared,
+    /// A yes or a no, one per [`Update::Approve`].
+    pub approvals: mpsc::UnboundedReceiver<bool>,
 }
 
 impl<S: ShellSide> ShellSide for Watched<S> {
@@ -174,13 +185,29 @@ impl<S: ShellSide> ShellSide for Watched<S> {
         deadline: Option<std::time::Duration>,
         ceiling: artm_shell::InterruptLevel,
     ) -> artm_run::DispatchFuture<'a> {
-        let updates = self.updates.clone();
-        if let artm_shell::TurnIntent::Command { command, .. } = &req.intent {
-            let _ = updates.send(Update::Running(Some(command.clone())));
-        }
-        let fut = self.inner.dispatch(req, deadline, ceiling);
         Box::pin(async move {
-            let outcome = fut.await;
+            let updates = self.updates.clone();
+            if let artm_shell::TurnIntent::Command { command, .. } = &req.intent {
+                if let Some(gate) = self.gate.as_mut()
+                    && gate.mode.get().asks()
+                {
+                    // A yes left over from a question nobody is asking any
+                    // more must not answer this one.
+                    while gate.approvals.try_recv().is_ok() {}
+                    let _ = updates.send(Update::Approve(command.clone()));
+                    // A closed channel is an interface that has gone, and a
+                    // command nobody approved does not run.
+                    if !gate.approvals.recv().await.unwrap_or(false) {
+                        return Ok(artm_shell::TurnOutcome::Declined {
+                            reason: "they said no. Ask them what they would rather, or try \
+                                     another way"
+                                .to_owned(),
+                        });
+                    }
+                }
+                let _ = updates.send(Update::Running(Some(command.clone())));
+            }
+            let outcome = self.inner.dispatch(req, deadline, ceiling).await;
             // Sent whatever the command did, including when it failed: a light
             // that only goes out on success is a light that stays on.
             let _ = updates.send(Update::Running(None));
@@ -202,16 +229,21 @@ impl<S: ShellSide> ShellSide for Watched<S> {
 /// Returns when the control channel closes, a `Stop` arrives, or artm itself is
 /// wrong. Everything the model or the shell did is an [`Update`] on the way
 /// past, because those are facts about the conversation the person is having.
+#[allow(clippy::too_many_arguments)]
 pub async fn drive<P: Provider, S: ShellSide>(
     mut run: Run,
     mut provider: P,
     shell: S,
     shape: Shape,
+    gate: Option<Gate>,
     reporter: &Reporter,
     mut control: mpsc::UnboundedReceiver<Control>,
     updates: &mpsc::UnboundedSender<Update>,
 ) {
-    let mut shell = Watched { inner: shell, updates: updates.clone() };
+    let mode = gate.as_ref().map(|g| g.mode.clone());
+    // What a message is sent as: plan mode carries its instruction with it.
+    let wrap = |text: &str| mode.as_ref().map_or_else(|| text.to_owned(), |m| m.get().wrap(text));
+    let mut shell = Watched { inner: shell, updates: updates.clone(), gate };
     let mut announced: Option<TaskState> = None;
     // Whether the person has been told the transcript stopped being written.
     let mut fault_told = false;
@@ -238,7 +270,7 @@ pub async fn drive<P: Provider, S: ShellSide>(
                     if awaiting_new_task {
                         say(updates, Update::Entry(Entry::You { text: text.clone() }));
                         let conversation =
-                            Conversation::new(run.conversation().system().clone(), text);
+                            Conversation::new(run.conversation().system().clone(), wrap(&text));
                         match run.restart(conversation, provider.model(), Instant::now()) {
                             Ok(()) => {
                                 awaiting_new_task = false;
@@ -264,7 +296,7 @@ pub async fn drive<P: Provider, S: ShellSide>(
                         continue;
                     }
                     say(updates, Update::Entry(Entry::You { text: text.clone() }));
-                    if let Err(e) = run.answer(text, Instant::now()) {
+                    if let Err(e) = run.answer(wrap(&text), Instant::now()) {
                         say(updates, Update::Entry(Entry::Note { text: e.to_string() }));
                     }
                 }
@@ -417,9 +449,21 @@ pub async fn drive<P: Provider, S: ShellSide>(
 pub fn entries_for(step: &Step) -> Vec<Entry> {
     let report: &TurnReport = step.report();
     let mut out = Vec::new();
+    // What the step ends on, when it ends on words: a question or a summary.
+    // A model that ends its turn with plain text has that text taken as its
+    // question, and the same text is also its narration -- so the transcript
+    // drew the sentence twice, once as prose and once as the question. The
+    // closing entry is the one that carries the meaning, so the prose goes
+    // whenever the closing entry already says it.
+    let closing = match step {
+        Step::Suspended { question, .. } => Some(question.trim()),
+        Step::Finished { summary, .. } => Some(summary.trim()),
+        Step::Continued { .. } | Step::Stopped { .. } => None,
+    };
     if let Some(said) = &report.said {
         let said = said.trim();
-        if !said.is_empty() {
+        let repeated = closing.is_some_and(|c| !c.is_empty() && (c == said || c.contains(said)));
+        if !said.is_empty() && !repeated {
             out.push(Entry::Said { text: said.to_owned() });
         }
     }
@@ -533,9 +577,9 @@ fn run_command<P: Provider, S: ShellSide>(
                 say(
                     updates,
                     Update::Entry(Entry::Note {
-                        text: "cleared. The worktree, the shell and the turn budget are kept; \
-                               the old transcript is put aside rather than deleted, and what \
-                               was on screen is above the fold - scroll up for it. Type what \
+                        text: "cleared. The agent remembers nothing of the old conversation; \
+                               the worktree, the shell and the turn budget are kept, and the \
+                               old transcript file is put aside rather than deleted. Type what \
                                this agent should do now."
                             .to_owned(),
                     }),
@@ -606,6 +650,8 @@ pub struct Harness<P: Provider, S: ShellSide> {
     pub provider: P,
     pub shell: S,
     pub shape: Shape,
+    /// The mode and its approvals; `None` runs every command.
+    pub gate: Option<Gate>,
 }
 
 impl<P: Provider, S: ShellSide> Harness<P, S> {
@@ -616,7 +662,17 @@ impl<P: Provider, S: ShellSide> Harness<P, S> {
         control: mpsc::UnboundedReceiver<Control>,
         updates: &mpsc::UnboundedSender<Update>,
     ) {
-        drive(self.run, self.provider, self.shell, self.shape, reporter, control, updates).await;
+        drive(
+            self.run,
+            self.provider,
+            self.shell,
+            self.shape,
+            self.gate,
+            reporter,
+            control,
+            updates,
+        )
+        .await;
     }
 }
 
@@ -740,6 +796,17 @@ mod tests {
         pre: Vec<Control>,
         answers: Vec<&'static str>,
     ) -> Vec<Update> {
+        gated(script, pre, answers, None).0
+    }
+
+    /// [`transcript`], with a gate: the mode in force, and the yes or no given
+    /// to each command it stops. Also returns what actually reached the shell.
+    fn gated(
+        script: Vec<Recording>,
+        pre: Vec<Control>,
+        answers: Vec<&'static str>,
+        gate: Option<(crate::mode::Mode, Vec<bool>)>,
+    ) -> (Vec<Update>, Vec<String>) {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_time()
             .build()
@@ -752,6 +819,15 @@ mod tests {
             let run = run_for(artm_core::RunId::from_parts(1, 1), settings, "fix the build", shape);
             let provider = ReplayProvider::new(Model::Opus55, script);
             let shell = StubShell { output: "ok".to_owned(), ..StubShell::default() };
+            let dispatched = shell.dispatched.clone();
+            let (approve_tx, approvals) = mpsc::unbounded_channel();
+            let (gate, mut yes_no) = match gate {
+                Some((mode, yes_no)) => (
+                    Some(Gate { mode: crate::mode::Shared::new(mode), approvals }),
+                    yes_no.into_iter(),
+                ),
+                None => (None, Vec::new().into_iter()),
+            };
 
             let (ctl_tx, ctl_rx) = mpsc::unbounded_channel();
             let (up_tx, mut up_rx) = mpsc::unbounded_channel();
@@ -759,7 +835,7 @@ mod tests {
                 ctl_tx.send(c).expect("the loop is listening");
             }
 
-            let harness = Harness { run, provider, shell, shape };
+            let harness = Harness { run, provider, shell, shape, gate };
             let task = tokio::task::spawn_local(async move {
                 harness.run(&Reporter::detached(), ctl_rx, &up_tx).await;
             });
@@ -767,6 +843,9 @@ mod tests {
             let mut answers = answers.into_iter();
             let mut out = Vec::new();
             while let Some(u) = up_rx.recv().await {
+                if matches!(u, Update::Approve(_)) {
+                    let _ = approve_tx.send(yes_no.next().unwrap_or(false));
+                }
                 let reply = match &u {
                     Update::Entry(Entry::Asked { .. }) => Some(
                         answers.next().map_or(Control::Stop, |a| Control::Answer(a.to_owned())),
@@ -788,8 +867,48 @@ mod tests {
             }
             drop(ctl_tx);
             task.await.expect("the loop must not panic");
-            out
+            let ran = dispatched.borrow().clone();
+            (out, ran)
         })
+    }
+
+    /// In ask mode a command waits for a yes; a no never reaches the shell,
+    /// and the model is told it was a person's decision.
+    #[test]
+    fn ask_mode_runs_what_is_approved_and_nothing_that_is_not() {
+        let script = vec![
+            says_and_runs("First.", "rm -rf target"),
+            says_and_runs("Then.", "cargo build"),
+            finishes("built"),
+        ];
+        let (updates, ran) =
+            gated(script, vec![], vec![], Some((crate::mode::Mode::Ask, vec![false, true])));
+        let asked: Vec<&String> = updates
+            .iter()
+            .filter_map(|u| match u {
+                Update::Approve(c) => Some(c),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(asked, ["rm -rf target", "cargo build"], "both were put to the person");
+        assert_eq!(ran, ["cargo build"], "only the approved one ran");
+        let declined = entries(&updates).into_iter().find_map(|e| match e {
+            Entry::Ran { command, outcome, .. } if command == "rm -rf target" => Some(outcome),
+            _ => None,
+        });
+        assert!(
+            declined.as_deref().is_some_and(|o| o.contains("declined")),
+            "the model was told: {declined:?}"
+        );
+    }
+
+    /// Auto never asks.
+    #[test]
+    fn auto_mode_asks_nothing() {
+        let script = vec![says_and_runs("Building.", "cargo build"), finishes("built")];
+        let (updates, ran) = gated(script, vec![], vec![], Some((crate::mode::Mode::Auto, vec![])));
+        assert!(!updates.iter().any(|u| matches!(u, Update::Approve(_))));
+        assert_eq!(ran, ["cargo build"]);
     }
 
     fn entries(updates: &[Update]) -> Vec<Entry> {
@@ -996,5 +1115,29 @@ mod tests {
             },
         };
         assert_eq!(entries_for(&step).len(), 1, "{:?}", entries_for(&step));
+    }
+
+    /// A turn that ends in plain text is its own question: the sentence is
+    /// drawn once, as the question, and not again as prose above it.
+    #[test]
+    fn a_question_is_not_also_drawn_as_the_prose_it_came_from() {
+        let text = "Green. Shall I commit this?";
+        let step = Step::Suspended {
+            question: text.to_owned(),
+            report: TurnReport { said: Some(format!("{text}\n")), ..TurnReport::default() },
+        };
+        match entries_for(&step).as_slice() {
+            [Entry::Asked { question }] => assert_eq!(question, text),
+            other => panic!("{other:?}"),
+        }
+        // Prose that says something the question does not is kept.
+        let step = Step::Suspended {
+            question: "Commit it?".to_owned(),
+            report: TurnReport {
+                said: Some("Both links fixed.".to_owned()),
+                ..TurnReport::default()
+            },
+        };
+        assert_eq!(entries_for(&step).len(), 2, "{:?}", entries_for(&step));
     }
 }

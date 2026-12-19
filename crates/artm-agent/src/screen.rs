@@ -96,7 +96,8 @@ const KEY_HELP: &[(&str, &str)] = &[
     ("^K", "delete to the end of the line"),
     ("^U", "throw the whole line away"),
     ("Delete", "delete the character under the cursor"),
-    ("^L", "clear the screen, keeping the conversation"),
+    ("^L", "clear the screen; the agent keeps its context"),
+    ("Shift+Tab", "cycle the mode: auto, ask, plan"),
     ("PageUp / PageDown", "read back through the transcript"),
 ];
 
@@ -110,6 +111,13 @@ const KEY_HELP: &[(&str, &str)] = &[
 /// happens to be. One entry overflowing its column costs one wrapped row;
 /// measuring costs twelve.
 const HELP_NAME_COL: usize = 22;
+
+/// How many transcript lines one notch of the wheel moves.
+const WHEEL_LINES: isize = 3;
+
+/// How close together two presses on one cell must be to count as a double
+/// click. Half a second, which is what most desktops default to.
+const MULTI_CLICK: std::time::Duration = std::time::Duration::from_millis(500);
 
 /// How far `PageUp` and `PageDown` move a picker's mark.
 const PICKER_PAGE: usize = 10;
@@ -184,6 +192,9 @@ pub enum Action {
     /// is in this value and nowhere else**: it is never an `Entry`, never a
     /// note, never in the composer once it has been taken, and never logged.
     Credential { secret: String, save: bool },
+    /// The person's answer to an [`Update::Approve`]: run the command or
+    /// do not. Carried out by the binary, which holds the gate's sender.
+    Approve(bool),
     /// Leave.
     Quit,
     /// The interface handled it; redraw.
@@ -224,7 +235,7 @@ struct Picker {
     selected: usize,
 }
 
-/// One line, drawn as marked.
+/// The characters `from..to` of a line, drawn as marked.
 ///
 /// Reverse video rather than a colour, and that is the project's rule rather
 /// than a preference: a distinction a reader must not miss is carried by
@@ -232,8 +243,38 @@ struct Picker {
 /// colour is invisible in a terminal whose theme happens to use that colour.
 /// The spans keep their own colours and attributes, so a marked command still
 /// reads as a command.
-fn reversed(line: &StyledLine) -> StyledLine {
-    StyledLine::new(line.spans().iter().cloned().map(|s| s.with(Attrs::REVERSE)).collect())
+///
+/// Spans are split where the range cuts them; a range that runs past the
+/// line's text is padded with marked blanks so a selection that ends on an
+/// empty column still shows where it ends.
+fn reversed_range(line: &StyledLine, from: usize, to: usize) -> StyledLine {
+    let mut out: Vec<Span> = Vec::new();
+    let mut at = 0usize;
+    for span in line.spans() {
+        let chars: Vec<char> = span.text.chars().collect();
+        let (start, end) = (at, at + chars.len());
+        at = end;
+        let cut_from = from.clamp(start, end) - start;
+        let cut_to = to.clamp(start, end) - start;
+        let piece = |a: usize, b: usize| Span {
+            text: chars[a..b].iter().collect::<String>(),
+            fg: span.fg,
+            attrs: span.attrs,
+        };
+        if cut_from > 0 {
+            out.push(piece(0, cut_from));
+        }
+        if cut_to > cut_from {
+            out.push(piece(cut_from, cut_to).with(Attrs::REVERSE));
+        }
+        if chars.len() > cut_to.max(cut_from) {
+            out.push(piece(cut_to.max(cut_from), chars.len()));
+        }
+    }
+    if to > at {
+        out.push(Span::plain(" ".repeat(to - at.max(from))).with(Attrs::REVERSE));
+    }
+    StyledLine::new(out)
 }
 
 /// Where the transcript sits on the screen.
@@ -361,6 +402,20 @@ pub struct Ui {
     /// highlight over text the user did not mark, and the copy taken from it
     /// would be of whatever moved into its place.
     marked: Option<crate::select::Selection>,
+    /// The last press: when, where, and how many quick presses on that cell
+    /// came before it -- which is what makes a double click a word.
+    clicks: Option<(std::time::Instant, crate::select::Point, u8)>,
+    /// How much the agent may do unasked; `Shift+Tab` cycles it. Shared with
+    /// the loop, which reads it as each command is about to run -- see
+    /// [`crate::mode`].
+    mode: crate::mode::Shared,
+    /// A command waiting for a yes or a no, while there is one.
+    ///
+    /// Modal while it lasts: `y` or `Enter` runs it, `n`, `Esc` or `^C` does
+    /// not, `a` runs it and switches to auto. Everything else is ignored, so a
+    /// person half-way through typing a message does not approve a command by
+    /// typing a `y` into it.
+    pending: Option<String>,
     /// The standing facts drawn down the right-hand side. See [`crate::pane`].
     pane: Pane,
     compositor: Compositor,
@@ -422,6 +477,9 @@ impl Ui {
             selected: 0,
             picker: None,
             marked: None,
+            clicks: None,
+            mode: crate::mode::Shared::default(),
+            pending: None,
             pane: Pane::new(),
             compositor: Compositor::new(size, caps),
             size,
@@ -672,7 +730,16 @@ impl Ui {
     pub fn apply(&mut self, update: Update) {
         self.dirty = true;
         match update {
-            Update::Entry(entry) => self.push(entry),
+            Update::Entry(entry) => {
+                // After `/clear` the first thing typed is the new conversation's
+                // objective, which is what the header names.
+                if let Entry::You { text } = &entry
+                    && self.task.is_empty()
+                {
+                    self.task.clone_from(text);
+                }
+                self.push(entry);
+            }
             Update::State(state) => self.state = state,
             Update::Tokens(t) => self.tokens = Some(t),
             Update::Context { used, window } => self.set_context(used, window),
@@ -684,19 +751,26 @@ impl Ui {
                 self.push(Entry::Note { text: format!("artm stopped: {reason}") });
             }
             Update::Running(command) => self.pane.set_running(command),
-            // The same gesture `^L` is, for the same reason: the conversation
-            // this screen was drawing has been put aside, so what is drawn of
-            // it goes above the fold rather than staying under a note that says
-            // a new one has started. Answers to commands go with it — they were
-            // answers about the old conversation.
+            // The conversation this screen was drawing has been put aside, so
+            // what is drawn of it goes too, along with the header's task and
+            // the context figure -- both described the old conversation, and a
+            // new one has neither until its first message.
             Update::Cleared => {
                 self.chat.clear_view();
+                self.marked = None;
                 self.scroll = 0;
                 self.setup = false;
+                self.task.clear();
+                self.context = None;
+            }
+            Update::Approve(command) => {
+                self.pending = Some(command);
+                self.scroll = 0;
             }
             Update::Changes(changes) => self.pane.set_changes(changes),
             Update::Models { vendor, ids } => self.open_picker(vendor, ids),
             Update::Ended => {
+                self.pending = None;
                 // Whatever it was running, it is not running it now.
                 self.pane.set_running(None);
                 self.note("the agent has stopped - ^D to leave");
@@ -718,6 +792,22 @@ impl Ui {
         // so the selection goes back to its head. Done once, here, rather than
         // in each of the eight branches that can change the line -- one of
         // which would eventually forget.
+        if self.pending.is_some() {
+            let action = self.approval_key(key, ctrl);
+            if !matches!(action, Action::Ignored) {
+                self.dirty = true;
+            }
+            return action;
+        }
+        // `Shift+Tab` changes the mode wherever the keyboard is, the picker
+        // included: it is a property of the agent, not of what is on screen.
+        if key.code == KeyCode::Tab && key.mods.contains(Mods::SHIFT) {
+            let mode = self.mode.get().next();
+            self.mode.set(mode);
+            self.note(mode.summary());
+            self.dirty = true;
+            return Action::Handled;
+        }
         let before = self.composer.text().to_owned();
         let action = if self.picker.is_some() {
             self.picker_key(key, ctrl)
@@ -731,6 +821,44 @@ impl Ui {
             self.dirty = true;
         }
         action
+    }
+
+    /// A key while a command is waiting to be approved.
+    fn approval_key(&mut self, key: Key, ctrl: bool) -> Action {
+        let yes = match (key.code, ctrl) {
+            (KeyCode::Char('y' | 'Y'), false) | (KeyCode::Enter, _) => true,
+            (KeyCode::Char('a' | 'A'), false) => {
+                self.mode.set(crate::mode::Mode::Auto);
+                self.note(crate::mode::Mode::Auto.summary());
+                true
+            }
+            (KeyCode::Char('n' | 'N'), false) | (KeyCode::Esc, _) | (KeyCode::Char('c'), true) => {
+                false
+            }
+            _ => return Action::Ignored,
+        };
+        // No note either way: the command's own entry, when the turn comes
+        // back, says whether it ran.
+        self.pending = None;
+        Action::Approve(yes)
+    }
+
+    /// The mode in force.
+    #[must_use]
+    pub fn mode(&self) -> crate::mode::Mode {
+        self.mode.get()
+    }
+
+    /// The mode, as the loop reads it: hand this to the [`crate::driver::Gate`].
+    #[must_use]
+    pub fn mode_handle(&self) -> crate::mode::Shared {
+        self.mode.clone()
+    }
+
+    /// The command waiting on an answer, if one is.
+    #[must_use]
+    pub fn pending(&self) -> Option<&str> {
+        self.pending.as_deref()
     }
 
     /// Open the model picker on what a vendor said it serves.
@@ -1010,16 +1138,16 @@ impl Ui {
                     Action::Ignored
                 }
             }
-            // `^L` clears the screen and keeps the conversation, which is the
-            // whole distinction between it and `/clear`: a terminal's `^L`
-            // scrolls what was there up out of the way rather than destroying
-            // it, so this does too and `PageUp` reads straight back into it.
-            // The status row says so, because a key that appears to have
-            // thrown a transcript away is worth one sentence of reassurance.
+            // `^L` clears the screen: what is drawn goes, scrollback and all.
+            // The model's context does not -- that is `/clear`, which starts a
+            // new conversation -- and the status row says so, because the two
+            // look the same on the screen and differ in what the next message
+            // is answered with.
             (KeyCode::Char('l'), true) => {
                 self.chat.clear_view();
+                self.marked = None;
                 self.scroll = 0;
-                self.note("screen cleared - the conversation is intact, scroll up for it");
+                self.note("screen cleared - the agent still remembers; /clear starts afresh");
                 Action::Handled
             }
             // Word motions, in both spellings a terminal sends: `Esc b` arrives
@@ -1104,11 +1232,11 @@ impl Ui {
                 Action::Handled
             }
             (KeyCode::PageUp, _) | (KeyCode::Up, _) => {
-                self.scroll = self.scroll.saturating_add(self.page());
+                self.scroll_by(isize::try_from(self.page()).unwrap_or(isize::MAX));
                 Action::Handled
             }
             (KeyCode::PageDown, _) | (KeyCode::Down, _) => {
-                self.scroll = self.scroll.saturating_sub(self.page());
+                self.scroll_by(-isize::try_from(self.page()).unwrap_or(isize::MAX));
                 Action::Handled
             }
             _ => Action::Ignored,
@@ -1562,21 +1690,57 @@ impl Ui {
     /// selection of the pane would be a selection of a file list whose text is
     /// already in `git status`.
     pub fn mouse(&mut self, m: artm_term::MouseEvent) -> Action {
-        if m.wheel.is_some() {
-            return Action::Ignored;
+        self.mouse_at(m, std::time::Instant::now())
+    }
+
+    /// [`Self::mouse`], with the clock passed in so a test can make a double
+    /// click without sleeping.
+    pub fn mouse_at(&mut self, m: artm_term::MouseEvent, now: std::time::Instant) -> Action {
+        if let Some(wheel) = m.wheel {
+            return match wheel {
+                artm_term::Wheel::Up => {
+                    self.scroll_by(WHEEL_LINES);
+                    Action::Handled
+                }
+                artm_term::Wheel::Down => {
+                    self.scroll_by(-WHEEL_LINES);
+                    Action::Handled
+                }
+                artm_term::Wheel::Left | artm_term::Wheel::Right => Action::Ignored,
+            };
         }
         let placed = self.layout();
+        let col = m.col.min(placed.cols.saturating_sub(1));
         if m.is_press() {
             // A press replaces whatever was marked, and a press outside the
-            // transcript marks nothing rather than marking its nearest row.
-            self.marked = placed.row_at(m.row).map(crate::select::Selection::begin);
+            // transcript -- above it, below it, or in the pane beside it --
+            // marks nothing rather than marking its nearest cell.
+            let Some(row) = placed.row_at(m.row).filter(|_| m.col < placed.cols) else {
+                self.marked = None;
+                self.clicks = None;
+                self.dirty = true;
+                return Action::Handled;
+            };
+            let at = crate::select::Point::new(row, m.col);
+            // Quick presses on one cell count up: one, a word, a line.
+            let count = match self.clicks {
+                Some((then, prev, n))
+                    if prev == at && now.saturating_duration_since(then) <= MULTI_CLICK =>
+                {
+                    n.saturating_add(1)
+                }
+                _ => 1,
+            };
+            self.clicks = Some((now, at, count));
+            self.marked =
+                Some(crate::select::Selection::begin(at, crate::select::Unit::for_clicks(count)));
             self.dirty = true;
             return Action::Handled;
         }
         if m.is_drag() {
             let Some(row) = placed.clamped_row(m.row) else { return Action::Ignored };
             let Some(marked) = self.marked.as_mut() else { return Action::Ignored };
-            marked.extend(row);
+            marked.extend(crate::select::Point::new(row, col));
             self.dirty = true;
             return Action::Handled;
         }
@@ -1588,14 +1752,18 @@ impl Ui {
         if marked.is_settled() {
             return Action::Ignored;
         }
-        marked.extend(row);
+        // A release without a drag is where the press was, whatever the
+        // report says: some terminals report the release a cell over.
+        if marked.unit() != crate::select::Unit::Char || marked.anchor().row != row {
+            marked.extend(crate::select::Point::new(row, col));
+        }
         marked.settle();
         self.dirty = true;
         let text = self.selected_text();
         if text.is_empty() {
-            // A click on the blank space below a short transcript. Not a copy:
-            // see `crate::select`. The mark is dropped, because a highlight
-            // over nothing is a highlight that says something was taken.
+            // A plain click, or a drag over blank space. Not a copy: see
+            // `crate::select`. The mark is dropped, because a highlight over
+            // nothing is a highlight that says something was taken.
             self.marked = None;
             return Action::Handled;
         }
@@ -1689,6 +1857,45 @@ impl Ui {
         backend.present(&ops)?;
         backend.end_frame()?;
         Ok(ops)
+    }
+
+    /// What the transcript region shows before it is windowed: the vendor
+    /// list in setup, the conversation otherwise.
+    ///
+    /// The opening block goes in the *transcript* rather than into the chrome,
+    /// which is what makes it one-time without anything having to remember
+    /// that it has been shown: the transcript is bottom-anchored, so the block
+    /// is pushed off the top by the first screenful of conversation and
+    /// scrolling reads back to it, exactly as it does for the first thing
+    /// anybody said.
+    fn body(&self, placed: Layout) -> Vec<StyledLine> {
+        if self.setup {
+            self.setup_lines(placed.cols)
+        } else {
+            let opening = self.session_block(placed.cols);
+            self.chat.lines(placed.cols, self.palette, self.glyphs, &opening)
+        }
+    }
+
+    /// How far up the transcript can be scrolled before its first row is at
+    /// the top of the region.
+    ///
+    /// Scrolling is clamped to this as it happens, not only when drawn: a
+    /// wheel spun past the top would otherwise bank the excess, and the same
+    /// number of notches back down would appear to do nothing.
+    fn max_scroll(&self) -> usize {
+        let placed = self.layout();
+        self.body(placed).len().saturating_sub(usize::from(placed.rows))
+    }
+
+    /// Move the transcript by `lines`, up for positive, clamped at both ends.
+    fn scroll_by(&mut self, lines: isize) {
+        let max = self.max_scroll();
+        let at = self.scroll.min(max);
+        self.scroll = at.saturating_add_signed(lines).min(max);
+        // What was marked has moved under the pointer; see `marked`.
+        self.marked = None;
+        self.dirty = true;
     }
 
     /// Where the transcript is on the screen, in rows and columns.
@@ -1939,22 +2146,7 @@ impl Ui {
         let pane_width = self.pane_width();
         let body_width = placed.cols;
 
-        let body = if self.setup {
-            self.setup_lines(body_width)
-        } else {
-            // The opening block goes in the *transcript* rather than into the
-            // chrome, which is what makes it one-time without anything having
-            // to remember that it has been shown: the transcript is
-            // bottom-anchored, so the block is pushed off the top by the first
-            // screenful of conversation and `PageUp` reads back to it, exactly
-            // as it does for the first thing anybody said.
-            // `room` is the gap `^L` leaves: a screenful, so the entries above
-            // the fold are pushed exactly off the top of a bottom-anchored
-            // view and `PageUp` reads back into them. See `Chat::clear_view`,
-            // which also places the opening block relative to that fold.
-            let opening = self.session_block(body_width);
-            self.chat.lines(body_width, self.palette, self.glyphs, room, &opening)
-        };
+        let body = self.body(placed);
 
         // The transcript region, assembled before anything is pushed, because
         // the pane is merged into it row by row and that needs the rows in
@@ -1966,11 +2158,12 @@ impl Ui {
         // is read from the beginning. Getting this wrong pushed the vendor
         // list down the screen behind a column of blank rows, which read as a
         // rendering fault rather than as a list.
+        let scroll = self.scroll.min(body.len().saturating_sub(room));
         let shown: &[StyledLine] = if self.setup {
-            let start = self.scroll.min(body.len());
+            let start = scroll;
             &body[start..(start + room).min(body.len())]
         } else {
-            let end = body.len().saturating_sub(self.scroll).max(room.min(body.len()));
+            let end = body.len().saturating_sub(scroll).max(room.min(body.len()));
             let start = end.saturating_sub(room);
             // The transcript is short: pad above it, so entries grow down from
             // the composer rather than floating in the middle.
@@ -1996,9 +2189,13 @@ impl Ui {
         // marked is the transcript and never the standing facts beside it — the
         // same boundary the copied text is taken at. See `crate::select`.
         if let Some(marked) = self.marked {
+            let texts: Vec<String> = middle.iter().map(StyledLine::text).collect();
             for row in marked.rows() {
+                let Some((from, to)) = marked.span(row, &texts, self.glyphs.rail()) else {
+                    continue;
+                };
                 if let Some(line) = middle.get_mut(usize::from(row)) {
-                    *line = reversed(line);
+                    *line = reversed_range(line, from, to);
                 }
             }
         }
@@ -2318,6 +2515,46 @@ impl Ui {
         lines
     }
 
+    /// The question a waiting command asks, where the command menu would be.
+    ///
+    /// The command itself, whole, in the command colour, then the keys. Drawn
+    /// above the composer rather than in the transcript because it is a
+    /// question for now, and the transcript is a record: once it is answered
+    /// the transcript gets the command's own entry, or a note that it was
+    /// declined.
+    fn approval_lines(&self, command: &str, width: u16, cap: usize) -> Vec<StyledLine> {
+        let p = self.palette;
+        let body = usize::from(width).saturating_sub(4).max(1);
+        let mut out = vec![StyledLine::new(vec![
+            Span::colour("? ", p.attention).with(Attrs::BOLD),
+            Span::colour("run this command?", p.attention).with(Attrs::BOLD),
+        ])];
+        for line in command.lines().flat_map(|l| wrap(l, body)) {
+            out.push(StyledLine::new(vec![
+                Span::plain("  "),
+                Span::colour("$ ", p.command).with(Attrs::BOLD),
+                Span::colour(line, p.command),
+            ]));
+        }
+        out.push(StyledLine::new(vec![
+            Span::plain("  "),
+            Span::plain("y").with(Attrs::BOLD),
+            p.chrome_span(" yes  "),
+            Span::plain("n").with(Attrs::BOLD),
+            p.chrome_span(" no  "),
+            Span::plain("a").with(Attrs::BOLD),
+            p.chrome_span(" yes, and stop asking"),
+        ]));
+        if out.len() > cap {
+            // The keys are the one row that must survive: a question with no
+            // way to answer it is a hang.
+            let keys = out.pop();
+            out.truncate(cap.saturating_sub(1));
+            out.extend(keys);
+        }
+        out
+    }
+
     /// The commands that match what is being typed, as rows above the
     /// composer.
     ///
@@ -2344,6 +2581,9 @@ impl Ui {
         // work there, so the list of them has to be reachable there.
         if cap == 0 {
             return Vec::new();
+        }
+        if let Some(command) = &self.pending {
+            return self.approval_lines(command, width, cap);
         }
         if self.picker.is_some() {
             return self.picker_lines(width, cap);
@@ -2581,6 +2821,16 @@ impl Ui {
         let width = usize::from(self.size.cols);
         let p = self.palette;
         let mut tokens: Vec<StyledLine> = Vec::new();
+
+        // The mode, first, because it is the one on this row a person changes
+        // with a key and needs to see change. `auto` is the quiet one; a mode
+        // that will stop and ask is drawn so it is noticed.
+        let mode = self.mode.get();
+        tokens.push(StyledLine::new(vec![match mode {
+            crate::mode::Mode::Auto => p.chrome_span(mode.name()),
+            crate::mode::Mode::Ask => Span::colour(mode.name(), p.attention).with(Attrs::BOLD),
+            crate::mode::Mode::Plan => Span::colour(mode.name(), p.accent).with(Attrs::BOLD),
+        }]));
 
         // The model, always. A user who cannot see which model is answering
         // cannot audit the bill.
@@ -3177,16 +3427,30 @@ mod tests {
         }
     }
 
+    /// A press at the start of a row, where a drag across whole lines starts.
     fn press(row: u16) -> artm_term::MouseEvent {
-        at(row, 4, true, false)
+        at(row, 0, true, false)
     }
 
+    /// A drag to the far end of a row.
     fn drag(row: u16) -> artm_term::MouseEvent {
-        at(row, 4, true, true)
+        at(row, 50, true, true)
     }
 
     fn release(row: u16) -> artm_term::MouseEvent {
-        at(row, 4, false, false)
+        at(row, 50, false, false)
+    }
+
+    /// `n` quick clicks on one cell, the last one's release included.
+    fn clicks(ui: &mut Ui, row: u16, col: u16, n: u8) -> Action {
+        let t = std::time::Instant::now();
+        let mut last = Action::Ignored;
+        for i in 0..n {
+            let when = t + std::time::Duration::from_millis(u64::from(i) * 100);
+            ui.mouse_at(at(row, col, true, false), when);
+            last = ui.mouse_at(at(row, col, false, false), when);
+        }
+        last
     }
 
     /// Where the transcript's first row is on screen, for a test that wants to
@@ -3196,19 +3460,44 @@ mod tests {
         placed.top + placed.rows - 1
     }
 
-    /// **Select a line and it is copied** — the request, end to end, through
-    /// the interface rather than through the model underneath it.
+    /// A click is not a selection: it copies nothing and leaves no mark,
+    /// which is what lets a drag start anywhere on a line.
     #[test]
-    fn a_press_and_a_release_on_a_line_of_the_transcript_copy_it() {
+    fn a_single_click_on_a_line_copies_nothing() {
         let mut ui = ui();
         ui.push(Entry::You { text: "fix the build".to_owned() });
         let row = first_transcript_row(&ui);
-        assert_eq!(ui.mouse(press(row)), Action::Handled);
-        assert!(ui.marked().is_some(), "the press marked the row it landed on");
-        match ui.mouse(release(row)) {
-            Action::Copy(text) => assert_eq!(text, "fix the build"),
-            other => panic!("a release on a line must copy it: {other:?}"),
-        }
+        assert_eq!(clicks(&mut ui, row, 4, 1), Action::Handled);
+        assert!(ui.marked().is_none());
+    }
+
+    /// Part of a line, by dragging across it.
+    #[test]
+    fn a_drag_across_part_of_a_line_copies_only_that_part() {
+        let mut ui = ui();
+        ui.push(Entry::You { text: "fix the build".to_owned() });
+        let row = first_transcript_row(&ui);
+        // "» fix the build": columns 6..=8 are "the".
+        ui.mouse(at(row, 6, true, false));
+        ui.mouse(at(row, 8, true, true));
+        assert_eq!(ui.mouse(at(row, 8, false, false)), Action::Copy("the".to_owned()));
+    }
+
+    /// Two quick clicks take a word, three take the line.
+    #[test]
+    fn a_double_click_copies_a_word_and_a_triple_click_the_line() {
+        let mut ui = ui();
+        ui.push(Entry::You { text: "fix the build".to_owned() });
+        let row = first_transcript_row(&ui);
+        assert_eq!(clicks(&mut ui, row, 11, 2), Action::Copy("build".to_owned()));
+        assert_eq!(clicks(&mut ui, row, 11, 3), Action::Copy("fix the build".to_owned()));
+        // Slow clicks are two single clicks, not a double one.
+        let t = std::time::Instant::now();
+        ui.mouse_at(at(row, 11, true, false), t);
+        ui.mouse_at(at(row, 11, false, false), t);
+        let later = t + std::time::Duration::from_secs(2);
+        ui.mouse_at(at(row, 11, true, false), later);
+        assert_eq!(ui.mouse_at(at(row, 11, false, false), later), Action::Handled);
     }
 
     /// **The bug, at the layer it was reported from.** The transcript is drawn
@@ -3223,8 +3512,7 @@ mod tests {
         // was given — which is the one with the padding in it.
         ui.draw(&mut NullBackend::new(SIZE)).expect("a frame");
         let row = first_transcript_row(&ui);
-        ui.mouse(press(row));
-        let Action::Copy(text) = ui.mouse(release(row)) else { panic!("nothing was copied") };
+        let Action::Copy(text) = clicks(&mut ui, row, 4, 3) else { panic!("nothing was copied") };
         assert_eq!(text, "looking at the failure");
         // The row as the *screen* holds it is the thing that must not be
         // copied, and this is what it looks like: the prose, then padding, then
@@ -3253,9 +3541,13 @@ mod tests {
         let mut up = ui();
         up.push(Entry::You { text: "one".to_owned() });
         up.push(Entry::Said { text: "two".to_owned() });
-        up.mouse(press(last));
-        up.mouse(drag(first));
-        let Action::Copy(backwards) = up.mouse(release(first)) else { panic!("no copy") };
+        // The mirror image: from the end of the last row to the start of the
+        // first.
+        up.mouse(at(last, 50, true, false));
+        up.mouse(at(first, 0, true, true));
+        let Action::Copy(backwards) = up.mouse(at(first, 0, false, false)) else {
+            panic!("no copy")
+        };
 
         assert_eq!(forwards, backwards);
         assert_eq!(forwards, "one\n\ntwo", "the gap between two entries is kept");
@@ -3286,19 +3578,33 @@ mod tests {
         }
     }
 
-    /// A wheel notch is not a gesture here: scrolling is `PageUp`, and acting
-    /// on a wheel as though it were a click is what makes a scroll silently
-    /// replace a selection.
+    /// The wheel scrolls the transcript, three lines a notch, and drops the
+    /// mark rather than letting it slide onto other text. It stops at the top
+    /// instead of banking notches nobody can see.
     #[test]
-    fn the_wheel_is_not_a_click_and_does_not_disturb_what_is_marked() {
+    fn the_wheel_scrolls_the_transcript_and_stops_at_its_ends() {
         let mut ui = ui();
-        ui.push(Entry::You { text: "one".to_owned() });
+        for n in 0..40 {
+            ui.push(Entry::Said { text: format!("line {n}") });
+        }
         let row = first_transcript_row(&ui);
-        ui.mouse(press(row));
-        let wheel =
-            artm_term::MouseEvent { wheel: Some(artm_term::Wheel::Up), ..at(row, 4, true, false) };
-        assert_eq!(ui.mouse(wheel), Action::Ignored);
-        assert!(ui.marked().is_some(), "the mark survived the notch");
+        clicks(&mut ui, row, 4, 2);
+        assert!(ui.marked().is_some());
+        let wheel = |w| artm_term::MouseEvent { wheel: Some(w), ..at(row, 4, true, false) };
+        assert_eq!(ui.mouse(wheel(artm_term::Wheel::Up)), Action::Handled);
+        assert_eq!(ui.scroll, 3);
+        assert!(ui.marked().is_none(), "the mark went with the rows under it");
+        for _ in 0..1000 {
+            ui.mouse(wheel(artm_term::Wheel::Up));
+        }
+        let top = ui.scroll;
+        assert!(texts(&ui).iter().any(|r| r.contains("line 0")), "{:#?}", texts(&ui));
+        ui.mouse(wheel(artm_term::Wheel::Down));
+        assert_eq!(ui.scroll, top - 3, "one notch down moves at once, however far up it went");
+        for _ in 0..1000 {
+            ui.mouse(wheel(artm_term::Wheel::Down));
+        }
+        assert_eq!(ui.scroll, 0);
     }
 
     /// What was marked was marked over the rows as they were. Anything that
@@ -3335,7 +3641,7 @@ mod tests {
 
         // What the loop sends when it has put the conversation aside.
         ui.apply(Update::Cleared);
-        assert_eq!(ui.chat().cleared(), ui.chat().len(), "everything is above the fold");
+        assert!(ui.chat().is_empty(), "everything drawn of it went");
         assert!(
             !above_composer(&ui).contains("/tmp/wt"),
             "the answer went with it: {:#?}",
@@ -3346,9 +3652,15 @@ mod tests {
             "and so did what was said"
         );
 
-        // Folded, not destroyed: `^L`'s bargain, which is why `/clear` says so.
-        ui.push(Entry::Note { text: "cleared.".to_owned() });
-        assert!(ui.chat().len() > ui.chat().cleared(), "the entries are all still here");
+        // Not even by scrolling: a clear that is one wheel-spin from undone
+        // read as no clear at all.
+        ui.key(Key::plain(KeyCode::PageUp));
+        assert!(!texts(&ui).iter().any(|r| r.contains("fix the build")), "{:#?}", texts(&ui));
+
+        // The next thing typed is the new conversation's objective, and the
+        // header names it.
+        ui.apply(Update::Entry(Entry::You { text: "write the docs".to_owned() }));
+        assert!(texts(&ui)[0].contains("write the docs"), "{:#?}", texts(&ui));
     }
 
     /// `/model list` asks rather than answers, because nothing in the interface
@@ -4024,11 +4336,17 @@ mod tests {
     #[test]
     fn the_arrows_belong_to_the_menu_only_while_it_is_open() {
         let mut plain = ui();
+        for n in 0..40 {
+            plain.push(Entry::Said { text: format!("line {n}") });
+        }
         typed(&mut plain, "hello");
         assert_eq!(plain.key(Key::plain(KeyCode::Up)), Action::Handled);
         assert!(plain.scroll > 0, "no menu, so Up is the transcript's");
 
         let mut menu = ui();
+        for n in 0..40 {
+            menu.push(Entry::Said { text: format!("line {n}") });
+        }
         typed(&mut menu, "/");
         menu.key(Key::plain(KeyCode::Up));
         assert_eq!(menu.scroll, 0, "the menu is open, so Up moved the mark");
@@ -4254,6 +4572,7 @@ mod tests {
             ("^U", &[Key::ctrl('u')]),
             ("Delete", &[Key::plain(KeyCode::Delete)]),
             ("^L", &[Key::ctrl('l')]),
+            ("Shift+Tab", &[Key::new(KeyCode::Tab, Mods::SHIFT)]),
             ("PageUp / PageDown", &[Key::plain(KeyCode::PageUp), Key::plain(KeyCode::PageDown)]),
         ];
         assert_eq!(
@@ -4274,39 +4593,75 @@ mod tests {
         }
     }
 
-    /// `^L` is the terminal's gesture and not `/clear`: the screen goes, the
-    /// conversation stays, and scrolling up reads straight back into it.
+    /// `^L` clears the screen for real: what was drawn goes, scrollback and
+    /// all, and what is said next appears on the fresh screen. The model's
+    /// context is `/clear`'s business, not this key's.
     #[test]
-    fn ctrl_l_clears_the_screen_and_keeps_the_conversation() {
+    fn ctrl_l_clears_the_screen_and_its_scrollback() {
         let mut ui = ui();
         ui.push(Entry::You { text: "the first thing said".to_owned() });
         ui.push(Entry::Said { text: "and the answer to it".to_owned() });
         assert!(texts(&ui).join("\n").contains("the first thing said"));
 
         assert_eq!(ui.key(Key::ctrl('l')), Action::Handled);
-        assert!(
-            !texts(&ui).join("\n").contains("the first thing said"),
-            "the screen still shows what was cleared: {:#?}",
-            texts(&ui)
-        );
-        assert_eq!(ui.chat().len(), 2, "nothing was deleted");
-        assert_eq!(ui.chat().cleared(), 2);
-
-        // Scrollback, which is the half that makes it `^L` rather than a
-        // deletion with a friendlier name.
+        assert!(ui.chat().is_empty());
         ui.key(Key::plain(KeyCode::PageUp));
         assert!(
-            texts(&ui).join("\n").contains("the first thing said"),
-            "scrolling up did not reach the cleared entries: {:#?}",
+            !texts(&ui).join("\n").contains("the first thing said"),
+            "scrolling up found what was cleared: {:#?}",
             texts(&ui)
         );
+        assert!(ui.status().contains("/clear"), "and says how to reset the agent: {}", ui.status());
 
-        // And what is said next appears on the fresh screen.
-        ui.key(Key::plain(KeyCode::PageDown));
         ui.push(Entry::Said { text: "something after the clear".to_owned() });
+        assert!(texts(&ui).join("\n").contains("something after the clear"));
+    }
+
+    /// `Shift+Tab` walks the modes and the status row says which is in force;
+    /// the loop sees the same mode through the shared handle.
+    #[test]
+    fn shift_tab_cycles_the_mode_and_the_status_row_names_it() {
+        let mut ui = ui();
+        let handle = ui.mode_handle();
+        assert!(ui.status().starts_with("auto"), "{}", ui.status());
+        let shift_tab = Key::new(KeyCode::Tab, Mods::SHIFT);
+        assert_eq!(ui.key(shift_tab), Action::Handled);
+        assert_eq!(handle.get(), crate::mode::Mode::Ask);
+        assert!(ui.status().starts_with("ask"), "{}", ui.status());
+        ui.key(shift_tab);
+        assert_eq!(ui.mode(), crate::mode::Mode::Plan);
+        ui.key(shift_tab);
+        assert_eq!(ui.mode(), crate::mode::Mode::Auto);
+        // And it does not complete a command the way a plain Tab does.
+        typed(&mut ui, "/he");
+        ui.key(shift_tab);
+        assert_eq!(ui.composer().text(), "/he");
+    }
+
+    /// A command waiting on a person takes the keyboard: the question is on
+    /// screen, `y` answers it, and a stray letter does not.
+    #[test]
+    fn a_waiting_command_is_shown_and_answered_with_a_key() {
+        let mut ui = ui();
+        typed(&mut ui, "half a mess");
+        ui.apply(Update::Approve("rm -rf target".to_owned()));
         let drawn = texts(&ui).join("\n");
-        assert!(drawn.contains("something after the clear"), "{drawn}");
-        assert!(!drawn.contains("the first thing said"), "{drawn}");
+        assert!(
+            drawn.contains("run this command?") && drawn.contains("$ rm -rf target"),
+            "{drawn}"
+        );
+        assert_eq!(ui.key(Key::plain(KeyCode::Char('x'))), Action::Ignored);
+        assert_eq!(ui.composer().text(), "half a mess", "nothing was typed into the line");
+        assert_eq!(ui.key(Key::plain(KeyCode::Char('y'))), Action::Approve(true));
+        assert!(ui.pending().is_none());
+
+        ui.apply(Update::Approve("git push".to_owned()));
+        assert_eq!(ui.key(Key::ctrl('c')), Action::Approve(false), "^C is a no, not a hang");
+
+        ui.apply(Update::Approve("cargo build".to_owned()));
+        ui.key(Key::new(KeyCode::Tab, Mods::SHIFT));
+        assert_eq!(ui.key(Key::plain(KeyCode::Char('a'))), Action::Approve(true));
+        assert_eq!(ui.mode(), crate::mode::Mode::Auto, "a is yes and stop asking");
     }
 
     /// The editing keys, against a line with a cursor in the middle of it.

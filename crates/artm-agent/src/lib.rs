@@ -36,6 +36,7 @@
 //!   one to tell.
 //! - [`driver`] — the loop: a task that owns the run, the provider and the
 //!   shell, and speaks to the interface over two channels.
+//! - [`mode`] — auto, ask or plan: how much the agent may do unasked.
 //! - [`pane`] — the standing facts beside the chat: what has changed in the
 //!   worktree, and what the shell is running this second.
 //! - [`screen`] — the chat and a composer, composed into a terminal.
@@ -55,6 +56,7 @@ pub mod command;
 pub mod composer;
 pub mod driver;
 pub mod facts;
+pub mod mode;
 pub mod pane;
 pub mod report;
 pub mod screen;
@@ -67,6 +69,7 @@ pub use command::{Command, Parsed};
 pub use composer::Composer;
 pub use driver::{Control, Harness, Update};
 pub use facts::Facts;
+pub use mode::Mode;
 pub use pane::Pane;
 pub use report::Reporter;
 pub use screen::{Action, Ui};

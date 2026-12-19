@@ -230,10 +230,10 @@ the test that walks every glyph's ASCII stand-in grew to cover what they added.
   `╭─` panel with the task, the model, the sandbox and the branch, in the
   accent. It is **one-time by being part of the transcript** rather than a
   region of the chrome: `Chat::lines` places it immediately above the first
-  entry and below the fold, so the first screenful of conversation pushes it off
-  the top and `PageUp` reads back to it, exactly as for the first thing anybody
-  said. The fold's gap shrinks by its height so `^L` still moves the view by
-  exactly one screen. It is the **first** thing the interface gives up on a
+  entry, so the first screenful of conversation pushes it off the top and
+  `PageUp` reads back to it, exactly as for the first thing anybody said. After
+  `^L` or `/clear` the transcript is empty and the block is back, as it is on a
+  fresh start. It is the **first** thing the interface gives up on a
   narrow terminal — before the pane, before any chrome — because it is the one
   part whose whole content is also on the status row.
 
@@ -320,7 +320,7 @@ what the program can do.
 | `/worktree` | the path, the branch, and what is uncommitted in it | no |
 | `/tokens` | the tokens this conversation has used — in, cached, out, and over how many turns — as the vendor reported them. Never money: vendors report usage, not prices | no |
 | `/transcript` | where `conversation.jsonl` is, and how many turns are in it | no |
-| `/clear` | start a new conversation in the same worktree, keeping the old transcript, and fold the screen the way `<C-l>` does | no |
+| `/clear` | start a new conversation in the same worktree: the model remembers nothing of the old one, the old transcript file is rotated aside rather than deleted, and the screen is cleared the way `<C-l>` clears it | no |
 | `/vendor` | the same picker over the vendors artm can reach, artm's own and every `[[provider.vendors]]` entry, the ones with a key in reach first; taking one, or `/vendor <id>`, sends turns there and writes the choice down, so it is made once; a different vendor clears the model, and the model picker follows when the key is already there. `/vendor add <id> <url> [field=value ...]`, `/vendor set <id> field=value ...` and `/vendor remove <id>` change the catalogue itself | no |
 | `/key` | type a credential; `/key save` also writes it, 0600 | no |
 | `/retry` | rewind to just before the last turn and ask again | yes |
@@ -440,15 +440,22 @@ Requirements on the set, which matter more than the set:
     deletes forward. A key that quits out from under a half-typed message is the
     worse reading of an ambiguous key, and it is the reading a shell rejects
     too.
-  - **`<C-l>` clears the screen and not the conversation.** `/clear` is the one
-    that puts a conversation aside; `<C-l>` is the terminal's gesture, and a
-    terminal's `<C-l>` scrolls what was there up out of the way rather than
-    destroying it. So the entries above the fold are still rendered, still in
-    the transcript, and still reachable with `PageUp` — the screen is blank
-    because a screenful of blank lines was left where the fold is, which is
-    what the terminal does and the only version of this that cannot lose
-    anything. The status row says the conversation is intact, because a key
-    that appears to have thrown a transcript away is worth one sentence.
+  - **`<C-l>` clears the screen and not the model's context.** What was drawn
+    goes, scrollback included. It used to be folded above a screenful of blank
+    rows, the way a terminal's `<C-l>` keeps scrollback, and that read as a
+    clear that had not happened: the old conversation was one wheel-spin away.
+    `/clear` is the one that also starts a new conversation, and the status row
+    says so after `<C-l>`, because the two look the same on screen and differ
+    in what the next message is answered with.
+  - **`<S-Tab>` cycles the mode: auto, ask, plan.** See `src/mode.rs`. `auto`
+    runs every command; `ask` shows each command above the composer and runs
+    it on `y` or `Enter`, declines on `n`, `Esc` or `<C-c>`, and `a` is yes and
+    back to auto. A declined command reaches the model as
+    `TurnOutcome::Declined`, a person's decision and not a fault. `plan` sends
+    each message with an instruction to investigate without changing anything
+    and to reply with a plan. That instruction is a request and not something
+    the sandbox enforces, so plan also asks before every command. The mode is
+    the first token on the status row.
 - **Every key but `<C-Space>` belongs to this program, and that is the
   multiplexer's promise rather than this one's.** artm is modal: its own keys
   live in normal mode and `<C-Space>` is the only door to it, so nothing in the
@@ -822,12 +829,14 @@ made the worktree. The rules, in the order they matter:
 
 ## Open decisions
 
-- **Scrollback has no search, and the mouse selects whole lines rather than
-  characters.** The only keyboard motions are page up and page down, and a chat
-  whose history you cannot search is a chat you re-read; the shape of that
-  answer is `artm`'s own copy mode. What does exist is select-to-copy: a press
-  marks a transcript line, a drag marks more, and a release puts them on the
-  clipboard with no second gesture. Three properties are the point --
+- **Scrollback has no search.** The keyboard motions are page up and page
+  down and the wheel scrolls three lines a notch, and a chat whose history you
+  cannot search is a chat you re-read; the shape of that answer is `artm`'s
+  own copy mode. What does exist is select-to-copy, in the units every text
+  field has: a drag marks characters, a double click a word (a path or a flag
+  is one word), a triple click the line, and the release puts the text on the
+  clipboard with no second gesture. A single click marks and copies nothing.
+  Three properties are the point --
   **the text is taken at the transcript's own edge**, so none of the padding and
   none of the pane beside it comes along; **the gutter the line was drawn with
   comes off**, the two-column marker or the four-column rail, and nothing else

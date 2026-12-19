@@ -2,58 +2,92 @@
 //!
 //! The model is plain and [`crate::screen::Ui`] is its driver: a mouse report
 //! becomes [`Selection::begin`], [`Selection::extend`] and
-//! [`Selection::settle`], and what comes back out is a range of rows and the
-//! text on them. Nothing here knows about terminals, clipboards or escape
-//! sequences, which is what makes the interesting half testable with no
-//! terminal anywhere near it.
+//! [`Selection::settle`], and what comes back out is, per row, a run of
+//! columns and the text in them. Nothing here knows about terminals,
+//! clipboards or escape sequences, which is what makes the interesting half
+//! testable with no terminal anywhere near it.
+//!
+//! ## The three units
+//!
+//! The gestures every terminal and text field already answers, because a hand
+//! that has used one makes them without thinking:
+//!
+//! - **A drag selects characters**, from where the button went down to where
+//!   the pointer is, across rows in reading order.
+//! - **A double click selects a word**, and dragging after it extends by
+//!   words.
+//! - **A triple click selects the line**, and dragging after it extends by
+//!   lines.
+//!
+//! A single click with no drag selects nothing and copies nothing. It used to
+//! copy the whole row it landed on, which meant there was no way to take part
+//! of a line: every gesture ended in the same whole-row copy.
 //!
 //! ## Why this is not `artm`'s selection
 //!
 //! The multiplexer has one, over a `Grid`, and this is deliberately not it.
-//! They mark different substrates and they answer to different complaints:
+//! A row of this interface is the transcript on the left and the standing
+//! facts on the right, padded to the terminal's width, and a selection that
+//! copied the row as the terminal holds it brought back the prose, forty
+//! spaces, a divider and whatever the pane said. So the text is taken from the
+//! transcript's own columns, the gutter it was drawn with — the marker, or the
+//! rail under a command — is never part of it, and the trailing blanks go.
 //!
-//! - **This one selects whole rows, not a run of characters.** A transcript row
-//!   is a *line of a conversation* — a marker, a gutter and some wrapped prose
-//!   — and the gesture people make over one is "that line". A character-wise
-//!   selection over a locally composed interface would let somebody drag from
-//!   the middle of a note into the middle of a command and get a string that was
-//!   in neither.
-//! - **The padding does not come with it.** This is the bug it was written for.
-//!   A row of this interface is the transcript on the left and the standing
-//!   facts on the right, padded to the terminal's width, and a selection that
-//!   copied the row as the terminal holds it brought back the prose, forty
-//!   spaces, a divider and whatever the pane said — "it is like the selection
-//!   respects the pane but the copy still has the pane's padding in it", which
-//!   is exactly what it was. So the text is taken from the transcript's own
-//!   columns, the gutter it was drawn with is taken off, and the trailing
-//!   blanks go.
+//! Two further decisions:
 //!
-//! Three further decisions, each with a failure mode behind it:
-//!
-//! - **A click is a selection of one row, and copies it.** The request was that
-//!   selecting a line copies it, and one row is the smallest thing worth
-//!   copying. A blank row is the exception: clicking the empty space below a
-//!   short transcript must not replace what somebody copied a minute ago with
-//!   nothing.
 //! - **Dragging backwards is the same selection as dragging forwards.** The
 //!   anchor stays where the button went down and the head follows the pointer,
-//!   so [`Selection::rows`] orders them on the way out. Reordering on the way
-//!   in would leave a drag that crossed back over its own anchor stuck.
+//!   so the ends are ordered on the way out, not on the way in.
 //! - **Rows are the transcript's, not the screen's.** The caller subtracts the
 //!   transcript's origin on the way in, once. A selection stored in screen rows
 //!   would be silently wrong the moment the header or the command menu changed
 //!   height, which happens while somebody is typing.
 
-/// A run of marked rows in the transcript.
-///
-/// Both ends are inclusive row indices in the transcript's own coordinate
-/// space, where 0 is its first drawn row.
+/// A cell of the transcript: a row from its first drawn row, and a column.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Point {
+    pub row: u16,
+    pub col: u16,
+}
+
+impl Point {
+    #[must_use]
+    pub const fn new(row: u16, col: u16) -> Self {
+        Self { row, col }
+    }
+}
+
+/// What a selection grows by.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unit {
+    /// A drag after a single press.
+    Char,
+    /// A double click.
+    Word,
+    /// A triple click.
+    Line,
+}
+
+impl Unit {
+    /// The unit for the `n`th press in a run of quick presses on one cell.
+    #[must_use]
+    pub const fn for_clicks(n: u8) -> Self {
+        match n {
+            0 | 1 => Self::Char,
+            2 => Self::Word,
+            _ => Self::Line,
+        }
+    }
+}
+
+/// A run of marked text in the transcript.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Selection {
     /// Where the button went down. Fixed for the life of the selection.
-    anchor: u16,
+    anchor: Point,
     /// Where the pointer is now.
-    head: u16,
+    head: Point,
+    unit: Unit,
     /// Whether the button has come up. A settled selection is final: a drag
     /// report after it belongs to some other gesture and is ignored rather
     /// than reviving it.
@@ -62,14 +96,14 @@ pub struct Selection {
 
 impl Selection {
     #[must_use]
-    pub const fn begin(row: u16) -> Self {
-        Self { anchor: row, head: row, settled: false }
+    pub const fn begin(at: Point, unit: Unit) -> Self {
+        Self { anchor: at, head: at, unit, settled: false }
     }
 
     /// Follow the pointer.
-    pub const fn extend(&mut self, row: u16) {
+    pub const fn extend(&mut self, at: Point) {
         if !self.settled {
-            self.head = row;
+            self.head = at;
         }
     }
 
@@ -84,57 +118,103 @@ impl Selection {
     }
 
     #[must_use]
-    pub const fn anchor(self) -> u16 {
+    pub const fn anchor(self) -> Point {
         self.anchor
     }
 
-    /// The rows this covers, in reading order, both ends inclusive.
     #[must_use]
-    pub const fn rows(self) -> std::ops::RangeInclusive<u16> {
-        if self.anchor <= self.head { self.anchor..=self.head } else { self.head..=self.anchor }
+    pub const fn unit(self) -> Unit {
+        self.unit
     }
 
-    /// How many rows are marked. Never zero: a click marks one.
+    /// A press that has not moved: by characters, that is nothing at all.
     #[must_use]
-    pub const fn height(self) -> u16 {
-        let (a, b) = if self.anchor <= self.head {
-            (self.anchor, self.head)
-        } else {
-            (self.head, self.anchor)
-        };
-        b - a + 1
+    pub fn is_empty(self) -> bool {
+        self.unit == Unit::Char && self.anchor == self.head
     }
 
-    /// Whether this selection covers the given transcript row.
+    /// The two ends, in reading order.
+    fn ends(self) -> (Point, Point) {
+        if self.anchor <= self.head { (self.anchor, self.head) } else { (self.head, self.anchor) }
+    }
+
+    /// The rows this touches, in reading order, both ends inclusive.
     #[must_use]
-    pub const fn covers(self, row: u16) -> bool {
-        let (a, b) = if self.anchor <= self.head {
-            (self.anchor, self.head)
-        } else {
-            (self.head, self.anchor)
-        };
-        row >= a && row <= b
+    pub fn rows(self) -> std::ops::RangeInclusive<u16> {
+        let (start, end) = self.ends();
+        start.row..=end.row
+    }
+
+    /// Whether this selection touches the given transcript row.
+    #[must_use]
+    pub fn covers(self, row: u16) -> bool {
+        self.rows().contains(&row)
+    }
+
+    /// The columns marked on one row, as a half-open range of characters, or
+    /// `None` when nothing on it is.
+    ///
+    /// `rows` is the transcript as drawn, one string per row, so a word or a
+    /// line can be measured and the gutter left out.
+    #[must_use]
+    pub fn span(self, row: u16, rows: &[String], rail: &str) -> Option<(usize, usize)> {
+        if self.is_empty() {
+            return None;
+        }
+        let (from, to) = self.columns(row, rows, rail)?;
+        (from < to).then_some((from, to))
+    }
+
+    fn columns(self, row: u16, rows: &[String], rail: &str) -> Option<(usize, usize)> {
+        let (start, end) = self.ends();
+        if row < start.row || row > end.row {
+            return None;
+        }
+        let line: Vec<char> = rows.get(usize::from(row))?.chars().collect();
+        if is_rule(&line) {
+            return Some((0, 0));
+        }
+        let len = line.iter().rposition(|c| *c != ' ').map_or(0, |i| i + 1);
+        let gutter = gutter_cols(&line, rail);
+        let (mut from, mut to) = (gutter, len);
+        match self.unit {
+            Unit::Line => {}
+            Unit::Char => {
+                if row == start.row {
+                    from = usize::from(start.col);
+                }
+                if row == end.row {
+                    to = usize::from(end.col) + 1;
+                }
+            }
+            Unit::Word => {
+                if row == start.row {
+                    from = word_start(&line, usize::from(start.col).max(gutter));
+                }
+                if row == end.row {
+                    to = word_end(&line, usize::from(end.col).max(gutter));
+                }
+            }
+        }
+        Some((from.max(gutter), to.min(len)))
     }
 
     /// The text under this selection, from the rows it was made over.
     ///
-    /// `rows` is the transcript as it is drawn, one string per row, already
-    /// narrowed to the transcript's own columns — see this module's header for
-    /// why that narrowing is the point. Each row loses the gutter it was drawn
-    /// with and its trailing blanks; the rows are joined with newlines, and
-    /// blank rows at either end are dropped so that a drag which overshot into
-    /// the padding above a short transcript does not come back with empty lines
-    /// attached to it.
-    ///
-    /// Blank rows *between* two marked rows are kept: they are the gaps between
-    /// entries, and a transcript pasted without them runs two unrelated things
-    /// together.
+    /// Blank rows at either end go, and a gap in the middle stays, because a
+    /// blank row between two entries is the paragraph break the reader saw.
     #[must_use]
     pub fn text(self, rows: &[String], rail: &str) -> String {
+        if self.is_empty() {
+            return String::new();
+        }
         let mut picked: Vec<String> = Vec::new();
         for row in self.rows() {
-            let Some(text) = rows.get(usize::from(row)) else { continue };
-            picked.push(strip_gutter(text, rail).trim_end().to_owned());
+            let Some((from, to)) = self.columns(row, rows, rail) else { continue };
+            let text = rows.get(usize::from(row)).map_or_else(String::new, |line| {
+                line.chars().skip(from).take(to.saturating_sub(from)).collect::<String>()
+            });
+            picked.push(text.trim_end().to_owned());
         }
         while picked.first().is_some_and(|l| l.trim().is_empty()) {
             picked.remove(0);
@@ -146,38 +226,68 @@ impl Selection {
     }
 }
 
-/// Take the transcript's own gutter off one row.
+/// A row that is nothing but a horizontal rule: structure, never text.
+fn is_rule(line: &[char]) -> bool {
+    line.len() > 2 && line.iter().all(|c| matches!(c, '\u{2500}' | '-'))
+}
+
+/// Whether a character belongs to a word, for a double click.
 ///
-/// Every row of a transcript is drawn with one of exactly two leads: two
-/// columns for an entry — a marker and a space, or two spaces on a line that
-/// wrapped — or the four-column rail that a command's output is railed under.
-/// Both are the interface's furniture rather than anything anybody said, and
-/// both are a fixed width, so taking them off is exact rather than a guess at
-/// what looks like indentation.
-///
-/// **Nothing else is stripped.** A build log is indented and a diff is indented,
-/// and text whose leading spaces were trimmed "to be helpful" is text that no
-/// longer compiles. Only the gutter goes.
-#[must_use]
-pub fn strip_gutter<'a>(row: &'a str, rail: &str) -> &'a str {
-    if let Some(rest) = row.strip_prefix(rail) {
-        return rest;
+/// Wider than alphanumerics on purpose: what somebody double-clicks in an
+/// agent's transcript is a path, a flag, a branch or a version, and each of
+/// those is one word to them.
+fn is_word(c: char) -> bool {
+    c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | '/' | '~' | ':' | '@' | '+' | '=' | '#')
+}
+
+fn word_start(line: &[char], col: usize) -> usize {
+    let Some(&c) = line.get(col) else { return col };
+    if !is_word(c) {
+        return col;
+    }
+    let mut i = col;
+    while i > 0 && line.get(i - 1).copied().is_some_and(is_word) {
+        i -= 1;
+    }
+    i
+}
+
+fn word_end(line: &[char], col: usize) -> usize {
+    let Some(&c) = line.get(col) else { return col + 1 };
+    if !is_word(c) {
+        return col + 1;
+    }
+    let mut i = col;
+    while line.get(i).copied().is_some_and(is_word) {
+        i += 1;
+    }
+    i
+}
+
+/// How many columns at the start of a row are its gutter.
+fn gutter_cols(line: &[char], rail: &str) -> usize {
+    let rail: Vec<char> = rail.chars().collect();
+    if line.starts_with(&rail) {
+        return rail.len();
     }
     // Two columns: a marker and a space, or the blank the marker left on a
     // wrapped line. Checked as "the second character is a space" rather than
     // against the marker alphabet, because the alphabet has two spellings
     // (Unicode and ASCII) and a row that begins with any single character
     // followed by a space is a row with a two-column lead by construction.
-    let mut chars = row.chars();
-    match (chars.next(), chars.next()) {
-        (Some(_), Some(' ')) => {
-            let mut it = row.char_indices();
-            it.next();
-            it.next();
-            &row[it.next().map_or(row.len(), |(i, _)| i)..]
-        }
-        _ => row,
+    match line {
+        [_, ' ', ..] => 2,
+        _ => 0,
     }
+}
+
+/// The row with its gutter taken off.
+#[must_use]
+pub fn strip_gutter<'a>(row: &'a str, rail: &str) -> &'a str {
+    let chars: Vec<char> = row.chars().collect();
+    let n = gutter_cols(&chars, rail);
+    let at = row.char_indices().nth(n).map_or(row.len(), |(i, _)| i);
+    &row[at..]
 }
 
 #[cfg(test)]
@@ -190,105 +300,101 @@ mod tests {
         lines.iter().map(|l| (*l).to_owned()).collect()
     }
 
-    /// The gesture, end to end, in the shape the interface drives it.
-    #[test]
-    fn a_press_a_drag_and_a_release_mark_the_rows_between_them() {
-        let mut s = Selection::begin(1);
-        assert_eq!(s.height(), 1, "a press marks the row it landed on");
-        s.extend(3);
-        assert_eq!(s.rows(), 1..=3);
-        assert_eq!(s.height(), 3);
-        assert!(!s.is_settled());
+    fn drag(from: (u16, u16), to: (u16, u16), unit: Unit) -> Selection {
+        let mut s = Selection::begin(Point::new(from.0, from.1), unit);
+        s.extend(Point::new(to.0, to.1));
         s.settle();
-        assert!(s.is_settled());
-        s.extend(9);
-        assert_eq!(s.rows(), 1..=3, "a drag after the button came up is not this gesture");
+        s
     }
 
-    /// Dragging up from the anchor is the same selection as dragging down to it.
     #[test]
-    fn dragging_backwards_marks_the_same_rows_as_dragging_forwards() {
-        let mut up = Selection::begin(5);
-        up.extend(2);
-        let mut down = Selection::begin(2);
-        down.extend(5);
-        assert_eq!(up.rows(), down.rows());
-        assert_eq!(up.anchor(), 5, "the anchor does not move under the drag");
-        assert!(up.covers(3) && !up.covers(6));
+    fn a_drag_within_a_line_takes_only_the_characters_under_it() {
+        let drawn = rows(&["· the doc build is failing on main"]);
+        // Columns 10..=14 are "build".
+        let s = drag((0, 10), (0, 14), Unit::Char);
+        assert_eq!(s.text(&drawn, RAIL), "build");
+        assert_eq!(s.span(0, &drawn, RAIL), Some((10, 15)));
     }
 
-    /// **The bug this module was written for.** A row of this interface is the
-    /// transcript, then padding, then the pane — and none of the padding and
-    /// none of the pane may come back on the clipboard. The narrowing to the
-    /// transcript's columns is the caller's half; this is the rest of it.
     #[test]
-    fn what_comes_back_is_the_text_and_not_the_padding_it_was_drawn_with() {
-        let drawn = rows(&["~ sandbox: bwrap                    ", "  confined          "]);
-        let mut s = Selection::begin(0);
-        s.extend(1);
-        assert_eq!(s.text(&drawn, RAIL), "sandbox: bwrap\nconfined");
+    fn a_drag_across_rows_runs_to_the_end_of_the_first_and_from_the_start_of_the_last() {
+        let drawn = rows(&["· first line here", "  second line here"]);
+        let s = drag((0, 8), (1, 7), Unit::Char);
+        assert_eq!(s.text(&drawn, RAIL), "line here\nsecond");
     }
 
-    /// A command's output is railed, and the rail is furniture too — but the
-    /// indentation *inside* the output is not, because a log that lost its
-    /// leading spaces is a log that no longer lines up.
     #[test]
-    fn the_rail_comes_off_and_the_indentation_under_it_stays() {
+    fn dragging_backwards_marks_the_same_text_as_dragging_forwards() {
+        let drawn = rows(&["· first line here", "  second line here"]);
+        assert_eq!(
+            drag((1, 7), (0, 8), Unit::Char).text(&drawn, RAIL),
+            drag((0, 8), (1, 7), Unit::Char).text(&drawn, RAIL)
+        );
+    }
+
+    #[test]
+    fn a_click_that_does_not_move_selects_nothing() {
+        let drawn = rows(&["» next thing"]);
+        let s = drag((0, 4), (0, 4), Unit::Char);
+        assert!(s.is_empty());
+        assert_eq!(s.text(&drawn, RAIL), "");
+        assert_eq!(s.span(0, &drawn, RAIL), None);
+    }
+
+    #[test]
+    fn a_double_click_takes_the_word_and_a_path_is_one_word() {
+        let drawn = rows(&["$ cargo doc --manifest-path crates/artm/Cargo.toml"]);
+        assert_eq!(drag((0, 3), (0, 3), Unit::Word).text(&drawn, RAIL), "cargo");
+        assert_eq!(drag((0, 35), (0, 35), Unit::Word).text(&drawn, RAIL), "crates/artm/Cargo.toml");
+    }
+
+    #[test]
+    fn a_triple_click_takes_the_line_without_its_gutter() {
+        let drawn = rows(&["  \u{2502} running 3 tests      "]);
+        assert_eq!(drag((0, 9), (0, 9), Unit::Line).text(&drawn, RAIL), "running 3 tests");
+    }
+
+    #[test]
+    fn the_rail_and_the_marker_are_never_copied() {
         let drawn =
             rows(&["$ cargo test", "  \u{2502} running 3 tests", "  \u{2502}     test one ... ok"]);
-        let mut s = Selection::begin(0);
-        s.extend(2);
+        let s = drag((0, 0), (2, 40), Unit::Char);
         assert_eq!(s.text(&drawn, RAIL), "cargo test\nrunning 3 tests\n    test one ... ok");
     }
 
-    /// A drag that overshot into the blank space above a short transcript must
-    /// not bring empty lines back with it — and a gap *between* two entries
-    /// must, because without it two unrelated things run together.
     #[test]
     fn blank_rows_at_the_edges_go_and_the_gap_in_the_middle_stays() {
         let drawn = rows(&["   ", "» fix the build", "   ", "· looking", "   "]);
-        let mut s = Selection::begin(0);
-        s.extend(4);
+        let s = drag((0, 0), (4, 0), Unit::Line);
         assert_eq!(s.text(&drawn, RAIL), "fix the build\n\nlooking");
     }
 
-    /// A click is a selection of one row, because that is the request: select a
-    /// line and it is copied.
     #[test]
-    fn a_click_on_one_row_yields_that_row() {
-        let drawn = rows(&["~ cleared", "» next thing"]);
-        let s = Selection::begin(1);
-        assert_eq!(s.text(&drawn, RAIL), "next thing");
+    fn a_rule_between_turns_is_not_text() {
+        let drawn = rows(&["· done", "\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}", "» next"]);
+        let s = drag((0, 0), (2, 9), Unit::Char);
+        assert_eq!(s.text(&drawn, RAIL), "done\n\nnext");
     }
 
-    /// Nothing is copied from nothing. A click in the empty space below a short
-    /// transcript must not replace what somebody copied a minute ago.
     #[test]
-    fn a_click_on_a_blank_row_yields_nothing_at_all() {
-        let drawn = rows(&["     ", "» something"]);
-        let s = Selection::begin(0);
-        assert_eq!(s.text(&drawn, RAIL), "");
+    fn a_drag_after_the_button_came_up_is_not_this_gesture() {
+        let mut s = drag((1, 2), (3, 2), Unit::Char);
+        s.extend(Point::new(9, 0));
+        assert_eq!(s.rows(), 1..=3);
     }
 
-    /// A selection that reaches past the rows it was made over is short rather
-    /// than wrong: the transcript can be redrawn shorter between the drag and
-    /// the release.
     #[test]
     fn a_row_that_is_no_longer_there_is_skipped_rather_than_guessed_at() {
         let drawn = rows(&["» one"]);
-        let mut s = Selection::begin(0);
-        s.extend(40);
+        let s = drag((0, 0), (40, 0), Unit::Line);
         assert_eq!(s.text(&drawn, RAIL), "one");
     }
 
-    /// The ASCII rail, for a terminal with no Unicode: the same furniture, the
-    /// same width, so the same thing comes off.
     #[test]
-    fn the_ascii_rail_is_stripped_as_the_unicode_one_is() {
-        assert_eq!(strip_gutter("  | running", "  | "), "running");
-        assert_eq!(strip_gutter("+ done", RAIL), "done");
-        // A row with no gutter at all — nothing in this interface draws one,
-        // but a row that somehow has none keeps every character it has.
-        assert_eq!(strip_gutter("plain", RAIL), "plain", "two columns, or nothing at all");
+    fn the_click_count_picks_the_unit() {
+        assert_eq!(Unit::for_clicks(1), Unit::Char);
+        assert_eq!(Unit::for_clicks(2), Unit::Word);
+        assert_eq!(Unit::for_clicks(3), Unit::Line);
+        assert_eq!(Unit::for_clicks(7), Unit::Line);
     }
 }

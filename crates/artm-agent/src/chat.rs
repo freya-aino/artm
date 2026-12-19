@@ -245,15 +245,6 @@ pub const TAIL_LINES: usize = 16;
 #[derive(Debug, Default, Clone)]
 pub struct Chat {
     entries: Vec<Entry>,
-    /// How many entries `^L` has pushed above the top of the screen.
-    ///
-    /// A count and not a truncation, because `^L` in a terminal clears the
-    /// *view* and keeps the scrollback: what it does is scroll the screen's
-    /// worth of content up out of the way. This is the same gesture spelled for
-    /// a transcript -- the entries are all still here, still rendered, still
-    /// reachable by scrolling up -- and it is the reason `^L` is not `/clear`,
-    /// which puts a conversation aside and starts another.
-    cleared: usize,
 }
 
 impl Chat {
@@ -266,19 +257,16 @@ impl Chat {
         self.entries.push(entry);
     }
 
-    /// `^L`: put everything said so far above the top of the screen.
+    /// `^L` and `/clear`: throw away everything said so far.
     ///
-    /// Nothing is deleted. The next call to [`Self::lines`] leaves a blank gap
-    /// where the fold is, which the bottom-anchored transcript shows as an
-    /// empty screen, and scrolling up reads straight back into what was there.
+    /// A truncation, not a fold. This used to push the entries above a
+    /// screenful of blank rows and keep them reachable by scrolling, which is
+    /// what a terminal's `^L` does to its scrollback -- and it read as a clear
+    /// that had not happened, because the old conversation was one wheel-spin
+    /// away. The record that must survive is on disk: `/clear` rotates the run's
+    /// transcript file rather than deleting it.
     pub fn clear_view(&mut self) {
-        self.cleared = self.entries.len();
-    }
-
-    /// Where the fold is, as a count of entries above it.
-    #[must_use]
-    pub const fn cleared(&self) -> usize {
-        self.cleared
+        self.entries.clear();
     }
 
     #[must_use]
@@ -304,8 +292,10 @@ impl Chat {
 
     /// The whole transcript, wrapped to `width` and styled.
     ///
-    /// Every entry is separated by a blank line, which costs a row per entry
-    /// and buys the only thing that makes a wall of text readable at a glance.
+    /// Entries are separated by a blank line, and a turn -- everything from
+    /// one thing the person said to the next -- is separated from the turn
+    /// before it by a rule, so the eye can find where each exchange starts
+    /// without reading the markers.
     ///
     /// Styled rather than plain, because the marker in the first column is the
     /// thing a reader in a hurry navigates by and a colour behind it is the
@@ -314,61 +304,43 @@ impl Chat {
     /// the colours of is the reason for it — so every assertion about what a
     /// transcript says can still be made against [`StyledLine::text`].
     ///
-    /// `gap` is how many blank lines to leave where `^L` cleared the screen --
-    /// one screenful, which the caller knows and this does not. It is what
-    /// makes the fold behave the way a terminal's does: the rows above it are
-    /// pushed out of a bottom-anchored view rather than dropped, so `PageUp`
-    /// still reaches them. Zero when nothing has been cleared, and zero is also
-    /// what a caller passes when it wants the transcript whole.
-    ///
-    /// `opening` is the one-time session block, which goes **immediately above
-    /// the first entry** -- below the fold and therefore on the screen, rather
-    /// than above it and therefore already scrolled away. That is why it is a
-    /// parameter here instead of something the caller prepends: the fold is the
-    /// thing it has to be placed relative to, and only this method knows where
-    /// the fold is. The gap shrinks by its height so the two together still
-    /// come to one screenful, which is what makes `^L` move the view by exactly
-    /// one screen whether or not the block is still in it. After a `^L` the
-    /// block is above the fold, like everything else that was said before it,
-    /// and the gap is left at its full height so the screen clears completely.
+    /// `opening` is the session block, which goes immediately above the first
+    /// entry, or alone when there is none.
     #[must_use]
     pub fn lines(
         &self,
         width: u16,
         palette: Palette,
         glyphs: Glyphs,
-        gap: usize,
         opening: &[StyledLine],
     ) -> Vec<StyledLine> {
-        // The block is below the gap only when nothing has been cleared; a `^L`
-        // puts it above, where it costs the gap nothing.
-        let below = self.cleared == 0;
-        let gap = if below { gap.saturating_sub(opening.len()) } else { gap };
-        let mut out = Vec::new();
+        let mut out: Vec<StyledLine> = opening.to_vec();
+        let mut spoken = false;
         for (i, entry) in self.entries.iter().enumerate() {
-            if i > 0 {
+            if i > 0 || !opening.is_empty() {
                 out.push(StyledLine::default());
             }
-            // Before this entry rather than after the last cleared one, so a
-            // `^L` with nothing said since still leaves its gap at the end.
-            if i == self.cleared {
-                out.extend(std::iter::repeat_n(StyledLine::default(), gap));
-            }
-            if i == 0 {
-                out.extend(opening.iter().cloned());
+            if let Entry::You { .. } = entry {
+                // Between turns, not before the first: a rule above the first
+                // thing said would separate it from the notes that set it up.
+                if spoken {
+                    out.push(turn_rule(width, palette, glyphs));
+                    out.push(StyledLine::default());
+                }
+                spoken = true;
             }
             out.extend(render(entry, width, palette, glyphs));
         }
-        if self.cleared >= self.entries.len() {
-            out.extend(std::iter::repeat_n(StyledLine::default(), gap));
-            // A conversation nobody has started yet: the block is the only
-            // thing there is to read, so it goes where the first entry would.
-            if self.entries.is_empty() {
-                out.extend(opening.iter().cloned());
-            }
-        }
         out
     }
+}
+
+/// The line between one exchange and the next.
+///
+/// Chrome-coloured and full width, so it reads as structure and not as
+/// something anybody said.
+fn turn_rule(width: u16, palette: Palette, glyphs: Glyphs) -> StyledLine {
+    StyledLine::new(vec![palette.chrome_span(glyphs.rule().repeat(usize::from(width)))])
 }
 
 /// One entry as styled lines.
@@ -411,17 +383,65 @@ fn render(entry: &Entry, width: u16, palette: Palette, glyphs: Glyphs) -> Vec<St
         }
         Entry::Ran { command, outcome, failed } => {
             let mut lines = marked(marker, command, width, colour, text_colour, Attrs::empty());
-            if *failed {
-                // Said once, where the eye already is, rather than left for the
-                // reader to infer from an exit status buried in the output.
-                lines.push(StyledLine::new(vec![
-                    Span::plain("  "),
-                    Span::colour("(failed)", palette.failure).with(Attrs::BOLD),
-                ]));
+            // How it ended goes on the command's own row, where the eye
+            // already is: it used to be a `(failed)` row and then the same
+            // fact again as `[exit 101 after 3s]` at the head of the output.
+            let (status, rest) = exit_line(outcome);
+            let wall = |w: &str| {
+                if w.is_empty() { String::new() } else { format!("{}{w}", glyphs.separator()) }
+            };
+            let suffix: Vec<Span> = match status {
+                Some((exit, w)) if exit != 0 || *failed => vec![
+                    Span::colour(format!("{} exit {exit}", glyphs.failed()), palette.failure)
+                        .with(Attrs::BOLD),
+                    palette.chrome_span(wall(&w)),
+                ],
+                Some((_, w)) => {
+                    let w = if w.is_empty() { String::new() } else { format!(" {w}") };
+                    vec![palette.chrome_span(format!("{}{w}", glyphs.ok()))]
+                }
+                None if *failed => vec![
+                    Span::colour(format!("{} failed", glyphs.failed()), palette.failure)
+                        .with(Attrs::BOLD),
+                ],
+                None => Vec::new(),
+            };
+            let suffix_cols: usize = suffix.iter().map(|s| s.text.chars().count()).sum();
+            if suffix_cols > 0 {
+                let last = lines.last().map_or(0, |l| l.text().chars().count());
+                if last + 2 + suffix_cols <= usize::from(width) {
+                    if let Some(row) = lines.last_mut() {
+                        let mut spans = row.spans().to_vec();
+                        spans.push(Span::plain("  "));
+                        spans.extend(suffix);
+                        *row = StyledLine::new(spans);
+                    }
+                } else {
+                    // No room beside the command: under it, where a wrapped
+                    // command's continuation would go.
+                    let mut spans = vec![Span::plain("  ")];
+                    spans.extend(suffix);
+                    lines.push(StyledLine::new(spans));
+                }
             }
-            lines.extend(output_lines(outcome, width, palette, glyphs));
+            lines.extend(output_lines(rest, width, palette, glyphs));
             lines
         }
+    }
+}
+
+/// The `[exit N after Ms]` line the loop writes at the head of a command's
+/// outcome, taken apart: the status and the time, and the output after it.
+fn exit_line(outcome: &str) -> (Option<(i32, String)>, &str) {
+    let (first, rest) = outcome.split_once('\n').unwrap_or((outcome, ""));
+    let parsed =
+        first.trim().strip_prefix("[exit ").and_then(|t| t.strip_suffix(']')).and_then(|t| {
+            let (code, wall) = t.split_once(" after ").unwrap_or((t, ""));
+            Some((code.parse::<i32>().ok()?, wall.to_owned()))
+        });
+    match parsed {
+        Some(status) => (Some(status), rest),
+        None => (None, outcome),
     }
 }
 
@@ -604,7 +624,7 @@ mod tests {
     /// styling would be carrying meaning, and this workspace's rule is that it
     /// must not.
     fn rendered(chat: &Chat, width: u16) -> Vec<String> {
-        chat.lines(width, Palette::default(), Glyphs::default(), 0, &[])
+        chat.lines(width, Palette::default(), Glyphs::default(), &[])
             .iter()
             .map(StyledLine::text)
             .collect()
@@ -805,7 +825,38 @@ mod tests {
         });
         let lines = rendered(&c, 40);
         let at = lines.iter().position(|l| l.contains("cargo build")).expect("the command");
-        assert!(lines[at + 1].contains("failed"), "{lines:?}");
+        // On the command's own row, and said once: the `[exit 101]` the loop
+        // wrote is the status, not a line of output.
+        assert!(lines[at].ends_with("\u{2717} exit 101"), "{lines:?}");
+        assert!(!lines.iter().any(|l| l.contains("[exit")), "{lines:?}");
+        assert!(lines[at + 1].contains("error: could not compile"), "{lines:?}");
+    }
+
+    /// A command that went well says so quietly, with how long it took.
+    #[test]
+    fn a_command_that_worked_carries_its_time_and_no_exit_line() {
+        let mut c = Chat::new();
+        c.push(Entry::Ran {
+            command: "cargo test".to_owned(),
+            outcome: "[exit 0 after 12s]\ntest result: ok".to_owned(),
+            failed: false,
+        });
+        assert_eq!(rendered(&c, 60), ["$ cargo test  \u{2713} 12s", "  \u{2502} test result: ok"]);
+    }
+
+    /// A turn is set off from the one before it by a rule; the first is not.
+    #[test]
+    fn a_rule_separates_one_turn_from_the_next() {
+        let mut c = Chat::new();
+        c.push(Entry::Note { text: "worktree".to_owned() });
+        c.push(Entry::You { text: "one".to_owned() });
+        c.push(Entry::Said { text: "done".to_owned() });
+        c.push(Entry::You { text: "two".to_owned() });
+        let lines = rendered(&c, 20);
+        let rules = lines.iter().filter(|l| l.starts_with('\u{2500}')).count();
+        assert_eq!(rules, 1, "{lines:?}");
+        let rule = lines.iter().position(|l| l.starts_with('\u{2500}')).expect("a rule");
+        assert!(lines[rule + 2].contains("two"), "{lines:?}");
     }
 
     /// The transcript is text artm composes, so a byte that steers a terminal

@@ -358,6 +358,13 @@ pub fn render_outcome(outcome: &TurnOutcome) -> (String, bool) {
             ),
             true,
         ),
+        // Not an error: nothing was malformed, a person said no. The model is
+        // told plainly so that it asks or tries another way rather than
+        // retrying the same command.
+        TurnOutcome::Declined { reason } => (
+            format!("[artm: nothing ran. The person watching declined this command: {reason}]"),
+            false,
+        ),
         TurnOutcome::FramingLost { reason, text } => {
             let mut s = format!(
                 "[artm: this turn's framing broke ({reason}), so the exit status is unknown \

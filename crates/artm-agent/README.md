@@ -21,40 +21,44 @@ $ artm-agent "the doc build is failing on main, have a look"
 
 · Reproducing the failure first.
 
-$ cargo doc --workspace --no-deps
-  (failed)
-    [exit 101 after 3s]
-    error: unresolved link to `Workbench::shell_size`
-    … 4 lines elided
-    error: could not document `artm`
+$ cargo doc --workspace --no-deps  ✗ exit 101 · 3s
+  │ error: unresolved link to `Workbench::shell_size`
+  │ … 4 lines elided
+  │ error: could not document `artm`
 
 · Two stale intra-doc links, left over from the pane rework. Fixing both.
 
-$ cargo doc --workspace --no-deps
-    [exit 0 after 12s]
+$ cargo doc --workspace --no-deps  ✓ 12s
 
 ? Green. Shall I commit this as "Point the doc links at items a reader can
   reach"?
+
+────────────────────────────────────────────────────────────────────────────
+
 » yes, and push it
-◐ awaiting_input · 48k in 3.9k out
+
+auto · opus-5-5 · bwrap · 48k in 3.9k out
 ```
 
 ## What is here
 
 | Module | What it is | Tests |
 |---|---|---|
-| `chat` | The transcript: entries, elision, wrapping, sanitising | 16 |
+| `chat` | The transcript: entries, elision, wrapping, sanitising, turn rules | 18 |
 | `command` | The `/` table, and the parser `/help` is generated from | 8 |
-| `composer` | The line you type into, and the only byte arithmetic in the crate | 8 |
-| `driver` | The loop: a task owning the run, the provider and the shell, and two channels | 9 |
-| `facts` | What the interface says about itself, and what it is missing | 3 |
+| `composer` | The line you type into, and the only byte arithmetic in the crate | 13 |
+| `driver` | The loop: a task owning the run, the provider and the shell, and the gate a mode puts in front of the shell | 12 |
+| `facts` | What the interface says about itself, and what it is missing | 4 |
+| `mode` | Auto, ask or plan: what `Shift+Tab` cycles | 3 |
 | `pane` | What the agent has changed, and what its shell is running | 8 |
-| `screen` | The chat, the composer, the pane and a status row, composed with `artm-term` | 44 |
-| `theme` | The glyphs, the palette, and the rule that stops colour carrying | 8 |
+| `screen` | The chat, the composer, the pane and a status row, composed with `artm-term` | 109 |
+| `select` | Select-to-copy: characters, words and lines | 12 |
+| `theme` | The glyphs, the palette, and the rule that stops colour carrying | 9 |
 | `report` | Telling a multiplexer what this agent is doing, when there is one | 4 |
+| `vendors` | `/vendor add`, `set` and `remove`: the catalogue, edited from the interface | 6 |
 | `main.rs` | The terminal and the assembly, and nothing else | — |
 
-**108 tests, all passing.** Nine of them drive whole conversations — prose, a
+**207 tests, all passing** (counted 2026-12-19, one of them in `main.rs`). Nine of them drive whole conversations — prose, a
 command, a question, an answer, an end — with `artm_provider::ReplayProvider` on
 one side and a stub shell on the other: no pty, no network, no money.
 

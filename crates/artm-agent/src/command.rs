@@ -104,7 +104,7 @@ impl Command {
                 "pick a vendor from those artm can reach, or name one; add, set, remove"
             }
             Self::Key => "type a credential; `/key save` also writes it, 0600",
-            Self::Sandbox => "the sandbox in force, and what degraded it",
+            Self::Sandbox => "the sandbox in force, and whether it is off",
             Self::Worktree => "where this agent is working, and on what branch",
             Self::Tokens => "the tokens this conversation has used",
             Self::Transcript => "where the conversation is written down",

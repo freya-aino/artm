@@ -188,8 +188,21 @@ impl<S: ShellSide> ShellSide for Watched<S> {
         Box::pin(async move {
             let updates = self.updates.clone();
             if let artm_shell::TurnIntent::Command { command, .. } = &req.intent {
+                // Every command is inspected for actions that reach *outside*
+                // the run's perimeter (artm's own control plane, a nested
+                // namespace, the user's credentials, signalling the user's
+                // other processes). The sandbox is the real boundary; this
+                // makes the attempt visible and, when there is a person to ask,
+                // escalates it to an approval even in a mode that would not
+                // otherwise ask. An ordinary in-perimeter command yields
+                // nothing here and is untouched.
+                let tripwires = crate::tripwire::inspect(command);
+                if !tripwires.is_empty() {
+                    let _ = updates
+                        .send(Update::Entry(Entry::Note { text: crate::tripwire::describe(&tripwires) }));
+                }
                 if let Some(gate) = self.gate.as_mut()
-                    && gate.mode.get().asks()
+                    && (gate.mode.get().asks() || !tripwires.is_empty())
                 {
                     // A yes left over from a question nobody is asking any
                     // more must not answer this one.

@@ -62,6 +62,7 @@ pub mod report;
 pub mod screen;
 pub mod select;
 pub mod theme;
+pub mod tripwire;
 pub mod vendors;
 
 pub use chat::{Chat, Entry};

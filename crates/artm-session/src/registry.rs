@@ -8,7 +8,7 @@ use artm_core::{
     WorktreeId,
 };
 
-use crate::pane::Pane;
+use crate::pane::{Pane, PaneSet};
 use crate::session::{Session, Window};
 
 /// Everything the daemon knows about sessions.
@@ -18,6 +18,8 @@ pub struct Registry {
     /// Allocates window ids, which are not slot-mapped because windows live in a
     /// `Vec` ordered by tab position.
     next_window: SlotMap<WindowId, ()>,
+    /// The next pane slot to hand out. See [`Registry::new_pane_id`].
+    next_pane_slot: u32,
 }
 
 /// Everything that describes a session at the moment it is created.
@@ -91,8 +93,8 @@ impl Registry {
         };
 
         let window = self.next_window.insert(());
-        let mut panes = SlotMap::new();
-        let first = panes.insert_with(|id| build_pane(id, window));
+        let mut panes = PaneSet::new();
+        let first = panes.insert(build_pane(self.new_pane_id(), window));
         let _ = size;
 
         Ok(self.sessions.insert_with(|id| Session {
@@ -110,6 +112,69 @@ impl Registry {
             created_ms: now_ms,
             last_activity_ms: now_ms,
         }))
+    }
+
+    /// Allocate a window id for a session that is adding a tab.
+    ///
+    /// The allocator is the registry's rather than the session's because window
+    /// ids are unique across the daemon: a `WindowId` travels on the wire in
+    /// `SessionSnapshot::active_window` and on every `PaneSummary`, and an id
+    /// that meant tab 2 in one session and tab 1 in another is an id a client
+    /// cannot use to tell two tabs apart. Nothing is ever removed from it, so
+    /// ids increase with creation order and therefore with tab position — the
+    /// invariant [`Session::new_window`] depends on.
+    pub fn new_window_id(&mut self) -> WindowId {
+        self.next_window.insert(())
+    }
+
+    /// Mint a pane id.
+    ///
+    /// Generation 1 and an ever-climbing slot, which is the whole of the
+    /// guarantee: **a pane id is unique across this daemon and is never handed
+    /// out twice**, within a run and — with [`Self::restore_pane_slot`] —
+    /// across one. Closing a pane drops the mapping and returns nothing to the
+    /// allocator, so an id a client, a shim or a script is holding either names
+    /// the pane it always named or names nothing at all. It can never come to
+    /// name a different pane.
+    ///
+    /// The allocator is the registry's for the reason
+    /// [`Self::new_window_id`]'s is, one step further: panes used to be held in
+    /// a slot map *per session*, so slot 0 was the first pane of every session
+    /// and `pane:0` denoted as many panes as there were sessions. Nothing on
+    /// the wire changed to fix that — a `PaneId` is the same packed `u64` it
+    /// always was — only where the number comes from.
+    ///
+    /// # Panics
+    /// After `u32::MAX` panes in one daemon run. That is the same arithmetic
+    /// bound [`SlotMap::insert`](artm_core::SlotMap::insert) panics on and is
+    /// unreachable for the same reason; it panics rather than saturating
+    /// because a saturated counter would hand out one id for every pane after
+    /// it, which is precisely the bug this allocator exists to prevent.
+    pub fn new_pane_id(&mut self) -> PaneId {
+        let slot = self.next_pane_slot;
+        self.next_pane_slot =
+            slot.checked_add(1).expect("pane slot space exhausted after u32::MAX panes");
+        <PaneId as artm_core::Key>::from_parts(slot, 1)
+    }
+
+    /// The next pane slot this registry would hand out, for persistence.
+    #[must_use]
+    pub const fn next_pane_slot(&self) -> u32 {
+        self.next_pane_slot
+    }
+
+    /// Resume pane numbering where a previous daemon left off.
+    ///
+    /// Never backwards, like `artmd`'s `RunTable::restore_slot` — named rather
+    /// than linked, because this crate does not depend on `artmd` and a link it
+    /// cannot resolve fails the docs gate. A state file claiming less than this registry has already handed out is a stale
+    /// write, and honouring it would mint a `PaneId` that already denotes
+    /// something. Sessions themselves do not survive a restart — a pty is a
+    /// file descriptor — but a persisted *run* record names the pane it ran in,
+    /// so a restart that restarted the pane numbering would have that record
+    /// pointing at a pane created afterwards.
+    pub fn restore_pane_slot(&mut self, slot: u32) {
+        self.next_pane_slot = self.next_pane_slot.max(slot);
     }
 
     #[must_use]
@@ -151,6 +216,16 @@ impl Registry {
     }
 
     /// Locate a pane anywhere in the registry.
+    ///
+    /// Exactly one session can answer, because [`Self::new_pane_id`] mints
+    /// every pane id this daemon has from one counter: this is a search of an
+    /// unambiguous key space, and `None` means the pane is **gone**, not that
+    /// it was looked for in the wrong place.
+    ///
+    /// It is a lookup, not an authorization. `artmd` resolves a pane through
+    /// the session the asking client is attached to, and that attachment *is*
+    /// the access check; making ids globally unique deliberately did not make
+    /// every pane nameable by every client.
     #[must_use]
     pub fn find_pane(&self, pane: PaneId) -> Option<(SessionId, &Pane)> {
         self.sessions.iter().find_map(|(id, s)| s.pane(pane).map(|p| (id, p)))
@@ -205,7 +280,7 @@ impl Registry {
 mod tests {
     use super::*;
     use crate::pane::PaneKind;
-    use artm_core::Key;
+    use artm_core::{Key, Rect};
 
     fn shell(id: PaneId, window: WindowId) -> Pane {
         Pane::new(
@@ -316,6 +391,171 @@ mod tests {
         let pane = reg.get(a).unwrap().focus().unwrap();
         assert_eq!(reg.find_pane(pane).map(|(s, _)| s), Some(a));
         assert!(reg.find_pane(PaneId::from_parts(99, 1)).is_none());
+    }
+
+    /// Split the focused pane of `session`, the way the daemon does: mint from
+    /// the registry's allocator, then hand the id to the session.
+    fn split(reg: &mut Registry, session: SessionId) -> Option<PaneId> {
+        let id = reg.new_pane_id();
+        let s = reg.get_mut(session)?;
+        let target = s.focus()?;
+        s.split(id, target, crate::Axis::Cols, shell)
+    }
+
+    /// The ambiguity gap 4 named: two sessions, and the first pane of each.
+    ///
+    /// This is the whole fix in one assertion. Both of these used to be
+    /// `pane:0@1`.
+    #[test]
+    fn the_first_pane_of_two_sessions_is_two_different_ids() {
+        let mut reg = Registry::new();
+        let a = make(&mut reg, Some("a"));
+        let b = make(&mut reg, Some("b"));
+        let first = reg.get(a).unwrap().focus().unwrap();
+        let second = reg.get(b).unwrap().focus().unwrap();
+        assert_ne!(first, second, "a pane id must name one pane across the daemon");
+        assert_eq!(reg.find_pane(first).map(|(s, _)| s), Some(a));
+        assert_eq!(reg.find_pane(second).map(|(s, _)| s), Some(b));
+        assert!(reg.get(a).unwrap().pane(second).is_none(), "and not the other session's");
+        assert!(reg.get(b).unwrap().pane(first).is_none());
+    }
+
+    /// Closing the last pane of a session and creating another: the boundary
+    /// where a per-session allocator would reset.
+    #[test]
+    fn the_last_pane_of_a_session_does_not_hand_its_id_back() {
+        let mut reg = Registry::new();
+        let a = make(&mut reg, Some("a"));
+        let only = reg.get(a).unwrap().focus().unwrap();
+        // The session's last pane cannot be closed — that rule is the layout's
+        // — so the way its panes reach zero is the session going away.
+        assert!(reg.remove(a).is_some());
+        let b = make(&mut reg, Some("b"));
+        let next = reg.get(b).unwrap().focus().unwrap();
+        assert_ne!(next, only, "the id of a pane that is gone is not reissued");
+        assert!(reg.find_pane(only).is_none(), "and it still resolves to gone");
+    }
+
+    /// A stale id resolves to gone, not to the pane that took its place.
+    ///
+    /// This is the property an agent holding `pane:7` is relying on: the
+    /// request fails rather than landing somewhere else.
+    #[test]
+    fn a_closed_panes_id_never_names_the_next_pane() {
+        let mut reg = Registry::new();
+        let a = make(&mut reg, Some("a"));
+        let second = split(&mut reg, a).expect("a split");
+        let area = Rect::new(0, 0, 80, 24);
+        assert!(reg.get_mut(a).unwrap().close_pane(second, area));
+        assert!(reg.find_pane(second).is_none(), "closed means gone");
+        let third = split(&mut reg, a).expect("a second split");
+        assert_ne!(third, second, "the next pane is not the dead one by another name");
+        assert!(reg.find_pane(second).is_none(), "and the dead id is still dead");
+        assert_eq!(reg.find_pane(third).map(|(s, _)| s), Some(a));
+    }
+
+    /// Restoring never moves the counter backwards, because a `state.json`
+    /// claiming less than has been handed out is a stale write.
+    #[test]
+    fn restoring_the_pane_counter_never_reissues_an_id() {
+        let mut reg = Registry::new();
+        let a = reg.new_pane_id();
+        let b = reg.new_pane_id();
+        assert_eq!(reg.next_pane_slot(), 2);
+        reg.restore_pane_slot(1);
+        assert_eq!(reg.next_pane_slot(), 2, "a stale number is ignored");
+        reg.restore_pane_slot(900);
+        let c = reg.new_pane_id();
+        assert!([a, b].iter().all(|id| *id != c));
+        assert_eq!(Key::slot(c), 900, "numbering resumes where the file says");
+    }
+
+    /// The arithmetic invariant, over random pane and session sequences: **no
+    /// pane id is ever issued twice**, and no two live panes share one. A
+    /// failure here is an agent's keystroke landing in somebody else's pane,
+    /// which is why it is checked and not argued.
+    #[test]
+    fn random_pane_sequences_never_issue_an_id_twice() {
+        for seed in 0..40u32 {
+            let mut state = seed.wrapping_mul(2_654_435_761).wrapping_add(1);
+            let mut next = move || {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                state
+            };
+            let mut reg = Registry::new();
+            let mut names = 0u32;
+            let mut ever: Vec<PaneId> = Vec::new();
+            let area = Rect::new(0, 0, 80, 24);
+
+            for step in 0..60 {
+                let sessions: Vec<SessionId> = reg.iter().map(|(id, _)| id).collect();
+                // With no session there is only one thing to do, which is also
+                // how the first step always goes.
+                let op = if sessions.is_empty() { 0 } else { next() % 10 };
+                match op {
+                    0..=1 => {
+                        names += 1;
+                        let id = make(&mut reg, Some(&names.to_string()));
+                        ever.extend(reg.get(id).unwrap().panes.keys());
+                    }
+                    2..=5 => {
+                        let target = sessions[(next() as usize) % sessions.len()];
+                        if let Some(id) = split(&mut reg, target) {
+                            ever.push(id);
+                        }
+                    }
+                    6..=7 => {
+                        let target = sessions[(next() as usize) % sessions.len()];
+                        let window = reg.get(target).unwrap().window().map(|w| w.id);
+                        if let Some(w) = window {
+                            let id = reg.new_pane_id();
+                            ever.push(id);
+                            reg.get_mut(target).unwrap().new_window(w, "w".into(), id, shell);
+                        }
+                    }
+                    8 => {
+                        let target = sessions[(next() as usize) % sessions.len()];
+                        let victim = reg
+                            .get(target)
+                            .and_then(|s| s.panes.keys().nth((next() as usize) % s.panes.len()));
+                        if let Some(v) = victim {
+                            reg.get_mut(target).unwrap().close_pane(v, area);
+                        }
+                    }
+                    _ => {
+                        let target = sessions[(next() as usize) % sessions.len()];
+                        reg.remove(target);
+                    }
+                }
+
+                let where_ = format!("seed {seed} step {step}");
+                let mut sorted = ever.clone();
+                sorted.sort_unstable();
+                let before = sorted.len();
+                sorted.dedup();
+                assert_eq!(sorted.len(), before, "{where_}: an id was issued twice");
+
+                let mut live: Vec<PaneId> =
+                    reg.iter().flat_map(|(_, s)| s.panes.keys().collect::<Vec<_>>()).collect();
+                let live_count = live.len();
+                live.sort_unstable();
+                live.dedup();
+                assert_eq!(live.len(), live_count, "{where_}: two live panes share an id");
+                for id in live {
+                    assert!(ever.contains(&id), "{where_}: a live pane nothing minted");
+                    assert!(reg.find_pane(id).is_some(), "{where_}: a live pane not findable");
+                }
+                for id in &ever {
+                    if reg.find_pane(*id).is_none() {
+                        continue;
+                    }
+                    let holders = reg.iter().filter(|(_, s)| s.pane(*id).is_some()).count();
+                    assert_eq!(holders, 1, "{where_}: {id:?} is in more than one session");
+                }
+            }
+        }
     }
 
     #[test]

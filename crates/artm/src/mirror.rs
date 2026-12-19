@@ -34,6 +34,51 @@
 //! the panes [`Mirror::needing_snapshot`] names. Nothing is drawn from a grid
 //! known to be stale in the meantime, because a wrong screen that looks right
 //! is worse than a screen that is visibly waiting.
+//!
+//! ## Scrollback lives here as a window, not as a second history
+//!
+//! A client that has scrolled back holds a [`ScrollView`]: one window of rows
+//! the daemon served, in a grid of its own, drawn in place of the live one. It
+//! is deliberately **not** a local scrollback — the daemon keeps the fifty
+//! thousand lines and answers bounded requests, which is what stops an attach
+//! and now a page-up from costing the history. Three consequences the rest of
+//! this module is built around:
+//!
+//! - The live grid keeps taking deltas while a window is up, so leaving the
+//!   window costs no round trip for the live state and the pane is never
+//!   behind.
+//! - A delta stales the window rather than editing it. A window may straddle
+//!   the viewport boundary — a half-page scroll does — so some of its rows were
+//!   live when it was served. [`Mirror::needing_scroll_refresh`] is what the
+//!   loop reads to ask for it again.
+//! - A viewport snapshot never clears a window, because a viewport snapshot is
+//!   also what a *resync* carries. Going back to the bottom is a local decision
+//!   ([`Mirror::to_bottom`]) taken where the key is pressed.
+//!
+//! ## And it counts lines, so something can be anchored to one
+//!
+//! [`PaneMirror::scrolled_lines`] is this client's own count of the rows that
+//! have left the pane's live viewport, and `scrolled + r` is therefore the
+//! **absolute line** at pane row `r`. The pane's own coordinates cannot serve
+//! as an anchor — `region.top` and `region.bot` both shift down by one every
+//! time the shell prints a line, so a row index names different text from one
+//! frame to the next — and copy mode's cursor has to survive exactly that. See
+//! [`ScrollView::top_line`], which is where a window's rows are tied to the
+//! frame, and [`copy`](crate::copy), which is the one consumer.
+//!
+//! The count is taken from the local grid's own scrollback rather than from the
+//! wire, because there is nothing on the wire to take it from: the daemon keeps
+//! the same number per client (`artmd`'s `ScrollAnchor`) and never sends it. It
+//! works because the socket is a stream — a window snapshot is processed after
+//! every delta the daemon produced before serving it and before every delta it
+//! produced after, so the client's count at the moment a window is adopted is
+//! the same clock the daemon measured that window's region in. What it cannot
+//! see is a delta that was **dropped**: the rows that scrolled away during a
+//! resync gap were never counted here, so the frame slips by that many lines.
+//! A cursor then names a line it is not on until the next motion that re-pins
+//! it from a served window, which `g g`, `G` and a re-entry to copy mode all
+//! do. Counted rather than guessed, and the gap is named rather than papered
+//! over.
 
 use std::collections::BTreeMap;
 
@@ -70,6 +115,64 @@ impl Applied {
     }
 }
 
+/// A window of a pane's history, held here so it can be drawn.
+///
+/// The client keeps no scrollback — the daemon holds it and serves windows on
+/// request, which is what bounds the cost of an attach — so a scrolled view is
+/// exactly one snapshot's worth of rows and nothing more. It lives in a grid of
+/// its own rather than being written over the live one: the live grid has to go
+/// on accepting deltas while the user reads the past, and overwriting it would
+/// mean the next delta applied to history.
+#[derive(Debug)]
+pub struct ScrollView {
+    /// The window, laid out as the pane's own viewport so the compositor can
+    /// draw it exactly as it draws a live pane.
+    grid: Grid,
+    /// The region the daemon actually served, which is how far back this is
+    /// and how much there turned out to be.
+    region: Region,
+    /// Set when the live pane moved underneath this window, cleared when the
+    /// window is served again. A scrolled view that has gone stale is still
+    /// *drawn*: it was true when it was served and the rows above the live
+    /// viewport do not change. What a refresh fixes is the part of the window
+    /// that was still live when it was taken.
+    stale: bool,
+    /// The absolute line this window's first row is, fixed when it was served.
+    ///
+    /// **Stored rather than derived**, and that is the whole of the anchoring
+    /// problem: `region.top` slides down as the pane prints while this window's
+    /// *content* stays exactly where it was, so `scrolled + region.top`
+    /// recomputed a frame later would name a different line. Taken once, when
+    /// the rows arrive, from the count that was true at that moment.
+    top_line: i64,
+}
+
+impl ScrollView {
+    /// How far above the live bottom the top of this window sits.
+    #[must_use]
+    pub const fn offset(&self) -> i64 {
+        -self.region.top
+    }
+
+    #[must_use]
+    pub const fn region(&self) -> Region {
+        self.region
+    }
+
+    /// The absolute line of this window's first row. See [`PaneMirror::scrolled_lines`].
+    #[must_use]
+    pub const fn top_line(&self) -> i64 {
+        self.top_line
+    }
+
+    /// How many rows were actually served, which is not the pane's height when
+    /// the window was clamped at the oldest retained line.
+    #[must_use]
+    pub fn rows(&self) -> u16 {
+        u16::try_from(self.region.rows().max(0)).unwrap_or(u16::MAX)
+    }
+}
+
 /// One pane's local mirror of a grid the daemon owns.
 #[derive(Debug)]
 pub struct PaneMirror {
@@ -83,6 +186,17 @@ pub struct PaneMirror {
     /// drawing it would claim the pane is empty.
     primed: bool,
     bell: bool,
+    /// The window of history this client is looking at, if it has scrolled
+    /// back. `None` is the live viewport, which is what almost every pane is.
+    scroll: Option<ScrollView>,
+    /// Rows this client has watched leave the live viewport. The origin of the
+    /// absolute line frame; see the module doc.
+    scrolled: u64,
+    /// The local grid's archive total at the last count, so `scrolled` is the
+    /// sum of increments and therefore monotone — a `restore` leaves the
+    /// scrollback alone but a resize need not, and a counter read absolutely
+    /// would walk backwards the one time it mattered.
+    archived_mark: u64,
 }
 
 impl PaneMirror {
@@ -104,12 +218,150 @@ impl PaneMirror {
             dropped: 0,
             primed: false,
             bell: false,
+            scroll: None,
+            scrolled: 0,
+            archived_mark: 0,
         }
     }
 
+    /// Rows that have left this pane's live viewport since it was first
+    /// mirrored.
+    ///
+    /// The origin of the **absolute line frame**: pane row `r` is absolute line
+    /// `scrolled_lines() + r`, so line `n` is the same text however much the
+    /// pane has printed since. [`copy`](crate::copy) is the consumer and the
+    /// module doc argues for the whole arrangement, including what a dropped
+    /// delta costs it.
+    #[must_use]
+    pub const fn scrolled_lines(&self) -> i64 {
+        self.scrolled as i64
+    }
+
+    /// The absolute line of the first row of whatever is being **drawn**.
+    ///
+    /// The window's own anchor when one is up, and the live viewport's top
+    /// otherwise, so a caller holding a `visible_grid()` can tie its row zero
+    /// to a line without knowing which of the two it got.
+    #[must_use]
+    pub const fn visible_top_line(&self) -> i64 {
+        match &self.scroll {
+            Some(v) => v.top_line,
+            None => self.scrolled as i64,
+        }
+    }
+
+    /// How many rows of `visible_grid()` hold content somebody sent.
+    #[must_use]
+    pub fn visible_rows(&self) -> u16 {
+        match &self.scroll {
+            Some(v) => v.rows(),
+            None => self.grid.size().rows,
+        }
+    }
+
+    /// Fold however many rows the local grid has archived since the last look
+    /// into the absolute frame's origin.
+    ///
+    /// Increments rather than an absolute read, because `scrolled` has to be
+    /// monotone for an anchor to mean anything and the grid's own counters are
+    /// only monotone as long as nothing resizes.
+    fn count_archived(&mut self) {
+        let now = u64::try_from(self.grid.scrollback().len())
+            .unwrap_or(u64::MAX)
+            .saturating_add(self.grid.scrollback().dropped());
+        self.scrolled = self.scrolled.saturating_add(now.saturating_sub(self.archived_mark));
+        self.archived_mark = now;
+    }
+
+    /// The live grid, whatever the user is currently looking at.
     #[must_use]
     pub const fn grid(&self) -> &Grid {
         &self.grid
+    }
+
+    /// The grid that should be **drawn**: the scrolled window if there is one,
+    /// the live grid otherwise.
+    ///
+    /// Two accessors rather than one because the two have different jobs: a
+    /// delta is applied to the live grid even while a window is up, and the
+    /// window is what the compositor reads. Collapsing them would mean either
+    /// drawing the present over the past or applying the pane's next frame to
+    /// a page of history.
+    #[must_use]
+    pub const fn visible_grid(&self) -> &Grid {
+        match &self.scroll {
+            Some(v) => &v.grid,
+            None => &self.grid,
+        }
+    }
+
+    /// The window of history being drawn, if this pane is scrolled back.
+    #[must_use]
+    pub const fn scroll_view(&self) -> Option<&ScrollView> {
+        self.scroll.as_ref()
+    }
+
+    #[must_use]
+    pub const fn is_scrolled(&self) -> bool {
+        self.scroll.is_some()
+    }
+
+    /// Whether the window needs re-asking because the pane moved under it.
+    #[must_use]
+    pub const fn scroll_is_stale(&self) -> bool {
+        match &self.scroll {
+            Some(v) => v.stale,
+            None => false,
+        }
+    }
+
+    /// Forget the window and go back to drawing the live grid.
+    ///
+    /// Done locally, where the decision is made, rather than inferred from the
+    /// reply: a viewport snapshot is also what a *resync* carries, and a client
+    /// that treated every viewport snapshot as "you are back at the bottom"
+    /// would lose the user's place every time a delta was dropped.
+    pub fn to_bottom(&mut self) {
+        self.scroll = None;
+    }
+
+    /// Adopt a window of history the daemon served.
+    ///
+    /// The window is drawn in the pane's own geometry, so the snapshot's rows
+    /// are laid down from row zero: a scrolled view is a viewport-sized slice
+    /// of the transcript, not a strip floating in a blank pane. The region is
+    /// kept as served — never as asked for — because it is the only honest
+    /// answer to "how far back am I, and was there that much?".
+    pub fn apply_window(&mut self, snap: &Snapshot) -> Result<()> {
+        let mut local = snap.clone();
+        local.region = Region {
+            top: 0,
+            bot: i64::try_from(snap.rows.len()).unwrap_or(0),
+            left: snap.region.left,
+            right: snap.region.right,
+        };
+        // Taken from the count as it stands *now*, which is the count that was
+        // true when the daemon measured this window's region: the socket is a
+        // stream, so every delta produced before it has already been applied
+        // and none produced after it has. See the module doc.
+        let top_line = self.scrolled as i64 + snap.region.top;
+        let view = match self.scroll.take() {
+            Some(mut v) => {
+                v.grid.restore(&local)?;
+                v.region = snap.region;
+                v.stale = false;
+                v.top_line = top_line;
+                v
+            }
+            None => {
+                let mut grid = Grid::new(snap.size, Limits::tiny());
+                grid.restore(&local)?;
+                ScrollView { grid, region: snap.region, stale: false, top_line }
+            }
+        };
+        self.scroll = Some(view);
+        self.dropped = snap.dropped;
+        Ok(())
     }
 
     #[must_use]
@@ -151,6 +403,7 @@ impl PaneMirror {
         self.stale = false;
         self.primed = true;
         self.dropped = snap.dropped;
+        self.count_archived();
         Ok(())
     }
 
@@ -173,6 +426,17 @@ impl PaneMirror {
         let rang = delta.ops.iter().any(|op| matches!(op, GridOp::Bell));
         self.grid.apply(delta)?;
         self.bell |= rang;
+        // Whatever this delta scrolled away is what the absolute frame's origin
+        // moves by, so an anchored cursor stays on its text.
+        self.count_archived();
+        // The live grid moved, so a window taken against the old live rows is
+        // no longer the whole truth: a window that straddles the viewport
+        // boundary holds rows that were live when it was served and are
+        // history now. Marked rather than refreshed here, because a refresh is
+        // a request and this type sends nothing.
+        if let Some(v) = &mut self.scroll {
+            v.stale = true;
+        }
         Ok(Applied::Ok)
     }
 
@@ -186,6 +450,15 @@ impl PaneMirror {
     pub fn resize_local(&mut self, size: Size) -> Result<()> {
         self.grid.resize(size, artm_grid::Reflow::Truncate)?;
         self.stale = true;
+        self.count_archived();
+        // A window is the pane's height, so a resize changes how many rows it
+        // should have. Staled rather than dropped: the refresh asks for the
+        // view where it already is and gets it back at the new height, which
+        // keeps the user's place across a resize instead of snapping them to
+        // the bottom for moving a terminal's edge.
+        if let Some(v) = &mut self.scroll {
+            v.stale = true;
+        }
         Ok(())
     }
 
@@ -276,6 +549,40 @@ impl Mirror {
         self.panes.entry(pane).or_insert_with(|| PaneMirror::new(snap.size)).apply_snapshot(snap)
     }
 
+    /// Apply a snapshot, routing it by what its region says it is.
+    ///
+    /// **The sign of `region.top` is the discriminator**, and that is the whole
+    /// reason scrollback needed no new message: a region above the viewport is
+    /// a window of history for this pane's scrolled view, and a region at or
+    /// above row zero is authoritative live state for its live grid. One
+    /// message, two meanings, told apart by a field that has been signed since
+    /// the first commit.
+    pub fn apply_any_snapshot(&mut self, pane: PaneId, snap: &Snapshot) -> Result<()> {
+        let m = self.panes.entry(pane).or_insert_with(|| PaneMirror::new(snap.size));
+        if snap.region.top < 0 { m.apply_window(snap) } else { m.apply_snapshot(snap) }
+    }
+
+    /// Stop drawing a pane's history and go back to the live viewport.
+    ///
+    /// Called where the *decision* is made rather than when the answer arrives,
+    /// because the answer — a viewport snapshot — is indistinguishable from a
+    /// resync. See [`PaneMirror::to_bottom`].
+    pub fn to_bottom(&mut self, pane: PaneId) {
+        if let Some(m) = self.panes.get_mut(&pane) {
+            m.to_bottom();
+        }
+    }
+
+    /// The panes whose scrolled view the live pane has moved underneath.
+    ///
+    /// What to *send* for them is the caller's: a pane that has gone to the
+    /// alternate screen ends its scroll rather than refreshing it, and that
+    /// decision needs the loop's socket. See `Attachment::refresh_scrolled`.
+    #[must_use]
+    pub fn needing_scroll_refresh(&self) -> Vec<PaneId> {
+        self.panes.iter().filter(|(_, m)| m.scroll_is_stale()).map(|(id, _)| *id).collect()
+    }
+
     /// Apply a whole `FrameDelta` batch.
     ///
     /// Returns one verdict per pane in the batch, in the order they arrived, so
@@ -323,7 +630,7 @@ impl Mirror {
                 Ok(Some(Vec::new()))
             }
             M::Snapshot { pane, grid } => {
-                self.apply_snapshot(*pane, grid)?;
+                self.apply_any_snapshot(*pane, grid)?;
                 Ok(Some(vec![(*pane, Applied::Ok)]))
             }
             M::FrameDelta { epoch, panes, focus } => {
@@ -464,11 +771,27 @@ mod tests {
             let delta = daemon.take_delta();
             assert_eq!(mirror.apply_delta(&delta).unwrap(), Applied::Ok, "delta {i}");
         }
-        assert_eq!(
+        // Everything a delta carries, and deliberately not `dropped`.
+        //
+        // `dropped` counts rows this grid has evicted from its *own*
+        // scrollback, and the two sides are built to disagree about it: the
+        // daemon's grid retains a configured budget of history, this mirror's
+        // is `Limits::tiny()` because scrollback does not live on the client.
+        // Charging scrollback for its grapheme arena made that comment true
+        // for the first time — before it, a mirror silently held up to one
+        // chunk of rows nothing wanted — so a mirror now evicts where a
+        // producer does not, and the counter diverges by design. The client's
+        // own gap marker comes from `PaneMirror::dropped`, which is set from
+        // the daemon's snapshot rather than from this grid.
+        let (here, there) = (
             mirror.grid().snapshot(Region::viewport(SCREEN)),
             daemon.snapshot(Region::viewport(SCREEN)),
-            "twenty chained deltas drifted"
         );
+        assert_eq!(here.rows, there.rows, "twenty chained deltas drifted");
+        assert_eq!(here.cursor, there.cursor, "the cursor drifted");
+        assert_eq!(here.modes, there.modes, "the modes drifted");
+        assert_eq!(here.size, there.size, "the size drifted");
+        assert_eq!(here.seq, there.seq, "the sequence drifted");
         assert!(!mirror.is_stale());
     }
 
@@ -801,6 +1124,216 @@ mod tests {
         m.attached(&session(&[(pane(1), SCREEN)], pane(1)), 1);
         m.handle(&DaemonMsg::PaneBell { pane: pane(1) }).unwrap();
         assert!(m.get_mut(pane(1)).unwrap().take_bell());
+    }
+
+    // ---- windows of history ----
+
+    /// A mirror with one pane and a producer that has printed `lines` lines,
+    /// so there is history on the daemon's side to ask for.
+    fn with_history(lines: usize) -> (Mirror, Grid) {
+        let mut m = Mirror::new();
+        m.attached(&session(&[(pane(1), SCREEN)], pane(1)), 1);
+        let mut daemon = producer(SCREEN);
+        for i in 0..lines {
+            daemon.feed(format!("line {i}\r\n").as_bytes());
+        }
+        m.apply_snapshot(pane(1), &daemon.snapshot(Region::viewport(SCREEN))).unwrap();
+        (m, daemon)
+    }
+
+    /// Apply the damage a fixture's own setup produced, so what a test measures
+    /// afterwards is what the test did.
+    ///
+    /// `with_history` feeds the producer before the client's first snapshot and
+    /// never takes a delta, so the first delta out of it carries sixty lines of
+    /// accumulated scrolling. Leaving it in the measurement would have the
+    /// absolute frame jump by a screenful on the first assertion.
+    fn drain(m: &mut Mirror, daemon: &mut Grid) {
+        m.apply_frame(1, &[(pane(1), daemon.take_delta())], pane(1)).unwrap();
+    }
+
+    fn window(daemon: &Grid, back: i64) -> Snapshot {
+        let rows = i64::from(SCREEN.rows);
+        daemon.snapshot_window(
+            Region { top: -back, bot: rows - back, left: 0, right: SCREEN.cols },
+            SCREEN.rows,
+        )
+    }
+
+    /// The client half of gap 3: a window of history is held and drawn in
+    /// place of the live pane, while the live pane goes on being correct
+    /// underneath it.
+    #[test]
+    fn a_window_of_history_is_drawn_instead_of_the_live_pane() {
+        let (mut m, daemon) = with_history(60);
+        m.handle(&DaemonMsg::Snapshot { pane: pane(1), grid: Box::new(window(&daemon, 8)) })
+            .unwrap();
+
+        let p = m.get(pane(1)).unwrap();
+        assert!(p.is_scrolled());
+        assert_eq!(p.scroll_view().unwrap().offset(), 8, "eight rows above the live bottom");
+        assert_eq!(
+            text_of(p.visible_grid(), 0),
+            daemon.line_text(-8).unwrap_or_default().trim_end(),
+            "the drawn grid's first row is the line the window starts at"
+        );
+        assert_eq!(
+            text_of(p.grid(), 0),
+            daemon.line_text(0).unwrap_or_default().trim_end(),
+            "and the live grid is untouched, so leaving the window costs no round trip"
+        );
+    }
+
+    /// A resync is a fact about the live rows. If a viewport snapshot cleared
+    /// the window, a dropped delta would silently throw the user back to the
+    /// bottom in the middle of reading something.
+    #[test]
+    fn a_viewport_snapshot_does_not_put_a_scrolled_client_back_at_the_bottom() {
+        let (mut m, mut daemon) = with_history(60);
+        m.handle(&DaemonMsg::Snapshot { pane: pane(1), grid: Box::new(window(&daemon, 8)) })
+            .unwrap();
+        daemon.feed(b"\r\nmore output");
+        m.handle(&DaemonMsg::Snapshot {
+            pane: pane(1),
+            grid: Box::new(daemon.snapshot(Region::viewport(SCREEN))),
+        })
+        .unwrap();
+        assert!(m.get(pane(1)).unwrap().is_scrolled(), "the user's place survives a resync");
+        assert!(!m.get(pane(1)).unwrap().is_stale(), "and the live grid was still refreshed");
+    }
+
+    /// A pane printing under a window stales it, and the refresh asks for
+    /// "where I already am" rather than naming a row the client would have to
+    /// compute — the daemon holds the position, so only it can be right.
+    #[test]
+    fn a_delta_under_a_window_stales_it_and_the_refresh_asks_for_the_same_place() {
+        let (mut m, mut daemon) = with_history(60);
+        m.handle(&DaemonMsg::Snapshot { pane: pane(1), grid: Box::new(window(&daemon, 8)) })
+            .unwrap();
+        assert!(m.needing_scroll_refresh().is_empty(), "a fresh window needs nothing");
+
+        daemon.feed(b"\r\nand more");
+        let verdicts = m.apply_frame(1, &[(pane(1), daemon.take_delta())], pane(1)).unwrap();
+        assert_eq!(verdicts, vec![(pane(1), Applied::Ok)], "the delta must land, not diverge");
+
+        assert!(m.get(pane(1)).unwrap().scroll_is_stale());
+        assert!(m.get(pane(1)).unwrap().is_scrolled(), "stale is not gone: it is still drawn");
+        assert_eq!(m.needing_scroll_refresh(), vec![pane(1)]);
+
+        m.handle(&DaemonMsg::Snapshot { pane: pane(1), grid: Box::new(window(&daemon, 8)) })
+            .unwrap();
+        assert!(m.needing_scroll_refresh().is_empty(), "and the answer settles it");
+    }
+
+    #[test]
+    fn going_back_to_the_bottom_is_a_local_decision_and_takes_effect_at_once() {
+        let (mut m, daemon) = with_history(60);
+        m.handle(&DaemonMsg::Snapshot { pane: pane(1), grid: Box::new(window(&daemon, 8)) })
+            .unwrap();
+        m.to_bottom(pane(1));
+        assert!(!m.get(pane(1)).unwrap().is_scrolled());
+        assert!(m.needing_scroll_refresh().is_empty());
+    }
+
+    // ---- the absolute line frame ----
+
+    /// The frame copy mode's cursor is anchored in. If this regresses, a cursor
+    /// parked on a line of output moves onto a different line every time the
+    /// shell prints, without anybody having pressed a key.
+    #[test]
+    fn a_window_keeps_the_absolute_line_it_was_served_at_while_the_pane_prints() {
+        let (mut m, mut daemon) = with_history(60);
+        drain(&mut m, &mut daemon);
+        m.handle(&DaemonMsg::Snapshot { pane: pane(1), grid: Box::new(window(&daemon, 8)) })
+            .unwrap();
+        let before = m.get(pane(1)).unwrap().scroll_view().unwrap().top_line();
+        let origin = m.get(pane(1)).unwrap().scrolled_lines();
+
+        // Three more lines print. The window's rows did not change; its pane
+        // coordinates did, by exactly three.
+        daemon.feed(b"a\r\nb\r\nc\r\n");
+        m.apply_frame(1, &[(pane(1), daemon.take_delta())], pane(1)).unwrap();
+
+        let p = m.get(pane(1)).unwrap();
+        assert_eq!(
+            p.scroll_view().unwrap().top_line(),
+            before,
+            "the window's content did not move, so its anchor must not have"
+        );
+        assert_eq!(
+            p.scrolled_lines(),
+            origin + 3,
+            "three lines left the viewport, so the frame's origin moved by three"
+        );
+        // Which is the whole point: the same absolute line is still that row.
+        assert_eq!(p.visible_top_line(), before);
+    }
+
+    /// The other half: a refresh re-serves the same content at new pane
+    /// coordinates, and the anchor has to come out the same.
+    #[test]
+    fn a_cursor_survives_a_refresh_of_the_window_underneath_it() {
+        let (mut m, mut daemon) = with_history(60);
+        drain(&mut m, &mut daemon);
+        m.handle(&DaemonMsg::Snapshot { pane: pane(1), grid: Box::new(window(&daemon, 8)) })
+            .unwrap();
+        let p = m.get(pane(1)).unwrap();
+        let anchored = p.scroll_view().unwrap().top_line() + 2;
+        let text = p.visible_grid().line_text(2).unwrap_or_default();
+
+        // The pane prints two lines and the window is asked for again at the
+        // place it already was, which is two rows further back in pane
+        // coordinates.
+        daemon.feed(b"x\r\ny\r\n");
+        m.apply_frame(1, &[(pane(1), daemon.take_delta())], pane(1)).unwrap();
+        m.handle(&DaemonMsg::Snapshot { pane: pane(1), grid: Box::new(window(&daemon, 10)) })
+            .unwrap();
+
+        let p = m.get(pane(1)).unwrap();
+        let view = p.scroll_view().unwrap();
+        assert_eq!(view.top_line(), p.visible_top_line());
+        let row = anchored - view.top_line();
+        assert_eq!(
+            p.visible_grid().line_text(row).unwrap_or_default(),
+            text,
+            "the line the cursor was anchored to must still hold the same text"
+        );
+    }
+
+    /// A pane that has printed a window's worth has carried the old rows out of
+    /// the window, and a cursor anchored to one of them is off the screen
+    /// rather than quietly somewhere else.
+    #[test]
+    fn a_cursor_below_the_window_has_fallen_off_the_history() {
+        let (mut m, daemon) = with_history(60);
+        m.handle(&DaemonMsg::Snapshot { pane: pane(1), grid: Box::new(window(&daemon, 8)) })
+            .unwrap();
+        let anchored = m.get(pane(1)).unwrap().scroll_view().unwrap().top_line();
+
+        // The view goes to the newest window there is; the anchored line is
+        // older than its first row.
+        m.handle(&DaemonMsg::Snapshot { pane: pane(1), grid: Box::new(window(&daemon, 1)) })
+            .unwrap();
+        let view = m.get(pane(1)).unwrap().scroll_view().unwrap();
+        assert!(
+            anchored < view.top_line(),
+            "the anchor is above the window now: {anchored} < {}",
+            view.top_line()
+        );
+    }
+
+    #[test]
+    fn a_live_pane_reports_the_frame_the_viewport_sits_in() {
+        let (mut m, mut daemon) = with_history(0);
+        assert_eq!(m.get(pane(1)).unwrap().visible_top_line(), 0, "nothing has scrolled yet");
+        for i in 0..12 {
+            daemon.feed(format!("row {i}\r\n").as_bytes());
+        }
+        m.apply_frame(1, &[(pane(1), daemon.take_delta())], pane(1)).unwrap();
+        let p = m.get(pane(1)).unwrap();
+        assert!(p.scrolled_lines() > 0, "a screenful of output scrolled rows away");
+        assert_eq!(p.visible_top_line(), p.scrolled_lines());
+        assert_eq!(p.visible_rows(), SCREEN.rows);
     }
 
     #[test]

@@ -12,9 +12,10 @@
 //!
 //! Two things are deliberately not here, because they cannot be:
 //!
-//! - **A run.** A real run forks bash inside bubblewrap and calls Anthropic.
-//!   The daemon is started with runs refused, so `artm run` is tested as "the
-//!   request is understood and the refusal is honest" and no further.
+//! - **A real agent.** An agent is a process that makes a worktree, forks a
+//!   sandbox and calls Anthropic. What this file drives instead is the part
+//!   that is artm's: a harness *reporting* its state over the socket, which is
+//!   the whole of the daemon's side of the relationship.
 //! - **A terminal.** `artm attach` claims the tty, which a test must never do;
 //!   this drives the protocol the attach loop speaks rather than the loop.
 
@@ -55,18 +56,25 @@ impl Harness {
             .expect("the defaults must load");
             let lock = artmd::SingleInstance::acquire(&runtime_for_thread, "e2e")
                 .expect("the lock is free");
-            // Runs refused: see the module doc.
-            let launcher = Box::new(artmd::runs::RefusingLauncher);
+            // No provider is reachable from a test: see the module doc.
             let daemon = artmd::Daemon::new(
                 loaded,
                 Box::new(artm_pty::LinuxPtySupervisor::new()),
-                launcher,
+                Box::new(artmd::RefusingProber),
                 artmd::serve::now_ms(),
             );
-            let (_tx, rx) = tokio::sync::mpsc::unbounded_channel();
-            // Nothing in this harness defers a reply — the launcher refuses
-            // runs — but the channel is what the daemon reads, so it exists.
+            // Nothing in this harness defers a reply — the prober refuses
+            // before it reaches a network — but the channel is what the daemon
+            // reads, so it exists.
             let (_deferred_tx, deferred_rx) = tokio::sync::mpsc::unbounded_channel();
+            // Nor does it remove a worktree: the daemon keeps its default
+            // `RefusingRemover`, so this channel exists only because `serve`
+            // reads it.
+            let (_removed_tx, removed_rx) = tokio::sync::mpsc::unbounded_channel();
+            // Nor does it sample one: the default `NoSampler` stays, so every
+            // worktree's changes are unknown and this channel exists only
+            // because `serve` reads it.
+            let (_sample_tx, sample_rx) = tokio::sync::mpsc::unbounded_channel();
             let cfg = artmd::serve::ServeConfig {
                 runtime_dir: runtime_for_thread.clone(),
                 state_dir: state_for_thread,
@@ -77,7 +85,9 @@ impl Harness {
             };
             // The socket exists from here on: `serve` binds before it awaits.
             drop(ready_tx);
-            if let Err(e) = artmd::serve::block_on_serve(daemon, lock, cfg, rx, deferred_rx) {
+            if let Err(e) =
+                artmd::serve::block_on_serve(daemon, lock, cfg, deferred_rx, removed_rx, sample_rx)
+            {
                 // Not `eprintln!`: the lints forbid it, and a test that fails
                 // because its daemon stopped fails on its own assertion
                 // anyway. This is for the person reading the log.
@@ -291,6 +301,147 @@ fn a_session_created_over_the_socket_appears_in_the_listing_with_a_live_pane() {
     }
 }
 
+/// The whole of this change, over a real socket: a process in a pane says what
+/// it is doing, a second client learns of it from the event stream, and the
+/// agent is in the inventory under the session it belongs to.
+///
+/// Two connections on purpose. A harness reports from inside its own pane and
+/// is attached to nothing; the multiplexer is attached and subscribed. They are
+/// different clients with different jobs, and the only thing joining them is
+/// the daemon.
+#[test]
+fn a_harness_reports_its_state_and_an_attached_client_hears_about_it() {
+    let h = Harness::start();
+    let mut watcher = h.client();
+
+    let created = watcher
+        .exchange(&ClientMsg::CreateSession {
+            name: Some("work".into()),
+            cwd: Some("/tmp".into()),
+            size: Size::new(80, 24),
+            branch: None,
+            from_ref: None,
+        })
+        .expect("create");
+    let (session, pane) = match created {
+        DaemonMsg::Attached { session, .. } => (session.summary.id, session.panes[0].id),
+        other => panic!("{other:?}"),
+    };
+    watcher
+        .request(&ClientMsg::Subscribe(artm_proto::Subscription {
+            topics: artm_proto::TopicSet::monitoring(),
+            since_seq: None,
+            filter: artm_proto::EventFilter::default(),
+            coalesce_ms: 0,
+        }))
+        .expect("subscribe");
+
+    // The reporter: a second connection, as `artm agent waiting` is.
+    let mut harness = h.client();
+    let token = artm_proto::agent_token(session, pane);
+    let answer = harness
+        .exchange(&ClientMsg::ReportAgentState {
+            token,
+            report: artm_proto::AgentReport {
+                state: artm_core::TaskState::AwaitingInput,
+                confidence: artm_core::Confidence::Certain,
+                note: Some("may I apply the patch?".into()),
+                label: Some("review".into()),
+            },
+        })
+        .expect("the report must be answered");
+    let run = match answer {
+        DaemonMsg::AgentList(agents) => {
+            assert_eq!(agents.len(), 1, "{agents:?}");
+            assert_eq!(agents[0].session, session, "the agent knows its project");
+            assert_eq!(agents[0].state, artm_core::TaskState::AwaitingInput);
+            assert_eq!(
+                agents[0].harness, None,
+                "a pane artm did not spawn as a harness has no name to print"
+            );
+            agents[0].run
+        }
+        other => panic!("a report must come back as the agent it recorded: {other:?}"),
+    };
+
+    // And the watcher hears it, which is the point: a backgrounded agent that
+    // needs a person has to reach whoever is looking at the multiplexer.
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let mut heard = None;
+    while std::time::Instant::now() < deadline && heard.is_none() {
+        for msg in watcher.pump().expect("pump") {
+            if let DaemonMsg::Events(evs) = msg {
+                for ev in evs {
+                    if let artm_proto::Payload::Run(artm_proto::RunEvent::StateChanged {
+                        run: r,
+                        to,
+                        reason,
+                        urgency,
+                        ..
+                    }) = ev.payload
+                    {
+                        heard = Some((r, to, reason, urgency));
+                    }
+                }
+            }
+        }
+    }
+    let (r, to, reason, urgency) = heard.expect("the transition must reach a subscriber");
+    assert_eq!(r, run);
+    assert_eq!(to, artm_core::TaskState::AwaitingInput);
+    assert!(
+        matches!(&reason, artm_proto::Reason::HarnessReported { detail: Some(d) } if d.contains("patch")),
+        "the reason must say it was reported, and carry the note: {reason:?}"
+    );
+    assert_eq!(urgency, artm_core::Urgency::High, "an agent waiting on a person is urgent");
+
+    // The inventory spans sessions and is what a tree of projects is drawn
+    // from, so the attached client can ask for it too.
+    match watcher.exchange(&ClientMsg::ListAgents).expect("list the agents") {
+        DaemonMsg::AgentList(agents) => {
+            assert_eq!(agents.len(), 1, "{agents:?}");
+            assert_eq!(agents[0].label.as_deref(), Some("review"));
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+/// The folder a session's shell is in, which is what the client labels a space
+/// by: a session may be named anything, and the directory is the name a person
+/// recognises the project by.
+#[test]
+fn the_daemon_reports_the_folder_each_sessions_shell_is_in() {
+    let h = Harness::start();
+    let mut client = h.client();
+    match client.exchange(&ClientMsg::ListSessionPaths).expect("list the paths") {
+        DaemonMsg::SessionPaths(paths) => assert!(paths.is_empty(), "{paths:?}"),
+        other => panic!("{other:?}"),
+    }
+
+    let created = client
+        .exchange(&ClientMsg::CreateSession {
+            name: Some("topic-branch".into()),
+            cwd: Some("/tmp".into()),
+            size: Size::new(100, 30),
+            branch: None,
+            from_ref: None,
+        })
+        .expect("create");
+    let session = match created {
+        DaemonMsg::Attached { session, .. } => session.summary.id,
+        other => panic!("{other:?}"),
+    };
+
+    match client.exchange(&ClientMsg::ListSessionPaths).expect("list the paths") {
+        DaemonMsg::SessionPaths(paths) => {
+            assert_eq!(paths.len(), 1, "{paths:?}");
+            assert_eq!(paths[0].session, session);
+            assert_eq!(paths[0].cwd, "/tmp");
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
 /// The path the whole protocol exists for: a shell writes to a pty inside the
 /// daemon, and the bytes arrive at a client as a delta it can apply.
 #[test]
@@ -339,6 +490,108 @@ fn what_the_shell_prints_reaches_the_client_as_a_delta_it_can_apply() {
         saw_marker,
         "what the shell printed never reached the client's mirror; it holds:\n{}",
         mirror_lines(&mirror, snapshot_pane).join("\n")
+    );
+}
+
+/// Two clients on one session, one of which does not read its socket until the
+/// end, over the real transport.
+///
+/// The fast client must see nothing of its neighbour's trouble, and the slow
+/// one must be able to apply every frame it eventually reads, in order, without
+/// a single refusal. That is the whole claim of commit-on-send made against a
+/// real socket: a client that falls behind is coalesced, so what it finally
+/// reads is a chain of deltas each of which bases on the one before it, rather
+/// than a hole and a full grid.
+///
+/// If this regresses, the symptom in the field is a second attached terminal
+/// that freezes and resyncs while the first one is fine.
+#[test]
+fn a_client_that_reads_nothing_costs_the_other_client_nothing_and_still_applies_in_order() {
+    let h = Harness::start();
+    let mut fast = h.client();
+    let session = match fast
+        .exchange(&ClientMsg::CreateSession {
+            name: Some("shared".into()),
+            cwd: Some("/tmp".into()),
+            size: Size::new(100, 30),
+            branch: None,
+            from_ref: None,
+        })
+        .expect("create")
+    {
+        DaemonMsg::Attached { session, .. } => session.summary.id,
+        other => panic!("{other:?}"),
+    };
+
+    let mut mirrors = Vec::new();
+    let mut slow = h.client();
+    for client in [&mut fast, &mut slow] {
+        let attached = client.attach(Some(session), caps(), false).expect("attach");
+        let mut mirror = artm::Mirror::new();
+        match attached {
+            DaemonMsg::Attached { session, epoch } => {
+                mirror.attached(&session, epoch);
+                mirrors.push((mirror, session.focus, epoch));
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+    let (mut slow_mirror, slow_pane, slow_epoch) = mirrors.pop().expect("the slow client's mirror");
+    let (mut fast_mirror, fast_pane, fast_epoch) = mirrors.pop().expect("the fast client's mirror");
+
+    // The fast client drives the shell and keeps up. The slow one has not
+    // pumped a single byte off its socket since it attached.
+    let marker = "artm-two-clients";
+    let saw = type_and_wait(
+        &mut fast,
+        &mut fast_mirror,
+        fast_pane,
+        fast_epoch,
+        &format!("echo {marker}\n"),
+        marker,
+    );
+    assert!(
+        saw,
+        "the fast client saw nothing of its own shell; it holds:\n{}",
+        mirror_lines(&fast_mirror, fast_pane).join("\n")
+    );
+
+    // Now the slow client reads its backlog. Every delta in it must apply:
+    // each one is a delta from the frame before it, which is the property a
+    // drop-and-resync daemon could not offer.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut primed = false;
+    while Instant::now() < deadline {
+        for msg in slow.pump().expect("pump") {
+            match msg {
+                DaemonMsg::Snapshot { pane, grid } => {
+                    slow_mirror.apply_snapshot(pane, &grid).expect("a snapshot applies");
+                    primed = true;
+                }
+                DaemonMsg::FrameDelta { epoch, panes, focus } => {
+                    assert_eq!(epoch, slow_epoch);
+                    for (pane, verdict) in
+                        slow_mirror.apply_frame(epoch, &panes, focus).expect("apply")
+                    {
+                        assert_eq!(
+                            verdict,
+                            artm::Applied::Ok,
+                            "pane {pane} refused a delta: a client that fell behind was sent one \
+                             against a screen it never had"
+                        );
+                    }
+                }
+                _ => {}
+            }
+        }
+        if primed && mirror_lines(&slow_mirror, slow_pane).iter().any(|l| l.contains(marker)) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    panic!(
+        "the slow client never caught up; it holds:\n{}",
+        mirror_lines(&slow_mirror, slow_pane).join("\n")
     );
 }
 
@@ -433,8 +686,9 @@ fn an_event_subscription_delivers_what_happens_next() {
     assert!(created, "a subscriber was told nothing about a session being created");
 }
 
-/// Runs are refused by this daemon, and the point of the test is that the
-/// refusal is a *protocol* answer: understood, attributed, and readable.
+/// No daemon starts a turn loop any more, and the point of the test is that
+/// the refusal is a *protocol* answer: understood, attributed, and pointing at
+/// the verb that does work.
 #[test]
 fn a_run_this_daemon_cannot_start_is_refused_with_a_sentence() {
     let h = Harness::start();
@@ -459,18 +713,14 @@ fn a_run_this_daemon_cannot_start_is_refused_with_a_sentence() {
             prompt: "fix the failing test".into(),
             label: Some("fix".into()),
         })
-        .expect_err("this daemon was started with runs refused");
-    assert!(err.to_string().contains("runs disabled"), "{err}");
+        .expect_err("no daemon runs a turn loop of its own");
+    assert!(err.to_string().contains("artm agent spawn"), "the way in must be named: {err}");
 
-    // And the run still exists, failed, because that is a fact about the run.
+    // And nothing was recorded, because nothing started.
     match client.exchange(&ClientMsg::ListSessions).expect("list") {
         DaemonMsg::SessionList(list) => {
             let states = &list.iter().find(|s| s.name == "runs").expect("the session").run_states;
-            assert_eq!(
-                states,
-                &vec![(artm_core::TaskState::Failed, 1)],
-                "a run that could not start is a failed run, not a missing one"
-            );
+            assert!(states.is_empty(), "a request that was refused leaves no run: {states:?}");
         }
         other => panic!("{other:?}"),
     }
@@ -597,7 +847,10 @@ fn dash_streams_events_it_was_never_sent_a_reply_for() {
 
     let lines = watcher.join().expect("the watcher thread");
     assert!(
-        lines.iter().any(|l| l == "session watched created"),
+        // Every event line carries the event's own `ts_ms` as a clock time now
+        // (see `artm::dash::clock_hms`), so this matches the description rather
+        // than the whole line.
+        lines.iter().any(|l| l.ends_with("session watched created")),
         "the stream never reported the session: {lines:?}"
     );
     assert_eq!(
@@ -619,7 +872,7 @@ fn dash_streams_events_it_was_never_sent_a_reply_for() {
 /// real bash onto a real pty, as `what_the_shell_prints_reaches_the_client`
 /// already does.
 ///
-/// What it proves, in order: a three-pane client attaches over a socket; the
+/// What it proves, in order: an attached client attaches over a socket; the
 /// daemon's authoritative state reaches its mirror and is composed; a keystroke
 /// routed through the real keymap reaches the pty and the shell's own echo comes
 /// back as a delta and is drawn; and `d` in normal mode detaches without taking
@@ -661,8 +914,8 @@ fn the_attach_loop_draws_what_the_shell_echoes_and_detaches_without_killing_it()
         artm::Attachment::new(client, &cfg, Size::new(100, 30), artm::TermCaps::minimal());
     attached.attach(Some(session), false).expect("the attach must be accepted");
     assert!(
-        attached.workbench().shell_pane().is_some(),
-        "attaching must bind the middle pane to a pane the daemon named"
+        attached.workbench().view_pane().is_some(),
+        "attaching must bind the view to a pane the daemon named"
     );
 
     // `echo` and a marker this test chose, rather than a prompt: a prompt
@@ -688,18 +941,19 @@ fn the_attach_loop_draws_what_the_shell_echoes_and_detaches_without_killing_it()
     assert!(backend.frames > 0, "a frame must have been presented to the backend");
 
     // `<C-Space> <C-Space>` is the sticky mode switch -- one tap would open a
-    // one-shot chord and `<leader> d` is `view.dashboard`, not detach -- and
-    // then `d` is `client.detach`. The user's own gesture rather than a method
-    // call, which is why this test is the one that notices when the gesture
-    // changes.
-    std::io::Write::write_all(&mut { &keyboard }, b"\x00\x00d")
+    // one-shot chord and `<C-Space> D` is `view.dashboard`, not detach -- and
+    // then `<C-d> <C-d>` is `client.detach`. The user's own gesture rather than
+    // a method call, which is why this test is the one that notices when the
+    // gesture changes — and it noticed on 2026-12-15, when `d` stopped
+    // detaching and the closing sequence became two keys.
+    std::io::Write::write_all(&mut { &keyboard }, b"\x00\x00\x04\x04")
         .expect("the detach keystrokes must reach the stand-in terminal");
     let mut exit = None;
     let deadline = Instant::now() + Duration::from_secs(10);
     while Instant::now() < deadline && exit.is_none() {
         exit = attached.step(&mut driver, &mut backend).expect("a step must not fail");
     }
-    assert_eq!(exit, Some(artm::Exit::Detached), "`d` in normal mode must detach");
+    assert_eq!(exit, Some(artm::Exit::Detached), "`<C-d> <C-d>` in normal mode must detach");
 
     // The session outlived the client, which is the whole reason the daemon
     // exists.
@@ -716,16 +970,16 @@ fn the_attach_loop_draws_what_the_shell_echoes_and_detaches_without_killing_it()
 
 /// `artm provider check` end to end: the client's request, the daemon's answer.
 ///
-/// The daemon in this harness is the `--no-runs` one, which is the interesting
+/// The daemon in this harness can reach no provider, which is the interesting
 /// case rather than a limitation: a provider can be configured perfectly on a
-/// daemon that will not start a run, and the whole point of the verb is that
-/// the user is told that *once*, here, rather than at `artm run`.
+/// machine that cannot reach it, and the whole point of the verb is that the
+/// user is told that *once*, here, rather than per agent.
 ///
 /// What it asserts is deliberately independent of the machine running it. The
 /// default credential source is `$ANTHROPIC_API_KEY`, and whether that is set
 /// in a CI shell is not something this test should have an opinion about — so
 /// it pins the shape of the answer and the one invariant that cannot depend on
-/// the environment: a daemon that refuses runs never reports a proven probe.
+/// the environment: a daemon that reaches nothing never reports a proven probe.
 #[test]
 fn the_provider_check_verb_is_answered_by_the_daemon_over_the_socket() {
     let h = Harness::start();
@@ -753,10 +1007,10 @@ fn the_provider_check_verb_is_answered_by_the_daemon_over_the_socket() {
             status.credential_error.is_none(),
             "exactly one of resolved-to and did-not-resolve, never both and never neither"
         );
-        assert!(!status.runs_enabled, "this harness starts a daemon with runs refused");
+        assert!(!status.provider_reachable, "this harness starts a daemon that reaches nothing");
         assert!(
             !status.probe.as_ref().is_some_and(|p| p.verdict.is_proven()),
-            "a daemon that cannot start a run cannot have proven a provider: {:?}",
+            "a daemon that cannot reach a provider cannot have proven one: {:?}",
             status.probe
         );
 
@@ -766,7 +1020,7 @@ fn the_provider_check_verb_is_answered_by_the_daemon_over_the_socket() {
         artm::cli::render_provider(&mut out, &status, probe).expect("render");
         let text = captured.text();
         assert!(text.contains("model\tclaude-opus-5-5"), "{text}");
-        assert!(text.contains("runs\tdisabled"), "{text}");
+        assert!(text.contains("provider\tunreachable"), "{text}");
         assert!(!text.contains("ANTHROPIC_API_KEY="), "no value, ever: {text}");
     }
 }

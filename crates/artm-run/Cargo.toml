@@ -38,6 +38,10 @@ artm-sandbox.workspace = true
 artm-shell.workspace = true
 artm-worktree.workspace = true
 serde = { workspace = true }
+# For `facts.rs`, which writes a run's worktree and branch beside its
+# transcript. Already in this crate's graph through artm-provider, so it is a
+# direct dependency rather than a new one in the tree.
+serde_json.workspace = true
 tracing.workspace = true
 tokio = { workspace = true, optional = true }
 

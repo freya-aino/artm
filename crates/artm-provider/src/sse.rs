@@ -21,9 +21,9 @@
 
 use serde_json::{Value, json};
 
-use crate::cost::Usage;
 use crate::decision::StopReason;
 use crate::retry::WireFailure;
+use crate::usage::Usage;
 
 /// One decoded SSE frame.
 #[derive(Debug, Clone, PartialEq, Eq)]

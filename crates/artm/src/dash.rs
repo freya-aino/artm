@@ -163,120 +163,167 @@ impl Watcher {
     /// now holds rather than the one it is leaving.
     pub fn absorb(&mut self, ev: &Event) -> Option<String> {
         self.roster.apply(ev);
-        match &ev.payload {
-            Payload::Run(RunEvent::Started { run, .. }) => {
-                Some(format!("{} started", self.run_line(*run)))
-            }
-            Payload::Run(RunEvent::StateChanged { run, from, to, duration_in_prev_ms, .. }) => {
-                Some(format!(
-                    "{} {from} → {to} (after {})",
-                    self.run_line(*run),
-                    human_ms(*duration_in_prev_ms)
-                ))
-            }
-            Payload::Run(RunEvent::Finished { run, duration_ms, .. }) => {
-                Some(format!("{} in {}", self.run_line(*run), human_ms(*duration_ms)))
-            }
-            Payload::Run(RunEvent::Orphaned { run }) => Some(format!(
-                "{} orphaned — the daemon restarted and the process is gone",
-                self.run_line(*run)
-            )),
-            // A sample, not a transition. `TopicSet::monitoring` does not even ask
-            // for these; the branch is here so that a daemon that sends one anyway
-            // does not put a CPU reading in a watcher's log every second.
-            Payload::Run(RunEvent::Metrics { .. }) => None,
+        // The clock goes on here rather than inside `describe`, which stays a
+        // pure description of *what* happened: the two callers put it in
+        // different places on the line and only one of them has a header to say
+        // the time is UTC.
+        describe(ev, &self.roster, &mut self.names)
+            .map(|line| format!("{} {line}", clock_hms(ev.ts_ms)))
+    }
+}
 
-            Payload::SessionCreated { session, name, .. } => {
-                self.names.insert(*session, name.clone());
-                Some(format!("session {name} created"))
-            }
-            Payload::SessionClosed { session } => {
-                // Looked up before it is forgotten, which is the whole reason the
-                // table exists.
-                let line = format!("{} closed", self.session(*session));
-                self.names.remove(session);
-                Some(line)
-            }
-            Payload::SessionAttached { session, clients } => {
-                Some(format!("{} attached ({clients} watching)", self.session(*session)))
-            }
-            Payload::SessionDetached { session, clients } => {
-                Some(format!("{} detached ({clients} watching)", self.session(*session)))
-            }
-
-            Payload::WorktreeCreated { path, branch, .. } => Some(match branch {
-                Some(b) => format!("worktree {path} created on {b}"),
-                None => format!("worktree {path} created"),
-            }),
-            Payload::WorktreeRemoved { path, .. } => Some(format!("worktree {path} removed")),
-            Payload::WorktreeStatusChanged { worktree, dirty, ahead, behind } => Some(format!(
-                "{worktree} {} (+{ahead}/-{behind})",
-                if *dirty { "dirty" } else { "clean" }
-            )),
-            // Two readers of git state disagreed. Named as a conflict rather than
-            // reported as a status, because the daemon will refuse to touch the
-            // worktree until it is resolved and a watcher should see why.
-            Payload::WorktreeStatusConflict { worktree, detail } => {
-                Some(format!("{worktree} status conflict: {detail}"))
-            }
-
-            Payload::Notify { urgency, title, body } => Some(format!(
-                "{}{title} — {body}",
-                if *urgency == artm_core::Urgency::High { "! " } else { "" }
-            )),
-            // Said as it arrives rather than only in the roster's own header: a
-            // stream has no header to keep a flag in, and this is the line that
-            // tells a user why the next ones may not add up.
-            Payload::SubscriberLagged { dropped, .. } => {
-                Some(format!("! {dropped} events were dropped — what follows may not add up"))
-            }
-
-            // `DAEMON` is not in `TopicSet::monitoring`, so these do not arrive
-            // over a `dash` subscription. The shutdown a user cares about reaches
-            // this verb as a hangup, which `stream_events` prints.
-            Payload::DaemonStarted { .. } | Payload::DaemonStopping => None,
-            Payload::ConfigReloaded { .. } => None,
-            // `PANE` is not in `monitoring` either, and a pane's title or bell is
-            // not run state.
-            Payload::PaneCreated { .. }
-            | Payload::PaneClosed { .. }
-            | Payload::PaneTitleChanged { .. }
-            | Payload::PaneExited { .. }
-            | Payload::PaneBell { .. } => None,
+/// The one line an event is worth, given the state it has already been folded
+/// into.
+///
+/// Taken out of [`Watcher`] so that a client which already folds the event
+/// stream into a [`Roster`] of its own can describe an event without folding it
+/// a second time: [`crate::views::EventLog`] is that caller, and the attach
+/// loop's roster is the one it passes. Two views of the same stream that
+/// disagreed about what a glyph means would be worse than one view, which is
+/// the reason this function is shared rather than copied.
+///
+/// `names` is read *and written*: a `SessionCreated` is where a name comes from
+/// and a `SessionClosed` is where it is last needed, so the table is part of
+/// the description rather than beside it. A session the table has no name for
+/// is reported by its id.
+pub fn describe(
+    ev: &Event,
+    roster: &Roster,
+    names: &mut HashMap<SessionId, String>,
+) -> Option<String> {
+    match &ev.payload {
+        Payload::Run(RunEvent::Started { run, .. }) => {
+            Some(format!("{} started", run_line(roster, *run)))
         }
-    }
+        Payload::Run(RunEvent::StateChanged { run, from, to, duration_in_prev_ms, .. }) => {
+            Some(format!(
+                "{} {from} → {to} (after {})",
+                run_line(roster, *run),
+                human_ms(*duration_in_prev_ms)
+            ))
+        }
+        Payload::Run(RunEvent::Finished { run, duration_ms, .. }) => {
+            Some(format!("{} in {}", run_line(roster, *run), human_ms(*duration_ms)))
+        }
+        Payload::Run(RunEvent::Orphaned { run }) => Some(format!(
+            "{} orphaned — the daemon restarted and the process is gone",
+            run_line(roster, *run)
+        )),
+        // A sample, not a transition. `TopicSet::monitoring` does not even ask
+        // for these; the branch is here so that a daemon that sends one anyway
+        // does not put a CPU reading in a watcher's log every second.
+        Payload::Run(RunEvent::Metrics { .. }) => None,
 
-    /// How a line names a session: `session backport`, or `sess:9` when
-    /// nothing has told this watcher a name.
-    ///
-    /// One phrase rather than a name slotted into a sentence, so the fallback
-    /// does not read "session sess:9" — and the fallback is the id's
-    /// `Display`, not the packed integer `raw()` returns, because `sess:9` is
-    /// what belongs in a line somebody reads.
-    fn session(&self, id: SessionId) -> String {
-        self.names.get(&id).map_or_else(|| id.to_string(), |name| format!("session {name}"))
-    }
+        Payload::SessionCreated { session, name, .. } => {
+            names.insert(*session, name.clone());
+            Some(format!("session {name} created"))
+        }
+        Payload::SessionClosed { session } => {
+            // Looked up before it is forgotten, which is the whole reason the
+            // table exists.
+            let line = format!("{} closed", session_phrase(names, *session));
+            names.remove(session);
+            Some(line)
+        }
+        Payload::SessionAttached { session, clients } => {
+            Some(format!("{} attached ({clients} watching)", session_phrase(names, *session)))
+        }
+        Payload::SessionDetached { session, clients } => {
+            Some(format!("{} detached ({clients} watching)", session_phrase(names, *session)))
+        }
 
-    /// A run as the roster draws it, unclipped.
-    ///
-    /// `u16::MAX` rather than a terminal width: this line goes to a pipe or a
-    /// scrollback, and clipping a label to a column count nobody measured
-    /// would lose the part a `grep` is looking for.
-    ///
-    /// The roster's two-column glyph slot and its urgency column are kept as
-    /// they are rather than trimmed for prose, so `◐  label` and `✗ !label`
-    /// mean here exactly what they mean in the attach view's roster pane — and
-    /// so names line up down a watcher's output. The qualifier that marks an
-    /// unconfirmed state lives in that slot, and it is the thing that must not
-    /// be lost.
-    ///
-    /// A run the roster has never heard of still gets a line, because the
-    /// event itself is evidence that it exists: a subscription starts from
-    /// *now*, so the first thing a watcher hears about a run that was already
-    /// going is a state change.
-    fn run_line(&self, run: RunId) -> String {
-        self.roster.get(run).map_or_else(|| format!("?  {run}"), |e| e.line(u16::MAX))
+        Payload::WorktreeCreated { path, branch, .. } => Some(match branch {
+            Some(b) => format!("worktree {path} created on {b}"),
+            None => format!("worktree {path} created"),
+        }),
+        Payload::WorktreeRemoved { path, .. } => Some(format!("worktree {path} removed")),
+        Payload::WorktreeStatusChanged { worktree, dirty, ahead, behind } => Some(format!(
+            "{worktree} {} (+{ahead}/-{behind})",
+            if *dirty { "dirty" } else { "clean" }
+        )),
+        // Two readers of git state disagreed. Named as a conflict rather than
+        // reported as a status, because the daemon will refuse to touch the
+        // worktree until it is resolved and a watcher should see why.
+        Payload::WorktreeStatusConflict { worktree, detail } => {
+            Some(format!("{worktree} status conflict: {detail}"))
+        }
+
+        Payload::Notify { urgency, title, body } => Some(format!(
+            "{}{title} — {body}",
+            if *urgency == artm_core::Urgency::High { "! " } else { "" }
+        )),
+        // Said as it arrives rather than only in the roster's own header: a
+        // stream has no header to keep a flag in, and this is the line that
+        // tells a user why the next ones may not add up.
+        Payload::SubscriberLagged { dropped, .. } => {
+            Some(format!("! {dropped} events were dropped — what follows may not add up"))
+        }
+
+        // `DAEMON` is not in `TopicSet::monitoring`, so these do not arrive
+        // over a `dash` subscription. The shutdown a user cares about reaches
+        // this verb as a hangup, which `stream_events` prints.
+        Payload::DaemonStarted { .. } | Payload::DaemonStopping => None,
+        Payload::ConfigReloaded { .. } => None,
+        // `PANE` is not in `monitoring` either, and a pane's title or bell is
+        // not run state.
+        Payload::PaneCreated { .. }
+        | Payload::PaneClosed { .. }
+        | Payload::PaneTitleChanged { .. }
+        | Payload::PaneExited { .. }
+        | Payload::PaneBell { .. } => None,
     }
+}
+
+/// How a line names a session: `session backport`, or `sess:9` when
+/// nothing has told this watcher a name.
+///
+/// One phrase rather than a name slotted into a sentence, so the fallback
+/// does not read "session sess:9" — and the fallback is the id's
+/// `Display`, not the packed integer `raw()` returns, because `sess:9` is
+/// what belongs in a line somebody reads.
+fn session_phrase(names: &HashMap<SessionId, String>, id: SessionId) -> String {
+    names.get(&id).map_or_else(|| id.to_string(), |name| format!("session {name}"))
+}
+
+/// A run as the roster draws it, unclipped.
+///
+/// `u16::MAX` rather than a terminal width: this line goes to a pipe or a
+/// scrollback, and clipping a label to a column count nobody measured would
+/// lose the part a `grep` is looking for.
+///
+/// The roster's two-column glyph slot and its urgency column are kept as they
+/// are rather than trimmed for prose, so `◐  label` and `✗ !label` mean here
+/// exactly what they mean in the attach view's roster pane — and so names line
+/// up down a watcher's output. The qualifier that marks an unconfirmed state
+/// lives in that slot, and it is the thing that must not be lost.
+///
+/// A run the roster has never heard of still gets a line, because the event
+/// itself is evidence that it exists: a subscription starts from *now*, so the
+/// first thing a watcher hears about a run that was already going is a state
+/// change.
+fn run_line(roster: &Roster, run: RunId) -> String {
+    roster.get(run).map_or_else(|| format!("?  {run}"), |e| e.line(u16::MAX))
+}
+
+/// A wire timestamp as a clock time, in UTC.
+///
+/// **`Event::ts_ms` was already on the wire and thrown away by both readers.**
+/// `artm dash` is described as "cheap enough to leave open", and a stream a
+/// user leaves open for hours with no clock on it cannot answer the one
+/// question they come back with -- *when did that happen*.
+///
+/// UTC, and said out loud wherever these are drawn, because local time needs a
+/// timezone database and this workspace has no date dependency to read one
+/// with. A clock that is honest about which clock it is beats either a
+/// dependency nobody asked for or an hour's silent error.
+///
+/// Days are deliberately absent: these are read beside a running session, where
+/// the question is "how long ago" and not "which date". A stream older than a
+/// day wraps, and the `--json` form carries the full ISO-8601 instant instead.
+#[must_use]
+pub fn clock_hms(ts_ms: u64) -> String {
+    let secs = (ts_ms / 1000) % 86_400;
+    format!("{:02}:{:02}:{:02}", secs / 3600, (secs % 3600) / 60, secs % 60)
 }
 
 /// Milliseconds as a duration a person reads.
@@ -334,16 +381,44 @@ mod tests {
         )
     }
 
-    /// Fold and describe, the way `stream_events` does it.
+    /// Fold and describe, the way `stream_events` does it, **with the clock
+    /// stripped**: every line now carries one (see [`clock_hms`]) and the tests
+    /// below are about what a line says, not when. The clock itself is asserted
+    /// once, by `every_line_is_stamped_with_the_time_it_happened`.
     fn lines(events: &[Event]) -> Vec<String> {
+        stamped(events).into_iter().map(|l| l[9..].to_owned()).collect()
+    }
+
+    /// The same fold, clock and all.
+    fn stamped(events: &[Event]) -> Vec<String> {
         let mut watcher = Watcher::new();
         events.iter().filter_map(|e| watcher.absorb(e)).collect()
+    }
+
+    /// `artm dash` is "cheap enough to leave open", and a stream left open for
+    /// hours with no clock on it cannot answer "when did that happen".
+    /// `Event::ts_ms` was already on the wire and both readers dropped it.
+    #[test]
+    fn every_line_is_stamped_with_the_time_it_happened() {
+        let out = stamped(&[started(run(1), "fix-tests")]);
+        let line = out.first().expect("a started run is worth a line");
+        assert!(line.starts_with("00:00:01 "), "the event's own ts_ms, as a clock time: {line:?}");
+        assert_eq!(clock_hms(0), "00:00:00", "the epoch");
+        assert_eq!(clock_hms(3_661_000), "01:01:01", "an hour, a minute and a second in");
+        assert_eq!(
+            clock_hms(86_400_000 + 7_200_000),
+            "02:00:00",
+            "and it is a time of day, so a day later reads the same"
+        );
     }
 
     #[test]
     fn a_started_run_is_announced_with_the_label_the_user_chose() {
         let out = lines(&[started(run(1), "fix-tests")]);
-        assert_eq!(out, vec!["○  fix-tests started"]);
+        // `◌` is `Starting`: a dotted circle is a thing not yet formed. It was
+        // `○` until the sidebar and the status bar were found to be drawing one
+        // run two ways; `artm-core` now carries the only vocabulary.
+        assert_eq!(out, vec!["◌  fix-tests started"]);
     }
 
     #[test]
@@ -489,7 +564,7 @@ mod tests {
     fn a_session_from_the_baseline_listing_is_named_when_it_closes() {
         let mut watcher = Watcher::seeded(&[summary(session(4), "already-running")]);
         let line = watcher.absorb(&event(1, Payload::SessionClosed { session: session(4) }));
-        assert_eq!(line, Some("session already-running closed".to_owned()));
+        assert_eq!(line, Some("00:00:01 session already-running closed".to_owned()));
     }
 
     /// A session nobody named — no baseline entry and no `SessionCreated` — is
@@ -562,7 +637,13 @@ mod tests {
             .expect("a closed stream is not a failure");
         assert_eq!(
             captured.lines(),
-            vec!["○  fix-tests started", "✗ !fix-tests (1) in 1.5s", "the daemon stopped"]
+            vec![
+                "00:00:01 ◌  fix-tests started",
+                "00:00:02 ✗ !fix-tests (1) in 1.5s",
+                // Not an event, so no clock: it is this client's own last word
+                // rather than something the daemon reported happening.
+                "the daemon stopped"
+            ]
         );
     }
 

@@ -17,20 +17,26 @@
 //! state, to buy parallelism that per-pane work does not need.
 //!
 //! One task per connection, one central loop. The connection tasks own their
-//! sockets and do their own framing; the loop owns the daemon. They talk over
-//! channels, and the channel is where backpressure becomes visible:
+//! sockets and do their own framing; the loop owns the daemon. Between them is
+//! [`crate::lanes`], which is where backpressure becomes visible:
 //!
-//! - A full outbound channel for a **delta** is a dropped delta and a snapshot
-//!   owed, which is `artm-proto`'s rule.
-//! - A full outbound channel for a **state transition** is a disconnect. A
-//!   transition is not droppable, and a client that cannot be told about one
-//!   has a view that will be wrong indefinitely; dropping the connection is
-//!   the honest outcome, and the client reconnects and resyncs.
+//! - A **frame** goes into a capacity-one render slot, and the loop tells the
+//!   daemon whether that slot is free *before* it builds one. A client that is
+//!   still holding a frame is coalesced into rather than queued for, so it
+//!   cannot build lag and is never sent a full grid for being slow.
+//! - A **state transition** goes into the reliable lane, which never drops it.
+//!   Overflowing that lane is a disconnect: a client that cannot be told about
+//!   a transition has a view that will be wrong indefinitely, so dropping the
+//!   connection is the honest outcome and the client reconnects and resyncs.
 //!
 //! The alternative — awaiting the send — would stall every session in the
 //! process behind one client on a stalled ssh link.
+//!
+//! The lanes replaced a 256-message channel, and what is left of that channel
+//! is a one-slot `wake` through which the loop both nudges the task and, by
+//! dropping its end, ends it.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -42,19 +48,20 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::conn::{Connection, Queued, peer_is_us};
-use crate::daemon::{Daemon, Out};
+use crate::daemon::{Adopt, Daemon, Out};
+use crate::lanes::{Lanes, Push};
 use crate::lock::SingleInstance;
 use crate::persist;
-use crate::runs::{Deferred, Update};
+use crate::runs::Deferred;
 
-/// How many messages may be queued for one client before the rules above
-/// apply.
+/// How many wake-ups may be outstanding for one connection task.
 ///
-/// Frames, not bytes: the byte budget lives in the connection's
-/// [`FrameWriter`](artm_proto::FrameWriter), one layer closer to the socket.
-/// This bound exists so a message cannot sit in a channel that the daemon
-/// cannot see the depth of.
-const OUTBOUND_FRAMES: usize = 256;
+/// One. A wake says "there is something in your lanes", and a second one says
+/// the same thing: the queue the task drains is [`Lanes`], which the loop and
+/// the task share, so this channel carries no messages and needs no depth.
+/// What it carries is liveness — the task ends when the loop drops its sender,
+/// exactly as it did when this was the message channel.
+const WAKE_SLOTS: usize = 1;
 
 /// How often state is written to disk while anything is running.
 const SAVE_INTERVAL: Duration = Duration::from_secs(10);
@@ -97,11 +104,23 @@ pub fn now_ms() -> u64 {
 
 /// A connection, as the loop holds it.
 struct Handle {
-    tx: mpsc::Sender<DaemonMsg>,
+    /// This client's outbound lanes. Shared with the task rather than sent to
+    /// it, which costs nothing on one thread and is what lets the loop ask
+    /// whether a frame is still in flight before it builds another.
+    lanes: Rc<RefCell<Lanes>>,
+    /// Nudges the task, and ends it when this end is dropped.
+    wake: mpsc::Sender<()>,
     /// Bytes the connection task still has queued for the socket. Shared
     /// rather than reported, which costs nothing on one thread and means the
     /// frame logic reads a real number instead of an estimate.
     queued: Rc<Cell<usize>>,
+}
+
+impl Handle {
+    /// Whether the task has anything left to write.
+    fn busy(&self) -> bool {
+        !self.lanes.borrow().is_empty() || self.queued.get() > 0
+    }
 }
 
 /// What a connection task tells the loop.
@@ -127,16 +146,17 @@ enum Incoming {
 /// Run the daemon until it is told to stop.
 ///
 /// `updates` is the end of the channel a launcher writes a run's observations
-/// to, and `deferred` the end of the one it writes an answer to a request it
-/// could not answer synchronously. Both are passed in rather than created here
-/// because the launcher needs the sending ends before the daemon that will own
-/// it exists.
+/// `deferred` is the receiving end of the channel a background task writes an
+/// answer to a request the daemon could not answer synchronously. It is passed
+/// in rather than created here because the prober needs the sending end before
+/// the daemon that will own it exists.
 pub async fn serve(
     mut daemon: Daemon,
     lock: SingleInstance,
     cfg: ServeConfig,
-    mut updates: mpsc::UnboundedReceiver<Update>,
     mut deferred: mpsc::UnboundedReceiver<Deferred>,
+    mut removals: mpsc::UnboundedReceiver<crate::remove::Outcome>,
+    mut samples: mpsc::UnboundedReceiver<crate::changes::Sample>,
 ) -> Result<()> {
     let listener = UnixListener::bind(lock.socket_path())?;
     set_socket_private(lock.socket_path())?;
@@ -162,6 +182,23 @@ pub async fn serve(
     let started = daemon.started(now_ms());
     dispatch(&mut daemon, &mut handles, started);
 
+    // The configured hooks, copied once. `serve` runs them on blocking threads
+    // and a thread cannot borrow the daemon's configuration, so this is the one
+    // copy they share. A `SIGHUP` that changes the hooks does not change these:
+    // a reload swaps the daemon's configuration atomically and this list is
+    // refreshed from it below, which is the same discipline `RunSettings`
+    // follows — a hook that is already running was started under the
+    // configuration that asked for it.
+    let mut hook_specs = daemon.hook_specs();
+    // `daemon.post_start` is the one point with no message behind it. It fires
+    // here, once the socket is bound and before the first client is served, so
+    // a hook that registers this daemon somewhere can be sure there is
+    // something to register.
+    run_hooks(
+        vec![crate::hooks::Dispatch::new("daemon.post_start", artm_run::HookVars::default())],
+        &hook_specs,
+    );
+
     loop {
         tokio::select! {
             accepted = listener.accept(), if !daemon.is_shutting_down() => {
@@ -182,21 +219,43 @@ pub async fn serve(
                 }
             }
 
-            Some(update) = updates.recv() => {
-                let out = daemon.apply_update(&update, now_ms());
-                dispatch(&mut daemon, &mut handles, out);
-            }
-
             // An answer a task finished after the request that asked for it had
             // already returned. It is addressed to one client and goes nowhere
             // else, and a client that hung up in the meantime is not an error:
             // `dispatch` drops a message for a handle it no longer has.
+            // A removal's outcome, which is the daemon's to absorb before the
+            // client's answer goes out. Ordered ahead of `deferred` in this
+            // `select!` by nothing but luck, so the completion below does not
+            // depend on which arrives first: it fills the listing from whatever
+            // the table says at the moment it sends.
+            Some(outcome) = removals.recv() => {
+                daemon.worktree_removed(outcome);
+            }
+
+            // A finished `git status`. Nothing goes out: the client polls for
+            // this, so a sample changes what the *next* answer says and never
+            // pushes a message at anybody. That is deliberate — a push would
+            // make the daemon's sampling clock the client's redraw clock, and
+            // a worktree whose files are being written continuously would then
+            // repaint every sidebar in the process.
+            Some(sample) = samples.recv() => {
+                daemon.worktree_sampled(sample, now_ms());
+            }
+
             Some(reply) = deferred.recv() => {
-                dispatch(
-                    &mut daemon,
-                    &mut handles,
-                    vec![Out { to: reply.to, msg: reply.msg }],
-                );
+                // A removal's reply is finished here rather than by the thread
+                // that did the work. The thread knows what happened to the one
+                // worktree; only the daemon knows what is left, and a listing
+                // assembled on that thread would be a copy of state it does not
+                // own.
+                let msg = match reply.msg {
+                    DaemonMsg::WorktreeList { removal, .. } => DaemonMsg::WorktreeList {
+                        worktrees: daemon.worktree_listing(),
+                        removal,
+                    },
+                    other => other,
+                };
+                dispatch(&mut daemon, &mut handles, vec![Out { to: reply.to, msg }]);
             }
 
             Some(incoming) = from_tasks.recv() => {
@@ -215,6 +274,7 @@ pub async fn serve(
                     Incoming::Request { client, msg } => {
                         let out = daemon.handle(client, &msg, now);
                         dispatch(&mut daemon, &mut handles, out);
+                        run_hooks(daemon.take_hooks(), &hook_specs);
                     }
                     Incoming::Gone { client, why } => {
                         if let Some(client) = client {
@@ -230,7 +290,8 @@ pub async fn serve(
             _ = ticker.tick() => {
                 let now = now_ms();
                 for (client, handle) in &handles {
-                    daemon.note_queue(*client, handle.queued.get());
+                    let in_flight = handle.lanes.borrow().render_in_flight();
+                    daemon.note_outbound(*client, handle.queued.get(), in_flight);
                 }
                 let out = daemon.tick(now);
                 dispatch(&mut daemon, &mut handles, out);
@@ -277,6 +338,10 @@ pub async fn serve(
                     }
                 };
                 dispatch(&mut daemon, &mut handles, out);
+                // A reload that changed the hooks changes what the *next* point
+                // runs, never what is running: a hook already on a blocking
+                // thread was started under the configuration that asked for it.
+                hook_specs = daemon.hook_specs();
             }
         }
 
@@ -316,9 +381,7 @@ const DRAIN_GRACE: Duration = Duration::from_millis(500);
 async fn drain_outbound(handles: &HashMap<ClientId, Handle>) {
     let deadline = tokio::time::Instant::now() + DRAIN_GRACE;
     while tokio::time::Instant::now() < deadline {
-        let queued =
-            handles.values().any(|h| h.tx.capacity() < OUTBOUND_FRAMES || h.queued.get() > 0);
-        if !queued {
+        if !handles.values().any(Handle::busy) {
             return;
         }
         tokio::task::yield_now().await;
@@ -348,28 +411,86 @@ fn set_socket_private(path: &std::path::Path) -> Result<()> {
 
 /// Hand each message to the task that owns its client's socket.
 ///
-/// The two backpressure rules live here, because this is the only place that
-/// can see both what the message is and whether it fits.
+/// Run each dispatched hook point on a blocking thread.
+///
+/// Spawned and not awaited, deliberately. A hook is the user's own program with
+/// its own timeout, and the loop that called this serves every other client:
+/// awaiting one here would be the thirty-second stall [`crate::hooks`] exists
+/// to avoid. What comes back is a journal, and it goes to the log, because
+/// nothing in the protocol describes a hook yet and inventing a message for one
+/// before anybody has run one would be guessing at the shape.
+///
+/// `allow_exec` is `true` for the reason given in [`crate::hooks::run`]: a
+/// `[[hook]]` that survived configuration layering is one the user permitted.
+/// Run each queued notification on a blocking thread.
+///
+/// Spawned and not awaited, for exactly [`run_hooks`]'s reason: `notify-send`
+/// on a machine with no notification daemon blocks until its D-Bus call times
+/// out, and the loop that queued it serves every other client.
+fn run_notifications(jobs: Vec<crate::notify::Job>) {
+    for job in jobs {
+        tokio::task::spawn_blocking(move || crate::notify::run(&job));
+    }
+}
+
+fn run_hooks(dispatches: Vec<crate::hooks::Dispatch>, specs: &[artm_config::schema::HookSpec]) {
+    for dispatch in dispatches {
+        let specs = specs.to_vec();
+        tokio::task::spawn_blocking(move || {
+            for record in crate::hooks::run(&dispatch, &specs, true) {
+                tracing::info!(
+                    point = dispatch.point,
+                    argv = ?record.argv,
+                    outcome = ?record.outcome,
+                    "hook"
+                );
+            }
+        });
+    }
+}
+
+/// Hand each message to its client's lanes, and tell the daemon what was
+/// accepted.
+///
+/// This is the only place that can see both what a message is and whether it
+/// fits, and it is also where **commit-on-send** happens: a client's baseline
+/// advances here, after its frame is in a lane, and not where the frame was
+/// computed. The order matters and is the order of `out` — a snapshot that
+/// follows a delta replaces the baseline that delta advanced, which is what the
+/// client's mirror does with them.
 fn dispatch(daemon: &mut Daemon, handles: &mut HashMap<ClientId, Handle>, out: Vec<Out>) {
+    // **Here rather than beside `run_hooks`, because every path reaches here.**
+    // `run_hooks` is called after `Incoming::Request` only, which is right for
+    // hooks -- every point they attach to is a thing a client asked for. A run
+    // reaching `AwaitingInput` is not: it comes from pty output or a harness
+    // report, neither of which is a request, and a notification queued on those
+    // paths would have sat in the queue until the user happened to press a key.
+    run_notifications(daemon.take_notifications());
     let mut gone = Vec::new();
     for o in out {
         let Some(handle) = handles.get(&o.to) else { continue };
-        let droppable = is_droppable(&o.msg);
-        match handle.tx.try_send(o.msg) {
-            Ok(()) => {}
-            Err(mpsc::error::TrySendError::Full(msg)) => {
-                if droppable {
-                    tracing::debug!(to = ?o.to, "a frame was dropped for a client that is behind");
-                    daemon.owe_snapshot(o.to, panes_of(&msg));
-                } else {
-                    tracing::warn!(
-                        to = ?o.to,
-                        "a client could not be told about a state change; disconnecting it"
-                    );
-                    gone.push(o.to);
-                }
+        // Taken before the message moves into the lane, so nothing is cloned
+        // to find out what sending it would mean.
+        let adopt = Adopt::of(&o.msg);
+        match handle.lanes.borrow_mut().push(o.msg) {
+            Push::Queued => {
+                daemon.committed(o.to, &adopt);
+                // A full wake channel already says what this wake would.
+                let _ = handle.wake.try_send(());
             }
-            Err(mpsc::error::TrySendError::Closed(_)) => gone.push(o.to),
+            Push::RenderBusy => daemon.frame_refused(o.to, adopt.panes()),
+            Push::Dropped => tracing::debug!(
+                to = ?o.to,
+                "a droppable event was lost for a client that is behind"
+            ),
+            Push::Overflow => {
+                tracing::warn!(
+                    to = ?o.to,
+                    "this client is further behind than the daemon will buffer for it; \
+                     disconnecting it, and it resyncs when it reconnects"
+                );
+                gone.push(o.to);
+            }
         }
     }
     for client in gone {
@@ -379,32 +500,6 @@ fn dispatch(daemon: &mut Daemon, handles: &mut HashMap<ClientId, Handle>, out: V
         // frames, and an event for a client that has just been removed finds
         // no handle.
         dispatch(daemon, handles, out);
-    }
-}
-
-/// Whether losing this message costs a frame or costs the truth.
-fn is_droppable(msg: &DaemonMsg) -> bool {
-    match msg {
-        DaemonMsg::FrameDelta { .. } | DaemonMsg::Passthrough { .. } => true,
-        // An event batch is droppable only if every event in it is. One
-        // transition in the batch makes the batch non-droppable, which is what
-        // "transitions are never droppable" has to mean once events are
-        // coalesced.
-        DaemonMsg::Events(events) => events.iter().all(|e| match &e.payload {
-            artm_proto::Payload::Run(r) => r.is_droppable(),
-            _ => false,
-        }),
-        _ => false,
-    }
-}
-
-/// The panes a dropped frame was carrying, which are the panes now owed a
-/// snapshot.
-fn panes_of(msg: &DaemonMsg) -> Vec<artm_core::PaneId> {
-    match msg {
-        DaemonMsg::FrameDelta { panes, .. } => panes.iter().map(|(p, _)| *p).collect(),
-        DaemonMsg::Passthrough { pane, .. } => vec![*pane],
-        _ => Vec::new(),
     }
 }
 
@@ -469,14 +564,15 @@ async fn run_connection(
         _ => String::new(),
     };
 
-    let (tx, mut rx) = mpsc::channel::<DaemonMsg>(OUTBOUND_FRAMES);
+    let (wake, mut woken) = mpsc::channel::<()>(WAKE_SLOTS);
+    let lanes = Rc::new(RefCell::new(Lanes::default()));
     let queued = Rc::new(Cell::new(0usize));
     let (id_tx, id_rx) = oneshot::channel();
     to_loop
         .send(Incoming::Handshook {
             negotiated,
             version,
-            handle: Handle { tx, queued: Rc::clone(&queued) },
+            handle: Handle { lanes: Rc::clone(&lanes), wake, queued: Rc::clone(&queued) },
             id: id_tx,
         })
         .map_err(|_| Error::protocol("the daemon stopped during a handshake".to_owned()))?;
@@ -488,18 +584,30 @@ async fn run_connection(
     flush(&stream, &mut conn).await?;
     queued.set(conn.queued_bytes());
 
-    let why = loop {
+    let why = 'conn: loop {
         tokio::select! {
-            outbound = rx.recv() => {
-                match outbound {
-                    None => break "the daemon closed this connection".to_owned(),
-                    Some(msg) => {
-                        if conn.queue(&msg)? == Queued::Dropped {
-                            tracing::debug!(?client, "the outbound queue was dropped");
-                        }
-                        flush(&stream, &mut conn).await?;
-                        queued.set(conn.queued_bytes());
+            nudge = woken.recv() => {
+                if nudge.is_none() {
+                    break "the daemon closed this connection".to_owned();
+                }
+                // Drain the lanes rather than one message per wake: a wake is
+                // a fact about the lanes, not a message, and the loop may have
+                // queued several behind one of them.
+                loop {
+                    let Some(msg) = lanes.borrow_mut().pop() else { break };
+                    if conn.queue(&msg)? == Queued::Dropped {
+                        tracing::debug!(?client, "the outbound frame queue was dropped");
                     }
+                    // A write that fails ends this connection the same way a
+                    // read of zero bytes does — through `Gone`, so the daemon
+                    // *learns*. Returning the error instead left the client
+                    // attached to a session nothing was ever going to tell it
+                    // about, and which half of a dead socket you notice first
+                    // is a race.
+                    if let Err(e) = flush(&stream, &mut conn).await {
+                        break 'conn format!("the connection failed on write: {e}");
+                    }
+                    queued.set(conn.queued_bytes());
                 }
             }
             readable = stream.readable() => {
@@ -562,20 +670,20 @@ pub fn block_on_serve(
     daemon: Daemon,
     lock: SingleInstance,
     cfg: ServeConfig,
-    updates: mpsc::UnboundedReceiver<Update>,
     deferred: mpsc::UnboundedReceiver<Deferred>,
+    removals: mpsc::UnboundedReceiver<crate::remove::Outcome>,
+    samples: mpsc::UnboundedReceiver<crate::changes::Sample>,
 ) -> Result<()> {
     let runtime =
         tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(Error::Io)?;
     let local = tokio::task::LocalSet::new();
-    local.block_on(&runtime, serve(daemon, lock, cfg, updates, deferred))
+    local.block_on(&runtime, serve(daemon, lock, cfg, deferred, removals, samples))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use artm_core::{Key, PaneId, RunId};
-    use artm_proto::{Event, Payload, Reason, RunEvent};
+    use artm_core::{Key, PaneId};
 
     fn delta_msg() -> DaemonMsg {
         DaemonMsg::FrameDelta {
@@ -585,59 +693,75 @@ mod tests {
         }
     }
 
-    fn event(payload: Payload) -> Event {
-        Event { seq: 1, ts_ms: 0, payload }
-    }
-
+    /// What `dispatch` reads off a message before it hands it to a lane. A
+    /// frame advances every pane it carries by one; a snapshot of the live
+    /// viewport replaces that pane's baseline outright.
     #[test]
-    fn a_frame_is_droppable_and_a_transition_is_not() {
-        assert!(is_droppable(&delta_msg()));
-        assert!(!is_droppable(&DaemonMsg::Detached));
-        let transition = Payload::Run(RunEvent::StateChanged {
-            run: RunId::from_parts(0, 1),
-            from: artm_core::TaskState::Working,
-            to: artm_core::TaskState::AwaitingInput,
-            confidence: artm_core::Confidence::Certain,
-            reason: Reason::ModelAsked,
-            duration_in_prev_ms: 1,
-            urgency: artm_core::Urgency::High,
-        });
-        assert!(!is_droppable(&DaemonMsg::Events(vec![event(transition)])));
-    }
+    fn a_frame_advances_the_panes_it_carries_and_a_window_of_history_advances_nothing() {
+        assert_eq!(
+            Adopt::of(&delta_msg()),
+            Adopt::Frame(vec![PaneId::from_parts(0, 1)]),
+            "a frame names its panes so committing it costs no clone"
+        );
+        assert_eq!(Adopt::of(&DaemonMsg::Detached), Adopt::Nothing);
 
-    /// Coalescing is what makes this subtle: a batch is only droppable if
-    /// everything in it is, or a transition would be lost inside a batch of
-    /// metrics.
-    #[test]
-    fn a_batch_of_metrics_is_droppable_until_a_transition_joins_it() {
-        let metrics = RunEvent::Metrics {
-            run: RunId::from_parts(0, 1),
-            cpu_pct: 1.0,
-            cpu_ewma: 1.0,
-            rss_bytes: 1,
-            children: 0,
-            out_bytes: 0,
-            idle_ms: 0,
+        let size = artm_core::Size::new(8, 2);
+        let grid = artm_grid::Grid::with_size(size);
+        let live = DaemonMsg::Snapshot {
+            pane: PaneId::from_parts(0, 1),
+            grid: Box::new(grid.snapshot(artm_core::Region::viewport(size))),
         };
-        let batch = vec![event(Payload::Run(metrics.clone())), event(Payload::Run(metrics))];
-        assert!(is_droppable(&DaemonMsg::Events(batch.clone())));
+        assert!(matches!(Adopt::of(&live), Adopt::Snapshot { .. }));
 
-        let mut with_transition = batch;
-        with_transition.push(event(Payload::Run(RunEvent::Finished {
-            run: RunId::from_parts(0, 1),
-            code: Some(0),
-            signal: None,
-            outcome: artm_core::OutcomeClass::Success,
-            duration_ms: 1,
-            worktree_dirty: false,
-        })));
-        assert!(!is_droppable(&DaemonMsg::Events(with_transition)));
+        let mut window = grid.snapshot(artm_core::Region::viewport(size));
+        window.region.top = -4;
+        window.region.bot = -2;
+        let history =
+            DaemonMsg::Snapshot { pane: PaneId::from_parts(0, 1), grid: Box::new(window) };
+        assert_eq!(
+            Adopt::of(&history),
+            Adopt::Nothing,
+            "a window of history is drawn beside the live grid, not in place of it"
+        );
     }
 
+    /// A client whose reliable lane overflows loses its connection, and the
+    /// daemon stops holding anything for it. Without this the only two
+    /// remaining options are to grow the daemon's memory for a client that has
+    /// stopped reading, or to lose a state change and leave its view wrong
+    /// indefinitely.
     #[test]
-    fn a_dropped_frame_names_the_panes_that_are_now_owed_a_snapshot() {
-        assert_eq!(panes_of(&delta_msg()), vec![PaneId::from_parts(0, 1)]);
-        assert!(panes_of(&DaemonMsg::Detached).is_empty());
+    fn a_client_the_daemon_will_not_buffer_for_is_disconnected_and_forgotten() {
+        let mut daemon = crate::daemon::tests::idle_daemon();
+        let client = daemon.admit(
+            Negotiated {
+                features: Features::daemon_default(),
+                codec: artm_proto::Codec::Postcard,
+                proto_minor: artm_proto::PROTO_MINOR,
+            },
+            "test".into(),
+            0,
+        );
+        let (wake, _held) = mpsc::channel::<()>(WAKE_SLOTS);
+        let mut handles = HashMap::new();
+        handles.insert(
+            client,
+            Handle {
+                // A lane that holds about one message, so the test does not
+                // have to write two megabytes to make the point.
+                lanes: Rc::new(RefCell::new(Lanes::new(300))),
+                wake,
+                queued: Rc::new(Cell::new(0)),
+            },
+        );
+
+        let wordy =
+            || DaemonMsg::Error { code: artm_proto::ErrorCode::Internal, text: "x".repeat(200) };
+        dispatch(&mut daemon, &mut handles, vec![Out { to: client, msg: wordy() }]);
+        assert!(handles.contains_key(&client), "the first one fits");
+        dispatch(&mut daemon, &mut handles, vec![Out { to: client, msg: wordy() }]);
+        assert!(!handles.contains_key(&client), "the second one ends the connection");
+        assert!(daemon.clients.get(client).is_none(), "and the daemon forgets it");
     }
 
     #[test]

@@ -359,10 +359,149 @@ pub const ACTION_NAMESPACES: &[&str] = &[
     "mode",
     "client",
     "daemon",
+    // The sidebar. `tree.close` acts on the element the cursor is on, which
+    // spans a session, a window, a run and a pane — so no existing namespace
+    // fits it: `pane.*` would be a lie on a project row and `session.*` one on
+    // a shell. The namespace names *where the key is pressed*, which is the one
+    // thing every one of those rows has in common.
+    "tree",
 ];
 
 /// Actions with no namespace prefix.
 pub const BARE_ACTIONS: &[&str] = &["sequence", "command", "shell", "nop"];
+
+/// The keys a `when` clause may carry, as a closed list.
+///
+/// Closed on purpose, and the reason is the same one `validate_action` exists
+/// for: a binding whose condition artm does not understand is a binding that is
+/// *silently never live*, which is indistinguishable from one nobody ever
+/// presses. An unknown key here fails the load.
+///
+/// `when_keys_are_the_ones_the_documentation_names` fails if this list grows a
+/// key that [`crates/artm-config/SPEC.md`](../SPEC.md) does not name.
+pub const WHEN_KEYS: &[&str] = &["focus"];
+
+/// The values `when = { focus = … }` takes: the pane roles the client draws.
+pub const FOCUS_ROLES: &[&str] = &["tree", "view"];
+
+/// Which pane the focus is in, as a `when` clause spells it.
+///
+/// The client's own `PaneRole` by another name, and deliberately a second type
+/// rather than a dependency: `artm-config` must not know what the client draws,
+/// and the client must not be able to invent a role a config file cannot name.
+/// The two are converted at one call site.
+///
+/// **Not a [`Mode`].** A mode is something the user *enters*; the focus moves on
+/// its own with `h`, `l` and a mouse click, so a mode tied to it would have an
+/// indicator that lies. See this crate's SPEC.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Focus {
+    /// The sidebar: projects, their tabs, agents and shells.
+    Tree,
+    /// Whatever the sidebar's cursor is on.
+    View,
+}
+
+impl Focus {
+    pub fn parse(s: &str) -> Result<Self> {
+        Ok(match s {
+            "tree" => Self::Tree,
+            "view" => Self::View,
+            other => {
+                return Err(Error::Config(format!(
+                    "unknown focus {other:?} in a when clause; expected one of {}",
+                    FOCUS_ROLES.join(", ")
+                )));
+            }
+        })
+    }
+
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Tree => "tree",
+            Self::View => "view",
+        }
+    }
+}
+
+/// Where a binding is live.
+///
+/// A parsed [`BindSpec::when`](crate::schema::BindSpec::when), and the parsing
+/// is the point: the table is validated once, at load, so nothing downstream
+/// ever has to decide what an unrecognised key meant. A `When` with every field
+/// unset is live everywhere, which is every default but one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub struct When {
+    /// Live only while the focus is here. `None` is "anywhere".
+    pub focus: Option<Focus>,
+}
+
+impl When {
+    /// Live wherever the mode is.
+    pub const EVERYWHERE: Self = Self { focus: None };
+
+    /// Live only with the focus in one pane.
+    #[must_use]
+    pub const fn on(focus: Focus) -> Self {
+        Self { focus: Some(focus) }
+    }
+
+    /// Parse and **validate** a `when` table.
+    ///
+    /// Every key is checked against [`WHEN_KEYS`] and every value against the
+    /// type that key takes, so an unknown key and a misspelled role both fail
+    /// the load rather than producing a condition that never holds.
+    pub fn parse(table: &toml::Table) -> Result<Self> {
+        let mut out = Self::EVERYWHERE;
+        for (key, value) in table {
+            match key.as_str() {
+                "focus" => {
+                    let name = value.as_str().ok_or_else(|| {
+                        Error::Config(format!(
+                            "when.focus must be one of {}, not {}",
+                            FOCUS_ROLES.join(", "),
+                            value.type_str()
+                        ))
+                    })?;
+                    out.focus = Some(Focus::parse(name)?);
+                }
+                other => {
+                    return Err(Error::Config(format!(
+                        "unknown when key {other:?}; expected one of {}",
+                        WHEN_KEYS.join(", ")
+                    )));
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Whether this binding is live with the focus in `focus`.
+    #[must_use]
+    pub const fn holds(self, focus: Focus) -> bool {
+        match self.focus {
+            None => true,
+            Some(want) => {
+                matches!((want, focus), (Focus::Tree, Focus::Tree) | (Focus::View, Focus::View))
+            }
+        }
+    }
+
+    /// Whether this binding is live everywhere its mode is.
+    #[must_use]
+    pub const fn is_everywhere(self) -> bool {
+        self.focus.is_none()
+    }
+
+    /// The clause as a config file would write it, for `artm keys list` and
+    /// the which-key panel. `None` when there is no condition to show.
+    #[must_use]
+    pub fn describe(self) -> Option<String> {
+        self.focus.map(|f| format!("focus={}", f.name()))
+    }
+}
 
 /// Check an action name is in a known namespace.
 pub fn validate_action(action: &str) -> Result<()> {
@@ -403,18 +542,29 @@ pub fn validate_action(action: &str) -> Result<()> {
 pub struct Binding {
     pub action: String,
     pub args: toml::Table,
-    pub when: toml::Table,
+    /// Where this binding is live. Parsed and validated at load; see [`When`].
+    pub when: When,
     pub desc: Option<String>,
 }
 
 /// A problem found by `artm keys check`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum KeyProblem {
-    /// A shorter binding is a prefix of a longer one, so firing it costs a
-    /// `keymap.timeout` wait while artm decides which was meant.
+    /// A shorter binding is a prefix of a longer one, so pressing it waits for
+    /// the first key that cannot continue the chord before it fires.
     ///
-    /// Reported but not an error: this is the same trade vim makes for `d`
-    /// versus `dd`, and artm's bracket motions (`[a`, `]w`) rely on it.
+    /// Reported but not an error, and no longer paid for with a clock. The
+    /// client holds the short binding's answer while the chord is open and
+    /// spends it on the first key that cannot extend it, then reads that key
+    /// again in whatever mode the short binding left behind — so `[` is
+    /// `mode.copy` *and* the front of `[ a` and `[ w`, and `[ j` is copy mode
+    /// plus a line down with no key eaten and no wait. Until 2026-12-14 the
+    /// exact match won immediately and **the longer chords were unreachable**,
+    /// which is what this variant was reporting without anybody reading it.
+    ///
+    /// It is still worth reporting: a prefix that is also a binding costs its
+    /// user a keystroke of indirection, and a keymap with many of them is one
+    /// where nothing happens when you press anything.
     Ambiguous { mode: Mode, shorter: String, longer: String },
     /// artm binds a key the program in the pane has reserved.
     ///
@@ -424,6 +574,15 @@ pub enum KeyProblem {
     PaneReserveConflict { mode: Mode, keys: String, source: String },
     /// artm binds a key that is in the always-passthrough list.
     PassthroughConflict { mode: Mode, keys: String },
+    /// A mode can be entered and not left.
+    ///
+    /// A mode other than insert swallows every key it has no binding for, and
+    /// the mode switch is only the mode switch *in* insert mode, so a mode
+    /// with no `mode.*` binding out of it is a one-way door: the only way back
+    /// is to kill the client. This is the one key problem that cannot be
+    /// worked around from the keyboard, which is why it is a problem and not a
+    /// note.
+    StrandedMode { mode: Mode },
 }
 
 impl std::fmt::Display for KeyProblem {
@@ -443,12 +602,21 @@ impl std::fmt::Display for KeyProblem {
             Self::PassthroughConflict { mode, keys } => {
                 write!(f, "in {}: {keys} is in the always-passthrough list", mode.name())
             }
+            Self::StrandedMode { mode } => write!(
+                f,
+                "{} mode can be entered and not left: nothing in it is bound to a mode.* \
+                 action, and only insert mode treats the mode switch as the way out",
+                mode.name()
+            ),
         }
     }
 }
 
 impl Default for Key {
-    /// Space, chosen because it is the default leader and is always printable.
+    /// Space: always printable, and harmless as the value a `Key` falls back
+    /// to. It is **not** the default leader — that is `<C-Space>`, which has to
+    /// be reachable from insert mode and so cannot be printable. See
+    /// [`crate::schema::KeymapConfig::leader`].
     fn default() -> Self {
         Self::plain(KeyCode::Space)
     }
@@ -492,7 +660,7 @@ impl Keymap {
         };
 
         if cfg.base != "replace" {
-            for (mode, keys, action) in DEFAULT_BINDINGS {
+            for (mode, keys, action, when, desc) in DEFAULT_BINDINGS {
                 let chord = Chord::parse(keys, Some(&leader))?;
                 let m = Mode::parse(mode)?;
                 map.bindings.insert(
@@ -500,8 +668,20 @@ impl Keymap {
                     Binding {
                         action: (*action).to_owned(),
                         args: toml::Table::new(),
-                        when: toml::Table::new(),
-                        desc: None,
+                        when: *when,
+                        // **The description is the same row as the binding**,
+                        // which is the whole of why it cannot drift: a new
+                        // binding without one does not compile. The module doc
+                        // objected to "a table of prose per action" on the
+                        // grounds that it "would be stale the first time
+                        // somebody adds an action without remembering it
+                        // exists" -- right about a *separate* table, and the
+                        // argument for putting it here rather than nowhere.
+                        //
+                        // A user's own `desc` still wins: `Keymap::resolve`
+                        // overwrites these entries from the configuration, so
+                        // this is the default and not a ceiling.
+                        desc: Some((*desc).to_owned()),
                     },
                 );
             }
@@ -509,6 +689,11 @@ impl Keymap {
 
         for bind in &cfg.bind {
             validate_action(&bind.action)?;
+            // Validated here, beside the action, and for the same reason: a
+            // condition artm cannot evaluate is a binding that never fires,
+            // which is worse than one that fires on the wrong key because
+            // nothing on the screen says so.
+            let when = When::parse(&bind.when)?;
             let chord = Chord::parse(&bind.keys, Some(&leader))?;
             for mode_name in &bind.mode {
                 let mode = Mode::parse(mode_name)?;
@@ -517,7 +702,7 @@ impl Keymap {
                     Binding {
                         action: bind.action.clone(),
                         args: bind.args.clone(),
-                        when: bind.when.clone(),
+                        when,
                         desc: bind.desc.clone(),
                     },
                 );
@@ -544,9 +729,33 @@ impl Keymap {
         self.bindings.is_empty()
     }
 
+    /// The binding on `chord`, whatever its condition.
+    ///
+    /// The *keymap's* answer rather than the client's: what `artm keys list`
+    /// prints, what the ambiguity check walks, and what a test asserts a chord
+    /// is bound to. A client deciding whether a key fires right now wants
+    /// [`Self::live`], which is this filtered by where the focus is.
     #[must_use]
     pub fn get(&self, mode: Mode, chord: &Chord) -> Option<&Binding> {
         self.bindings.get(&(mode, chord.clone()))
+    }
+
+    /// The binding on `chord` **that is live with the focus in `focus`**.
+    ///
+    /// `when`'s consumer. A binding whose condition does not hold is `None`
+    /// here, which is the same answer as a chord bound to nothing — and that
+    /// is deliberate: the key must then be swallowed and reported as unbound,
+    /// not fall through to something else.
+    ///
+    /// **One binding per `(mode, chord)`, narrowed rather than overloaded.**
+    /// `when` says *where* a binding is live; it does not let two bindings
+    /// share one chord in one mode. The map is keyed by the mode and the
+    /// chord, so a conditional binding replaces the unconditional one rather
+    /// than sitting beside it, and a user's `keymap.toml` overriding a chord
+    /// still overrides all of it. See this crate's SPEC for what that costs.
+    #[must_use]
+    pub fn live(&self, mode: Mode, chord: &Chord, focus: Focus) -> Option<&Binding> {
+        self.get(mode, chord).filter(|b| b.when.holds(focus))
     }
 
     /// Whether `keys` could still grow into a binding, so the input layer knows
@@ -558,8 +767,65 @@ impl Keymap {
             .any(|(m, c)| *m == mode && c.0.len() > keys.len() && c.0.starts_with(keys))
     }
 
+    /// [`Self::is_partial`], counting only bindings live in `focus`.
+    ///
+    /// A chord held open for a binding that cannot fire where the focus is
+    /// would be a key that does nothing and then eats the next one.
+    #[must_use]
+    pub fn is_partial_live(&self, mode: Mode, keys: &[Key], focus: Focus) -> bool {
+        self.bindings.iter().any(|((m, c), b)| {
+            *m == mode && c.0.len() > keys.len() && c.0.starts_with(keys) && b.when.holds(focus)
+        })
+    }
+
+    /// Every binding live in `focus`, in the keymap's own order.
+    ///
+    /// What the which-key panel draws from, so the panel and the keyboard
+    /// cannot disagree about which keys are live where the user is looking.
+    pub fn iter_live(&self, focus: Focus) -> impl Iterator<Item = (Mode, &Chord, &Binding)> + '_ {
+        self.iter().filter(move |(_, _, b)| b.when.holds(focus))
+    }
+
     pub fn iter(&self) -> impl Iterator<Item = (Mode, &Chord, &Binding)> + '_ {
         self.bindings.iter().map(|((m, c), b)| (*m, c, b))
+    }
+
+    /// The chord that reaches `action` in `mode`, for prose that has to name a
+    /// key.
+    ///
+    /// The reverse of [`Self::get`], and it exists for the same reason the
+    /// which-key panel reads this map instead of a written-down list: a
+    /// sentence that says `<C-Space> e` is wrong the moment the leader moves,
+    /// and it is wrong silently. A caller that wants to tell the user where to
+    /// look asks here and prints whatever comes back.
+    ///
+    /// `None` is a real answer -- a user may have unbound the action -- so the
+    /// sentence must still read without it rather than printing an empty chord.
+    ///
+    /// A normal-mode chord is spelled **as typed through the prefix**, because
+    /// that spelling works from every mode and the sentence is usually read
+    /// at a shell prompt: `n` comes back as `<C-Space> n`. The shortest chord
+    /// wins, so `h` is named rather than its `<C-w> h` alias.
+    #[must_use]
+    pub fn chord_for(&self, mode: Mode, action: &str) -> Option<Chord> {
+        let chord = self
+            .iter()
+            .filter(|(m, _, b)| *m == mode && b.action == action)
+            .map(|(_, c, _)| c)
+            .min_by_key(|c| c.len())?;
+        match self.prefix {
+            Some(prefix) if mode == Mode::Normal => {
+                let rest = if chord.0.first() == Some(&self.leader) {
+                    &chord.0[1..]
+                } else {
+                    &chord.0[..]
+                };
+                let mut keys = vec![prefix];
+                keys.extend_from_slice(rest);
+                Some(Chord(keys))
+            }
+            _ => Some(chord.clone()),
+        }
     }
 
     /// Everything `artm keys check` reports.
@@ -581,6 +847,14 @@ impl Keymap {
                         longer: long.to_string(),
                     });
                 }
+            }
+        }
+
+        // A mode you can enter and not leave is the one key problem that cannot
+        // be worked around from the keyboard, so it is checked first.
+        for mode in self.reachable_modes() {
+            if !self.is_escapable(mode) {
+                problems.push(KeyProblem::StrandedMode { mode });
             }
         }
 
@@ -610,114 +884,386 @@ impl Keymap {
     }
 }
 
-/// The default keymap: `(mode, keys, action)`.
+impl Keymap {
+    /// The modes some binding can switch into, insert excepted.
+    ///
+    /// Insert is never in this list: it is the default, it is where every
+    /// escape leads, and it is the one mode whose unbound keys go to the pane
+    /// rather than being swallowed, so it cannot strand anybody.
+    #[must_use]
+    pub fn reachable_modes(&self) -> Vec<Mode> {
+        let mut modes: Vec<Mode> = self
+            .bindings
+            .values()
+            .filter_map(|b| mode_destination(&b.action))
+            .filter(|m| *m != Mode::Insert)
+            .collect();
+        modes.sort_unstable();
+        modes.dedup();
+        modes
+    }
+
+    /// Whether anything bound in `mode` leads out of it.
+    ///
+    /// A binding back to the mode it is already in does not count: `mode.copy`
+    /// bound inside copy mode is a key that does nothing, and counting it
+    /// would make the check pass on a keymap that still strands the user.
+    #[must_use]
+    pub fn is_escapable(&self, mode: Mode) -> bool {
+        self.bindings.iter().any(|((m, _), b)| {
+            *m == mode && mode_destination(&b.action).is_some_and(|dest| dest != mode)
+        })
+    }
+}
+
+/// The mode a `mode.*` action switches to, if the action is one.
 ///
-/// Deliberately `<C-w>`-flavoured so vim knowledge transfers, with the agentic
-/// bindings under `<leader>` where they are discoverable via which-key.
-pub const DEFAULT_BINDINGS: &[(&str, &str, &str)] = &[
+/// The action spelling is snake_case and [`Mode::parse`] takes kebab-case: one
+/// is a Rust-flavoured identifier, the other is what a config file writes.
+/// `crates/artm/src/keys.rs` has the same translation for the same reason, and
+/// the two must agree — a mode this function failed to recognise would be a
+/// mode the stranding check believed nobody could enter.
+#[must_use]
+pub fn mode_destination(action: &str) -> Option<Mode> {
+    Mode::parse(&action.strip_prefix("mode.")?.replace('_', "-")).ok()
+}
+
+/// The default keymap: `(mode, keys, action, when)`.
+///
+/// Deliberately `<C-w>`-flavoured so vim knowledge transfers.
+///
+/// **One flat namespace, and no default lives under `<leader>`.** The one-shot
+/// prefix resolves the key after it against these bare normal-mode bindings,
+/// so every action here is two keys from anywhere: `<C-Space> h` moves left
+/// from a shell prompt, and `h` does it in normal mode. The agentic bindings
+/// used to sit under `<leader>`, which made pane motion `<C-Space> <C-Space> h`
+/// from insert — three keys for the most common thing artm does — and put two
+/// meanings on letters like `l` (focus right, or rename). Chords longer than
+/// one key are the exceptions and are kept few: `<C-d> <C-d>` is long on
+/// purpose, and `<C-w> …` duplicates single keys for vim's sake. A user's own
+/// `<leader>` bindings still work; the prefix tries them first.
+///
+/// The fourth element is [`When`], which is [`When::EVERYWHERE`] for all but
+/// one of these: `d` is live only with the sidebar focused. It is a column
+/// rather than a second table because a default whose condition lived
+/// somewhere else would be a default `artm keys list` could not print.
+///
+/// **Nothing here is bound in insert mode, and nothing should be.** Every mode
+/// named below is one `<C-Space>` opens; insert mode is where the program in
+/// the pane is typing, and a default binding there takes a key away from it
+/// with no way for it to ask for it back. The agent in the next pane answers
+/// `^A`, `^E`, `^K`, `^L` and the rest exactly because this table leaves them
+/// alone, and so do a shell, a pager and vim. `artm`'s
+/// `ctrl_space_is_the_only_key_the_multiplexer_takes_in_insert_mode` sweeps
+/// every control byte and fails if one of them is ever taken. A *user* may
+/// still bind insert mode in their own `keymap.toml` — that is their pane to
+/// spend — but the defaults may not spend it for them.
+pub const DEFAULT_BINDINGS: &[(&str, &str, &str, When, &str)] = &[
     // --- modes ---
-    ("normal", "i", "mode.insert"),
-    ("normal", "a", "mode.insert"),
-    ("normal", "<CR>", "mode.insert"),
-    ("normal", "<Esc>", "mode.insert"),
-    ("normal", "[", "mode.copy"),
-    ("normal", ":", "mode.command"),
-    ("normal", "r", "mode.pane_resize"),
-    ("copy", "q", "mode.insert"),
-    ("copy", "<Esc>", "mode.insert"),
-    ("copy", "v", "mode.visual"),
-    ("copy", "V", "mode.visual_line"),
-    ("copy", "<C-v>", "mode.visual_block"),
+    ("normal", "i", "mode.insert", When::EVERYWHERE, "type into the pane again"),
+    ("normal", "<Esc>", "mode.insert", When::EVERYWHERE, "type into the pane again"),
+    ("normal", "[", "mode.copy", When::EVERYWHERE, "read back what has scrolled past"),
+    ("normal", ":", "mode.command", When::EVERYWHERE, "type an artm command"),
+    ("normal", "r", "mode.pane_resize", When::EVERYWHERE, "resize panes with the arrow keys"),
+    ("copy", "q", "mode.insert", When::EVERYWHERE, "type into the pane again"),
+    ("copy", "<Esc>", "mode.insert", When::EVERYWHERE, "type into the pane again"),
+    ("copy", "v", "mode.visual", When::EVERYWHERE, "start a selection you extend by moving"),
+    ("copy", "V", "mode.visual_line", When::EVERYWHERE, "start a selection of whole lines"),
+    ("copy", "<C-v>", "mode.visual_block", When::EVERYWHERE, "start a rectangular selection"),
+    // Every mode a binding above can enter needs a binding that leaves it.
+    // Copy mode had one from the start and the other five did not, which made
+    // `:` and `r` one-way doors: a mode with no bindings swallows every key
+    // (see `InputRouter::key`), so nothing in it could be pressed to get out.
+    // `<Esc>` goes one step back the way vim does — visual to copy, copy to
+    // insert — and `q` leaves outright, which is what copy mode already meant
+    // by it. `is_escapable` is the test that keeps this true for modes nobody
+    // has invented yet.
+    ("command", "<Esc>", "mode.insert", When::EVERYWHERE, "type into the pane again"),
+    ("pane-resize", "<Esc>", "mode.insert", When::EVERYWHERE, "type into the pane again"),
+    ("pane-resize", "q", "mode.insert", When::EVERYWHERE, "type into the pane again"),
+    ("pane-resize", "<CR>", "mode.insert", When::EVERYWHERE, "type into the pane again"),
+    ("visual", "<Esc>", "mode.copy", When::EVERYWHERE, "read back what has scrolled past"),
+    ("visual", "q", "mode.insert", When::EVERYWHERE, "type into the pane again"),
+    ("visual-line", "<Esc>", "mode.copy", When::EVERYWHERE, "read back what has scrolled past"),
+    ("visual-line", "q", "mode.insert", When::EVERYWHERE, "type into the pane again"),
+    ("visual-block", "<Esc>", "mode.copy", When::EVERYWHERE, "read back what has scrolled past"),
+    ("visual-block", "q", "mode.insert", When::EVERYWHERE, "type into the pane again"),
     // --- pane focus and layout ---
-    ("normal", "h", "pane.focus_left"),
-    ("normal", "j", "pane.focus_down"),
-    ("normal", "k", "pane.focus_up"),
-    ("normal", "l", "pane.focus_right"),
-    ("normal", "H", "pane.swap_left"),
-    ("normal", "J", "pane.swap_down"),
-    ("normal", "K", "pane.swap_up"),
-    ("normal", "L", "pane.swap_right"),
-    ("normal", "<C-w> h", "pane.focus_left"),
-    ("normal", "<C-w> j", "pane.focus_down"),
-    ("normal", "<C-w> k", "pane.focus_up"),
-    ("normal", "<C-w> l", "pane.focus_right"),
-    ("normal", "w", "pane.next"),
-    ("normal", "W", "pane.prev"),
-    ("normal", "s", "pane.split_rows"),
-    ("normal", "v", "pane.split_cols"),
-    ("normal", "S", "pane.split_rows_agent"),
-    ("normal", "V", "pane.split_cols_agent"),
-    ("normal", "z", "pane.zoom_toggle"),
-    ("normal", "x", "pane.close"),
-    ("normal", "o", "pane.close_others"),
-    ("normal", "=", "pane.equalize"),
-    ("normal", "<C-w> >", "pane.resize_right"),
-    ("normal", "<C-w> <lt>", "pane.resize_left"),
-    ("normal", "<C-w> +", "pane.resize_up"),
-    ("normal", "<C-w> -", "pane.resize_down"),
+    ("normal", "h", "pane.focus_left", When::EVERYWHERE, "move to the pane on the left"),
+    ("normal", "j", "pane.focus_down", When::EVERYWHERE, "move to the pane below"),
+    ("normal", "k", "pane.focus_up", When::EVERYWHERE, "move to the pane above"),
+    ("normal", "l", "pane.focus_right", When::EVERYWHERE, "move to the pane on the right"),
+    ("normal", "H", "pane.swap_left", When::EVERYWHERE, "swap this pane with the one on its left"),
+    ("normal", "J", "pane.swap_down", When::EVERYWHERE, "swap this pane with the one below"),
+    ("normal", "K", "pane.swap_up", When::EVERYWHERE, "swap this pane with the one above"),
+    (
+        "normal",
+        "L",
+        "pane.swap_right",
+        When::EVERYWHERE,
+        "swap this pane with the one on its right",
+    ),
+    ("normal", "<C-w> h", "pane.focus_left", When::EVERYWHERE, "move to the pane on the left"),
+    ("normal", "<C-w> j", "pane.focus_down", When::EVERYWHERE, "move to the pane below"),
+    ("normal", "<C-w> k", "pane.focus_up", When::EVERYWHERE, "move to the pane above"),
+    ("normal", "<C-w> l", "pane.focus_right", When::EVERYWHERE, "move to the pane on the right"),
+    ("normal", "w", "pane.next", When::EVERYWHERE, "move the cursor to the next pane"),
+    ("normal", "W", "pane.prev", When::EVERYWHERE, "move the cursor to the previous pane"),
+    ("normal", "s", "pane.split_rows", When::EVERYWHERE, "split this pane left and right"),
+    ("normal", "v", "pane.split_cols", When::EVERYWHERE, "split this pane top and bottom"),
+    (
+        "normal",
+        "S",
+        "pane.split_rows_agent",
+        When::EVERYWHERE,
+        "split left and right, with an agent in the new pane",
+    ),
+    (
+        "normal",
+        "V",
+        "pane.split_cols_agent",
+        When::EVERYWHERE,
+        "split top and bottom, with an agent in the new pane",
+    ),
+    (
+        "normal",
+        "z",
+        "pane.zoom_toggle",
+        When::EVERYWHERE,
+        "make this pane the whole tab, or put it back",
+    ),
+    ("normal", "x", "pane.close", When::EVERYWHERE, "close this pane"),
+    ("normal", "o", "pane.close_others", When::EVERYWHERE, "close every other pane in this tab"),
+    ("normal", "=", "pane.equalize", When::EVERYWHERE, "give every pane the same size"),
+    ("normal", "<C-w> >", "pane.resize_right", When::EVERYWHERE, "make this pane wider"),
+    ("normal", "<C-w> <lt>", "pane.resize_left", When::EVERYWHERE, "make this pane narrower"),
+    ("normal", "<C-w> +", "pane.resize_up", When::EVERYWHERE, "make this pane shorter"),
+    ("normal", "<C-w> -", "pane.resize_down", When::EVERYWHERE, "make this pane taller"),
     // --- tabs and sessions ---
-    ("normal", "t", "tab.new"),
-    ("normal", "g t", "tab.next"),
-    ("normal", "g T", "tab.prev"),
-    ("normal", "d", "client.detach"),
-    ("normal", "Q", "session.kill"),
-    ("normal", "<leader> s", "session.picker"),
-    ("normal", "<leader> S", "session.new"),
-    ("normal", "<leader> w", "workspace.picker"),
+    ("normal", "t", "tab.new", When::EVERYWHERE, "open a new tab"),
+    ("normal", "<Tab>", "tab.next", When::EVERYWHERE, "go to the next tab"),
+    ("normal", "<S-Tab>", "tab.prev", When::EVERYWHERE, "go to the previous tab"),
+    // **Detaching takes two keys, and neither of them is `d`.**
+    //
+    // `d` used to be `client.detach`: one keystroke, no confirmation, and it
+    // ended the session the user was looking at — one letter from
+    // `<leader> d`, which opens the dashboard. Two keys a letter apart, one of
+    // them destructive, is a trap whichever way round you learn them.
+    //
+    // `<C-d> <C-d>` is the closing sequence now, and the doubling is what makes
+    // it deliberate: a chord waits for the user rather than for a clock, so a
+    // single `<C-d>` in normal mode is reported as pending and the next key
+    // that cannot continue it leaves the chord bound to nothing. `<C-d>` being
+    // in `keymap.passthrough.always` costs nothing here — that list is
+    // consulted **only in insert mode** (`InputRouter::key`, and
+    // `Keymap::check` reports a `PassthroughConflict` only for insert), so a
+    // shell still gets its EOF and a chord in normal mode is unaffected. Copy
+    // mode's `<C-d>` is a half page and stays: a different mode is a different
+    // keyboard.
+    //
+    // This replaces the *detach*, and only that. `Q` still kills the session
+    // and `artm kill-server` still ends the daemon; those are the other two
+    // endings and neither moved.
+    ("normal", "<C-d> <C-d>", "client.detach", When::EVERYWHERE, "leave artm; the runs keep going"),
+    ("normal", "Q", "session.kill", When::EVERYWHERE, "end this project and everything in it"),
+    // `d` in the **sidebar**: close the element the cursor is on, whatever kind
+    // it is — a project, a tab, an agent or a shell. The letter was free the
+    // moment detach stopped using it, and this is `when`'s first consumer: the
+    // one default in this table with a condition on it. In the view the chord
+    // resolves to nothing and is swallowed, which is what every unbound key
+    // outside insert mode does.
+    (
+        "normal",
+        "d",
+        "tree.close",
+        When::on(Focus::Tree),
+        "close what the cursor is on, asking first",
+    ),
+    // The tree is the picker, so the three keys that used to promise one
+    // focus it; `<CR>` is what commits to the project the cursor is in, which
+    // is the one gesture that costs something — attaching re-sends a size, and
+    // the daemon applies it to the whole session.
+    ("normal", "<CR>", "tree.enter", When::EVERYWHERE, "open what the cursor is on"),
+    ("normal", "P", "session.picker", When::EVERYWHERE, "switch to another project"),
+    ("normal", "O", "session.new", When::EVERYWHERE, "start a new project"),
+    ("normal", "M", "workspace.picker", When::EVERYWHERE, "switch to another workspace"),
     // --- copy mode motions ---
-    ("copy", "h", "copy.left"),
-    ("copy", "j", "copy.down"),
-    ("copy", "k", "copy.up"),
-    ("copy", "l", "copy.right"),
-    ("copy", "w", "copy.word_forward"),
-    ("copy", "b", "copy.word_back"),
-    ("copy", "e", "copy.word_end"),
-    ("copy", "0", "copy.line_start"),
-    ("copy", "^", "copy.line_first_nonblank"),
-    ("copy", "$", "copy.line_end"),
-    ("copy", "g g", "copy.top"),
-    ("copy", "G", "copy.bottom"),
-    ("copy", "<C-u>", "copy.half_page_up"),
-    ("copy", "<C-d>", "copy.half_page_down"),
-    ("copy", "/", "search.forward"),
-    ("copy", "?", "search.backward"),
-    ("copy", "n", "search.next"),
-    ("copy", "N", "search.prev"),
-    ("copy", "y", "copy.yank"),
-    ("copy", "Y", "copy.yank_line"),
-    ("copy", "g p", "copy.prev_prompt"),
-    ("copy", "g n", "copy.next_prompt"),
-    ("copy", "g o", "copy.open_under_cursor"),
+    ("copy", "h", "copy.left", When::EVERYWHERE, "left one column"),
+    ("copy", "j", "copy.down", When::EVERYWHERE, "down one line"),
+    ("copy", "k", "copy.up", When::EVERYWHERE, "up one line"),
+    ("copy", "l", "copy.right", When::EVERYWHERE, "right one column"),
+    ("copy", "w", "copy.word_forward", When::EVERYWHERE, "forward one word"),
+    ("copy", "b", "copy.word_back", When::EVERYWHERE, "back one word"),
+    ("copy", "e", "copy.word_end", When::EVERYWHERE, "to the end of this word"),
+    ("copy", "0", "copy.line_start", When::EVERYWHERE, "to the start of the line"),
+    ("copy", "^", "copy.line_first_nonblank", When::EVERYWHERE, "to the first thing on the line"),
+    ("copy", "$", "copy.line_end", When::EVERYWHERE, "to the end of the line"),
+    ("copy", "g g", "copy.top", When::EVERYWHERE, "to the oldest line kept"),
+    ("copy", "G", "copy.bottom", When::EVERYWHERE, "back to the live screen"),
+    ("copy", "<C-u>", "copy.half_page_up", When::EVERYWHERE, "up half a screen"),
+    ("copy", "<C-d>", "copy.half_page_down", When::EVERYWHERE, "down half a screen"),
+    ("copy", "/", "search.forward", When::EVERYWHERE, "search forward through the history"),
+    ("copy", "?", "search.backward", When::EVERYWHERE, "search back through the history"),
+    ("copy", "n", "search.next", When::EVERYWHERE, "go to the next match"),
+    ("copy", "N", "search.prev", When::EVERYWHERE, "go to the previous match"),
+    ("copy", "y", "copy.yank", When::EVERYWHERE, "copy the selection"),
+    ("copy", "Y", "copy.yank_line", When::EVERYWHERE, "copy this line"),
+    ("copy", "g p", "copy.prev_prompt", When::EVERYWHERE, "to the previous shell prompt"),
+    ("copy", "g n", "copy.next_prompt", When::EVERYWHERE, "to the next shell prompt"),
+    ("copy", "g o", "copy.open_under_cursor", When::EVERYWHERE, "open what is under the cursor"),
+    // --- the visual modes, which are copy mode with a selection ---
+    //
+    // The same motions again, in each of the three. They were *missing* rather
+    // than deliberately absent: `v`, `V` and `<C-v>` were bound from the first
+    // commit and the modes they enter bound nothing but their own way out, so a
+    // selection could be started and then not extended — and a mode swallows
+    // every key it has no binding for, so `v` then `w` was a key that vanished.
+    //
+    // Listed per mode rather than inherited, because a keymap with inheritance
+    // is a keymap where `artm keys list` no longer tells you what a mode does,
+    // and this file is the one place that answer comes from. The cost is three
+    // copies of one list, which `motions_are_bound_in_every_mode_that_selects`
+    // holds in step.
+    ("visual", "h", "copy.left", When::EVERYWHERE, "left one column"),
+    ("visual", "j", "copy.down", When::EVERYWHERE, "down one line"),
+    ("visual", "k", "copy.up", When::EVERYWHERE, "up one line"),
+    ("visual", "l", "copy.right", When::EVERYWHERE, "right one column"),
+    ("visual", "w", "copy.word_forward", When::EVERYWHERE, "forward one word"),
+    ("visual", "b", "copy.word_back", When::EVERYWHERE, "back one word"),
+    ("visual", "e", "copy.word_end", When::EVERYWHERE, "to the end of this word"),
+    ("visual", "0", "copy.line_start", When::EVERYWHERE, "to the start of the line"),
+    ("visual", "^", "copy.line_first_nonblank", When::EVERYWHERE, "to the first thing on the line"),
+    ("visual", "$", "copy.line_end", When::EVERYWHERE, "to the end of the line"),
+    ("visual", "g g", "copy.top", When::EVERYWHERE, "to the oldest line kept"),
+    ("visual", "G", "copy.bottom", When::EVERYWHERE, "back to the live screen"),
+    ("visual", "<C-u>", "copy.half_page_up", When::EVERYWHERE, "up half a screen"),
+    ("visual", "<C-d>", "copy.half_page_down", When::EVERYWHERE, "down half a screen"),
+    ("visual", "y", "copy.yank", When::EVERYWHERE, "copy the selection"),
+    ("visual", "/", "search.forward", When::EVERYWHERE, "search forward through the history"),
+    ("visual", "?", "search.backward", When::EVERYWHERE, "search back through the history"),
+    ("visual", "n", "search.next", When::EVERYWHERE, "go to the next match"),
+    ("visual", "N", "search.prev", When::EVERYWHERE, "go to the previous match"),
+    ("visual-line", "h", "copy.left", When::EVERYWHERE, "left one column"),
+    ("visual-line", "j", "copy.down", When::EVERYWHERE, "down one line"),
+    ("visual-line", "k", "copy.up", When::EVERYWHERE, "up one line"),
+    ("visual-line", "l", "copy.right", When::EVERYWHERE, "right one column"),
+    ("visual-line", "w", "copy.word_forward", When::EVERYWHERE, "forward one word"),
+    ("visual-line", "b", "copy.word_back", When::EVERYWHERE, "back one word"),
+    ("visual-line", "e", "copy.word_end", When::EVERYWHERE, "to the end of this word"),
+    ("visual-line", "0", "copy.line_start", When::EVERYWHERE, "to the start of the line"),
+    (
+        "visual-line",
+        "^",
+        "copy.line_first_nonblank",
+        When::EVERYWHERE,
+        "to the first thing on the line",
+    ),
+    ("visual-line", "$", "copy.line_end", When::EVERYWHERE, "to the end of the line"),
+    ("visual-line", "g g", "copy.top", When::EVERYWHERE, "to the oldest line kept"),
+    ("visual-line", "G", "copy.bottom", When::EVERYWHERE, "back to the live screen"),
+    ("visual-line", "<C-u>", "copy.half_page_up", When::EVERYWHERE, "up half a screen"),
+    ("visual-line", "<C-d>", "copy.half_page_down", When::EVERYWHERE, "down half a screen"),
+    ("visual-line", "y", "copy.yank", When::EVERYWHERE, "copy the selection"),
+    ("visual-line", "/", "search.forward", When::EVERYWHERE, "search forward through the history"),
+    ("visual-line", "?", "search.backward", When::EVERYWHERE, "search back through the history"),
+    ("visual-line", "n", "search.next", When::EVERYWHERE, "go to the next match"),
+    ("visual-line", "N", "search.prev", When::EVERYWHERE, "go to the previous match"),
+    ("visual-block", "h", "copy.left", When::EVERYWHERE, "left one column"),
+    ("visual-block", "j", "copy.down", When::EVERYWHERE, "down one line"),
+    ("visual-block", "k", "copy.up", When::EVERYWHERE, "up one line"),
+    ("visual-block", "l", "copy.right", When::EVERYWHERE, "right one column"),
+    ("visual-block", "w", "copy.word_forward", When::EVERYWHERE, "forward one word"),
+    ("visual-block", "b", "copy.word_back", When::EVERYWHERE, "back one word"),
+    ("visual-block", "e", "copy.word_end", When::EVERYWHERE, "to the end of this word"),
+    ("visual-block", "0", "copy.line_start", When::EVERYWHERE, "to the start of the line"),
+    (
+        "visual-block",
+        "^",
+        "copy.line_first_nonblank",
+        When::EVERYWHERE,
+        "to the first thing on the line",
+    ),
+    ("visual-block", "$", "copy.line_end", When::EVERYWHERE, "to the end of the line"),
+    ("visual-block", "g g", "copy.top", When::EVERYWHERE, "to the oldest line kept"),
+    ("visual-block", "G", "copy.bottom", When::EVERYWHERE, "back to the live screen"),
+    ("visual-block", "<C-u>", "copy.half_page_up", When::EVERYWHERE, "up half a screen"),
+    ("visual-block", "<C-d>", "copy.half_page_down", When::EVERYWHERE, "down half a screen"),
+    ("visual-block", "y", "copy.yank", When::EVERYWHERE, "copy the selection"),
+    ("visual-block", "/", "search.forward", When::EVERYWHERE, "search forward through the history"),
+    ("visual-block", "?", "search.backward", When::EVERYWHERE, "search back through the history"),
+    ("visual-block", "n", "search.next", When::EVERYWHERE, "go to the next match"),
+    ("visual-block", "N", "search.prev", When::EVERYWHERE, "go to the previous match"),
     // --- the agentic bindings, which are the point of the product ---
-    ("normal", "<leader> a", "agent.picker"),
-    ("normal", "<leader> d", "view.dashboard"),
-    ("normal", "<leader> n", "agent.focus_next_awaiting"),
-    ("normal", "<leader> N", "agent.focus_prev_awaiting"),
-    ("normal", "] a", "agent.next_pane"),
-    ("normal", "[ a", "agent.prev_pane"),
-    ("normal", "] w", "agent.next_changed"),
-    ("normal", "[ w", "agent.prev_changed"),
-    ("normal", "<leader> g", "agent.spawn"),
-    ("normal", "<leader> G", "agent.spawn_in_new_worktree"),
-    ("normal", "<leader> r", "run.restart"),
-    ("normal", "<leader> i", "run.interrupt"),
-    ("normal", "<leader> K", "run.kill"),
-    ("normal", "<leader> l", "run.set_label"),
-    ("normal", "<leader> p", "run.send_prompt"),
-    ("normal", "<leader> b", "agent.broadcast"),
-    ("normal", "<leader> t", "view.transcript"),
-    ("normal", "<leader> e", "view.event_log"),
-    ("normal", "<leader> f", "worktree.picker"),
-    ("normal", "<leader> F", "worktree.new_session"),
-    ("normal", "<leader> c", "run.cancel"),
-    ("normal", "<leader> ?", "view.which_key"),
-    ("normal", "<leader> :", "mode.command"),
+    ("normal", "a", "agent.picker", When::EVERYWHERE, "pick an agent from a list"),
+    ("normal", "D", "view.dashboard", When::EVERYWHERE, "show every run and what it is doing"),
+    (
+        "normal",
+        "n",
+        "agent.focus_next_awaiting",
+        When::EVERYWHERE,
+        "jump to the next agent waiting on you",
+    ),
+    (
+        "normal",
+        "N",
+        "agent.focus_prev_awaiting",
+        When::EVERYWHERE,
+        "jump back to the previous agent waiting on you",
+    ),
+    ("normal", ".", "agent.next_pane", When::EVERYWHERE, "show the next agent's screen"),
+    ("normal", ",", "agent.prev_pane", When::EVERYWHERE, "show the previous agent's screen"),
+    (
+        "normal",
+        "}",
+        "agent.next_changed",
+        When::EVERYWHERE,
+        "jump to the next worktree with changes in it",
+    ),
+    (
+        "normal",
+        "{",
+        "agent.prev_changed",
+        When::EVERYWHERE,
+        "jump back to the previous worktree with changes",
+    ),
+    ("normal", "g", "agent.spawn", When::EVERYWHERE, "start an agent"),
+    (
+        "normal",
+        "G",
+        "agent.spawn_in_new_worktree",
+        When::EVERYWHERE,
+        "start an agent on a branch of its own",
+    ),
+    ("normal", "R", "run.restart", When::EVERYWHERE, "start this agent again"),
+    ("normal", "I", "run.interrupt", When::EVERYWHERE, "interrupt this agent's turn"),
+    ("normal", "X", "run.kill", When::EVERYWHERE, "end this agent"),
+    ("normal", "m", "run.set_label", When::EVERYWHERE, "rename this agent"),
+    ("normal", "p", "run.send_prompt", When::EVERYWHERE, "type a prompt to this agent"),
+    ("normal", "b", "agent.broadcast", When::EVERYWHERE, "send one prompt to every agent"),
+    (
+        "normal",
+        "T",
+        "view.transcript",
+        When::EVERYWHERE,
+        "show this agent's turn, as artm recorded it",
+    ),
+    (
+        "normal",
+        "e",
+        "view.event_log",
+        When::EVERYWHERE,
+        "show what has happened since you attached",
+    ),
+    ("normal", "f", "worktree.picker", When::EVERYWHERE, "go to a worktree artm made"),
+    ("normal", "F", "worktree.new_session", When::EVERYWHERE, "start a project on a new branch"),
+    ("normal", "c", "run.cancel", When::EVERYWHERE, "cancel what this agent is doing"),
+    ("normal", "?", "view.which_key", When::EVERYWHERE, "show these keys"),
 ];
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::schema::KeymapConfig;
+    use crate::schema::{BindSpec, KeymapConfig};
 
     #[test]
     fn single_keys_and_named_keys_parse() {
@@ -774,6 +1320,26 @@ mod tests {
             let shown = k.to_string();
             assert_eq!(Key::parse(&shown).unwrap(), k, "{text} displayed as {shown}");
         }
+    }
+
+    /// The default has to be reachable from insert mode, which is where an
+    /// artm session mostly is, so it cannot be a printable key.
+    #[test]
+    fn the_default_leader_is_ctrl_space_and_so_are_the_switch_and_the_prefix() {
+        let cfg = crate::schema::KeymapConfig::default();
+        let map = Keymap::resolve(&cfg).expect("the defaults must resolve");
+        let ctrl_space = Key::parse("<C-Space>").expect("a key artm's own default names");
+        assert_eq!(map.leader, ctrl_space);
+        assert_eq!(map.mode_switch, ctrl_space);
+        assert_eq!(map.prefix, Some(ctrl_space));
+        // No default is under the leader any more: the prefix reaches the
+        // bare keys, so `<C-Space> n` is `n`, from either mode.
+        assert!(
+            map.iter().all(|(_, c, _)| c.0.first() != Some(&ctrl_space)),
+            "every default is a bare key the prefix reaches"
+        );
+        let n = Chord::parse("n", Some(&ctrl_space)).expect("a key");
+        assert!(map.get(Mode::Normal, &n).is_some());
     }
 
     #[test]
@@ -835,6 +1401,88 @@ mod tests {
         assert!(err.contains("did you mean"), "a near miss should suggest: {err}");
     }
 
+    /// The bug this test exists for: `:` entered command mode, command mode
+    /// bound nothing, every key in it was swallowed, and the mode switch is
+    /// only the mode switch in insert mode — so the only way back out was to
+    /// kill the client. Five of the six modes a default binding can enter were
+    /// like that; copy mode was the one that was not.
+    #[test]
+    fn every_mode_a_binding_can_enter_can_also_be_left() {
+        let map = Keymap::resolve(&KeymapConfig::default()).expect("defaults must resolve");
+        let reachable = map.reachable_modes();
+        assert!(
+            reachable.contains(&Mode::Command) && reachable.contains(&Mode::Visual),
+            "the modes the bug was about must be in the list: {reachable:?}"
+        );
+        for mode in reachable {
+            assert!(map.is_escapable(mode), "{} mode is a one-way door", mode.name());
+        }
+        assert!(
+            !map.check(&BTreeMap::new())
+                .iter()
+                .any(|p| matches!(p, KeyProblem::StrandedMode { .. })),
+            "and `artm keys check` agrees"
+        );
+    }
+
+    /// A user keymap can recreate the trap, and `artm keys check` is where
+    /// that is said out loud. `crates/artm/src/keys.rs` has the other half:
+    /// the mode switch leaves a mode that has no binding to leave it.
+    #[test]
+    fn a_keymap_that_strands_you_is_reported() {
+        let cfg = KeymapConfig {
+            unbind: vec![crate::schema::UnbindSpec {
+                keys: "<Esc>".to_owned(),
+                mode: vec!["command".to_owned()],
+            }],
+            ..KeymapConfig::default()
+        };
+        let map = Keymap::resolve(&cfg).expect("the keymap resolves; it is just a trap");
+        assert!(!map.is_escapable(Mode::Command));
+        let problems = map.check(&BTreeMap::new());
+        assert!(
+            problems.contains(&KeyProblem::StrandedMode { mode: Mode::Command }),
+            "{problems:?}"
+        );
+        let text = KeyProblem::StrandedMode { mode: Mode::Command }.to_string();
+        assert!(text.contains("entered and not left"), "{text}");
+    }
+
+    /// A mode whose only way out points at itself is still a trap.
+    #[test]
+    fn a_mode_that_only_switches_to_itself_is_not_escapable() {
+        let cfg = KeymapConfig {
+            base: "replace".to_owned(),
+            bind: vec![
+                BindSpec {
+                    keys: ":".to_owned(),
+                    mode: vec!["normal".to_owned()],
+                    action: "mode.command".to_owned(),
+                    ..BindSpec::default()
+                },
+                BindSpec {
+                    keys: "<Esc>".to_owned(),
+                    mode: vec!["command".to_owned()],
+                    action: "mode.command".to_owned(),
+                    ..BindSpec::default()
+                },
+            ],
+            ..KeymapConfig::default()
+        };
+        let map = Keymap::resolve(&cfg).expect("resolves");
+        assert!(!map.is_escapable(Mode::Command), "a key that re-enters the mode is not a way out");
+    }
+
+    /// The translation this crate and `artm/src/keys.rs` both do, which must
+    /// agree or the stranding check would believe a mode is unreachable.
+    #[test]
+    fn a_mode_action_names_the_mode_it_switches_to() {
+        assert_eq!(mode_destination("mode.visual_line"), Some(Mode::VisualLine));
+        assert_eq!(mode_destination("mode.insert"), Some(Mode::Insert));
+        assert_eq!(mode_destination("mode.nonsense"), None);
+        assert_eq!(mode_destination("agent.picker"), None);
+    }
+
     /// The default keymap must itself be coherent, or everyone inherits the bug.
     #[test]
     fn the_default_keymap_resolves_and_is_free_of_unintended_ambiguity() {
@@ -863,9 +1511,213 @@ mod tests {
         let l = map.leader;
         let bare = Chord::parse("[", Some(&l)).unwrap();
         let longer = Chord::parse("[ a", Some(&l)).unwrap();
+        let mut map = map;
+        map.bindings.insert(
+            (Mode::Normal, longer.clone()),
+            Binding {
+                action: "agent.prev_pane".into(),
+                args: toml::Table::new(),
+                when: When::EVERYWHERE,
+                desc: None,
+            },
+        );
         assert_eq!(map.get(Mode::Normal, &bare).unwrap().action, "mode.copy");
         assert_eq!(map.get(Mode::Normal, &longer).unwrap().action, "agent.prev_pane");
         assert!(map.is_partial(Mode::Normal, &[Key::char('[')]), "input must wait for more");
+    }
+
+    // ------------------------------------------------------- the when clause
+
+    /// An unevaluated condition is worse than no condition: a binding artm
+    /// cannot place is one that silently never fires, which is
+    /// indistinguishable from one nobody presses. If this regresses, a typo in
+    /// a `when` clause becomes a key that does nothing for ever, with nothing
+    /// on screen to say so.
+    #[test]
+    fn an_unknown_when_key_fails_the_load_the_way_an_unknown_action_does() {
+        let mut cfg = KeymapConfig::default();
+        let mut when = toml::Table::new();
+        when.insert("pane_kind".to_owned(), toml::Value::String("run".to_owned()));
+        cfg.bind.push(BindSpec {
+            mode: vec!["normal".to_owned()],
+            keys: "g x".to_owned(),
+            action: "run.interrupt".to_owned(),
+            when,
+            ..BindSpec::default()
+        });
+        let err = Keymap::resolve(&cfg).expect_err("an unknown when key must not load");
+        let text = err.to_string();
+        assert!(text.contains("pane_kind"), "the refusal must name the key: {text}");
+        assert!(text.contains("focus"), "and what was expected instead: {text}");
+    }
+
+    /// `focus` takes the pane roles the client draws and nothing else. A role
+    /// nobody draws is the same failure as an unknown key, one level down.
+    #[test]
+    fn a_focus_no_pane_role_names_fails_the_load() {
+        let mut cfg = KeymapConfig::default();
+        let mut when = toml::Table::new();
+        when.insert("focus".to_owned(), toml::Value::String("sidebar".to_owned()));
+        cfg.bind.push(BindSpec {
+            mode: vec!["normal".to_owned()],
+            keys: "g x".to_owned(),
+            action: "run.interrupt".to_owned(),
+            when,
+            ..BindSpec::default()
+        });
+        let err = Keymap::resolve(&cfg).expect_err("an unknown focus must not load");
+        assert!(err.to_string().contains("sidebar"), "{err}");
+
+        // And a value of the wrong *type*, which is the other way a hand-written
+        // clause goes wrong.
+        let mut cfg = KeymapConfig::default();
+        let mut when = toml::Table::new();
+        when.insert("focus".to_owned(), toml::Value::Integer(1));
+        cfg.bind.push(BindSpec {
+            mode: vec!["normal".to_owned()],
+            keys: "g x".to_owned(),
+            action: "run.interrupt".to_owned(),
+            when,
+            ..BindSpec::default()
+        });
+        assert!(Keymap::resolve(&cfg).is_err(), "when.focus is a string or it is a mistake");
+    }
+
+    /// The closed list and the documentation must say the same thing. If this
+    /// fails somebody added a `when` key without writing down what it means,
+    /// which is how a config option becomes folklore.
+    #[test]
+    fn when_keys_are_the_ones_the_documentation_names() {
+        assert_eq!(WHEN_KEYS, &["focus"], "artm-config/SPEC.md names exactly these");
+        assert_eq!(FOCUS_ROLES, &["tree", "view"], "and exactly these roles");
+        for role in FOCUS_ROLES {
+            assert_eq!(Focus::parse(role).unwrap().name(), *role, "{role} must round-trip");
+        }
+    }
+
+    /// `when = { focus = "tree" }` makes a binding live in the sidebar and
+    /// inert in the view. This is the clause's whole purpose; if it regresses,
+    /// either `d` kills something from the view or it stops working in the
+    /// sidebar.
+    #[test]
+    fn a_focus_scoped_binding_is_live_in_that_pane_and_inert_in_the_other() {
+        let map = Keymap::resolve(&KeymapConfig::default()).unwrap();
+        let d = Chord::parse("d", Some(&map.leader)).unwrap();
+        assert_eq!(
+            map.get(Mode::Normal, &d).map(|b| b.action.as_str()),
+            Some("tree.close"),
+            "the keymap holds it whatever the focus is: `artm keys list` must print it"
+        );
+        assert_eq!(
+            map.live(Mode::Normal, &d, Focus::Tree).map(|b| b.action.as_str()),
+            Some("tree.close"),
+            "live with the sidebar focused"
+        );
+        assert!(
+            map.live(Mode::Normal, &d, Focus::View).is_none(),
+            "and not live in the view, where `d` must mean nothing at all"
+        );
+        assert_eq!(
+            map.get(Mode::Normal, &d).unwrap().when.describe().as_deref(),
+            Some("focus=tree"),
+            "and it says where it is live"
+        );
+    }
+
+    /// A binding with no `when` is live everywhere, which is every default but
+    /// one. If this regresses the clause has stopped meaning "narrow" and
+    /// started meaning "require".
+    #[test]
+    fn a_binding_with_no_when_clause_is_live_in_every_pane() {
+        let map = Keymap::resolve(&KeymapConfig::default()).unwrap();
+        let q = Chord::parse("Q", Some(&map.leader)).unwrap();
+        for focus in [Focus::Tree, Focus::View] {
+            assert_eq!(
+                map.live(Mode::Normal, &q, focus).map(|b| b.action.as_str()),
+                Some("session.kill"),
+                "{focus:?}"
+            );
+        }
+        assert!(
+            map.iter().filter(|(_, _, b)| !b.when.is_everywhere()).count() == 1,
+            "exactly one default carries a condition; adding another is a decision, not a tweak"
+        );
+    }
+
+    // ------------------------------------------------------ the two endings
+
+    /// `d` detached in one keystroke, with no confirmation, a letter away from
+    /// `<leader> d`'s dashboard. If this regresses the trap is back.
+    #[test]
+    fn plain_d_in_normal_mode_no_longer_detaches() {
+        let map = Keymap::resolve(&KeymapConfig::default()).unwrap();
+        let d = Chord::parse("d", Some(&map.leader)).unwrap();
+        assert_ne!(
+            map.get(Mode::Normal, &d).map(|b| b.action.as_str()),
+            Some("client.detach"),
+            "`d` must not be the detach"
+        );
+        assert!(
+            !DEFAULT_BINDINGS.iter().any(|(mode, keys, action, _, _)| *mode == "normal"
+                && *keys == "d"
+                && *action == "client.detach"),
+            "and the table must not carry it either"
+        );
+    }
+
+    /// The closing sequence, and the three things it is not. `Q` still kills
+    /// the session and `artm kill-server` still ends the daemon; this replaced
+    /// the *detach* and nothing else.
+    #[test]
+    fn the_closing_sequence_is_c_d_twice_and_the_other_endings_are_unchanged() {
+        let map = Keymap::resolve(&KeymapConfig::default()).unwrap();
+        let pair = Chord::parse("<C-d> <C-d>", Some(&map.leader)).unwrap();
+        assert_eq!(map.get(Mode::Normal, &pair).map(|b| b.action.as_str()), Some("client.detach"));
+        let single = Chord::parse("<C-d>", Some(&map.leader)).unwrap();
+        assert!(
+            map.get(Mode::Normal, &single).is_none(),
+            "one <C-d> must do nothing; the doubling is what makes it deliberate"
+        );
+        assert!(
+            map.is_partial(Mode::Normal, &[Key::ctrl('d')]),
+            "and the first one must open a chord rather than be swallowed"
+        );
+        let q = Chord::parse("Q", Some(&map.leader)).unwrap();
+        assert_eq!(map.get(Mode::Normal, &q).map(|b| b.action.as_str()), Some("session.kill"));
+    }
+
+    /// `<C-d>` is in `keymap.passthrough.always`, and that list is **insert
+    /// mode's**: a chord in normal mode is unaffected, and `Keymap::check`
+    /// reports a `PassthroughConflict` only for insert. If this regresses,
+    /// either the detach chord is reported as a conflict it is not, or a shell
+    /// stops getting its EOF.
+    #[test]
+    fn the_detach_chord_is_not_a_passthrough_conflict_because_that_list_is_insert_modes() {
+        let cfg = KeymapConfig::default();
+        assert!(
+            cfg.passthrough.always.iter().any(|k| k == "<C-d>"),
+            "this test is about <C-d> being in that list: {:?}",
+            cfg.passthrough.always
+        );
+        let map = Keymap::resolve(&cfg).unwrap();
+        assert!(
+            map.passthrough.contains(&Key::ctrl('d')),
+            "the resolved keymap must still pass <C-d> to the pane in insert mode"
+        );
+        let conflicts: Vec<_> = map
+            .check(&BTreeMap::new())
+            .into_iter()
+            .filter(|p| matches!(p, KeyProblem::PassthroughConflict { .. }))
+            .collect();
+        assert!(conflicts.is_empty(), "{conflicts:?}");
+
+        // Copy mode's own `<C-d>` is a half page, in a different mode, and
+        // stays: a different mode is a different keyboard.
+        let single = Chord::parse("<C-d>", Some(&map.leader)).unwrap();
+        assert_eq!(
+            map.get(Mode::Copy, &single).map(|b| b.action.as_str()),
+            Some("copy.half_page_down")
+        );
     }
 
     /// The whole reason `Esc` is not the mode switch.
@@ -879,9 +1731,51 @@ mod tests {
         );
     }
 
+    /// A visual mode with no motions is a selection that cannot be extended,
+    /// and a mode swallows every key it has no binding for — so `v` then `w`
+    /// used to be a keystroke that vanished. If this regresses, one of the
+    /// three visual modes quietly stops being able to select anything.
+    #[test]
+    fn motions_are_bound_in_every_mode_that_selects() {
+        let map = Keymap::resolve(&KeymapConfig::default()).unwrap();
+        let in_copy: Vec<String> = map
+            .iter()
+            .filter(|(m, _, _)| *m == Mode::Copy)
+            .map(|(_, _, b)| b.action.clone())
+            .filter(|a| {
+                // The prompt motions and `g o` are refusals rather than
+                // motions, and `Y` needs no selection; everything else copy
+                // mode can do to a cursor, a visual mode must be able to do.
+                a.starts_with("copy.")
+                    && !matches!(
+                        a.as_str(),
+                        "copy.prev_prompt"
+                            | "copy.next_prompt"
+                            | "copy.open_under_cursor"
+                            | "copy.yank_line"
+                    )
+            })
+            .collect();
+        assert!(in_copy.len() > 10, "copy mode's own motions: {in_copy:?}");
+        for mode in [Mode::Visual, Mode::VisualLine, Mode::VisualBlock] {
+            let here: Vec<String> = map
+                .iter()
+                .filter(|(m, _, _)| *m == mode)
+                .map(|(_, _, b)| b.action.clone())
+                .collect();
+            for action in &in_copy {
+                assert!(
+                    here.contains(action),
+                    "{} does not bind {action}, so a selection cannot be extended by it",
+                    mode.name()
+                );
+            }
+        }
+    }
+
     #[test]
     fn every_default_action_is_in_a_known_namespace() {
-        for (_, keys, action) in DEFAULT_BINDINGS {
+        for (_, keys, action, _, _) in DEFAULT_BINDINGS {
             validate_action(action)
                 .unwrap_or_else(|e| panic!("default binding {keys:?} -> {action:?}: {e}"));
         }
@@ -969,6 +1863,118 @@ mod tests {
         assert!(
             !problems.iter().any(|p| matches!(p, KeyProblem::PassthroughConflict { .. })),
             "the defaults bind <Esc> in normal mode and <C-d> in copy mode on purpose: {problems:?}"
+        );
+    }
+
+    /// Prose that names a key reads it from here, so a rebound leader moves the
+    /// sentence too.
+    #[test]
+    fn an_action_can_be_asked_which_key_reaches_it() {
+        let map = Keymap::resolve(&crate::schema::KeymapConfig::default()).unwrap();
+        let chord = map.chord_for(Mode::Normal, "view.event_log").expect("bound by default");
+        assert_eq!(chord.to_string(), "<C-Space> e");
+
+        let moved = crate::schema::KeymapConfig {
+            prefix: "<C-a>".into(),
+            ..crate::schema::KeymapConfig::default()
+        };
+        let map = Keymap::resolve(&moved).unwrap();
+        assert_eq!(
+            map.chord_for(Mode::Normal, "view.event_log").map(|c| c.to_string()).as_deref(),
+            Some("<C-a> e"),
+            "the sentence follows the prefix rather than restating it"
+        );
+        assert_eq!(
+            map.chord_for(Mode::Normal, "pane.focus_left").map(|c| c.to_string()).as_deref(),
+            Some("<C-a> h"),
+            "and names the one key, not its `<C-w>` alias"
+        );
+
+        assert!(
+            map.chord_for(Mode::Normal, "view.no_such_thing").is_none(),
+            "an unbound action is a real answer, not an empty chord"
+        );
+    }
+
+    /// The default table is resolved into a map keyed by `(Mode, Chord, When)`,
+    /// so a chord listed twice does not conflict loudly — **the last one
+    /// silently wins and the first is dead text**. `<CR>` was listed twice in
+    /// normal mode, `mode.insert` and then `session.attach_selected`, and the
+    /// dead one was the half that entered a pane. It sat there from the day it
+    /// was written because resolution cannot report it and no test looked.
+    ///
+    /// `Keymap::check` cannot catch this either: by the time it runs there is
+    /// one binding and nothing to compare. This is a property of the *table*,
+    /// which is why it is asserted here against the constant itself.
+    #[test]
+    fn no_chord_is_listed_twice_for_the_same_mode_and_clause() {
+        let mut seen: BTreeMap<(&str, &str, When), &str> = BTreeMap::new();
+        let mut clashes = Vec::new();
+        for (mode, keys, action, when, _desc) in DEFAULT_BINDINGS {
+            if let Some(first) = seen.insert((mode, keys, *when), action) {
+                clashes.push(format!(
+                    "{mode} mode binds {keys} to both {first} and {action}; \
+                     the resolved map keeps {action} and {first} is dead"
+                ));
+            }
+        }
+        assert!(clashes.is_empty(), "{}", clashes.join("\n"));
+    }
+
+    /// **The test that makes the description a requirement rather than a
+    /// field.** A binding whose description merely restates its action with the
+    /// punctuation taken out is the lazy fill-in, and it is exactly what
+    /// `help::describe` already produces for free -- so a row doing that has
+    /// added nothing and should say something instead.
+    #[test]
+    fn every_default_binding_describes_itself_in_words() {
+        let mut thin: Vec<&str> = Vec::new();
+        for (mode, keys, action, _when, desc) in DEFAULT_BINDINGS {
+            assert!(!desc.is_empty(), "{mode} {keys} ({action}) has no description");
+            let depunctuated = action.replace(['.', '_'], " ");
+            if desc.eq_ignore_ascii_case(depunctuated.trim()) {
+                thin.push(action);
+            }
+            assert!(
+                desc.chars().next().is_some_and(|c| !c.is_uppercase()),
+                "{action}: a menu row is a phrase, not a sentence: {desc:?}"
+            );
+            assert!(!desc.ends_with('.'), "{action}: and it does not end in a full stop: {desc:?}");
+        }
+        assert!(
+            thin.is_empty(),
+            "these say no more than `help::describe` would say for free: {thin:?}"
+        );
+    }
+
+    /// Two bindings for one action say the same thing, because they *do* the
+    /// same thing -- `i`, `a` and `<Esc>` all return to insert, and three
+    /// different sentences for that would be three things to keep in step.
+    #[test]
+    fn one_action_has_one_description_however_many_keys_reach_it() {
+        let mut by_action: BTreeMap<&str, &str> = BTreeMap::new();
+        for (_mode, keys, action, _when, desc) in DEFAULT_BINDINGS {
+            if let Some(first) = by_action.insert(action, desc) {
+                assert_eq!(
+                    first, *desc,
+                    "`{action}` is described two ways, and `{keys}` is the second"
+                );
+            }
+        }
+    }
+
+    /// The resolved map carries them, which is what the which-key panel reads.
+    #[test]
+    fn a_resolved_binding_carries_its_description() {
+        let map = Keymap::resolve(&crate::KeymapConfig::default()).expect("the defaults resolve");
+        let (_, _, binding) = map
+            .iter()
+            .find(|(_, _, b)| b.action == "agent.focus_next_awaiting")
+            .expect("the default keymap binds it");
+        assert_eq!(
+            binding.desc.as_deref(),
+            Some("jump to the next agent waiting on you"),
+            "which is worth a great deal more than `agent focus next awaiting`"
         );
     }
 }

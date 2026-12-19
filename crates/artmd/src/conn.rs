@@ -11,10 +11,16 @@
 //! changed by anything running as the user; the kernel's answer to "which uid
 //! opened this connection" cannot. See [`peer_is_us`].
 //!
-//! **What a full queue means.** The budget is `artm-proto`'s and so is the
-//! rule: on overflow, drop queued deltas and resync with a snapshot — never
-//! grow, never block a pane's reader. [`Connection::queue`] reports which
-//! happened so the caller can act on it instead of discovering it later.
+//! **What a full queue means here.** The budget is `artm-proto`'s and so is the
+//! rule — on overflow, drop what is queued and mark the connection as needing a
+//! snapshot, never grow, never block a pane's reader — and the scope is the
+//! part worth being precise about. This is a queue of *encoded bytes*: it has no
+//! idea what a frame meant, so drop or grow are the only two things it could
+//! do. It is the last line, not the policy. The policy is a lane deep in
+//! [`crate::lanes`] and a per-client baseline in [`crate::frames`], where there
+//! is still state to compute a smaller message from.
+//! [`Connection::queue`] reports which happened so the caller can act on it
+//! instead of discovering it later.
 //!
 //! **Which codec.** Negotiated once, then enforced per frame: a frame whose
 //! header names a codec this connection did not agree to is a protocol error

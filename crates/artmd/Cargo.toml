@@ -30,8 +30,9 @@ artm-pty.workspace = true
 artm-proto.workspace = true
 artm-session.workspace = true
 artm-worktree.workspace = true
-artm-sandbox.workspace = true
-artm-shell = { workspace = true, features = ["tokio"] }
+# No artm-sandbox and no artm-shell: an agent is a process of its own, and it
+# brings its own sandbox and its own bash. This daemon forks a login shell onto
+# a pty and nothing else.
 artm-provider.workspace = true
 artm-run.workspace = true
 clap.workspace = true

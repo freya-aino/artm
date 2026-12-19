@@ -179,6 +179,32 @@ pub struct Config {
     pub notify: NotifyConfig,
     pub keymap: KeymapConfig,
     pub hook: Vec<HookSpec>,
+    pub harness: Vec<HarnessSpec>,
+}
+
+impl Config {
+    /// The harness a project's agent pane opens with, resolved.
+    ///
+    /// `defaults.harness` by name, or [`DEFAULT_HARNESS_NAME`] when nothing
+    /// names one. `None` means no agent pane: either the name dangles, or there
+    /// are no harnesses configured at all. Both are honest answers and the
+    /// loader warns about the first — see `Loader::load`, which explains why a
+    /// dangling name must not be fatal.
+    #[must_use]
+    pub fn default_harness(&self) -> Option<&HarnessSpec> {
+        let wanted = self.defaults.harness.as_deref().unwrap_or(DEFAULT_HARNESS_NAME);
+        self.harness.iter().find(|h| h.name == wanted)
+    }
+
+    /// The name `defaults.harness` asked for and did not get, if any.
+    ///
+    /// Only reports an *explicit* name. An absent key falling back to a harness
+    /// nobody configured is not a mistake the user made.
+    #[must_use]
+    pub fn dangling_default_harness(&self) -> Option<&str> {
+        let named = self.defaults.harness.as_deref()?;
+        self.harness.iter().all(|h| h.name != named).then_some(named)
+    }
 }
 
 impl Default for Config {
@@ -196,6 +222,7 @@ impl Default for Config {
             notify: NotifyConfig::default(),
             keymap: KeymapConfig::default(),
             hook: Vec::new(),
+            harness: Vec::new(),
         }
     }
 }
@@ -245,19 +272,88 @@ impl Default for DaemonConfig {
 #[serde(rename_all = "snake_case")]
 pub enum MouseMode {
     Off,
-    /// artm interprets the mouse (select pane, resize borders).
+    /// artm interprets the mouse: click to focus a pane, drag to select in it,
+    /// release to copy. The pane's child never sees a report.
     Artm,
-    /// The pane's child gets the mouse. The default: a TUI inside a pane needs it
-    /// more than artm does.
-    #[default]
+    /// The pane's child gets the mouse, and when nothing has asked for it the
+    /// host terminal keeps its own selection.
     Passthrough,
+    /// **The default.** artm takes the mouse while the focused pane's child has
+    /// not asked for it, and hands it over the moment one does.
+    ///
+    /// The two fixed modes each give something up. `passthrough` leaves every
+    /// drag to the host terminal, whose selection is a rectangle of the
+    /// *terminal's* screen — so with two panes side by side it splices the
+    /// sidebar into every line, and no renderer artm could write changes that.
+    /// `artm` fixes the drag and takes the mouse away from `vim`.
+    ///
+    /// `auto` is the observation that the conflict is not simultaneous. A
+    /// shell at a prompt has asked for nothing, and that is when a user
+    /// selects text; a full-screen program has asked, and that is when they do
+    /// not. The pane's own mode flags already say which it is — the client has
+    /// mirrored them since `follow_modes` was written — so the question can be
+    /// answered per frame instead of per configuration.
+    ///
+    /// What it costs is that the gesture changes meaning with the pane, which
+    /// is a real cost and the reason the other two modes stay.
+    #[default]
+    Auto,
+}
+
+/// How a copy reaches the clipboard.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClipboardMode {
+    /// **The default.** Write the `OSC 52`, and *also* hand the text to a local
+    /// clipboard command when this machine has one and the session is not
+    /// remote.
+    ///
+    /// Both, because they fail in opposite situations and neither can be
+    /// detected from here. An `OSC 52` crosses ssh and another multiplexer and
+    /// needs nothing installed, and is switched off by default in several
+    /// terminals — for the good reason that the same mechanism can be used to
+    /// *read* a clipboard. A helper (`wl-copy`, `xclip`, `pbcopy`) always works
+    /// and only ever on the machine it runs on, which is the wrong machine the
+    /// moment artm is a client at the far end of an ssh connection.
+    #[default]
+    Auto,
+    /// The sequence and nothing else. No process is ever spawned.
+    Osc52,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct UiConfig {
     pub mouse: MouseMode,
+    /// Whether a copy may also be handed to a local clipboard command.
+    pub clipboard: ClipboardMode,
+    /// The clipboard command to use, instead of the one artm would detect.
+    ///
+    /// The text is written to the command's **standard input**, which is the
+    /// one interface every clipboard tool on every platform agrees on: no
+    /// placeholder to substitute, no quoting to get wrong, and no way for a
+    /// selection containing a quote to become part of a command line.
+    ///
+    /// Empty means "detect": `wl-copy` under Wayland, `xclip` or `xsel` under
+    /// X11, `pbcopy` on macOS, and nothing at all in a remote session. Set it
+    /// when the detection is wrong or when you want something else entirely —
+    /// a password manager, a tmux buffer, a file.
+    pub clipboard_command: Vec<String>,
+    /// The most scrollback rows a pane retains. A backstop against a pathological
+    /// row *count*, not a memory bound — see `scrollback_bytes_max`.
     pub scrollback_lines: usize,
+    /// The most scrollback bytes a pane retains, per pane. **This is the bound
+    /// that bounds memory.**
+    ///
+    /// A row cap cannot: with a grapheme-interning arena behind each cell, eighty
+    /// ASCII characters and eighty interned ZWJ sequences differ in cost by more
+    /// than an order of magnitude, so `scrollback_lines` says nothing about how
+    /// much a pane will hold. Both are enforced and the oldest rows are evicted
+    /// when either is exceeded; one row always survives, however large.
+    ///
+    /// Ten mebibytes per pane by default. Accepts a plain integer or a suffixed
+    /// string (`"10MiB"`, `"512kB"`). See `artm-grid`'s `SPEC.md` for what a row
+    /// is charged.
     pub scrollback_bytes_max: Bytes,
     pub pane_border: String,
     pub pane_title: String,
@@ -267,6 +363,15 @@ pub struct UiConfig {
     pub status_right: String,
     pub status_interval: Millis,
     pub true_color: bool,
+    /// Which glyph vocabulary the client draws with.
+    ///
+    /// `"detect"` reads `$TERM` and the locale, which is all the evidence there
+    /// is -- nothing replies to a query about a font. Overridable in both
+    /// directions because detection can only ever be a guess: a user on a
+    /// terminal artm reads as a Linux VT may have a font that draws everything,
+    /// and a user whose `$TERM` says `xterm-256color` may be looking at a
+    /// console that draws none of it.
+    pub glyphs: GlyphSet,
     /// Milliseconds between frames. Floored at 8 ms by the daemon.
     pub frame_interval: Millis,
 }
@@ -274,9 +379,11 @@ pub struct UiConfig {
 impl Default for UiConfig {
     fn default() -> Self {
         Self {
-            mouse: MouseMode::Passthrough,
+            mouse: MouseMode::Auto,
+            clipboard: ClipboardMode::Auto,
+            clipboard_command: Vec::new(),
             scrollback_lines: 50_000,
-            scrollback_bytes_max: Bytes(64 * 1024 * 1024),
+            scrollback_bytes_max: Bytes(10 * 1024 * 1024),
             pane_border: "single".into(),
             pane_title: "{index}:{title}{state}".into(),
             status_position: "bottom".into(),
@@ -285,8 +392,71 @@ impl Default for UiConfig {
             status_right: "{runs} {worktree}{dirty} {time:%H:%M}".into(),
             status_interval: Millis(1000),
             true_color: true,
+            glyphs: GlyphSet::Detect,
             frame_interval: Millis(16),
         }
+    }
+}
+
+impl UiConfig {
+    /// Check the scrollback limits can be honoured as written.
+    ///
+    /// Zero is refused for both, and refused rather than clamped, because the
+    /// grid cannot honour it: eviction keeps one row whatever the budget says,
+    /// since a pane that retains nothing and reports a gap for everything is
+    /// worse than one row over budget. A configuration asking for zero would
+    /// therefore be silently disobeyed, and naming the key is better than that.
+    /// Someone who wants no history has `ui.scrollback_lines = 1`.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.clipboard_command.iter().any(|word| word.trim().is_empty()) {
+            return Err(
+                "ui.clipboard_command has an empty word in it: the first word is the program \
+                 and the rest are its arguments, and an empty one would be an argument the \
+                 program cannot read"
+                    .into(),
+            );
+        }
+        if self.scrollback_lines == 0 {
+            return Err(
+                "ui.scrollback_lines = 0 cannot be honoured: a pane always retains its last \
+                 scrolled-out row. Use 1."
+                    .into(),
+            );
+        }
+        if self.scrollback_bytes_max.0 == 0 {
+            return Err(
+                "ui.scrollback_bytes_max = 0 cannot be honoured: a pane always retains its last \
+                 scrolled-out row, whatever it cost. Set ui.scrollback_lines = 1 instead."
+                    .into(),
+            );
+        }
+        Ok(())
+    }
+
+    /// Settings artm will honour but the user may not have meant.
+    #[must_use]
+    pub fn warnings(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        // A command written down and then switched off is the one that costs a
+        // debugging session: the key is right, the value is right, and nothing
+        // runs it.
+        if self.clipboard == ClipboardMode::Osc52 && !self.clipboard_command.is_empty() {
+            out.push(format!(
+                "ui.clipboard_command = {:?} is set and ui.clipboard = \"osc52\" means no \
+                 command is ever run: set ui.clipboard = \"auto\" to use it",
+                self.clipboard_command
+            ));
+        }
+        // One row of a wide pane is a couple of kilobytes once its interned
+        // clusters are counted, so this is "a handful of lines", not "a page".
+        if self.scrollback_bytes_max.0 < 64 * 1024 && self.scrollback_lines > 1 {
+            out.push(format!(
+                "ui.scrollback_bytes_max is {} bytes, so ui.scrollback_lines = {} will never be \
+                 reached: a pane will retain a handful of lines",
+                self.scrollback_bytes_max.0, self.scrollback_lines
+            ));
+        }
+        out
     }
 }
 
@@ -295,14 +465,43 @@ impl Default for UiConfig {
 pub struct Defaults {
     /// The shell for a plain (non-run) pane. The *run's* shell is bash by
     /// construction — see `artm-shell` — and is not configurable here.
+    ///
+    /// In [`crate::trust::EXEC_KEYS`], because it is a program name: a project
+    /// layer that could set it could choose what runs when you open a pane in
+    /// that project, which is running code by being cloned.
     pub shell: Option<String>,
+    /// The `[[harness]]` a project's agent pane opens with, by name.
+    ///
+    /// `None` falls back to [`DEFAULT_HARNESS_NAME`] if a harness by that name
+    /// exists, and to no agent pane if none does. That is what makes this key
+    /// additive: a configuration written before it existed keeps working and
+    /// gets artm's own harness, which is the answer anybody would have wanted.
+    ///
+    /// It sits beside `shell` on purpose. `shell` is what a plain pane opens
+    /// with and this is what an agent pane opens with, which is the same
+    /// question asked of the two kinds of pane
+    /// [ADR-0026](../artm/SPEC.md#adr-0026--two-keys-and-a-verb) gives a
+    /// project.
+    ///
+    /// Also in [`crate::trust::EXEC_KEYS`], and for a sharper reason than
+    /// `shell`: a project layer cannot *add* a harness, because `[[harness]]`
+    /// is gated, but an ungated name here would let it **select** among the
+    /// harnesses you already approved — and with an agent spawned eagerly on
+    /// project open, cloning a repository would be enough to make the one you
+    /// keep for dangerous work start by itself.
+    pub harness: Option<String>,
     pub layout: Option<String>,
     pub session_name_template: String,
 }
 
+/// The harness a project's agent pane opens with when nothing names one.
+///
+/// artm's own, so that the common configuration is the empty one.
+pub const DEFAULT_HARNESS_NAME: &str = "artm-agent";
+
 impl Default for Defaults {
     fn default() -> Self {
-        Self { shell: None, layout: None, session_name_template: "${branch}".into() }
+        Self { shell: None, harness: None, layout: None, session_name_template: "${branch}".into() }
     }
 }
 
@@ -316,6 +515,12 @@ pub enum ProviderKind {
     Anthropic,
     /// Anything speaking the OpenAI chat-completions shape, including local
     /// servers. `base_url` is required for this kind.
+    ///
+    /// Spelled `openai-compatible`, as every document and message spells it
+    /// and as [`Self::name`] writes it into `provider.toml`. `kebab-case` alone
+    /// made it `open-ai-compatible`, so artm refused the file it had just
+    /// written; the old spelling is still read.
+    #[serde(rename = "openai-compatible", alias = "open-ai-compatible")]
     OpenAiCompatible,
     /// A scripted provider for tests and dry runs. Never makes a request.
     Mock,
@@ -324,20 +529,19 @@ pub enum ProviderKind {
 impl ProviderKind {
     /// Whether this build has a backend behind this kind.
     ///
-    /// Only `Anthropic` does. `artm-provider` ships one backend and
-    /// `artmd`'s `launch.rs` builds it unconditionally, so a configuration
-    /// naming another kind used to be *accepted and then ignored* — which is
-    /// the worst of the three possible behaviours. Pointing artm's Anthropic
-    /// wire format at an OpenAI endpoint produces a 400 that says nothing
-    /// about the real cause, and `kind = "mock"` would have made live calls
-    /// while reading as a dry run.
+    /// `Anthropic` and `OpenAiCompatible` both do now. The second one is the
+    /// reason this function was written: a kind the schema accepted and the
+    /// launcher ignored was the worst of the three possible behaviours, so the
+    /// check lives here and fires at load, and the comment here said that the
+    /// day a second backend existed this is where it would be admitted. It
+    /// exists — [`artm_provider::openai`] — so it is.
     ///
-    /// So the check lives here, in the schema, and fires at load. The day a
-    /// second backend exists this function is where it is admitted, and
-    /// `launch.rs` will have to choose rather than assume.
+    /// `Mock` is still refused, and for a sharper reason than being unbuilt:
+    /// a configuration reading as a dry run while making live calls is the one
+    /// failure mode here that costs money.
     #[must_use]
     pub const fn is_implemented(self) -> bool {
-        matches!(self, Self::Anthropic)
+        matches!(self, Self::Anthropic | Self::OpenAiCompatible)
     }
 
     /// Why a kind this build cannot serve was refused, and what to do instead.
@@ -345,14 +549,7 @@ impl ProviderKind {
     pub const fn why_unimplemented(self) -> &'static str {
         match self {
             Self::Anthropic => "",
-            Self::OpenAiCompatible => {
-                "provider.kind = \"openai-compatible\" is not implemented in this build: \
-                 artm speaks the Anthropic Messages API and nothing else, so this setting \
-                 would have sent Anthropic-shaped requests to your endpoint and reported \
-                 whatever 400 came back. To use another model today, put a gateway that \
-                 speaks the Anthropic Messages API in front of it and keep \
-                 kind = \"anthropic\" with provider.base_url pointed at the gateway."
-            }
+            Self::OpenAiCompatible => "",
             Self::Mock => {
                 "provider.kind = \"mock\" is not reachable from a configuration: the \
                  scripted provider exists for this workspace's own tests, and a daemon \
@@ -493,6 +690,21 @@ pub const KNOWN_MODELS: &[&str] =
 #[serde(default, deny_unknown_fields)]
 pub struct ProviderConfig {
     pub kind: ProviderKind,
+    /// A named vendor from `artm-provider`'s catalogue, which supplies the
+    /// endpoint, the wire and the credential variable in one word.
+    ///
+    /// The key exists because the alternative is three. "Use Groq" otherwise
+    /// means setting `kind`, `base_url` and `credential` consistently, and the
+    /// failure mode of getting one of them wrong is a 404 or a 401 that names
+    /// none of the three. With this key `vendor = "groq"` is the whole
+    /// configuration, and every field it implies can still be overridden
+    /// individually — an explicit `base_url` beats the vendor's, which is what
+    /// makes a self-hosted gateway or an Azure deployment expressible.
+    ///
+    /// `None` means the vendor is whatever `kind` already says, which keeps
+    /// every configuration written before this key existed meaning exactly
+    /// what it meant.
+    pub vendor: Option<String>,
     pub model: String,
     /// Cap on one response. The turn decision is small; a large value here only
     /// buys longer rationales.
@@ -505,12 +717,172 @@ pub struct ProviderConfig {
     pub credential: CredentialSource,
     pub system_prompt: PromptSource,
     pub retry: RetryConfig,
+    /// Endpoints of the user's own, added to the catalogue `vendor` names.
+    ///
+    /// The catalogue in `artm-provider` is a convenience and not a boundary:
+    /// each entry is a word that stands for an endpoint, a wire and the name of
+    /// a variable, and the set of endpoints worth naming is not artm's to
+    /// decide. An entry here is the same kind of thing as one of artm's own —
+    /// listed by the same code, chosen with the same `/vendor`, resolved by the
+    /// same rules — and an entry whose `id` matches a built-in replaces it,
+    /// which is how a gateway standing in front of a known vendor is expressed
+    /// without inventing a second name for it.
+    ///
+    /// Empty by default, which is what every configuration written before this
+    /// key existed means.
+    pub vendors: Vec<VendorEntry>,
+}
+
+/// One endpoint the user has named.
+///
+/// Three fields carry the configuration — `id`, `base_url` and the name of the
+/// variable the key is read from — and the rest exist to make the interface's
+/// list as informative for a user's entry as for artm's own.
+///
+/// **There is no `models` key, and that is deliberate.** A list of model ids
+/// written in a configuration file is stale the same way a list compiled into
+/// the binary is stale, and `artm-provider`'s `models` module asks the endpoint
+/// instead. `example_model` is one id for the interface to show *as an
+/// example*, which is a different claim.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct VendorEntry {
+    /// The word `provider.vendor` and `/vendor` take. Lower case, one word.
+    pub id: String,
+    /// What a human reads. The id when left out.
+    pub label: Option<String>,
+    /// The API root, without a trailing slash. The wire appends its own path.
+    pub base_url: String,
+    /// Which request shape this endpoint speaks: `"openai"` (the default, and
+    /// what almost every gateway speaks) or `"anthropic"`.
+    pub wire: String,
+    /// The environment variable this endpoint's key is read from.
+    ///
+    /// **This is "name the API key".** Naming one is also what says the
+    /// endpoint needs a key at all, so a local server simply leaves it out. A
+    /// second spelling may be given as `api_key_env_fallback` for an ecosystem
+    /// that cannot agree with itself, the way Google's libraries read two.
+    pub api_key_env: Option<String>,
+    /// A second variable to try, after `api_key_env`.
+    pub api_key_env_fallback: Option<String>,
+    /// Whether this endpoint wants a key when no variable is named.
+    ///
+    /// Left out, it follows `api_key_env`: naming a variable means a key is
+    /// needed and naming none means it is not. Setting it to `true` with no
+    /// variable is the way to say "a key, typed at `/key save`, and no variable
+    /// holds it" — the saved credential lives under this entry's own id.
+    pub needs_key: Option<bool>,
+    /// One model id that exists at this endpoint, shown as an example and never
+    /// used on its own. See the type's note about there being no `models` key.
+    pub example_model: Option<String>,
+    /// One line for the interface, saying what is distinctive about it.
+    pub note: Option<String>,
+}
+
+impl Default for VendorEntry {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            label: None,
+            base_url: String::new(),
+            // The shape every gateway speaks. A user adding an endpoint is
+            // overwhelmingly adding an OpenAI-compatible one, and an entry that
+            // defaulted to the Anthropic wire would fail with a 404 on a path
+            // the user never wrote.
+            wire: "openai".to_owned(),
+            api_key_env: None,
+            api_key_env_fallback: None,
+            needs_key: None,
+            example_model: None,
+            note: None,
+        }
+    }
+}
+
+impl VendorEntry {
+    /// Whether this entry's endpoint wants a key.
+    ///
+    /// The rule the field's doc states, in one place so the loader and the
+    /// catalogue cannot disagree about it.
+    #[must_use]
+    pub fn wants_key(&self) -> bool {
+        self.needs_key.unwrap_or_else(|| self.env_vars().next().is_some())
+    }
+
+    /// The variables to try, most canonical first.
+    pub fn env_vars(&self) -> impl Iterator<Item = &str> {
+        [self.api_key_env.as_deref(), self.api_key_env_fallback.as_deref()]
+            .into_iter()
+            .flatten()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+    }
+
+    /// What this entry says it is, for a warning or a `config dump`. Never a
+    /// secret: the variable's **name** and nothing read out of it.
+    #[must_use]
+    pub fn describe(&self) -> String {
+        format!(
+            "{} at {} ({}{})",
+            self.id,
+            self.base_url,
+            self.wire,
+            match self.api_key_env.as_deref() {
+                Some(var) => format!(", ${var}"),
+                None if self.wants_key() => ", a saved key".to_owned(),
+                None => ", no key".to_owned(),
+            }
+        )
+    }
+
+    /// Problems that make this entry unusable.
+    ///
+    /// Only the ones this crate can see: the spelling of the wire, and that the
+    /// two fields nothing can be guessed from are there. Whether the endpoint
+    /// is one artm's backend can reach is `artm_provider::Vendor::validate`'s
+    /// question, asked when the catalogue is built — `artm-config` does not
+    /// depend on `artm-provider`, and duplicating those rules here is how the
+    /// two come to disagree about which URL is acceptable.
+    fn validate(&self) -> Result<(), String> {
+        if self.id.trim().is_empty() {
+            return Err(
+                "a [[provider.vendors]] entry needs an id: it is the word provider.vendor takes"
+                    .to_owned(),
+            );
+        }
+        if self.base_url.trim().is_empty() {
+            return Err(format!(
+                "provider.vendors {:?} has no base_url, so nothing can be sent to it",
+                self.id
+            ));
+        }
+        if !matches!(
+            self.wire.trim().to_ascii_lowercase().as_str(),
+            "anthropic" | "openai" | "openai-compatible" | "openai_compatible"
+        ) {
+            return Err(format!(
+                "provider.vendors {:?}: wire = {:?} is not a shape artm speaks. It speaks \
+                 anthropic and openai (also spelled openai-compatible).",
+                self.id, self.wire
+            ));
+        }
+        if self.needs_key == Some(true) && self.api_key_env.is_none() {
+            // Not an error. `/key save <id>` writes a credential under this
+            // entry's id and the resolver reaches for it, so this is an
+            // ordinary way to configure an endpoint whose key is not in a
+            // variable. It only means the entry cannot be listed as "ready in
+            // this shell" until that key exists.
+            return Ok(());
+        }
+        Ok(())
+    }
 }
 
 impl Default for ProviderConfig {
     fn default() -> Self {
         Self {
             kind: ProviderKind::Anthropic,
+            vendor: None,
             // Opus, and deliberately. The earlier default here was Sonnet, on the
             // argument that a turn loop makes a provider call per command and the
             // default should not be the expensive one. That argument has been
@@ -527,6 +899,7 @@ impl Default for ProviderConfig {
             credential: CredentialSource::default(),
             system_prompt: PromptSource::Builtin,
             retry: RetryConfig::default(),
+            vendors: Vec::new(),
         }
     }
 }
@@ -560,6 +933,53 @@ pub const RETIRED_KEYS: &[(&str, &str)] = &[
          `provider.effort` instead (low, medium, high, xhigh, max).",
     ),
 ];
+
+/// Keys this build accepts, documents, and does not yet honour, each paired
+/// with why it is inert.
+///
+/// The counterpart to [`RETIRED_KEYS`] and the sibling of
+/// [`crate::UNREACHED_HOOK_POINTS`], and the quietest of the three failures.
+/// `deny_unknown_fields` catches a key that is spelled wrong. Nothing catches a
+/// key that is spelled *right* and does nothing: it survives the schema, it
+/// round-trips through `artm config dump`, `--origin` names the user's own file
+/// for it, and the behaviour never changes. A user cannot tell that case from a
+/// setting that is working, and the natural conclusion is that artm is broken
+/// rather than that the key is unimplemented.
+///
+/// A warning rather than a refusal, for the reason the trust gate's is: a
+/// configuration written for a later artm must still load. The promise here is
+/// only that artm will not pretend.
+///
+/// **Each entry is a debt, and the test that guards this list is the one that
+/// pays it down**: the day a key is honoured, its row comes out, and
+/// `every_inert_key_exists_in_the_schema` makes sure no row outlives the key it
+/// names.
+pub const INERT_KEYS: &[(&str, &str)] = &[
+    // The status row is assembled in `Attachment::status_line`, which composes
+    // its segments in code and consults none of these.
+    ("ui.status_left", STATUS_HARDCODED),
+    ("ui.status_center", STATUS_HARDCODED),
+    ("ui.status_right", STATUS_HARDCODED),
+    ("ui.status_position", STATUS_HARDCODED),
+    ("ui.status_interval", STATUS_HARDCODED),
+    // `paint.rs` draws one frame style and one title layout.
+    ("ui.pane_border", FRAME_HARDCODED),
+    ("ui.pane_title", FRAME_HARDCODED),
+    // `TermCaps::from_env` decides colour depth from `$COLORTERM`, and a
+    // terminal's own answer is better evidence than a config file's.
+    ("ui.true_color", "colour depth is detected from $COLORTERM instead"),
+    // `[notify]` came off this list entirely. The client rings the bell and
+    // sends the notification sequence (`artm_term::notify`, `artm::attach`) and
+    // the daemon runs `command`, honouring `min_interval` and `coalesce`
+    // (`artmd::notify`). Kept as a comment rather than deleted silently,
+    // because the point of this list is that each row is a debt and this is
+    // what paying one looks like.
+];
+
+/// Shared reasons, so [`INERT_KEYS`] groups into one warning per cause rather
+/// than fifteen lines that each say the same thing.
+const STATUS_HARDCODED: &str = "the status row's segments are composed in code";
+const FRAME_HARDCODED: &str = "the pane frame and title are drawn in code";
 
 /// How hard the model is told to think, and the only quality-for-spend knob this
 /// model generation has.
@@ -616,8 +1036,36 @@ impl ProviderConfig {
         if !self.kind.is_implemented() {
             return Err(self.kind.why_unimplemented().to_owned());
         }
+        // An OpenAI-compatible provider has to be pointed somewhere. There is
+        // no default endpoint and inventing one would send a conversation to a
+        // host nobody chose, so the requirement is checked at load rather than
+        // discovered as a connection refused mid-run. `vendor` satisfies it,
+        // because the catalogue carries the endpoint.
+        if self.kind == ProviderKind::OpenAiCompatible
+            && self.base_url.as_ref().is_none_or(|u| u.trim().is_empty())
+            && self.vendor.is_none()
+        {
+            return Err("provider.kind = \"openai-compatible\" needs provider.base_url or \
+                 provider.vendor: there is no default endpoint, and guessing one would send \
+                 this conversation somewhere nobody chose."
+                .to_owned());
+        }
         if self.retry.max_attempts == 0 {
             return Err("provider.retry.max_attempts = 0 would never call the provider".into());
+        }
+        // Every entry is checked, and a duplicate id is refused here rather
+        // than resolved: two entries with one id is a configuration with two
+        // answers to one word, and whichever came second would silently win.
+        let mut seen: Vec<&str> = Vec::new();
+        for entry in &self.vendors {
+            entry.validate()?;
+            let id = entry.id.trim();
+            if seen.contains(&id) {
+                return Err(format!(
+                    "provider.vendors declares {id:?} twice: one id is one endpoint"
+                ));
+            }
+            seen.push(id);
         }
         self.credential.validate()
     }
@@ -631,6 +1079,19 @@ impl ProviderConfig {
                 "provider.model {:?} is not one this build knows about; it understands {}",
                 self.model,
                 KNOWN_MODELS.join(", ")
+            ));
+        }
+        // A vendor named and not declared is the mistake worth catching early:
+        // the resolver refuses it with the alternatives, but it refuses at the
+        // moment a turn is being built, and this is read when the file is.
+        if let Some(named) = self.vendor.as_deref()
+            && self.vendors.iter().any(|v| v.id.eq_ignore_ascii_case(named))
+            && self.base_url.is_some()
+        {
+            out.push(format!(
+                "provider.vendor = {named:?} names one of your own [[provider.vendors]] \
+                 entries and provider.base_url is also set, so the entry's endpoint is not \
+                 the one turns go to"
             ));
         }
         out
@@ -1049,7 +1510,51 @@ pub struct RunConfig {
     pub retain_count: u32,
     /// Ceiling on one run's stored transcript.
     pub transcript_max: Bytes,
+
+    // ---- the run's cgroup leaf, written by artmd (ADR-0039 rule 2) ----
+    //
+    // Four keys, all `Option`, and the `None`s are not a missing default: they
+    // are the difference between "artm chose nothing" and "the user chose a
+    // number". A bound the user asked for and the host cannot apply is a
+    // refusal naming the key; artm's own floor degrades to a warning. The
+    // daemon cannot tell those apart unless absence is representable, which is
+    // why there is no `0 means unlimited` sentinel here.
+    //
+    // None of these is an exec key. A project layer can lower or raise its own
+    // run's bound exactly as it can raise `max_tokens`, and for the same
+    // reason: it buys no code execution. The ceiling that matters is the
+    // user's, and `artm config dump` names the layer each value came from.
+    /// `memory.max` for the run's leaf. Unset writes `max`, because artm does
+    /// not know how much memory this machine has or what a build on it needs,
+    /// and a bound guessed wrong kills a build that would have finished.
+    pub memory_max: Option<Bytes>,
+    /// `memory.swap.max`. Unset writes `0` **when `memory_max` is set** and
+    /// nothing otherwise: swap under a memory bound is how an OOM becomes an
+    /// hour of thrashing instead of an event, which is this project's own
+    /// recorded incident (`AGENT.md`) and why `scripts/test.sh` runs its caps
+    /// with `MemorySwapMax=0`. With no memory bound there is nothing to
+    /// thrash against, and forbidding swap would only push the pressure onto
+    /// the rest of the machine.
+    pub memory_swap_max: Option<Bytes>,
+    /// `pids.max`. Unset writes artm's own floor
+    /// ([`DEFAULT_PIDS_MAX`]), because a fork bomb is a
+    /// model-written command's cheapest accident and no bound at all is the
+    /// one case with no good failure mode.
+    pub pids_max: Option<u32>,
+    /// `cpu.max`, as a percentage of one core: `100` is one core, `400` is
+    /// four. Unset writes `max`. A runaway build should not take the machine,
+    /// but it should also not be throttled to a crawl by a default nobody
+    /// chose.
+    pub cpu_percent: Option<u32>,
 }
+
+/// What `run.pids_max` is when nobody chose a number.
+///
+/// Generous for a build — `make -j` on a large machine does not come close —
+/// and far below what a fork bomb needs to matter. The number is artm's, not
+/// the user's, which is why a host that cannot apply it is a warning rather
+/// than a refusal.
+pub const DEFAULT_PIDS_MAX: u32 = 2048;
 
 impl Default for RunConfig {
     fn default() -> Self {
@@ -1067,6 +1572,10 @@ impl Default for RunConfig {
             retain: Millis(14 * 86_400_000),
             retain_count: 200,
             transcript_max: Bytes(16 * 1024 * 1024),
+            memory_max: None,
+            memory_swap_max: None,
+            pids_max: None,
+            cpu_percent: None,
         }
     }
 }
@@ -1085,7 +1594,34 @@ impl RunConfig {
         if self.cwd == CwdPolicy::Fixed && self.cwd_fixed.is_none() {
             return Err("run.cwd = \"fixed\" needs run.cwd_fixed".into());
         }
+        if self.pids_max == Some(0) {
+            return Err("run.pids_max = 0 would refuse the run its own shell".into());
+        }
+        if self.cpu_percent == Some(0) {
+            return Err("run.cpu_percent = 0 would stop every command in the run".into());
+        }
+        if self.memory_max == Some(Bytes(0)) {
+            return Err(
+                "run.memory_max = 0 would kill the run's first allocation; leave it unset for no \
+                 bound"
+                    .into(),
+            );
+        }
         Ok(())
+    }
+
+    /// Whether the configuration asked for a resource bound of its own.
+    ///
+    /// The daemon needs this to tell artm's floor from a user's decision: a
+    /// bound somebody wrote down and a host that cannot apply it is a refusal
+    /// naming the key, while artm's own `pids.max` degrades to a warning. See
+    /// [`crate::schema::DEFAULT_PIDS_MAX`].
+    #[must_use]
+    pub const fn has_explicit_bounds(&self) -> bool {
+        self.memory_max.is_some()
+            || self.memory_swap_max.is_some()
+            || self.pids_max.is_some()
+            || self.cpu_percent.is_some()
     }
 
     #[must_use]
@@ -1094,6 +1630,14 @@ impl RunConfig {
         if self.max_wall.is_never() {
             out.push(
                 "run.max_wall is \"never\": nothing will stop a run that cannot finish".into(),
+            );
+        }
+        if self.memory_swap_max.is_some() && self.memory_max.is_none() {
+            out.push(
+                "run.memory_swap_max is set and run.memory_max is not: a swap bound with no \
+                 memory bound pushes the pressure onto the rest of the machine rather than \
+                 bounding the run"
+                    .into(),
             );
         }
         out
@@ -1136,6 +1680,18 @@ impl Default for WorktreeConfig {
 #[serde(default, deny_unknown_fields)]
 pub struct NotifyConfig {
     pub on: Vec<TaskState>,
+    /// Which escape sequence the *client* notifies with, or `"none"`.
+    ///
+    /// Separate from [`Self::command`] because the two reach different
+    /// machines, and that is the whole point: artm is routinely a client at the
+    /// far end of an ssh connection, so a sequence the terminal interprets
+    /// lands in front of the user while a command run by the daemon lands on
+    /// the host the agents are on. Both are wanted; neither replaces the other.
+    ///
+    /// Detected from `$TERM` and `$TERM_PROGRAM` when unset, which is the only
+    /// evidence there is -- nothing replies to a notification sequence, so
+    /// there is nothing to probe with. See `artm_term::notify`.
+    pub protocol: NotifyProtocol,
     /// Argv template. A command rather than a D-Bus dependency, so artm stays
     /// nimble and works under any notification daemon or none. An exec key.
     pub command: Vec<String>,
@@ -1150,6 +1706,7 @@ impl Default for NotifyConfig {
     fn default() -> Self {
         Self {
             on: vec![TaskState::AwaitingInput, TaskState::Failed, TaskState::Stalled],
+            protocol: NotifyProtocol::Detect,
             command: vec![
                 "notify-send".into(),
                 "-a".into(),
@@ -1164,6 +1721,43 @@ impl Default for NotifyConfig {
             body: "${label} (${duration})".into(),
         }
     }
+}
+
+/// Which glyph vocabulary the client's own chrome is drawn with.
+///
+/// See `artm_core::TaskState::ascii_glyph`, which holds the ASCII table, and
+/// `artm_term::TermCaps::unicode`, which is what `Detect` resolves to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GlyphSet {
+    /// Read `$TERM`, `$LC_ALL`, `$LC_CTYPE` and `$LANG`.
+    #[default]
+    Detect,
+    /// `◐ ◆ ● ○ ✓ ✗ ⊘ ◌ ◍` and the box drawing block.
+    Unicode,
+    /// `! * > . ~ v x k ? +`, and `- | +` for frames.
+    Ascii,
+}
+
+/// Which notification sequence the client emits.
+///
+/// Mirrors `artm_term::notify::Protocol` rather than importing it, the way
+/// [`Effort`] mirrors `artm_provider::Effort`: this crate is below artm-term
+/// and a configuration schema that depended on a rendering crate would invert
+/// the dependency. The `Detect` variant is the one that does not exist there,
+/// because detection is a client-startup question and not a wire value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NotifyProtocol {
+    /// Read `$TERM` and `$TERM_PROGRAM` at startup.
+    #[default]
+    Detect,
+    /// OSC 99, kitty's own.
+    Kitty,
+    /// OSC 777, the broadest answer elsewhere.
+    Osc777,
+    /// Send no sequence. The bell and `notify.command` are unaffected.
+    None,
 }
 
 // ---------------------------------------------------------------- hooks
@@ -1231,6 +1825,142 @@ impl HookSpec {
     }
 }
 
+// ---------------------------------------------------------------- harnesses
+
+/// A harness artm can start: an agent program, and how it says what it is doing.
+///
+/// This is the table [ADR-0036](../artm-proto/SPEC.md#adr-0036--a-harness-reports-its-own-state-artm-never-infers-one)
+/// argues for, and it reuses a name [ADR-0020](SPEC.md#adr-0020--the-schema-describes-the-harness-artm-is)
+/// deleted on purpose. What the deleted one had and this one does not: state
+/// rules, a priority order, a debounce window, an exit classifier, render and
+/// deliver templates, an MCP block. Those were a machine for *guessing* what an
+/// agent was doing. What is left is a name, an argv, where to run it, and
+/// whether it can be trusted to say what it is doing — and a harness that
+/// cannot say is drawn as unknown rather than guessed at.
+///
+/// `[[harness]]` is in [`crate::trust::EXEC_KEYS`]: a harness entry is an argv,
+/// so a repository that could add one could run code by being cloned.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct HarnessSpec {
+    /// What `artm agent spawn <name>` and `[[harness]]` merging key on.
+    pub name: String,
+    /// Argv, never a shell string: there is no quoting to get wrong and nothing
+    /// to inject into. `command[0]` is resolved on the daemon's `PATH`.
+    pub command: Vec<String>,
+    /// Added to the pane's environment on top of what artm exports.
+    pub env: BTreeMap<String, String>,
+    /// Whether a spawn makes a worktree of its own, or works in the session's
+    /// own directory.
+    ///
+    /// The default is `true`, because an agent that edits the directory you are
+    /// working in is the failure mode this product exists to avoid, and
+    /// `artm agent spawn` is meant to be a thing you do without thinking.
+    ///
+    /// One field rather than two: a `cwd` naming the worktree *and* a flag
+    /// asking for one would be two ways to say one thing, and the second one
+    /// a reader would have to guess the precedence of.
+    pub worktree: bool,
+    pub report: HarnessReport,
+    /// What a reporter speaking for this harness is **allowed to assert**.
+    ///
+    /// A different question from [`Self::report`], which says how a state is
+    /// *known*: `native` is the harness's own word and `shim` is an inference,
+    /// and both arrive labelled with a `Confidence`. This says whether the
+    /// reporter may name a state at all. A wrapper that knows which pane it is
+    /// in and nothing about the agent inside it is a real thing — herdr ships a
+    /// whole tier of them — and `--derived` cannot express it: a `Medium`
+    /// state is still a state, and a sidebar still draws it.
+    ///
+    /// Defaults to [`HarnessAsserts::State`], which is what every harness
+    /// could assert before this key existed, so a configuration written
+    /// without it keeps working and keeps meaning the same thing.
+    pub asserts: HarnessAsserts,
+}
+
+impl Default for HarnessSpec {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            command: Vec::new(),
+            env: BTreeMap::new(),
+            worktree: true,
+            report: HarnessReport::None,
+            asserts: HarnessAsserts::State,
+        }
+    }
+}
+
+impl HarnessSpec {
+    /// Check the harness could ever start.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.name.is_empty() {
+            return Err("a harness needs a name; it is what `artm agent spawn` takes".to_owned());
+        }
+        if self.command.is_empty() {
+            return Err(format!("harness {:?} has no command to run", self.name));
+        }
+        if self.command.iter().any(String::is_empty) {
+            return Err(format!("harness {:?} has an empty argument", self.name));
+        }
+        Ok(())
+    }
+
+    /// Whether this harness is expected to report its own state at all.
+    #[must_use]
+    pub const fn reports(&self) -> bool {
+        !matches!(self.report, HarnessReport::None)
+    }
+
+    /// Whether a reporter speaking for this harness may name a state.
+    ///
+    /// The daemon refuses a state from one that may not, and still honours the
+    /// run it named: refusing the whole message would lose the one thing the
+    /// reporter *is* entitled to say.
+    #[must_use]
+    pub const fn may_assert_state(&self) -> bool {
+        matches!(self.asserts, HarnessAsserts::State)
+    }
+}
+
+/// What a reporter speaking for a harness is allowed to assert.
+///
+/// **Two tiers, and the argument for the set is in this crate's `SPEC.md`**
+/// rather than here, because the interesting part is which tiers were
+/// *declined* and a reader comparing artm with herdr needs the whole case in
+/// one place.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HarnessAsserts {
+    /// Everything: a state, a note, a label. The status quo and the default.
+    #[default]
+    State,
+    /// The run and nothing about it: a label and a note, never a state. A
+    /// report naming a state is refused and the label it carried is kept.
+    Identity,
+}
+
+/// How a harness tells artm what it is doing.
+///
+/// Three values and no fourth: artm either hears it from the harness, hears it
+/// from a shim the user wrote, or does not hear it. There is deliberately no
+/// `screen` or `pattern` value here, and adding one would be re-deciding
+/// ADR-0036 rather than configuring it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HarnessReport {
+    /// The harness speaks artm's agent vocabulary itself.
+    Native,
+    /// Something the user wired up calls `artm agent report`, which may have
+    /// inferred the state — so it says so, and the state arrives at
+    /// `Confidence::Medium`.
+    Shim,
+    /// Nothing reports. The agent is listed, its pane is watchable, and its
+    /// state stays `Unknown`: artm does not guess.
+    #[default]
+    None,
+}
+
 // ---------------------------------------------------------------- keymap
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1271,7 +2001,15 @@ pub struct BindSpec {
     pub keys: String,
     pub action: String,
     pub args: toml::Table,
-    /// Only active when these hold, e.g. `{ pane_kind = "run" }`.
+    /// Where this binding is live, e.g. `{ focus = "tree" }`.
+    ///
+    /// Validated at load against a **closed list** of keys
+    /// ([`WHEN_KEYS`](crate::keymap::WHEN_KEYS)) and parsed into
+    /// [`When`](crate::keymap::When): an unknown key fails the load the way an
+    /// unknown action does, because a condition artm cannot evaluate is a
+    /// binding that is silently never live. Kept as a `toml::Table` here so the
+    /// layer merge stays a table merge and the schema has one shape for every
+    /// free-form clause.
     pub when: toml::Table,
     pub desc: Option<String>,
 }
@@ -1307,25 +2045,58 @@ impl Default for UnbindSpec {
 pub struct KeymapConfig {
     /// `"extend"` merges over the defaults, `"replace"` starts from nothing.
     pub base: String,
+    /// What `<leader>` stands for in a binding.
+    ///
+    /// `<C-Space>`, the same key as [`Self::mode_switch`] and
+    /// [`Self::prefix`], and that is the point rather than a collision. It
+    /// used to be `<Space>`, which made the same action two keys from normal
+    /// mode (`<Space> n`) and a different pair from insert mode
+    /// (`<C-Space> n`, through the prefix) — the leader was a key you could
+    /// only press in one of the two modes, so the sequence you learned
+    /// depended on where you were. With the leader *being* the prefix there is
+    /// one answer: `<C-Space>` then the key, from either mode.
+    ///
+    /// No default binding is under it any more: every default is a bare
+    /// normal-mode key, which the prefix reaches directly, so the leader is
+    /// for a user's own `<leader> …` bindings, which the prefix tries first.
+    ///
+    /// Space is still the better leader in an editor, where normal mode is
+    /// where you live and a printable key costs nothing. artm is the other
+    /// way round: a session is mostly insert mode with bursts of navigation,
+    /// so the leader has to be reachable from insert, and a printable key
+    /// cannot be.
     pub leader: String,
     /// Insert to normal. Not `Esc`: vim runs inside panes, and an `Esc`-based
     /// mode switch forces a timeout that makes every `Esc` feel laggy.
     pub mode_switch: String,
     /// A one-shot prefix, reached from insert mode.
     ///
-    /// Pressing it in insert mode starts a chord against the **normal** mode's
-    /// leader bindings and returns to insert when the chord resolves, so
-    /// `<C-Space> n` from a shell prompt is one keystroke shorter than leaving
-    /// insert mode, pressing the leader and coming back.
+    /// Pressing it starts a chord against the **normal** mode's bindings — a
+    /// user's `<leader>` ones first, then the bare keys every default is bound
+    /// to — and returns to the mode it was pressed in when the chord resolves,
+    /// so `<C-Space> h` from a shell prompt costs two keystrokes rather than
+    /// the three that leaving insert mode, pressing the key and coming back
+    /// would. It works the same from normal mode, where `<C-Space> h` is `h`.
     ///
-    /// `<C-Space>`, which is also [`Self::mode_switch`], and the two do not
-    /// collide: pressing it twice is the sticky switch. It was empty by default
+    /// `<C-Space>`, which is also [`Self::mode_switch`] and
+    /// [`Self::leader`], and none of the three collide: pressing it twice is
+    /// the sticky switch, and a leader chord is the same two keys in either
+    /// mode. It was empty by default
     /// for a reason that was about `<C-b>` — readline owns it, and nested tmux
     /// owns it twice — rather than about prefixes, and `<C-Space>` is owned by
     /// nothing. Empty disables it and leaves artm purely modal.
     pub prefix: String,
+    /// How long the input **decoder** may hold a byte that could still be the
+    /// front of an escape sequence.
+    ///
+    /// Not a chord's deadline, and it used to be both. A half-typed chord was
+    /// discarded after this long, so pressing the leader and then thinking —
+    /// or reading the which-key panel the leader had just raised — threw the
+    /// chord away underneath the reader. **A chord now waits indefinitely**: it
+    /// ends when a key completes it, when a key cannot continue it, or when
+    /// `<Esc>` abandons it. What still needs a clock is telling a lone `<Esc>`
+    /// *byte* from the front of a sequence, which is what this is.
     pub timeout: Millis,
-    pub timeout_leader: Millis,
     pub which_key_delay: Millis,
     pub count_enabled: bool,
     pub passthrough: PassthroughConfig,
@@ -1337,11 +2108,10 @@ impl Default for KeymapConfig {
     fn default() -> Self {
         Self {
             base: "extend".into(),
-            leader: "<Space>".into(),
+            leader: "<C-Space>".into(),
             mode_switch: "<C-Space>".into(),
             prefix: "<C-Space>".into(),
             timeout: Millis(600),
-            timeout_leader: Millis(2000),
             which_key_delay: Millis(400),
             count_enabled: true,
             passthrough: PassthroughConfig::default(),
@@ -1354,6 +2124,242 @@ impl Default for KeymapConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn harness(name: &str) -> HarnessSpec {
+        HarnessSpec {
+            name: name.to_owned(),
+            command: vec![name.to_owned()],
+            ..HarnessSpec::default()
+        }
+    }
+
+    fn entry(id: &str, base_url: &str) -> VendorEntry {
+        VendorEntry { id: id.to_owned(), base_url: base_url.to_owned(), ..VendorEntry::default() }
+    }
+
+    /// The whole of "name the API key": one variable, and naming it is what
+    /// says the endpoint wants one.
+    #[test]
+    fn naming_a_variable_is_what_makes_a_declared_endpoint_need_a_key() {
+        let mut lumo = entry("lumo", "https://api.lumo.example/v1");
+        lumo.api_key_env = Some("LUMO_API_KEY".to_owned());
+        assert!(lumo.wants_key());
+        assert_eq!(lumo.env_vars().collect::<Vec<_>>(), vec!["LUMO_API_KEY"]);
+        assert!(lumo.describe().contains("$LUMO_API_KEY"), "{}", lumo.describe());
+
+        // A local gateway names none, and is not waiting for one.
+        let gw = entry("work-gw", "http://10.0.0.4:8080");
+        assert!(!gw.wants_key());
+        assert!(gw.env_vars().next().is_none());
+        assert!(gw.describe().contains("no key"), "{}", gw.describe());
+
+        // And a key that is not in any variable is declared by saying so: it is
+        // typed once at `/key save` and read back from under this id.
+        let mut typed = entry("private", "https://private.example/v1");
+        typed.needs_key = Some(true);
+        assert!(typed.wants_key());
+        assert!(typed.describe().contains("a saved key"), "{}", typed.describe());
+    }
+
+    /// The default wire is the one every gateway speaks. An entry that defaulted
+    /// to the Anthropic wire would fail with a 404 on a path its author never
+    /// wrote.
+    #[test]
+    fn a_declared_endpoint_speaks_the_openai_shape_unless_it_says_otherwise() {
+        assert_eq!(VendorEntry::default().wire, "openai");
+        let mut provider = ProviderConfig {
+            vendors: vec![entry("x", "https://x.example/v1")],
+            ..ProviderConfig::default()
+        };
+        provider.validate().expect("the default wire is a wire artm speaks");
+
+        provider.vendors[0].wire = "anthropic".to_owned();
+        provider.validate().expect("and so is the other one");
+
+        provider.vendors[0].wire = "ollama".to_owned();
+        let e = provider.validate().expect_err("a shape artm does not speak");
+        assert!(e.contains("openai"), "the error names what it does speak: {e}");
+    }
+
+    /// The two fields nothing can be guessed from are required, and a duplicate
+    /// id is refused rather than resolved: two entries with one id is a
+    /// configuration with two answers to one word.
+    #[test]
+    fn a_declared_endpoint_is_refused_when_it_cannot_be_reached_or_cannot_be_named() {
+        let cases: [(Vec<VendorEntry>, &str); 3] = [
+            (vec![entry("", "https://x.example")], "id"),
+            (vec![entry("lumo", "  ")], "base_url"),
+            (
+                vec![entry("lumo", "https://a.example/v1"), entry("lumo", "https://b.example/v1")],
+                "twice",
+            ),
+        ];
+        for (vendors, wanted) in cases {
+            let provider = ProviderConfig { vendors, ..ProviderConfig::default() };
+            let e = provider.validate().expect_err("must be refused");
+            assert!(e.contains(wanted), "{e:?} does not mention {wanted:?}");
+        }
+    }
+
+    /// Every configuration written before this key existed means exactly what it
+    /// meant: no declared endpoints, and nothing about the rest changed.
+    #[test]
+    fn declaring_no_endpoints_is_the_default_and_validates() {
+        let provider = ProviderConfig::default();
+        assert!(provider.vendors.is_empty());
+        provider.validate().expect("the default configuration is usable");
+    }
+
+    /// The common configuration is the empty one: nothing names a harness and
+    /// artm's own is found, which is what makes the key additive.
+    #[test]
+    fn an_unnamed_default_harness_resolves_to_artms_own() {
+        let config = Config { harness: vec![harness(DEFAULT_HARNESS_NAME)], ..Config::default() };
+        assert_eq!(config.default_harness().map(|h| h.name.as_str()), Some(DEFAULT_HARNESS_NAME));
+        assert_eq!(config.dangling_default_harness(), None, "an absent key is not a mistake");
+    }
+
+    #[test]
+    fn a_named_default_harness_wins_over_artms_own() {
+        let config = Config {
+            defaults: Defaults { harness: Some("mine".to_owned()), ..Defaults::default() },
+            harness: vec![harness(DEFAULT_HARNESS_NAME), harness("mine")],
+            ..Config::default()
+        };
+        assert_eq!(config.default_harness().map(|h| h.name.as_str()), Some("mine"));
+        assert_eq!(config.dangling_default_harness(), None);
+    }
+
+    /// No agent pane is an honest answer. A configuration with no harnesses at
+    /// all is the state every configuration starts in.
+    #[test]
+    fn no_harness_configured_is_no_agent_pane_rather_than_an_error() {
+        let config = Config::default();
+        assert!(config.default_harness().is_none());
+        assert_eq!(
+            config.dangling_default_harness(),
+            None,
+            "falling back to a harness nobody configured is not a name the user got wrong"
+        );
+    }
+
+    /// Reported, so the loader can warn — and reported *only* when the user
+    /// named something, which is the distinction that keeps the warning
+    /// meaningful.
+    #[test]
+    fn a_default_harness_naming_nothing_is_reported_as_dangling() {
+        let config = Config {
+            defaults: Defaults { harness: Some("typo".to_owned()), ..Defaults::default() },
+            harness: vec![harness(DEFAULT_HARNESS_NAME)],
+            ..Config::default()
+        };
+        assert!(config.default_harness().is_none(), "a dangling name does not fall back");
+        assert_eq!(config.dangling_default_harness(), Some("typo"));
+    }
+
+    // ---- the scrollback limits ----
+
+    /// Two caps and the byte one is the bound. Ten mebibytes per pane is a
+    /// figure a daemon can hold a dozen of; the row cap is left high because it
+    /// is only a backstop against a pathological row count.
+    #[test]
+    fn scrollback_is_capped_in_bytes_as_well_as_rows_by_default() {
+        let ui = UiConfig::default();
+        assert_eq!(ui.scrollback_bytes_max, Bytes(10 * 1024 * 1024));
+        assert_eq!(ui.scrollback_lines, 50_000);
+        ui.validate().expect("the defaults are valid");
+        assert!(ui.warnings().is_empty(), "and unremarkable");
+    }
+
+    #[test]
+    fn a_byte_budget_parses_in_the_units_the_rest_of_the_schema_uses() {
+        let c: Config =
+            toml::from_str("[ui]\nscrollback_bytes_max = \"512kB\"\n").expect("the key must parse");
+        assert_eq!(c.ui.scrollback_bytes_max, Bytes(512_000));
+        c.ui.validate().expect("valid");
+    }
+
+    /// Zero is refused rather than clamped: the grid keeps one row whatever the
+    /// budget says, so accepting zero would be accepting a lie.
+    #[test]
+    fn a_scrollback_limit_of_zero_is_refused_with_the_key_named() {
+        for (toml_src, key) in [
+            ("[ui]\nscrollback_lines = 0\n", "ui.scrollback_lines"),
+            ("[ui]\nscrollback_bytes_max = 0\n", "ui.scrollback_bytes_max"),
+        ] {
+            let c: Config = toml::from_str(toml_src).expect("parses");
+            let e = c.ui.validate().expect_err(key);
+            assert!(e.starts_with(key), "{e:?} should name {key}");
+        }
+    }
+
+    /// A budget this small makes the row cap unreachable, which is a thing the
+    /// user may not have meant — but it is honoured, not refused.
+    #[test]
+    fn a_byte_budget_that_makes_the_row_cap_unreachable_is_warned_about() {
+        let ui = UiConfig { scrollback_bytes_max: Bytes(8 * 1024), ..UiConfig::default() };
+        ui.validate().expect("a small budget is still valid");
+        let w = ui.warnings();
+        assert_eq!(w.len(), 1, "{w:?}");
+        assert!(w[0].contains("scrollback_bytes_max"), "{w:?}");
+    }
+
+    // ---- the run's resource bounds ----
+
+    /// Absent is a value here, not a missing default: artmd tells a bound
+    /// somebody asked for from the floor artm applies on its own, and it can
+    /// only do that if "nobody asked" is representable.
+    #[test]
+    fn no_resource_bound_is_configured_by_default_and_that_is_detectable() {
+        let c = RunConfig::default();
+        assert_eq!(
+            (c.memory_max, c.memory_swap_max, c.pids_max, c.cpu_percent),
+            (None, None, None, None)
+        );
+        assert!(!c.has_explicit_bounds(), "nobody asked for anything");
+    }
+
+    #[test]
+    fn a_configured_bound_parses_in_the_units_the_rest_of_the_schema_uses() {
+        let c: Config =
+            toml::from_str("[run]\nmemory_max = \"4GiB\"\npids_max = 512\ncpu_percent = 400\n")
+                .expect("the keys must parse");
+        assert_eq!(c.run.memory_max, Some(Bytes(4 * 1024 * 1024 * 1024)));
+        assert_eq!(c.run.pids_max, Some(512));
+        assert_eq!(c.run.cpu_percent, Some(400));
+        assert!(c.run.has_explicit_bounds());
+        c.run.validate().expect("a sane bound is valid");
+    }
+
+    /// Each of these would stop the run it was meant to bound, which is a
+    /// configuration mistake rather than a policy.
+    #[test]
+    fn a_bound_that_would_stop_every_run_is_refused_with_the_key_named() {
+        for (toml_src, key) in [
+            ("[run]\npids_max = 0\n", "run.pids_max"),
+            ("[run]\ncpu_percent = 0\n", "run.cpu_percent"),
+            ("[run]\nmemory_max = 0\n", "run.memory_max"),
+        ] {
+            let c: Config = toml::from_str(toml_src).expect("it parses");
+            let e = c.run.validate().expect_err(key);
+            assert!(e.contains(key), "{e}");
+        }
+    }
+
+    /// A swap bound with nothing to thrash against pushes the pressure onto the
+    /// rest of the machine, which is a warning rather than a refusal: it is a
+    /// strange thing to ask for and not a broken one.
+    #[test]
+    fn a_swap_bound_with_no_memory_bound_is_warned_about() {
+        let c = RunConfig { memory_swap_max: Some(Bytes(0)), ..RunConfig::default() };
+        let warnings = c.warnings();
+        assert!(warnings.iter().any(|w| w.contains("run.memory_swap_max")), "{warnings:?}");
+        let both = RunConfig { memory_max: Some(Bytes(1 << 30)), ..c };
+        assert!(
+            !both.warnings().iter().any(|w| w.contains("run.memory_swap_max")),
+            "with a memory bound it is the ordinary case"
+        );
+    }
 
     #[test]
     fn durations_accept_units_and_bare_milliseconds() {
@@ -1383,7 +2389,7 @@ mod tests {
         let c: Config = toml::from_str("").expect("an empty config must parse");
         assert_eq!(c, Config::default());
         assert_eq!(c.schema_version, SCHEMA_VERSION);
-        assert_eq!(c.ui.mouse, MouseMode::Passthrough);
+        assert_eq!(c.ui.mouse, MouseMode::Auto);
         assert_eq!(c.shell.stdin_grace.0, 10_000);
         assert_eq!(c.keymap.mode_switch, "<C-Space>");
         // The one-shot prefix is on, and it is the mode switch: one tap opens a
@@ -1553,25 +2559,44 @@ run = ["pass", "show", "anthropic"]"#,
     /// fail before a daemon starts, and both messages say what to do instead.
     #[test]
     fn a_provider_kind_this_build_cannot_serve_is_refused_with_what_to_do_instead() {
-        for (kind, must_mention) in
-            [(ProviderKind::OpenAiCompatible, "base_url"), (ProviderKind::Mock, "--no-runs")]
-        {
-            let c = ProviderConfig {
-                kind,
-                // Set, so this cannot pass or fail for the old reason.
-                base_url: Some("https://example.invalid/v1".into()),
-                ..ProviderConfig::default()
-            };
-            let e = c.validate().expect_err("a kind with no backend must be refused");
-            assert!(e.starts_with("provider.kind"), "the message must name the key: {e}");
-            assert!(e.contains(must_mention), "the message must say what to do instead: {e}");
-            assert!(!kind.is_implemented());
-        }
+        // `mock` is the only kind left with no backend, and it is refused for a
+        // sharper reason than being unbuilt: a configuration that reads as a
+        // dry run while making live calls is the one failure here that costs
+        // money.
+        let c = ProviderConfig {
+            kind: ProviderKind::Mock,
+            base_url: Some("https://example.invalid/v1".into()),
+            ..ProviderConfig::default()
+        };
+        let e = c.validate().expect_err("mock must be refused");
+        assert!(e.starts_with("provider.kind"), "the message must name the key: {e}");
+        assert!(e.contains("--no-runs"), "the message must say what to do instead: {e}");
+        assert!(!ProviderKind::Mock.is_implemented());
+
         assert!(ProviderKind::Anthropic.is_implemented());
-        assert!(
-            ProviderConfig::default().validate().is_ok(),
-            "and the one kind that works must still load"
-        );
+        assert!(ProviderKind::OpenAiCompatible.is_implemented(), "there is a backend now");
+        assert!(ProviderConfig::default().validate().is_ok(), "and the default must still load");
+    }
+
+    /// The one thing an OpenAI-compatible provider cannot be given a default
+    /// for, checked at load rather than discovered as a connection refused.
+    #[test]
+    fn an_openai_provider_must_be_pointed_at_an_endpoint() {
+        let bare = ProviderConfig {
+            kind: ProviderKind::OpenAiCompatible,
+            model: "gpt-5".into(),
+            ..ProviderConfig::default()
+        };
+        let e = bare.validate().expect_err("there is no default endpoint");
+        assert!(e.contains("base_url"), "{e}");
+        assert!(e.contains("nobody chose"), "it must say why there is no default: {e}");
+
+        // Either key satisfies it.
+        let with_url =
+            ProviderConfig { base_url: Some("http://localhost:8080/v1".into()), ..bare.clone() };
+        assert!(with_url.validate().is_ok(), "an explicit endpoint is enough");
+        let with_vendor = ProviderConfig { vendor: Some("groq".into()), ..bare };
+        assert!(with_vendor.validate().is_ok(), "so is a vendor, which carries one");
     }
 
     // ------------------------------------------------------------ sandbox

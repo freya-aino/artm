@@ -299,7 +299,8 @@ impl HookExecutor {
             Venue::Host if !self.allow_exec => HookOutcome::NotRun {
                 reason: format!(
                     "a {point} hook runs on the host as you, and this configuration layer was \
-                     not granted allow_exec. Approve it with `artm trust --allow-exec`."
+                     not granted allow_exec. Approve it with `artm trust approve \
+                     --allow-exec`."
                 ),
             },
             Venue::Host => spawn_and_wait(&argv, &vars.worktree, timeout, None),

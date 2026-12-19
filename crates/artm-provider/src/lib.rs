@@ -44,11 +44,10 @@
 //!   model or the service did comes back as `Ok` with a
 //!   [`decision::Refusal`], because that is a fact about a turn and the user
 //!   needs to see it in the roster.
-//! - **Cost is reported, not estimated.** Every figure in a [`cost::Ledger`]
-//!   came out of a response's `usage` object, summed per turn so a run that
-//!   changed model is billed at the rates that applied, in integer nanodollars
-//!   so a thousand turns add up to what the invoice says.
-//! - **The external facts are pinned.** Model ids, prices, context windows,
+//! - **Usage is reported, not estimated.** Every figure in a [`usage::Ledger`]
+//!   came out of a response's `usage` object, summed per turn. It is tokens and
+//!   never money: a vendor reports usage, not a price.
+//! - **The external facts are pinned.** Model ids, context windows,
 //!   cache minimums and — most of all — the parameters that are *rejected* live
 //!   in [`model`] with the date they were verified, and are asserted in tests.
 //!   A wrong model id is a 404 whose message deliberately tells you nothing.
@@ -63,26 +62,34 @@
 
 pub mod anthropic;
 pub mod conv;
-pub mod cost;
 pub mod decision;
 pub mod interpret;
 pub mod model;
+pub mod models;
+pub mod openai;
 pub mod probe;
 pub mod provider;
 pub mod replay;
 pub mod retry;
 pub mod sse;
+pub mod transcript;
+pub mod usage;
+pub mod vendor;
 
 pub use anthropic::{AnthropicConfig, AnthropicProvider, Credential};
 pub use conv::{Conversation, Message, OutputBrief, Role, SystemPrompt, ToolSet};
-pub use cost::{Cost, Ledger, TurnSpend, Usage};
 pub use decision::{
     Decision, Derivation, Refusal, RefusalKind, StopReason, TurnDecision, confidence_for,
 };
 pub use interpret::{CallFacts, CommandPolicy, interpret};
-pub use model::{Effort, Model, Price, Pricing};
+pub use model::{Effort, Model};
+pub use models::{Listing, VendorModels};
+pub use openai::{OpenAiConfig, OpenAiProvider};
 pub use probe::{ProbeOutcome, classify as classify_probe, probe_body};
 pub use provider::{Provider, TurnFuture, TurnPrompt};
 pub use replay::{Recording, ReplayProvider};
 pub use retry::{Attempt, RetryPolicy, WireFailure};
 pub use sse::{Assembler, MessagesResponse, SseDecoder, SseEvent};
+pub use transcript::{Header, Restored, TRANSCRIPT_VERSION, TranscriptError, Writer};
+pub use usage::{Ledger, TurnSpend, Usage};
+pub use vendor::{Catalogue, Vendor, Wire};

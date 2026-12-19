@@ -7,12 +7,12 @@ hold of it. For what exists today, see [README.md](README.md).
 
 The shared vocabulary every other artm crate agrees on: typed ids, terminal
 geometry, the one error type that crosses crate boundaries, task state, and the
-two data structures the daemon's event loop depends on for correctness.
+generational slot map the daemon's correctness depends on.
 
 This crate performs **no I/O and makes no syscalls**, and never will. That is
-not an aesthetic preference: it is what makes the slot map and the epoll token
-packing testable as pure logic, and those two are where the daemon's nastiest
-bug class lives. `unsafe_code` is `forbid`den here with no exceptions.
+not an aesthetic preference: it is what makes the slot map and the id packing
+testable as pure logic, and that is where the daemon's nastiest bug class
+lives. `unsafe_code` is `forbid`den here with no exceptions.
 
 Nothing in this crate may depend on another artm crate. It sits at the bottom.
 
@@ -35,8 +35,7 @@ generation << 32 | (slot + 1)
 Normative consequences, each of which other crates rely on:
 
 - **The `+1` keeps the value non-zero**, so `Option<Id>` is niche-optimised to
-  8 bytes. An id is cheap enough to put on the wire, in a JSON state file, or
-  inside an `epoll_data` word without a side table.
+  8 bytes. An id is cheap enough to put on the wire or in a JSON state file.
 - **Ids are never reused**, even though slots are, because the generation
   differs. A `RunId` written into `state.json` must never later refer to a
   different run. This is a persistence guarantee, not an optimisation.
@@ -48,11 +47,17 @@ Normative consequences, each of which other crates rely on:
 
 ## The slot map
 
-`SlotMap<K, V>` exists in artm rather than as a dependency for one reason: the
-daemon stores keys *inside* `epoll_data` and must detect a stale event on a
-recycled slot. The failure it prevents is specific — a pane dies, its slot is
-reused by a new pane, and a queued event for the dead fd writes into the live
-one.
+`SlotMap<K, V>` exists in artm rather than as a dependency for one reason: artm
+hands its keys out — over the wire to clients, and into `state.json` — and must
+detect a stale one addressing a recycled slot. The failure it prevents is
+specific: a pane dies, its slot is reused by a new pane, and a request naming
+the dead pane writes into the live one.
+
+The rationale used to be narrower. The hand-written `epoll` loop stored keys
+*inside* `epoll_data`, so the hazard was a queued event for a dead fd. That loop
+is gone — [ADR-0033](../../SPEC.md#adr-0033--tokios-current-thread-scheduler-with-a-localset)
+— and the hazard is not: it moved from the kernel's event queue to every id artm
+has ever published, which is strictly more places.
 
 Requirements:
 
@@ -66,26 +71,37 @@ Requirements:
   bitsets indexed by slot — the daemon's dirty-pane set does this.
 - `insert_with` exists because panes and sessions store their own id and so
   cannot be constructed before a key is allocated.
-- `get_raw(slot, generation)` is the decode path from an `epoll_data` word.
 - Insert panics only on exhaustion: more than `u32::MAX` slots, or a generation
   past `u16::MAX`. Both need four billion live panes or 65 535 insert/remove
   cycles on one slot respectively.
 
-## epoll token packing
+## epoll token packing — deleted, 2026-12-12
 
-`epoll` returns one 64-bit word per event. artm packs three things into it —
-fd kind, slot, and that slot's generation — so the daemon maintains no side
-table keyed by raw fd.
+This section used to require an `EpollToken` type: `epoll` returns one 64-bit
+word per event, and artm packed fd kind, slot and generation into it so the
+daemon needed no side table keyed by raw fd. Six kinds had stable
+discriminants — `Listener`, `Client`, `Pty`, `Exit`, `Timer`, `Wake`.
 
-Six kinds, with stable discriminants: `Listener = 1`, `Client = 2`, `Pty = 3`,
-`Exit = 4`, `Timer = 5`, `Wake = 6`. `Exit` is a `pidfd`; see
-[artm-pty](../artm-pty/SPEC.md) for why exit arrives as an fd rather than a
-signal. `Timer` and `Wake` are singletons: one `timerfd` drives the frame tick
-and every deadline, one `eventfd` wakes the loop from worker threads and the
-signal handler.
+**The type is gone and so is the requirement.**
+[ADR-0033](../../SPEC.md#adr-0033--tokios-current-thread-scheduler-with-a-localset)
+replaced the hand-written loop with tokio's current-thread scheduler, and a word
+nobody packs needs no packing rules. `artm-core::token` survived that ADR by a
+commit and then by several more: 134 lines and five tests that no crate outside
+the module referenced, re-exported from `lib.rs`, still opening with a paragraph
+about a mechanism the daemon does not have. It is deleted rather than kept
+against a future need, because nothing distinguished "kept deliberately" from
+"forgotten" and a reader rebuilding the daemon's design out of this crate was
+rebuilding the one from two ADRs ago.
 
-A word that does not decode to a known kind yields `None`. The daemon logs and
-drops such an event; it must never guess. A zero word is never a valid token.
+What the daemon waits on is now described in one place, by
+[artmd](../artmd/SPEC.md#the-event-loop), which also keeps the six-kind table as
+the design to return to if a pane ever needs sub-frame latency. The
+stale-generation rule the packing supported is unaffected: it is enforced by the
+slot maps above, which is where it always actually lived.
+
+Exit is still a `pidfd` rather than a signal — see
+[artm-pty](../artm-pty/SPEC.md#exit-is-an-fd-not-a-signal), which is the live
+statement of that decision.
 
 ## Geometry
 
@@ -100,6 +116,11 @@ in `Cell`-adjacent structures. Required properties:
 - Empty rects never intersect anything, including themselves.
 - `Region` indexes rows with `i64`, where row 0 is the top of the viewport and
   `-1` is the most recently scrolled-out line. `top` inclusive, `bot` exclusive.
+  The signed row is **load-bearing on the wire**: a `DaemonMsg::Snapshot` whose
+  `region.top` is negative is a window of a pane's history, and the sign is the
+  only thing that distinguishes it from live state. Scrollback therefore needed
+  no message of its own — see
+  [artm-proto](../artm-proto/SPEC.md#scrollback-rides-snapshot-and-spends-nothing).
 
 ## The error type
 
@@ -110,8 +131,8 @@ matches on.
 
 Three variants carry policy rather than information:
 
-- **`WouldBlock`** is not a failure. Callers on the epoll thread read it as
-  "re-arm and move on", and must never log it as an error. `is_would_block()`
+- **`WouldBlock`** is not a failure. Callers on the daemon's loop thread read it
+  as "re-arm and move on", and must never log it as an error. `is_would_block()`
   recognises it through an `Io` wrapper too, because `EAGAIN` arrives both ways.
 - **`Capacity`** means a bounded buffer filled. Output paths respond by dropping
   and resyncing; input paths respond by failing loudly, because dropped
@@ -120,7 +141,36 @@ Three variants carry policy rather than information:
   string **names the rule**, so the user learns which invariant blocked them
   rather than that something went wrong.
 
+**A ninth variant is specified and not built: the environment did not hold what
+the configuration pointed at.** `Config` currently carries both "this file is
+wrong" and "this file is right and the machine is not set up", and those are
+different facts to a caller:
+[ADR-0045](../../SPEC.md#adr-0045--artm-agent-opens-before-it-can-fail) routes
+one to the shell and the other into an interface that opens anyway, which it
+cannot do while both arrive as `Config`. The case that forced it is
+`artm_run::resolve_credential`, which reports a `$ANTHROPIC_API_KEY` that is
+simply unset as `invalid configuration`; `bwrap` not being installed is the same
+class. The requirements on it, whatever it ends up called:
+
+- It means **the configuration is valid and the machine does not satisfy it**.
+  A key that is not a key, a TOML file that does not parse and a value out of
+  range all stay `Config`.
+- Its string names **what is missing and where to put it**, the way `Refused`
+  names its rule.
+- **A caller routes on the variant and never on the message text**, which is
+  what makes this a type change rather than a rewording.
+
 ## Task state
+
+
+**One glyph vocabulary for the workspace, and it is `TaskState::glyph`.** The
+status bar, `artm dash`, the pane borders and the sidebar all draw from it. They
+did not always: the client kept a second table and had `Starting` and `Idle` the
+other way round, so a single run drew as `○` in one place and `◌` in another.
+The assignment here is the one that reads — `◌` is a dotted circle, a thing not
+yet formed; `○` is an empty one, a prompt with nobody at it — and a consumer that
+needs something this enum cannot say, such as *a finish nobody has looked at*,
+adds its own glyph beside this table rather than forking it.
 
 `TaskState` lives here rather than in whichever crate decides it, because
 several crates must agree on it: artm-proto puts it on the wire, artm-run
@@ -156,5 +206,7 @@ interrupt (typically 130) from a signal.
 
 - `bitflags` and `smallvec` are declared dependencies of this crate and unused.
   Either a flags type and a small-vector field materialise here, or both
-  dependencies come out. The workspace manifest commits to a dependency
-  ceiling, so this is not cosmetic.
+  dependencies come out. The hard ceiling that made this urgent was retired with
+  [ADR-0034](../../SPEC.md#adr-0034--retire-the-zero-c-invariant-and-the-dependency-ceiling),
+  but the rule that replaced it is sharper about exactly this case: a dependency
+  with no consumer is the cheapest kind to spend.

@@ -17,22 +17,69 @@ idle_shutdown = "never"
 log_level = "info"
 
 [ui]
+# "detect" (the default) reads $TERM and the locale; "ascii" forces the ASCII
+# vocabulary (`! * > . ~ v x k ? +`, and `- | +` for frames) for a Linux VT or a
+# font without the geometric shapes block, and "unicode" forces the other.
+glyphs = "detect"
 scrollback_lines = 100_000
-status_right = "{runs} {worktree}{dirty} {time:%H:%M}"
-# What the mouse is for. `passthrough` is the default and now means what it
-# says: tracking is enabled on the real terminal only while the program in the
-# pane has asked for it, and the reports reach that program byte for byte. At a
-# shell prompt nothing asks, so the mouse stays your terminal's -- which is
-# where click-drag selection and copy-on-select live.
+# The status row is composed in code and reads none of `status_left`,
+# `status_center`, `status_right`, `status_position` or `status_interval` yet.
+# Setting one loads, and warns: see `schema::INERT_KEYS`. Left commented so this
+# example shows what artm does rather than what it will.
+# status_right = "{runs} {worktree}{dirty} {time:%H:%M}"
+# What the mouse is for. `auto` is the default: artm takes click and drag while
+# the focused pane's child has asked for nothing -- a shell at a prompt, which is
+# when people select text -- and hands the mouse over the moment a program in the
+# pane wants it, which is when they do not. A report handed to a child arrives in
+# that child's own coordinates, so a selection inside a full-screen program lands
+# where the pointer was and not where the pane happens to start.
 #
 #   off          artm never claims the mouse, whatever a pane's child wants.
-#   passthrough  the child's own modes, re-emitted to the real terminal.
-#   artm         artm takes click and drag for itself (focus, and selection
-#                once the client can draw one).
-mouse = "passthrough"
+#   passthrough  the child's own modes, re-emitted to the real terminal; at a
+#                prompt nothing asks, so the mouse stays your terminal's --
+#                which is where its own copy-on-select lives.
+#   artm         artm takes click and drag for itself, always: focus by click,
+#                selection by drag, copied on release.
+#   auto         the default, described above.
+mouse = "auto"
+
+# How a copy reaches the clipboard. `auto` writes the OSC 52 *and* hands the text
+# to a local clipboard command when this machine has one; `osc52` writes the
+# sequence and never spawns anything.
+#
+# Both, because they fail in opposite situations and artm can see neither
+# failure: nothing replies to an OSC 52, and several terminals have it switched
+# off by default -- for the good reason that the same mechanism can be used to
+# *read* a clipboard -- while a local command always works and only ever on the
+# machine it runs on. In a session that arrived over ssh that machine is the
+# wrong one, so no command is run there at all and the sequence, which crosses,
+# is left to do the job.
+clipboard = "auto"
+
+# The command to use instead of the one artm would detect. The text is written
+# to its standard input, which is the one interface every clipboard tool agrees
+# on: nothing to substitute, nothing to quote, and no way for a selection with a
+# quote in it to become part of a command line.
+#
+# Empty (the default) detects: wl-copy under Wayland, xclip or xsel under X11,
+# pbcopy on macOS, nothing over ssh. Set it when that is wrong, or to send a
+# copy somewhere else entirely.
+#
+#   clipboard_command = ["wl-copy", "--type", "text/plain"]
 
 [defaults]
 session_name_template = "${branch}"
+# What a pane opens with. `shell` is the plain pane, `harness` is the agent
+# pane, and they are the same question asked of the two kinds of pane a project
+# gives you.
+#
+# Both are exec keys: each names a program, so a project's own `.artm/config.toml`
+# cannot set either without `artm trust --allow-exec`. Leaving `harness` unset
+# means artm's own `artm-agent`, if a `[[harness]]` by that name exists -- see
+# harness.toml. A name no harness defines is a warning and an agent pane that
+# stays empty, never a refusal to start: the multiplexer still multiplexes.
+# shell = "fish"
+# harness = "artm-agent"
 
 # ---------------------------------------------------------------- the run loop
 
@@ -49,6 +96,20 @@ on_failure = "continue"
 retry_turns = 1
 retain = "30d"
 retain_count = 300
+
+# The run's cgroup leaf, which artmd creates, writes and reclaims. Unset is not
+# a default: it means nobody asked, and artm applies its own floor instead —
+# `memory.oom.group = 1` so an OOM kills the run as a unit rather than picking
+# one process, and a `pids.max` ceiling so a fork bomb cannot take the machine.
+# A bound written here is a decision, so a host that cannot apply it refuses the
+# spawn and names the key rather than starting an agent that is not bounded.
+#
+# A memory bound brings `memory.swap.max = 0` with it unless you say otherwise:
+# swapping under a memory bound turns an OOM into an hour of thrashing, which is
+# this project's own recorded incident — see AGENT.md.
+# memory_max = "8GiB"
+# pids_max = 1024
+# cpu_percent = 400    # 100 is one core
 
 [shell]
 turn_deadline = "10m"
@@ -91,7 +152,28 @@ delete_branch_on_remove = false
 
 # ---------------------------------------------------------------- notification
 
+# **Half implemented, and the half that works is the half that reaches you.**
+#
+# An attached client rings the bell and sends a notification sequence to your
+# own terminal, which is what makes it work over ssh: artm is routinely a client
+# at the far end of one, and the notification you want is on the machine in
+# front of you. `protocol` picks the sequence -- OSC 99 for kitty and ghostty,
+# OSC 777 elsewhere -- and is detected from $TERM when unset. Nothing replies to
+# any of these, so artm reports what it sent rather than claiming you were told.
+#
+# Still inert, and warned about when set: `command` and `coalesce`. Those need
+# the daemon, because a notification you get when *no client is attached* is the
+# whole point of them. `command` stays an argv template rather than a D-Bus
+# dependency so it will work under any notification daemon or none.
+#
+# This example sets `on` and `bell` to the defaults, so a reader can see the
+# shape of both.
+
 [notify]
 on = ["awaiting_input", "failed", "stalled"]
-min_interval = "10s"
 bell = "awaiting_input"
+min_interval = "10s"
+# "detect" (the default), "kitty", "osc777", or "none" to send no sequence.
+protocol = "detect"
+title = "artm: ${session}/${pane} ${state}"
+body = "${label} (${duration})"

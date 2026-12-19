@@ -7,48 +7,50 @@ use std::time::{Duration, Instant};
 use artm_core::{Error, Result, Size, SlotMap};
 use rustix::process::{Pid, PidfdFlags};
 
+use crate::kill::{Ladder, Reach, SysReach};
 use crate::spawn::{self, io_err_nonblock};
 use crate::supervisor::{ExitStatus, PtyConfig, PtyHandle, PtySupervisor, Signal};
-
-/// What the next escalation step will send. `kill_tree` sends `SIGHUP`
-/// immediately, so the first pending stage is already `Term`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum KillStage {
-    Term,
-    Kill,
-    Done,
-}
-
-#[derive(Debug)]
-struct Kill {
-    stage: KillStage,
-    next_at: Instant,
-    step: Duration,
-}
 
 #[derive(Debug)]
 struct Entry {
     controller: OwnedFd,
-    /// `None` only if `pidfd_open` failed, in which case exit is detected by
-    /// polling `reap` on the frame tick instead of by an epoll wakeup.
+    /// `None` only if `pidfd_open` failed, in which case exit can only be
+    /// detected by polling `reap` — which is what `artmd` does on its frame
+    /// tick regardless, and what a caller watching this fd falls back to.
     pidfd: Option<OwnedFd>,
     child: Child,
     pid: i32,
     exited: Option<ExitStatus>,
-    kill: Option<Kill>,
+    kill: Option<Ladder>,
     size: Size,
 }
 
 /// PTYs and children, over `rustix`.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct LinuxPtySupervisor {
     slots: SlotMap<PtyHandle, Entry>,
+    /// How the escalation ladder signals and probes. Injectable so the sweep
+    /// can be pointed at a fixture process table in a test; see [`crate::kill`].
+    reach: Box<dyn Reach>,
+}
+
+impl Default for LinuxPtySupervisor {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl LinuxPtySupervisor {
     #[must_use]
     pub fn new() -> Self {
-        Self::default()
+        Self { slots: SlotMap::default(), reach: Box::new(SysReach::default()) }
+    }
+
+    /// The same supervisor with a different view of the process table.
+    #[must_use]
+    pub fn with_reach(mut self, reach: Box<dyn Reach>) -> Self {
+        self.reach = reach;
+        self
     }
 
     fn entry(&self, h: PtyHandle) -> Result<&Entry> {
@@ -59,49 +61,14 @@ impl LinuxPtySupervisor {
         self.slots.get_mut(h).ok_or_else(|| Error::NotFound(format!("{h:?}")))
     }
 
-    /// Advance any in-progress kill escalations.
-    ///
-    /// Called from the daemon's timer tick rather than by blocking inside
-    /// `kill_tree`, because a grace period must not stall the event loop.
-    pub fn escalate_kills(&mut self, now: Instant) {
-        let mut pending: Vec<(PtyHandle, KillStage, i32)> = Vec::new();
-        for (h, e) in self.slots.iter() {
-            if e.exited.is_some() {
-                continue;
-            }
-            if let Some(k) = &e.kill
-                && k.stage != KillStage::Done
-                && now >= k.next_at
-            {
-                pending.push((h, k.stage, e.pid));
-            }
-        }
-        for (h, stage, pid) in pending {
-            let (sig, next) = match stage {
-                KillStage::Term => (Signal::Term, KillStage::Kill),
-                _ => (Signal::Kill, KillStage::Done),
-            };
-            tracing::debug!(?h, pid, ?sig, "escalating kill");
-            let _ = send_signal(pid, sig);
-            if let Ok(e) = self.entry_mut(h)
-                && let Some(k) = &mut e.kill
-            {
-                k.stage = next;
-                k.next_at = now + k.step;
-            }
-        }
-    }
-
-    /// The soonest moment [`Self::escalate_kills`] would do something, so the
-    /// daemon can arm its timer instead of polling.
+    /// The soonest moment [`PtySupervisor::escalate_kills`] would do something,
+    /// so the daemon can arm its timer instead of polling.
     #[must_use]
     pub fn next_kill_deadline(&self) -> Option<Instant> {
         self.slots
             .values()
             .filter(|e| e.exited.is_none())
-            .filter_map(|e| e.kill.as_ref())
-            .filter(|k| k.stage != KillStage::Done)
-            .map(|k| k.next_at)
+            .filter_map(|e| e.kill.as_ref().and_then(Ladder::deadline))
             .min()
     }
 
@@ -112,7 +79,7 @@ impl LinuxPtySupervisor {
 }
 
 /// Map artm's signal vocabulary onto rustix's.
-fn raw_signal(sig: Signal) -> rustix::process::Signal {
+pub(crate) fn raw_signal(sig: Signal) -> rustix::process::Signal {
     use rustix::process::Signal as S;
     match sig {
         Signal::Int => S::INT,
@@ -209,8 +176,11 @@ impl PtySupervisor for LinuxPtySupervisor {
                 use std::os::unix::process::ExitStatusExt;
                 let st = ExitStatus { code: status.code(), signal: status.signal() };
                 e.exited = Some(st);
+                // The flag the whole ladder short-circuits on: from here the
+                // pane is never signalled and never probed again, because the
+                // pid is the kernel's to hand out.
                 if let Some(k) = &mut e.kill {
-                    k.stage = KillStage::Done;
+                    k.reaped();
                 }
                 tracing::info!(?h, pid = e.pid, %st, "pane child exited");
                 Ok(Some(st))
@@ -227,19 +197,56 @@ impl PtySupervisor for LinuxPtySupervisor {
     }
 
     fn kill_tree(&mut self, h: PtyHandle, grace: Duration) -> Result<()> {
-        let now = Instant::now();
-        // Half the grace to TERM, the other half to KILL.
-        let step = grace / 2;
+        let (ladder, first) = Ladder::start(Instant::now(), grace);
         let pid = {
             let e = self.entry_mut(h)?;
+            // An already-reaped child is not signalled at all, not even once.
             if e.exited.is_some() {
                 return Ok(());
             }
-            e.kill = Some(Kill { stage: KillStage::Term, next_at: now + step, step });
+            e.kill = Some(ladder);
             e.pid
         };
-        tracing::info!(?h, pid, ?grace, "killing pane tree: HUP, then TERM, then KILL");
-        send_signal(pid, Signal::Hup)
+        tracing::info!(?h, pid, ?grace, ?first, "killing pane tree: HUP, then TERM, then KILL");
+        // The first rung is the group and nothing else: no `/proc` walk on a
+        // close that is about to succeed. See [`crate::kill`].
+        if crate::kill::deliver(self.reach.as_mut(), first, pid).group {
+            Ok(())
+        } else {
+            Err(Error::NotFound(format!("{h:?}: pgid {pid} refused a hangup")))
+        }
+    }
+
+    fn escalate_kills(&mut self, now: Instant) {
+        let due: Vec<(PtyHandle, i32)> = self
+            .slots
+            .iter()
+            .filter(|(_, e)| e.exited.is_none())
+            .filter(|(_, e)| {
+                e.kill.as_ref().is_some_and(|k| k.deadline().is_some_and(|d| now >= d))
+            })
+            .map(|(h, e)| (h, e.pid))
+            .collect();
+        for (h, pid) in due {
+            // The ladder owns the reaped check, so this cannot signal a pid
+            // whose status has already been collected.
+            let Some(mut ladder) = self.slots.get(h).and_then(|e| e.kill.clone()) else { continue };
+            if let Some((rung, got)) =
+                crate::kill::escalate(&mut ladder, self.reach.as_mut(), pid, now)
+            {
+                tracing::debug!(
+                    ?h,
+                    pid,
+                    ?rung,
+                    group = got.group,
+                    strays = ?got.strays,
+                    "escalating kill"
+                );
+            }
+            if let Ok(e) = self.entry_mut(h) {
+                e.kill = Some(ladder);
+            }
+        }
     }
 
     fn pid(&self, h: PtyHandle) -> Option<i32> {
@@ -325,6 +332,125 @@ mod tests {
             }
         }
         out
+    }
+
+    /// A cgroup v2 leaf of this test's own, removed when it goes out of scope.
+    ///
+    /// Built *below* whatever cgroup this process is in rather than beside it,
+    /// so it cannot collide with a leaf a running `artmd` owns — a test that
+    /// removed a live agent's cgroup would be a far worse bug than the one it
+    /// was checking for. `None` where the host delegates nothing, which is a
+    /// container or a cgroup v1 machine, and a skipped test rather than a
+    /// failed one.
+    struct TestLeaf {
+        subtree: std::path::PathBuf,
+        leaf: std::path::PathBuf,
+    }
+
+    impl TestLeaf {
+        fn new() -> Option<Self> {
+            let own = std::fs::read_to_string("/proc/self/cgroup")
+                .ok()?
+                .lines()
+                .find_map(|l| l.strip_prefix("0::").map(str::to_owned))?;
+            let dir = std::path::Path::new("/sys/fs/cgroup").join(own.trim_start_matches('/'));
+            // The parent is the one that delegates to its children: on a
+            // systemd user session this process's own scope delegates nothing
+            // and the slice above it delegates everything. In the container
+            // this test is meant to run in, `artmd` has already moved itself
+            // into a leaf of the namespace root, so the parent is that root.
+            let base = dir.parent()?.to_path_buf();
+            let delegated = std::fs::read_to_string(base.join("cgroup.subtree_control")).ok()?;
+            if !delegated.split_whitespace().any(|c| c == "pids") {
+                return None;
+            }
+            let subtree = base.join(format!("artm-pty-test-{}", std::process::id()));
+            std::fs::create_dir(&subtree).ok()?;
+            // A cgroup with no member processes may enable controllers for its
+            // children; one with members may not, which is why the test builds
+            // its own level rather than using `base` directly.
+            std::fs::write(subtree.join("cgroup.subtree_control"), b"+pids").ok()?;
+            let leaf = subtree.join("artm.run-test");
+            std::fs::create_dir(&leaf).ok()?;
+            Some(Self { subtree, leaf })
+        }
+    }
+
+    impl Drop for TestLeaf {
+        fn drop(&mut self) {
+            let _ = std::fs::write(self.leaf.join("cgroup.kill"), b"1");
+            // The kernel tears a killed cgroup down asynchronously, so the
+            // first `rmdir` can lose a race the test does not care about.
+            for _ in 0..50 {
+                if std::fs::remove_dir(&self.leaf).is_ok() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let _ = std::fs::remove_dir(&self.subtree);
+        }
+    }
+
+    /// The claim the whole cgroup mechanism rests on, and the only test that
+    /// can make it: a child is a member of the leaf **it never joined itself**,
+    /// because the `pre_exec` closure put it there before `execve`. Everything
+    /// the child goes on to spawn inherits that membership, which is why a
+    /// bound written here covers a build the model starts ten minutes later.
+    ///
+    /// A pid written from the parent after `spawn` returns would pass a weaker
+    /// version of this test and still be wrong: the window between `exec` and
+    /// the write is one in which a child's own children escape.
+    ///
+    /// **`#[ignore]`d, and run only through `crates/artmd/ci/cgroup-tests.sh`,
+    /// which runs it in a container.** It writes into the real cgroup tree, and
+    /// on a developer's machine that is the tree holding their terminal. The
+    /// test is careful — a nested subtree of its own, named after this process
+    /// — and care is not the standard this repository holds a test to when the
+    /// thing it touches is the session the suite was started from.
+    #[test]
+    #[ignore = "writes into the real cgroup tree; run crates/artmd/ci/cgroup-tests.sh"]
+    fn a_child_joins_the_cgroup_it_was_given_before_it_execs() {
+        let Some(leaf) = TestLeaf::new() else {
+            // No delegated subtree on this host: nothing to join.
+            return;
+        };
+        let mut sup = LinuxPtySupervisor::new();
+        let cfg = PtyConfig::new("/bin/sh", "/tmp", Size::new(80, 10))
+            .arg("-c")
+            // The shell's own cgroup, and a child of the shell's, so the test
+            // asserts inheritance rather than only membership.
+            .arg("cat /proc/self/cgroup; (cat /proc/self/cgroup)")
+            .cgroup(&leaf.leaf);
+        let h = sup.spawn(&cfg).expect("spawn with a cgroup");
+
+        let out = String::from_utf8_lossy(&drain(&mut sup, h, Duration::from_secs(5))).into_owned();
+        let name = leaf
+            .leaf
+            .file_name()
+            .and_then(std::ffi::OsStr::to_str)
+            .expect("the leaf has a name")
+            .to_owned();
+        assert_eq!(
+            out.matches(&name).count(),
+            2,
+            "the exec'd shell and its own child are both in {name}: {out:?}"
+        );
+        assert_eq!(wait_for_exit(&mut sup, h).code, Some(0));
+    }
+
+    /// A cgroup that does not exist is a spawn that fails, not a child that
+    /// starts unbounded. The daemon is the only thing that can decide what an
+    /// unbounded run costs, and it cannot decide it if the child is already
+    /// running.
+    #[test]
+    fn a_cgroup_that_cannot_be_opened_fails_the_spawn() {
+        let mut sup = LinuxPtySupervisor::new();
+        let cfg = PtyConfig::new("/bin/sh", "/tmp", Size::new(40, 10))
+            .arg("-c")
+            .arg("echo this must not run")
+            .cgroup("/sys/fs/cgroup/artm-no-such-leaf-exists");
+        let e = sup.spawn(&cfg).expect_err("no leaf, no child");
+        assert_eq!(sup.len(), 0, "and nothing was forked: {e}");
     }
 
     #[test]
@@ -523,6 +649,136 @@ mod tests {
         assert!(sup.master_fd(old).is_none());
         wait_for_exit(&mut sup, new);
         sup.close(new).unwrap();
+    }
+
+    /// A `Reach` that signals nothing and records everything, over a fixed
+    /// process table shared with the test that installed it.
+    ///
+    /// The pane's child is real — an `Entry` needs a real `Child` and a real
+    /// pid — but the *process table* is a fixture, because the alternative is
+    /// a grandchild that must survive `SIGHUP` and `SIGTERM` in order to be
+    /// looked for, which is a process this suite would have to leave running.
+    #[derive(Debug, Clone)]
+    struct FixtureReach {
+        /// A session member that has left the pane's process group. An
+        /// implausible pid on purpose: nothing here ever signals anything, but
+        /// a number that cannot name a real process makes that structural.
+        stray: i32,
+        sent: std::rc::Rc<std::cell::RefCell<Vec<(i32, Signal, bool)>>>,
+        probed: std::rc::Rc<std::cell::RefCell<Vec<i32>>>,
+    }
+
+    impl FixtureReach {
+        const STRAY: i32 = 0x7fff_fffe;
+
+        fn new() -> Self {
+            Self {
+                stray: Self::STRAY,
+                sent: std::rc::Rc::default(),
+                probed: std::rc::Rc::default(),
+            }
+        }
+    }
+
+    impl crate::kill::Reach for FixtureReach {
+        fn group(&mut self, pgid: i32, sig: Signal) -> Result<()> {
+            self.sent.borrow_mut().push((pgid, sig, true));
+            Ok(())
+        }
+        fn one(&mut self, pid: i32, sig: Signal) -> Result<()> {
+            self.sent.borrow_mut().push((pid, sig, false));
+            Ok(())
+        }
+        fn alive(&self, pid: i32) -> bool {
+            self.probed.borrow_mut().push(pid);
+            true
+        }
+        fn session_members(&self, sid: i32) -> Vec<crate::kill::Member> {
+            vec![
+                crate::kill::Member { pid: sid, pgid: sid },
+                crate::kill::Member { pid: self.stray, pgid: self.stray },
+            ]
+        }
+    }
+
+    /// The ladder's rungs, in order, as the supervisor actually delivers them:
+    /// the group alone on `SIGHUP`, and the group *plus* the straggler on every
+    /// rung after it. If this regresses, an agent's orphaned build job outlives
+    /// the pane that started it, because `killpg` never reached it.
+    #[test]
+    fn the_ladder_sends_the_group_first_and_sweeps_only_after_a_rung_has_failed() {
+        let reach = FixtureReach::new();
+        let mut sup = LinuxPtySupervisor::new().with_reach(Box::new(reach.clone()));
+        // A child that ignores both polite rungs, so the ladder runs its length.
+        // It is never really signalled — this `Reach` sends nothing — so the
+        // pane is ended by `close` at the end, as the slot's own invariant.
+        let cfg = PtyConfig::new("/bin/sh", "/tmp", Size::new(20, 5))
+            .arg("-c")
+            .arg("trap '' HUP TERM; while :; do sleep 0.05; done");
+        let h = sup.spawn(&cfg).unwrap();
+        let pid = sup.pid(h).expect("a live pane has a pid");
+
+        let now = Instant::now();
+        sup.kill_tree(h, Duration::from_millis(200)).unwrap();
+        assert_eq!(
+            *reach.sent.borrow(),
+            vec![(pid, Signal::Hup, true)],
+            "the first rung is the group alone"
+        );
+        assert!(reach.probed.borrow().is_empty(), "and it walks no process table");
+
+        sup.escalate_kills(now);
+        assert_eq!(reach.sent.borrow().len(), 1, "nothing is due before the grace is up");
+
+        // Comfortably past each 100 ms step: `Ladder::start` reads its own
+        // `Instant::now()` inside `kill_tree`, a moment after `now` was taken,
+        // so a deadline asserted at exactly `now + step` is a race.
+        sup.escalate_kills(now + Duration::from_millis(300));
+        sup.escalate_kills(now + Duration::from_millis(600));
+        assert_eq!(
+            *reach.sent.borrow(),
+            vec![
+                (pid, Signal::Hup, true),
+                (pid, Signal::Term, true),
+                (FixtureReach::STRAY, Signal::Term, false),
+                (pid, Signal::Kill, true),
+                (FixtureReach::STRAY, Signal::Kill, false),
+            ],
+            "HUP, then TERM and KILL each with the fallback behind them"
+        );
+        assert_eq!(
+            *reach.probed.borrow(),
+            vec![FixtureReach::STRAY, FixtureReach::STRAY],
+            "only the escapee is probed; the leader's liveness is the reaped flag"
+        );
+        assert!(sup.next_kill_deadline().is_none(), "the ladder is spent");
+
+        // `close` is what actually ends this child: nothing above sent it a
+        // real signal, and a test must not leave a `sleep` loop behind.
+        sup.close(h).unwrap();
+    }
+
+    /// A pane whose child has already been reaped is not signalled at all —
+    /// neither by `kill_tree` nor by any later tick. If this regresses the
+    /// daemon signals a pid `waitpid` has released, which is to say whichever
+    /// process the kernel next gave that number to.
+    #[test]
+    fn an_already_reaped_child_is_not_signalled_by_kill_tree_or_the_tick() {
+        let reach = FixtureReach::new();
+        let mut sup = LinuxPtySupervisor::new().with_reach(Box::new(reach.clone()));
+        let cfg = PtyConfig::new("/bin/sh", "/tmp", Size::new(20, 5)).arg("-c").arg("exit 0");
+        let h = sup.spawn(&cfg).unwrap();
+        wait_for_exit(&mut sup, h);
+
+        // A no-op that still reports success: what the caller wanted has
+        // happened, and saying otherwise would make every ordinary close an
+        // error in the daemon's log.
+        sup.kill_tree(h, Duration::from_millis(10)).unwrap();
+        assert!(sup.next_kill_deadline().is_none(), "no ladder was started");
+        sup.escalate_kills(Instant::now() + Duration::from_secs(60));
+        assert!(reach.sent.borrow().is_empty(), "nothing was signalled");
+        assert!(reach.probed.borrow().is_empty(), "and nothing was probed");
+        sup.close(h).unwrap();
     }
 
     #[test]

@@ -22,13 +22,27 @@
 
 use std::process::ExitCode;
 
-use artm::cli::{Cli, Verb};
+use artm::cli::{Cli, Outcome, Verb};
 use artm::out::Output;
 use clap::Parser;
 
 fn main() -> ExitCode {
+    // Before `parse`, because a completion request is not a valid command line:
+    // the shell runs `COMPLETE=<shell> artm <words so far>` and expects
+    // candidates on stdout. One environment read on an ordinary run.
+    if artm::cli::maybe_complete() {
+        return ExitCode::SUCCESS;
+    }
     let cli = Cli::parse();
-    init_logging(cli.log_file.as_deref());
+    if let Err(e) = init_logging(cli.log_file.as_deref()) {
+        // Before `Output`, because this is about a path the user named and the
+        // answer is to stop rather than to run without the logging they asked
+        // for. The write goes straight to the descriptor for the reason the one
+        // below does.
+        let path = cli.log_file.as_deref().unwrap_or(std::path::Path::new("-"));
+        let _ = write_fd(2, &format!("artm: --log-file {}: {e}\n", path.display()));
+        return ExitCode::from(1);
+    }
 
     let mut out = match Output::standard() {
         Ok(o) => o,
@@ -54,22 +68,20 @@ fn main() -> ExitCode {
     // a socket. `attach` owns the terminal; `dash` subscribes and then reads
     // a stream that has no reply to wait for.
     let result = match cli.verb() {
-        Verb::Attach { .. } => attach(&mut out, &cli, &start),
-        Verb::Dash => artm::dash::watch(&mut out, &cli),
+        Verb::Attach { .. } => attach(&mut out, &cli, &start).map(|()| Outcome::Done),
+        Verb::Dash => artm::dash::watch(&mut out, &cli).map(|()| Outcome::Done),
         v if artm::cli::needs_daemon(v) => artm::cli::run_remote(&mut out, &cli, Some(&start)),
-        _ => artm::cli::run_local(&mut out, &cli),
+        _ => artm::cli::run_local(&mut out, &cli).map(|()| Outcome::Done),
     };
 
     let flushed = out.flush();
-    match result.and(flushed) {
-        Ok(()) => ExitCode::SUCCESS,
+    match result.and_then(|o| flushed.map(|()| o)) {
+        // The exit code is now a function of what the verb *returned*, not of
+        // how an error message happened to be worded. See `cli::Outcome`.
+        Ok(Outcome::Done) => ExitCode::SUCCESS,
+        Ok(Outcome::TimedOut) => ExitCode::from(artm::cli::EXIT_TIMED_OUT),
         Err(e) => {
             let _ = write_fd(2, &format!("artm: {e}\n"));
-            // 124 for a timed-out wait, as `timeout(1)` uses, so a script can
-            // tell "it is still working" from "it failed".
-            if matches!(cli.verb(), Verb::Wait(_)) && e.to_string().contains("timed out") {
-                return ExitCode::from(124);
-            }
             ExitCode::from(1)
         }
     }
@@ -128,8 +140,17 @@ fn attach(
         return Err(artm_core::Error::Refused(refusal));
     }
 
-    let caps = artm_term::TermCaps::from_env();
+    let mut caps = artm_term::TermCaps::from_env();
     let loaded = artm::cli::load_config()?;
+    // `ui.glyphs` overrides the detection in both directions, because detection
+    // can only ever be a guess about a font: a terminal artm reads as a Linux
+    // VT may draw everything, and one whose `$TERM` says `xterm-256color` may
+    // be a console that draws none of it. See `artm_term::TermCaps::unicode`.
+    caps.unicode = match loaded.config.ui.glyphs {
+        artm_config::schema::GlyphSet::Detect => caps.unicode,
+        artm_config::schema::GlyphSet::Unicode => true,
+        artm_config::schema::GlyphSet::Ascii => false,
+    };
     let runtime = artm_config::Paths::from_env().runtime;
     let name = cli.session.clone().unwrap_or_else(|| artm_proto::DEFAULT_SESSION.to_owned());
 
@@ -164,8 +185,12 @@ fn attach(
         &mut client,
         target.as_deref(),
         cwd.as_deref(),
-        artm::Workbench::new().shell_size(screen)?,
+        artm::Workbench::new().view_size(screen)?,
     )?;
+
+    // The spaces pane's baseline, while a reply is still the next thing on the
+    // socket: after the attach everything arriving is unsolicited.
+    let sessions = artm::attach::list_sessions(&mut client);
 
     let frames = std::fs::File::from(dup(guard.fd())?);
     let keys = dup(guard.fd())?;
@@ -177,6 +202,7 @@ fn attach(
     let result = (|| {
         backend.enter()?;
         attached.attach(session, *passthrough)?;
+        attached.set_spaces(&sessions);
         // The reply timeout has nothing left to protect: past the `Attach`
         // every message is unsolicited, and the loop's own poll is what waits.
         attached
@@ -197,7 +223,7 @@ fn attach(
     let restored = guard.restore();
     let exit = result?;
     restored?;
-    out.line(exit.describe())
+    out.line(&exit.describe())
 }
 
 /// How long a freshly started daemon gets to bind its socket.
@@ -324,16 +350,22 @@ fn write_fd(fd: i32, text: &str) -> std::io::Result<()> {
 
 /// Send logs to a file, or nowhere.
 ///
-/// Never to the terminal. A client that logs onto its own composed screen has
-/// corrupted the compositor's front buffer, and nothing downstream can detect
-/// it.
-fn init_logging(path: Option<&std::path::Path>) {
-    let Some(path) = path else { return };
-    let Ok(file) = std::fs::OpenOptions::new().create(true).append(true).open(path) else {
-        return;
-    };
+/// Never to the terminal, whatever goes wrong. A client that logs onto its own
+/// composed screen has corrupted the compositor's front buffer, and nothing
+/// downstream can detect it -- which is why a failure here is reported by the
+/// **exit code and one line before the terminal is claimed**, rather than by a
+/// warning the attach loop would have to find somewhere to put.
+///
+/// `--log-file` is explicit by construction here: the client has no configured
+/// log file, so a path means a user named one on this command line, and a path
+/// that cannot be opened is a refusal rather than a shrug. It used to return
+/// silently, leaving the user to debug an empty file.
+fn init_logging(path: Option<&std::path::Path>) -> std::io::Result<()> {
+    let Some(path) = path else { return Ok(()) };
+    let file = std::fs::OpenOptions::new().create(true).append(true).open(path)?;
     let _ = tracing_subscriber::fmt()
         .with_writer(std::sync::Mutex::new(file))
         .with_ansi(false)
         .try_init();
+    Ok(())
 }

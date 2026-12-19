@@ -1,0 +1,43 @@
+[package]
+name = "artm-agent"
+description = "One agent, one context, one chat: the harness artm starts and a multiplexer herds"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+# Not published yet: the chat, the loop and the reporting are built and tested,
+# and no turn has ever reached a model. See README.md.
+publish = false
+
+[lib]
+name = "artm_agent"
+path = "src/lib.rs"
+
+[[bin]]
+name = "artm-agent"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+artm-core.workspace = true
+artm-config.workspace = true
+artm-grid.workspace = true
+artm-proto.workspace = true
+artm-term.workspace = true
+artm-sandbox.workspace = true
+artm-worktree.workspace = true
+artm-pty.workspace = true
+artm-shell = { workspace = true, features = ["tokio"] }
+artm-provider.workspace = true
+artm-run.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+rustix = { workspace = true, features = ["std", "event", "net", "process", "stdio"] }

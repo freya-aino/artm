@@ -37,6 +37,29 @@ safe request.
 A workspace overlay lives in `<workspace>/.artm/config.toml`. The runtime
 directory fallback must never be world-writable `/tmp`.
 
+`provider.toml` in the user's own directory is also the **one file this crate
+writes**: `record::record_provider` puts a vendor there when `/vendor`
+chooses one, and `record::record_model` the model `/model` picks, because a key saved for a vendor no configuration names is a secret
+on disk that nothing ever reads. It parses the file, sets `kind`, `vendor` and
+optionally `model` (dropping a saved one when the vendor changes), removes a `base_url` or a `credential` the new vendor
+contradicts, and keeps every other key, in every other table, with its value.
+What it does not keep is the *document*: the file is parsed to a table and
+re-rendered, so comments and blank lines in it do not survive a `/vendor`.
+That is the price of not taking a `toml_edit` dependency for one function, and
+it is bounded by whose file this is -- `provider.toml` is the layer artm itself
+writes, and a user with something to say about their configuration says it in
+`config.toml`, which this crate never writes. A file it cannot parse is an error
+and never an overwrite.
+
+`record::record_vendor` and `record::forget_vendor` are the same rules applied
+to `[[provider.vendors]]`, for `/vendor add`, `set` and `remove`: one entry,
+found by `id`, is written whole or taken out, and nothing else in the file is
+touched. *Whole* because an edit from the interface says what the entry now
+is, and merging it over the old one would bring back a field the user cleared.
+Neither can see the other layers -- an entry with the same id in `config.toml`
+still merges with this one -- so the caller reads the configuration back and
+says when what is in force differs from what was written.
+
 Committed example layers live in [`docs/examples/`](../../docs/examples/) and are
 **loaded by this crate's tests**. An example that no longer parses is a build
 failure, not a stale document.
@@ -189,6 +212,52 @@ asked.
 choosing the directory every command runs in is close enough to choosing the
 commands.
 
+**The resource bounds are `Option`, and the `None`s carry meaning.**
+`memory_max`, `memory_swap_max`, `pids_max` and `cpu_percent` become the files
+artmd writes into a run's cgroup leaf
+([ADR-0039](../../SPEC.md#adr-0039--how-a-run-is-isolated-and-who-applies-what)).
+Unset is not "the default value": it is *nobody asked*, which is the only way
+the daemon can tell a number a person wrote down from the floor artm applies on
+its own — a bound the user asked for and the host cannot apply refuses the
+spawn and names the key, while artm's own `pids.max` degrades to a warning.
+`RunConfig::has_explicit_bounds` is that question, and a `0` sentinel for
+"unlimited" would have destroyed it.
+
+A zero bound is fatal (`pids_max = 0` refuses the run its own shell), and a
+swap bound with no memory bound above it is warned about rather than refused: it
+pushes the pressure onto the rest of the machine instead of bounding the run,
+which is strange rather than broken. None of the four is an exec key — a
+project layer can set its own run's bound exactly as it can set `max_tokens`,
+and for the same reason: it buys no code execution.
+
+### `[ui]` — the two scrollback limits
+
+`scrollback_lines` and `scrollback_bytes_max` are both caps and both enforced;
+the oldest rows are evicted when either is exceeded. They are not two spellings
+of one bound. A row cap bounds a *count*, and a grid's rows do not have a common
+cost: with a grapheme-interning arena behind each cell, eighty ASCII characters
+and eighty interned ZWJ sequences differ by more than an order of magnitude. So
+**`scrollback_bytes_max` is the key that bounds memory** and `scrollback_lines`
+is a backstop against a pathological row count — and the number a user thinks in,
+which is why it stays. `artm-grid`'s `SPEC.md` says what a row is charged and
+what is approximated.
+
+The default is **10 MiB per pane**, down from 64 MiB, which is herdr's own
+figure for the same decision. The argument is arithmetic: `artm-grid`'s
+scrollback module opens by calling 32 MiB of history per pane untenable with
+eight agents running, and a 64 MiB default contradicted that in the same file —
+twelve panes is three quarters of a gigabyte of history alone. Ten mebibytes is
+a figure a daemon can hold a dozen of. The cost is real and is the point: a
+chatty pane no longer reaches `scrollback_lines = 50_000`, because fifty
+thousand rows of wide output was never a promise this process could keep.
+
+Zero is **fatal** for either key, and refused rather than clamped: the grid
+retains its last scrolled-out row whatever the budget says, so a configuration
+asking for zero would be silently disobeyed, and naming the key beats that.
+Someone who wants no history writes `scrollback_lines = 1`. A byte budget small
+enough that the row cap can never be reached is **warned** about, not refused —
+it is strange rather than broken, and it is a thing someone may have meant.
+
 ## Errors versus warnings
 
 The distinction is deliberate, because a daemon holding hours of agent state
@@ -200,19 +269,43 @@ describe a call (empty model, zero `max_tokens`, an `openai-compatible` kind
 with no `base_url`, an empty credential reference); a retired sampling key
 (`provider.temperature`, `top_p`, `top_k`), refused with a message naming
 `provider.effort` rather than serde's "unknown field"; a sandbox bind onto a
-credential path; a budget that keeps no output or a line cap too small to split; a run with a zero ceiling; `cwd = "fixed"`
-with no `cwd_fixed`; a hook on a point artm never reaches.
+credential path; a budget that keeps no output or a line cap too small to split; a run with a zero ceiling or a zero resource bound; `cwd = "fixed"`
+with no `cwd_fixed`; a zero scrollback limit, which the grid cannot honour; a
+hook on a point that does not exist.
 
 **Warned, load continues** — an untrusted project config; a stripped exec key; a
 model this build has not heard of; a sandbox turned off or opened to the
-network; `run.max_wall = "never"`; hooks configured while no executor exists.
+network; `run.max_wall = "never"`; a swap bound with no memory bound; a scrollback byte
+budget that makes `scrollback_lines` unreachable; a hook on a point artm does
+not reach yet; **a key the user set that this build accepts and does not
+honour**.
 Warnings are collected into `Loaded::warnings` and surfaced by the caller, never
-printed from this crate.
+printed from this crate. Which only works if the caller surfaces them: the
+client read this field in one place for a long while, so a project layer could
+be ignored with nothing on screen saying so. The attach path now seeds them into
+the event-log panel as notices, and the local verbs print them to stderr; see
+artm's own SPEC.
 
 `#[serde(deny_unknown_fields)]` is on throughout — including on the tagged
 credential and prompt enums, so an extra key next to `kind` cannot hide there.
 A typo'd key is an error with a line number, not a setting that silently does
 nothing.
+
+Which leaves the harder case: a key spelled **right** that does nothing. It
+passes the schema, `artm config dump --origin` attributes it to the user's own
+file, and the behaviour never changes — indistinguishable, from the outside,
+from artm being broken. `schema::INERT_KEYS` pairs every such key with why it is
+inert, and a load warns about the ones the *user* set, grouped by cause so that
+fifteen keys are not fifteen lines. Every leaf has an origin, defaults included,
+which is what makes "the user set it" answerable at all. Currently inert: the
+five `ui.status_*` keys and `ui.pane_border` / `ui.pane_title` (the status row
+and the frame are composed in code), `ui.true_color` (`$COLORTERM` is better
+evidence), and all seven `notify.*` keys (nothing delivers a notification yet,
+on screen or off). A warning and not a refusal, for the reason the trust gate
+gives: a configuration written for a later artm must still load. `docs/examples`
+keeps every one of them commented out, asserted by
+`the_shipped_example_layers_load_as_a_real_configuration` — an example that
+warns on load teaches a user to skip warnings.
 
 Every field has a default, so an empty config file is valid and a layer may set
 one key. Durations accept units or bare milliseconds; sizes accept binary and
@@ -255,6 +348,8 @@ The gated set:
 | `notify.command` | an argv run on a state change |
 | `daemon` | the socket, and so which daemon a client talks to |
 | `trust` | the gate itself |
+| `defaults.shell` | the program a plain pane spawns |
+| `defaults.harness` | which of the user's approved harnesses an agent pane starts |
 
 `provider` and `sandbox` are gated as **whole tables**, not leaf by leaf. A key
 added to either later is then dangerous by default, and a gate that must be
@@ -264,6 +359,24 @@ false precision.
 
 Stripping must remove **every** gated key, must leave sibling keys in the same
 table alone, and must leave a clean config byte-identical.
+
+**The last two rows were added on 2026-12-12, and one of them was a hole.**
+`defaults.shell` is the program a plain pane spawns and had never been gated, so
+a cloned repository could choose what ran when you opened a pane in it — which
+is precisely what this section's second paragraph says must not happen. It is
+recorded rather than quietly fixed, because the shape of the mistake is the
+useful part: `shell.user_rc` was gated because a file sourced as code is
+obviously code, and `defaults.shell` was not because it reads like a preference.
+Both are a program name.
+
+So the test this list should have been applying all along, stated for the next
+key: **a key is an exec key when a project layer setting it changes what runs**,
+not when it looks like a command. `defaults.harness` was gated on that test
+rather than on appearance — it is only a name, and the thing it names is an argv
+the user already approved, but selecting *which* approved argv runs is still
+choosing what runs, and
+[ADR-0026](../artm/SPEC.md#adr-0026--two-keys-and-a-verb)'s eager spawn makes
+the selection happen without anybody acting on it.
 
 The content digest is FNV-1a, not a cryptographic hash, and that is a deliberate
 non-claim: it detects honest edits, which is all it is for. The boundary is not
@@ -290,14 +403,130 @@ What was wrong was not that hooks existed but that they were **silent**. So:
   a hook must not have. An unknown point is fatal and the message lists the
   known ones.
 - A hook with no argv is fatal.
-- A load with hooks configured **warns** that nothing executes them yet, naming
-  `artm-run` as the owner. The warning goes away when the executor lands.
+- A load **warns per point** about a hook artm never reaches, naming the point.
+  The warning used to be per configuration — "nothing executes hooks yet" —
+  which was right while nothing did and became useless the moment something
+  did: "some of your hooks will not run" is only worth saying if it says which.
+  The list is `UNREACHED_HOOK_POINTS`, and it is **empty**: every point has a
+  caller. It is kept because the next point added will not have one on the day
+  it is added.
 
-`artm-run` owes: resolving the argv (no shell, no quoting), applying `timeout`,
+`artm-run` owed: resolving the argv (no shell, no quoting), applying `timeout`,
 applying `on_failure`, running the hook **inside the run's sandbox** for the
-`run.*` points, and journalling what it did. `worktree.*` and `session.*` hooks
-run outside a run's sandbox, which is why they are gated behind `allow_exec`
-rather than merely sandboxed.
+`run.*` points, and journalling what it did. All five are paid, in
+`artm-run`'s `hooks.rs`. `worktree.*` and `session.*` hooks run outside a run's
+sandbox, which is why they are gated behind `allow_exec` rather than merely
+sandboxed.
+
+**Who runs which point, now that something does.**
+
+| Point | Run by | Venue |
+|---|---|---|
+| `run.pre_start`, `run.post_finish` | [artm-agent](../artm-agent/SPEC.md), which owns the run | inside the run's sandbox, through the profile its own bash gets |
+| `worktree.post_create` | whichever of the two made the worktree: `artmd` on `SpawnHarness`, or `artm-agent` at startup | host |
+| `session.post_create`, `daemon.post_start` | `artmd` | host |
+| `worktree.pre_remove` | `artmd`, inside `artm worktree rm`, between the decision and the deletion | host |
+
+**Two consequences worth knowing before writing a hook.**
+
+A host hook runs because the hook *survived layering*: this crate strips
+`[[hook]]` from a project layer that was not trusted with exec, so an entry
+that reaches a runner came from the user's own configuration or from a project
+they granted exec to. Neither runner asks the trust store again, because the
+question is already answered, and answering it a second time with a default
+would silently drop a hook the user had just permitted.
+
+`on_failure = "fail"` means different things at different points, and the
+difference is forced rather than chosen.
+
+At a `run.*` point it aborts the lifecycle step, because the step is still
+happening. At `worktree.pre_remove` it is stronger still: **a failing hook stops
+the removal**, whatever `on_failure` says, because such a hook exists to save
+something and deleting afterwards would destroy exactly what it was protecting.
+
+At the daemon's other three points it cannot mean anything: the session exists
+and its client has already been told so by the time a hook with a thirty-second
+timeout could finish. There it is an error in the log and a record in the
+journal, and nothing is undone — see
+[artmd](../artmd/SPEC.md#hooks-run-off-the-daemons-thread).
+
+## Harnesses
+
+**`[[harness]]` names an agent program artm can start, and how that program says
+what it is doing.** The decision it implements is
+[ADR-0036](../artm-proto/SPEC.md#adr-0036--a-harness-reports-its-own-state-artm-never-infers-one),
+in `artm-proto` because the wire is where it binds; what this crate owes is the
+table, its validation and its gate.
+
+Requirements:
+
+- `name` identifies it. It is the word `artm agent spawn` takes, and it is an
+  identity key for layering — so a user layer **refines** a harness rather than
+  replacing the list it is in, and two entries sharing a name are one harness
+  described twice.
+- `command` is an **argv**, never a shell string, for the reason hooks are: there
+  is no quoting to get wrong and nothing to inject into. A harness with no
+  command is fatal at load, named.
+- `report` is `native`, `shim` or `none`, and there is deliberately **no fourth
+  value**. A `screen` or `pattern` value would be ADR-0036 re-decided, not
+  configured. `none` is legal and **warned about**: its agents are listed and
+  watchable with state `Unknown`, and the warning exists so a user never waits
+  for a state that is never coming.
+- `asserts` is `state` or `identity`, and says what a reporter speaking for this
+  harness is **allowed to assert**. It defaults to `state`, which is what every
+  harness could assert before the key existed, so a configuration written
+  without it keeps working and keeps meaning the same thing. `identity` licenses
+  the reporter to name the run — a label, a note — and never its state; the
+  daemon refuses a state from such a reporter and keeps the label and note it
+  carried. The tier is declared here because this is where the harness is
+  declared: it is a property of the program, not of any one report.
+
+  **Two tiers, and the question `report` answers is a different one.**
+  `native`/`shim`/`none` says how a state is *known*, and arrives on the wire as
+  a `Confidence`; `asserts` says whether a state may be named at all. They are
+  not one five-valued enum, because the grid has real cells in both columns — a
+  native wrapper may know only which pane it is in, and a shim may be trusted
+  fully — and flattening it would produce a list with impossible rows. There is
+  no third `nothing` tier either: `report = "none"` already says no reporter is
+  expected, and a tier describes a reporter that exists, so a third value would
+  be two keys that can disagree about one fact. herdr has three tiers and its
+  third is a *downgrade* of the first, which here is the `identity` rule reached
+  by another road. The whole argument, including what `--derived` could not
+  express, is
+  [ADR-0045](../artm-proto/SPEC.md#adr-0045--three-rules-a-state-report-must-obey-and-a-way-to-stop).
+- `worktree` defaults to **true**, because an agent editing the tree you are
+  working in is the failure this product exists to avoid, and spawning one is
+  meant to be a thing you do without thinking. It is **one** field: a `cwd`
+  naming a worktree and a flag asking for one would be two ways to say one
+  thing, with a precedence a reader has to guess.
+- `[[harness]]` is in `EXEC_KEYS`. A harness entry is a command, so a repository
+  that could add one could run code by being cloned. A trusted-without-exec
+  project config has its harnesses stripped and is told so, exactly as its hooks
+  are.
+- **`defaults.harness` names which one a project's agent pane opens with**, and
+  is gated too. The reason is one step sharper than `[[harness]]`'s: a project
+  layer cannot *add* a harness, but an ungated name here would let it **select**
+  among the harnesses the user already approved — and because
+  [ADR-0026](../artm/SPEC.md#adr-0026--two-keys-and-a-verb) spawns an agent
+  eagerly on project open, cloning a repository would be enough to start the
+  harness a user keeps for work they watch closely. Selecting an argv from an
+  approved set is weaker than adding one and still crosses the line this gate
+  draws.
+
+  **`defaults.shell` was not gated and now is.** It is the program a plain pane
+  spawns, so the argument above applies to it verbatim and has since the key
+  existed. It is recorded here rather than quietly fixed because a gate that
+  gains a key was wrong about something, and the shape of the mistake is worth
+  keeping: `shell.user_rc` was gated because it is obviously code, and
+  `defaults.shell` was not because it reads like a preference. Both are a
+  program name. A key is an exec key when a project layer setting it changes
+  **what runs**, not when it looks like a command.
+
+What this table deliberately does **not** have is the list in ADR-0020 below:
+no state rules, no priority order, no debounce window, no exit classifier, no
+render or deliver templates, no MCP block. Those tuned a guess. The name is
+reused anyway, so that the lineage is visible rather than hidden — see ADR-0036,
+which argues the reuse.
 
 ## ADR-0007 — modal, not prefix-bound
 
@@ -313,8 +542,8 @@ keyspace clean. A sticky mode makes a burst of ten navigations ten keystrokes.
 above is about a *burst*, and it holds: ten navigations under a prefix cost
 twenty keystrokes. It says nothing about the **single** operation, which is the
 common case from a shell prompt — "show me the run that is waiting" is one
-action, and reaching it modally costs three keystrokes (`<C-Space>`, `<Space>`,
-the key) of which two are ceremony.
+action, and reaching it modally costs three keystrokes (the mode switch, the
+leader, the key) of which two are ceremony.
 
 So `keymap.prefix` — declared in the schema from the beginning and read by
 nothing — is implemented and defaults to `<C-Space>`. Pressing it in insert
@@ -345,10 +574,120 @@ are never conflicts.
 Requirements on the keymap itself:
 
 - Keys parse with modifiers in any order; `Ctrl-Space` is its own code.
-- Chords are space-separated, with leader substitution.
+- Chords are space-separated, with leader substitution. **The default leader is
+  `<C-Space>`**, which is also the mode switch and the one-shot prefix: a
+  leader chord is then the same two keys from insert mode and from normal
+  mode, where a printable leader like `<Space>` could not be pressed from
+  insert mode at all. A configured leader is substituted everywhere `<leader>`
+  appears, so moving it moves every binding that uses it.
 - A binding that is a **prefix** of another is reported as ambiguous, and both
   must remain reachable. Partial chords are recognised so input waits for more
   rather than firing early.
+- **A binding that is a prefix of another is reachable from both ends.** The
+  shorter one does not fire on sight — that made `[ a` and `[ w` untypable
+  when they were defaults, because `[` is `mode.copy` — and it does not wait for ever either. The client
+  holds its answer while the chord is open and spends it on the first key that
+  cannot continue, then reads that key again in the mode the short binding left
+  behind. `KeyProblem::Ambiguous` still reports the collision, because a prefix
+  that is also a binding costs its user a keystroke of indirection and a keymap
+  full of them is one where nothing happens when you press anything.
+- **A half-typed chord waits for the user, not for a clock.** It ends when a key
+  completes it, when a key cannot continue it, or when `<Esc>` abandons it —
+  and `<Esc>` is reported as a *cancellation* rather than as a key bound to
+  nothing, because changing your mind is not a mistake. `keymap.timeout` used
+  to discard a chord after 600 ms, which took the leader back from under
+  anyone who paused to read the which-key panel that the leader had just
+  raised, and `keymap.timeout_leader` was a second deadline that nothing ever
+  read; it is **removed**, on the precedent of
+  [removing `temperature`](#why-removing-temperature-did-not-bump-schema_version).
+  `keymap.timeout` survives with the one job it was always doing underneath: a
+  lone `<Esc>` **byte** cannot be told from the front of an escape sequence
+  without waiting, which is a fact about bytes rather than about intent.
+- **Every mode a binding can enter must have a binding that leaves it.** A mode
+  other than insert swallows every key it has no binding for, and the mode
+  switch is only the mode switch *in* insert mode, so a mode with no `mode.*`
+  binding out of it cannot be left from the keyboard at all — the user's only
+  recourse is to kill the client. The default keymap shipped with five of them
+  (`command`, `pane-resize` and the three visual modes); copy mode was the one
+  that had its `<Esc>` from the start. `<Esc>` now leaves every mode, going one
+  step back the way vim does — visual to copy, copy to insert — and `q` leaves
+  outright. `Keymap::is_escapable` is the invariant,
+  `every_mode_a_binding_can_enter_can_also_be_left` holds the defaults to it,
+  and `KeyProblem::StrandedMode` reports a **user** keymap that unbinds its own
+  way out. A binding that re-enters the mode it is already in does not count as
+  a way out. The client keeps a floor under all of this —
+  [`artm/SPEC.md`](../artm/SPEC.md#the-keys-on-screen) — because a config can
+  always unbind what a default provides.
+- **A mode that selects must bind the motions that extend a selection.** The
+  same swallowing rule is why: `v`, `V` and `<C-v>` were bound from the first
+  commit and the three modes they enter bound nothing but their own way out, so
+  a selection could be started and then not extended — `v` then `w` was a key
+  that vanished. The three visual modes now carry copy mode's motion set, `y`
+  and the search keys, listed per mode rather than inherited, because a keymap
+  with inheritance is one where `artm keys list` stops being the answer to what
+  a mode does. `motions_are_bound_in_every_mode_that_selects` holds the three
+  lists in step with copy mode's.
+- **`when` decides where a binding is live, and `focus` is its first key**
+  ([ADR-0046](../../SPEC.md#adr-0046--a-binding-can-be-live-in-one-place-and-not-another))**.**
+  **Built 2026-12-15.** `BindSpec::when` was parsed, merged and validated from
+  the first commit and read by nothing; it is now parsed into `keymap::When` at
+  load and evaluated by the client against the focused pane role
+  (`InputRouter::set_focus`, and `Keymap::live` / `is_partial_live` /
+  `iter_live` are the three lookups that take it). Its first consumer is the
+  sidebar's `d`: `when = { focus = "tree" }` makes it close the element the
+  cursor is on, and in the view it resolves to nothing. See
+  [artm's SPEC](../artm/SPEC.md#with-the-cursor-in-the-sidebar-the-leader-is-implied).
+
+  Requirements on the clause itself, because an unevaluated condition is worse
+  than no condition: **a `when` key this crate does not know fails the load**,
+  the way an unknown action does — a binding that is silently never live is
+  indistinguishable from one that is never pressed. The known keys are a closed
+  list (`keymap::WHEN_KEYS`) with a test that fails when it grows one the
+  documentation does not name. `focus` takes the pane roles the client draws
+  (`focus::FOCUS_ROLES`: `tree`, `view`), and a value of the wrong type or a
+  role nobody draws fails the load too. A binding with no `when` is live
+  everywhere, which is every default but `d`.
+
+  This requirement bit on the day it was built: `docs/examples/keymap.toml`
+  shipped `when = { pane_kind = "run" }`, a key no version of artm has ever
+  had, and it loaded for three months because nothing read the clause. It now
+  fails the load, which is the whole point, and the example was corrected.
+
+  **`when` narrows a binding; it does not overload a chord.** The resolved map
+  is keyed by `(Mode, Chord)`, so one chord in one mode has exactly one
+  binding, conditional or not. The consequence, stated because it is a
+  limitation and not a subtlety: `r`, `i`, `K`, `l` and `p` **cannot** be bound
+  to run controls in the sidebar *and* to their global meanings in the view —
+  one of the two would replace the other. The same applies to `<CR>`. Those
+  keys are served inside the client's own action handlers instead, which
+  already dispatch on the focus (`pane.focus_up` is the cursor in the sidebar
+  and a geometric move in the view). Keying the map by `(Mode, Chord, When)`
+  would allow both, at the cost of making a user's unconditional `keys = "d"`
+  sit *beside* the default rather than replace it — an override that silently
+  does not override. That is a decision with a cost, not a tidy-up, and it is
+  not taken here.
+
+  The alternative — a `Mode::Sidebar` — was rejected in the client's SPEC and
+  the reason belongs here too: a mode is something the user enters, and the
+  focus moves on its own with `h`, `l` and a mouse click, so a mode tied to it
+  would have an indicator that lies.
+- **The default keymap has two endings under the keyboard, and neither is one
+  letter.** `d` was `client.detach`: one keystroke, no confirmation, and it
+  ended the session the user was looking at — one letter from `<C-Space> D`,
+  which opens the dashboard. The closing sequence is `<C-d> <C-d>`, and the
+  doubling is what makes it deliberate: a chord waits for the user rather than
+  for a clock, so one `<C-d>` in normal mode opens a chord and the next key
+  that cannot continue it leaves the chord bound to nothing.
+
+  `<C-d>` is in `keymap.passthrough.always` and that costs nothing here,
+  because **the passthrough list is insert mode's**: it is consulted only in
+  the insert branch of `InputRouter::key`, and `Keymap::check` reports a
+  `PassthroughConflict` only for insert. A shell still gets its EOF byte for
+  byte. Copy mode's `<C-d>` is a half page and stays — a different mode is a
+  different keyboard.
+
+  This replaced the *detach* and nothing else. `Q` is still `session.kill` and
+  `artm kill-server` still ends the daemon.
 - Actions are validated against a **namespace list**; an unknown action in a
   user binding fails the load. Every default action must be in a known
   namespace.
@@ -396,6 +735,16 @@ inference is obsolete by construction, not by circumstance.
 
 **Consequence.** No crate owns caches any more, so `artm_core::ids::CacheRootId`
 had no referent. It has since been removed from `artm-core`.
+
+**What came back, and why it is not what was removed.** `HarnessSpec` exists
+again — see [Harnesses](#harnesses) above — and it is four fields and a name.
+Every type listed in the context paragraph stayed deleted, because every one of
+them tuned an inference, and
+[ADR-0036](../artm-proto/SPEC.md#adr-0036--a-harness-reports-its-own-state-artm-never-infers-one)
+is explicit that artm still infers nothing: a harness either reports its state
+or is drawn as unknown. "Any type that existed to tune an inference is obsolete
+by construction" holds as written; a type that says *which program to start* was
+never one of those.
 
 ## ADR-0021 — a credential is a reference, never a value
 
@@ -446,22 +795,55 @@ oversight.
 
 ## Open decisions
 
-- **`keymap.rs` has a consumer that nothing drives.** The client's
-  `keys::InputRouter` resolves chords and dispatches actions, and
-  `PassthroughConfig` is honoured there; what has no caller is the attach loop
-  that would feed it real keystrokes. `MouseMode` is still unread by anything.
+- **`keymap.rs` is driven now.** The client's `keys::InputRouter` resolves
+  chords and dispatches actions, `PassthroughConfig` is honoured there, and the
+  attach loop feeds it real keystrokes. What is thin is coverage of the keymap's
+  surface rather than the path to it: the loop binds a dozen chords of the
+  hundred-odd the default map names. `MouseMode` is read by the client's
+  selection path.
 - **`DaemonConfig` is consumed now**, by `artmd`: `log_file`, `log_level`,
   `on_exit`, `idle_shutdown` and `watch_config`'s `SIGHUP` path all do
   something, and `socket` is read and reported as needing a restart when a
   reload changes it. `UiConfig::frame_interval`, `scrollback_lines` and
-  `scrollback_bytes_max` are read there too. **`WorktreeConfig` and
-  `NotifyConfig` still have no consumer** anywhere.
-- **The hook executor does not exist.** Owned by `artm-run`; see
-  [Hooks](#hooks) for what it owes.
-- **The CLI verbs the specs and tests refer to** (`artm trust`,
-  `artm trust --allow-exec`, `artm config dump --origin`, `artm keys check`) do
-  not exist. See [artm](../artm/SPEC.md).
+  `scrollback_bytes_max` are read there too. **`WorktreeConfig` is read where a
+  worktree is created** — `artmd`'s `SpawnHarness` and `artm-agent`'s startup —
+  and **`NotifyConfig` still has no consumer** anywhere: nothing notifies.
+- **The hook executor is called now.** Owned by `artm-run` (`hooks.rs`), and
+  wired: `artm-agent` fires `run.pre_start`, `run.post_finish` and
+  `worktree.post_create`, `artmd` fires `session.post_create`,
+  `daemon.post_start` and its own `worktree.post_create`, and
+  `artm worktree rm` fires `worktree.pre_remove` between the decision and the
+  deletion. This entry said "nothing calls it" past the commit that wired them.
+  What is still open is narrower and belongs to `artm-run`: no user's own hook
+  has run on a real machine, because the tested paths do not fork and the two
+  that do are `#[ignore]`d. See [Hooks](#hooks).
+- **The CLI verbs the specs and tests refer to now exist** — `artm trust`,
+  `artm trust --allow-exec`, `artm config dump --origin`, `artm keys check` and
+  `artm keys list` are all parsed and dispatched in `artm/src/cli.rs`. This
+  entry said they did not. What is open is a defect rather than a decision, and
+  it is in the gate this crate owns: `trust_target` does not canonicalise and
+  `TrustStore` keys approvals on the raw path string, so `artm trust .` writes
+  an entry under a relative key that the loader — which starts from
+  `current_dir()` — will never read, and reports success. See
+  [artm](../artm/SPEC.md) and [the trust gate](#the-trust-gate).
 - **`provider.system_prompt`'s relative-path resolution** is specified ("against
   the config directory that set the key") and not implemented: `Loaded` carries
   the merged provenance table, so the information is present, but nothing joins
   the two yet. The consumer is `artm-run`.
+- **The isolation stack owes this schema keys, and one of them is a trust
+  question.** `[sandbox]` does not exist yet, and
+  [layered enforcement](../artm-sandbox/SPEC.md#layered-enforcement),
+  [the deferred ephemeral root](../../SPEC.md#considered-and-deferred-the-ephemeral-root) and
+  [the run's cgroup](../artmd/SPEC.md#the-runs-cgroup-and-the-host-probe)
+  enlarge what it must carry: the seccomp profile and any per-profile additions,
+  the Landlock floor ABI, the ephemeral-root policy, the per-mount tmpfs sizes
+  rule 14 requires, and the per-run memory and pid bounds.
+
+  The one that is not merely wiring: **the filter denies `ptrace` by default**, so
+  the schema is where "I need a debugger in this run" has to be sayable. A key
+  that re-permits a denied syscall is a key that widens the blast radius, which
+  puts it squarely in [`EXEC_KEYS`](#the-trust-gate) territory — a project layer
+  must not be able to set it without `allow_exec`, for the same reason it cannot
+  choose where a credential comes from. `sandbox` is already in `EXEC_KEYS`,
+  which is the right answer arrived at before the question; the follow-up is to
+  make sure the new keys live under that prefix rather than beside it.

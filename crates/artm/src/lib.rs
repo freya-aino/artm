@@ -1,5 +1,5 @@
 //! The artm client: the CLI, the client half of the wire protocol, and the
-//! three-pane terminal.
+//! workbench of panes.
 //!
 //! Four decisions shape this crate, each with a consequence worth knowing
 //! before reading further.
@@ -34,6 +34,21 @@
 //!   which is the only clipboard mechanism that works over ssh with no display
 //!   at either end. Nothing replies to an OSC 52, so artm reports what it
 //!   sent rather than that the clipboard was set.
+//! - **Copy mode's cursor is an absolute line, not a row.** [`copy`] is that
+//!   model — a cursor, the motions over it, three selection shapes and a search
+//!   — and the reason it is absolute is that the window a client reads shifts
+//!   under it: `region.top` and `region.bot` both move down by one every time
+//!   the shell prints a line, so a cursor stored as a row index would slide
+//!   onto different text while standing still. [`mirror`] counts the rows that
+//!   leave the live viewport and the translation between the two frames lives
+//!   in one place, which is what makes "the cursor survives a refresh"
+//!   structural rather than hopeful. A keyboard selection and a mouse
+//!   selection are one field for the same kind of reason: they measure in
+//!   different units, so both being live is a state worth making
+//!   unrepresentable. The search in there reads no keys — [`prompt`] is the
+//!   only line editor in this crate and `/` hands it an `Intent` — which is
+//!   what let the matcher be finished and tested before anything could type a
+//!   pattern into it.
 //! - **Nothing here writes to `stdout()`.** Plain text goes through
 //!   [`out::Output`], which owns a duplicate of fd 1; composed frames go
 //!   through artm-term's backend. A test uses `Output::buffer()` and asserts on
@@ -45,31 +60,44 @@
 pub mod attach;
 pub mod cli;
 pub mod client;
+pub mod copy;
 pub mod dash;
+pub mod help;
 pub mod keys;
 pub mod mirror;
 pub mod out;
 pub mod paint;
+pub mod picker;
+pub mod prompt;
 pub mod select;
+pub mod spaces;
 pub mod status;
 pub mod transport;
+pub mod tree;
+pub mod views;
 pub mod workbench;
 
-pub use attach::{Attachment, Driver, Exit, Terminal, Wake};
+pub use attach::{Attachment, Driver, Exit, Overlay, Terminal, Wake};
 // artm-term's, re-exported because `Attachment::new` takes a `TermCaps` and
 // `Attachment::run` takes a `RenderBackend`: a caller cannot drive the attach
 // loop without naming both, and `NullBackend` is how one drives it in a test
 // without a terminal anywhere near it.
 pub use artm_term::{NullBackend, RenderBackend, TermCaps};
 pub use client::{Client, Handshake};
+pub use copy::{Cursor, Motion, Shape, Visual};
 pub use dash::Watcher;
 pub use keys::{Dispatch, InputRouter};
 pub use mirror::{Applied, Mirror, PaneMirror};
 pub use out::Output;
 pub use paint::Painter;
+pub use picker::{Choice, Picked, Picker};
+pub use prompt::Prompt;
 pub use select::{Phase, Selection};
+pub use spaces::{Space, Spaces};
 pub use status::{Roster, RosterEntry};
 pub use transport::{Duplex, Loopback, Peer, loopback};
+pub use tree::{AgentTree, Node, Row};
+pub use views::{EVENT_LOG_CAP, EventLog};
 pub use workbench::{PaneRole, Workbench};
 
 /// What `--version` reports, and what the handshake offers as the client

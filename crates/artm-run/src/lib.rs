@@ -55,10 +55,14 @@
 //! One trait is added, [`ShellSide`], and it exists for the reason `artm-pty`
 //! has `MockSupervisor` and `artm-shell` replays a recorded transcript: the bugs
 //! live in the loop, and a loop that can only be driven by forking bash on a pty
-//! inside a bubblewrap sandbox is a loop nobody tests. `tests/full_run.rs`
-//! drives a whole five-turn run through the replay provider, a scripted bash
-//! over `MockSupervisor`, and `NullSandbox`, and asserts the state timeline the
-//! deleted classifier existed to approximate.
+//! inside a bubblewrap sandbox is a loop nobody tests. [`turn`]'s own tests
+//! drive the loop over a stub shell and `artm-provider`'s `ReplayProvider`,
+//! which is what proved [`turn::drive`] before `artm-agent` depended on it.
+//!
+//! An end-to-end run — the replay provider, a scripted bash over
+//! `MockSupervisor` and `NullSandbox`, asserting the whole state timeline the
+//! deleted classifier existed to approximate — is the test this crate still
+//! owes; `README.md` says so under *What has never run*.
 //!
 //! Everything that decides anything is a pure function with no clock of its own:
 //! [`Limits::check`], [`FloorQueue`], [`hooks::resolve_argv`],
@@ -70,24 +74,29 @@
 //! with a `LocalSet`; the provider's future is `!Send` by construction and so is
 //! [`turn::DispatchFuture`].
 //!
-//! See `SPEC.md` for ADR-0027 (the floor queue), ADR-0028 (what a limit does to
-//! a run) and ADR-0029 (the request-timeout conflict), and `README.md` for the
-//! honest state of all of it.
+//! See `SPEC.md` for ADR-0027 (the floor
+//! queue), ADR-0028 (what a limit does to a run) and ADR-0029 (the
+//! request-timeout conflict), and `README.md` for the honest state of all of
+//! it.
 
 pub mod credential;
 #[cfg(feature = "tokio")]
 pub mod driver;
+pub mod facts;
 pub mod floor;
 pub mod hooks;
 pub mod lifecycle;
 pub mod limits;
+pub mod resume;
 pub mod settings;
 pub mod state;
+pub mod transcript;
 pub mod turn;
 
 pub use credential::resolve as resolve_credential;
 #[cfg(feature = "tokio")]
 pub use driver::DriverShell;
+pub use facts::{FACTS_FILE, RunFacts, resumable};
 pub use floor::{FloorEffect, FloorQueue, Wait};
 pub use hooks::{HookExecutor, HookOutcome, HookRecord, HookVars, Venue};
 pub use lifecycle::{
@@ -95,6 +104,8 @@ pub use lifecycle::{
     teardown_error,
 };
 pub use limits::{LimitStop, Limits, Spent};
+pub use resume::{Resumed, resume};
 pub use settings::{LeasePolicy, RunSettings, TurnPolicy};
 pub use state::{Run, ToolResult};
-pub use turn::{DispatchFuture, Shape, ShellSide, Step, drive, render_outcome, step};
+pub use transcript::{RunTranscript, TRANSCRIPT_FILE, is_sweepable, transcript_path};
+pub use turn::{DispatchFuture, Shape, ShellSide, Step, TurnReport, drive, render_outcome, step};

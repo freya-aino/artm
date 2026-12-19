@@ -236,6 +236,14 @@ fn variant_name(msg: &ClientMsg) -> &'static str {
         ClientMsg::RunControl { .. } => "RunControl",
         ClientMsg::CheckProvider { .. } => "CheckProvider",
         ClientMsg::Wait { .. } => "Wait",
+        ClientMsg::ListSessionPaths => "ListSessionPaths",
+        ClientMsg::ReportAgentState { .. } => "ReportAgentState",
+        ClientMsg::ListAgents => "ListAgents",
+        ClientMsg::SpawnHarness { .. } => "SpawnHarness",
+        ClientMsg::ListWorktrees => "ListWorktrees",
+        ClientMsg::ListWorktreeChanges => "ListWorktreeChanges",
+        ClientMsg::RemoveWorktree { .. } => "RemoveWorktree",
+        ClientMsg::CheckedAgentReport { .. } => "CheckedAgentReport",
     }
 }
 
@@ -542,6 +550,7 @@ mod tests {
             mouse: true,
             kitty_kbd: true,
             scroll_region: true,
+            unicode: true,
         };
         let f = features_for(good);
         assert!(f.contains(Features::TRUECOLOR | Features::SYNC_OUTPUT | Features::MOUSE_SGR));

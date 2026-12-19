@@ -1,7 +1,7 @@
 //! The ceilings that were reported and are now enforced.
 //!
-//! `artm-provider`'s [`artm_provider::Ledger`] counts turns, tokens and
-//! nanodollars honestly and refuses nothing: its own README names this as the
+//! `artm-provider`'s [`artm_provider::Ledger`] counts turns and tokens
+//! honestly and refuses nothing: its own README names this as the
 //! main thing missing and says the decision function belongs there while
 //! enforcement belongs here. This module is the enforcement. It is a **pure
 //! function** of three numbers — turns taken, wall time elapsed, tokens spent —

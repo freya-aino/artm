@@ -111,6 +111,10 @@ pub enum TurnOutcome {
     /// the control channel disagreed, or the shell died mid-turn. The text is
     /// whatever was captured, at reduced confidence.
     FramingLost { reason: String, text: TurnText },
+    /// The person watching declined to let it run. Nothing ran. `reason` is
+    /// written for the model: what it reads to understand that this was a
+    /// person's decision and not a fault.
+    Declined { reason: String },
 }
 
 impl TurnOutcome {
@@ -122,7 +126,7 @@ impl TurnOutcome {
             | Self::Detached { text, .. }
             | Self::Interrupted { text, .. }
             | Self::FramingLost { text, .. } => Some(text),
-            Self::ShellUnavailable { .. } => None,
+            Self::ShellUnavailable { .. } | Self::Declined { .. } => None,
         }
     }
 
@@ -130,7 +134,10 @@ impl TurnOutcome {
     #[must_use]
     pub const fn shell_is_free(&self) -> bool {
         match self {
-            Self::Finished { .. } | Self::Detached { .. } | Self::Interrupted { .. } => true,
+            Self::Finished { .. }
+            | Self::Detached { .. }
+            | Self::Interrupted { .. }
+            | Self::Declined { .. } => true,
             // Nothing was dispatched, so nothing is holding it -- but the caller
             // must re-check the holder rather than assume.
             Self::ShellUnavailable { .. } => false,
@@ -148,6 +155,7 @@ impl TurnOutcome {
             Self::Interrupted { signal, .. } => format!("interrupted (signal {signal})"),
             Self::ShellUnavailable { holder } => format!("shell busy ({holder})"),
             Self::FramingLost { reason, .. } => format!("framing lost: {reason}"),
+            Self::Declined { .. } => "declined".into(),
         }
     }
 }

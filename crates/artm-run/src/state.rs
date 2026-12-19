@@ -29,6 +29,26 @@
 //! **`Finished` is resumable and `Failed` is not.** [`TaskState::is_terminal`]
 //! excludes `Finished` on purpose: answering a finished run puts it back to
 //! work, which is why `finish` is a decision and not an exit.
+//!
+//! ## Why the transcript is held here rather than written by the loop
+//!
+//! [ADR-0040] makes the conversation survive the process holding it, and the
+//! file is [`crate::transcript`]'s. What this module owns is the *coupling*: a
+//! `Run` holds an optional [`RunTranscript`] and every push to the conversation
+//! appends to it, in the same statement. The loop cannot forget to write a
+//! turn, because the loop is not what writes it — there is no code path that
+//! grows the conversation and leaves the file behind, which is the failure the
+//! alternative design has on every new call site.
+//!
+//! A failing append does **not** fail the run. The conversation in memory is
+//! intact, the turn was paid for and its thinking blocks are signed; throwing
+//! that away because a disk filled would turn a lost *capability* into a lost
+//! *run*. What a fault must not be is silent, so the transcript is dropped on
+//! the first error — one error, not one per turn — and the sentence is kept for
+//! [`Run::transcript_fault`], which is how a caller tells a person that this
+//! run stopped being recoverable and when.
+//!
+//! [ADR-0040]: ../../../SPEC.md
 
 use std::time::{Duration, Instant};
 
@@ -38,6 +58,7 @@ use artm_shell::{TurnIntent, TurnOutcome};
 
 use crate::limits::{LimitStop, Spent};
 use crate::settings::RunSettings;
+use crate::transcript::RunTranscript;
 
 /// One answer to one `tool_use` block.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -96,6 +117,15 @@ pub struct Run {
 
     /// `tool_use` ids from the last assistant turn that still need answering.
     pending: Vec<String>,
+
+    /// Where the conversation is written as it grows, if anywhere.
+    ///
+    /// `None` for a run nobody asked to persist — every test in this crate, and
+    /// any caller with no run directory — and `None` again after a write
+    /// failed, which is what `transcript_fault` then says.
+    transcript: Option<RunTranscript>,
+    /// Why this run stopped being recoverable, if it did.
+    transcript_fault: Option<String>,
 }
 
 impl Run {
@@ -119,7 +149,94 @@ impl Run {
             outcome: None,
             stop_reason: None,
             pending: Vec::new(),
+            transcript: None,
+            transcript_fault: None,
         }
+    }
+
+    /// A run recovered from a transcript.
+    ///
+    /// **It does not come back as `Working`**, which is
+    /// [ADR-0040](../../../SPEC.md)'s honesty rule and the whole difficulty of
+    /// the recovering half: nothing is working on it yet.
+    ///
+    /// Which state it *does* come back as is read off the conversation's
+    /// shape, because the shape is what says where the process died:
+    ///
+    /// - **It owes an answer** — the transcript ends on an assistant turn
+    ///   whose `tool_use` nothing answered, so the process died *mid-turn*.
+    ///   The run is `AwaitingInput`, and the person's next message becomes the
+    ///   tool results. This is what keeps a question asked a moment before the
+    ///   crash from being discarded.
+    /// - **It is ready to send** — the transcript ends on a user message, so
+    ///   the process died *between* turns with everything the model needs. The
+    ///   run is `Starting`: artm started it and no turn has happened yet, which
+    ///   is exactly what was observed and is not a claim that one is in flight.
+    ///
+    /// The discontinuity — a new shell, an environment the old one's commands
+    /// are not in — is **not** a message. It cannot be: a restored
+    /// conversation ends on a user message and roles must alternate, so there
+    /// is nowhere to put one. It goes in the system prompt's volatile half,
+    /// which the caller rebuilds before restoring; see [`crate::resume`].
+    #[must_use]
+    pub fn resumed(
+        id: RunId,
+        settings: RunSettings,
+        conversation: Conversation,
+        pending: Vec<String>,
+        now: Instant,
+    ) -> Self {
+        let owes_an_answer = !pending.is_empty();
+        let mut run = Self::new(id, settings, conversation, now);
+        run.pending = pending;
+        run.description = "recovered from its transcript".to_owned();
+        if owes_an_answer {
+            run.enter(TaskState::AwaitingInput);
+        }
+        run
+    }
+
+    /// Write this run's conversation to `transcript` from here on.
+    ///
+    /// `transcript` must already hold every message this run holds: that is
+    /// what [`RunTranscript::begin`] leaves behind for a fresh run and what
+    /// [`RunTranscript::resume`] opens for a recovered one. Nothing is written
+    /// now — the pairing is the constructor's job, and doing it again here
+    /// would duplicate the conversation a recovered run was restored from.
+    pub fn attach_transcript(&mut self, transcript: RunTranscript) {
+        tracing::debug!(run = %self.id, path = %transcript.path().display(), "transcript attached");
+        self.transcript = Some(transcript);
+        self.transcript_fault = None;
+    }
+
+    /// Why this run is no longer being written down, if it is not.
+    ///
+    /// `Some` only after a transcript that was attached failed a write. A run
+    /// that never had one is `None`, because nothing was lost: nobody asked.
+    #[must_use]
+    pub fn transcript_fault(&self) -> Option<&str> {
+        self.transcript_fault.as_deref()
+    }
+
+    /// Append the message just pushed, if this run is being written down.
+    ///
+    /// Called from every site that grows the conversation, immediately after
+    /// the push, so the two cannot drift. See the module doc for why a failure
+    /// here does not fail the run.
+    fn persist_last(&mut self) {
+        let Some(transcript) = self.transcript.as_mut() else { return };
+        let Some(message) = self.conversation.messages().last() else { return };
+        let fault = match transcript.append(message) {
+            Ok(()) => return,
+            Err(e) => format!("{}: {e}", transcript.path().display()),
+        };
+        tracing::error!(
+            run = %self.id,
+            %fault,
+            "the transcript could not be appended to; this run is no longer recoverable"
+        );
+        self.transcript = None;
+        self.transcript_fault = Some(fault);
     }
 
     #[must_use]
@@ -222,6 +339,91 @@ impl Run {
         matches!(self.state, TaskState::AwaitingInput | TaskState::Finished)
     }
 
+    /// Replace this run's conversation, keeping its identity and its budget.
+    ///
+    /// The one way a run's conversation changes without the run ending, and
+    /// therefore the thing `/clear` and `/retry` are both built out of.
+    /// `/clear` hands it a fresh conversation carrying a new objective;
+    /// `/retry` hands it the same conversation truncated to just before the
+    /// last turn.
+    ///
+    /// **A prefix is safe where an edit is not**, which is why `/retry` is
+    /// expressible at all. `Conversation` is append-only by construction and
+    /// deliberately has no `truncate`: editing an earlier turn invalidates
+    /// every signed thinking block after it. Dropping a *suffix* leaves every
+    /// surviving message untouched, so the signatures that remain are still
+    /// bound to the conversation they were issued for.
+    ///
+    /// **The turn count is not reset, and that is deliberate.** `turns` is what
+    /// the per-run ceilings are checked against, so resetting it would make
+    /// `/clear` a way to spend past a limit the user set. It counts model calls
+    /// this run has made, which is what a budget should bound; a new
+    /// conversation is not a new budget.
+    ///
+    /// The transcript is rotated rather than appended to, so that the file on
+    /// disk agrees with the conversation in memory: see
+    /// [`RunTranscript::restart`]. A run that was not being written down stays
+    /// that way — nobody asked for a transcript, so none is started here.
+    pub fn restart(
+        &mut self,
+        conversation: Conversation,
+        model: artm_provider::Model,
+        now: Instant,
+    ) -> artm_core::Result<()> {
+        conversation.validate().map_err(artm_core::Error::Protocol)?;
+        if let Some(existing) = self.transcript.as_ref() {
+            let dir = existing
+                .path()
+                .parent()
+                .ok_or_else(|| {
+                    artm_core::Error::Config(format!(
+                        "the transcript at {} has no directory to rotate within",
+                        existing.path().display()
+                    ))
+                })?
+                .to_path_buf();
+            // Dropped before the rename, so the old file is closed when it
+            // moves and the new one is the only thing this run holds open.
+            self.transcript = None;
+            self.transcript = Some(RunTranscript::restart(&dir, model, &conversation)?);
+        }
+        self.conversation = conversation;
+        self.question = None;
+        self.summary = None;
+        self.outcome = None;
+        self.stop_reason = None;
+        self.pending.clear();
+        self.turn_started = Some(now);
+        self.enter(TaskState::Working);
+        tracing::info!(run = %self.id, turns = self.turns, "the conversation was replaced");
+        Ok(())
+    }
+
+    /// How many messages this run's conversation holds.
+    ///
+    /// The number `/retry` records before a turn and rewinds to afterwards.
+    /// Exposed as a count rather than as the messages themselves because a
+    /// caller that held the messages would be holding a second copy of the
+    /// conversation, which is the thing this type exists to be the only one of.
+    #[must_use]
+    pub fn conversation_len(&self) -> usize {
+        self.conversation.len()
+    }
+
+    /// This run's conversation truncated to its first `len` messages.
+    ///
+    /// `None` when `len` is not a prefix this run has, or when the prefix
+    /// would not be a conversation the API accepts — it has to end on a user
+    /// message, which the point just before a turn always does.
+    #[must_use]
+    pub fn conversation_prefix(&self, len: usize) -> Option<Conversation> {
+        if len == 0 || len > self.conversation.len() {
+            return None;
+        }
+        let messages = self.conversation.messages().get(..len)?.to_vec();
+        Conversation::restore(self.conversation.system().clone(), messages).ok()
+    }
+
     // --------------------------------------------------------------- turns
 
     /// Check the ceilings and open a turn, or say which ceiling stopped the run.
@@ -250,6 +452,7 @@ impl Run {
     /// to append what arrived.
     pub fn record_decision(&mut self, decision: &TurnDecision, now: Instant) {
         self.conversation.push_assistant(decision.reply.clone());
+        self.persist_last();
         self.pending = decision.tool_use_ids.clone();
         self.turns = self.turns.saturating_add(1);
         self.turn_started = Some(now);
@@ -302,6 +505,9 @@ impl Run {
             }
             TurnOutcome::ShellUnavailable { holder } => {
                 tracing::info!(run = %self.id, %holder, "nothing was dispatched");
+            }
+            TurnOutcome::Declined { reason } => {
+                tracing::info!(run = %self.id, %reason, "the person declined the command");
             }
             TurnOutcome::Finished { .. } | TurnOutcome::Detached { .. } => {}
         }
@@ -359,6 +565,7 @@ impl Run {
             content.extend(Message::user_text(note).content);
         }
         self.conversation.push(Message { role: artm_provider::Role::User, content });
+        self.persist_last();
         self.pending.clear();
         self.turn_started = None;
         self.conversation.validate().map_err(artm_core::Error::Protocol)
@@ -400,6 +607,7 @@ impl Run {
             }
             self.conversation.push(Message { role: artm_provider::Role::User, content });
         }
+        self.persist_last();
         self.question = None;
         self.summary = None;
         self.outcome = None;
@@ -498,6 +706,8 @@ mod tests {
     use artm_shell::{Budget, TurnText};
     use serde_json::json;
 
+    use crate::transcript::{self, tests::Scratch};
+
     fn run() -> Run {
         run_with(RunSettings::default())
     }
@@ -507,6 +717,161 @@ mod tests {
         let convo =
             Conversation::new(SystemPrompt::harness(ToolSet::full(), brief), "fix the build");
         Run::new(<RunId as artm_core::Key>::from_parts(0, 1), settings, convo, Instant::now())
+    }
+
+    /// ADR-0040's honesty rule, which is the whole difficulty of recovery: a
+    /// re-spawned agent must **not** come back as `Working`, because nothing
+    /// is working on it yet.
+    #[test]
+    fn a_resumed_run_never_comes_back_working() {
+        let conversation = Conversation::new(
+            SystemPrompt::harness(ToolSet::full(), Budget::default().into()),
+            "fix the build",
+        );
+        // Ready to send: it died between turns.
+        let ready = Run::resumed(
+            <RunId as artm_core::Key>::from_parts(0, 1),
+            RunSettings::default(),
+            conversation.clone(),
+            Vec::new(),
+            Instant::now(),
+        );
+        assert_eq!(ready.state(), TaskState::Starting, "artm started it; no turn has happened");
+        assert_ne!(ready.state(), TaskState::Working);
+        assert_eq!(ready.turns(), 0);
+
+        // Owes an answer: it died mid-turn.
+        let owing = Run::resumed(
+            <RunId as artm_core::Key>::from_parts(0, 1),
+            RunSettings::default(),
+            conversation,
+            vec!["toolu_1".to_owned()],
+            Instant::now(),
+        );
+        assert_eq!(owing.state(), TaskState::AwaitingInput, "the loop blocks on the person");
+        assert!(owing.is_suspended());
+        assert_ne!(owing.state(), TaskState::Working);
+    }
+
+    /// A question asked just before the crash is answered properly rather than
+    /// arriving as a reply to nothing: the unanswered `tool_use` ids come back
+    /// with the run and `answer` supplies their results.
+    #[test]
+    fn a_resumed_run_answers_the_call_that_was_outstanding() {
+        let mut conversation = Conversation::new(
+            SystemPrompt::harness(ToolSet::full(), Budget::default().into()),
+            "fix the build",
+        );
+        conversation.push_assistant(vec![json!({
+            "type": "tool_use", "id": "toolu_9", "name": "ask_user",
+            "input": {"question": "May I force-push?"}
+        })]);
+        let mut r = Run::resumed(
+            <RunId as artm_core::Key>::from_parts(0, 1),
+            RunSettings::default(),
+            conversation,
+            vec!["toolu_9".to_owned()],
+            Instant::now(),
+        );
+        assert_eq!(r.pending_tool_results(), ["toolu_9"]);
+        r.answer("yes", Instant::now()).expect("answered");
+
+        let last = r.conversation().messages().last().expect("a message");
+        assert_eq!(last.content[0]["type"], "tool_result");
+        assert_eq!(last.content[0]["tool_use_id"], "toolu_9");
+        // And the conversation is sendable again, which it was not on disk.
+        assert!(r.conversation().validate().is_ok());
+    }
+
+    /// `/clear`: a new conversation, the same run. The budget is the part
+    /// people would get wrong — resetting it would make `/clear` a way to
+    /// spend past a limit the user set.
+    #[test]
+    fn restarting_replaces_the_conversation_and_keeps_the_budget() {
+        let mut r = run();
+        r.record_decision(
+            &decision(
+                Decision::Act(TurnIntent::Done { summary: "done".into() }),
+                Vec::new(),
+                &["t1"],
+            ),
+            Instant::now(),
+        );
+        let turns_before = r.turns();
+        let id_before = r.id();
+
+        let fresh = Conversation::new(r.conversation().system().clone(), "something else");
+        r.restart(fresh, artm_provider::Model::default(), Instant::now()).expect("restarted");
+
+        assert_eq!(r.conversation().len(), 1, "one message: the new objective");
+        assert_eq!(r.turns(), turns_before, "the budget is not refilled by clearing");
+        assert_eq!(r.id(), id_before, "and it is the same run");
+        assert_eq!(r.state(), TaskState::Working);
+        assert_eq!(r.question(), None);
+        assert_eq!(r.summary(), None);
+        assert!(r.pending_tool_results().is_empty(), "nothing is owed to the old turn");
+    }
+
+    /// `/retry`: a prefix is safe where an edit is not. Dropping a suffix
+    /// leaves every surviving message untouched, so the signed blocks that
+    /// remain are still bound to the conversation they were issued for.
+    #[test]
+    fn a_conversation_can_be_rewound_to_a_prefix_but_not_past_its_end() {
+        let mut r = run();
+        let before = r.conversation_len();
+        assert_eq!(before, 1);
+        r.record_decision(
+            &decision(
+                Decision::Act(TurnIntent::Question { text: "which one?".into() }),
+                Vec::new(),
+                &["t1"],
+            ),
+            Instant::now(),
+        );
+        assert!(r.conversation_len() > before, "the turn was appended");
+
+        let rewound = r.conversation_prefix(before).expect("a prefix is a conversation");
+        assert_eq!(rewound.len(), before);
+
+        assert_eq!(r.conversation_prefix(0), None, "an empty conversation is not one");
+        assert_eq!(r.conversation_prefix(r.conversation_len() + 1), None, "past the end");
+
+        r.restart(rewound, artm_provider::Model::default(), Instant::now()).expect("rewound");
+        assert_eq!(r.conversation_len(), before, "back to just before the turn");
+        assert_eq!(r.state(), TaskState::Working, "and ready to ask again");
+    }
+
+    /// A run that was being written down still is afterwards, and the old file
+    /// is kept: see `RunTranscript::restart`.
+    #[test]
+    fn restarting_rotates_the_transcript_rather_than_appending_to_it() {
+        let s = Scratch::new("state-restart");
+        let mut r = run();
+        let t = transcript::RunTranscript::begin(
+            &s.0,
+            artm_provider::Model::default(),
+            r.conversation(),
+        )
+        .expect("a transcript");
+        r.attach_transcript(t);
+
+        let fresh = Conversation::new(r.conversation().system().clone(), "something else");
+        r.restart(fresh, artm_provider::Model::default(), Instant::now()).expect("restarted");
+
+        assert!(s.0.join("conversation.1.jsonl").exists(), "the old one is kept");
+        assert_eq!(r.transcript_fault(), None, "and the run is still being written down");
+        let restored = transcript::read(&s.0).expect("readable").expect("present");
+        assert_eq!(restored.conversation.len(), 1, "the new file holds the new conversation");
+    }
+
+    /// A run nobody asked to persist stays that way: a restart does not quietly
+    /// start writing one.
+    #[test]
+    fn restarting_a_run_with_no_transcript_starts_none() {
+        let mut r = run();
+        let fresh = Conversation::new(r.conversation().system().clone(), "x");
+        r.restart(fresh, artm_provider::Model::default(), Instant::now()).expect("restarted");
+        assert_eq!(r.transcript_fault(), None);
     }
 
     fn decision(d: Decision, derivations: Vec<Derivation>, ids: &[&str]) -> TurnDecision {
@@ -546,6 +911,95 @@ mod tests {
 
     fn done(ids: &[&str]) -> TurnDecision {
         decision(Decision::Act(TurnIntent::Done { summary: "green".into() }), Vec::new(), ids)
+    }
+
+    // ---------------------------------------------------------- the transcript
+
+    /// The coupling [ADR-0040] asks for, as one assertion: everything the
+    /// conversation grew by is on disk, and nothing in the loop had to remember
+    /// to put it there.
+    ///
+    /// Every push site is exercised — the model's reply, the batched tool
+    /// results, and a person's answer — because the failure this prevents is a
+    /// *new* push site that forgets the file, and the test that would catch
+    /// that is one that covers all of them.
+    ///
+    /// [ADR-0040]: ../../../SPEC.md
+    #[test]
+    fn every_message_a_run_pushes_lands_in_its_transcript() {
+        let s = Scratch::new("run-writes");
+        let mut r = run();
+        let t = RunTranscript::begin(s.path(), artm_provider::Model::Opus55, r.conversation())
+            .expect("begin");
+        r.attach_transcript(t);
+
+        r.record_decision(&command(&["toolu_1"]), Instant::now());
+        r.finish_turn(&[ToolResult::ok("toolu_1", "tests pass")], None).expect("closed");
+        r.record_decision(&question(&["toolu_2"]), Instant::now());
+        r.answer("merge", Instant::now()).expect("a question is answerable");
+
+        let back = transcript::read(s.path()).expect("read").expect("a transcript exists");
+        assert_eq!(
+            back.conversation.messages(),
+            r.conversation().messages(),
+            "the file holds exactly the conversation, in order"
+        );
+        assert_eq!(back.conversation.system(), r.conversation().system());
+        assert!(!back.dropped_partial_tail);
+        assert!(r.transcript_fault().is_none(), "nothing went wrong, so nothing is reported");
+    }
+
+    /// The task message is written once: `begin` puts the conversation a run
+    /// starts with on disk, and attaching does not write it again.
+    #[test]
+    fn the_task_the_run_started_with_is_written_exactly_once() {
+        let s = Scratch::new("run-task-once");
+        let mut r = run();
+        let t = RunTranscript::begin(s.path(), artm_provider::Model::Opus55, r.conversation())
+            .expect("begin");
+        r.attach_transcript(t);
+
+        let back = transcript::read(s.path()).expect("read").expect("exists");
+        assert_eq!(back.conversation.len(), 1);
+        assert_eq!(back.conversation.messages(), r.conversation().messages());
+    }
+
+    /// A run with no transcript is the ordinary case for every other test in
+    /// this file, and it must stay silent: nothing was lost, because nobody
+    /// asked for anything to be kept.
+    #[test]
+    fn a_run_nobody_asked_to_persist_reports_no_fault() {
+        let mut r = run();
+        r.record_decision(&command(&["toolu_1"]), Instant::now());
+        r.finish_turn(&[ToolResult::ok("toolu_1", "ok")], None).expect("closed");
+        assert!(r.transcript_fault().is_none());
+    }
+
+    /// A disk that fills mid-run costs the run its recoverability and nothing
+    /// else. The conversation carries on, the fault is reported once, and the
+    /// transcript is dropped rather than retried every turn.
+    #[test]
+    fn a_failing_append_is_reported_once_and_does_not_fail_the_run() {
+        let Some(broken) = RunTranscript::to_dev_full() else {
+            // No /dev/full, so there is nothing here that can refuse a write.
+            return;
+        };
+        let mut r = run();
+        r.attach_transcript(broken);
+
+        r.record_decision(&command(&["toolu_1"]), Instant::now());
+        assert_eq!(r.state(), TaskState::Working, "the turn still happened");
+        let fault = r.transcript_fault().expect("a lost transcript is never silent").to_owned();
+        assert!(fault.contains("/dev/full"), "the fault names the file: {fault}");
+
+        r.finish_turn(&[ToolResult::ok("toolu_1", "ok")], None)
+            .expect("the run carries on without a transcript");
+        assert_eq!(r.conversation().len(), 3, "the conversation in memory is intact");
+        assert_eq!(
+            r.transcript_fault(),
+            Some(fault.as_str()),
+            "one fault, from the first failure, not one per turn"
+        );
     }
 
     /// The claim of the whole product, as one test.

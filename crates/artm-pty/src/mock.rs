@@ -24,6 +24,12 @@ struct MockEntry {
     size: Size,
     signals: Vec<Signal>,
     argv: Vec<std::ffi::OsString>,
+    /// The cgroup leaf this child was told to join, which a mock cannot
+    /// actually join. Recorded so a caller's test can assert that the leaf
+    /// reached the spawn at all: the whole value of joining before `exec` is
+    /// lost if the daemon forgets to pass it, and that is a mistake no real
+    /// run would report.
+    cgroup: Option<std::path::PathBuf>,
     /// What `foreground_pgrp` reports. Defaults to the shell's own pid, i.e.
     /// "nothing is running", which is the state a test usually wants.
     fg_pgrp: i32,
@@ -123,6 +129,12 @@ impl MockSupervisor {
         Some(self.slots.get(h)?.size)
     }
 
+    /// The cgroup leaf this child was told to join. See [`PtyConfig::cgroup`].
+    #[must_use]
+    pub fn cgroup(&self, h: PtyHandle) -> Option<&std::path::Path> {
+        self.slots.get(h)?.cgroup.as_deref()
+    }
+
     /// Append output a test wants the pane to produce later.
     pub fn feed_output(&mut self, h: PtyHandle, bytes: impl AsRef<[u8]>) -> Result<()> {
         let e = self.slots.get_mut(h).ok_or_else(|| Error::NotFound(format!("{h:?}")))?;
@@ -153,6 +165,7 @@ impl PtySupervisor for MockSupervisor {
             size: cfg.size,
             signals: Vec::new(),
             argv: cfg.argv.clone(),
+            cgroup: cfg.cgroup.clone(),
             fg_pgrp: 0,
             pgrp_signals: Vec::new(),
         });

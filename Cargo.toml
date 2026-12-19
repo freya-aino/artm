@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/*"]
 
 [workspace.package]
-version = "0.1.2"
+version = "0.1.3"
 edition = "2024"
 rust-version = "1.99"
 license = "MIT OR Apache-2.0"
@@ -29,6 +29,7 @@ artm-worktree = { path = "crates/artm-worktree" }
 artm-sandbox = { path = "crates/artm-sandbox" }
 artm-shell = { path = "crates/artm-shell" }
 artm-provider = { path = "crates/artm-provider" }
+artm-agent = { path = "crates/artm-agent" }
 artm-run = { path = "crates/artm-run" }
 # The client. Declared here only so `artmd`'s end-to-end test can drive the real
 # one over a real socket; nothing in the workspace depends on it otherwise.
@@ -40,6 +41,20 @@ postcard = { version = "1.2.0", features = ["use-std"], default-features = false
 rustix = { version = "1.1.6", default-features = false }
 serde = { version = "1.0.230", features = ["derive", "std"], default-features = false }
 serde_json = { version = "1.0.157", features = ["std"], default-features = false }
+# SIGWINCH, and nothing else. `flag::register` is a **safe** function: the
+# unsafety is encapsulated in the lower `signal-hook-registry` layer, the
+# handler only sets an `AtomicBool`, and the returned guard unregisters on drop.
+# So this closes README gap 2 -- "`rustix`'s `sigaction` is `unsafe` and this
+# tree forbids `unsafe` outside `artm-pty`" was a true premise with a false
+# conclusion -- at the cost of one dependency and no `unsafe` in this tree.
+signal-hook = { version = "0.3.18", default-features = false, features = ["iterator"] }
+# Shell completions and a man page, both generated from the `Parser` that
+# already exists, so neither can drift from the verbs. `unstable-dynamic` is
+# what makes the *live* completions possible -- the sessions this daemon has,
+# the harnesses this config defines -- which is where the value is: artm's
+# arguments are names a user cannot be expected to remember.
+clap_complete = { version = "4.6.5", default-features = false, features = ["unstable-dynamic"] }
+clap_mangen = { version = "0.2.32", default-features = false }
 smallvec = { version = "1.16.6", features = ["union", "const_generics"], default-features = false }
 thiserror = { version = "2.0.21", default-features = false, features = ["std"] }
 toml = { version = "1.2.3", default-features = false, features = ["parse", "display", "serde"] }
@@ -90,8 +105,14 @@ print_stderr = "warn"
 [profile.release]
 lto = "thin"
 codegen-units = 1
-# Deliberate: artmd wraps per-client and per-pane work in catch_unwind so one
-# terminal-emulation bug cannot destroy hours of agent state.
+# Deliberate, and ahead of its consumer: artmd is *required* to wrap per-client
+# and per-pane work in catch_unwind, so that one terminal-emulation bug cannot
+# destroy hours of agent state, and `panic = "abort"` would make that
+# impossible to add. It is not wrapped yet -- grep finds no catch_unwind in the
+# tree -- because resuming after a panic in `Daemon::handle` means resuming on a
+# half-updated `Registry`, and deciding what that means is the work. See
+# crates/artmd/SPEC.md and its README. This comment stated the wrapping as a
+# present fact until 2026-12-12; the profile is the right one either way.
 panic = "unwind"
 strip = false
 

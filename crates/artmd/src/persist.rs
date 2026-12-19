@@ -26,7 +26,7 @@
 
 use std::path::{Path, PathBuf};
 
-use artm_core::{OutcomeClass, PaneId, Result, RunId, SessionId, Size, TaskState};
+use artm_core::{OutcomeClass, PaneId, Result, RunId, SessionId, Size, TaskState, WorktreeId};
 use serde::{Deserialize, Serialize};
 
 /// The format version of `state.json`.
@@ -54,7 +54,13 @@ pub struct PaneState {
     pub id: PaneId,
     pub size: Size,
     pub cwd: PathBuf,
-    pub agent: bool,
+    /// The run that was in this pane, if there was one.
+    ///
+    /// There used to be an `agent: bool` beside it, from when a pane's *kind*
+    /// said whether an agent was in it. It said the same thing as
+    /// `run.is_some()` and could disagree with it, so it is gone; an older
+    /// `state.json` that still carries it reads fine, because serde ignores a
+    /// field nothing asks for.
     pub run: Option<RunId>,
 }
 
@@ -65,6 +71,14 @@ pub struct RunState {
     pub session: SessionId,
     pub pane: PaneId,
     pub label: Option<String>,
+    /// The `[[harness]]` entry this agent came from, if artm started it.
+    ///
+    /// `default` so a `state.json` written before harnesses existed still
+    /// reads: every run in such a file was one the daemon's own turn loop
+    /// drove, and that loop does not exist any more, so there is no harness
+    /// name to invent for it.
+    #[serde(default)]
+    pub harness: Option<String>,
     pub state: TaskState,
     pub started_ms: u64,
     pub summary: Option<String>,
@@ -102,6 +116,49 @@ pub struct State {
     /// The next run slot to hand out, so a restart cannot mint a `RunId` that
     /// a previous one already used.
     pub next_run_slot: u32,
+    /// The worktrees this daemon made.
+    ///
+    /// Persisted because a worktree outlives the daemon: it is a directory on
+    /// disk, and a restart that forgot it would leave a worktree artm created
+    /// and can no longer name — which is to say, one `artm worktree rm` cannot
+    /// remove. `#[serde(default)]` so a `state.json` written before this
+    /// existed still reads, and the worktrees in it are simply unknown.
+    #[serde(default)]
+    pub worktrees: Vec<WorktreeState>,
+    /// The next worktree slot, for the same reason as `next_run_slot` and with
+    /// a sharper consequence: this id is what a removal request names.
+    #[serde(default)]
+    pub next_worktree_slot: u32,
+    /// The next pane slot, for the third time and the same reason.
+    ///
+    /// Sessions do not come back, so no pane in this file is ever recreated —
+    /// which is exactly why the counter has to: every `RunState` above names
+    /// the `PaneId` its run was in, and a daemon that restarted pane numbering
+    /// would have those ids denote panes it creates afterwards. A stale id must
+    /// resolve to "that pane is gone" for as long as the id is written down
+    /// anywhere, and this file is where it is written down.
+    ///
+    /// `#[serde(default)]` so a `state.json` written before this existed still
+    /// reads. Such a file is from a daemon whose pane ids restarted at 0 in
+    /// every session anyway, so there is no number in it to honour.
+    #[serde(default)]
+    pub next_pane_slot: u32,
+}
+
+/// One worktree's record, as the state file keeps it.
+///
+/// Flat strings rather than `artm_worktree::Worktree`, which is this crate's
+/// choice and not an accident: the state file is a format this daemon has to be
+/// able to read from an older version of itself, and a struct owned by another
+/// crate would make every field that crate adds a silent change to the format.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorktreeState {
+    pub id: WorktreeId,
+    pub path: PathBuf,
+    pub repo: PathBuf,
+    pub branch: Option<String>,
+    pub from_ref: Option<String>,
+    pub created_ms: u64,
 }
 
 impl Default for State {
@@ -112,6 +169,9 @@ impl Default for State {
             sessions: Vec::new(),
             runs: Vec::new(),
             next_run_slot: 0,
+            worktrees: Vec::new(),
+            next_worktree_slot: 0,
+            next_pane_slot: 0,
         }
     }
 }
@@ -212,7 +272,6 @@ mod tests {
                     id: PaneId::from_parts(0, 1),
                     size: Size::new(120, 40),
                     cwd: PathBuf::from("/tmp"),
-                    agent: true,
                     run: Some(RunId::from_parts(0, 1)),
                 }],
             }],
@@ -221,6 +280,7 @@ mod tests {
                 session: SessionId::from_parts(0, 1),
                 pane: PaneId::from_parts(0, 1),
                 label: Some("review".into()),
+                harness: None,
                 state: TaskState::Working,
                 started_ms: 1,
                 summary: None,
@@ -229,6 +289,16 @@ mod tests {
                 outcome: None,
             }],
             next_run_slot: 1,
+            worktrees: vec![WorktreeState {
+                id: WorktreeId::from_parts(0, 1),
+                path: PathBuf::from("/home/fey/.local/share/artm/wt/artm/review"),
+                repo: PathBuf::from("/home/fey/Programming/artm"),
+                branch: Some("artm/review".into()),
+                from_ref: Some("main".into()),
+                created_ms: 1,
+            }],
+            next_worktree_slot: 1,
+            next_pane_slot: 1,
         }
     }
 

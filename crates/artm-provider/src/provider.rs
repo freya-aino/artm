@@ -31,10 +31,10 @@ use std::pin::Pin;
 use artm_core::Result;
 
 use crate::conv::{Conversation, ToolSet};
-use crate::cost::Ledger;
 use crate::decision::TurnDecision;
 use crate::interpret::CommandPolicy;
 use crate::model::{Effort, Model};
+use crate::usage::Ledger;
 
 /// One turn's worth of question.
 ///
@@ -98,6 +98,34 @@ pub trait Provider {
 
     /// Take one turn.
     fn turn<'a>(&'a mut self, prompt: &'a TurnPrompt<'a>) -> TurnFuture<'a>;
+}
+
+/// A boxed provider is a provider.
+///
+/// Without this, `Box<dyn Provider>` is a thing you can build and cannot use,
+/// which makes "the run loop picks a backend from configuration" — the reason
+/// this trait is dyn-compatible at all — not actually work. Generic over
+/// `?Sized` so it covers both `Box<dyn Provider>` and a boxed concrete one.
+impl<P: Provider + ?Sized> Provider for Box<P> {
+    fn name(&self) -> &'static str {
+        (**self).name()
+    }
+
+    fn model(&self) -> Model {
+        (**self).model()
+    }
+
+    fn effort(&self) -> Effort {
+        (**self).effort()
+    }
+
+    fn ledger(&self) -> &Ledger {
+        (**self).ledger()
+    }
+
+    fn turn<'a>(&'a mut self, prompt: &'a TurnPrompt<'a>) -> TurnFuture<'a> {
+        (**self).turn(prompt)
+    }
 }
 
 /// Drive a provider future to completion on a current-thread runtime.

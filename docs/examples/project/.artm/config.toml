@@ -9,7 +9,8 @@
 # So a repository should only put things here that are *preferences about
 # itself*: how long its build takes, how much of its output is worth reading,
 # how its worktrees are named. Everything a repository might *want* to set —
-# the model, the credential source, the sandbox, a shell rc file, `PATH` — is
+# the model, the credential source, the sandbox, a shell rc file, `PATH`, and
+# which program a pane opens with (`defaults.shell`, `defaults.harness`) — is
 # gated, and a config that sets them is a config whose owner gets a warning
 # listing what was dropped.
 #

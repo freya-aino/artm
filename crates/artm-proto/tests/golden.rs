@@ -30,8 +30,8 @@ use artm_proto::handshake::{Negotiated, socket_path};
 use artm_proto::msg::{MAGIC, PROTO_MAJOR, PROTO_MINOR, TURN_PROTOCOL_RESERVED};
 use artm_proto::{
     ClientCaps, ClientMsg, Codec, DaemonMsg, ErrorCode, Features, HelloError, LayoutOp,
-    MessageCodec, PaneSummary, PostcardCodec, RunAction, ScrollTarget, SessionSnapshot,
-    SessionSummary,
+    MessageCodec, PaneSummary, PostcardCodec, RunAction, ScrollTarget, SessionPath,
+    SessionSnapshot, SessionSummary,
 };
 
 fn hex(bytes: &[u8]) -> String {
@@ -212,6 +212,25 @@ fn every_client_msg() -> Vec<ClientMsg> {
         ClientMsg::RunControl { run: run(), action: RunAction::Interrupt },
         ClientMsg::CheckProvider { probe: false },
         ClientMsg::Wait { run: Some(run()), label: None, state: None, timeout_ms: None },
+        ClientMsg::ListSessionPaths,
+        ClientMsg::ReportAgentState { token: "1.1".to_owned(), report: agent_report() },
+        ClientMsg::ListAgents,
+        ClientMsg::SpawnHarness {
+            session: session(),
+            harness: "claude".to_owned(),
+            label: None,
+            branch: None,
+        },
+        ClientMsg::ListWorktrees,
+        ClientMsg::RemoveWorktree { worktree: worktree(), include_adopted: false },
+        ClientMsg::ListWorktreeChanges,
+        ClientMsg::CheckedAgentReport {
+            token: "1.1".to_owned(),
+            source: "shim".to_owned(),
+            seq: 7,
+            identity: artm_proto::ClaimedIdentity::default(),
+            says: artm_proto::AgentClaim::State(agent_report()),
+        },
     ];
     for m in &all {
         match m {
@@ -233,7 +252,15 @@ fn every_client_msg() -> Vec<ClientMsg> {
             | ClientMsg::SpawnRun { .. }
             | ClientMsg::RunControl { .. }
             | ClientMsg::CheckProvider { .. }
-            | ClientMsg::Wait { .. } => {}
+            | ClientMsg::Wait { .. }
+            | ClientMsg::ListSessionPaths
+            | ClientMsg::ReportAgentState { .. }
+            | ClientMsg::ListAgents
+            | ClientMsg::SpawnHarness { .. }
+            | ClientMsg::ListWorktrees
+            | ClientMsg::RemoveWorktree { .. }
+            | ClientMsg::ListWorktreeChanges
+            | ClientMsg::CheckedAgentReport { .. } => {}
         }
     }
     all
@@ -268,6 +295,26 @@ fn every_daemon_msg() -> Vec<DaemonMsg> {
         },
         DaemonMsg::ProviderStatus(Box::new(provider_status())),
         DaemonMsg::Error { code: ErrorCode::NotFound, text: "nope".to_owned() },
+        DaemonMsg::SessionPaths(vec![SessionPath {
+            session: session(),
+            cwd: "/home/fey/Programming/artm".to_owned(),
+        }]),
+        DaemonMsg::AgentList(vec![agent_summary()]),
+        DaemonMsg::WorktreeList {
+            worktrees: vec![worktree_summary()],
+            removal: Some(artm_proto::RemovalResult {
+                worktree: worktree(),
+                refusals: vec!["the worktree has uncommitted changes".to_owned()],
+            }),
+        },
+        DaemonMsg::WorktreeChanges(vec![worktree_changed()]),
+        DaemonMsg::DetachedBecause {
+            reason: artm_proto::DetachReason::LastPaneExited {
+                pane: pane(),
+                code: Some(0),
+                signal: None,
+            },
+        },
     ];
     for m in &all {
         match m {
@@ -286,10 +333,53 @@ fn every_daemon_msg() -> Vec<DaemonMsg> {
             | DaemonMsg::Events(_)
             | DaemonMsg::WaitResult { .. }
             | DaemonMsg::ProviderStatus(_)
-            | DaemonMsg::Error { .. } => {}
+            | DaemonMsg::Error { .. }
+            | DaemonMsg::SessionPaths(_)
+            | DaemonMsg::AgentList(_)
+            | DaemonMsg::WorktreeList { .. }
+            | DaemonMsg::WorktreeChanges(_)
+            | DaemonMsg::DetachedBecause { .. } => {}
         }
     }
     all
+}
+
+fn agent_report() -> artm_proto::AgentReport {
+    artm_proto::AgentReport {
+        state: TaskState::AwaitingInput,
+        confidence: Confidence::Certain,
+        note: Some("may I apply the patch?".to_owned()),
+        label: None,
+    }
+}
+
+fn worktree_summary() -> artm_proto::WorktreeSummary {
+    artm_proto::WorktreeSummary {
+        id: worktree(),
+        path: "/home/fey/.local/share/artm/wt/artm/fix-1".to_owned(),
+        repo: "/home/fey/Programming/artm".to_owned(),
+        branch: Some("artm/fix-1".to_owned()),
+        created_by_artm: true,
+        in_use_by: 1,
+    }
+}
+
+fn worktree_changed() -> artm_proto::WorktreeChanged {
+    artm_proto::WorktreeChanged { worktree: worktree(), uncommitted: 3, commits: 2 }
+}
+
+fn agent_summary() -> artm_proto::AgentSummary {
+    artm_proto::AgentSummary {
+        session: session(),
+        pane: pane(),
+        run: run(),
+        label: Some("review".to_owned()),
+        harness: Some("claude".to_owned()),
+        state: TaskState::Working,
+        confidence: Confidence::Certain,
+        exit_code: None,
+        worktree: None,
+    }
 }
 
 fn provider_status() -> artm_proto::ProviderStatus {
@@ -301,9 +391,23 @@ fn provider_status() -> artm_proto::ProviderStatus {
         credential_source: "environment variable $ANTHROPIC_API_KEY".to_owned(),
         credential: None,
         credential_error: Some("unset".to_owned()),
-        runs_enabled: true,
+        provider_reachable: true,
         probe: None,
     }
+}
+
+fn every_detach_reason() -> Vec<artm_proto::DetachReason> {
+    let all = vec![
+        artm_proto::DetachReason::LastPaneExited { pane: pane(), code: Some(0), signal: None },
+        artm_proto::DetachReason::SessionKilled,
+    ];
+    for r in &all {
+        match r {
+            artm_proto::DetachReason::LastPaneExited { .. }
+            | artm_proto::DetachReason::SessionKilled => {}
+        }
+    }
+    all
 }
 
 fn every_probe_verdict() -> Vec<artm_proto::ProbeVerdict> {
@@ -323,11 +427,18 @@ fn every_probe_verdict() -> Vec<artm_proto::ProbeVerdict> {
 }
 
 fn every_run_action() -> Vec<RunAction> {
-    let all =
-        vec![RunAction::Interrupt, RunAction::Kill, RunAction::SetLabel { label: "l".to_owned() }];
+    let all = vec![
+        RunAction::Interrupt,
+        RunAction::Kill,
+        RunAction::SetLabel { label: "l".to_owned() },
+        RunAction::Restart,
+    ];
     for a in &all {
         match a {
-            RunAction::Interrupt | RunAction::Kill | RunAction::SetLabel { .. } => {}
+            RunAction::Interrupt
+            | RunAction::Kill
+            | RunAction::SetLabel { .. }
+            | RunAction::Restart => {}
         }
     }
     all
@@ -343,6 +454,10 @@ fn every_layout_op() -> Vec<LayoutOp> {
         LayoutOp::Swap { a: pane(), b: pane() },
         LayoutOp::Zoom { pane: pane(), on: true },
         LayoutOp::Equalize,
+        LayoutOp::NewWindow,
+        LayoutOp::SelectWindow,
+        LayoutOp::CycleWindow { delta: 1 },
+        LayoutOp::CloseWindow,
     ];
     for o in &all {
         match o {
@@ -353,7 +468,11 @@ fn every_layout_op() -> Vec<LayoutOp> {
             | LayoutOp::Resize { .. }
             | LayoutOp::Swap { .. }
             | LayoutOp::Zoom { .. }
-            | LayoutOp::Equalize => {}
+            | LayoutOp::Equalize
+            | LayoutOp::NewWindow
+            | LayoutOp::SelectWindow
+            | LayoutOp::CycleWindow { .. }
+            | LayoutOp::CloseWindow => {}
         }
     }
     all
@@ -440,6 +559,7 @@ fn every_reason() -> Vec<Reason> {
         Reason::Starting,
         Reason::FramingLost { detail: "no end record".to_owned() },
         Reason::ModelAsked,
+        Reason::HarnessReported { detail: Some("waiting on a review".to_owned()) },
     ];
     for r in &all {
         match r {
@@ -447,7 +567,8 @@ fn every_reason() -> Vec<Reason> {
             | Reason::Exited { .. }
             | Reason::Starting
             | Reason::FramingLost { .. }
-            | Reason::ModelAsked => {}
+            | Reason::ModelAsked
+            | Reason::HarnessReported { .. } => {}
         }
     }
     all
@@ -697,6 +818,32 @@ fn pong_is_pinned() {
     pin(&DaemonMsg::Pong { token: 7 }, "0207");
 }
 
+/// The last pane's exit ends the session, and this is the message that says so.
+///
+/// Pinned whole because it is the *appended* variant: tag 20 is the contract
+/// that an older peer never sees this at all, and the body repeats the pane and
+/// code of the `PaneExit` below it.
+#[test]
+fn a_detach_with_a_reason_is_pinned() {
+    pin(
+        &DaemonMsg::DetachedBecause {
+            reason: artm_proto::DetachReason::LastPaneExited {
+                pane: PaneId::from_parts(0, 1),
+                code: Some(3),
+                signal: None,
+            },
+        },
+        "14008180808010010600",
+    );
+}
+
+/// The reasons a daemon ends an attachment, in their wire order.
+#[test]
+fn every_detach_reason_keeps_its_tag() {
+    pin_tags("DetachReason", &every_detach_reason());
+    assert_eq!(every_detach_reason().len(), 2);
+}
+
 #[test]
 fn pane_exit_is_pinned() {
     pin(
@@ -732,13 +879,13 @@ fn a_state_change_event_is_pinned() {
 #[test]
 fn every_client_msg_variant_keeps_its_tag() {
     pin_tags("ClientMsg", &every_client_msg());
-    assert_eq!(every_client_msg().len(), 19, "ClientMsg's variant count is itself pinned");
+    assert_eq!(every_client_msg().len(), 27, "ClientMsg's variant count is itself pinned");
 }
 
 #[test]
 fn every_daemon_msg_variant_keeps_its_tag() {
     pin_tags("DaemonMsg", &every_daemon_msg());
-    assert_eq!(every_daemon_msg().len(), 16, "DaemonMsg's variant count is itself pinned");
+    assert_eq!(every_daemon_msg().len(), 21, "DaemonMsg's variant count is itself pinned");
 }
 
 /// The probe's verdict is the one field of a `ProviderStatus` a script would
@@ -753,16 +900,47 @@ fn every_probe_verdict_keeps_its_tag() {
     }
 }
 
+/// What a reporter says is an enum on the wire like any other, so a release
+/// must keep its tag.
+///
+/// If this regresses, a `CheckedAgentReport` carrying a state decodes at the
+/// daemon as a release — the run would be handed back to "whatever the daemon
+/// knows" by the very message that was telling it something.
+#[test]
+fn a_release_keeps_its_tag_beside_a_state() {
+    pin_tags(
+        "AgentClaim",
+        &[artm_proto::AgentClaim::State(agent_report()), artm_proto::AgentClaim::Release],
+    );
+    pin(&artm_proto::AgentClaim::Release, "01");
+}
+
 #[test]
 fn every_run_action_variant_keeps_its_tag() {
     pin_tags("RunAction", &every_run_action());
-    assert_eq!(every_run_action().len(), 3);
+    assert_eq!(every_run_action().len(), 4);
+    // Tag 3 and nothing earlier: `Restart` was appended, which is the only way
+    // a `RunAction` may grow, because the action is a *field* and an old peer
+    // reads a renumbered field without erroring.
+    pin(&RunAction::Restart, "03");
 }
 
 #[test]
 fn every_layout_op_variant_keeps_its_tag() {
     pin_tags("LayoutOp", &every_layout_op());
-    assert_eq!(every_layout_op().len(), 8);
+    assert_eq!(every_layout_op().len(), 12);
+    // The window half rides a field's value, so the gate is on the op and not
+    // on the message that carries it: pinning the split here is what stops a
+    // later edit from gating `Split` or ungating `CycleWindow`.
+    for op in every_layout_op() {
+        let expected = if op.is_window_op() { Some(Features::TABS) } else { None };
+        assert_eq!(op.required_feature(), expected, "{op:?}");
+        assert_eq!(
+            ClientMsg::SetLayout { window: window(), op }.required_feature(),
+            expected,
+            "a layout message must require exactly what its op does: {op:?}"
+        );
+    }
 }
 
 #[test]
@@ -798,7 +976,7 @@ fn every_codec_variant_keeps_its_tag() {
 #[test]
 fn every_reason_variant_keeps_its_tag() {
     pin_tags("Reason", &every_reason());
-    assert_eq!(every_reason().len(), 5);
+    assert_eq!(every_reason().len(), 6);
 }
 
 #[test]
@@ -864,15 +1042,83 @@ fn feature_bits_keep_their_values() {
     // Bit 16, not bit 8: 8..=15 are promised to the turn protocol, so the first
     // bit allocated after that promise was made is the first one above it.
     assert_eq!(Features::PROVIDER_CHECK.bits(), 1 << 16);
+    // Bit 17: the next one up, taken by the same rule.
+    assert_eq!(Features::SESSION_PATHS.bits(), 1 << 17);
+    // 18 and 19: the agent vocabulary, split so that a daemon which observes
+    // but does not start things can withhold the half that runs a command.
+    assert_eq!(Features::AGENT_STATE.bits(), 1 << 18);
+    assert_eq!(Features::HARNESS_SPAWN.bits(), 1 << 19);
+    // Bit 20: listing and removing worktrees. Its own bit because removing
+    // deletes a directory, and a deployment that hands out no removals
+    // withholds exactly this.
+    assert_eq!(Features::WORKTREE_ADMIN.bits(), 1 << 20);
+    // Bit 21: the restart rung. A bit of its own and not `HARNESS_SPAWN`'s,
+    // because what it gates is whether the peer can decode `RunAction`'s tag 3
+    // at all — a daemon built before the tag existed advertises
+    // `HARNESS_SPAWN` and would mis-decode a restart.
+    assert_eq!(Features::RUN_RESTART.bits(), 1 << 21);
+    // Bit 22: the window half of `LayoutOp`, which wanted 21 and could not have
+    // it. Two features on one bit is a silent mis-negotiation — each peer reads
+    // the other as offering the capability it has itself — and this assertion
+    // is the only place that could have caught it.
+    assert_eq!(Features::TABS.bits(), 1 << 22);
+    // Bit 23: whether a worktree has changes in it. Its own bit because the
+    // answer costs the daemon a `git status` on a timer, and a deployment that
+    // would rather not pay for that withholds exactly this while the listing
+    // keeps working.
+    //
+    // It wanted 21 too, and was renumbered to 23 while `TABS` was in flight
+    // for 22 — so 23 was allocated before 22 was taken, and the two landed in
+    // the opposite order. Nothing in the finished file shows that, which is the
+    // point: **a bit is assigned centrally and never derived from what looks
+    // free in the tree you happen to have.** The union check below is what
+    // turns a repeat of this into a build failure.
+    assert_eq!(Features::WORKTREE_CHANGES.bits(), 1 << 23);
+    // Bit 24: the three rules a state report must obey. The first bit in this
+    // list that was *handed out* before its branch existed rather than read off
+    // a base that was about to move, which is the procedure 21, 22 and 23
+    // between them paid for.
+    assert_eq!(Features::REPORT_RULES.bits(), 1 << 24);
+    // Bit 25: a detach that says why it happened. Handed out centrally too,
+    // and the second bit in this list that was never read off a moving base.
+    assert_eq!(Features::DETACH_REASON.bits(), 1 << 25);
     assert_eq!(
         Features::all().bits(),
-        0x1_00ff,
-        "nine bits are allocated; a tenth means a bit was taken without a \
-         golden, or taken out of the range reserved for the turn protocol"
+        0x3ff_00ff,
+        "eighteen bits are allocated; a nineteenth means a bit was taken without \
+         a golden, or taken out of the range reserved for the turn protocol"
     );
     // The set is exchanged as a transparent u32, so the width is wire too.
     pin(&Features::SCROLLBACK, "40");
-    pin(&Features::all(), "ff8104");
+    pin(&Features::all(), "ff81fc1f");
+    // No bit is allocated twice. `bitflags` is happy to define two names for
+    // one value, and every other assertion in this test passes when it does.
+    let named = [
+        Features::TRUECOLOR,
+        Features::MOUSE_SGR,
+        Features::KITTY_KBD,
+        Features::SYNC_OUTPUT,
+        Features::EVENTS,
+        Features::PASSTHROUGH,
+        Features::SCROLLBACK,
+        Features::JSON_CODEC,
+        Features::PROVIDER_CHECK,
+        Features::SESSION_PATHS,
+        Features::AGENT_STATE,
+        Features::HARNESS_SPAWN,
+        Features::WORKTREE_ADMIN,
+        Features::RUN_RESTART,
+        Features::TABS,
+        Features::WORKTREE_CHANGES,
+        Features::REPORT_RULES,
+        Features::DETACH_REASON,
+    ];
+    let mut union = Features::empty();
+    for f in named {
+        assert!(!union.intersects(f), "{f:?} shares a bit with a feature before it");
+        union |= f;
+    }
+    assert_eq!(union, Features::all(), "a named bit is missing from this list, or all() grew one");
 }
 
 #[test]
@@ -1009,10 +1255,50 @@ fn a_peer_that_did_not_negotiate_a_bit_is_never_sent_a_message_that_rides_it() {
     let bare = Negotiated { features: Features::empty(), codec: Codec::Postcard, proto_minor: 0 };
     let gated = every_daemon_msg().iter().filter(|m| !bare.allows(m.required_feature())).count();
     assert_eq!(
-        gated, 4,
-        "Events, Passthrough, Snapshot and ProviderStatus are the gated daemon messages"
+        gated, 9,
+        "Events, Passthrough, Snapshot, ProviderStatus, SessionPaths, AgentList, \
+         WorktreeList, WorktreeChanges and DetachedBecause are the gated daemon \
+         messages"
     );
     assert!(bare.allows(DaemonMsg::Detached.required_feature()));
+}
+
+/// `RunControl` is ungated so that interrupting a run works against a peer that
+/// offers nothing, which means the restart rung's bit has to follow the
+/// *action* rather than the message. Get this wrong in either direction and
+/// something breaks quietly: over-gate, and a baseline client can no longer
+/// send `^C`; under-gate, and a daemon that never heard of tag 3 reads a
+/// restart as whatever it thinks tag 3 is.
+#[test]
+fn only_the_restart_rung_of_a_run_control_rides_a_feature_bit() {
+    for action in every_run_action() {
+        let wants = ClientMsg::RunControl { run: run(), action: action.clone() }.required_feature();
+        match action {
+            RunAction::Restart => assert_eq!(wants, Some(Features::RUN_RESTART), "{action:?}"),
+            other => assert_eq!(wants, None, "{other:?} is as old as the message carrying it"),
+        }
+    }
+
+    // And the consequence, stated as a peer would see it: a daemon that
+    // withheld the bit licenses every other action and no restart.
+    let old_peer = Negotiated {
+        features: Features::all() & !Features::RUN_RESTART,
+        codec: Codec::Postcard,
+        proto_minor: 7,
+    };
+    assert!(!old_peer.allows(
+        ClientMsg::RunControl { run: run(), action: RunAction::Restart }.required_feature()
+    ));
+    assert!(old_peer.allows(
+        ClientMsg::RunControl { run: run(), action: RunAction::Interrupt }.required_feature()
+    ));
+    let bare = Negotiated { features: Features::empty(), codec: Codec::Postcard, proto_minor: 0 };
+    assert!(
+        bare.allows(
+            ClientMsg::RunControl { run: run(), action: RunAction::Kill }.required_feature()
+        ),
+        "killing a run must not need a negotiated feature"
+    );
 }
 
 /// A subscription is the one message whose *payload* carries a topic bitfield,

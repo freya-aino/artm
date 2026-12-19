@@ -25,7 +25,94 @@ pub const PROTO_MAJOR: u16 = 0;
 /// which rides no message of its own and so needs no feature bit: an old client
 /// decoding a `StateChanged` whose reason is a tag it has never seen fails on
 /// that one event rather than mis-reading it as another reason.
-pub const PROTO_MINOR: u16 = 3;
+///
+/// Bumped to 4 by appending [`ClientMsg::ListSessionPaths`] and
+/// [`DaemonMsg::SessionPaths`], both gated on [`Features::SESSION_PATHS`].
+///
+/// Bumped to 5 by the agent vocabulary: [`ClientMsg::ReportAgentState`],
+/// [`ClientMsg::ListAgents`], [`DaemonMsg::AgentList`] and
+/// [`ClientMsg::SpawnHarness`], gated on [`Features::AGENT_STATE`] and
+/// [`Features::HARNESS_SPAWN`], together with
+/// [`Reason::HarnessReported`](crate::Reason::HarnessReported) — which, like
+/// `Reason::ModelAsked` before it, rides a field rather than a message and so
+/// makes an old peer fail on one event instead of mis-reading it.
+///
+/// Bumped to 6 by a *removal*, which is the rarer case and the one worth
+/// spelling out: `AgentSummary.host` was an `AgentHost` enum distinguishing an
+/// agent the daemon drove from a harness in a pane, and the first kind stopped
+/// existing when the turn loop became a process of its own. The field is now
+/// `harness: Option<String>`. Under postcard this is as breaking as any other
+/// shape change — the bytes of a two-variant enum and of an `Option<String>`
+/// have nothing in common — so it is a minor bump and not a silent edit.
+/// `ProviderStatus.runs_enabled` became `provider_reachable` in the same pass,
+/// which costs no bytes at all (a `bool` is a `bool`) but would have been a lie
+/// to leave standing.
+///
+/// Bumped to 7 by the worktree vocabulary: [`ClientMsg::ListWorktrees`],
+/// [`ClientMsg::RemoveWorktree`] and [`DaemonMsg::WorktreeList`], gated on
+/// [`Features::WORKTREE_ADMIN`] (bit 20). Removal is explicit by design, which
+/// is why there is a message for it at all: artm removes a worktree because
+/// somebody asked, never as a side effect of killing a session.
+///
+/// Bumped to 8 by appending [`RunAction::Restart`], gated on
+/// [`Features::RUN_RESTART`] (bit 21). It is the first variant gated by the
+/// *value of a field* rather than by the identity of a message: a `RunAction`
+/// rides [`ClientMsg::RunControl`], which is ungated, so the bit is required
+/// exactly when the action is a restart — the mechanism `Attach { passthrough }`
+/// has used since bit 5. There is deliberately **no** `Cancel` beside it; this
+/// crate's `SPEC.md` records why a second name for `Interrupt` was refused.
+///
+/// Bumped to 9 by the window vocabulary: [`LayoutOp::NewWindow`],
+/// [`LayoutOp::SelectWindow`], [`LayoutOp::CycleWindow`] and
+/// [`LayoutOp::CloseWindow`], gated on [`Features::TABS`] (bit 22). Four
+/// **appended variants of an existing field's type** rather than four new
+/// messages, which makes it the *second* use of the mechanism the bump to 8
+/// introduced: see [`LayoutOp`] for the argument, and
+/// [`ClientMsg::required_feature`], where the restart's gate and this one now
+/// sit side by side.
+///
+/// Bumped to 10 by [`ClientMsg::ListWorktreeChanges`] and
+/// [`DaemonMsg::WorktreeChanges`], gated on [`Features::WORKTREE_CHANGES`]
+/// (bit 23). A message of its own rather than a field on [`WorktreeSummary`],
+/// and that was the *first* thing tried: under postcard a struct's fields are
+/// positional and untagged, so adding one to `WorktreeSummary` changes the
+/// bytes of a `WorktreeList` that minor 7 already ships and gates on a bit
+/// minor 7 already advertises — an old client would decode the changes as
+/// somebody's `in_use_by` and be told nothing was wrong. `SESSION_PATHS` met
+/// this exactly, declined exactly this way, and `tests/golden.rs` is what
+/// turns the temptation into a build failure.
+///
+/// Bumped to 11 by [`ClientMsg::CheckedAgentReport`], gated on
+/// [`Features::REPORT_RULES`] (bit 24): the same report as
+/// [`ClientMsg::ReportAgentState`], plus the three things a report needs before
+/// a reporter artm did not write can be believed — a per-source sequence
+/// number, an identity the daemon can contradict, and a release. A new message
+/// for the oldest reason in this file: [`AgentReport`]'s fields are positional,
+/// so a `seq` on it would be read by a peer that advertises
+/// [`Features::AGENT_STATE`] as somebody's `confidence`. `AGENT_STATE` is
+/// minor 5's and cannot be taken back.
+///
+/// **Both 9 and 10 were written as 9, and both were right when written.** The
+/// minor and the bit are allocated in *merge* order, not in the order branches
+/// are started, so "read the current value and add one" is a rule two branches
+/// can both follow into the same number. It is not derivable from a base that
+/// is about to move: it is assigned centrally, and the bits below carry the
+/// same note for the same reason.
+///
+/// Bumped to 12 by [`DaemonMsg::DetachedBecause`] and [`DetachReason`], gated
+/// on [`Features::DETACH_REASON`] (bit 25): a detach that says why it happened,
+/// for the two cases where the session went away underneath the attachment
+/// rather than the user asking to leave it. **A variant and not a field on
+/// [`DaemonMsg::Detached`]**, which was the first thing considered and is the
+/// same refusal `WorktreeSummary` and `AgentReport` already record — under
+/// postcard a struct variant's fields are positional and untagged, so a
+/// `reason` on `Detached` would be decoded by every peer built before minor 12
+/// as the start of the *next* message. `Detached` keeps its empty shape
+/// forever, and a peer without the bit keeps receiving it.
+///
+/// Both 12 and bit 25 were **handed out before this branch existed**, which is
+/// now the second allocation made that way; see [`Features::REPORT_RULES`].
+pub const PROTO_MINOR: u16 = 12;
 
 pub const MAGIC: [u8; 4] = *b"ARTM";
 
@@ -62,6 +149,157 @@ bitflags::bitflags! {
         /// Bit 16: the first allocation from above the reserved range, taken
         /// rather than bit 8 precisely because 8..=15 are promised elsewhere.
         const PROVIDER_CHECK = 1 << 16;
+        /// The peer understands [`ClientMsg::ListSessionPaths`] and
+        /// [`DaemonMsg::SessionPaths`].
+        ///
+        /// Bit 17: the next free bit above the reserved range, taken by the
+        /// rule [`TURN_PROTOCOL_RESERVED`] states. The paths ride a message of
+        /// their own rather than a new field on
+        /// [`SessionSummary`] precisely because a new field is as breaking as
+        /// an inserted variant under postcard — see this crate's
+        /// `tests/golden.rs`.
+        const SESSION_PATHS  = 1 << 17;
+        /// The peer understands [`ClientMsg::ReportAgentState`],
+        /// [`ClientMsg::ListAgents`] and [`DaemonMsg::AgentList`]: a harness
+        /// telling the daemon what it is doing, and a client asking what
+        /// agents exist.
+        ///
+        /// Bit 18, and **not** one of the reserved 8..=15: those are the turn
+        /// protocol's, and none of these three carries a turn. A state report
+        /// is coarse lifecycle with no decision, no tool call and no lease in
+        /// it; an inventory is bookkeeping. Run management is ungated today —
+        /// [`ClientMsg::SpawnRun`] and [`ClientMsg::RunControl`] require no
+        /// bit at all — which is the company this belongs in. See ADR-0036.
+        const AGENT_STATE    = 1 << 18;
+        /// The peer understands [`ClientMsg::SpawnHarness`].
+        ///
+        /// A separate bit from [`Self::AGENT_STATE`], bit 19, because the two
+        /// halves are not the same kind of thing: reporting and listing are
+        /// inert, and spawning runs a command out of this daemon's
+        /// configuration. A daemon built to observe and not to start things
+        /// withholds exactly this bit, and a bit that a deployment would
+        /// plausibly withhold on its own is a bit that earns itself.
+        const HARNESS_SPAWN  = 1 << 19;
+        /// The peer understands [`ClientMsg::ListWorktrees`],
+        /// [`ClientMsg::RemoveWorktree`] and [`DaemonMsg::WorktreeList`].
+        ///
+        /// Bit 20, and its own bit for the reason `HARNESS_SPAWN` has one:
+        /// listing is inert and **removing deletes a directory**. A daemon that
+        /// should hand out no removals withholds exactly this, and the asymmetry
+        /// is deliberate — there is no separate bit for listing, because a
+        /// client that may not remove is still entitled to be told what exists.
+        const WORKTREE_ADMIN = 1 << 20;
+        /// The peer understands [`RunAction::Restart`].
+        ///
+        /// Bit 21, and the first bit that gates a **field's value** rather than
+        /// a message: a `RunAction` rides [`ClientMsg::RunControl`], which is
+        /// ungated and must stay so — interrupting a run has to work against a
+        /// peer that offers nothing. So the bit is required exactly when the
+        /// action is a restart, which is how [`Self::PASSTHROUGH`] has always
+        /// worked for `Attach { passthrough: true }`.
+        ///
+        /// Its own bit, and specifically **not** [`Self::HARNESS_SPAWN`]'s,
+        /// because the two questions are different: `HARNESS_SPAWN` asks
+        /// whether this daemon starts configured commands, and this one asks
+        /// whether the peer can decode the tag at all. A daemon built before
+        /// the tag existed advertises `HARNESS_SPAWN` and would mis-decode a
+        /// restart, which is the one failure the negotiation exists to prevent.
+        /// A daemon that starts nothing withholds both, and `artmd` refuses a
+        /// restart that arrives without `HARNESS_SPAWN` even when this bit was
+        /// negotiated — re-running a `[[harness]]` argv is `HARNESS_SPAWN`'s
+        /// licence whatever message asked for it.
+        const RUN_RESTART    = 1 << 21;
+        /// The peer understands the window half of [`LayoutOp`]:
+        /// [`LayoutOp::NewWindow`], [`LayoutOp::SelectWindow`],
+        /// [`LayoutOp::CycleWindow`] and [`LayoutOp::CloseWindow`].
+        ///
+        /// Bit 22, because [`Self::RUN_RESTART`] took 21. A bit at all
+        /// because the thing it gates is a *variant tag*,
+        /// and the rule in ADR-0004 does not care which enum the tag belongs
+        /// to: a daemon built before these four existed decodes
+        /// `SetLayout { op: CycleWindow { delta: 1 } }` as an error — postcard
+        /// cannot skip a tag it does not know — and the client would learn that
+        /// its tab key "broke the connection" rather than that this daemon has
+        /// no tabs. With the bit, the client knows before it sends, and says
+        /// so on the status row.
+        ///
+        /// Like [`Self::RUN_RESTART`] and [`Self::PASSTHROUGH`] it gates a
+        /// field's *value* rather than a message: `SetLayout` itself stays
+        /// ungated, because the eight pane ops that were already served must
+        /// keep working against a peer that offers nothing. The difference
+        /// between the three is only what the field is — a flag, an action, an
+        /// op — and the rule is the same one.
+        const TABS           = 1 << 22;
+        /// The peer understands [`ClientMsg::ListWorktreeChanges`] and
+        /// [`DaemonMsg::WorktreeChanges`]: whether an agent has actually done
+        /// anything in the worktree it is working in.
+        ///
+        /// Bit 23, and its own bit rather than a ride on
+        /// [`Self::WORKTREE_ADMIN`] for two reasons. The first is mechanical:
+        /// minor 7 shipped `WorktreeList` under that bit, so a peer
+        /// advertising it has already promised to decode a shape that does not
+        /// include this, and the only place a new fact can go is a new
+        /// message. The second is a cost. Answering this makes the daemon run
+        /// `git status` on a timer, and a deployment that would rather not pay
+        /// for that withholds exactly this bit — the listing keeps working and
+        /// says nothing about changes, which is precisely what an unknown
+        /// looks like everywhere else in this mechanism.
+        ///
+        /// **It is 23 and not 22, and 22 is not a hole it was keeping clear.**
+        /// This bit and [`Self::RUN_RESTART`] were both written as 21, against
+        /// the same "allocate the next free bit, lowest first"; `RUN_RESTART`
+        /// merged first and kept it. 22 then went to [`Self::TABS`], which was
+        /// in flight while this was being renumbered, so 23 was allocated
+        /// *before* 22 was taken and the two arrived in the opposite order.
+        /// Nothing about that is visible in the final file, which is the whole
+        /// problem: a bit value is permanent at 1.0 and a collision compiles
+        /// silently — one peer's `WORKTREE_CHANGES` is another's `TABS`. The
+        /// rule that comes out of it is **a bit is assigned centrally and never
+        /// derived from what looks free in the tree you happen to have**, and
+        /// `feature_bits_keep_their_values` is what makes a violation a build
+        /// failure rather than a field report.
+        const WORKTREE_CHANGES = 1 << 23;
+        /// The peer understands [`ClientMsg::CheckedAgentReport`]: a state
+        /// report carrying a per-source sequence number, an identity the
+        /// daemon is allowed to contradict, and a release.
+        ///
+        /// **Bit 24, and it was handed out rather than found.** Every bit from
+        /// 21 to 23 was written as 21 by a branch that read the tree and took
+        /// the next free value, and all three were right locally; this one was
+        /// allocated centrally, in merge order, before the branch that uses it
+        /// was started. That is the only procedure that works, and the note is
+        /// here rather than in a commit message because the commit message is
+        /// not what the next allocator reads.
+        ///
+        /// A bit rather than a ride on [`Self::AGENT_STATE`], although both
+        /// gate a report of the same fact. `AGENT_STATE` is minor 5's and
+        /// means "I can decode `ReportAgentState`"; a daemon advertising it
+        /// promised nothing about checking a sequence number, and a reporter
+        /// that cannot tell the two apart would believe its replays were being
+        /// dropped by a daemon that is in fact applying every one of them.
+        /// What this bit buys the reporter is not a message it may send: it is
+        /// the knowledge that the message is being *checked*.
+        const REPORT_RULES   = 1 << 24;
+        /// The peer understands [`DaemonMsg::DetachedBecause`]: a detach that
+        /// names what ended the attachment.
+        ///
+        /// **Bit 25, handed out centrally like [`Self::REPORT_RULES`] before
+        /// the branch that uses it was started.**
+        ///
+        /// What it gates is a *second* message for something the protocol
+        /// already says, which is unusual here and is the whole reason it needs
+        /// a bit. [`DaemonMsg::Detached`] is as old as attaching and carries
+        /// nothing; a peer that negotiated nothing at all must keep getting it,
+        /// because the daemon has to be able to end an attachment against a
+        /// client that offers no capabilities. So the reason cannot ride
+        /// `Detached` — not as a field, which would renumber nothing but
+        /// re-shape the bytes of a message minor 1 already ships, and not as a
+        /// replacement, which would leave an older client unable to decode the
+        /// end of its own attachment. The daemon therefore sends exactly one of
+        /// the two per client, chosen by this bit, and the *fallback is the
+        /// informative-free one*: a peer without the bit still learns that it
+        /// is detached and still exits cleanly, it simply does not learn why.
+        const DETACH_REASON  = 1 << 25;
     }
 }
 
@@ -100,6 +338,15 @@ impl Features {
             .union(Self::EVENTS)
             .union(Self::SCROLLBACK)
             .union(Self::PROVIDER_CHECK)
+            .union(Self::SESSION_PATHS)
+            .union(Self::AGENT_STATE)
+            .union(Self::HARNESS_SPAWN)
+            .union(Self::WORKTREE_ADMIN)
+            .union(Self::RUN_RESTART)
+            .union(Self::TABS)
+            .union(Self::WORKTREE_CHANGES)
+            .union(Self::REPORT_RULES)
+            .union(Self::DETACH_REASON)
     }
 
     /// What this build of the daemon supports.
@@ -114,6 +361,15 @@ impl Features {
             .union(Self::SCROLLBACK)
             .union(Self::JSON_CODEC)
             .union(Self::PROVIDER_CHECK)
+            .union(Self::SESSION_PATHS)
+            .union(Self::AGENT_STATE)
+            .union(Self::HARNESS_SPAWN)
+            .union(Self::WORKTREE_ADMIN)
+            .union(Self::RUN_RESTART)
+            .union(Self::TABS)
+            .union(Self::WORKTREE_CHANGES)
+            .union(Self::REPORT_RULES)
+            .union(Self::DETACH_REASON)
     }
 }
 
@@ -138,32 +394,145 @@ impl ClientCaps {
 }
 
 /// How far to scroll a pane's view.
+///
+/// Every variant is relative to **this client's** position in that pane, which
+/// the daemon keeps per client: two clients attached to one session scroll
+/// independently and neither moves the pane. The answer is a
+/// [`DaemonMsg::Snapshot`] whose region says where the view actually landed,
+/// because every target is clamped to the history the pane still retains.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ScrollTarget {
-    /// Negative is into scrollback.
+    /// Negative is into scrollback. `Lines(0)` is a re-read of the window
+    /// where the view already is, which is how a client refreshes a scrolled
+    /// view after the pane printed something underneath it.
     Lines(i32),
+    /// Pages of this pane's own height. Negative is into scrollback.
     Pages(i32),
     /// Back to the live viewport.
     Bottom,
     /// The oldest retained line.
     Top,
-    /// An absolute row, negative indexing scrollback.
+    /// An absolute row, negative indexing scrollback. The row named becomes
+    /// the **top** row of the view.
     Row(i64),
 }
 
-/// A layout change.
+/// A layout change, to the window [`ClientMsg::SetLayout`] names.
+///
+/// ## Why the tabs live here and not in a message family of their own
+///
+/// A window *is* the unit this enum has always been addressed to:
+/// `SetLayout { window, op }` names a window and then says what to do inside
+/// it, and every one of the first eight ops is an operation on that window's
+/// layout tree. Creating a window, selecting one and closing one are
+/// operations on the same object at the same granularity — they are what the
+/// `window` field is *for* — so a parallel `WindowOp`/`SetWindow` family would
+/// have been a second message with the same addressing, the same access check
+/// (the window must be in the session this client is attached to), the same
+/// rebuild-and-resize tail in the daemon, and one more place for the two to
+/// disagree about what "the window does not exist" means. The last four
+/// variants below cost four tags; a second family would have cost a message
+/// pair, a second feature bit and a second code path.
+///
+/// Three of them take their target from `SetLayout`'s own `window` field
+/// rather than carrying one: `SelectWindow` and `CloseWindow` act on the
+/// window named there, and `NewWindow` only needs it to prove the asker knows
+/// a window of this session. A `window` inside the op as well would be a
+/// second answer to a question the message has already answered, and the
+/// daemon would have to decide which one wins.
+///
+/// **Appending here is as much a wire change as appending to `ClientMsg`** —
+/// a tag is a tag — so the four are gated on [`Features::TABS`]. See
+/// [`ClientMsg::required_feature`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LayoutOp {
-    Split { pane: PaneId, dir: artm_core::Dir },
-    Close { pane: PaneId },
-    Focus { pane: PaneId },
-    FocusDir { dir: artm_core::Dir },
-    Resize { pane: PaneId, dir: artm_core::Dir, delta: i16 },
-    Swap { a: PaneId, b: PaneId },
-    Zoom { pane: PaneId, on: bool },
+    Split {
+        pane: PaneId,
+        dir: artm_core::Dir,
+    },
+    Close {
+        pane: PaneId,
+    },
+    Focus {
+        pane: PaneId,
+    },
+    FocusDir {
+        dir: artm_core::Dir,
+    },
+    Resize {
+        pane: PaneId,
+        dir: artm_core::Dir,
+        delta: i16,
+    },
+    Swap {
+        a: PaneId,
+        b: PaneId,
+    },
+    Zoom {
+        pane: PaneId,
+        on: bool,
+    },
     Equalize,
+    /// Add a window to this session, with one pane and a shell in it, and make
+    /// it the active one.
+    ///
+    /// The new window becomes active because a tab you cannot see is
+    /// indistinguishable from a tab that was not created; `SelectWindow` is
+    /// there for the other intent.
+    NewWindow,
+    /// Make the window `SetLayout` names the session's active one.
+    SelectWindow,
+    /// Move the active window along the session's tab order, wrapping.
+    ///
+    /// `delta` is signed and counted in tabs: `1` is the next one, `-1` the
+    /// previous, `3` is `3 <Tab>`. The daemon does the arithmetic because the
+    /// daemon owns the order — "next" is a position in a list the client only
+    /// infers from the window ids in its snapshot, and a client that computed
+    /// the target itself would send a stale id the moment another client added
+    /// a tab.
+    CycleWindow {
+        delta: i16,
+    },
+    /// Close the window `SetLayout` names, and every pane in it.
+    ///
+    /// Refused for a session's **last** window, which is the same rule, and the
+    /// same refusal, as closing the last pane of the last window: a session
+    /// with nothing in it is not a state artm has a screen for, and a layout op
+    /// never destroys a session. `KillSession` does that, and says so.
+    CloseWindow,
+}
+
+impl LayoutOp {
+    /// The feature bit this op requires, if any.
+    ///
+    /// Exhaustive and wildcard-free for the reason
+    /// [`ClientMsg::required_feature`] is: a `_ => None` arm would class the
+    /// next appended op as ungated, and the failure would be a decode error at
+    /// an old daemon rather than anything a reader could act on.
+    #[must_use]
+    pub const fn required_feature(&self) -> Option<Features> {
+        match self {
+            Self::NewWindow | Self::SelectWindow | Self::CycleWindow { .. } | Self::CloseWindow => {
+                Some(Features::TABS)
+            }
+            Self::Split { .. }
+            | Self::Close { .. }
+            | Self::Focus { .. }
+            | Self::FocusDir { .. }
+            | Self::Resize { .. }
+            | Self::Swap { .. }
+            | Self::Zoom { .. }
+            | Self::Equalize => None,
+        }
+    }
+
+    /// Whether this op is about windows rather than about the panes in one.
+    #[must_use]
+    pub const fn is_window_op(&self) -> bool {
+        self.required_feature().is_some()
+    }
 }
 
 /// What to do to a run.
@@ -185,6 +554,27 @@ pub enum RunAction {
     /// Rename a run in the roster. The only one of the three that is not an
     /// interrupt.
     SetLabel { label: String },
+    /// End this run and start the same harness again in the same pane, with
+    /// the same label and the same worktree.
+    ///
+    /// **Appended**, and gated on [`Features::RUN_RESTART`] — the first action
+    /// whose *value* carries a feature bit, because [`ClientMsg::RunControl`]
+    /// itself is ungated and must stay so. An older daemon cannot skip tag 3
+    /// any more than it could skip an unknown message, so the bit is what keeps
+    /// it from ever seeing one.
+    ///
+    /// Three things are deliberately *not* new: the pane, the worktree and the
+    /// command. The pane is reused because a restart is meant to replace what
+    /// you are looking at rather than add to it; the worktree is reused because
+    /// the work is in it and artm removes a worktree only when asked
+    /// ([`ClientMsg::RemoveWorktree`]); and the command comes from the
+    /// `[[harness]]` entry the run was started from, so a client still cannot
+    /// hand a daemon an argv. An agent artm did not start has no such entry,
+    /// and a restart of one is refused rather than guessed at.
+    ///
+    /// The new run gets a **new** [`artm_core::RunId`]: this is a second run,
+    /// not the first one resumed, and a run id is never reused.
+    Restart,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -253,9 +643,12 @@ pub struct ProviderStatus {
     /// resolve, and then [`Self::credential_error`] says why.
     pub credential: Option<String>,
     pub credential_error: Option<String>,
-    /// Whether this daemon would start a run at all. False under
-    /// `artmd --no-runs`, where everything above is still worth reporting.
-    pub runs_enabled: bool,
+    /// Whether this daemon can reach a provider at all. False under
+    /// `artmd --no-provider`, where everything above is still worth reporting.
+    ///
+    /// It says nothing about whether an agent can run: an agent is a process
+    /// with its own credential, and this daemon only ever spawns it.
+    pub provider_reachable: bool,
     /// The result of reaching the endpoint, when one was asked for.
     pub probe: Option<ProbeReport>,
 }
@@ -381,10 +774,24 @@ pub enum ClientMsg {
         window: WindowId,
         op: LayoutOp,
     },
+    /// Move this client's view of a pane, and be sent what it now shows.
+    ///
+    /// Answered with [`DaemonMsg::Snapshot`]. The position is per client and
+    /// per pane and lives on the daemon, so the pane itself never moves and a
+    /// second client attached to the same session is unaffected.
     Scroll {
         pane: PaneId,
         to: ScrollTarget,
     },
+    /// Ask for one region of a pane outright, without moving this client's
+    /// view.
+    ///
+    /// A region whose `top` is zero or more is the live viewport and is what a
+    /// resync asks for. A region whose `top` is negative is a window of
+    /// scrollback, bounded by
+    /// [`artm_grid::MAX_WINDOW_ROWS`] and by what
+    /// the pane retains; the reply's own region says what that turned out to
+    /// be.
     RequestSnapshot {
         pane: PaneId,
         region: Region,
@@ -433,6 +840,227 @@ pub enum ClientMsg {
         state: Option<artm_core::TaskState>,
         timeout_ms: Option<u64>,
     },
+    /// Where each session's work is: the directory it was created in.
+    ///
+    /// Its own message rather than a field on [`SessionSummary`], and
+    /// appended rather than inserted, per [`TURN_PROTOCOL_RESERVED`]'s rule.
+    /// The client asks for this to label a session by its folder — the one
+    /// name a person recognises a project by — which `SessionSummary::name`
+    /// cannot carry, because a session may be named anything.
+    ///
+    /// Answered with [`DaemonMsg::SessionPaths`]. Sent fire-and-forget by an
+    /// attached client, which is why the answer is a whole list rather than
+    /// one session's path: a reply the client did not block for has to make
+    /// sense whenever it arrives, and a list is idempotent where a single
+    /// answer keyed on a request would not be.
+    ListSessionPaths,
+
+    /// What a harness says about the agent it is running.
+    ///
+    /// Sent by a short-lived client **inside the pane the agent occupies** —
+    /// `artm agent waiting`, or the harness itself — not by the attached
+    /// multiplexer. The daemon turns it into the same
+    /// [`RunEvent::StateChanged`](crate::RunEvent::StateChanged) a run of its
+    /// own would produce, so one event stream describes every agent whatever
+    /// harness it belongs to.
+    ///
+    /// `token` is [`crate::handshake::AGENT_ENV`]'s value, which the daemon
+    /// minted and exported into the pane. A bare [`PaneId`] would still not
+    /// do, though the reason narrowed: pane ids used to come from a slot map
+    /// per session, so the first pane of every session had the same one, and
+    /// they now come from one allocator and name one pane each. What is left
+    /// is that this message arrives from a client attached to nothing, so
+    /// nothing scopes the lookup — the token names the **session** as well,
+    /// which is what the daemon checks the pane against, and the client never
+    /// does arithmetic on it.
+    ReportAgentState {
+        token: String,
+        report: AgentReport,
+    },
+    /// Every agent this daemon knows of, in every session.
+    ///
+    /// Answered with [`DaemonMsg::AgentList`], and asked for the same reason
+    /// [`Self::ListSessionPaths`] is: a `RunEvent` names a run and a pane but
+    /// not the session they are in, so a client drawing a tree of projects and
+    /// their agents cannot attribute a run from the event stream alone.
+    ListAgents,
+    /// Start a configured harness in a new pane of this session.
+    ///
+    /// The harness is named, not described: the command comes from this
+    /// daemon's own configuration (`[[harness]]`), because a client that could
+    /// hand over an argv would be a remote execution service rather than a
+    /// multiplexer. See ADR-0036.
+    ///
+    /// The new pane is **not** focused. "Into the background" is what this
+    /// message means, and the agent becomes visible through the event stream
+    /// the asking client is already subscribed to.
+    SpawnHarness {
+        session: SessionId,
+        /// A `[[harness]]` entry's `name`.
+        harness: String,
+        label: Option<String>,
+        /// Create a worktree on this branch for the agent to work in,
+        /// overriding the harness's own default.
+        branch: Option<String>,
+    },
+    /// Every worktree this daemon made or adopted.
+    ///
+    /// Answered with [`DaemonMsg::WorktreeList`]. A listing exists because
+    /// removal takes an id: a user cannot ask for what they cannot see, and a
+    /// path is not an identity — two branches of the same repository have
+    /// different paths that differ by one component.
+    ListWorktrees,
+    /// Remove one worktree, if every rail agrees.
+    ///
+    /// Explicit by design. artm removes a worktree **because somebody asked**,
+    /// never as a side effect of killing a session or of an agent exiting: a
+    /// kill is a routine keystroke, and an agent that exited is often exactly
+    /// the one whose work has not been looked at yet. The rails in
+    /// [artm-worktree](../../artm-worktree/SPEC.md) answer, and a refusal
+    /// carries **every** reason rather than the first.
+    RemoveWorktree {
+        worktree: WorktreeId,
+        /// Remove one artm did not create. The safety rails still apply; this
+        /// relaxes only the origin rule, and it exists because a user who
+        /// adopted a worktree into artm may also want it gone.
+        include_adopted: bool,
+    },
+    /// Which worktrees have something in them that an agent put there.
+    ///
+    /// Answered with [`DaemonMsg::WorktreeChanges`]. This is a **poll**: git
+    /// pushes nothing, so there is no event that could carry it, and the
+    /// client asks on its own slow timer while somebody is looking at a
+    /// sidebar. Asking more often does not make the answer fresher — the
+    /// daemon samples git on a debounce of its own and this message reads
+    /// whatever the last sample said.
+    ListWorktreeChanges,
+
+    /// What a harness says about its agent, with the three rules that let a
+    /// reporter artm did not write be believed.
+    ///
+    /// Everything [`Self::ReportAgentState`] carries, and four things it
+    /// cannot: who is speaking, where in that speaker's order this report
+    /// falls, what the speaker believes it is, and whether it is speaking at
+    /// all any more. A separate message and not four fields on
+    /// [`AgentReport`], because a postcard struct's fields are positional: a
+    /// peer that advertises [`Features::AGENT_STATE`] promised to decode the
+    /// four-field `AgentReport` of minor 5, and a fifth field would be read as
+    /// the next one along rather than skipped.
+    ///
+    /// **The defences are checked, not merely declared.** The daemon drops a
+    /// report whose `seq` does not exceed the highest it has accepted from
+    /// this `source`, refuses one whose `identity` contradicts the pane it
+    /// launched, and refuses a state from a reporter its `[[harness]]` entry
+    /// licensed to name only the run. ADR-0045 in this crate's `SPEC.md`
+    /// argues all four.
+    CheckedAgentReport {
+        /// [`crate::handshake::AGENT_ENV`]'s value, as
+        /// [`Self::ReportAgentState`] takes it, and addressing rather than
+        /// authority for the same reason.
+        token: String,
+        /// Which reporter is speaking.
+        ///
+        /// The sequence window is per-source and never global, because two
+        /// shims reporting on one agent must not be able to silence each other
+        /// by racing: whichever lost the race would be behind the other's
+        /// number for ever. An empty string is a legal source and means the
+        /// shared clock window — see [`Self::CheckedAgentReport::seq`].
+        source: String,
+        /// Where this report falls in `source`'s order.
+        ///
+        /// Strictly increasing within a source, and the daemon's only
+        /// requirement. Whether it is a counter the reporter keeps or a
+        /// reading of a clock is the reporter's business: `artm agent report`
+        /// sends milliseconds since the epoch, because it is a fresh process
+        /// every time and a clock is the one counter every process can read
+        /// the same way.
+        seq: u64,
+        /// What the reporter believes it is speaking for, for the daemon to
+        /// contradict. Both fields are `None` in a report that claims nothing,
+        /// which is the common case and contradicts nothing.
+        identity: ClaimedIdentity,
+        /// A state, or a release.
+        says: AgentClaim,
+    },
+}
+
+/// What a reporter claims to be, so that the daemon can disagree.
+///
+/// artm **launched** the agent, so the pid it forked and the `[[harness]]`
+/// entry it started are facts rather than readings, and a claim that
+/// contradicts one of them is refused with both named rather than merged. The
+/// reporter is not being audited for honesty — a same-user process could type
+/// into the pane instead — it is being caught being *wrong*: a shim with the
+/// right idea of itself and the wrong idea of which pane it is in is the
+/// failure this field exists to name.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ClaimedIdentity {
+    /// The `[[harness]]` entry the reporter believes it is speaking for.
+    pub harness: Option<String>,
+    /// The pid of the process the reporter believes it is speaking for — the
+    /// agent, never the reporter. `artm agent report` never fills this in
+    /// from `getpid`, because the process running it is a child of the agent
+    /// and not the agent.
+    pub pid: Option<u32>,
+}
+
+/// A report, or the end of one reporter's claim on a run.
+///
+/// Two variants and no third. A release is **not** a state: a reporter that
+/// has stopped speaking has not observed an agent that stopped working, and
+/// sending `TaskState::Unknown` to mean "ignore me" would make a reporter's
+/// departure indistinguishable from its judgement. Falling silent says neither
+/// — it is what a crashed shim and a finished one both look like.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AgentClaim {
+    /// The same four fields [`ClientMsg::ReportAgentState`] carries.
+    State(AgentReport),
+    /// This reporter is no longer speaking for this run.
+    Release,
+}
+
+/// What a harness reports about its agent.
+///
+/// Four fields, and the two that are not the state are the ones that keep this
+/// honest. `confidence` is the harness saying how it knows: a harness that was
+/// *told* by its model reports [`artm_core::Confidence::Certain`], and a shim
+/// that inferred the state from its CLI's output reports
+/// [`artm_core::Confidence::Medium`], so the rule that an uncertain state never
+/// renders like a certain one survives the trip. There is no `urgency` field:
+/// the daemon derives urgency from the state, and a field nothing reads is the
+/// defect that gets read later as if it meant something.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentReport {
+    pub state: artm_core::TaskState,
+    pub confidence: artm_core::Confidence,
+    /// What it is waiting on, for the line the user reads. Never parsed.
+    pub note: Option<String>,
+    /// A name for the agent, if the harness has one and the user set none.
+    pub label: Option<String>,
+}
+
+/// One agent, as the inventory describes it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentSummary {
+    pub session: SessionId,
+    pub pane: PaneId,
+    pub run: artm_core::RunId,
+    pub label: Option<String>,
+    /// The `[[harness]]` entry this agent was started from, and `None` for one
+    /// artm did not start — somebody ran it in a pane by hand, and artm learnt
+    /// of it when it reported.
+    ///
+    /// It is a name for a line that has room for it, never a permission: every
+    /// agent is a child process in a pane's pty, so every agent reads what you
+    /// type. There used to be an `AgentHost` here because an agent could also
+    /// be the daemon's own turn loop, rendering into a pane with no pty; that
+    /// kind of agent no longer exists
+    /// ([ADR-0038](../../artm-agent/SPEC.md#adr-0038--the-harness-is-a-process-and-its-interface-is-a-chat)).
+    pub harness: Option<String>,
+    pub state: artm_core::TaskState,
+    pub confidence: artm_core::Confidence,
+    pub exit_code: Option<i32>,
+    pub worktree: Option<WorktreeId>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -470,7 +1098,24 @@ pub enum DaemonMsg {
         panes: Vec<(PaneId, GridDelta)>,
         focus: PaneId,
     },
-    /// Authoritative state, sent on attach and after any delta loss.
+    /// Authoritative state, sent on attach, after any delta loss, and in
+    /// answer to a [`ClientMsg::Scroll`] or [`ClientMsg::RequestSnapshot`].
+    ///
+    /// **This is also the message that carries scrollback**, and it needed no
+    /// new variant to do it: `Snapshot::region` is an
+    /// [`artm_core::Region`], whose `top` has been able to name a row above the
+    /// viewport since the first commit. A region whose `top` is negative is a
+    /// window of history; a region whose `top` is zero or more is the live
+    /// viewport. The receiving client tells them apart by the sign, which is
+    /// why no [`Features`] bit was spent on it either — [`Features::SCROLLBACK`]
+    /// already gates both requests and this reply, and a daemon that withholds
+    /// the bit still answers nothing it used to answer differently.
+    ///
+    /// The region is always **what was served**, never what was asked for: the
+    /// daemon bounds a window by
+    /// [`artm_grid::MAX_WINDOW_ROWS`] and by what
+    /// the pane still retains, so a client learns how much history there was by
+    /// reading the region it got back.
     Snapshot {
         pane: PaneId,
         grid: Box<Snapshot>,
@@ -512,6 +1157,140 @@ pub enum DaemonMsg {
         code: ErrorCode,
         text: String,
     },
+
+    /// The answer to [`ClientMsg::ListSessionPaths`].
+    ///
+    /// Every session the daemon holds, not only the ones the asker is attached
+    /// to: the client draws them all in its spaces pane. A session whose
+    /// directory the daemon cannot name is simply absent from the list rather
+    /// than present with an empty path.
+    SessionPaths(Vec<SessionPath>),
+
+    /// The answer to [`ClientMsg::ListAgents`]: every agent, in every session.
+    AgentList(Vec<AgentSummary>),
+
+    /// The answer to [`ClientMsg::ListWorktrees`], and to
+    /// [`ClientMsg::RemoveWorktree`].
+    ///
+    /// One message for both because a removal's useful answer *is* a listing:
+    /// what is left, plus what happened to the one that was asked about. A
+    /// client that removed and then listed would be asking two questions to
+    /// learn one thing, and the second answer could already be stale.
+    WorktreeList {
+        worktrees: Vec<WorktreeSummary>,
+        /// Present only in answer to a removal. `refusals` empty means it was
+        /// removed; otherwise it carries **every** reason it was not, because
+        /// the rails compute all of them and reporting one would send the user
+        /// round the loop again.
+        removal: Option<RemovalResult>,
+    },
+
+    /// The answer to [`ClientMsg::ListWorktreeChanges`].
+    ///
+    /// **A worktree whose status has not been sampled is absent from this
+    /// list, and absence is the only way to say "unknown".** A sampled
+    /// worktree with nothing in it is present with zeros, which is a different
+    /// fact and renders differently: a client draws nothing for an unknown and
+    /// nothing for a clean one, but it must never *jump* to either, and only
+    /// the present-with-zeros case can be ruled out with confidence.
+    /// [`SessionPaths`](Self::SessionPaths) omits a session whose directory
+    /// the daemon cannot name for the same reason.
+    WorktreeChanges(Vec<WorktreeChanged>),
+
+    /// [`Detached`](Self::Detached), with what ended the attachment.
+    ///
+    /// Sent instead of `Detached` to a peer that negotiated
+    /// [`Features::DETACH_REASON`], and never alongside it: a client receives
+    /// exactly one end-of-attachment message, and which of the two it is
+    /// depends only on the bit. See [`PROTO_MINOR`] for why this is an
+    /// appended variant rather than a field.
+    ///
+    /// It carries a reason only for the detaches the *daemon* decided. A user
+    /// who pressed the detach key is told nothing new — they know — and that
+    /// path still answers with a plain `Detached`.
+    DetachedBecause {
+        reason: DetachReason,
+    },
+}
+
+/// Why the daemon ended an attachment.
+///
+/// Both variants are the daemon's decision rather than the client's, which is
+/// the line this type draws: a client that asked to detach needs no
+/// explanation, and a client whose session disappeared underneath it needs one
+/// badly. Without this, a terminal that empties and exits is indistinguishable
+/// from a crash — which was the second half of the freeze this type was added
+/// to cure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DetachReason {
+    /// The session's last pane exited, so the session ended with it.
+    ///
+    /// The pane and its status are the ones from the final
+    /// [`DaemonMsg::PaneExit`], repeated here on purpose: the two messages
+    /// arrive in one batch and a client that has already torn its screen down
+    /// should not have to correlate them to print one sentence.
+    LastPaneExited { pane: PaneId, code: Option<i32>, signal: Option<i32> },
+    /// The session was killed — [`ClientMsg::KillSession`], from this client or
+    /// another one.
+    SessionKilled,
+}
+
+/// What one worktree has in it, as of the daemon's last sample.
+///
+/// Two numbers rather than a bool, because the sidebar draws a magnitude and
+/// because the two halves answer differently-shaped questions: `uncommitted` is
+/// work in progress and `commits` is work an agent finished. A caller that only
+/// wants "anything?" takes `uncommitted > 0 || commits > 0`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorktreeChanged {
+    pub worktree: WorktreeId,
+    /// Modified, staged, untracked and conflicted paths together. A path that
+    /// is both staged and modified again counts twice; see
+    /// [`artm_worktree::Changes`](../../artm-worktree/SPEC.md).
+    pub uncommitted: u32,
+    /// Commits this worktree has and the ref it was branched from does not.
+    pub commits: u32,
+}
+
+/// One worktree, as a listing describes it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorktreeSummary {
+    pub id: WorktreeId,
+    /// Where it is on disk.
+    pub path: String,
+    /// The repository it was made from, which is the session's own directory.
+    pub repo: String,
+    /// `None` for a detached HEAD.
+    pub branch: Option<String>,
+    /// Whether artm created it. An adopted one is never removed without
+    /// `include_adopted`, and the primary worktree is never removed at all.
+    pub created_by_artm: bool,
+    /// Sessions whose panes are working in it. A worktree in use is not a
+    /// removal candidate, and this is the number that says so.
+    pub in_use_by: u32,
+}
+
+/// What one removal did, or why it did nothing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemovalResult {
+    pub worktree: WorktreeId,
+    /// Empty when the worktree was removed.
+    pub refusals: Vec<String>,
+}
+
+/// One session's working directory.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionPath {
+    pub session: SessionId,
+    /// Absolute, as the daemon resolved it when the session was created.
+    ///
+    /// A `String` rather than a `PathBuf` because this is a wire type: a path
+    /// is bytes on Unix and a lossless `PathBuf` on the wire would be a
+    /// portability decision this protocol has no reason to take. The daemon
+    /// resolved it from its own filesystem, so the client renders it and never
+    /// opens it.
+    pub cwd: String,
 }
 
 impl ClientMsg {
@@ -530,7 +1309,28 @@ impl ClientMsg {
         match self {
             Self::Subscribe(_) | Self::Unsubscribe => Some(Features::EVENTS),
             Self::CheckProvider { .. } => Some(Features::PROVIDER_CHECK),
+            Self::ListSessionPaths => Some(Features::SESSION_PATHS),
+            Self::ReportAgentState { .. } | Self::ListAgents => Some(Features::AGENT_STATE),
+            Self::SpawnHarness { .. } => Some(Features::HARNESS_SPAWN),
+            Self::ListWorktrees | Self::RemoveWorktree { .. } => Some(Features::WORKTREE_ADMIN),
+            Self::ListWorktreeChanges => Some(Features::WORKTREE_CHANGES),
+            Self::CheckedAgentReport { .. } => Some(Features::REPORT_RULES),
             Self::Scroll { .. } | Self::RequestSnapshot { .. } => Some(Features::SCROLLBACK),
+            // A run control is ungated — interrupting a run must work against
+            // a peer that offers nothing — but one of its actions is newer than
+            // the message, and an old peer mis-decodes an unknown tag in a
+            // field exactly as it would an unknown message. So the bit follows
+            // the *value*, the way `Attach`'s does below.
+            Self::RunControl { action, .. } => match action {
+                RunAction::Restart => Some(Features::RUN_RESTART),
+                RunAction::Interrupt | RunAction::Kill | RunAction::SetLabel { .. } => None,
+            },
+            // The third of the same shape, and the one where the field is an
+            // enum of *operations*: the window ops are newer than the message
+            // that carries them, so the bit is required only when the `op` is
+            // one of them. The pane ops this message has always carried must
+            // keep working against a peer that offers nothing.
+            Self::SetLayout { op, .. } => op.required_feature(),
             // Passthrough is a field rather than its own message, so the bit is
             // required only when the field is set. Attaching without it must
             // work against a peer that offers nothing.
@@ -550,9 +1350,7 @@ impl ClientMsg {
             | Self::KillServer
             | Self::Input { .. }
             | Self::Resize { .. }
-            | Self::SetLayout { .. }
             | Self::SpawnRun { .. }
-            | Self::RunControl { .. }
             | Self::Wait { .. } => None,
         }
     }
@@ -572,6 +1370,11 @@ impl DaemonMsg {
             Self::ProviderStatus(_) => Some(Features::PROVIDER_CHECK),
             Self::Passthrough { .. } => Some(Features::PASSTHROUGH),
             Self::Snapshot { .. } => Some(Features::SCROLLBACK),
+            Self::SessionPaths(_) => Some(Features::SESSION_PATHS),
+            Self::AgentList(_) => Some(Features::AGENT_STATE),
+            Self::WorktreeList { .. } => Some(Features::WORKTREE_ADMIN),
+            Self::WorktreeChanges(_) => Some(Features::WORKTREE_CHANGES),
+            Self::DetachedBecause { .. } => Some(Features::DETACH_REASON),
             Self::HelloOk { .. }
             | Self::HelloErr { .. }
             | Self::Pong { .. }
@@ -585,6 +1388,52 @@ impl DaemonMsg {
             | Self::WaitResult { .. }
             | Self::Error { .. } => None,
         }
+    }
+
+    /// Roughly what this message will cost on the wire.
+    ///
+    /// An estimate on purpose. A byte budget is spent *before* a message is
+    /// encoded — the daemon decides whether a client's outbound lane will hold
+    /// it one layer above the codec — and encoding first to find out would be
+    /// paying for every encode twice over for the one in a thousand that does
+    /// not fit. The same reasoning `GridDelta::weight` gives, applied to the
+    /// enclosing message, and the numbers come from the same place: the
+    /// variable-length parts counted, the fixed parts rounded up to a word or
+    /// two.
+    ///
+    /// It is therefore not a wire fact and nothing on the wire may be derived
+    /// from it. A reader bounds a frame by its header's `len` and by
+    /// [`crate::MAX_PAYLOAD`], which are exact.
+    #[must_use]
+    pub fn approx_len(&self) -> usize {
+        /// Enough for a variant tag, a pane id and a length prefix.
+        const FIXED: usize = 32;
+        FIXED
+            + match self {
+                Self::FrameDelta { panes, .. } => {
+                    panes.iter().map(|(_, d)| 16 + d.weight()).sum::<usize>()
+                }
+                Self::Snapshot { grid, .. } => grid.weight(),
+                Self::Passthrough { bytes, .. } => bytes.len(),
+                Self::Events(events) => events.len() * 64,
+                Self::SessionList(s) => s.len() * 128,
+                Self::SessionPaths(p) => p.len() * 128,
+                Self::AgentList(a) => a.len() * 128,
+                Self::WorktreeList { worktrees, .. } => worktrees.len() * 192,
+                Self::WorktreeChanges(c) => c.len() * 64,
+                Self::Attached { session, .. } => 128 + session.panes.len() * 128,
+                Self::Error { text, .. } => text.len(),
+                Self::PaneTitle { title, .. } => title.len(),
+                Self::HelloOk { daemon_version, .. } => daemon_version.len(),
+                Self::ProviderStatus(_)
+                | Self::HelloErr { .. }
+                | Self::Pong { .. }
+                | Self::Detached
+                | Self::DetachedBecause { .. }
+                | Self::PaneBell { .. }
+                | Self::PaneExit { .. }
+                | Self::WaitResult { .. } => 0,
+            }
     }
 }
 
@@ -637,6 +1486,25 @@ mod tests {
         );
     }
 
+    /// A layout message carries its bit according to the op in it, so a client
+    /// talking to a daemon with no tabs is refused locally for the four window
+    /// ops and served for the eight it has always had. Without this, a split
+    /// would start needing a bit nobody advertises.
+    #[test]
+    fn only_the_window_half_of_a_layout_message_needs_the_tabs_bit() {
+        let window = WindowId::from_parts(1, 1);
+        let tabbed = ClientMsg::SetLayout { window, op: LayoutOp::CycleWindow { delta: 1 } };
+        assert_eq!(tabbed.required_feature(), Some(Features::TABS));
+        assert_eq!(
+            ClientMsg::SetLayout { window, op: LayoutOp::NewWindow }.required_feature(),
+            Some(Features::TABS)
+        );
+        let paned = ClientMsg::SetLayout { window, op: LayoutOp::Equalize };
+        assert_eq!(paned.required_feature(), None, "the ops that predate the bit must stay free");
+        assert!(LayoutOp::CloseWindow.is_window_op());
+        assert!(!LayoutOp::Close { pane: PaneId::from_parts(1, 1) }.is_window_op());
+    }
+
     #[test]
     fn attach_without_passthrough_needs_no_feature() {
         let m = ClientMsg::Attach {
@@ -645,6 +1513,33 @@ mod tests {
             passthrough: false,
         };
         assert_eq!(m.required_feature(), None);
+    }
+
+    /// The claim that scrollback needed no new message, held to the wire.
+    ///
+    /// `Snapshot`'s region has carried a signed `top` since the first commit,
+    /// so a window of history is an existing message with an existing shape and
+    /// an existing feature bit. If this regresses — a codec that clamps, a
+    /// region that goes unsigned — the next person reaches for a new variant,
+    /// and under postcard every variant after it renumbers.
+    #[test]
+    fn a_snapshot_of_scrollback_is_an_ordinary_snapshot_on_the_wire() {
+        let size = Size::new(8, 4);
+        let mut grid = artm_grid::Grid::new(size, artm_grid::Limits::default());
+        for i in 0..20 {
+            grid.feed(format!("l{i}\r\n").as_bytes());
+        }
+        let region = Region { top: -4, bot: 0, left: 0, right: 8 };
+        let msg = DaemonMsg::Snapshot {
+            pane: PaneId::from_parts(1, 1),
+            grid: Box::new(grid.snapshot_window(region, 4)),
+        };
+        assert_eq!(msg.required_feature(), Some(Features::SCROLLBACK), "the bit already exists");
+        let bytes = postcard::to_allocvec(&msg).unwrap();
+        let back: DaemonMsg = postcard::from_bytes(&bytes).unwrap();
+        let DaemonMsg::Snapshot { grid: back, .. } = back else { panic!("not a snapshot") };
+        assert_eq!(back.region, region, "a negative region must survive the round trip");
+        assert_eq!(back.rows.len(), 4);
     }
 
     #[test]

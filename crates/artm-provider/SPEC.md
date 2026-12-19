@@ -1,7 +1,7 @@
 # artm-provider — specification
 
 **Status: to-be.** The crate that makes artm a harness rather than a watcher: it
-calls a model, receives a structured decision, and reports what the turn cost.
+calls a model, receives a structured decision, and reports the tokens the turn used.
 For what exists today, see [README.md](README.md).
 
 ## Why this crate exists
@@ -184,30 +184,21 @@ agents. A derived one is still a line.
 
 ---
 
-# 5. Cost is reported, never estimated
+# 5. Usage is reported, never estimated
 
 > **Normative.** Every figure in a `Ledger` came out of a response's `usage`
 > object. artm does not tokenize, does not keep a local tokenizer to disagree
-> with the server's, and does not estimate a bill.
+> with the server's, and does not turn tokens into money: a vendor reports
+> usage, not a price.
 
-Three decisions behind that:
-
-**Integer nanodollars.** Every published rate is a whole number of them —
-`$4.00 / MTok` is 4000, `$0.10 / MTok` is 100, a cache read at `$0.20 / MTok` is
-200 — so a thousand turns add up exactly. A sum of `f64` dollars produces a
-total that does not quite match the invoice, which is worse than no ledger.
-
-**Summed per turn, not multiplied at the end.** A run may change model
-mid-flight, and a server-side refusal fallback changes it without being asked.
-The response's own `model` field prices the turn, not the request's.
+**Summed per turn.** A run may change model mid-flight, and a server-side
+refusal fallback changes it without being asked. The response's own `model`
+field is what a turn is recorded against, not the request's.
 
 **`input_tokens` is the uncached remainder only.** The prompt's real size is
 `input_tokens + cache_creation_input_tokens + cache_read_input_tokens`. A run
 that has been going for hours and reports 4K input tokens is not cheap; it is
-cached. That sum is also what selects a long-context pricing tier — Haiku 5.5
-costs five times as much above a 100K prompt, and it reprices the **whole**
-request rather than the overflow, which for a harness whose context grows every
-turn is not a footnote.
+cached.
 
 ---
 
@@ -229,6 +220,151 @@ service?**
 > reason. Never a panic. `todo!`, `unimplemented!` and `dbg!` are `deny` in this
 > workspace, and an unfinished path returns `Error::Unsupported` naming what is
 > missing.
+
+## The transcript
+
+**Status: implemented and in use; the format and its rails live here, the file
+does not.** `artm-run` puts it in a run directory and `artm-run`'s `Run`
+appends to it on every push, so a real agent's conversation goes through this
+reader and writer. Nothing restores from one yet — that is `artmd`'s eager
+spawn — which is why the rails this module has for a torn tail, a torn middle
+and an unknown version are tested here rather than proven in anger.
+
+[ADR-0040](../../SPEC.md#adr-0040--a-run-is-recoverable-and-the-transcript-is-what-makes-it-so)
+requires a conversation to survive the process holding it. This crate owns the
+**format**, because it owns the reason the format has to be what it is. It does
+**not** own the file: no paths, no `fs`, no clock. A reader and a writer over
+`io::Write` and `io::BufRead`, the way `artm-shell` keeps its decision logic
+synchronous over byte slices and leaves the driver thin — tested with no
+filesystem at all, for the same reason.
+
+**One JSON object per line, appended.** The in-memory `Conversation` is
+append-only by construction: no `remove`, no `truncate`, no `messages_mut`. A
+file that is appended to one record at a time is **the same invariant in a
+second medium**, so the persistence layer cannot violate the in-memory one even
+by accident. A format that rewrote the file each turn could; that is the whole
+argument, and it is an argument about invariants rather than about I/O cost.
+
+**Blocks stay opaque, and this is where that pays off twice.** A `Message`'s
+content is `Vec<serde_json::Value>` because *"a thinking block carries a
+signature bound to this conversation, and a round trip through a typed enum that
+dropped an unknown field would invalidate it."* That decision was taken so a
+turn could be **replayed to the API** unchanged. It makes a turn **writable to
+disk** unchanged for free. A transcript is therefore byte-faithful without this
+section asking for anything the crate was not already doing — and the rule it
+inherits is strict: a record is written as it arrived and read as it was
+written, and nothing in this crate may normalise, reorder or re-serialise a
+block on the way through.
+
+**The first line is a header, and it is not a message.** It carries the format
+version, the model, and the `SystemPrompt`'s two parts. The system prompt is not
+a message and must not be stored as one: `Conversation::new` puts the human's
+task first and *"the first message must be a user message"*, so a system prompt
+written into the message stream would deserialise into a conversation the API
+rejects.
+
+**Rails on the read path**, in the order they matter — a transcript is read
+after a crash, so every one of these is a case that will happen:
+
+1. **A trailing partial line is dropped, not an error.** The last append may
+   have been interrupted mid-write. One lost turn is recoverable; refusing to
+   load the run is not.
+2. **A partial line anywhere else is an error.** A truncated record in the
+   middle means the file was damaged rather than interrupted, and continuing
+   would silently skip a turn — which for a signed block is worse than stopping.
+3. **The restored conversation is validated before use.** `validate()` already
+   exists and already checks the two properties the API cares about: it ends on
+   a user message, and no two adjacent messages share a role. A transcript that
+   fails it is a transcript that cannot be sent, and the caller is told that
+   rather than discovering it as a 400 mid-turn.
+4. **A header version this build does not know is a refusal**, naming what it
+   found and what it understands — the same stance `schema_version` takes in
+   [artm-config](../artm-config/SPEC.md), and for the same reason: a
+   conversation half-understood is worse than one honestly unreadable.
+5. **A restored conversation is reconstructed through an explicit constructor**,
+   not a derived `Deserialize` on `Conversation`. A blanket `Deserialize` would
+   be a back door around append-only — it can build any shape, including a
+   truncated one — and the type's whole design is that no such path exists. The
+   constructor says what it is doing in its name and validates on the way in.
+
+**What the transcript records that the messages do not.** A recovered agent has
+its conversation and a **new shell**: the pty, the shell's accumulated state and
+the cwd a command had reached are gone by the ephemeral root's design, if it is ever taken up. The restart is
+therefore a fact about the run, and it belongs in the transcript rather than
+only in a log — an agent that believes it is still in the directory it `cd`ed to
+three turns ago is worse than one that knows it was restarted. How that is said
+to the model is `artm-run`'s to decide; that it must be said is this section's.
+
+## Two wires, one interpreter
+
+artm speaks the Anthropic Messages API and the OpenAI chat-completions shape.
+The second is not a second provider so much as a second *vendor list*: xAI,
+Groq, DeepSeek, Kimi Coding, Mistral, Together, Fireworks, OpenRouter, Cerebras,
+Google's compatibility endpoint, Ollama, vLLM and llama.cpp are all that one
+shape with a different base URL. See
+[ADR-0048](../../SPEC.md#adr-0048--a-model-id-is-open-and-a-vendor-is-a-base-url).
+
+**The rule that keeps them honest: `openai.rs` has no judgement in it.** It
+turns a conversation into the OpenAI request shape, assembles the stream, and
+turns the result back into the Anthropic-shaped `MessagesResponse` that
+`interpret` already consumes. Every decision — which tool was called, whether
+exactly one was, whether the stop reason means the answer can be trusted, what
+it used — is then made once, by the same code, for both vendors.
+
+A second copy of that logic would have drifted, and in the direction nobody
+notices: the Anthropic path would keep the rule that two actionable calls in one
+turn is a refusal rather than a vote, and the OpenAI path would quietly pick the
+first.
+
+Four translations are easy to get wrong and each has a test named for it:
+
+- **`prompt_tokens` includes cached tokens; Anthropic's `input_tokens` does
+  not.** Copying the field across double-counts the cache, and a long run is
+  mostly cache, so the error grows with the thing it measures.
+- **Tool arguments are a JSON *string*, not an object.** A model emitting
+  malformed JSON there is common, and it must arrive as `MalformedToolUse`
+  rather than as a panic or an empty command.
+- **A tool result is its own message with role `tool`**, directly after the
+  assistant message that called it. One Anthropic user message carrying three
+  `tool_result` blocks becomes three OpenAI messages.
+- **The bash tool has no schema on the Anthropic wire** — it is a server-side
+  tool type there — so one has to be written out here, and it has to produce
+  exactly the `{"command": "..."}` the interpreter reads.
+
+## The catalogue is configuration, and the model list is asked for
+
+`vendor.rs` holds **endpoints and the names of environment variables** -- things
+that do not change -- and refuses to hold model ids, which turn over every few
+weeks. Two consequences, and both of them are the point:
+
+- **A `Catalogue` is a value built from a configuration, not a `static`.** The
+  built-in table is fourteen entries of convenience; `[[provider.vendors]]` adds
+  the user's own, and an entry whose id matches a built-in replaces it in place,
+  so a gateway standing in front of a known vendor is expressible without a
+  second name for it. `Vendor` is owned rather than `&'static` for exactly this
+  reason -- a `&'static` into a `const` table is what a table nobody can add to
+  looks like in the type system. `Vendor::validate` holds every entry, artm's
+  own included, to the rule that makes Azure absent: a vendor the setup page
+  offers and the backend cannot reach is worse than a vendor that is missing.
+- **`models.rs` asks the endpoint what it serves.** One `GET /models` per
+  vendor, one parser for both wires -- they differ in the auth header and in
+  nothing this reads -- and five verdicts rather than a boolean, because *no key
+  on this machine*, *this gateway has no catalogue* and *this key was refused*
+  send a user to three different places. A 200 carrying no `data` array is
+  `Unreachable` and never an empty catalogue: a proxy answering every path
+  returns one, and "this vendor serves nothing" is the one answer it must not
+  give. Nothing retries: a listing is a question about now, asked while somebody
+  waits.
+
+## A model id is open
+
+`Model` is any id up to 64 bytes, still `Copy`, with the four Anthropic ids as
+associated constants. The near-miss check the closed enum existed for lives in
+`Model::anthropic_checked`, which fires on an unrecognised `claude-*` id and is
+silent about everything else: a 404 from a typo'd Claude id says nothing useful,
+and artm is not the authority on anybody else's catalogue. A turn served by any
+model is counted in tokens and recorded against that model, including one
+`interpret` could not parse.
 
 ## The retry rails
 
@@ -402,10 +538,6 @@ written to cost as little as possible: Haiku, low effort, one trivial turn.
 - **Nothing calls this crate.** `artm-run` is empty, so no loop assembles tool
   results, applies a run budget, or decides when to stop. That is the next
   crate's job.
-- **No run-level spend budget.** `Ledger` reports; nothing refuses a turn for
-  being the thousandth, and nothing stops a run at a dollar ceiling. The
-  decision function belongs here (it is a pure function of the ledger), the
-  enforcement belongs in the run loop, and neither exists.
 - **One provider.** The trait is the point of the crate and there is one
   implementation of it plus a replay harness. A second backend is not planned;
   the trait exists so that the run loop is not written against `reqwest`.

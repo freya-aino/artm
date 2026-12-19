@@ -30,6 +30,11 @@ use artm_shell::{InterruptLevel, ShellDriver, ShellEvent, TurnOutcome, TurnReque
 
 use crate::turn::{DispatchFuture, ShellSide};
 
+/// How long a dispatch waits for the shell to come back to a prompt after the
+/// previous turn. Normally milliseconds; the bound is for a shell that is
+/// genuinely busy, which is then refused by name.
+const PROMPT_SETTLE: Duration = Duration::from_secs(5);
+
 /// `ShellSide` over a live `ShellDriver`.
 ///
 /// Holds the supervisor rather than taking it per call, which is the one place
@@ -92,6 +97,30 @@ impl<S: PtySupervisor> DriverShell<S> {
         Ok(())
     }
 
+    /// Step until the shell is back at a prompt, or `within` elapses.
+    ///
+    /// A turn ends at the command's end record, and the prompt record that
+    /// lets the next one be dispatched comes just after it. Unless both landed
+    /// in the same read, that prompt record is still sitting unread when the
+    /// turn returns, because nothing steps the driver between turns, and the
+    /// next dispatch was refused as "not at a prompt", which stopped a run
+    /// after its first command. Stepping until the prompt is seen closes
+    /// that; a shell that is genuinely busy past `within` is still refused by
+    /// `dispatch`, with that reason.
+    async fn settle_at_prompt(&mut self, within: Duration) -> Result<()> {
+        let deadline = Instant::now() + within;
+        while !self.driver.shell().at_prompt() {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            if let Ok(events) = tokio::time::timeout(left, self.driver.step(&mut self.sup)).await {
+                self.sort(events?, None);
+            }
+        }
+        Ok(())
+    }
+
     /// Separate turn boundaries from everything else.
     fn sort(&mut self, events: Vec<ShellEvent>, seq: Option<TurnSeq>) -> Option<TurnOutcome> {
         let mut out = None;
@@ -110,6 +139,7 @@ impl<S: PtySupervisor> DriverShell<S> {
         deadline: Option<Duration>,
         ceiling: InterruptLevel,
     ) -> Result<TurnOutcome> {
+        self.settle_at_prompt(PROMPT_SETTLE).await?;
         let now = Instant::now();
         let seq = self.driver.shell_mut().dispatch(&mut self.sup, req, now)?;
         let until = deadline.map(|d| now + d);

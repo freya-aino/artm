@@ -62,6 +62,13 @@ struct Saved {
 /// Sequences that must be undone on exit, in reverse order of how a client sets
 /// them.
 const LEAVE_SEQUENCES: &str = concat!(
+    // Appearance reports off. First, because it is the one mode here that makes
+    // the terminal keep *sending* rather than merely keep displaying: a
+    // multiplexer that left it on hands the shell underneath a stream of
+    // `CSI ? 997 ; n` that it will read as keystrokes, every time the user
+    // changes their theme, forever. This crate takes one entry on the
+    // terminal's mode stack and gives it back.
+    "\x1b[?2031l",
     "\x1b[?2004l", // bracketed paste off
     "\x1b[?1006l", // SGR mouse off
     "\x1b[?1003l", // motion tracking off
@@ -438,9 +445,56 @@ mod tests {
 
     #[test]
     fn the_leave_sequences_undo_what_a_client_turns_on() {
-        for seq in ["?2004l", "?1006l", "?1000l", "?25h", "?1049l", "0m"] {
+        for seq in ["?2031l", "?2004l", "?1006l", "?1000l", "?25h", "?1049l", "0m"] {
             assert!(LEAVE_SEQUENCES.contains(seq), "leaving the terminal must undo {seq}");
         }
+    }
+
+    /// The appearance subscription is the one mode here that makes the terminal
+    /// keep **sending**. A multiplexer that exited without undoing it leaves
+    /// the shell underneath reading `CSI ? 997 ; n` as keystrokes every time
+    /// the user changes their theme — so this asserts against the terminal,
+    /// not against the constant: the bytes have to reach the fd.
+    #[test]
+    fn the_appearance_subscription_is_given_back_on_exit() {
+        let _globals = exclusive();
+        let (controller, user) = pty();
+
+        TtyGuard::enter_raw(user.try_clone().unwrap())
+            .expect("raw mode")
+            .restore()
+            .expect("restore");
+
+        let seen = drain(&controller);
+        assert!(
+            seen.contains(std::str::from_utf8(crate::appearance::UNSUBSCRIBE).expect("ascii")),
+            "the terminal must be unsubscribed from appearance reports: got {seen:?}"
+        );
+    }
+
+    /// The pair that makes the subscription a loan rather than a change: this
+    /// crate takes exactly one entry on the terminal's mode stack for it, and
+    /// the leave sequences give that one entry back.
+    #[test]
+    fn the_subscription_set_at_entry_is_the_one_undone_at_exit() {
+        let backend =
+            crate::AnsiBackend::new(Vec::new(), Size::new(80, 24), crate::TermCaps::minimal());
+        let enter = backend.enter_sequences();
+        let subscribe = crate::appearance::SUBSCRIBE;
+        assert_eq!(
+            enter.windows(subscribe.len()).filter(|w| *w == subscribe).count(),
+            1,
+            "one entry on the mode stack, not two"
+        );
+        assert_eq!(
+            LEAVE_SEQUENCES
+                .as_bytes()
+                .windows(crate::appearance::UNSUBSCRIBE.len())
+                .filter(|w| *w == crate::appearance::UNSUBSCRIBE)
+                .count(),
+            1,
+            "and exactly one give-back"
+        );
     }
 
     /// The leave-sequences must reach the terminal the guard owns and nothing

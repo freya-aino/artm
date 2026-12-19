@@ -1,7 +1,8 @@
 # artm-tests
 
 Cross-crate integration tests. No library, no binary — this crate exists only so
-that cargo compiles and runs the files in `tests/`.
+that cargo compiles and runs the files in `tests/`. What may go in them is
+[SPEC.md](SPEC.md); what is in them today is below.
 
 ## Why a crate and not a `tests/` directory at the root
 
@@ -41,20 +42,22 @@ Concretely, this crate is the right home for:
   silently renumbers everything after it and an old peer decodes `Failed` as
   `Killed`. Nothing in either crate makes that a compile error. See
   `tests/vocabulary.rs`.
-- **End-to-end loading of shipped example configuration**, once `docs/examples/`
-  exists — that the files a user is told to copy actually parse under
-  artm-config's real discovery and layering path, not a hand-built fixture.
+- ~~**End-to-end loading of shipped example configuration.**~~ Landed in
+  `artm-config` instead, which can check it about itself: see
+  [SPEC.md](SPEC.md#what-this-crate-will-be-asked-for-next).
 
 ## What does not belong here
 
 - **Anything a single crate can test.** A unit test in the module it covers is
   cheaper to run, faster to fail, and findable from the code. "It touches two
   modules" is not two crates.
-- **Tests against `artm` or `artmd`.** Both were `fn main() {}` at the time of
-  writing. A test that spawns the daemon would be testing an empty main, and an
-  integration test that passes vacuously is a liability. When there is a daemon
-  that speaks the protocol, this is where the client/daemon tests go — and they
-  will need the terminal-safety treatment below.
+- **Tests against `artm` or `artmd`.** Both were `fn main() {}` when this was
+  written, so a test that spawned the daemon would have been testing an empty
+  main. Both are real now, and the client/daemon tests still do not live here:
+  they are in `crates/artmd/tests/socket.rs`, which binds a real socket and
+  starts the real serve loop, and therefore needs the daemon's own scaffolding
+  and the terminal-safety treatment below. See
+  [SPEC.md](SPEC.md#where-the-clientdaemon-tests-went-and-why-not-here).
 - **Anything that forks, spawns a shell, or opens a pty.** Not because such tests
   are unwelcome, but because they must be *opt-in*. CI runs this crate's tests
   plainly, without `setsid`, on the assumption that nothing here touches a

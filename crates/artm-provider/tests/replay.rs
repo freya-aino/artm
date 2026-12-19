@@ -185,10 +185,9 @@ fn the_finishing_turn_is_not_terminal_because_the_run_can_be_answered() {
     assert!(!state.needs_attention(), "a finished run is not a problem");
 }
 
-/// Cost comes out of the fixture's own `usage` objects, summed per turn. The
-/// numbers below are the fixture's, worked by hand, so a change to the pricing
-/// table or to the summation shows up here as a wrong total rather than as a
-/// plausible one.
+/// Usage comes out of the fixture's own `usage` objects, summed per turn. The
+/// numbers below are the fixture's, worked by hand, so a change to the
+/// summation shows up here as a wrong total rather than as a plausible one.
 #[test]
 fn the_ledger_reports_what_the_fixture_said_it_spent_and_not_an_estimate() {
     let (_, provider) = run();
@@ -203,12 +202,6 @@ fn the_ledger_reports_what_the_fixture_said_it_spent_and_not_an_estimate() {
     assert_eq!(ledger.usage.cache_read_input_tokens, 6_640);
     assert_eq!(ledger.usage.prompt_tokens(), 11_280);
 
-    // Opus 5.5: 4000 / 20000 / 200 nanodollars per token, writes at 1.25x.
-    //   11_200_000 + 9_980_000 + 9_200_000 + 1_328_000 = 31_708_000
-    let expected = 2_800 * 4_000 + 499 * 20_000 + 1_840 * 5_000 + 6_640 * 200;
-    assert_eq!(expected, 31_708_000, "the arithmetic above, spelled out");
-    assert_eq!(ledger.cost.nanodollars(), expected);
-    assert_eq!(ledger.cost.to_string(), "$0.0317");
     assert_eq!(ledger.usage.cache_hit_percent(), Some(58));
 }
 

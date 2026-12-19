@@ -5,9 +5,11 @@ Ephemeral per-run isolation: the bubblewrap argv builder and its backends.
 **Current state: decisions and argv complete, integration not.** The argv
 builder, the profile model, the twelve numbered rails and both backends are
 implemented and tested, and the real `bwrap` path has been exercised against
-bubblewrap 0.13.1 on Linux 6.18. What does not exist is a caller: nothing yet
-builds a profile for a real run, because `artm-run` is still a placeholder. The
-design, the rules and ADR-0016 are in [SPEC.md](SPEC.md).
+bubblewrap 0.13.1 on Linux 6.18. A caller exists now — `artm-agent` detects a
+backend from `sandbox.profile` and builds a `LaunchSpec` for its own bash, and
+`artm-run`'s `lifecycle` assembles the profile — but no profile has wrapped a
+shell in anger, because that needs a model call and nothing has made one
+outside a test. The design, the rules and ADR-0016 are in [SPEC.md](SPEC.md).
 
 ## What is here
 
@@ -85,10 +87,29 @@ setsid timeout 180 cargo test -p artm-sandbox --test real_bwrap -- --ignored \
 
 ## Known gaps
 
-- **Nothing calls this crate.** `artm-run` and `artmd` depend on it and both are
-  placeholders, so no profile is built for a real run and the sandbox has never
-  wrapped the actual agent shell. That is the next piece of work, and it is
-  outside this crate.
+- **Two of the four isolation layers are specified and unbuilt, and both are
+  the self-applied ones.** What this crate contributes is `bwrap` flags:
+  namespaces, mounts, the allow-listed environment. The cgroup bound beside it
+  is built and lives in `artmd`, which is where it has to live — a process
+  cannot be relied on to clean up after itself. What is missing is everything
+  that acts on the calling thread, which is everything only `artm-agent` can
+  apply.
+
+  | Layer | Where | State |
+  |---|---|---|
+  | [the run's cgroup](../artmd/SPEC.md#the-runs-cgroup-and-the-host-probe) resource bound | `artmd` | **built** (2026-12-13) — no dependency, as measured |
+  | [seccomp denylist](SPEC.md#layered-enforcement) | `artm-agent` | **next** — `seccompiler`, +1 lock package, measured |
+  | [Landlock domain](SPEC.md#layered-enforcement) | `artm-agent` | after it — `landlock`, +4 and a `syn` duplicate the gate flags |
+  | [the deferred ephemeral root](SPEC.md#the-ephemeral-root-deferred) ephemeral root | here | **deferred** — see the ADR for why it lost its place |
+
+  Dependency cost was measured by adding both crates and reverting, not
+  estimated. The ordering is the workspace's
+  [minimality rule](../../SPEC.md#cross-cutting-rules).
+- **No sandbox has wrapped a real agent shell.** `artm-agent` detects the
+  backend and `artm-run`'s `lifecycle` builds the profile, so the path is
+  assembled rather than hypothetical; what has never happened is the turn that
+  would run inside it. `artmd` no longer depends on this crate at all — it forks
+  a login shell and nothing else.
 - **`artm-shell`'s `ShellPlan::prepare` does not create `$run_dir/home`.** The
   default profile sets `HOME` to it (see `SandboxProfile::scratch_home`), and a
   missing `$HOME` is a failed launch rather than a failed command. Whoever wires

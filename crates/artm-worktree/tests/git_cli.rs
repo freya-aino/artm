@@ -179,6 +179,137 @@ fn removing_a_clean_worktree_works_and_a_dirty_one_is_refused_by_git() {
     );
 }
 
+/// A worktree nobody has touched must report an answer that says *nothing*, not
+/// an error and not an absence. The sidebar draws no marker for this case, and
+/// it can only tell it apart from "not sampled yet" if a clean sample is still
+/// a sample.
+#[test]
+fn a_clean_worktree_reports_an_answer_of_no_changes() {
+    let Some((s, repo, git)) = repo("changes-clean") else { return };
+    let wt = s.path().join("wt-clean-changes");
+    git.add_worktree(&repo, &wt, "feat/clean-changes", Some("main")).expect("add");
+
+    let ch = git.changes(&wt, Some("main")).expect("a clean worktree still has an answer");
+    assert_eq!(ch.uncommitted, 0);
+    assert_eq!(ch.commits, 0, "branched from main and nothing done since");
+    assert!(!ch.any());
+}
+
+/// An untracked file is the most common thing an agent's first minute produces,
+/// and it is invisible to every commit-based measure. If this regresses, `}`
+/// skips exactly the agent that has just started writing.
+#[test]
+fn an_untracked_file_is_a_change() {
+    let Some((s, repo, git)) = repo("changes-untracked") else { return };
+    let wt = s.path().join("wt-untracked");
+    git.add_worktree(&repo, &wt, "feat/untracked", Some("main")).expect("add");
+
+    std::fs::write(wt.join("brand-new.rs"), "fn main() {}\n").unwrap();
+    let ch = git.changes(&wt, Some("main")).expect("changes");
+    assert_eq!(ch.uncommitted, 1);
+    assert_eq!(ch.commits, 0);
+    assert!(ch.any());
+}
+
+/// A staged change is uncommitted work too. `--porcelain=v2` reports it in the
+/// X column of an ordinary entry, and a parser that only read Y would call a
+/// fully staged commit-in-progress clean.
+#[test]
+fn a_staged_change_is_a_change() {
+    let Some((s, repo, git)) = repo("changes-staged") else { return };
+    let wt = s.path().join("wt-staged");
+    git.add_worktree(&repo, &wt, "feat/staged", Some("main")).expect("add");
+
+    std::fs::write(wt.join("a.txt"), "hello\nstaged\n").unwrap();
+    assert!(
+        Command::new("git")
+            .args(["add", "a.txt"])
+            .current_dir(&wt)
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    let ch = git.changes(&wt, Some("main")).expect("changes");
+    assert_eq!(ch.uncommitted, 1, "staged, with nothing left in the worktree");
+    assert!(ch.any());
+}
+
+/// The half that `is_dirty` cannot see: an agent that finished and committed has
+/// done the most work of anybody, and a worktree whose tree is identical to its
+/// base's is clean by every uncommitted measure.
+#[test]
+fn a_branch_ahead_of_its_base_has_changes_with_a_clean_tree() {
+    let Some((s, repo, git)) = repo("changes-ahead") else { return };
+    let wt = s.path().join("wt-ahead");
+    git.add_worktree(&repo, &wt, "feat/ahead", Some("main")).expect("add");
+
+    let run = |args: &[&str]| {
+        assert!(
+            Command::new("git").args(args).current_dir(&wt).output().unwrap().status.success(),
+            "git {args:?}"
+        );
+    };
+    std::fs::write(wt.join("a.txt"), "hello\ncommitted\n").unwrap();
+    run(&["add", "-A"]);
+    run(&["-c", "user.email=a@b", "-c", "user.name=t", "commit", "-qm", "one"]);
+    std::fs::write(wt.join("a.txt"), "hello\n").unwrap();
+    run(&["add", "-A"]);
+    run(&["-c", "user.email=a@b", "-c", "user.name=t", "commit", "-qm", "two: back to the start"]);
+
+    let ch = git.changes(&wt, Some("main")).expect("changes");
+    assert_eq!(ch.uncommitted, 0, "the tree matches main again");
+    assert_eq!(ch.commits, 2, "two commits main does not have");
+    assert!(ch.any(), "work that is committed is still work");
+}
+
+/// A base ref that does not resolve must not be reported as "no changes". It
+/// falls back to the no-remote measure, which in a repository with no remote at
+/// all counts every commit — a worse answer than the range and a far better one
+/// than silence.
+#[test]
+fn an_unresolvable_base_falls_back_rather_than_reporting_nothing() {
+    let Some((s, repo, git)) = repo("changes-bad-base") else { return };
+    let wt = s.path().join("wt-bad-base");
+    git.add_worktree(&repo, &wt, "feat/bad-base", Some("main")).expect("add");
+
+    let ch = git.changes(&wt, Some("refs/heads/deleted-by-somebody")).expect("changes");
+    assert!(ch.commits >= 1, "the fallback counted the history, not nothing: {ch:?}");
+}
+
+/// Not a repository is **unknown**, not clean. A client that drew an error as a
+/// clean worktree would be asserting a fact nobody established, which is the one
+/// thing the sidebar must never do.
+#[test]
+fn a_path_that_is_not_a_repository_is_an_error_rather_than_no_changes() {
+    let Some((s, _repo, git)) = repo("changes-not-a-repo") else { return };
+    let plain = s.path().join("just-a-directory");
+    std::fs::create_dir_all(&plain).unwrap();
+
+    let err = git.changes(&plain, None).expect_err("git must refuse a non-repository");
+    assert!(
+        matches!(err, artm_core::Error::Subprocess { .. }),
+        "the refusal carries git's own reason: {err}"
+    );
+}
+
+/// A worktree removed between the poll being scheduled and the fork. The spawn
+/// fails with ENOENT, which also means "git is not installed" — and naming the
+/// wrong one sends somebody to install a git they already have.
+#[test]
+fn a_worktree_removed_under_the_daemons_feet_says_the_directory_is_gone() {
+    let Some((s, repo, git)) = repo("changes-vanished") else { return };
+    let wt = s.path().join("wt-vanished");
+    git.add_worktree(&repo, &wt, "feat/vanished", Some("main")).expect("add");
+    git.remove_worktree(&repo, &wt).expect("a clean worktree removes");
+    assert!(!wt.exists());
+
+    let err = git.changes(&wt, Some("main")).expect_err("there is nothing to ask about");
+    let msg = err.to_string();
+    assert!(msg.contains("is gone"), "the message names the directory, not the binary: {msg}");
+    assert!(!msg.contains("not found; artm needs git"), "it is not git that is missing: {msg}");
+}
+
 #[test]
 fn prune_succeeds_on_a_healthy_repo() {
     let Some((_s, repo, git)) = repo("prune") else { return };

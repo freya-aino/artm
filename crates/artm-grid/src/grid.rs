@@ -10,6 +10,15 @@ use crate::perform::{GridPerform, Unhandled};
 use crate::row::Row;
 use crate::scrollback::{Limits, Scrollback};
 
+/// The most rows one [`Grid::snapshot_window`] may ever carry.
+///
+/// This crate's own bound rather than a caller's, so no request can turn a
+/// page-up into a copy of the history: fifty thousand retained lines are fifty
+/// thousand lines whoever asks. It is set well above any plausible pane height
+/// so that a viewport-sized window — which is what a scroll asks for — is never
+/// truncated by it; a caller that wants less passes a smaller `max_rows`.
+pub const MAX_WINDOW_ROWS: u16 = 1024;
+
 /// What to do with content when the grid gets narrower.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Reflow {
@@ -820,6 +829,10 @@ impl Grid {
     ///
     /// Clamped to the viewport: scrollback is fetched with explicit requests, not
     /// smuggled into a snapshot, so attach cost stays bounded.
+    /// [`Grid::snapshot_window`] is that explicit request, and this method's
+    /// clamp is deliberately unchanged — every caller that wants the live
+    /// viewport keeps getting exactly the live viewport, whatever region it
+    /// names.
     #[must_use]
     pub fn snapshot(&self, region: Region) -> Snapshot {
         let top = region.top.max(0);
@@ -840,6 +853,74 @@ impl Grid {
             title: self.title.clone(),
             dropped: self.scrollback.dropped(),
             seq: self.seq,
+        }
+    }
+
+    /// A snapshot of a bounded window that may reach **above** the viewport.
+    ///
+    /// The explicit scrollback request [`Grid::snapshot`]'s clamp assumes.
+    /// `region.bot` anchors the window and `max_rows` bounds it: the answer is
+    /// the last `max_rows` rows ending at `bot`, intersected with what this
+    /// grid still retains. Rows below zero come out of the compressed
+    /// scrollback; rows at or above zero come out of the live viewport, so one
+    /// window can straddle the boundary — which is what a half-page scroll
+    /// looks like.
+    ///
+    /// **The answer says how much there was.** [`Snapshot::region`] is the
+    /// window actually served, never the one asked for, so a caller that asked
+    /// for a thousand rows of a pane holding ten learns that from the reply
+    /// rather than from a count it has to trust. [`Snapshot::dropped`] says how
+    /// many rows were evicted below the oldest one served, which is the other
+    /// half of the same question.
+    ///
+    /// Bounded on purpose, twice over: `max_rows` is the caller's bound and
+    /// [`MAX_WINDOW_ROWS`] is this crate's, which a caller cannot raise. An
+    /// unbounded request is how "attach must not cost the history" would come
+    /// back as "one page-up must not cost the history".
+    #[must_use]
+    pub fn snapshot_window(&self, region: Region, max_rows: u16) -> Snapshot {
+        let retained = i64::try_from(self.scrollback.len()).unwrap_or(i64::MAX);
+        let cap = i64::from(max_rows.min(MAX_WINDOW_ROWS));
+        // The window is anchored at `bot` and grows backwards, so `bot` is
+        // clamped first and `top` is then held above both the cap and the
+        // oldest line still retained.
+        let bot = region.bot.clamp(-retained, i64::from(self.size.rows));
+        let top = region.top.max(bot - cap).clamp(-retained, bot);
+        let rows = (top..bot).map(|i| self.window_row(i)).collect();
+        Snapshot {
+            size: self.size,
+            region: Region { top, bot, left: 0, right: self.size.cols },
+            rows,
+            cursor: self.cursor,
+            modes: self.modes,
+            title: self.title.clone(),
+            dropped: self.scrollback.dropped(),
+            seq: self.seq,
+        }
+    }
+
+    /// One row of a window, from scrollback below zero and the viewport above.
+    ///
+    /// A row the grid does not have encodes as an empty row rather than being
+    /// skipped, because a window's rows are positional: dropping one would
+    /// shift every row after it up by one and the caller would have no way to
+    /// tell.
+    fn window_row(&self, idx: i64) -> SnapshotRow {
+        if idx >= 0 {
+            return match usize::try_from(idx).ok().and_then(|i| self.rows.get(i)) {
+                Some(row) => SnapshotRow {
+                    runs: row.encode_runs(0, row.trimmed_len()),
+                    wrapped: row.wrapped,
+                },
+                None => SnapshotRow { runs: Vec::new(), wrapped: false },
+            };
+        }
+        // `row_from_end(0)` is the row that left the viewport most recently,
+        // which is row -1.
+        let back = usize::try_from(-idx - 1).unwrap_or(usize::MAX);
+        match self.scrollback.row_from_end(back) {
+            Some(sr) => SnapshotRow { runs: sr.runs.to_vec(), wrapped: sr.wrapped },
+            None => SnapshotRow { runs: Vec::new(), wrapped: false },
         }
     }
 
@@ -1223,5 +1304,197 @@ mod tests {
     fn zero_size_is_clamped_to_one() {
         let g = Grid::with_size(Size::new(0, 0));
         assert_eq!(g.size(), Size::new(1, 1), "a zero grid would break every index");
+    }
+
+    // ---- bounded scrollback windows ----
+
+    /// A grid that has printed `lines` numbered lines, so some of them are in
+    /// scrollback and the rest are still on screen.
+    fn with_history(cols: u16, rows: u16, lines: usize) -> Grid {
+        let mut g = grid(cols, rows);
+        for i in 0..lines {
+            g.feed(format!("l{i}\r\n").as_bytes());
+        }
+        g
+    }
+
+    fn win(cols: u16, top: i64, bot: i64) -> Region {
+        Region { top, bot, left: 0, right: cols }
+    }
+
+    /// The text of each row a window served, in the order it served them.
+    fn window_text(snap: &Snapshot) -> Vec<String> {
+        snap.rows
+            .iter()
+            .map(|sr| {
+                let mut row = Row::new(snap.size.cols);
+                row.apply_runs(0, &sr.runs);
+                row.text(|_| None)
+            })
+            .collect()
+    }
+
+    /// The whole point of the method: rows the viewport no longer holds.
+    ///
+    /// If this regresses, a page-up draws the present as the past — the exact
+    /// failure the daemon used to refuse a scroll rather than risk.
+    #[test]
+    fn a_window_above_the_viewport_serves_the_rows_the_grid_retains() {
+        let g = with_history(20, 4, 12);
+        let snap = g.snapshot_window(win(20, -4, 0), 4);
+        assert_eq!(snap.region.top, -4);
+        assert_eq!(snap.region.bot, 0);
+        assert_eq!(window_text(&snap), vec!["l5", "l6", "l7", "l8"]);
+    }
+
+    /// The equivalence that makes a window trustworthy: index `i` of a window
+    /// is the line `line_text(i)` names, for every index on both sides of the
+    /// viewport boundary. An off-by-one here would show the user somebody
+    /// else's line with no way to tell.
+    #[test]
+    fn every_row_a_window_serves_is_the_line_that_index_names() {
+        let g = with_history(20, 5, 40);
+        let retained = i64::try_from(g.scrollback().len()).unwrap();
+        for bot in -retained..=i64::from(g.size().rows) {
+            for len in 0..8 {
+                let snap = g.snapshot_window(win(20, bot - len, bot), 64);
+                let text = window_text(&snap);
+                for (n, idx) in (snap.region.top..snap.region.bot).enumerate() {
+                    assert_eq!(
+                        text[n],
+                        g.line_text(idx).unwrap_or_default(),
+                        "row {n} of the window for {:?} should be line {idx}",
+                        snap.region
+                    );
+                }
+            }
+        }
+    }
+
+    /// A window straddles the boundary, because a half-page scroll does: the
+    /// top half is history and the bottom half is still live.
+    #[test]
+    fn a_window_joins_scrollback_to_the_live_viewport_in_one_answer() {
+        let g = with_history(20, 4, 12);
+        let snap = g.snapshot_window(win(20, -2, 2), 4);
+        assert_eq!(window_text(&snap), vec!["l7", "l8", "l9", "l10"]);
+    }
+
+    /// A scroll past the oldest retained line is clamped, and the answer says
+    /// where it actually starts. Silently returning fewer rows with the asked
+    /// region attached would make the client draw them at the wrong offset.
+    #[test]
+    fn a_window_past_the_oldest_retained_line_is_clamped_and_the_region_says_so() {
+        let g = with_history(20, 4, 12);
+        let retained = i64::try_from(g.scrollback().len()).unwrap();
+        let snap = g.snapshot_window(win(20, -100_000, 0), u16::MAX);
+        assert_eq!(snap.region.top, -retained, "no older line exists to serve");
+        assert_eq!(snap.rows.len(), usize::try_from(retained).unwrap());
+    }
+
+    /// A pane that has never scrolled has no history, and the honest answer is
+    /// an empty window rather than the live viewport wearing a negative
+    /// region — which is what `snapshot` would have handed back.
+    #[test]
+    fn a_window_in_a_pane_with_no_scrollback_at_all_is_empty_not_the_viewport() {
+        let mut g = grid(20, 4);
+        g.feed(b"only this");
+        assert!(g.scrollback().is_empty());
+        let snap = g.snapshot_window(win(20, -5, 0), 4);
+        assert!(snap.region.is_empty(), "{:?}", snap.region);
+        assert!(snap.rows.is_empty());
+        // The contrast, stated: the viewport-clamped path answers with the
+        // present no matter what is asked, which is why it must not be the
+        // path a scroll takes.
+        assert_eq!(g.snapshot(win(20, -5, 0)).region.top, 0);
+    }
+
+    /// The cap is this crate's, not the caller's. If this regresses, one
+    /// page-up costs the whole retained history on the socket.
+    #[test]
+    fn a_window_larger_than_the_cap_is_cut_back_to_it_from_the_anchor() {
+        let g = with_history(20, 4, 4_000);
+        let snap = g.snapshot_window(win(20, i64::MIN / 2, 0), u16::MAX);
+        assert_eq!(snap.rows.len(), usize::from(MAX_WINDOW_ROWS));
+        assert_eq!(snap.region.bot, 0, "the anchor is kept and the top is raised");
+        assert_eq!(snap.region.top, -i64::from(MAX_WINDOW_ROWS));
+        // A caller's own bound is honoured below the crate's.
+        assert_eq!(g.snapshot_window(win(20, -10_000, 0), 7).rows.len(), 7);
+    }
+
+    /// The arithmetic, over every shape of request: a window is never longer
+    /// than it was allowed to be, never reaches past what the grid holds, and
+    /// always carries exactly as many rows as its region claims.
+    #[test]
+    fn a_window_never_exceeds_its_bounds_whatever_it_is_asked_for() {
+        let g = with_history(20, 5, 60);
+        let retained = i64::try_from(g.scrollback().len()).unwrap();
+        let rows = i64::from(g.size().rows);
+        for top in [i64::MIN / 2, -1_000, -retained - 1, -3, 0, 2, 9, i64::MAX / 2] {
+            for bot in [i64::MIN / 2, -1_000, -2, 0, 3, rows, 99, i64::MAX / 2] {
+                for max in [0u16, 1, 4, 64, u16::MAX] {
+                    let snap = g.snapshot_window(win(20, top, bot), max);
+                    let r = snap.region;
+                    assert!(r.top <= r.bot, "inverted {r:?}");
+                    assert_eq!(snap.rows.len(), usize::try_from(r.rows()).unwrap(), "{r:?}");
+                    assert!(r.rows() <= i64::from(max.min(MAX_WINDOW_ROWS)), "{r:?} for max {max}");
+                    assert!(r.top >= -retained, "{r:?} reaches below the oldest line");
+                    assert!(r.bot <= rows, "{r:?} reaches past the live bottom");
+                    assert_eq!(r.bot, bot.clamp(-retained, rows), "the anchor moves only to fit");
+                    assert_eq!(r.left, 0);
+                    assert_eq!(r.right, g.size().cols);
+                }
+            }
+        }
+    }
+
+    /// Scrollback rows are addressable, so a byte-driven eviction has to leave
+    /// the numbering truthful: the oldest row a window can serve must still be
+    /// the line `dropped` lines after the first one ever archived. If this
+    /// regresses, a page-up draws the wrong history and nothing says so.
+    #[test]
+    fn dropped_stays_truthful_after_a_byte_driven_eviction() {
+        let budget = 16 * 1024;
+        let mut g = Grid::new(Size::new(80, 5), Limits { max_rows: usize::MAX, max_bytes: budget });
+        for i in 0..600 {
+            g.feed(format!("line {i} {}\r\n", "-".repeat(40)).as_bytes());
+        }
+
+        let dropped = g.scrollback().dropped();
+        let retained = g.scrollback().len();
+        assert!(dropped > 0, "the byte budget must have bitten with no row cap at all");
+        assert!(g.scrollback().bytes() <= budget, "{} over {budget}", g.scrollback().bytes());
+
+        // Lines leave the viewport oldest first, so line N is the Nth archived.
+        let oldest = g.line_text(-i64::try_from(retained).unwrap()).unwrap();
+        assert!(
+            oldest.starts_with(&format!("line {dropped} ")),
+            "oldest retained row is {oldest:?}, but {dropped} dropped says it should be line \
+             {dropped}"
+        );
+
+        // And the window agrees with the counter it reports alongside.
+        let snap = g.snapshot_window(win(80, i64::MIN / 2, 0), MAX_WINDOW_ROWS);
+        assert_eq!(snap.dropped, dropped);
+        assert!(
+            snap.region.top >= -i64::try_from(retained).unwrap(),
+            "{:?} reaches below the oldest row that survived eviction",
+            snap.region
+        );
+        assert_eq!(
+            window_text(&snap).first().map(String::as_str),
+            Some(oldest.as_str()),
+            "the first row served is the oldest row retained"
+        );
+    }
+
+    /// Existing callers must be unaffected: `snapshot` is still the viewport
+    /// whatever it is handed, which is what bounds the cost of an attach.
+    #[test]
+    fn the_viewport_clamp_on_the_old_snapshot_path_is_unchanged() {
+        let g = with_history(20, 4, 12);
+        let snap = g.snapshot(win(20, -50, 50));
+        assert_eq!(snap.region, win(20, 0, 4));
+        assert_eq!(snap.rows.len(), 4);
     }
 }

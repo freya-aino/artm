@@ -29,13 +29,13 @@ use serde_json::Value;
 use artm_shell::TurnIntent;
 
 use crate::conv::{ASK_TOOL, BASH_TOOL, FINISH_TOOL, ToolSet};
-use crate::cost::TurnSpend;
 use crate::decision::{
     Decision, Derivation, Refusal, RefusalKind, StopReason, TurnDecision, confidence_for,
 };
 use crate::model::Model;
 use crate::retry::WireFailure;
 use crate::sse::MessagesResponse;
+use crate::usage::TurnSpend;
 
 /// What artm adds to a command the model could not have known to ask for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -68,12 +68,15 @@ pub fn interpret(
     policy: CommandPolicy,
     facts: &CallFacts,
 ) -> std::result::Result<TurnDecision, WireFailure> {
-    // The model that served the turn is what prices it: a server-side fallback
-    // re-runs the request elsewhere and bills at the other model's rates.
+    // The turn is recorded against the model that served it: a server-side
+    // fallback re-runs the request elsewhere, and a model id this build has
+    // never heard of is recorded as itself. An empty `model` field is the one
+    // case with nothing to record, and there the asked-for model is the best
+    // available fact.
     let served_by = response.model.parse::<Model>().unwrap_or_else(|_| {
         tracing::warn!(
             model = %response.model,
-            "the response names a model this build does not price; billing it as the one asked for"
+            "the response named no usable model; attributing the turn to the one asked for"
         );
         asked_for
     });
@@ -312,7 +315,7 @@ fn describe(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cost::Usage;
+    use crate::usage::Usage;
     use artm_core::{Confidence, TaskState};
     use serde_json::json;
 
@@ -561,10 +564,10 @@ mod tests {
         assert!(!d.description.contains("second line"), "one line only");
     }
 
-    /// A fallback bills at the model that served the turn, not the one asked
-    /// for.
+    /// A fallback's turn is recorded against the model that served it, not
+    /// the one asked for.
     #[test]
-    fn a_turn_served_by_a_fallback_model_is_priced_at_that_models_rates() {
+    fn a_turn_served_by_a_fallback_model_is_recorded_against_that_model() {
         let mut r =
             response(vec![tool(FINISH_TOOL, json!({"summary": "done"}))], StopReason::ToolUse);
         r.model = "claude-haiku-5-5".into();
@@ -578,16 +581,36 @@ mod tests {
         )
         .expect("decision");
         assert_eq!(d.spend.model, Model::Haiku55);
-        assert_eq!(d.spend.cost, d.spend.usage.cost(Model::Haiku55));
+        assert_eq!(d.spend.usage.output_tokens, 1_000);
     }
 
+    /// A model this build does not know is recorded **as itself**, with its
+    /// tokens counted. The turn is not lost and not attributed elsewhere.
     #[test]
-    fn a_model_id_this_build_cannot_price_falls_back_to_the_one_asked_for() {
+    fn a_model_this_build_does_not_know_is_recorded_as_itself() {
         let mut r =
             response(vec![tool(FINISH_TOOL, json!({"summary": "done"}))], StopReason::ToolUse);
         r.model = "claude-opus-6".into();
+        r.usage = Usage { input_tokens: 1_000, output_tokens: 1_000, ..Usage::default() };
         let d = run(&r).expect("an unknown model must not lose the turn");
-        assert_eq!(d.spend.model, Model::Opus55);
+        assert_eq!(d.spend.model.id(), "claude-opus-6", "recorded as what served it");
+        assert_eq!(d.spend.usage.output_tokens, 1_000, "the tokens are still a fact");
+    }
+
+    /// The same, for a vendor artm has never heard of, which is the case the
+    /// open model id exists for.
+    #[test]
+    fn a_turn_served_by_another_vendors_model_is_counted() {
+        let mut r =
+            response(vec![tool(FINISH_TOOL, json!({"summary": "done"}))], StopReason::ToolUse);
+        r.model = "deepseek-reasoner".into();
+        r.usage = Usage { input_tokens: 10, output_tokens: 20, ..Usage::default() };
+        let d = run(&r).expect("decision");
+        assert_eq!(d.spend.model.id(), "deepseek-reasoner");
+        let mut ledger = crate::usage::Ledger::default();
+        ledger.record(d.spend);
+        assert_eq!(ledger.turns, 1);
+        assert_eq!(ledger.usage.output_tokens, 20);
     }
 
     #[test]

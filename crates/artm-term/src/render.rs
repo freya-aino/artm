@@ -24,6 +24,21 @@ pub struct TermCaps {
     /// The terminal honours a scroll region, so streaming output can be drawn as
     /// a scroll plus one new line instead of a full repaint.
     pub scroll_region: bool,
+    /// The terminal can draw the glyphs artm's own chrome is spelled with.
+    ///
+    /// **The capability this struct was missing.** It detected truecolor,
+    /// synchronized output, the kitty keyboard protocol, mouse and scroll
+    /// regions, and had no notion of whether `◐ ◆ ● ○ ✓ ✗ ⊘ ◌ ◍` and the box
+    /// drawing would render at all. On a Linux VT, in a non-UTF-8 locale, or in
+    /// a terminal whose font lacks the geometric shapes block, the central
+    /// signal of the product degraded to replacement boxes and the frames to
+    /// garbage.
+    ///
+    /// The project's own standard makes this a gap rather than a nitpick: there
+    /// is a test asserting every status is distinguishable with **colour**
+    /// stripped. The same argument applies with **Unicode** stripped. See
+    /// `artm_core::TaskState::ascii_glyph`.
+    pub unicode: bool,
 }
 
 impl TermCaps {
@@ -36,6 +51,10 @@ impl TermCaps {
             kitty_kbd: false,
             mouse: false,
             scroll_region: false,
+            // The one capability whose safe assumption is *true*: a terminal
+            // that cannot draw these is rare, and assuming it cannot would ship
+            // the ASCII fallback to everybody as the default.
+            unicode: true,
         }
     }
 
@@ -59,6 +78,25 @@ impl TermCaps {
             kitty_kbd: false,
             mouse: !term.is_empty() && term != "dumb",
             scroll_region: !term.is_empty() && term != "dumb",
+            // `$TERM` plus the locale, which is all the evidence there is:
+            // nothing replies to a query about a font. The Linux VT draws a
+            // handful of line-drawing characters from its own font and nothing
+            // from the geometric shapes block, and a locale that is not UTF-8
+            // cannot encode them at all.
+            unicode: term != "linux"
+                && term != "dumb"
+                && ["LC_ALL", "LC_CTYPE", "LANG"]
+                    .iter()
+                    .filter_map(|k| std::env::var(k).ok())
+                    .find(|v| !v.is_empty())
+                    // No locale set at all is the C locale, which is not UTF-8;
+                    // but it is also what a bare container has, where the
+                    // terminal on the other end is usually fine. Absence is
+                    // therefore not evidence either way, and the default holds.
+                    .is_none_or(|v| {
+                        v.to_ascii_uppercase().contains("UTF-8")
+                            || v.to_ascii_uppercase().contains("UTF8")
+                    }),
         }
     }
 }
@@ -134,6 +172,31 @@ pub trait RenderBackend: std::fmt::Debug {
     /// screen looks like.
     fn set_clipboard(&mut self, text: &str) -> artm_core::Result<crate::clipboard::Copied>;
 
+    /// Ask the terminal to show a desktop notification, and ring the bell.
+    ///
+    /// **The product's one promise, off-screen.** `AwaitingInput` is "the state
+    /// the whole product exists to surface" and the compositor surfaces it
+    /// superbly -- to a user who is looking. This is the channel for the user
+    /// who is not. See [`crate::notify`] for why it is an escape sequence from
+    /// the client rather than a D-Bus call from the daemon.
+    ///
+    /// Returns what artm *did*, for [`set_clipboard`](Self::set_clipboard)'s
+    /// reason: no terminal replies to any of these sequences, so a caller that
+    /// claimed the user had been notified would be claiming something no code
+    /// in this process can know.
+    ///
+    /// Written outside a frame and flushed at once, like the other two: a
+    /// notification is not part of what the screen looks like, and a pane with
+    /// nothing happening in it may not present a frame for seconds -- which is
+    /// precisely the case this exists for.
+    fn notify(
+        &mut self,
+        protocol: crate::notify::Protocol,
+        title: &str,
+        body: &str,
+        bell: bool,
+    ) -> artm_core::Result<crate::notify::Notified>;
+
     fn begin_frame(&mut self) -> artm_core::Result<()>;
     fn present(&mut self, ops: &[RenderOp]) -> artm_core::Result<()>;
     /// Flush the whole frame in a single write, so a slow terminal never shows a
@@ -156,6 +219,12 @@ pub struct NullBackend {
     /// assert what a selection would have put there without a terminal to
     /// read it back from — there is none, OSC 52 having no reply.
     pub clipboard: Vec<String>,
+    /// Every notification the terminal would have been asked for, in order, so
+    /// a test can assert on what artm sent without a terminal to read it back
+    /// from -- there is none, nothing replying to an OSC 99 or an OSC 777.
+    pub notifications: Vec<(String, String)>,
+    /// How many times the bell would have been rung.
+    pub bells: usize,
     size: Size,
     caps: TermCaps,
 }
@@ -169,6 +238,8 @@ impl NullBackend {
             input_modes: artm_grid::ModeFlags::empty(),
             mode_writes: 0,
             clipboard: Vec::new(),
+            notifications: Vec::new(),
+            bells: 0,
             size,
             caps: TermCaps::minimal(),
         }
@@ -182,6 +253,8 @@ impl NullBackend {
             input_modes: artm_grid::ModeFlags::empty(),
             mode_writes: 0,
             clipboard: Vec::new(),
+            notifications: Vec::new(),
+            bells: 0,
             size,
             caps,
         }
@@ -226,6 +299,31 @@ impl RenderBackend for NullBackend {
             self.clipboard.push(text.to_owned());
         }
         Ok(verdict)
+    }
+
+    fn notify(
+        &mut self,
+        protocol: crate::notify::Protocol,
+        title: &str,
+        body: &str,
+        bell: bool,
+    ) -> artm_core::Result<crate::notify::Notified> {
+        if bell {
+            self.bells += 1;
+        }
+        // Recorded only when a real backend would have written something, for
+        // the reason `set_clipboard` gives: a test asserting on this list is
+        // asserting about the terminal rather than about the call.
+        match crate::notify::sequence(protocol, title, body) {
+            Some(_) => {
+                self.notifications.push((title.to_owned(), body.to_owned()));
+                Ok(crate::notify::Notified::Sent(protocol))
+            }
+            None if matches!(protocol, crate::notify::Protocol::None) => {
+                Ok(crate::notify::Notified::Disabled)
+            }
+            None => Ok(crate::notify::Notified::Nothing),
+        }
     }
 
     fn begin_frame(&mut self) -> artm_core::Result<()> {

@@ -8,10 +8,12 @@ both halves of its runtime story.** The synchronous core — framing, decoding,
 capture, budget, control-channel parsing, the lease, the interrupt ladder, job
 tracking — is implemented and tested, including against a real bash on a real
 PTY. The async driver behind `features = ["tokio"]` is implemented and tested
-over a pipe-backed supervisor. It has a consumer now — `artmd`'s `launch.rs`
-puts a bash from this crate on a PTY inside a sandbox and drives it from
-`artm-run`'s turn loop — but no turn has been dispatched in anger, because that
-path needs a model call and nothing has made one outside a test. The design and the
+over a pipe-backed supervisor. It has a consumer now — `artm-agent` puts a bash
+from this crate on a pty inside a sandbox and drives it from `artm-run`'s turn
+loop, one process per agent — but no turn has been dispatched in anger, because
+that path needs a model call and nothing has made one outside a test. The
+consumer used to be the daemon; `artmd` no longer depends on this crate, and
+forks a login shell and nothing else. The design and the
 decisions behind it are in [SPEC.md](SPEC.md).
 
 ## What is here

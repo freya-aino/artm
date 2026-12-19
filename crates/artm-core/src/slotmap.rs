@@ -1,11 +1,16 @@
 //! A generational slot map.
 //!
-//! This exists rather than a dependency because the daemon's event loop stores
-//! keys *inside* `epoll_data` and must detect a stale event on a recycled slot.
-//! That is the single nastiest bug class in a hand-rolled epoll loop: a pane dies,
-//! its slot is reused by a new pane, and a queued event for the dead fd writes into
-//! the live one. The generation counter makes that detectable, and `get` returns
-//! `None` instead of the wrong value.
+//! This exists rather than a dependency because artm hands its keys out — over
+//! the wire to clients, and into `state.json` — and must detect a stale one
+//! addressing a recycled slot. That is the nastiest bug class the daemon has: a
+//! pane dies, its slot is reused by a new pane, and a request naming the dead
+//! pane writes into the live one. The generation counter makes that detectable,
+//! and `get` returns `None` instead of the wrong value.
+//!
+//! The rationale used to be narrower — the hand-written `epoll` loop stored keys
+//! *inside* `epoll_data`, so a queued event for a dead fd was the hazard. That
+//! loop is gone (ADR-0033) and the hazard is not: it moved from the kernel's
+//! event queue to every id artm has ever published.
 
 use std::marker::PhantomData;
 
@@ -153,12 +158,6 @@ impl<K: Key, V> SlotMap<K, V> {
         }
         self.len -= 1;
         Some(v)
-    }
-
-    /// Look up by raw slot and generation, as decoded from an `epoll_data` word.
-    #[must_use]
-    pub fn get_raw(&self, slot: u32, generation: u16) -> Option<&V> {
-        self.get(K::from_parts(slot, generation))
     }
 
     pub fn iter(&self) -> impl Iterator<Item = (K, &V)> + '_ {

@@ -254,6 +254,18 @@ pub struct GraphemeArena {
 }
 
 impl GraphemeArena {
+    /// What one interned cluster is charged against a scrollback byte budget.
+    ///
+    /// Eight bytes for the `(offset, len)` index entry plus twenty-four for the
+    /// cluster's own UTF-8 — enough for a seven-scalar ZWJ sequence, and a
+    /// deliberate over-charge for a two-scalar combining pair. Over-charging is
+    /// the safe direction, and not only because under-counting the expensive
+    /// case defeats the budget: **the arena only ever grows.** The bytes a
+    /// scrolled-out row interned are still allocated after that row has been
+    /// evicted, so charging for them while the row is retained is the only
+    /// pressure that keeps the process anywhere near its budget.
+    pub const ESTIMATED_BYTES_PER_ENTRY: usize = 32;
+
     #[must_use]
     pub fn new() -> Self {
         Self::default()

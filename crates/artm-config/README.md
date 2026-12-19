@@ -5,9 +5,16 @@ gate.
 
 **Current state: implemented, and now describing the right world.** Loading,
 layering, provenance, the trust gate and keymap resolution all work and are well
-covered. The schema was reworked after the pivot: the harness, classifier, MCP
-and cache sections are gone and `[provider]`, `[sandbox]`, `[shell]` and `[run]`
-took their place, so `schema_version` is **2**. What is still missing is
+covered. The schema was reworked after the pivot: the classifier, MCP and cache
+sections are gone and `[provider]`, `[sandbox]`, `[shell]` and `[run]` took
+their place, so `schema_version` is **2**. `[[harness]]` came back at that
+version — additively, and as a handful of fields rather than a classifier — so
+the multiplexer can start an agent program and list what it reports; see
+[SPEC.md](SPEC.md#harnesses). `asserts` joined it additively too: it says what a
+reporter speaking for the harness is *allowed to assert*, `state` or `identity`,
+defaulting to `state` so a configuration written before the key keeps meaning
+what it meant. It is a different question from `report`, which says how a state
+is known rather than whether it may be named at all. What is still missing is
 *consumers* — most of what this crate parses has nothing downstream reading it
 yet, because `artm-run`, `artmd` and `artm` are empty. The rules are in
 [SPEC.md](SPEC.md).
@@ -16,14 +23,19 @@ yet, because `artm-run`, `artmd` and `artm` are empty. The rules are in
 
 | Module | Contents | Tests |
 |---|---|---|
-| `schema` | The whole typed config: `Config` and every section | 28 |
-| `layer` | `Document`, `Layer`, `Merged`, `Origin` — TOML-level merging | 9 |
+| `schema` | The whole typed config: `Config` and every section | 33 |
+| `layer` | `Document`, `Layer`, `Merged`, `Origin` — TOML-level merging | 13 |
 | `discover` | `Paths` — XDG roots with per-root env overrides | 3 |
-| `trust` | `TrustStore`, `Verdict`, `strip_exec_keys`, `EXEC_KEYS` | 13 |
-| `keymap` | `Keymap`, `Chord`, `Key`, `Mode`, `Mods`, `KeyProblem` | 19 |
-| `lib` | `Loader`, `Loaded`, `LAYER_FILES` — assembling the layers | 22 |
+| `trust` | `TrustStore`, `Verdict`, `strip_exec_keys`, `EXEC_KEYS` | 14 |
+| `keymap` | `Keymap`, `Chord`, `Key`, `Mode`, `Mods`, `KeyProblem`, `When`, `Focus` | 24 |
+| `lib` | `Loader`, `Loaded`, `LAYER_FILES` — assembling the layers | 31 |
 
-**100 tests, all passing** (was 63 before the rework).
+**137 tests, all passing** (was 63 before the rework). Every row above is from
+`scripts/test.sh artm-config` on 2026-12-13 and four of them were wrong before
+it: this table read 28/9/13/19/22 for a crate that measured 107, which is the
+failure mode the root SPEC's gate table exists to shame — a column nobody
+re-measured. The total was 106 against a measured 107, so it had been wrong for
+longer than any one pass.
 
 ## The configuration surface
 
@@ -41,10 +53,16 @@ What a run is built from, which is what `artm-run` will read:
 [shell.jobs]          max_detached, max_lifetime
 [shell.lease]         human_may_take, idle_release, report_interlude
 [run]                 cwd, max_concurrent, max_turns, max_wall, max_tokens,
-                      on_failure, retry_turns, env, retain*, transcript_max
+                      on_failure, retry_turns, env, retain*, transcript_max,
+                      memory_max, memory_swap_max, pids_max, cpu_percent
+                      — the last four are the run's cgroup leaf, and unset
+                      means "nobody asked" rather than a default
 
 [daemon] [ui] [defaults] [worktree] [notify] [keymap]  — unchanged by the pivot
 [[hook]]              validated and gated; see "Known gaps"
+[[harness]]           name, command, env, worktree, report, asserts — an
+                      agent program the multiplexer can start; gated, because
+                      an entry is an argv
 ```
 
 `BudgetConfig`, `JobsConfig` and `InterruptMax` deliberately *mirror*
@@ -120,7 +138,37 @@ assertion — plus `the_default_keymap_resolves_and_is_free_of_unintended_ambigu
 `a_prefix_binding_is_reported_as_ambiguous_and_both_remain_reachable`,
 `partial_chords_are_recognised_so_input_waits_for_more`,
 `pane_reserved_keys_conflict_only_in_insert_mode`,
-`an_invalid_action_in_a_user_binding_fails_the_load`.
+`an_invalid_action_in_a_user_binding_fails_the_load`, and
+`every_mode_a_binding_can_enter_can_also_be_left` — which is a bug the default
+keymap shipped with: `:` entered command mode, command mode bound nothing, and
+nothing bound is nothing to press to get out. `Keymap::is_escapable` is the
+invariant and `KeyProblem::StrandedMode` is what `artm keys check` says when a
+user's own keymap breaks it. `motions_are_bound_in_every_mode_that_selects` is
+the sibling of that bug, found the same way: the three visual modes bound their
+way out and nothing else, so a selection could be started and never extended,
+and they now carry copy mode's motions, `y` and the search keys.
+
+`when` has tests of its own now that something reads it:
+`an_unknown_when_key_fails_the_load_the_way_an_unknown_action_does` and
+`a_focus_no_pane_role_names_fails_the_load` are the refusals — an unevaluated
+condition is worse than no condition, because a binding that is silently never
+live is indistinguishable from one nobody presses — and
+`when_keys_are_the_ones_the_documentation_names` fails when the closed list
+grows a key this document does not. `a_focus_scoped_binding_is_live_in_that_pane_and_inert_in_the_other`
+is the clause doing its job, and
+`a_binding_with_no_when_clause_is_live_in_every_pane` is the other half: `when`
+*narrows*, it does not require.
+
+The two endings have tests too.
+`plain_d_in_normal_mode_no_longer_detaches` is the trap being gone —
+`d` was `client.detach`, one keystroke and no confirmation, a letter from
+`<C-Space> D`'s dashboard — and
+`the_closing_sequence_is_c_d_twice_and_the_other_endings_are_unchanged` is what
+replaced it, together with the two endings that did not move (`Q` and
+`artm kill-server`).
+`the_detach_chord_is_not_a_passthrough_conflict_because_that_list_is_insert_modes`
+is why binding `<C-d>` in normal mode is allowed at all: the passthrough list
+is consulted only in insert mode, so a shell still gets its EOF.
 
 ## Known gaps
 
@@ -130,22 +178,39 @@ assertion — plus `the_default_keymap_resolves_and_is_free_of_unintended_ambigu
   the load *says so*: a configuration with hooks emits a warning naming
   `artm-run` as the owner of the missing executor. See
   [SPEC.md § Hooks](SPEC.md#hooks).
+- **`BindSpec::when` has a consumer** as of 2026-12-15, which is a gap closing
+  rather than one standing: it is parsed into `When` at load, an unknown key
+  fails that load, and the client evaluates it against the focused pane role.
+  What it still cannot do is let **two** bindings share one chord in one mode —
+  the map is keyed by `(Mode, Chord)` — so the sidebar's `r`/`i`/`K`/`l`/`p` and
+  a focus-dependent `<CR>` are served inside the client's action handlers
+  instead of by the keymap. See
+  [SPEC.md § ADR-0007](SPEC.md#adr-0007--modal-not-prefix-bound) for the cost of
+  the alternative.
 - **`keymap.rs`'s 959 lines have a consumer that nothing drives**: the client's
   `keys::InputRouter` dispatches chords and honours `PassthroughConfig`, but the
   attach loop that would hand it keystrokes is not written. `UiConfig` is partly
   read — `frame_interval` and the two scrollback limits, by `artmd` — and
-  `MouseMode` is read by nothing. Only the vocabulary changed here:
+  `MouseMode` is read by nothing. The two scrollback limits are now validated as
+  well as read: zero is refused for either, because `artm-grid` retains one row
+  whatever the budget says, and a byte budget that makes `scrollback_lines`
+  unreachable is warned about. `scrollback_bytes_max`, not `scrollback_lines`,
+  is the one that bounds memory — see
+  [SPEC.md § `[ui]`](SPEC.md#ui--the-two-scrollback-limits). Only the vocabulary changed here:
   `KeyProblem::HarnessConflict` became `PaneReserveConflict` and
   `passthrough.respect_harness_reserve` became `respect_pane_reserve`, because
   the thing reserving keys is now the program in the pane rather than a harness
   definition. Two default bindings pointing at deleted subsystems
   (`view.mcp_status`, `view.cache_report`, `cache.propose_gc`) are gone, and the
   `cache` and `mcp` action namespaces with them.
-- **No consumer outside this crate** for `DaemonConfig`, `WorktreeConfig`,
-  `NotifyConfig`, `ProviderConfig`, `SandboxConfig`, `ShellConfig` or
-  `RunConfig`. `artm-run` is the intended reader of the last four and is
-  `//! placeholder`. The only live cross-crate use of this crate today is
-  `artm-term`, which imports `Key`, `KeyCode` and `Mods`.
+- **`NotifyConfig` has no consumer** anywhere: nothing notifies. The rest have
+  readers now — `artm-run`'s `settings` converts `ProviderConfig`,
+  `SandboxConfig`, `ShellConfig` and `RunConfig` into the components one run
+  needs, `artmd` reads `DaemonConfig` and the new `[[harness]]` table,
+  `artm-agent` reads the provider and sandbox halves for itself, and `artm-term`
+  imports `Key`, `KeyCode` and `Mods`. `WorktreeConfig` is read where a
+  worktree is created, which is `artmd`'s `SpawnHarness` and `artm-agent`'s
+  startup.
 - **`provider.system_prompt`'s `file` variant** does not resolve relative paths
   yet; `SPEC.md` says it resolves against the config directory that set the key,
   and the provenance table has the information, but nothing joins them.

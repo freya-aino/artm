@@ -1,6 +1,6 @@
 [package]
 name = "artm"
-description = "The artm client: the three-pane terminal, and the CLI that spawns agent runs"
+description = "The artm client: the terminal workbench, and the CLI that spawns agent runs"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -33,3 +33,16 @@ clap.workspace = true
 rustix = { workspace = true, features = ["std", "fs", "net", "event", "process", "stdio"] }
 tracing.workspace = true
 tracing-subscriber.workspace = true
+# Column-correct text layout for everything this crate draws. `artm-grid` has
+# used both since it was written, for the cells a *pane* holds; the client's own
+# chrome counted `chars` and so disagreed with the grid underneath it about how
+# wide a row was. See `paint::fit`.
+unicode-segmentation.workspace = true
+unicode-width.workspace = true
+# Immediate resize. See the root manifest for why this costs no `unsafe`.
+signal-hook.workspace = true
+# `--json`. Already a workspace dependency; the client is the last crate that
+# needed it, because it is the one with a listing to serialise.
+serde_json.workspace = true
+clap_complete.workspace = true
+clap_mangen.workspace = true

@@ -138,6 +138,19 @@ pub const JOURNAL_CAPACITY: usize = 4096;
 /// for the moment the cgroup leaf joined the list — and the better shape
 /// anyway: `cgroup: None` at a call site now says *this pane is not a run*
 /// rather than being the seventh `None` in a row.
+/// What [`Daemon::launch_harness`] needs, named rather than positional.
+struct Launch<'a> {
+    client: ClientId,
+    session: SessionId,
+    spec: &'a artm_config::schema::HarnessSpec,
+    label: Option<&'a str>,
+    cwd: &'a std::path::Path,
+    size: Size,
+    worktree: Option<artm_core::WorktreeId>,
+    run_dir: Option<std::path::PathBuf>,
+    now_ms: u64,
+}
+
 struct Spawn<'a> {
     session: SessionId,
     pane: PaneId,
@@ -149,6 +162,14 @@ struct Spawn<'a> {
     /// does not.
     cgroup: Option<&'a std::path::Path>,
 }
+
+/// The `[[harness]]` entry for artm's own agent, as a refused spawn prints it
+/// to a daemon with none configured. Mirrors `docs/examples/harness.toml`.
+const FIRST_HARNESS: &str = "[[harness]]\n\
+                             name = \"artm-agent\"\n\
+                             command = [\"artm-agent\", \"--no-worktree\"]\n\
+                             report = \"native\"\n\
+                             worktree = true\n";
 
 /// A restart that is waiting for the old child to die.
 ///
@@ -2163,10 +2184,15 @@ impl Daemon {
             return self.fail(
                 client,
                 ErrorCode::NotFound,
+                // With none at all, the entry that would fix it, rather than a
+                // pointer to a SPEC: this is the first thing a new user's first
+                // `artm agent spawn` says, and nothing else walks them to it.
                 if known.is_empty() {
                     format!(
-                        "no harness named {harness:?}; this daemon has none configured — see \
-                         `[[harness]]` in artm-config's SPEC"
+                        "no harness named {harness:?}; this daemon has none configured. artm's \
+                         own agent is one entry in ~/.config/artm/harness.toml:\n\n\
+                         {FIRST_HARNESS}\n\
+                         then `artm agent spawn artm-agent`. docs/examples/harness.toml has more."
                     )
                 } else {
                     format!("no harness named {harness:?}; this daemon has {}", known.join(", "))
@@ -2219,6 +2245,34 @@ impl Daemon {
             session_cwd.clone()
         };
 
+        let worktree =
+            if wants_worktree { None } else { self.reg.get(session).and_then(|s| s.worktree) };
+        self.launch_harness(Launch {
+            client,
+            session,
+            spec: &spec,
+            label,
+            cwd: &cwd,
+            size,
+            worktree,
+            run_dir: None,
+            now_ms,
+        })
+    }
+
+    /// Start a `[[harness]]` in a new pane of `session` and record it as a run:
+    /// the spawning half of [`Self::spawn_harness`], shared with resuming a run
+    /// the daemon lost.
+    ///
+    /// The run gets a directory this daemon names — `artmd-<run id>` under the
+    /// runs directory — exported as [`artm_proto::RUN_DIR_ENV`], unless
+    /// `run_dir` names one already: a resumed run writes where its transcript
+    /// is. Either way the record keeps it, which is what lets the next `R` on
+    /// this run find the conversation.
+    fn launch_harness(&mut self, l: Launch<'_>) -> Vec<Out> {
+        let Launch { client, session, spec, label, cwd, size, worktree, run_dir, now_ms } = l;
+        let harness = spec.name.as_str();
+        let cwd = cwd.to_path_buf();
         // The run's id, minted before the pane because the cgroup leaf is
         // named after it and the leaf has to exist before anything is forked
         // into it. The record itself is still made after the spawn, which is
@@ -2281,8 +2335,10 @@ impl Daemon {
 
         let argv: Vec<std::ffi::OsString> =
             spec.command.iter().map(std::convert::Into::into).collect();
-        let env: Vec<(String, String)> =
+        let run_dir = run_dir.unwrap_or_else(|| self.run_dir_for(run));
+        let mut env: Vec<(String, String)> =
             spec.env.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+        env.push((artm_proto::RUN_DIR_ENV.to_owned(), run_dir.display().to_string()));
         let spawned = self.spawn_program(Spawn {
             session,
             pane,
@@ -2311,14 +2367,13 @@ impl Daemon {
         // The run record now rather than on the harness's first report, so the
         // agent is in the inventory the moment it exists and carries the name
         // of the harness it came from — which an adopted pane cannot.
-        let worktree =
-            if wants_worktree { None } else { self.reg.get(session).and_then(|s| s.worktree) };
         self.runs.insert(RunRecord {
             id: run,
             session,
             pane,
             label: label.map(ToOwned::to_owned),
             harness: Some(spec.name.clone()),
+            run_dir: Some(run_dir),
             worktree,
             state: TaskState::Starting,
             started_ms: now_ms,
@@ -2353,6 +2408,15 @@ impl Daemon {
         // agent it just made: `rebuilt` speaks only to attached clients.
         out.extend(self.reply_with_agent(client, run));
         out
+    }
+
+    /// The run directory this daemon names for `run`.
+    ///
+    /// `artmd-` and the packed id: never a pid (an agent started by hand names
+    /// its directory after its pid, and a packed id is at least 2^32, past any
+    /// pid), and never reused, because the run-id counter survives a restart.
+    fn run_dir_for(&self, run: RunId) -> std::path::PathBuf {
+        self.cfg.paths.run_dir(&format!("artmd-{}", run.raw()))
     }
 
     /// Make a worktree for an agent to work in, or say why not.
@@ -2598,6 +2662,7 @@ impl Daemon {
             pane,
             label: label.clone(),
             harness: None,
+            run_dir: None,
             worktree,
             state: TaskState::Starting,
             started_ms: now_ms,
@@ -2988,11 +3053,7 @@ impl Daemon {
             );
         }
         if self.reg.get(session).and_then(|s| s.panes.get(pane)).is_none() {
-            return self.fail(
-                client,
-                ErrorCode::NotFound,
-                format!("run {run} was in pane {pane}, which no longer exists to restart into"),
-            );
+            return self.resume_lost_run(client, run, &harness, label.as_deref(), now_ms);
         }
 
         // One per pane: asking twice while the first kill is still in flight is
@@ -3016,6 +3077,8 @@ impl Daemon {
             // you press *because* the agent died.
             let mut out = self.conclude_restarted(run, now_ms);
             out.extend(self.apply_pending_restart(pane, now_ms));
+            let replacement = self.runs.by_pane(pane).map_or(run, |r| r.id);
+            out.extend(self.reply_with_agent(client, replacement));
             return out;
         };
         if let Err(e) = self.sup.signal(handle, Signal::Term) {
@@ -3025,7 +3088,101 @@ impl Daemon {
         // Concluded now rather than on the exit, for the reason `signal_pane`
         // concludes a `Kill` now: the decision was taken here, and a client
         // watching the roster should see the old run end when it was ended.
-        self.conclude_restarted(run, now_ms)
+        let mut out = self.conclude_restarted(run, now_ms);
+        // An answer to the asker, because `artm agent restart` waits for one:
+        // the run as it now stands, ended. Its replacement starts when the old
+        // child is reaped, and arrives on the event stream.
+        out.extend(self.reply_with_agent(client, run));
+        out
+    }
+
+    /// `R` on a run whose pane is gone: carry its conversation on in a new
+    /// pane, rather than refusing for want of the old one.
+    ///
+    /// The case this exists for is a daemon restart. Panes do not survive the
+    /// process that owned their ptys, so every run that was live comes back
+    /// `Orphaned` with a pane that resolves to nothing — and its transcript is
+    /// still on disk, in the directory this daemon named for it. So the same
+    /// harness is started in a new pane, pointed at that directory through
+    /// [`artm_proto::RUN_DIR_ENV`], and an agent that finds a transcript there
+    /// resumes it (ADR-0040). It is a new run with a new id, as every restart
+    /// is.
+    ///
+    /// **Offered, never done unasked.** A daemon that respawned every lost
+    /// agent on start would spend money on a machine that has just booted; the
+    /// orphan note names this key, and the person presses it.
+    ///
+    /// Where it comes back is the session the asking client is attached to,
+    /// else the most recently active one (`artm agent restart` is attached to
+    /// nothing): the run's own session did not survive either, and a pane
+    /// needs one.
+    fn resume_lost_run(
+        &mut self,
+        client: ClientId,
+        run: RunId,
+        harness: &str,
+        label: Option<&str>,
+        now_ms: u64,
+    ) -> Vec<Out> {
+        let dir = self.runs.get(run).and_then(|r| r.run_dir.clone());
+        let Some(dir) = dir.filter(|d| artm_run::transcript_path(d).exists()) else {
+            return self.fail(
+                client,
+                ErrorCode::NotFound,
+                format!(
+                    "run {run}'s pane is gone and it left no transcript this daemon can find, so \
+                     there is nothing to carry on. `artm-agent --list-resumable` lists what an \
+                     agent wrote on this machine."
+                ),
+            );
+        };
+        // One agent per conversation: two appending to one transcript would
+        // interleave two runs into a file that then restores as neither.
+        if let Some(other) =
+            self.runs.iter().find(|r| !r.is_over() && r.run_dir.as_deref() == Some(dir.as_path()))
+        {
+            return self.fail(
+                client,
+                ErrorCode::Refused,
+                format!("run {run} is already being carried on, as run {}", other.id),
+            );
+        }
+        let target = self
+            .clients
+            .get(client)
+            .and_then(|c| c.attached)
+            .filter(|s| self.reg.get(*s).is_some())
+            .or_else(|| self.reg.most_recent());
+        let Some(target) = target else {
+            return self.fail(
+                client,
+                ErrorCode::Refused,
+                format!(
+                    "run {run}'s pane is gone, so it comes back in a new one, and this daemon has \
+                     no session to put it in: `artm new` makes one"
+                ),
+            );
+        };
+        let Some(spec) = self.cfg.config.harness.iter().find(|h| h.name == harness).cloned() else {
+            return self.fail(client, ErrorCode::NotFound, format!("no harness named {harness:?}"));
+        };
+        let Some(s) = self.reg.get(target) else {
+            return self.fail(client, ErrorCode::NotFound, format!("no session {target}"));
+        };
+        let (cwd, size) =
+            (s.cwd.clone(), s.panes.values().next().map_or(Size::new(80, 24), |p| p.grid.size()));
+        tracing::info!(%run, dir = %dir.display(), "a lost run is carried on in a new pane");
+        self.launch_harness(Launch {
+            client,
+            session: target,
+            spec: &spec,
+            label,
+            cwd: &cwd,
+            size,
+            worktree: None,
+            run_dir: Some(dir),
+            now_ms,
+        })
     }
 
     /// End the run a restart is replacing, if it has not ended already.
@@ -3094,8 +3251,12 @@ impl Daemon {
 
         let argv: Vec<std::ffi::OsString> =
             spec.command.iter().map(std::convert::Into::into).collect();
-        let env: Vec<(String, String)> =
+        // A directory of its own: a restart in place is a fresh run, and the
+        // conversation it replaces stays where it was written.
+        let run_dir = self.run_dir_for(run);
+        let mut env: Vec<(String, String)> =
             spec.env.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+        env.push((artm_proto::RUN_DIR_ENV.to_owned(), run_dir.display().to_string()));
         let spawned = self.spawn_program(Spawn {
             session: pending.session,
             pane,
@@ -3126,6 +3287,7 @@ impl Daemon {
             pane,
             label: pending.label.clone(),
             harness: Some(spec.name.clone()),
+            run_dir: Some(run_dir),
             worktree: pending.worktree,
             state: TaskState::Starting,
             started_ms: now_ms,
@@ -3988,6 +4150,7 @@ impl Daemon {
                 pane: r.pane,
                 label: r.label.clone(),
                 harness: r.harness.clone(),
+                run_dir: r.run_dir.clone(),
                 state: r.state,
                 started_ms: r.started_ms,
                 summary: r.summary.clone(),
@@ -4098,6 +4261,7 @@ impl Daemon {
                 pane: r.pane,
                 label: r.label.clone(),
                 harness: r.harness.clone(),
+                run_dir: r.run_dir.clone(),
                 worktree: None,
                 state: if was_live { TaskState::Killed } else { r.state },
                 started_ms: r.started_ms,
@@ -5240,6 +5404,36 @@ pub(crate) mod tests {
         );
     }
 
+    /// With no harness at all, the refusal is the fix: the entry for artm's
+    /// own agent, ready to paste, rather than a pointer to a SPEC.
+    #[test]
+    fn a_daemon_with_no_harness_prints_the_entry_that_adds_one() {
+        let mut d = daemon_scripted(vec![alive()]);
+        let c = join(&mut d);
+        let session = create(&mut d, c, "work");
+        let out = d.handle(
+            c,
+            &ClientMsg::SpawnHarness {
+                session,
+                harness: "artm-agent".to_owned(),
+                label: None,
+                branch: None,
+            },
+            20,
+        );
+        let msgs = only(&out, c);
+        let Some(DaemonMsg::Error { code: ErrorCode::NotFound, text }) = msgs.first() else {
+            panic!("refused: {msgs:?}");
+        };
+        assert!(text.contains("[[harness]]"), "{text}");
+        assert!(text.contains(r#"command = ["artm-agent", "--no-worktree"]"#), "{text}");
+        // And it is an entry artm reads as one, not prose that looks like one.
+        let doc =
+            artm_config::Document::parse(FIRST_HARNESS, "harness.toml", artm_config::Layer::User)
+                .expect("the block parses as a configuration layer");
+        assert!(doc.value.get("harness").is_some(), "{:?}", doc.value);
+    }
+
     // ---- what a harness reports ----
 
     /// The pane a session's first pane is, and the token a process in it would
@@ -5979,6 +6173,100 @@ pub(crate) mod tests {
             Some(second),
             "and so does the lookup, which must prefer the live run over the one it replaced"
         );
+    }
+
+    // ---- carrying on a run the daemon lost ----
+
+    /// A daemon that has just restarted with one lost `claude` run whose
+    /// transcript is in `dir`, and a client attached to a fresh session.
+    fn lost_run_in(dir: Option<&std::path::Path>) -> (Daemon, ClientId, SessionId, RunId) {
+        let mut first = daemon_with_harness(harness_spec("claude", false), ScriptedGit::default());
+        let c = join(&mut first);
+        let session = create(&mut first, c, "work");
+        spawn_claude(&mut first, c, session);
+        let run = first.runs.iter().next().expect("a run").id;
+        let mut saved = first.state_snapshot(2);
+        saved.runs[0].run_dir = dir.map(std::path::Path::to_path_buf);
+
+        let mut second = daemon_with_harness(harness_spec("claude", false), ScriptedGit::default());
+        second.restore(&saved, 100);
+        let c = join(&mut second);
+        let session = create(&mut second, c, "again");
+        attach_to(&mut second, c, session);
+        (second, c, session, run)
+    }
+
+    fn transcript_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("artmd-lost-{tag}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a scratch dir");
+        std::fs::write(artm_run::transcript_path(&dir), b"").expect("a transcript");
+        dir
+    }
+
+    /// The directory is the daemon's to name, and the record keeps it: that is
+    /// the whole of what lets a later `R` find the conversation.
+    #[test]
+    fn a_spawned_harness_writes_in_a_directory_the_daemon_named_and_kept() {
+        let mut d = daemon_with_harness(harness_spec("claude", false), ScriptedGit::default());
+        let c = join(&mut d);
+        let session = create(&mut d, c, "work");
+        spawn_claude(&mut d, c, session);
+        let r = d.runs.iter().next().expect("a run");
+        assert_eq!(r.run_dir, Some(d.cfg.paths.run_dir(&format!("artmd-{}", r.id.raw()))));
+        let saved = d.state_snapshot(5);
+        assert_eq!(saved.runs[0].run_dir, r.run_dir, "and it is written down with the run");
+    }
+
+    #[test]
+    fn r_on_a_lost_run_carries_its_transcript_on_in_a_new_pane_once() {
+        let dir = transcript_dir("resume");
+        let (mut d, c, session, lost) = lost_run_in(Some(&dir));
+        let out =
+            d.handle(c, &ClientMsg::RunControl { run: lost, action: RunAction::Restart }, 110);
+        assert!(!only(&out, c).iter().any(|m| matches!(m, DaemonMsg::Error { .. })), "{out:?}");
+
+        let new = d.runs.iter().find(|r| r.id != lost).expect("a second run");
+        assert_eq!(new.session, session, "in the session the asker is attached to");
+        assert_eq!(new.run_dir.as_deref(), Some(dir.as_path()), "writing where the transcript is");
+        assert_eq!(new.harness.as_deref(), Some("claude"));
+        assert!(d.reg.get(session).and_then(|s| s.pane(new.pane)).and_then(|p| p.pty).is_some());
+
+        let again =
+            d.handle(c, &ClientMsg::RunControl { run: lost, action: RunAction::Restart }, 120);
+        let refused = only(&again, c).iter().any(
+            |m| matches!(m, DaemonMsg::Error { text, .. } if text.contains("already being carried on")),
+        );
+        assert!(refused, "two agents appending to one transcript is neither: {again:?}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn r_on_a_lost_run_with_no_transcript_says_where_to_look() {
+        let (mut d, c, _, lost) = lost_run_in(None);
+        let out =
+            d.handle(c, &ClientMsg::RunControl { run: lost, action: RunAction::Restart }, 110);
+        let said = only(&out, c).iter().any(
+            |m| matches!(m, DaemonMsg::Error { text, .. } if text.contains("--list-resumable")),
+        );
+        assert!(said, "{out:?}");
+        assert_eq!(d.runs.len(), 1, "and nothing was started");
+    }
+
+    /// `artm agent restart` is attached to nothing, so the run comes back in
+    /// the session most recently used — and the command gets its answer.
+    #[test]
+    fn a_lost_run_restarted_from_the_command_line_comes_back_in_the_latest_session() {
+        let dir = transcript_dir("detached");
+        let (mut d, _, session, lost) = lost_run_in(Some(&dir));
+        let loose = join(&mut d);
+        let out =
+            d.handle(loose, &ClientMsg::RunControl { run: lost, action: RunAction::Restart }, 110);
+        let answered = only(&out, loose)
+            .iter()
+            .any(|m| matches!(m, DaemonMsg::AgentList(a) if a.len() == 1 && a[0].run != lost));
+        assert!(answered, "the command is told what it started: {out:?}");
+        assert!(d.runs.iter().any(|r| r.id != lost && r.session == session));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// Restarting an agent that is already gone is the common case — it is

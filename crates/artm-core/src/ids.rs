@@ -20,9 +20,22 @@ use crate::slotmap::Key;
 macro_rules! define_id {
     ($(#[$m:meta])* $name:ident, $prefix:literal) => {
         $(#[$m])*
-        #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+        #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
         #[serde(transparent)]
         pub struct $name(NonZeroU64);
+
+        /// Through [`Self::from_raw`], so an id read off the wire or out of a
+        /// file is held to the same rule as one rebuilt by hand: a packed id
+        /// whose slot half is zero is not one `from_parts` can produce, and
+        /// `slot()` on it would compute `0 - 1`.
+        impl<'de> Deserialize<'de> for $name {
+            fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+                let raw = u64::deserialize(d)?;
+                Self::from_raw(raw).ok_or_else(|| {
+                    serde::de::Error::custom(format!("{raw} is not a valid {} id", Self::PREFIX))
+                })
+            }
+        }
 
         impl $name {
             /// The prefix used when displaying this id, e.g. `"pane"`.
@@ -35,9 +48,15 @@ macro_rules! define_id {
 
             /// Rebuild an id from its raw packed form.
             ///
-            /// Returns `None` for zero, which is never a valid id.
+            /// Returns `None` for zero, which is never a valid id, and for an id
+            /// whose slot half is zero, which no `from_parts` produces.
             #[must_use]
             pub const fn from_raw(raw: u64) -> Option<Self> {
+                // The low 32 bits hold `slot + 1` and are never zero in an id
+                // `from_parts` made; one that is zero would underflow `slot()`.
+                if raw & 0xffff_ffff == 0 {
+                    return None;
+                }
                 match NonZeroU64::new(raw) {
                     Some(n) => Some(Self(n)),
                     None => None,
@@ -178,6 +197,17 @@ mod tests {
         let id = WorktreeId::from_parts(9, 2);
         assert_eq!(WorktreeId::from_raw(id.raw()), Some(id));
         assert_eq!(WorktreeId::from_raw(0), None);
+    }
+
+    /// `1 << 32` is non-zero and has a zero slot half: a generation with no
+    /// slot, which `from_parts` never makes and `slot()` cannot read.
+    #[test]
+    fn a_raw_id_with_no_slot_is_refused_by_hand_and_by_serde() {
+        assert_eq!(PaneId::from_raw(1 << 32), None);
+        assert!(serde_json::from_str::<PaneId>(&(1_u64 << 32).to_string()).is_err());
+        let id = PaneId::from_parts(3, 2);
+        let back: PaneId = serde_json::from_str(&id.raw().to_string()).expect("a real id reads");
+        assert_eq!(back, id);
     }
 
     #[test]

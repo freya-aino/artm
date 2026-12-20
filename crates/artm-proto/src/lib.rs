@@ -35,8 +35,8 @@ pub use frame::{
     HEADER_LEN, MAX_PAYLOAD, PushResult,
 };
 pub use handshake::{
-    AGENT_ENV, DEFAULT_SESSION, Negotiated, SESSION_ENV, agent_token, lock_path, parse_agent_token,
-    socket_dir, socket_path,
+    AGENT_ENV, DEFAULT_SESSION, Negotiated, RUN_DIR_ENV, SESSION_ENV, agent_token, lock_path,
+    parse_agent_token, socket_dir, socket_path,
 };
 pub use msg::{
     AgentClaim, AgentReport, AgentSummary, ClaimedIdentity, ClientCaps, ClientMsg, DaemonMsg,

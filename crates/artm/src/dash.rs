@@ -205,9 +205,13 @@ pub fn describe(
         Payload::Run(RunEvent::Finished { run, duration_ms, .. }) => {
             Some(format!("{} in {}", run_line(roster, *run), human_ms(*duration_ms)))
         }
+        // The remedy named with the fact, and with this run's id in it: the
+        // daemon named the run's directory, so it can find the conversation
+        // again, and nothing else on screen said it could.
         Payload::Run(RunEvent::Orphaned { run }) => Some(format!(
-            "{} orphaned — the daemon restarted and the process is gone",
-            run_line(roster, *run)
+            "{} orphaned — the daemon restarted and the process is gone; {}",
+            run_line(roster, *run),
+            orphan_remedy(*run)
         )),
         // A sample, not a transition. `TopicSet::monitoring` does not even ask
         // for these; the branch is here so that a daemon that sends one anyway
@@ -283,6 +287,13 @@ pub fn describe(
 /// what belongs in a line somebody reads.
 fn session_phrase(names: &HashMap<SessionId, String>, id: SessionId) -> String {
     names.get(&id).map_or_else(|| id.to_string(), |name| format!("session {name}"))
+}
+
+/// What to do about a run the daemon lost, in the words both the dash and the
+/// attached client use.
+#[must_use]
+pub fn orphan_remedy(run: RunId) -> String {
+    format!("`artm agent restart {run}` carries its conversation on in a new pane")
 }
 
 /// A run as the roster draws it, unclipped.
@@ -393,6 +404,19 @@ mod tests {
     fn stamped(events: &[Event]) -> Vec<String> {
         let mut watcher = Watcher::new();
         events.iter().filter_map(|e| watcher.absorb(e)).collect()
+    }
+
+    /// A run the daemon lost says how to carry it on: the conversation is on
+    /// disk, and nothing on screen used to name the command that reads it.
+    #[test]
+    fn an_orphaned_run_names_the_way_to_carry_it_on() {
+        let out = lines(&[
+            started(run(1), "fix"),
+            event(2, Payload::Run(RunEvent::Orphaned { run: run(1) })),
+        ]);
+        let line = out.last().expect("an orphan is worth a line");
+        assert!(line.contains("orphaned"), "{line}");
+        assert!(line.contains("artm agent restart run:1"), "the remedy, for this run: {line}");
     }
 
     /// `artm dash` is "cheap enough to leave open", and a stream left open for

@@ -66,16 +66,15 @@ could never have caught it: by the time it runs there is one binding and nothing
 to compare against. [`keymap`](../artm-config/src/keymap.rs) now asserts the
 property on the table itself, which is where a duplicate is still visible.
 
-**One chord of the keymap, and nine honest refusals.** `DEFAULT_BINDINGS` is
-160 chords and [`attach`](src/attach.rs) has an arm for 159 of them — a figure
+**One chord of the keymap, and seven honest refusals.** `DEFAULT_BINDINGS` is
+158 chords and [`attach`](src/attach.rs) has an arm for 157 of them — a figure
 that was *twelve* on 2026-12-13 before nine parallel passes landed, and the
 count is a measurement rather than a claim: the script behind it diffs the
 action names `action()` and [`copy`](src/copy.rs) match against the keymap's
-own table. Nine of those arms are **refusals that name what is missing** rather
+own table. Seven of those arms are **refusals that name what is missing** rather
 than keys that work: `<C-Space> c` (there is no cancel rung — see
 [artm-proto's SPEC](../artm-proto/SPEC.md)), `<C-Space> b` (no broadcast on the
-wire), `<C-Space> M` and `<C-Space> f` (nothing names a workspace; the only
-message taking a `WorktreeId` deletes it), `g p`/`g n` and `g o` (artm-shell
+wire), `g p`/`g n` and `g o` (artm-shell
 marks prompts with a nonce-signed OSC 133 and nothing carries the mark to a
 client; and artm starts no processes), and `S`/`V`, which do the agent half of
 *split-then-spawn* because `SpawnHarness` names a session rather than a pane.
@@ -140,7 +139,10 @@ client-side fan-out would reach only the attached session's agents while typing
 into whatever the rest are running (see `BROADCAST_REFUSAL` in
 [`attach`](src/attach.rs)). `workspace.picker` and `worktree.picker` keep the
 sidebar redirect, because nothing on the wire names a workspace and nothing
-takes a `WorktreeId` but a removal. And `<C-Space> F`'s message goes out intact
+takes a `WorktreeId` but a removal — and since 2026-12-20 they are **not bound
+by default** (they were `<C-Space> M` and `<C-Space> f`): a key in the which-key
+panel whose only answer is that it does nothing is documentation wearing a
+keybinding. A user who binds them gets the redirect. And `<C-Space> F`'s message goes out intact
 but **this daemon refuses it** — `CreateSession { branch }` is answered with
 "this daemon does not create worktrees yet", because artm-worktree's create path
 is not wired to session creation — so the key works as far as this crate's half

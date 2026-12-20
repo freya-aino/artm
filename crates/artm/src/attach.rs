@@ -1198,6 +1198,22 @@ impl<D: Duplex> Attachment<D> {
         self.needs_paint = true;
     }
 
+    /// **Into the sidebar means out of insert mode**, by any route: the
+    /// directional focus keys, the pickers and a click.
+    ///
+    /// The sidebar takes no typing, so insert mode there only turned `j` and
+    /// `k` into "the tree pane takes no typing" — `<C-Space> h` landed the user
+    /// in a list they could not move through without a second `<C-Space>` per
+    /// keystroke. Normal mode is where the sidebar's own keys live; `<CR>` on a
+    /// row goes back to insert, as it always has. One function so the keyboard
+    /// and the mouse cannot come to disagree about what mode a pane is in,
+    /// which is how the click path was first missed.
+    fn leave_insert_for_the_sidebar(&mut self) {
+        if self.bench.focus() == PaneRole::Tree && self.router.mode() == Mode::Insert {
+            self.router.set_mode(Mode::Normal);
+        }
+    }
+
     /// What the row is saying, or `""`.
     ///
     /// The whole of what a reader needs: expiry is `Self::expire_note`'s job
@@ -1736,6 +1752,14 @@ impl<D: Duplex> Attachment<D> {
                     // After the fold, so the notification reports the state the
                     // roster now holds rather than the one it is leaving.
                     self.queue_notification(ev);
+                    // An agent the daemon lost is a dead end on screen unless
+                    // something says the conversation can be carried on.
+                    if let Payload::Run(RunEvent::Orphaned { run }) = &ev.payload {
+                        self.note(format!(
+                            "an agent was orphaned by a daemon restart; {}",
+                            crate::dash::orphan_remedy(*run)
+                        ));
+                    }
                 }
                 self.spaces.apply_all(events);
                 // A project or an agent that turned up while attached is
@@ -1822,10 +1846,31 @@ impl<D: Duplex> Attachment<D> {
     /// must not throw the user back to the session's focused pane when they
     /// had jumped somewhere else.
     fn adopt(&mut self, snap: &SessionSnapshot) {
+        // **A pane whose shell exited, gone from the layout that follows.** The
+        // daemon closes a plain shell's pane when the shell exits
+        // (`close_if_shell`), and the only thing it says first is `PaneExit` —
+        // a transient note about a death, not about a split disappearing from
+        // under the user. The wire has no note for it and does not need one:
+        // this client recorded the exit, and it can see the pane is not in the
+        // new layout.
+        let closed: Vec<artm_core::PaneId> = if Some(snap.summary.id) == self.session {
+            self.panes
+                .iter()
+                .filter(|p| p.exited.is_some() && !snap.panes.iter().any(|q| q.id == p.id))
+                .map(|p| p.id)
+                .collect()
+        } else {
+            Vec::new()
+        };
         self.session = Some(snap.summary.id);
         self.session_name = snap.summary.name.clone();
         self.spaces.set_current(snap.summary.id);
         self.panes = snap.panes.clone();
+        match closed.as_slice() {
+            [] => {}
+            [pane] => self.note(format!("pane {pane} closed with its shell")),
+            many => self.note(format!("{} panes closed with their shells", many.len())),
+        }
         let moved = self.active_window.is_some_and(|w| w != snap.active_window);
         self.active_window = Some(snap.active_window);
         self.session_focus = Some(snap.focus);
@@ -2561,6 +2606,7 @@ impl<D: Duplex> Attachment<D> {
                     rects.into_iter().find(|(_, r)| r.contains(Pos::new(m.col, m.row)))
             {
                 self.bench.focus_role(role);
+                self.leave_insert_for_the_sidebar();
                 self.needs_paint = true;
             }
             // A press replaces whatever was selected. **A press that lands
@@ -2970,16 +3016,7 @@ impl<D: Duplex> Attachment<D> {
                 {
                     self.note(format!("nothing to the {} of here", dir_name(dir)));
                 }
-                // **Into the sidebar means out of insert mode.** The sidebar
-                // takes no typing, so insert mode there only turned `j` and `k`
-                // into "the tree pane takes no typing" — `<C-Space> h` landed
-                // the user in a list they could not move through without a
-                // second `<C-Space>` per keystroke. Normal mode is where the
-                // sidebar's own keys live; `<CR>` on a row goes back to
-                // insert, as it always has.
-                if self.bench.focus() == PaneRole::Tree && self.router.mode() == Mode::Insert {
-                    self.router.set_mode(Mode::Normal);
-                }
+                self.leave_insert_for_the_sidebar();
             }
             "pane.equalize" => {
                 self.bench.equalize();
@@ -3068,11 +3105,7 @@ impl<D: Duplex> Attachment<D> {
             // gesture is deletion is not what this key means.
             "workspace.picker" | "worktree.picker" => {
                 self.bench.focus_role(PaneRole::Tree);
-                // Normal mode, so `j` and `k` move through the chooser: see
-                // `pane.focus_left` above.
-                if self.router.mode() == Mode::Insert {
-                    self.router.set_mode(Mode::Normal);
-                }
+                self.leave_insert_for_the_sidebar();
                 if self.tree.cursor().is_none() {
                     self.move_cursor(1);
                 }
@@ -4054,8 +4087,19 @@ impl<D: Duplex> Attachment<D> {
             return Ok(());
         }
         match self.tree.cursor() {
+            // **Insert only where the view gets the focus**, which is the rule
+            // the agent rows follow: `attach_to` focuses the view at once for
+            // the session already showing, and the keys after `<CR>` are typing
+            // there. Another session's layout has not arrived yet, the sidebar
+            // keeps the focus until it does, and insert mode in the sidebar is
+            // what `leave_insert_for_the_sidebar` exists to undo.
             Some(crate::tree::Node::Project(_)) | Some(crate::tree::Node::Tab(_)) => {
-                self.attach_selected()
+                self.attach_selected()?;
+                if self.bench.focus() == PaneRole::View {
+                    self.router.set_mode(Mode::Insert);
+                    self.clear_note();
+                }
+                Ok(())
             }
             Some(crate::tree::Node::Agent(_)) | Some(crate::tree::Node::Terminal(_)) => {
                 self.bench.focus_role(PaneRole::View);
@@ -7922,6 +7966,22 @@ mod tests {
         );
     }
 
+    /// A click into the sidebar leaves insert mode, as the focus keys do: the
+    /// two input devices must agree about what mode a pane is in, or `j` after
+    /// a click is refused as typing where `j` after `<C-Space> h` moves.
+    #[test]
+    fn clicking_into_the_sidebar_from_insert_mode_switches_to_normal() {
+        let g = grid_with("text", Size::new(60, 39));
+        let (mut a, _peer) = attached_for_the_mouse(&g);
+        a.bench.focus_role(PaneRole::View);
+        a.router.set_mode(Mode::Insert);
+        let roster = a.bench.content_rect(SCREEN, PaneRole::Tree).expect("fits");
+        let click = sgr(0, roster.x + 1, roster.y + 1, true);
+        let (_exit, _b) = drive(&mut a, &[&click]);
+        assert_eq!(a.bench.focus(), PaneRole::Tree);
+        assert_eq!(a.router.mode(), Mode::Normal, "so j and k are the sidebar's keys");
+    }
+
     /// The scroll wheel is reported through the same mechanism as a click and
     /// used to decode as one. A user scrolling to look at something must not
     /// find their selection silently replaced by a one-cell one.
@@ -8826,6 +8886,34 @@ mod tests {
         );
     }
 
+    /// A shell that exits beside a live pane takes its pane with it, and the
+    /// client says so when the layout without it arrives: the daemon's only
+    /// word was the exit, and a split that vanishes with no word is a split
+    /// the user goes looking for.
+    #[test]
+    fn a_pane_closed_with_its_shell_is_named_when_the_layout_drops_it() {
+        let g0 = grid_with("alive", Size::new(60, 39));
+        let g1 = grid_with("exiting", Size::new(60, 39));
+        let (mut a, mut peer) =
+            attached(vec![pane(0, None), pane(1, None)], &[(pane_id(0), &g0), (pane_id(1), &g1)]);
+        let mut backend = NullBackend::new(SCREEN);
+        peer.say(&DaemonMsg::PaneExit { pane: pane_id(1), code: Some(0), signal: None })
+            .expect("say");
+        peer.say(&DaemonMsg::Attached {
+            session: Box::new(snapshot(vec![pane(0, None)])),
+            epoch: 2,
+        })
+        .expect("say");
+        let mut wire = Scripted::wire_only();
+        let _ = a.step(&mut wire, &mut backend).expect("step");
+        let _ = a.step(&mut wire, &mut backend).expect("step");
+        assert!(
+            a.note_text().contains(&format!("pane {} closed with its shell", pane_id(1))),
+            "{}",
+            a.note_text()
+        );
+    }
+
     /// The motivating case. A session whose only shell exited had no key at
     /// all that produced another one: typing is refused, and every layout
     /// action reported itself. `s` is the way out, and it works because the
@@ -9512,9 +9600,13 @@ mod tests {
     #[test]
     fn the_two_pickers_with_no_rows_to_draw_still_point_at_the_sidebar() {
         let (mut a, _p, _g) = plain_shell();
-        for (keys, expect) in [(&b"\x00M"[..], "workspace"), (&b"\x00f"[..], "worktree")] {
-            press(&mut a, keys);
-            assert!(a.picker_rows().is_none(), "no box for {expect}");
+        // Not bound by default any more -- a key whose only answer is that it
+        // does nothing does not belong in the which-key panel -- so reached as
+        // a user who bound them would reach them.
+        for action in ["workspace.picker", "worktree.picker"] {
+            a.bench.focus_role(PaneRole::View);
+            a.action(action, 1).expect("the action must not fail");
+            assert!(a.picker_rows().is_none(), "no box for {action}");
             assert_eq!(a.bench.focus(), PaneRole::Tree, "the sidebar is the chooser");
             assert!(a.note_text().contains("sidebar is the chooser"), "{}", a.note_text());
         }
@@ -9692,6 +9784,21 @@ mod tests {
         a.action("tree.enter", 1).expect("the action must not fail");
         assert_eq!(a.router.mode(), Mode::Insert);
         assert_eq!(a.bench.focus(), PaneRole::View, "and focus has not moved");
+    }
+
+    /// `<CR>` on the project already showing focuses its view, as on an agent
+    /// row, and so starts typing as an agent row does: the first keystrokes
+    /// after it used to be motions.
+    #[test]
+    fn enter_on_the_project_already_showing_starts_typing() {
+        let (mut a, _peer, _g) = plain_shell();
+        let session = a.session.expect("attached");
+        a.bench.focus_role(PaneRole::Tree);
+        a.router.set_mode(Mode::Normal);
+        a.tree.select(crate::tree::Node::Project(session));
+        a.action("tree.enter", 1).expect("the action must not fail");
+        assert_eq!(a.bench.focus(), PaneRole::View);
+        assert_eq!(a.router.mode(), Mode::Insert, "and the next keystroke is typing");
     }
 
     /// A group header is not a place. Focusing the view for it would leave the

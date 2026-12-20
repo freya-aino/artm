@@ -79,6 +79,11 @@ pub struct RunState {
     /// name to invent for it.
     #[serde(default)]
     pub harness: Option<String>,
+    /// Where the run writes its transcript, when this daemon named it.
+    /// `default` so an older `state.json` reads: its runs were named by their
+    /// own pid, which nothing recorded, and they cannot be resumed with `R`.
+    #[serde(default)]
+    pub run_dir: Option<std::path::PathBuf>,
     pub state: TaskState,
     pub started_ms: u64,
     pub summary: Option<String>,
@@ -281,6 +286,7 @@ mod tests {
                 pane: PaneId::from_parts(0, 1),
                 label: Some("review".into()),
                 harness: None,
+                run_dir: None,
                 state: TaskState::Working,
                 started_ms: 1,
                 summary: None,

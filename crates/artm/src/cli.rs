@@ -292,6 +292,32 @@ pub enum AgentVerb {
     Spawn(SpawnArgs),
     /// Every agent this daemon knows of, in every session.
     Ls,
+    /// Start a run's harness again, as `R` does in the sidebar.
+    ///
+    /// A run whose pane is still there is killed and restarted in that pane. A
+    /// run the daemon lost when it restarted — its pane went with the old
+    /// process — carries its conversation on in a new pane of the session you
+    /// are attached to, or the most recent one. Either way it is a new run.
+    #[command(alias = "resume")]
+    Restart(RestartArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct RestartArgs {
+    /// The run, as `artm agent ls` and `artm dash` print it: `run:3`, or `3`.
+    #[arg(value_parser = parse_run_id)]
+    pub run: artm_core::RunId,
+}
+
+fn parse_run_id(s: &str) -> std::result::Result<artm_core::RunId, String> {
+    let digits = s.strip_prefix("run:").unwrap_or(s);
+    let slot: u32 = digits.parse().map_err(|_| {
+        format!(
+            "{s:?} is not a run id. `artm agent ls` prints them as `run:3`, and `3` is accepted \
+             too."
+        )
+    })?;
+    Ok(<artm_core::RunId as artm_core::Key>::from_parts(slot, 1))
 }
 
 /// Worktrees, as something to look at and something to remove.
@@ -679,6 +705,9 @@ pub fn request(verb: &Verb, session: Option<artm_core::SessionId>) -> Option<Cli
             Some(ClientMsg::CheckProvider { probe: *probe })
         }
         Verb::Agent(AgentVerb::Ls) => Some(ClientMsg::ListAgents),
+        Verb::Agent(AgentVerb::Restart(a)) => {
+            Some(ClientMsg::RunControl { run: a.run, action: artm_proto::RunAction::Restart })
+        }
         Verb::Agent(AgentVerb::Spawn(a)) => session.map(|s| ClientMsg::SpawnHarness {
             session: s,
             harness: a.harness.clone(),
@@ -2152,6 +2181,23 @@ mod tests {
             !needs_session(&verb(&["worktree", "ls"])),
             "a worktree is not addressed through a session"
         );
+    }
+
+    /// A lost run is restarted by the id the listing printed, under either
+    /// name: `resume` is what a person carrying a conversation on reaches for.
+    #[test]
+    fn a_run_is_restarted_by_the_id_the_listing_printed_under_either_name() {
+        let id = <artm_core::RunId as artm_core::Key>::from_parts(3, 1);
+        assert_eq!(format!("{id}"), "run:3", "the printed form is what `restart` takes");
+        for args in [["agent", "restart", "run:3"], ["agent", "resume", "3"]] {
+            match request(&verb(&args), None).expect("a request") {
+                ClientMsg::RunControl { run, action: artm_proto::RunAction::Restart } => {
+                    assert_eq!(run, id, "{args:?}");
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+        assert!(!needs_session(&verb(&["agent", "restart", "3"])), "a run is not a session");
     }
 
     /// A refusal prints every reason, because fixing one of three and trying

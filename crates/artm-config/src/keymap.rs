@@ -1086,7 +1086,11 @@ pub const DEFAULT_BINDINGS: &[(&str, &str, &str, When, &str)] = &[
     ("normal", "<CR>", "tree.enter", When::EVERYWHERE, "open what the cursor is on"),
     ("normal", "P", "session.picker", When::EVERYWHERE, "switch to another project"),
     ("normal", "O", "session.new", When::EVERYWHERE, "start a new project"),
-    ("normal", "M", "workspace.picker", When::EVERYWHERE, "switch to another workspace"),
+    // `M` (`workspace.picker`) and `f` (`worktree.picker`) are not bound by
+    // default: both only focus the sidebar and say the wire has nothing to
+    // choose from yet, and a key in the which-key panel that explains it does
+    // nothing is documentation wearing a keybinding. The actions still exist
+    // for a user who binds them, and come back here when the wire does.
     // --- copy mode motions ---
     ("copy", "h", "copy.left", When::EVERYWHERE, "left one column"),
     ("copy", "j", "copy.down", When::EVERYWHERE, "down one line"),
@@ -1254,7 +1258,6 @@ pub const DEFAULT_BINDINGS: &[(&str, &str, &str, When, &str)] = &[
         When::EVERYWHERE,
         "show what has happened since you attached",
     ),
-    ("normal", "f", "worktree.picker", When::EVERYWHERE, "go to a worktree artm made"),
     ("normal", "F", "worktree.new_session", When::EVERYWHERE, "start a project on a new branch"),
     ("normal", "c", "run.cancel", When::EVERYWHERE, "cancel what this agent is doing"),
     ("normal", "?", "view.which_key", When::EVERYWHERE, "show these keys"),

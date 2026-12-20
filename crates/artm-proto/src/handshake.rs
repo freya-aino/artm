@@ -40,6 +40,18 @@ pub const SESSION_ENV: &str = "ARTM_SESSION";
 /// is. The token names the session and the pane together.
 pub const AGENT_ENV: &str = "ARTM_AGENT";
 
+/// The environment variable the daemon exports into a harness it spawns,
+/// naming the run directory that run is to write in.
+///
+/// **This is what joins a daemon's run id to the transcript on disk.** An agent
+/// started by hand names its directory after its pid, which nothing else knows,
+/// so a run the daemon lost could be carried on only by somebody who went
+/// looking for it. A directory the daemon chose is one it can hand back: a
+/// harness that finds a transcript already in it carries that conversation on
+/// rather than starting a new one — which is how `R` on a lost run resumes it.
+/// A harness that writes no transcript ignores it.
+pub const RUN_DIR_ENV: &str = "ARTM_RUN_DIR";
+
 /// Mint the value of [`AGENT_ENV`] for one pane.
 ///
 /// Hex, dotted, and deliberately not a format anybody is invited to build by

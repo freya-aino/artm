@@ -1748,6 +1748,7 @@ workspace, so they are specified rather than optional:
 | `artm dash` | Monitoring view: run states only, no cell content |
 | `artm agent ls` | Every agent this daemon knows of, in every session |
 | `artm agent spawn <harness> [--branch]` | Start a configured harness in a pane of its own, in the background |
+| `artm agent restart <run>` (alias `resume`) | `R` from the command line: restart in place, or carry a run the daemon lost on in a new pane |
 | `artm agent report <state> [--note] [--derived] [--source] [--seq] [--harness] [--pid]` | What a harness says about itself, run **from inside its own pane** |
 | `artm agent waiting\|working\|done` | The three of those a harness actually needs |
 | `artm agent release [--source]` | This reporter is no longer speaking for the agent, which is not a state |

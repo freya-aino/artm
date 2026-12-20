@@ -90,6 +90,23 @@ cargo build --release          # if you are working on it rather than using it
 because an agent is a process of its own. `artmd --no-provider` serves
 everything else and says up front that it can answer no provider check.
 
+**The first agent needs one entry**, because artm ships no harness of its own:
+a default that runs a program is exactly what the trust gate exists to make
+deliberate. Put this in `~/.config/artm/harness.toml` (more in
+[docs/examples/harness.toml](docs/examples/harness.toml)), then spawn it:
+
+```toml
+[[harness]]
+name = "artm-agent"
+command = ["artm-agent", "--no-worktree"]
+report = "native"
+worktree = true
+```
+
+```sh
+./target/release/artm agent spawn artm-agent    # it opens on the vendor list
+```
+
 ```sh
 ./target/release/artm provider check            # what a run would use
 ./target/release/artm provider check --probe    # and whether it actually works
@@ -314,7 +331,13 @@ locking anywhere in `artmd`, and every crate below it owns its state behind
    back into a live run and `--list-resumable` says what there is, which closes
    the recovering half of
    [ADR-0040](SPEC.md#adr-0040--a-run-is-recoverable-and-the-transcript-is-what-makes-it-so)
-   for a standalone agent. The daemon's eager spawn is still unbuilt.
+   for a standalone agent. Since 2026-12-20 the daemon's half exists too: it
+   names each harness's run directory, keeps it in `state.json`, and
+   `artm agent restart <run>` (alias `resume`) on a run lost to a daemon
+   restart carries its conversation on in a new pane. An orphaned run names
+   that command, with its id, in `artm dash`, the event log and the attached
+   client's status row. Nothing respawns unasked — a deliberate choice, not a
+   gap (ADR-0040).
 2. **`artm attach` has no `SIGWINCH`.** What stood here — "serves twelve chords"
    — stopped being true on 2026-12-13: the loop has an arm for 159 of the
    keymap's 160 chords, nine of them refusals that name what is missing, and the
@@ -444,14 +467,12 @@ locking anywhere in `artmd`, and every crate below it owns its state behind
     view's lines, and the frame plus a one-off hint is the answer rather than a
     different renderer, because a host terminal selects its own screen and no
     renderer changes that
-    ([ADR-0044](SPEC.md#adr-0044--a-selection-belongs-to-artm-or-to-the-terminal-and-the-frame-says-which));
-    and `artm-agent` still resolves its credential before its chat exists, so a
-    missing key is a diagnostic in the shell instead of a line in the interface
-    with the way to fix it
-    ([ADR-0045](SPEC.md#adr-0045--artm-agent-opens-before-it-can-fail)). With
-    them, two smaller things a user meets immediately: a session with no name
-    given is still called `0`, and `<CR>` on an agent in the sidebar attaches
-    rather than entering the pane.
+    ([ADR-0044](SPEC.md#adr-0044--a-selection-belongs-to-artm-or-to-the-terminal-and-the-frame-says-which)).
+    The fourth, [ADR-0045](SPEC.md#adr-0045--artm-agent-opens-before-it-can-fail),
+    **is** built — `artm-agent` opens on the vendor list and a missing key is a
+    line in the interface — and so is `<CR>` on an agent in the sidebar, which
+    enters the pane in insert mode. What a user still meets immediately: a
+    session with no name given is still called `0`.
 11. **The isolation stack is two layers deep, and two more are specified.** A
     sandboxed command is bounded by `bwrap`'s namespaces and mounts, and — since
     2026-12-13 — by a cgroup v2 leaf the daemon creates per run: `pids.max`
@@ -503,16 +524,16 @@ locking anywhere in `artmd`, and every crate below it owns its state behind
     because gap 1 means no model has ever run a command here. The mechanism is
     proven and the scenario is not, which is the same sentence as gap 1 in a
     different place.
-14. **A conversation is written down and never read back.** A real run appends
-    every message to `conversation.jsonl` in its run directory as the turn
+14. **A lost run is carried on when asked, and only a daemon-started one.** A
+    real run appends every message to `conversation.jsonl` as the turn
     happens, and the reader that restores one — torn tail dropped, torn middle
-    refused, unknown version refused — is implemented and tested. Nothing calls
-    it: resuming an agent from its transcript is the daemon's eager spawn, and
-    that is blocked on separating `spawn_harness`'s spawning half from its
-    reporting half
+    refused, unknown version refused — is called by `artm-agent --resume` and,
+    through `ARTM_RUN_DIR`, by a harness `artm agent restart` starts on a lost
+    run (gap 1). What is still missing: a run the daemon did not start, or one
+    recorded before 2026-12-20, has no directory on record and is found only
+    by `artm-agent --list-resumable`; and no test drives the whole loop —
+    daemon restart, `restart`, a real agent reading its transcript back
     ([ADR-0040](SPEC.md#adr-0040--a-run-is-recoverable-and-the-transcript-is-what-makes-it-so)).
-    So the file is evidence of what a run did, and not yet a way to carry it
-    on.
 
 Smaller holes are in each crate's README, and two of those are worth reading in
 their own right rather than summarised:
@@ -528,9 +549,14 @@ CI is [`.github/workflows/ci.yml`](.github/workflows/ci.yml): six jobs over
 eleven gates, no third-party actions beyond checkout and the toolchain, and
 every gate either a `cargo` invocation or a script in `scripts/` so that a
 contributor can run the identical check locally. All eleven pass as of
-2026-12-12; five of them landed red on purpose, and were fixed rather than
-softened — the project's position being that a gate introduced green is worth
-less than one that names a real defect on the day it lands.
+2026-12-20, measured on the tree, not carried forward: four of them (Formatting,
+Tests, Docs, Markdown links) had gone red between 2026-12-18 and 2026-12-20 in
+commits pushed straight to `main`, where a red CI run blocks nothing.
+[`scripts/check.sh`](scripts/check.sh) runs those four in seconds and is the
+pre-commit bar ([AGENT.md](AGENT.md)). Five gates landed red on purpose when CI
+arrived, and were fixed rather than softened — the project's position being
+that a gate introduced green is worth less than one that names a real defect on
+the day it lands.
 
 | Gate | State on 2026-12-11 |
 |---|---|

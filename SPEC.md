@@ -1048,8 +1048,9 @@ bounds nothing. Named in
 
 ### ADR-0040 — a run is recoverable, and the transcript is what makes it so
 
-**Status: accepted. Both halves are implemented for a standalone agent; the
-daemon's eager spawn is not.** A run creates `conversation.jsonl` in its run
+**Status: accepted, amended 2026-12-20: re-spawning is offered, not automatic.
+Both halves are implemented, for a standalone agent and for one the daemon
+started.** A run creates `conversation.jsonl` in its run
 directory before the first turn and appends every message as it happens —
 `artm_run::state::Run` holds the transcript, so there is no code path that
 grows the conversation and leaves the file behind. `artm-agent --resume` reads
@@ -1076,9 +1077,21 @@ which is the argument for walking it:
    writes `run.json` beside its transcript, and resuming without it is refused
    rather than guessed at.
 
-What remains is the daemon's half: eager spawn, blocked on separating
-`spawn_harness`'s spawning half from its reporting half, and the `run.retain`
-sweep, whose predicate exists and has no caller.
+**The daemon's half, as built.** `artmd` names a harness's run directory
+(`artmd-<run id>` under the runs directory), exports it as `ARTM_RUN_DIR`, and
+keeps it in `state.json`; `artm-agent` writes there, and resumes when it finds
+a transcript already in it. `artm agent restart <run>` — `R` on a run whose
+pane is gone — starts the same harness in a new pane pointed at that directory,
+and refuses a second agent on the same transcript.
+
+**Amendment: the daemon offers, it does not re-spawn.** The decision below said
+a daemon that starts with prior state re-spawns what it finds. It does not, and
+that is chosen: a re-spawn is a model call, and a daemon that spent money on
+every agent it found at boot — on a machine that may have restarted because
+something was wrong, with nobody watching — is doing the expensive thing
+unasked. So every lost run comes back `Orphaned`, as before, and the orphan line
+names the command that carries that run on. The person decides. What is left is
+the `run.retain` sweep, whose predicate exists and has no caller.
 
 **Decision.** An agent survives the daemon that spawned it and the machine it
 ran on. Its conversation is **appended to a file in the run directory as it

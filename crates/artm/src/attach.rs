@@ -2970,6 +2970,16 @@ impl<D: Duplex> Attachment<D> {
                 {
                     self.note(format!("nothing to the {} of here", dir_name(dir)));
                 }
+                // **Into the sidebar means out of insert mode.** The sidebar
+                // takes no typing, so insert mode there only turned `j` and `k`
+                // into "the tree pane takes no typing" — `<C-Space> h` landed
+                // the user in a list they could not move through without a
+                // second `<C-Space>` per keystroke. Normal mode is where the
+                // sidebar's own keys live; `<CR>` on a row goes back to
+                // insert, as it always has.
+                if self.bench.focus() == PaneRole::Tree && self.router.mode() == Mode::Insert {
+                    self.router.set_mode(Mode::Normal);
+                }
             }
             "pane.equalize" => {
                 self.bench.equalize();
@@ -3058,6 +3068,11 @@ impl<D: Duplex> Attachment<D> {
             // gesture is deletion is not what this key means.
             "workspace.picker" | "worktree.picker" => {
                 self.bench.focus_role(PaneRole::Tree);
+                // Normal mode, so `j` and `k` move through the chooser: see
+                // `pane.focus_left` above.
+                if self.router.mode() == Mode::Insert {
+                    self.router.set_mode(Mode::Normal);
+                }
                 if self.tree.cursor().is_none() {
                     self.move_cursor(1);
                 }
@@ -9691,6 +9706,30 @@ mod tests {
         assert_eq!(a.router.mode(), Mode::Normal, "no mode change");
         assert_eq!(a.bench.focus(), PaneRole::Tree, "no focus change");
         assert!(a.status_line().contains("nothing is selected"), "{}", a.status_line());
+    }
+
+    /// `<C-Space> h` into the sidebar leaves insert mode, so a bare `j` and `k`
+    /// move the cursor there instead of being refused as typing.
+    #[test]
+    fn focusing_the_sidebar_from_insert_mode_switches_to_normal() {
+        let (mut a, _peer, _g) = plain_shell();
+        a.bench.focus_role(PaneRole::View);
+        a.router.set_mode(Mode::Insert);
+        a.action("pane.focus_left", 1).expect("the action must not fail");
+        assert_eq!(a.bench.focus(), PaneRole::Tree, "the sidebar is left of the view");
+        assert_eq!(a.router.mode(), Mode::Normal, "so j and k are the sidebar's keys");
+    }
+
+    /// Moving back out to the view does not change the mode: `i` or `<CR>`
+    /// is still how typing starts, as it always was.
+    #[test]
+    fn focusing_the_view_from_the_sidebar_keeps_normal_mode() {
+        let (mut a, _peer, _g) = plain_shell();
+        a.bench.focus_role(PaneRole::Tree);
+        a.router.set_mode(Mode::Normal);
+        a.action("pane.focus_right", 1).expect("the action must not fail");
+        assert_eq!(a.bench.focus(), PaneRole::View);
+        assert_eq!(a.router.mode(), Mode::Normal);
     }
 
     /// `d` on the session's only shell used to earn a refusal that named `Q`

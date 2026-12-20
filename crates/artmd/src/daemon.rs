@@ -3522,10 +3522,46 @@ impl Daemon {
         // that was not told about the death would be shown a replacement for
         // something it still thinks is alive.
         out.extend(self.apply_pending_restart(pane, now_ms));
+        // After the restart, for the same reason as the session question
+        // below: a pane that is about to be refilled is not one to close.
+        out.extend(self.close_if_shell(session, pane, now_ms));
         // After the restart, and reading its result: a restart puts a live
         // child back into the pane that just lost one, so a session asked
         // before it would end a pane that is about to be refilled.
         out.extend(self.end_if_spent(session, pane, status, now_ms));
+        out
+    }
+
+    /// Close a plain shell's pane once its shell has exited.
+    ///
+    /// `exit` or `^D` in a shell means "I am done with this pane", the way it
+    /// does in every other multiplexer: leaving the dead pane in the layout —
+    /// and its tab in the tab bar, and its row in the sidebar — gave the user a
+    /// corpse to close by hand with `x`. So the daemon closes it, through the
+    /// same [`artm_session::Session::close_pane`] that `LayoutOp::Close` uses,
+    /// and every attached client is sent the rebuilt layout.
+    ///
+    /// **Not a pane with a run in it.** An agent's pane exits when the agent
+    /// finishes, and its scrollback is the output the user is waiting to read;
+    /// see [`Self::end_if_spent`] for why that output is held.
+    ///
+    /// **Not the session's last pane.** `close_pane` refuses the last pane of
+    /// the last window, so that pane stays, and [`Self::end_if_spent`] — asked
+    /// next — ends the session instead, which is the same outcome by the
+    /// session's own rule.
+    fn close_if_shell(&mut self, session: SessionId, pane: PaneId, now_ms: u64) -> Vec<Out> {
+        let Some(area) = self.area_of(session) else { return Vec::new() };
+        let Some(s) = self.reg.get_mut(session) else { return Vec::new() };
+        let closable = s.pane(pane).is_some_and(|p| {
+            p.kind == PaneKind::Shell && p.run.is_none() && p.pty.is_none() && p.exit.is_some()
+        });
+        if !closable || !s.close_pane(pane, area) {
+            return Vec::new();
+        }
+        tracing::info!(%session, %pane, "a shell exited, so its pane closes");
+        self.epoch = self.epoch.saturating_add(1);
+        let mut out = self.apply_size(session, Size::new(area.w, area.h), now_ms);
+        out.extend(self.rebuilt(session, now_ms));
         out
     }
 
@@ -8848,12 +8884,17 @@ pub(crate) mod tests {
 
     /// An exited pane stays in the registry, so the rule cannot be "no panes".
     ///
-    /// This is the test that fails if somebody rewrites the condition as
-    /// `panes.is_empty()`: artm keeps an exited pane precisely so that
-    /// `PaneExit` has something to name and the final scrollback has somewhere
-    /// to live, so that condition is never true and the session never ends.
+    /// The last pane is never closed by [`Daemon::close_if_shell`] —
+    /// `close_pane` refuses it — so a condition rewritten as `panes.is_empty()`
+    /// would never be true, and
+    /// `the_last_pane_exiting_ends_the_session_and_tells_the_client_why` is the
+    /// test that would fail.
+    ///
+    /// What this one pins is the other half: a shell exiting beside a live
+    /// pane closes its own pane, and the attached client is sent the layout
+    /// without it, so `^D` does not leave a dead split behind.
     #[test]
-    fn the_condition_is_every_pane_exited_and_not_no_panes_left() {
+    fn an_exited_shell_beside_a_live_pane_closes_its_pane() {
         let mut d = daemon_scripted(vec![alive(), Script::say("bye").exiting(0)]);
         let c = join(&mut d);
         let session = create_attached(&mut d, c, "two");
@@ -8867,15 +8908,32 @@ pub(crate) mod tests {
             },
             15,
         );
+        let out = d.tick(20);
+
+        let s = d.reg.get(session).expect("the session is still here");
+        assert_eq!(s.panes.len(), 1, "the exited shell's pane must be gone");
+        assert!(s.pane(first).is_some_and(|p| p.exit.is_none()), "the live pane is the one left");
+        assert!(
+            only(&out, c).iter().any(|m| matches!(m, DaemonMsg::Attached { .. })),
+            "the client must be sent the layout without the closed pane"
+        );
+    }
+
+    /// A shell exiting alone in its tab closes the tab, not the session.
+    #[test]
+    fn an_exited_shell_alone_in_a_tab_closes_the_tab() {
+        let mut d = daemon_scripted(vec![alive(), Script::say("bye").exiting(0)]);
+        let c = join(&mut d);
+        let session = create_attached(&mut d, c, "tabs");
+        let window = d.reg.get(session).unwrap().window().unwrap().id;
+        d.handle(c, &ClientMsg::SetLayout { window, op: LayoutOp::NewWindow }, 15);
+        assert_eq!(d.reg.get(session).unwrap().windows.len(), 2);
+
         d.tick(20);
 
         let s = d.reg.get(session).expect("the session is still here");
-        assert_eq!(s.panes.len(), 2, "an exited pane is still a pane");
-        assert_eq!(
-            s.panes.values().filter(|p| p.exit.is_some()).count(),
-            1,
-            "exactly one of the two has an exit on it"
-        );
+        assert_eq!(s.windows.len(), 1, "the dead shell's tab must be gone");
+        assert_eq!(s.panes.len(), 1);
     }
 
     /// A peer that never negotiated bit 25 is told it is detached, not nothing.

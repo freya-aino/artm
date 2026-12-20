@@ -229,8 +229,43 @@ fn write(path: &Path, doc: &toml::Table) -> Result<()> {
     // Written beside and renamed, as the trust store is: an interrupted write
     // must not leave half a `[provider]` section, which is a configuration that
     // fails to load rather than one that is merely out of date.
+    //
+    // **The mode survives the rename.** `rename` replaces the inode, and with
+    // it the mode, so a user who `chmod 600`'d this file -- the schema lets
+    // `[provider]` carry an inline `credential` (`schema.rs`,
+    // `ProviderConfig::credential`) -- would get the umask's 0644 back the
+    // first time `/model` ran. So the old mode is copied onto the temp file
+    // before the rename, and a file that did not exist is created 0600: it
+    // may yet hold a credential somebody adds by hand, and a file of vendor
+    // and model ids loses nothing by being private.
+    //
+    // Not locked: two artm processes writing at once share the temp name and
+    // the last rename wins. Rare, and a lockfile is a decision of its own.
+    use std::io::Write as _;
+    use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
     let tmp = path.with_extension("toml.tmp");
-    std::fs::write(&tmp, rendered.as_bytes()).map_err(Error::Io)?;
+    let existing = match std::fs::metadata(path) {
+        Ok(m) => Some(m.permissions()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(Error::Io(e)),
+    };
+    // A temp file left by an interrupted write would keep *its* mode, because
+    // `mode` applies only at creation.
+    match std::fs::remove_file(&tmp) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(Error::Io(e)),
+    }
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp)
+        .map_err(Error::Io)?;
+    file.write_all(rendered.as_bytes()).map_err(Error::Io)?;
+    drop(file);
+    let mode = existing.unwrap_or_else(|| std::fs::Permissions::from_mode(0o600));
+    std::fs::set_permissions(&tmp, mode).map_err(Error::Io)?;
     std::fs::rename(&tmp, path).map_err(Error::Io)?;
     Ok(())
 }
@@ -263,6 +298,24 @@ mod tests {
         // And it loads as the section it claims to be.
         let back: toml::Table = toml::from_str(&text).expect("parses");
         assert_eq!(back["provider"]["vendor"].as_str(), Some("groq"));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// A user who made the file private keeps it private: the rename used to
+    /// hand back the umask's mode, and the file may hold a credential.
+    #[test]
+    fn a_rewrite_keeps_the_files_mode_and_a_new_file_is_private() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = |p: &Path| std::fs::metadata(p).expect("the file").permissions().mode() & 0o777;
+        let path = dir().join("provider-mode.toml");
+        let _ = std::fs::remove_file(&path);
+
+        record_provider(&path, ProviderKind::Anthropic, "anthropic", None).expect("written");
+        assert_eq!(mode(&path), 0o600, "a file artm creates is private");
+
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).expect("chmod");
+        record_model(&path, "claude-opus-5-5").expect("rewritten");
+        assert_eq!(mode(&path), 0o640, "a rewrite keeps the mode the user chose");
         let _ = std::fs::remove_file(&path);
     }
 

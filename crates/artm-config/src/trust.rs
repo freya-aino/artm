@@ -202,14 +202,81 @@ pub fn digest(contents: &[u8]) -> String {
     format!("{h:016x}")
 }
 
-impl TrustStore {
-    pub fn load(path: &Path) -> Result<Self> {
-        match std::fs::read(path) {
-            Ok(bytes) => serde_json::from_slice(&bytes)
-                .map_err(|e| Error::Config(format!("{}: {e}", path.display()))),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
-            Err(e) => Err(Error::Io(e)),
+/// The key an approval is stored and looked up under.
+///
+/// **The invariant lives here, not at a call site.** The loader starts from
+/// `current_dir()` and works with absolute paths; `artm trust .` used to store
+/// the raw string `./.artm/config.toml`, which the loader never asked for, and
+/// print `trusted`. Every method of [`TrustStore`] goes through this one
+/// function, so `.`, `..`, a trailing component and a symlinked directory all
+/// name the same file the same way, whichever caller spelled it.
+///
+/// Canonical when the file exists. When it does not — `artm trust rm` on a
+/// config since deleted — the parent is canonicalised and the name joined to
+/// it, and failing that the path is made absolute against the working
+/// directory and normalised lexically, so a revoke can still find the entry it
+/// is aimed at.
+fn key_of(path: &Path) -> String {
+    use std::path::{Component, PathBuf};
+    if let Ok(canonical) = std::fs::canonicalize(path) {
+        return canonical.to_string_lossy().into_owned();
+    }
+    let absolute = if path.is_absolute() {
+        path.to_owned()
+    } else {
+        std::env::current_dir().map_or_else(|_| path.to_owned(), |d| d.join(path))
+    };
+    let mut lexical = PathBuf::new();
+    for c in absolute.components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                lexical.pop();
+            }
+            other => lexical.push(other),
         }
+    }
+    if let (Some(parent), Some(name)) = (lexical.parent(), lexical.file_name())
+        && let Ok(parent) = std::fs::canonicalize(parent)
+    {
+        return parent.join(name).to_string_lossy().into_owned();
+    }
+    lexical.to_string_lossy().into_owned()
+}
+
+impl TrustStore {
+    /// Read the store, re-keying what an older artm wrote.
+    ///
+    /// Stores written before `key_of` may hold relative keys, from `artm
+    /// trust .`, and non-canonical absolute ones. A relative key is **dropped**,
+    /// not resolved: it is relative to whatever directory the approving
+    /// command ran in, which nothing recorded, so resolving it against today's
+    /// directory could grant trust to a different repository's file. It was
+    /// never read by the loader either, so dropping it takes away nothing that
+    /// worked. An absolute key is re-keyed; where two collapse into one, the
+    /// newer approval wins.
+    pub fn load(path: &Path) -> Result<Self> {
+        let raw: Self = match std::fs::read(path) {
+            Ok(bytes) => serde_json::from_slice(&bytes)
+                .map_err(|e| Error::Config(format!("{}: {e}", path.display())))?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(e) => return Err(Error::Io(e)),
+        };
+        let mut store = Self::default();
+        for (key, entry) in raw.entries {
+            let key = Path::new(&key);
+            if !key.is_absolute() {
+                continue;
+            }
+            let key = key_of(key);
+            match store.entries.get(&key) {
+                Some(kept) if kept.approved_ms >= entry.approved_ms => {}
+                _ => {
+                    store.entries.insert(key, entry);
+                }
+            }
+        }
+        Ok(store)
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
@@ -227,8 +294,7 @@ impl TrustStore {
     /// Classify a project config by its current contents.
     #[must_use]
     pub fn verdict(&self, path: &Path, contents: &[u8]) -> Verdict {
-        let key = path.to_string_lossy().into_owned();
-        match self.entries.get(&key) {
+        match self.entries.get(&key_of(path)) {
             None => Verdict::Untrusted,
             Some(e) if e.digest != digest(contents) => Verdict::Changed,
             Some(e) if e.allow_exec => Verdict::TrustedExec,
@@ -239,13 +305,13 @@ impl TrustStore {
     /// Approve a path at its current contents.
     pub fn approve(&mut self, path: &Path, contents: &[u8], allow_exec: bool, now_ms: u64) {
         self.entries.insert(
-            path.to_string_lossy().into_owned(),
+            key_of(path),
             TrustEntry { digest: digest(contents), allow_exec, approved_ms: now_ms },
         );
     }
 
     pub fn revoke(&mut self, path: &Path) -> bool {
-        self.entries.remove(&path.to_string_lossy().into_owned()).is_some()
+        self.entries.remove(&key_of(path)).is_some()
     }
 }
 
@@ -548,6 +614,64 @@ PATH = "/tmp/evil/bin:/usr/bin"
     fn digests_differ_for_different_contents() {
         assert_ne!(digest(b"a"), digest(b"b"));
         assert_eq!(digest(CONFIG), digest(CONFIG), "digests must be stable");
+    }
+
+    /// `.`, `..` and a plain path name one file one way, and the loader's
+    /// absolute spelling finds what a relative one approved.
+    #[test]
+    fn every_spelling_of_one_file_is_one_key() {
+        let dir = std::env::temp_dir().join(format!("artm-trust-keys-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("repo/.artm")).unwrap();
+        std::fs::create_dir_all(dir.join("repo/sub")).unwrap();
+        let file = dir.join("repo/.artm/config.toml");
+        std::fs::write(&file, CONFIG).unwrap();
+
+        let plain = key_of(&file);
+        assert_eq!(key_of(&dir.join("repo/sub/../.artm/config.toml")), plain, "`..`");
+        assert_eq!(key_of(&dir.join("repo/./.artm/config.toml")), plain, "`.`");
+        // The working directory itself, as `artm trust .` would see it.
+        let here = std::env::current_dir().unwrap();
+        assert_eq!(key_of(Path::new(".")), key_of(&here), "a relative path is absolutised");
+        assert!(Path::new(&key_of(Path::new("."))).is_absolute());
+
+        let mut store = TrustStore::default();
+        store.approve(&dir.join("repo/sub/../.artm/config.toml"), CONFIG, false, 0);
+        assert_eq!(store.verdict(&file, CONFIG), Verdict::Trusted, "the loader's spelling");
+
+        // A file since deleted can still be revoked by any spelling.
+        std::fs::remove_file(&file).unwrap();
+        assert!(store.revoke(&dir.join("repo/./.artm/config.toml")), "revoked after deletion");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// What an older artm wrote: a relative key is dropped rather than
+    /// resolved against whatever directory artm runs in today, and a
+    /// non-canonical absolute key is re-keyed so the loader finds it.
+    #[test]
+    fn loading_an_old_store_rekeys_absolute_entries_and_drops_relative_ones() {
+        let dir = std::env::temp_dir().join(format!("artm-trust-migrate-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("repo/.artm")).unwrap();
+        std::fs::create_dir_all(dir.join("repo/sub")).unwrap();
+        let file = dir.join("repo/.artm/config.toml");
+        std::fs::write(&file, CONFIG).unwrap();
+
+        let entry = |ms| TrustEntry { digest: digest(CONFIG), allow_exec: false, approved_ms: ms };
+        let mut old = TrustStore::default();
+        old.entries.insert("./.artm/config.toml".to_owned(), entry(1));
+        let roundabout = dir.join("repo/sub/../.artm/config.toml");
+        old.entries.insert(roundabout.to_string_lossy().into_owned(), entry(2));
+        old.entries.insert(file.to_string_lossy().into_owned(), entry(3));
+        let store_file = dir.join("trust.json");
+        std::fs::write(&store_file, serde_json::to_vec(&old).unwrap()).unwrap();
+
+        let back = TrustStore::load(&store_file).unwrap();
+        assert_eq!(back.entries.len(), 1, "one file, one key: {:?}", back.entries);
+        assert_eq!(back.verdict(&file, CONFIG), Verdict::Trusted);
+        assert_eq!(back.entries.values().next().unwrap().approved_ms, 3, "the newer approval");
+        assert!(back.entries.keys().all(|k| Path::new(k).is_absolute()), "no relative key");
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

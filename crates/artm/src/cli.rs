@@ -3339,6 +3339,53 @@ mod tests {
         let _ = std::fs::remove_dir_all(file.parent().expect("a parent"));
     }
 
+    /// **The end-to-end proof for the trust key.** `artm trust .` used to store
+    /// the path the way it was typed, and the loader -- which works from an
+    /// absolute workspace root -- never asked for it: the verb printed
+    /// `trusted` and the layer stayed ignored. A test of the key function alone
+    /// would have passed against that bug; this one goes through the verb, the
+    /// store on disk and the loader, and spells the directory the roundabout
+    /// way (`repo/sub/..`), which is the same failure without a `chdir`.
+    #[test]
+    fn a_directory_trusted_by_any_spelling_is_the_one_the_loader_applies() {
+        let root = std::env::temp_dir().join(format!("artm-trust-e2e-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let repo = root.join("repo");
+        std::fs::create_dir_all(repo.join(".artm")).expect("a project");
+        std::fs::create_dir_all(repo.join("sub")).expect("a subdirectory");
+        std::fs::write(repo.join(".artm/config.toml"), "[ui]\ntrue_color = false\n")
+            .expect("a project config");
+        let paths = artm_config::Paths::rooted(&root);
+        let store = paths.trust_file();
+
+        let (mut out, _s, _e) = Output::buffer_both();
+        run_trust(
+            &mut out,
+            &TrustVerb::Approve { path: repo.join("sub/.."), allow_exec: false, yes: true },
+            &store,
+        )
+        .expect("approve");
+
+        let loaded = artm_config::Loader::new(paths)
+            .with_trust_store()
+            .expect("the store loads")
+            .with_workspace(&repo)
+            .load()
+            .expect("loads");
+        assert!(
+            !loaded.warnings.iter().any(|w| w.contains("artm trust")),
+            "the approval was found: {:?}",
+            loaded.warnings
+        );
+        assert!(!loaded.config.ui.true_color, "and the project layer applied");
+
+        // And `artm trust rm` by yet another spelling takes it back.
+        let (mut out, _cap) = Output::buffer();
+        run_trust(&mut out, &TrustVerb::Rm { path: repo.join("./sub/../") }, &store)
+            .expect("revoked by another spelling");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// Revoking something that was never trusted is an error naming the verb
     /// that would have told them, not a silent success.
     #[test]

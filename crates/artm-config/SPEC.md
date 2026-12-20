@@ -820,12 +820,14 @@ oversight.
 - **The CLI verbs the specs and tests refer to now exist** — `artm trust`,
   `artm trust --allow-exec`, `artm config dump --origin`, `artm keys check` and
   `artm keys list` are all parsed and dispatched in `artm/src/cli.rs`. This
-  entry said they did not. What is open is a defect rather than a decision, and
-  it is in the gate this crate owns: `trust_target` does not canonicalise and
-  `TrustStore` keys approvals on the raw path string, so `artm trust .` writes
-  an entry under a relative key that the loader — which starts from
-  `current_dir()` — will never read, and reports success. See
-  [artm](../artm/SPEC.md) and [the trust gate](#the-trust-gate).
+  entry said they did not. The defect this entry then recorded — `TrustStore`
+  keyed approvals on the raw path string, so `artm trust .` wrote a relative key
+  the loader never read and reported success — is fixed (2026-12-20) where the
+  invariant lives: every `TrustStore` method keys on the canonical path, and
+  `load` re-keys an older store, dropping relative keys rather than resolving
+  them against a directory nobody recorded. Pinned end to end by
+  `a_directory_trusted_by_any_spelling_is_the_one_the_loader_applies` in
+  `artm/src/cli.rs`. See [the trust gate](#the-trust-gate).
 - **`provider.system_prompt`'s relative-path resolution** is specified ("against
   the config directory that set the key") and not implemented: `Loaded` carries
   the merged provenance table, so the information is present, but nothing joins

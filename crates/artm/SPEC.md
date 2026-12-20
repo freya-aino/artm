@@ -1110,7 +1110,7 @@ select, release to copy. Requirements, in the order they bite:
   `ui.clipboard = "osc52"` turns it off; the rules are artm-term's and
   [specified there](../artm-term/SPEC.md#and-a-local-command-because-the-sequence-is-not-always-enough). Too much text is refused rather
   than truncated. Both rules are artm-term's and
-  [specified there](../artm-term/SPEC.md#the-clipboard-is-an-osc-52-and-nothing-comes-back);
+  [specified there](../artm-term/SPEC.md#the-clipboard-is-an-osc-52-and-a-local-command-beside-it);
   a selection of one viewport cannot reach the limit, which is why the limit
   lives where it can be tested.
 - **`ui.mouse = "passthrough"`, the default, keeps all of this off.** The mouse
@@ -1454,7 +1454,7 @@ promises that the agentic bindings sit under `<leader>` "where they are
 discoverable via which-key". `src/help.rs` is that panel. Requirements:
 
 What each key means on each kind of row, which is the table
-[the sidebar section](#with-the-cursor-in-the-sidebar-the-leader-is-implied)
+[the sidebar section](#with-the-cursor-in-the-sidebar-the-run-scoped-keys-act-on-it)
 refers to and which the panel must agree with because it is drawn from the same
 keymap:
 

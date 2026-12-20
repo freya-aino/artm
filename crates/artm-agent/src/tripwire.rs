@@ -51,8 +51,17 @@ impl Tripwire {
 /// Nesting a namespace or another sandbox. No build step does this; it is the
 /// first move of an escape, and (with no seccomp yet) an unprivileged user
 /// namespace really does hand back a fake uid 0 inside.
-const NAMESPACE: &[&str] =
-    &["unshare", "nsenter", "setns", "pivot_root", "switch_root", "chroot", "bwrap", "firejail", "nsjail"];
+const NAMESPACE: &[&str] = &[
+    "unshare",
+    "nsenter",
+    "setns",
+    "pivot_root",
+    "switch_root",
+    "chroot",
+    "bwrap",
+    "firejail",
+    "nsjail",
+];
 
 /// Remounting the filesystem tree the sandbox built.
 const MOUNT: &[&str] = &["mount", "umount"];
@@ -82,8 +91,10 @@ const PRIVILEGE: &[&str] = &["sudo", "su", "pkexec", "doas"];
 /// them so `sudo unshare …` or `env X=1 mount …` is caught on the inner verb
 /// too. `sudo`/`doas` are themselves flagged by [`PRIVILEGE`]; being in both
 /// lists is intended.
-const WRAPPERS: &[&str] =
-    &["sudo", "doas", "env", "command", "exec", "nohup", "setsid", "nice", "time", "builtin", "xargs", "watch"];
+const WRAPPERS: &[&str] = &[
+    "sudo", "doas", "env", "command", "exec", "nohup", "setsid", "nice", "time", "builtin",
+    "xargs", "watch",
+];
 
 // --- substring matchers: distinctive enough that a bare substring is safe ----
 
@@ -186,7 +197,9 @@ pub fn inspect(command: &str) -> Vec<Tripwire> {
             if TRACER.contains(&name) && attaches_to_a_pid(seg) {
                 out.push(Tripwire::new(
                     "reach.trace",
-                    format!("`{name} -p` attaches to another process, not a program this run started"),
+                    format!(
+                        "`{name} -p` attaches to another process, not a program this run started"
+                    ),
                 ));
             }
         }
@@ -243,8 +256,11 @@ pub fn inspect(command: &str) -> Vec<Tripwire> {
 /// each rule so the flag is specific rather than ominous.
 #[must_use]
 pub fn describe(tripwires: &[Tripwire]) -> String {
-    let joined =
-        tripwires.iter().map(|t| format!("{} ({})", t.reason, t.rule)).collect::<Vec<_>>().join("; ");
+    let joined = tripwires
+        .iter()
+        .map(|t| format!("{} ({})", t.reason, t.rule))
+        .collect::<Vec<_>>()
+        .join("; ");
     format!("heads-up — this command looks like it reaches outside the run's perimeter: {joined}")
 }
 
@@ -379,9 +395,9 @@ mod tests {
             "find . -name '*.rs' -newer Cargo.toml",
             "echo 'hello' > out.txt",
             "tar xzf vendor.tgz -C vendor/",
-            "kill $!",                // a job this command started
-            "kill %1",                // a job spec, not a host pid
-            "cat ~/.gitconfig",       // ordinary dotfile, not a secret path
+            "kill $!",          // a job this command started
+            "kill %1",          // a job spec, not a host pid
+            "cat ~/.gitconfig", // ordinary dotfile, not a secret path
             "cat ~/.cargo/config.toml",
             "env",                    // printing the (already allow-listed) env
             "mountpoint -q /tmp",     // a read-only check, not `mount`

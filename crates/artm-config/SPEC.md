@@ -636,7 +636,7 @@ Requirements on the keymap itself:
   `iter_live` are the three lookups that take it). Its first consumer is the
   sidebar's `d`: `when = { focus = "tree" }` makes it close the element the
   cursor is on, and in the view it resolves to nothing. See
-  [artm's SPEC](../artm/SPEC.md#with-the-cursor-in-the-sidebar-the-leader-is-implied).
+  [artm's SPEC](../artm/SPEC.md#with-the-cursor-in-the-sidebar-the-run-scoped-keys-act-on-it).
 
   Requirements on the clause itself, because an unevaluated condition is worse
   than no condition: **a `when` key this crate does not know fails the load**,

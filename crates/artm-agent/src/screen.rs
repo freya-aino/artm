@@ -3822,8 +3822,18 @@ mod tests {
         let all: Vec<String> = ui.setup_lines(SIZE.cols).iter().map(StyledLine::text).collect();
         let all = all.join("\n");
         assert!(all.contains("`/vendor`, which opens a list"), "{all}");
-        assert!(all.contains("`/vendor anthropic`"), "and the id form, by example: {all}");
-        let kimi = all.lines().find(|l| l.contains("kimi-coding")).expect("listed by id");
+        // The example is whichever vendor the page lists first, which depends
+        // on the keys in the tester's environment; derive it the same way
+        // rather than pinning one machine's answer.
+        let first = ui.catalogue.ready().first().copied().or_else(|| ui.catalogue.iter().next());
+        let example = format!("`/vendor {}`", first.expect("a catalogue").id);
+        assert!(all.contains(&example), "and the id form, by example: {all}");
+        // The list's row, not the prose above it, which may use kimi-coding
+        // as its example.
+        let kimi = all
+            .lines()
+            .find(|l| l.contains("kimi-coding") && !l.contains('`'))
+            .expect("listed by id");
         assert!(kimi.contains("KIMI_API_KEY"), "{kimi}");
         assert!(ui.status().contains("no key for anthropic"), "{}", ui.status());
     }
@@ -5143,7 +5153,12 @@ mod tests {
         typed(&mut ui, "/");
         let drawn = texts(&ui).join("\n");
         assert!(drawn.contains("/model"), "the menu is missing: {drawn}");
-        assert!(drawn.contains("Anthropic"), "and the page is still under it: {drawn}");
+        // The page's headline, whichever it is in the tester's environment:
+        // what follows it (the ready vendors, or the whole list) depends on
+        // the keys exported, and the menu may cover it.
+        let headline = ui.setup_lines(SIZE.cols)[0].text();
+        let headline = headline.split("  ").next().expect("a headline").to_owned();
+        assert!(drawn.contains(&headline), "and the page is still under it: {drawn}");
     }
 
     #[test]

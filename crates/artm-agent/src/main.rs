@@ -361,10 +361,8 @@ fn run(cli: Cli) -> Result<()> {
     // only that the user deliberately turned the sandbox off, which is not a
     // degrade. The field stays for `facts::Sandbox`'s shape; the off state is
     // surfaced from `name` by the screen.
-    let sandbox_fact = artm_agent::facts::Sandbox {
-        name: sandbox.name().to_owned(),
-        degraded: None,
-    };
+    let sandbox_fact =
+        artm_agent::facts::Sandbox { name: sandbox.name().to_owned(), degraded: None };
 
     let size = measure()?;
     let launched =

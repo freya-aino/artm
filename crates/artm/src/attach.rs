@@ -1200,7 +1200,7 @@ impl<D: Duplex> Attachment<D> {
 
     /// What the row is saying, or `""`.
     ///
-    /// The whole of what a reader needs: expiry is [`Self::expire_note`]'s job
+    /// The whole of what a reader needs: expiry is `Self::expire_note`'s job
     /// and runs once per pass before the paint, so anything still here is
     /// current by construction and no caller has to ask the clock twice.
     #[must_use]
@@ -4950,7 +4950,7 @@ impl<D: Duplex> Attachment<D> {
     /// status row and the number at the top of the roster pane cannot disagree
     /// about what counts as waiting.
     ///
-    /// Composed to this client's width through [`Self::status_segments`], so a
+    /// Composed to this client's width through `Self::status_segments`, so a
     /// narrow terminal loses the segments nothing depends on rather than the
     /// end of the row.
     #[must_use]

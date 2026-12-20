@@ -47,7 +47,7 @@ their leader with the cursor in the sidebar — `keymap.bind`'s `when` clause
 bound under it is that the resolved keymap holds one binding per
 `(mode, chord)`, so binding `r` in the sidebar would take `mode.pane_resize`
 away from the view
-([SPEC](SPEC.md#with-the-cursor-in-the-sidebar-the-leader-is-implied)). `<CR>`
+([SPEC](SPEC.md#with-the-cursor-in-the-sidebar-the-run-scoped-keys-act-on-it)). `<CR>`
 is no longer on this list: it is served inside the client as `tree.enter`, which
 is the shape the remaining five will take if they are ever served at all; and a
 drag under `ui.mouse = "passthrough"` still splices the sidebar into the view's
@@ -357,7 +357,7 @@ has changed".
 
 It is a poll. Nothing pushes a working-tree change, so the client asks every
 `CHANGES_POLL` from inside the loop's own pass, and a detached client asks not
-at all. [SPEC.md](SPEC.md#-w-and--w--where-has-an-agent-actually-done-something)
+at all. [SPEC.md](SPEC.md#-and---where-has-an-agent-actually-done-something)
 argues the ordering, the drawing and the three sentences.
 
 ## `artm agent report`, and what it now has to say

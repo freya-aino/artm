@@ -11,7 +11,7 @@
 //!
 //! artm's turn decision — which tool was called, whether exactly one was,
 //! whether the stop reason means the answer is trustworthy, what it used — is
-//! [`crate::interpret`], and it is the most carefully tested thing in this
+//! [`crate::interpret()`], and it is the most carefully tested thing in this
 //! crate. A second backend could have grown its own copy of that logic. It
 //! would have drifted, and it would have drifted in the direction nobody
 //! notices: the Anthropic path would keep its rule about two actionable calls
@@ -129,7 +129,7 @@ impl OpenAiConfig {
 /// The bash tool is spelled out here because it is a *server-side tool type* on
 /// the Anthropic wire and therefore has no schema there. The schema below has
 /// to produce exactly the `{"command": "..."}` shape
-/// [`crate::interpret`] reads, which is what the round-trip test pins.
+/// [`crate::interpret()`] reads, which is what the round-trip test pins.
 #[must_use]
 pub fn translate_tools(tools: ToolSet) -> Vec<Value> {
     let mut out = Vec::with_capacity(3);

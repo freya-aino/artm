@@ -1670,7 +1670,7 @@ are the discoverable part, and `/help` is the one that must exist.
 **Status: accepted** (2026-12-15). Spans two crates — the clause is
 [artm-config](crates/artm-config/SPEC.md#adr-0007--modal-not-prefix-bound)'s and
 the condition it is evaluated against is
-[artm](crates/artm/SPEC.md#with-the-cursor-in-the-sidebar-the-leader-is-implied)'s
+[artm](crates/artm/SPEC.md#with-the-cursor-in-the-sidebar-the-run-scoped-keys-act-on-it)'s
 — which is why it is here. **It is also here because it was missing**: the
 mechanism was specified in both crate SPECs and implemented without a record at
 this level, and two briefs cited
@@ -1706,7 +1706,7 @@ letter can be destructive in a list and inert over a terminal.
 **What it cannot do, which is the cost.** The keymap is keyed by
 `(Mode, Chord)`, so one chord in one mode has one binding whatever its clause.
 `d` fits because `d` was free. The other five letters
-[artm's SPEC asks for](crates/artm/SPEC.md#with-the-cursor-in-the-sidebar-the-leader-is-implied)
+[artm's SPEC asks for](crates/artm/SPEC.md#with-the-cursor-in-the-sidebar-the-run-scoped-keys-act-on-it)
 — `r`, `i`, `K`, `l`, `p` without their leader — do not, because binding them in
 the sidebar would take `mode.pane_resize`, `mode.insert` and `pane.focus_right`
 away from the view, which the same section forbids in the same breath it asks for

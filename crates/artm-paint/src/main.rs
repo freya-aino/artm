@@ -28,7 +28,7 @@
 //! progress, whether a redraw tears, whether the cursor lands where the hand
 //! expects — is outside it, and so is anything about a real terminal's font,
 //! ligatures or cell aspect. Rounded box corners render square (see
-//! [`font`](crate::font)). Treat it as a proof sheet, not as a terminal.
+//! [`font`]). Treat it as a proof sheet, not as a terminal.
 
 mod font;
 mod png;

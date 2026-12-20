@@ -173,6 +173,17 @@ Ordered by how badly they end.
   covered by `the_leave_sequences_are_written_to_the_owned_fd_not_stdout`. **Do
   not reintroduce a `stdout()` write in any crate that owns a terminal fd.**
 
+## Before every commit: `scripts/check.sh`
+
+**[`scripts/check.sh`](scripts/check.sh) is the pre-commit bar.** It runs the
+four fast gates — `cargo fmt --check`, `clippy -D warnings`,
+`check-md-links.py`, and `cargo doc` with `-D warnings` — in seconds, runs no
+tests, and names every gate that fails rather than the first. All four went red
+between 2026-12-18 and 2026-12-20 in commits that were pushed straight to
+`main`: CI runs every one of them, but a red run on `main` blocks nothing, so it
+reported the damage after it had landed. Run it before `git commit`, and run
+`scripts/test.sh` for any change to behaviour.
+
 ## Rules for running anything
 
 **These rules are implemented in [`scripts/test.sh`](scripts/test.sh) — call it

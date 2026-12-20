@@ -534,7 +534,7 @@ impl ProviderKind {
     /// launcher ignored was the worst of the three possible behaviours, so the
     /// check lives here and fires at load, and the comment here said that the
     /// day a second backend existed this is where it would be admitted. It
-    /// exists — [`artm_provider::openai`] — so it is.
+    /// exists — `artm_provider::openai` — so it is.
     ///
     /// `Mock` is still refused, and for a sharper reason than being unbuilt:
     /// a configuration reading as a dry run while making live calls is the one
@@ -1742,7 +1742,7 @@ pub enum GlyphSet {
 /// Which notification sequence the client emits.
 ///
 /// Mirrors `artm_term::notify::Protocol` rather than importing it, the way
-/// [`Effort`] mirrors `artm_provider::Effort`: this crate is below artm-term
+/// [`EffortLevel`] mirrors `artm_provider::Effort`: this crate is below artm-term
 /// and a configuration schema that depended on a rendering crate would invert
 /// the dependency. The `Detect` variant is the one that does not exist there,
 /// because detection is a client-startup question and not a wire value.

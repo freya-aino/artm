@@ -177,7 +177,7 @@ impl Run {
     /// are not in — is **not** a message. It cannot be: a restored
     /// conversation ends on a user message and roles must alternate, so there
     /// is nowhere to put one. It goes in the system prompt's volatile half,
-    /// which the caller rebuilds before restoring; see [`crate::resume`].
+    /// which the caller rebuilds before restoring; see [`crate::resume()`].
     #[must_use]
     pub fn resumed(
         id: RunId,

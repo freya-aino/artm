@@ -30,7 +30,7 @@
 //! It is also the type that keeps the drawing honest about not being
 //! terminal-only. A span says *bold*, *dim*, *the terminal's colour 4* — it
 //! says nothing about SGR, about bytes, or about how any of that is achieved.
-//! [`write_into`] turns spans into cells for the compositor; a renderer that
+//! [`StyledLine::write_into`] turns spans into cells for the compositor; a renderer that
 //! was not a terminal would consume the same spans and never see an escape
 //! sequence. See `SPEC.md` on what is and is not bound to a terminal.
 

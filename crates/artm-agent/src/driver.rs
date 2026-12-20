@@ -97,7 +97,7 @@ pub enum Update {
     Failed(String),
     /// The command in the shell this instant, or `None` between commands.
     ///
-    /// Sent by [`Watched`], which sits between the loop and the shell and so
+    /// Sent by `Watched`, which sits between the loop and the shell and so
     /// knows the one thing the transcript cannot say until afterwards: what is
     /// running *now*. An `Entry::Ran` is written when a command has already
     /// finished, so a transcript can say what an agent did and never what it
@@ -198,8 +198,9 @@ impl<S: ShellSide> ShellSide for Watched<S> {
                 // nothing here and is untouched.
                 let tripwires = crate::tripwire::inspect(command);
                 if !tripwires.is_empty() {
-                    let _ = updates
-                        .send(Update::Entry(Entry::Note { text: crate::tripwire::describe(&tripwires) }));
+                    let _ = updates.send(Update::Entry(Entry::Note {
+                        text: crate::tripwire::describe(&tripwires),
+                    }));
                 }
                 if let Some(gate) = self.gate.as_mut()
                     && (gate.mode.get().asks() || !tripwires.is_empty())

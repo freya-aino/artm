@@ -110,7 +110,7 @@ impl Command {
             Self::Transcript => "where the conversation is written down",
             Self::Clear => "start a new conversation, keeping the old transcript",
             Self::Retry => "take the last turn again",
-            Self::Stop => "interrupt the turn in flight",
+            Self::Stop => "end this run; the pane stays",
             Self::Quit => "end the agent",
         }
     }

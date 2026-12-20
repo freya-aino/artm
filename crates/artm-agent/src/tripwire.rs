@@ -24,6 +24,17 @@
 //! tokens that are unambiguous on their own, and the test module is mostly
 //! *negative* cases — the legitimate commands that must stay silent.
 //!
+//! ## What is evadable on purpose, and what is not
+//!
+//! A shell keyword in the verb's place — `if true; then unshare -r; fi`,
+//! `while :; do mount …; done`, `! pkill x` — is **not** an evasion: the
+//! keywords are skipped like a wrapper, so the verb after them is seen. That
+//! one was never a choice; it was the cheapest way past every name rule, and
+//! it is closed. What stays open is chosen, and is the sandbox's job rather
+//! than this module's: quoting (`k""ill`), indirection (`$(printf keyctl)`,
+//! `"$cmd"`), a renamed binary, and a whole command handed to `sh -c`, `eval`
+//! or a script file, which this module never parses.
+//!
 //! This mirrors the shape the rest of the workspace uses for refusals
 //! (`artm-sandbox`'s rails, `artm-worktree`'s `Refusal`): a pure function of the
 //! observed input, every finding named by its rule, all findings returned
@@ -61,7 +72,16 @@ const NAMESPACE: &[&str] = &[
     "bwrap",
     "firejail",
     "nsjail",
+    // ptrace-based, so it needs no namespace at all to fake a root and a bind
+    // mount: a sandbox nested in the sandbox, by other means.
+    "proot",
 ];
+
+/// Moving a payload out of the run's own cgroup. `systemd-run` asks the user's
+/// service manager to start the command in a fresh unit — outside the run's
+/// leaf, its `pids.max` and its `memory.max`, and alive after the run is
+/// killed. `cgexec` does the same by hand.
+const CGROUP: &[&str] = &["systemd-run", "cgexec"];
 
 /// Remounting the filesystem tree the sandbox built.
 const MOUNT: &[&str] = &["mount", "umount"];
@@ -95,6 +115,14 @@ const WRAPPERS: &[&str] = &[
     "sudo", "doas", "env", "command", "exec", "nohup", "setsid", "nice", "time", "builtin",
     "xargs", "watch",
 ];
+
+/// Shell keywords that can stand where a command's verb would, with the real
+/// verb after them. [`segments`] already splits at `;`, so `then unshare -r`
+/// arrives as a segment of its own with the keyword first; `!` and `time` are
+/// prefixes on the same segment. All of them are skipped, like an assignment,
+/// to find the verb.
+const KEYWORDS: &[&str] =
+    &["if", "then", "elif", "else", "while", "until", "do", "!", "time", "coproc"];
 
 // --- substring matchers: distinctive enough that a bare substring is safe ----
 
@@ -162,6 +190,12 @@ pub fn inspect(command: &str) -> Vec<Tripwire> {
                 out.push(Tripwire::new(
                     "escape.namespace",
                     format!("`{name}` nests a namespace or sandbox — the first move of an escape, not part of any build"),
+                ));
+            }
+            if CGROUP.contains(&name) {
+                out.push(Tripwire::new(
+                    "escape.cgroup",
+                    format!("`{name}` starts the command in a new cgroup, outside this run's limits and outliving it"),
                 ));
             }
             if MOUNT.contains(&name) {
@@ -279,8 +313,8 @@ fn command_names(seg: &str) -> Vec<&str> {
     let toks: Vec<&str> = seg.split_whitespace().collect();
     let mut names = Vec::new();
     let mut i = 0;
-    // Skip leading assignments to find the real first command.
-    while i < toks.len() && is_assignment(toks[i]) {
+    // Skip leading assignments and keywords to find the real first command.
+    while i < toks.len() && (is_assignment(toks[i]) || KEYWORDS.contains(&toks[i])) {
         i += 1;
     }
     if let Some(&first) = toks.get(i) {
@@ -324,12 +358,34 @@ fn basename(tok: &str) -> &str {
 /// Whether a tracer segment carries an attach flag (`-p`, `--pid`, or a bundled
 /// short flag like `-fp`). Without one, a debugger is running a program the run
 /// started, which is in-perimeter.
+///
+/// In a bundle, `p` takes an argument, so it is the attach flag only as the
+/// bundle's *last* letter (`-fp 1412`) or followed by the pid itself
+/// (`-p1412`); `-pf` is not a spelling of it. And the argument has to look like
+/// a pid — digits, or a `$` that will expand to one — so `strace -fp ./prog`,
+/// which only ever errors, is not reported as an attach.
 fn attaches_to_a_pid(seg: &str) -> bool {
-    seg.split_whitespace().any(|t| {
-        t == "--pid"
-            || t.starts_with("--pid=")
-            || (t.starts_with('-') && !t.starts_with("--") && t.contains('p'))
+    let toks: Vec<&str> = seg.split_whitespace().collect();
+    toks.iter().enumerate().any(|(i, t)| {
+        if *t == "--pid" || t.starts_with("--pid=") {
+            return true;
+        }
+        let Some(bundle) = t.strip_prefix('-').filter(|b| !b.starts_with('-')) else {
+            return false;
+        };
+        let Some(at) = bundle.find('p') else {
+            return false;
+        };
+        match &bundle[at + 1..] {
+            "" => toks.get(i + 1).is_some_and(|arg| looks_like_a_pid(arg)),
+            rest => looks_like_a_pid(rest),
+        }
     })
+}
+
+/// A process id, a list of them, or a variable that will be one.
+fn looks_like_a_pid(arg: &str) -> bool {
+    arg.starts_with('$') || (!arg.is_empty() && arg.chars().all(|c| c.is_ascii_digit() || c == ','))
 }
 
 /// The first `/proc/<numeric-pid>/<sensitive-leaf>` in the command, if any. A
@@ -468,6 +524,51 @@ mod tests {
         assert_eq!(rules("gdb -p 900"), ["reach.trace"]);
         assert!(inspect("gdb ./a.out").is_empty());
         assert!(inspect("strace ./a.out").is_empty());
+    }
+
+    /// `p` in a bundle is the attach flag only where it can take the pid: as
+    /// the last letter, or with the pid stuck to it.
+    #[test]
+    fn a_bundled_p_attaches_only_when_it_takes_a_pid() {
+        assert_eq!(rules("strace -fp 1412"), ["reach.trace"]);
+        assert_eq!(rules("strace -p1412"), ["reach.trace"]);
+        assert_eq!(rules("strace -fp $PID"), ["reach.trace"]);
+        assert_eq!(rules("strace -p 1,2,3"), ["reach.trace"]);
+        assert!(inspect("strace -fp ./prog").is_empty(), "following the run's own build");
+        assert!(inspect("strace -f ./prog").is_empty());
+        assert!(inspect("strace -pf ./prog").is_empty(), "`p` mid-bundle is not attach");
+    }
+
+    // ---------------------------------------------------------- the keywords
+
+    /// A keyword where the verb would be used to hide the verb from every name
+    /// rule at once; it is skipped now, like a wrapper.
+    #[test]
+    fn a_shell_keyword_does_not_hide_the_verb_after_it() {
+        assert_eq!(rules("if true; then unshare -r; fi"), ["escape.namespace"]);
+        assert_eq!(rules("while :; do mount -t tmpfs x /mnt; done"), ["escape.mount"]);
+        assert_eq!(rules("! pkill x"), ["reach.signal"]);
+        assert_eq!(rules("if unshare -r true; then :; fi"), ["escape.namespace"]);
+        assert_eq!(rules("for f in a b; do :; done; else keyctl show"), ["reach.keyring"]);
+        assert_eq!(rules("coproc mount --bind / /mnt"), ["escape.mount"]);
+        assert_eq!(rules("time killall node"), ["reach.signal"]);
+        // And the same shapes around ordinary work stay silent.
+        assert!(inspect("if cargo test; then echo ok; else echo failed; fi").is_empty());
+        assert!(inspect("for f in src/*.rs; do wc -l $f; done").is_empty());
+        assert!(inspect("while read -r line; do echo $line; done < list.txt").is_empty());
+    }
+
+    // ------------------------------------------------------------ the lists
+
+    #[test]
+    fn leaving_the_runs_cgroup_flags() {
+        assert_eq!(rules("systemd-run --user --scope ./payload"), ["escape.cgroup"]);
+        assert_eq!(rules("cgexec -g memory:other ./payload"), ["escape.cgroup"]);
+    }
+
+    #[test]
+    fn proot_is_a_nested_sandbox() {
+        assert_eq!(rules("proot -r ./rootfs /bin/sh"), ["escape.namespace"]);
     }
 
     #[test]

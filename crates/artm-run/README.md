@@ -78,11 +78,11 @@ reason — they spawn a process, and nothing in this crate's default run forks.
 - **A recovered run.** The transcript is written and reads back — a run's
   conversation round-trips through the file byte-identically, signed thinking
   blocks included, and `transcript::read` has the rails for a torn tail, a torn
-  middle and a version from the future. What nothing does is take a `Restored`
-  and resume an agent from it: that is the daemon's eager-spawn path
-  (`artmd::eager`), which is still blocked on separating `spawn_harness`'s
-  spawning half from its reporting half. So what exists today is evidence after
-  the fact, not recovery.
+  middle and a version from the future. `artm_run::resume` takes a `Restored`
+  back into a live run, behind `artm-agent --resume` and behind a daemon-named
+  `ARTM_RUN_DIR` that already holds a transcript (`artm agent restart` on a
+  lost run). What is unproven is the whole loop end to end: no test restarts a
+  daemon and watches a real agent read its conversation back.
 - **The `run.retain` sweep.** `is_sweepable` is the predicate the sweep needs
   and no sweep calls it. The trap it exists for — `Finished` is answerable, so
   reclaiming it would delete the conversation a person was about to continue —

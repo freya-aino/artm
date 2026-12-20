@@ -136,6 +136,18 @@ pub enum Update {
 /// that ignored it would spend a user's money on artm's mistake.
 pub const MAX_STEPS: u32 = 10_000;
 
+/// How many commands in a row may be declined before the loop stops asking the
+/// model for another.
+///
+/// A decline is a full model call that ran nothing, so a gate that answers no
+/// forever -- an interface whose approval channel has closed answers no to
+/// everything, at once -- is a run spending money and doing nothing, bounded
+/// only by `MAX_STEPS`. Four is the same order as the interrupt ceiling and for
+/// the same reason: a machine answering no forever is a stopped run wearing a
+/// working one's clothes, and a person who has said no four times running has
+/// more to say than "no".
+pub const DECLINE_CEILING: u32 = 4;
+
 /// A shell that says when it is running something.
 ///
 /// The loop learns what a turn did when the turn is over, which is too late
@@ -160,6 +172,8 @@ struct Watched<S> {
     inner: S,
     updates: mpsc::UnboundedSender<Update>,
     gate: Option<Gate>,
+    /// Commands declined since the last one that ran. See [`DECLINE_CEILING`].
+    declined_in_a_row: u32,
 }
 
 /// What stands between a command and the shell when a person wants a say.
@@ -202,8 +216,11 @@ impl<S: ShellSide> ShellSide for Watched<S> {
                         text: crate::tripwire::describe(&tripwires),
                     }));
                 }
+                // Taken whatever else asks, so a question owed by `a` is spent
+                // on this command and not saved for one that was asked anyway.
+                let one_more = self.gate.as_ref().is_some_and(|g| g.mode.take_one_more());
                 if let Some(gate) = self.gate.as_mut()
-                    && (gate.mode.get().asks() || !tripwires.is_empty())
+                    && (gate.mode.get().asks() || one_more || !tripwires.is_empty())
                 {
                     // A yes left over from a question nobody is asking any
                     // more must not answer this one.
@@ -212,6 +229,7 @@ impl<S: ShellSide> ShellSide for Watched<S> {
                     // A closed channel is an interface that has gone, and a
                     // command nobody approved does not run.
                     if !gate.approvals.recv().await.unwrap_or(false) {
+                        self.declined_in_a_row = self.declined_in_a_row.saturating_add(1);
                         return Ok(artm_shell::TurnOutcome::Declined {
                             reason: "they said no. Ask them what they would rather, or try \
                                      another way"
@@ -219,6 +237,7 @@ impl<S: ShellSide> ShellSide for Watched<S> {
                         });
                     }
                 }
+                self.declined_in_a_row = 0;
                 let _ = updates.send(Update::Running(Some(command.clone())));
             }
             let outcome = self.inner.dispatch(req, deadline, ceiling).await;
@@ -257,7 +276,7 @@ pub async fn drive<P: Provider, S: ShellSide>(
     let mode = gate.as_ref().map(|g| g.mode.clone());
     // What a message is sent as: plan mode carries its instruction with it.
     let wrap = |text: &str| mode.as_ref().map_or_else(|| text.to_owned(), |m| m.get().wrap(text));
-    let mut shell = Watched { inner: shell, updates: updates.clone(), gate };
+    let mut shell = Watched { inner: shell, updates: updates.clone(), gate, declined_in_a_row: 0 };
     let mut announced: Option<TaskState> = None;
     // Whether the person has been told the transcript stopped being written.
     let mut fault_told = false;
@@ -302,8 +321,14 @@ pub async fn drive<P: Provider, S: ShellSide>(
                     if run.state().is_terminal() {
                         say(
                             updates,
+                            // The ways on, named: this note used to say
+                            // "start another agent" and never how to leave,
+                            // to a person in a pane where nothing they typed
+                            // would do anything any more.
                             Update::Entry(Entry::Note {
-                                text: "this run is over; start another agent to carry on"
+                                text: "this run is over - `/clear` starts a new conversation \
+                                       in this pane; `/quit` (or ^D on an empty line) ends this \
+                                       agent"
                                     .to_owned(),
                             }),
                         );
@@ -384,7 +409,9 @@ pub async fn drive<P: Provider, S: ShellSide>(
             }
         }
 
-        if awaiting_new_task {
+        // A `/stop` that arrived mid-turn has ended the run: back to waiting,
+        // where a run that is over waits, rather than another model call.
+        if awaiting_new_task || run.state().is_terminal() {
             continue;
         }
         announce(updates, reporter, &mut announced, run.state(), None);
@@ -444,14 +471,29 @@ pub async fn drive<P: Provider, S: ShellSide>(
                 },
             );
         }
+        if shell.declined_in_a_row >= DECLINE_CEILING && !run.state().is_terminal() {
+            // Stopped rather than paused: a run has no way to wait on a person
+            // except a question the model asked. The loop then waits as it
+            // does for any run that is over, so `/clear` still starts again in
+            // this pane.
+            let why = format!(
+                "{DECLINE_CEILING} commands in a row were declined with nothing run in between, \
+                 so artm stopped asking the model for more. `/clear` starts a new conversation \
+                 in this pane; in ask mode, Shift+Tab changes how much it may do unasked"
+            );
+            shell.declined_in_a_row = 0;
+            run.fail(&why);
+            say(updates, Update::Failed(why));
+        }
         announce(updates, reporter, &mut announced, run.state(), question_of(&run));
     }
-    say(
-        updates,
-        Update::Entry(Entry::Note {
-            text: format!("this agent has taken {MAX_STEPS} turns and artm has stopped asking"),
-        }),
-    );
+    // The run is failed, not only told goodbye: a loop that ends here used to
+    // leave the run `Working`, so the multiplexer went on listing a run that
+    // nothing was driving, with no reason on it.
+    let why = format!("this agent has taken {MAX_STEPS} turns and artm has stopped asking");
+    run.fail(&why);
+    say(updates, Update::Failed(why.clone()));
+    announce(updates, reporter, &mut announced, run.state(), Some(why));
     say(updates, Update::Ended);
 }
 
@@ -566,9 +608,35 @@ fn run_command<P: Provider, S: ShellSide>(
             };
             say(updates, Update::Entry(Entry::Note { text }));
         }
+        // **`/stop` ends the run**, which is what its name says and what a
+        // person typing it to halt a runaway agent means. It used to send one
+        // `SIGINT` and say `interrupted` -- even with nothing running -- and
+        // the loop then went on to the model's next turn. The interrupt is
+        // still `^C`'s; this is `Control::Stop`'s kill without its leaving:
+        // the run is over, the pane and the loop stay, and `/clear` starts a
+        // new conversation in it.
         Command::Stop => {
-            let _ = shell.interrupt(artm_shell::InterruptLevel::Int);
-            say(updates, Update::Entry(Entry::Note { text: "interrupted".to_owned() }));
+            if run.state().is_terminal() {
+                say(
+                    updates,
+                    Update::Entry(Entry::Note {
+                        text: "this run is already over - `/clear` starts a new conversation \
+                               here, `/quit` ends this agent"
+                            .to_owned(),
+                    }),
+                );
+            } else {
+                let _ = shell.interrupt(artm_shell::InterruptLevel::Kill);
+                run.kill("you stopped this agent");
+                say(
+                    updates,
+                    Update::Entry(Entry::Note {
+                        text: "stopped. The run is over and the pane stays: `/clear` starts a \
+                               new conversation here, `/quit` ends this agent"
+                            .to_owned(),
+                    }),
+                );
+            }
         }
         Command::Clear => {
             if *awaiting_new_task {
@@ -618,14 +686,19 @@ fn run_command<P: Provider, S: ShellSide>(
                     // so a second `/retry` before the next turn has nothing to
                     // take back rather than rewinding twice.
                     *before_last_turn = None;
-                    say(
-                        updates,
-                        Update::Entry(Entry::Note {
-                            text: "rewound to just before the last turn; asking again. What \
-                                   was thrown away is in the put-aside transcript."
-                                .to_owned(),
-                        }),
-                    );
+                    // Where, not only that: `/transcript` names files and
+                    // this note used to name none.
+                    let text = match run.put_aside_transcript() {
+                        Some(path) => format!(
+                            "rewound to just before the last turn; asking again. What was \
+                             thrown away is in {}.",
+                            path.display()
+                        ),
+                        None => "rewound to just before the last turn; asking again. This run \
+                                 is not written down, so what was thrown away is gone."
+                            .to_owned(),
+                    };
+                    say(updates, Update::Entry(Entry::Note { text }));
                 }
                 Err(e) => say(
                     updates,
@@ -914,6 +987,127 @@ mod tests {
             declined.as_deref().is_some_and(|o| o.contains("declined")),
             "the model was told: {declined:?}"
         );
+    }
+
+    /// A gate that answers no forever stops the run at the ceiling, rather
+    /// than paying for a model call per decline until `MAX_STEPS`.
+    #[test]
+    fn declining_command_after_command_stops_the_run_at_the_ceiling() {
+        let script: Vec<Recording> =
+            (0..20).map(|i| says_and_runs("Trying.", &format!("attempt {i}"))).collect();
+        let (updates, ran) =
+            gated(script, vec![], vec![], Some((crate::mode::Mode::Ask, vec![false; 20])));
+        let asked = updates.iter().filter(|u| matches!(u, Update::Approve(_))).count();
+        assert_eq!(asked, DECLINE_CEILING as usize, "one model call per decline, and no more");
+        assert!(ran.is_empty());
+        assert!(
+            updates.iter().any(|u| matches!(u, Update::Failed(why) if why.contains("declined"))),
+            "and the person is told why: {updates:?}"
+        );
+    }
+
+    /// A command that runs resets the count: the ceiling is for declines in a
+    /// row, not for a person who says no now and then.
+    #[test]
+    fn a_command_that_runs_resets_the_decline_count() {
+        let mut script: Vec<Recording> =
+            (0..6).map(|i| says_and_runs("Trying.", &format!("attempt {i}"))).collect();
+        script.push(finishes("done"));
+        let answers = vec![false, false, false, true, false, false];
+        let (updates, ran) = gated(script, vec![], vec![], Some((crate::mode::Mode::Ask, answers)));
+        assert_eq!(ran, ["attempt 3"]);
+        assert!(!updates.iter().any(|u| matches!(u, Update::Failed(_))), "{updates:?}");
+    }
+
+    /// `/stop` ends the run: no further model call, the state is `Killed`,
+    /// and the loop stays for a new conversation rather than ending.
+    #[test]
+    fn stop_ends_the_run_and_takes_no_further_turn() {
+        let script = vec![
+            says_and_runs("First.", "cargo build"),
+            says_and_runs("Then.", "cargo test"),
+            finishes("done"),
+        ];
+        let pre = vec![Control::Command(crate::command::Command::Stop, String::new())];
+        // The test harness answers nothing more once the run is over, so a
+        // `Stop` after a moment is what ends the test, not the run.
+        let updates = transcript_then_stop(script, pre);
+        let ran: Vec<Entry> =
+            entries(&updates).into_iter().filter(|e| matches!(e, Entry::Ran { .. })).collect();
+        // Queued before the loop starts, it is read where a mid-turn control
+        // is -- before the next model call is paid for -- so not even one
+        // command runs.
+        assert!(ran.is_empty(), "no turn after a /stop: {ran:?}");
+        assert!(
+            updates.iter().any(|u| matches!(u, Update::State(TaskState::Killed))),
+            "and the run is announced as stopped: {updates:?}"
+        );
+        assert!(
+            entries(&updates)
+                .iter()
+                .any(|e| matches!(e, Entry::Note { text } if text.starts_with("stopped."))),
+            "{updates:?}"
+        );
+    }
+
+    /// A line typed at a run that is over is answered with the ways on: a new
+    /// conversation here, or leaving.
+    #[test]
+    fn a_line_typed_at_a_run_that_is_over_names_the_way_on() {
+        let pre = vec![
+            Control::Command(crate::command::Command::Stop, String::new()),
+            Control::Answer("and now this".to_owned()),
+        ];
+        let updates = transcript_then_stop(vec![finishes("unused")], pre);
+        let over = entries(&updates).into_iter().find_map(|e| match e {
+            Entry::Note { text } if text.starts_with("this run is over") => Some(text),
+            _ => None,
+        });
+        let over = over.expect("the line is answered");
+        assert!(over.contains("/clear"), "{over}");
+        assert!(over.contains("/quit"), "{over}");
+    }
+
+    /// Drive a script with `pre` already queued, and stop the loop once the run
+    /// reaches a terminal state.
+    fn transcript_then_stop(script: Vec<Recording>, pre: Vec<Control>) -> Vec<Update> {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("a current-thread runtime");
+        let local = tokio::task::LocalSet::new();
+        local.block_on(&rt, async move {
+            let cfg = artm_config::Config::default();
+            let shape = Shape::default();
+            let settings = artm_run::RunSettings::from_config(&cfg);
+            let run = run_for(artm_core::RunId::from_parts(1, 1), settings, "fix the build", shape);
+            let provider = ReplayProvider::new(Model::Opus55, script);
+            let shell = StubShell { output: "ok".to_owned(), ..StubShell::default() };
+            let (ctl_tx, ctl_rx) = mpsc::unbounded_channel();
+            let (up_tx, mut up_rx) = mpsc::unbounded_channel();
+            for c in pre {
+                ctl_tx.send(c).expect("the loop is listening");
+            }
+            let harness = Harness { run, provider, shell, shape, gate: None };
+            let task = tokio::task::spawn_local(async move {
+                harness.run(&Reporter::detached(), ctl_rx, &up_tx).await;
+            });
+            let mut out = Vec::new();
+            while let Some(u) = up_rx.recv().await {
+                let over = matches!(&u, Update::State(s) if s.is_terminal());
+                let ended = matches!(u, Update::Ended);
+                out.push(u);
+                if over {
+                    let _ = ctl_tx.send(Control::Stop);
+                }
+                if ended {
+                    break;
+                }
+            }
+            drop(ctl_tx);
+            task.await.expect("the loop must not panic");
+            out
+        })
     }
 
     /// Auto never asks.

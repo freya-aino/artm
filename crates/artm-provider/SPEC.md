@@ -226,9 +226,9 @@ service?**
 **Status: implemented and in use; the format and its rails live here, the file
 does not.** `artm-run` puts it in a run directory and `artm-run`'s `Run`
 appends to it on every push, so a real agent's conversation goes through this
-reader and writer. Nothing restores from one yet — that is `artmd`'s eager
-spawn — which is why the rails this module has for a torn tail, a torn middle
-and an unknown version are tested here rather than proven in anger.
+reader and writer, and `artm-agent --resume` (or a run `artm agent restart`
+carries on) restores from one. The rails for a torn tail, a torn middle and an
+unknown version are tested here and not yet proven in anger.
 
 [ADR-0040](../../SPEC.md#adr-0040--a-run-is-recoverable-and-the-transcript-is-what-makes-it-so)
 requires a conversation to survive the process holding it. This crate owns the

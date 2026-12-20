@@ -218,6 +218,13 @@ impl Run {
         self.transcript_fault.as_deref()
     }
 
+    /// Where the last `/clear` or `/retry` put the transcript it replaced, if
+    /// this run is being written down and one has happened.
+    #[must_use]
+    pub fn put_aside_transcript(&self) -> Option<&std::path::Path> {
+        self.transcript.as_ref().and_then(RunTranscript::put_aside)
+    }
+
     /// Append the message just pushed, if this run is being written down.
     ///
     /// Called from every site that grows the conversation, immediately after

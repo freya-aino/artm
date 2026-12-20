@@ -36,12 +36,23 @@ impl Credential {
 }
 
 /// How isolated this agent's commands are.
+///
+/// There is no "degraded" here, and there used to be a field for it that
+/// nothing could set: since the sandbox became required, a sandbox that cannot
+/// be built fails the run before the interface opens, and `none` means only
+/// that the user turned it off with `--no-sandbox`.
 #[derive(Debug, Clone)]
 pub struct Sandbox {
-    /// `bubblewrap`, or `none`.
+    /// `bubblewrap`, or `none` when the user turned the sandbox off.
     pub name: String,
-    /// Set when the profile asked for was not the profile obtained.
-    pub degraded: Option<String>,
+}
+
+impl Sandbox {
+    /// Whether this agent's commands reach the machine unconfined.
+    #[must_use]
+    pub fn is_off(&self) -> bool {
+        self.name == "none"
+    }
 }
 
 /// Which of the two choices a turn needs the user has actually made.
@@ -109,7 +120,7 @@ impl Default for Facts {
                 source: "environment variable $ANTHROPIC_API_KEY".to_owned(),
                 why: "it is not set in this process's environment".to_owned(),
             },
-            sandbox: Sandbox { name: "none".to_owned(), degraded: None },
+            sandbox: Sandbox { name: "none".to_owned() },
             workspace: Workspace {
                 path: std::path::PathBuf::from("."),
                 branch: String::new(),
@@ -146,8 +157,8 @@ impl Facts {
                 .map(|v| format!(" - {} is one of {}'s", v.example_model, v.label))
                 .unwrap_or_default();
             return Some(format!(
-                "no model is chosen: `/model <id>` picks one{example}, and `/model list` asks \
-                 the vendor what it serves"
+                "no model is chosen: `/model` picks from what the vendor serves, or \
+                 `/model <id>` names one{example}"
             ));
         }
         match &self.credential {

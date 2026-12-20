@@ -152,7 +152,7 @@ fn agent(size: Size, fixture: Fixture, theme: Theme) -> Result<Screen, String> {
             credential: Credential::Ready {
                 source: "environment variable $ANTHROPIC_API_KEY".to_owned(),
             },
-            sandbox: Sandbox { name: "bubblewrap".to_owned(), degraded: None },
+            sandbox: Sandbox { name: "bubblewrap".to_owned() },
             workspace: Workspace {
                 path: "/home/you/.local/share/artm/wt/artm-fix-build".into(),
                 branch: "artm/fix-build".to_owned(),

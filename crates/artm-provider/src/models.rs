@@ -230,14 +230,42 @@ async fn list_once(
             req.header("authorization", format!("Bearer {}", t.as_str()))
         }
     };
-    let response = match req.send().await {
+    let mut response = match req.send().await {
         Ok(r) => r,
         Err(e) => return Listing::Unreachable { detail: e.to_string() },
     };
     let status = response.status().as_u16();
-    let body = response.text().await.unwrap_or_default();
-    parse(status, &body)
+    // Bounded in size as `LIST_TIMEOUT` bounds it in time: an endpoint is
+    // somebody else's, and ten seconds of a fast one is a lot of memory. And a
+    // body that breaks off is the error it is, not an empty list -- which is
+    // what `text().unwrap_or_default()` made of it.
+    let mut body = Vec::new();
+    loop {
+        match response.chunk().await {
+            Ok(Some(chunk)) => {
+                if body.len() + chunk.len() > LIST_BODY_CAP {
+                    return Listing::Unreachable {
+                        detail: format!(
+                            "the answer is larger than {} MiB, so artm stopped reading it",
+                            LIST_BODY_CAP >> 20
+                        ),
+                    };
+                }
+                body.extend_from_slice(&chunk);
+            }
+            Ok(None) => break,
+            Err(e) => {
+                return Listing::Unreachable { detail: format!("the answer broke off: {e}") };
+            }
+        }
+    }
+    parse(status, &String::from_utf8_lossy(&body))
 }
+
+/// The most of a model list artm will read. The largest real catalogue is a
+/// few hundred ids, which is tens of kilobytes; this is two orders of
+/// magnitude past that.
+const LIST_BODY_CAP: usize = 4 << 20;
 
 /// An HTTP client for listing, built the way every other one in this crate is.
 pub fn client() -> artm_core::Result<reqwest::Client> {
@@ -251,6 +279,65 @@ pub fn client() -> artm_core::Result<reqwest::Client> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// One HTTP answer on a loopback port, written raw: a header, then `body`.
+    /// Returns the base URL to list from.
+    fn serve_once(header: String, body: Vec<u8>) -> String {
+        use std::io::{Read as _, Write as _};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a loopback port");
+        let addr = listener.local_addr().expect("an address");
+        std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut request = [0_u8; 4096];
+                let _ = stream.read(&mut request);
+                let _ = stream.write_all(header.as_bytes());
+                // Errors once the client stops reading, which is the point.
+                let _ = stream.write_all(&body);
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    fn list_from(base_url: &str) -> Listing {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("a runtime")
+            .block_on(async {
+                let http = client().expect("a client");
+                list(&http, base_url, Wire::OpenAi, None).await
+            })
+    }
+
+    /// Bounded in size, not only in time: an endpoint that answers with more
+    /// than any catalogue is is stopped, and said to have been.
+    #[test]
+    fn an_answer_past_the_cap_is_not_read_whole() {
+        let len = LIST_BODY_CAP + (1 << 20);
+        let url = serve_once(
+            format!("HTTP/1.1 200 OK\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n"),
+            vec![b' '; len],
+        );
+        let listing = list_from(&url);
+        assert!(
+            matches!(&listing, Listing::Unreachable { detail } if detail.contains("larger than")),
+            "{listing:?}"
+        );
+    }
+
+    /// A body that breaks off is reported as broken, not as an empty list.
+    #[test]
+    fn an_answer_that_breaks_off_is_an_error_and_not_an_empty_list() {
+        let url = serve_once(
+            "HTTP/1.1 200 OK\r\nContent-Length: 1000\r\nConnection: close\r\n\r\n".to_owned(),
+            b"{\"data\": [".to_vec(),
+        );
+        let listing = list_from(&url);
+        assert!(
+            matches!(&listing, Listing::Unreachable { detail } if detail.contains("broke off")),
+            "{listing:?}"
+        );
+    }
 
     /// Both wires answer in the shape this reads, which is the whole reason
     /// there is one parser.

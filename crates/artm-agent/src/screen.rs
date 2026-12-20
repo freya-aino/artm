@@ -101,6 +101,21 @@ const KEY_HELP: &[(&str, &str)] = &[
     ("PageUp / PageDown", "read back through the transcript"),
 ];
 
+/// The keys a command waiting for approval answers to, which `/keys` prints
+/// after [`KEY_HELP`].
+///
+/// A table of its own because these are not editing keys: while a command is
+/// waiting, *only* these do anything, and every other key is held back so a
+/// half-typed message cannot answer the question. The prompt's own keys row
+/// says the same in fewer words; this is where a person who wants to know
+/// before the question arrives can read it. Pressed by
+/// `every_approval_key_answers_a_waiting_command`.
+const APPROVAL_HELP: &[(&str, &str)] = &[
+    ("y / Enter", "run it"),
+    ("n / Esc / ^C", "do not run it; the agent is told you said no"),
+    ("a", "run it, and stop asking - after one more question"),
+];
+
 /// How wide the name-and-usage column is in `/help` and in the command menu.
 ///
 /// Fixed rather than measured, and shared by both so they line up. The
@@ -195,6 +210,11 @@ pub enum Action {
     /// The person's answer to an [`Update::Approve`]: run the command or
     /// do not. Carried out by the binary, which holds the gate's sender.
     Approve(bool),
+    /// The person's answer to [`Ui::ask_endpoint`]: whether this session may
+    /// send a credential to an endpoint they added themselves. Carried out by
+    /// the binary, which holds the session's list of confirmed endpoints and
+    /// the switch that was waiting on the answer.
+    ConfirmEndpoint { vendor: artm_provider::Vendor, yes: bool },
     /// Leave.
     Quit,
     /// The interface handled it; redraw.
@@ -416,6 +436,21 @@ pub struct Ui {
     /// person half-way through typing a message does not approve a command by
     /// typing a `y` into it.
     pending: Option<String>,
+    /// Whether the person has been told, for the question in [`Self::pending`],
+    /// that the line is not listening. Once per question: a burst of typing
+    /// costs one note, not one per key.
+    nudged: bool,
+    /// `a` was pressed and its one more question has not arrived yet.
+    auto_pending_confirmation: bool,
+    /// Whether the question in [`Self::pending`] is the one more that `a`
+    /// asked for, which the prompt says.
+    last_question: bool,
+    /// A vendor entry from the user's own configuration that a credential is
+    /// about to be sent to for the first time this session, waiting on a yes
+    /// or a no. Modal in the same way as [`Self::pending`], and for a sharper
+    /// reason: the entry may have been pasted from somewhere, and its URL is
+    /// the only thing standing between the key and whoever wrote it.
+    endpoint_question: Option<artm_provider::Vendor>,
     /// The standing facts drawn down the right-hand side. See [`crate::pane`].
     pane: Pane,
     compositor: Compositor,
@@ -480,6 +515,10 @@ impl Ui {
             clicks: None,
             mode: crate::mode::Shared::default(),
             pending: None,
+            nudged: false,
+            auto_pending_confirmation: false,
+            last_question: false,
+            endpoint_question: None,
             pane: Pane::new(),
             compositor: Compositor::new(size, caps),
             size,
@@ -765,6 +804,13 @@ impl Ui {
             }
             Update::Approve(command) => {
                 self.pending = Some(command);
+                self.nudged = false;
+                // `a` put the mode to auto and owes one question; this is it
+                // when the gate has just spent it -- auto with nothing owed,
+                // and yet a question.
+                self.last_question = self.mode.get() == crate::mode::Mode::Auto
+                    && !self.mode.owes_one_more()
+                    && std::mem::take(&mut self.auto_pending_confirmation);
                 self.scroll = 0;
             }
             Update::Changes(changes) => self.pane.set_changes(changes),
@@ -792,6 +838,13 @@ impl Ui {
         // so the selection goes back to its head. Done once, here, rather than
         // in each of the eight branches that can change the line -- one of
         // which would eventually forget.
+        if self.endpoint_question.is_some() {
+            let action = self.endpoint_key(key, ctrl);
+            if !matches!(action, Action::Ignored) {
+                self.dirty = true;
+            }
+            return action;
+        }
         if self.pending.is_some() {
             let action = self.approval_key(key, ctrl);
             if !matches!(action, Action::Ignored) {
@@ -804,6 +857,9 @@ impl Ui {
         if key.code == KeyCode::Tab && key.mods.contains(Mods::SHIFT) {
             let mode = self.mode.get().next();
             self.mode.set(mode);
+            // A mode chosen here is chosen deliberately: nothing `a` owed
+            // survives it.
+            self.auto_pending_confirmation = false;
             self.note(mode.summary());
             self.dirty = true;
             return Action::Handled;
@@ -827,20 +883,74 @@ impl Ui {
     fn approval_key(&mut self, key: Key, ctrl: bool) -> Action {
         let yes = match (key.code, ctrl) {
             (KeyCode::Char('y' | 'Y'), false) | (KeyCode::Enter, _) => true,
-            (KeyCode::Char('a' | 'A'), false) => {
-                self.mode.set(crate::mode::Mode::Auto);
-                self.note(crate::mode::Mode::Auto.summary());
+            // **`a` is a session-wide decision on one letter**, so it is
+            // confirmed by one more question rather than taken outright. On
+            // the last question itself it is just a yes.
+            (KeyCode::Char('a' | 'A'), false) if !self.last_question => {
+                self.mode.auto_after_one_more();
+                self.auto_pending_confirmation = true;
+                self.note(
+                    "ran it, and auto from here on - the next command asks once more to be \
+                     sure, then none do. Shift+Tab changes it",
+                );
                 true
             }
+            (KeyCode::Char('a' | 'A'), false) => true,
+            (KeyCode::Char('n' | 'N'), false) | (KeyCode::Esc, _) | (KeyCode::Char('c'), true) => {
+                false
+            }
+            // Held back, so a half-typed message cannot answer the question --
+            // and said once, so the person typing knows the line is not
+            // listening rather than finding their keystrokes gone.
+            _ => {
+                if !self.nudged {
+                    self.nudged = true;
+                    self.note("answer the question first - y, n or a");
+                    self.dirty = true;
+                }
+                return Action::Ignored;
+            }
+        };
+        self.last_question = false;
+        // No note either way: the command's own entry, when the turn comes
+        // back, says whether it ran.
+        self.pending = None;
+        Action::Approve(yes)
+    }
+
+    /// A key while an endpoint is waiting to be confirmed. There is no `a`:
+    /// the answer is about one endpoint, and the next one asks again.
+    fn endpoint_key(&mut self, key: Key, ctrl: bool) -> Action {
+        let yes = match (key.code, ctrl) {
+            (KeyCode::Char('y' | 'Y'), false) | (KeyCode::Enter, _) => true,
             (KeyCode::Char('n' | 'N'), false) | (KeyCode::Esc, _) | (KeyCode::Char('c'), true) => {
                 false
             }
             _ => return Action::Ignored,
         };
-        // No note either way: the command's own entry, when the turn comes
-        // back, says whether it ran.
-        self.pending = None;
-        Action::Approve(yes)
+        let Some(vendor) = self.endpoint_question.take() else {
+            return Action::Ignored;
+        };
+        Action::ConfirmEndpoint { vendor, yes }
+    }
+
+    /// Ask whether this session may send a credential to `vendor`, an entry
+    /// from the user's own configuration, before the first request that would.
+    ///
+    /// The built-in vendors never ask: their URLs are artm's own table, and a
+    /// question on every switch to Anthropic is the friction that teaches a
+    /// person to press `y` without reading. The answer comes back as
+    /// [`Action::ConfirmEndpoint`].
+    pub fn ask_endpoint(&mut self, vendor: artm_provider::Vendor) {
+        self.endpoint_question = Some(vendor);
+        self.scroll = 0;
+        self.dirty = true;
+    }
+
+    /// The endpoint waiting on an answer, if one is.
+    #[must_use]
+    pub fn endpoint_question(&self) -> Option<&artm_provider::Vendor> {
+        self.endpoint_question.as_ref()
     }
 
     /// The mode in force.
@@ -1325,6 +1435,10 @@ impl Ui {
                 for (keys, what) in KEY_HELP {
                     text.push_str(&format!("  {keys:<width$} {what}\n", width = HELP_NAME_COL));
                 }
+                text.push_str("\n  while a command waits for a yes, only these keys answer:\n");
+                for (keys, what) in APPROVAL_HELP {
+                    text.push_str(&format!("  {keys:<width$} {what}\n", width = HELP_NAME_COL));
+                }
                 text.push_str(
                     "\n  ^C interrupts the turn in flight, ^D on an empty line leaves.\n  \
                      artm's own panes and tabs are <C-Space> and nothing else,\n  so every \
@@ -1372,9 +1486,12 @@ impl Ui {
             }
             Command::Sandbox => {
                 let s = &self.facts.sandbox;
-                let text = match &s.degraded {
-                    Some(why) => format!("{} - {why}", s.name),
-                    None => format!("{}: this agent's commands are confined", s.name),
+                // `none` used to be answered "this agent's commands are
+                // confined", which is the one thing it is not.
+                let text = if s.is_off() {
+                    "none: turned off with --no-sandbox, so nothing is confined".to_owned()
+                } else {
+                    format!("{}: this agent's commands are confined", s.name)
                 };
                 self.answer(text);
             }
@@ -2274,9 +2391,10 @@ impl Ui {
         ));
         facts.push((
             "sandbox",
-            match &self.facts.sandbox.degraded {
-                Some(why) => format!("{} - {why}", self.facts.sandbox.name),
-                None => self.facts.sandbox.name.clone(),
+            if self.facts.sandbox.is_off() {
+                "none - turned off".to_owned()
+            } else {
+                self.facts.sandbox.name.clone()
             },
         ));
         if !self.facts.workspace.branch.is_empty() {
@@ -2515,6 +2633,49 @@ impl Ui {
         lines
     }
 
+    /// The question an endpoint confirmation asks, where the command menu
+    /// would be: the URL the key would go to, why it is asked, and the keys.
+    fn endpoint_lines(
+        &self,
+        vendor: &artm_provider::Vendor,
+        width: u16,
+        cap: usize,
+    ) -> Vec<StyledLine> {
+        let p = self.palette;
+        let body = usize::from(width).saturating_sub(4).max(1);
+        let key =
+            vendor.env_vars.first().map_or_else(|| "its saved key".to_owned(), |v| format!("${v}"));
+        let mut out = vec![StyledLine::new(vec![
+            Span::colour("? ", p.attention).with(Attrs::BOLD),
+            Span::colour(format!("send {key} to this endpoint?"), p.attention).with(Attrs::BOLD),
+        ])];
+        for line in wrap(&vendor.base_url, body) {
+            out.push(StyledLine::new(vec![Span::plain("  "), Span::colour(line, p.command)]));
+        }
+        let why = format!(
+            "{} is a vendor entry you added, not one of artm's own; its requests carry the key. \
+             Asked once this session.",
+            vendor.id
+        );
+        for line in wrap(&why, body) {
+            out.push(StyledLine::new(vec![Span::plain("  "), p.chrome_span(&line)]));
+        }
+        out.push(StyledLine::new(vec![
+            Span::plain("  "),
+            Span::plain("y").with(Attrs::BOLD),
+            p.chrome_span(" yes  "),
+            Span::plain("n").with(Attrs::BOLD),
+            p.chrome_span(" no"),
+        ]));
+        if out.len() > cap {
+            // As for a command: the keys are the row that must survive.
+            let keys = out.pop();
+            out.truncate(cap.saturating_sub(1));
+            out.extend(keys);
+        }
+        out
+    }
+
     /// The question a waiting command asks, where the command menu would be.
     ///
     /// The command itself, whole, in the command colour, then the keys. Drawn
@@ -2525,10 +2686,14 @@ impl Ui {
     fn approval_lines(&self, command: &str, width: u16, cap: usize) -> Vec<StyledLine> {
         let p = self.palette;
         let body = usize::from(width).saturating_sub(4).max(1);
-        let mut out = vec![StyledLine::new(vec![
+        let mut head = vec![
             Span::colour("? ", p.attention).with(Attrs::BOLD),
             Span::colour("run this command?", p.attention).with(Attrs::BOLD),
-        ])];
+        ];
+        if self.last_question {
+            head.push(p.chrome_span("  the last question - auto from here"));
+        }
+        let mut out = vec![StyledLine::new(head)];
         for line in command.lines().flat_map(|l| wrap(l, body)) {
             out.push(StyledLine::new(vec![
                 Span::plain("  "),
@@ -2581,6 +2746,9 @@ impl Ui {
         // work there, so the list of them has to be reachable there.
         if cap == 0 {
             return Vec::new();
+        }
+        if let Some(vendor) = &self.endpoint_question {
+            return self.endpoint_lines(vendor, width, cap);
         }
         if let Some(command) = &self.pending {
             return self.approval_lines(command, width, cap);
@@ -2864,8 +3032,7 @@ impl Ui {
         }
 
         let mut sandbox = StyledLine::default();
-        let degraded = self.facts.sandbox.degraded.is_some() || self.facts.sandbox.name == "none";
-        sandbox.push(if degraded {
+        sandbox.push(if self.facts.sandbox.is_off() {
             Span::colour(self.facts.sandbox.name.clone(), p.attention)
         } else {
             p.chrome_span(self.facts.sandbox.name.clone())
@@ -2998,8 +3165,12 @@ impl Ui {
         } else if !self.facts.chosen.model {
             out.push(StyledLine::new(vec![
                 Span::colour("no model chosen", p.attention).with(Attrs::BOLD),
-                Span::plain("  `/model` lists what the vendor serves to pick from")
-                    .with(Attrs::DIM),
+                // The sentence `Facts::why_no_turn` says, so the two
+                // surfaces cannot describe two different commands.
+                Span::plain(
+                    "  `/model` picks from what the vendor serves, or `/model <id>` names one",
+                )
+                .with(Attrs::DIM),
             ]));
         } else if let Credential::Missing { source, why } = &self.facts.credential {
             out.push(StyledLine::new(vec![
@@ -3044,7 +3215,10 @@ impl Ui {
              still there next time. Or export one of the variables below and start again, or \
              set provider.vendor in artm's config."
         } else {
-            ""
+            // The setup is three steps and the first screen showed one: say
+            // that a key comes next, so it is not a surprise after the pick.
+            "You will need a key for the one you pick, unless it is ready in this shell \
+             already; `/key` takes one once a vendor is chosen."
         };
         for line in wrap(key_help, usize::from(width)) {
             out.push(StyledLine::new(vec![Span::plain(line).with(Attrs::DIM)]));
@@ -3355,7 +3529,7 @@ mod tests {
             credential: Credential::Ready {
                 source: "environment variable $ANTHROPIC_API_KEY".into(),
             },
-            sandbox: crate::facts::Sandbox { name: "bubblewrap".into(), degraded: None },
+            sandbox: crate::facts::Sandbox { name: "bubblewrap".into() },
             workspace: crate::facts::Workspace {
                 path: "/tmp/wt".into(),
                 branch: "artm/fix".into(),
@@ -3405,6 +3579,59 @@ mod tests {
         ui.apply(Update::Failed("refused: the shell is not at a prompt".into()));
         assert_eq!(ui.state, TaskState::Failed);
         assert_eq!(ui.elapsed, None, "no clock beside a run that is not running");
+    }
+
+    /// A sandbox the user turned off is not described as confining anything.
+    #[test]
+    fn the_sandbox_turned_off_is_not_called_confined() {
+        let mut facts = ready_facts();
+        facts.sandbox = crate::facts::Sandbox { name: "none".into() };
+        let mut off = Ui::with_facts(SIZE, caps(), facts);
+        off.key_for("/sandbox");
+        let said = last_note(&off);
+        assert!(!said.contains("are confined"), "{said}");
+        assert!(said.contains("--no-sandbox"), "{said}");
+
+        let mut on = ui();
+        on.key_for("/sandbox");
+        assert!(last_note(&on).contains("confined"), "{}", last_note(&on));
+    }
+
+    /// A vendor entry the user added is asked about before its key is sent:
+    /// the URL is drawn, the question is modal, and a stray letter does not
+    /// answer it.
+    #[test]
+    fn an_endpoint_question_shows_the_url_and_takes_only_an_answer() {
+        let mut ui = ui();
+        typed(&mut ui, "half a message");
+        let vendor = artm_provider::Vendor::config(
+            "mine",
+            "http://203.0.113.9/v1",
+            artm_provider::Wire::OpenAi,
+        )
+        .with_env(["MY_KEY".to_owned()]);
+        ui.ask_endpoint(vendor.clone());
+        let drawn = texts(&ui).join("\n");
+        assert!(drawn.contains("send $MY_KEY to this endpoint?"), "{drawn}");
+        assert!(drawn.contains("http://203.0.113.9/v1"), "the URL is the point: {drawn}");
+        assert_eq!(ui.key(Key::plain(KeyCode::Char('x'))), Action::Ignored);
+        assert_eq!(
+            ui.key(Key::plain(KeyCode::Char('a'))),
+            Action::Ignored,
+            "no 'and stop asking' here"
+        );
+        assert_eq!(
+            ui.key(Key::plain(KeyCode::Char('n'))),
+            Action::ConfirmEndpoint { vendor: vendor.clone(), yes: false }
+        );
+        assert!(ui.endpoint_question().is_none(), "answered once");
+        assert_eq!(ui.composer.text(), "half a message", "the composer was not typed into");
+
+        ui.ask_endpoint(vendor.clone());
+        assert_eq!(
+            ui.key(Key::plain(KeyCode::Char('y'))),
+            Action::ConfirmEndpoint { vendor, yes: true }
+        );
     }
 
     /// The last thing artm said in the transcript.
@@ -4601,6 +4828,75 @@ mod tests {
                 assert_ne!(ui.key(*key), Action::Ignored, "{label} ({key:?}) does nothing");
             }
         }
+    }
+
+    /// The dual of the pairing above, for the approval prompt: every key
+    /// `/keys` says answers a waiting command does answer it.
+    #[test]
+    fn every_approval_key_answers_a_waiting_command() {
+        let rows: &[(&str, &[Key])] = &[
+            ("y / Enter", &[Key::plain(KeyCode::Char('y')), Key::plain(KeyCode::Enter)]),
+            (
+                "n / Esc / ^C",
+                &[Key::plain(KeyCode::Char('n')), Key::plain(KeyCode::Esc), Key::ctrl('c')],
+            ),
+            ("a", &[Key::plain(KeyCode::Char('a'))]),
+        ];
+        assert_eq!(rows.len(), APPROVAL_HELP.len(), "a row was added without a key pressed for it");
+        for ((label, keys), (documented, _)) in rows.iter().zip(APPROVAL_HELP) {
+            assert_eq!(label, documented, "the two tables are in different orders");
+            for key in *keys {
+                let mut ui = ui();
+                ui.apply(Update::Approve("cargo build".to_owned()));
+                assert!(
+                    matches!(ui.key(*key), Action::Approve(_)),
+                    "{label} ({key:?}) does not answer"
+                );
+            }
+        }
+        let mut ui = ui();
+        ui.key_for("/keys");
+        assert!(last_note(&ui).contains("only these keys answer"), "{}", last_note(&ui));
+    }
+
+    /// A key that is not an answer is held back, and the person is told so
+    /// once per question rather than once per keystroke.
+    #[test]
+    fn typing_at_a_waiting_command_is_answered_once() {
+        let mut ui = ui();
+        ui.apply(Update::Approve("cargo build".to_owned()));
+        assert_eq!(ui.key(Key::plain(KeyCode::Char('x'))), Action::Ignored);
+        assert!(ui.status().contains("answer the question first"), "{}", ui.status());
+        ui.note("something else");
+        assert_eq!(ui.key(Key::plain(KeyCode::Char('z'))), Action::Ignored);
+        assert!(ui.status().contains("something else"), "once, not per key: {}", ui.status());
+
+        // A new question earns a new nudge.
+        assert!(matches!(ui.key(Key::plain(KeyCode::Char('y'))), Action::Approve(true)));
+        ui.apply(Update::Approve("cargo test".to_owned()));
+        ui.key(Key::plain(KeyCode::Char('x')));
+        assert!(ui.status().contains("answer the question first"), "{}", ui.status());
+    }
+
+    /// `a` runs the command and turns auto on, but the session-wide part is
+    /// confirmed by one more question, which says it is the last.
+    #[test]
+    fn a_runs_the_command_and_asks_once_more_before_auto_settles() {
+        let mut ui = ui();
+        ui.mode_handle().set(crate::mode::Mode::Ask);
+        ui.apply(Update::Approve("cargo build".to_owned()));
+        assert_eq!(ui.key(Key::plain(KeyCode::Char('a'))), Action::Approve(true));
+        assert_eq!(ui.mode(), crate::mode::Mode::Auto);
+        assert!(ui.status().contains("asks once more"), "{}", ui.status());
+
+        // The gate spends the owed question on the next command.
+        let gate = ui.mode_handle();
+        assert!(gate.take_one_more(), "the next command is asked about");
+        ui.apply(Update::Approve("cargo test".to_owned()));
+        let drawn = texts(&ui).join("\n");
+        assert!(drawn.contains("the last question"), "{drawn}");
+        assert_eq!(ui.key(Key::plain(KeyCode::Char('a'))), Action::Approve(true), "just a yes now");
+        assert!(!gate.take_one_more(), "and then none are");
     }
 
     /// `^L` clears the screen for real: what was drawn goes, scrollback and

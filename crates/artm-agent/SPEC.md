@@ -266,7 +266,7 @@ it:
 | configuration refused — untrusted, unparseable, a key that is not a key | the shell, non-zero exit | nothing: the configuration decides what the agent *is* |
 | no credential | the chat's first lines, naming the variable and `artm provider check` | everything but a turn |
 | provider unreachable | the chat, once, in the probe's own words | everything but a turn |
-| `bwrap` missing | the chat, as the degraded sandbox it already reports | everything, unsandboxed and saying so |
+| `bwrap` missing | the shell, non-zero exit, naming bubblewrap and `--no-sandbox` | nothing: the sandbox is required, and running without it is the user's flag to pass |
 | no worktree — branch in use, tree dirty | the chat, naming the branch | everything, in the session's own folder |
 
 The line is **does it prevent the interface, or only a turn?** A credential
@@ -316,7 +316,7 @@ what the program can do.
 | `/help` | every command, one line each, from the same table the parser uses | no |
 | `/keys` | every editing key, one line each, from the same table the keys are answered against | no |
 | `/model` | what it is, and a picker over what the vendor in force serves: a box of its own above the composer that has the keyboard while it is open — arrows (or `j`/`k`) move, Enter takes, Esc leaves, and nothing is typed; an id changes it, and either is written down; `list [vendor]` prints what the vendors serve | no |
-| `/sandbox` | the profile in force, and what degraded it | no |
+| `/sandbox` | the profile in force, or that it was turned off with `--no-sandbox` | no |
 | `/worktree` | the path, the branch, and what is uncommitted in it | no |
 | `/tokens` | the tokens this conversation has used — in, cached, out, and over how many turns — as the vendor reported them. Never money: vendors report usage, not prices | no |
 | `/transcript` | where `conversation.jsonl` is, and how many turns are in it | no |
@@ -324,7 +324,7 @@ what the program can do.
 | `/vendor` | the same picker over the vendors artm can reach, artm's own and every `[[provider.vendors]]` entry, the ones with a key in reach first; taking one, or `/vendor <id>`, sends turns there and writes the choice down, so it is made once; a different vendor clears the model, and the model picker follows when the key is already there. `/vendor add <id> <url> [field=value ...]`, `/vendor set <id> field=value ...` and `/vendor remove <id>` change the catalogue itself | no |
 | `/key` | type a credential; `/key save` also writes it, 0600 | no |
 | `/retry` | rewind to just before the last turn and ask again | yes |
-| `/stop` | interrupt the turn in flight, the same rung as the multiplexer's | no |
+| `/stop` | end this run: no further model call, the run is `Killed`, the pane and the loop stay so `/clear` can start again; `^C` is the interrupt | no |
 | `/quit` | end the agent, writing the transcript | no |
 
 Requirements on the set, which matter more than the set:
@@ -519,6 +519,13 @@ standing facts, and a standing fact belongs somewhere that does not scroll.
 `--resume [<run>]` reads a run back off disk; `--list-resumable` says what
 there is, newest first. The conversation comes back, the shell does not, and
 the rules are about being exact on that difference.
+
+**`ARTM_RUN_DIR` is the daemon's way in.** A harness `artmd` starts is handed
+the run directory to write in. Empty, it is where a fresh run begins; holding a
+transcript, it is a run the daemon lost and was asked to carry on (`artm agent
+restart <run>`), and it is resumed exactly as `--resume <that dir>` would — with
+every rule below. Without the variable, a fresh run names its directory after
+its pid, as it always has.
 
 - **It never comes back as `Working`.** ADR-0040's honesty rule, and the whole
   difficulty of the recovering half: nothing is working on it yet. Which state

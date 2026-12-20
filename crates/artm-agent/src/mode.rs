@@ -111,6 +111,10 @@ impl Mode {
     }
 }
 
+/// The bit beside the mode that says one more question is owed. See
+/// [`Shared::auto_after_one_more`].
+const ONE_MORE: u8 = 0x80;
+
 /// The mode, readable from the loop while the interface changes it.
 #[derive(Debug, Clone, Default)]
 pub struct Shared(Arc<AtomicU8>);
@@ -123,17 +127,58 @@ impl Shared {
 
     #[must_use]
     pub fn get(&self) -> Mode {
-        Mode::from_u8(self.0.load(Ordering::Relaxed))
+        Mode::from_u8(self.0.load(Ordering::Relaxed) & !ONE_MORE)
     }
 
+    /// Change the mode. Any question still owed by [`Self::auto_after_one_more`]
+    /// is forgotten: a mode chosen with `Shift+Tab` is chosen deliberately.
     pub fn set(&self, mode: Mode) {
         self.0.store(mode.to_u8(), Ordering::Relaxed);
+    }
+
+    /// Switch to auto, but have the next command asked about once more.
+    ///
+    /// What `a` at an approval prompt does. Auto is a session-wide trust
+    /// decision, and `a` is one unshifted letter at a prompt a person may be
+    /// answering without reading, so the decision is confirmed by the next
+    /// question rather than taken by the first.
+    pub fn auto_after_one_more(&self) {
+        self.0.store(Mode::Auto.to_u8() | ONE_MORE, Ordering::Relaxed);
+    }
+
+    /// Whether a question is owed by [`Self::auto_after_one_more`], clearing it.
+    ///
+    /// Read by the gate as a command is about to run: `true` once, and then
+    /// the mode is plain auto.
+    pub fn take_one_more(&self) -> bool {
+        self.0.fetch_and(!ONE_MORE, Ordering::Relaxed) & ONE_MORE != 0
+    }
+
+    /// Whether a question is owed, without clearing it.
+    #[must_use]
+    pub fn owes_one_more(&self) -> bool {
+        self.0.load(Ordering::Relaxed) & ONE_MORE != 0
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `a` owes exactly one more question, and `Shift+Tab` forgives it.
+    #[test]
+    fn auto_after_one_more_asks_once_and_then_never() {
+        let shared = Shared::new(Mode::Ask);
+        shared.auto_after_one_more();
+        assert_eq!(shared.get(), Mode::Auto);
+        assert!(shared.take_one_more(), "the one more question");
+        assert!(!shared.take_one_more(), "and then plain auto");
+        assert_eq!(shared.get(), Mode::Auto);
+
+        shared.auto_after_one_more();
+        shared.set(Mode::Ask);
+        assert!(!shared.take_one_more(), "a mode chosen with Shift+Tab owes nothing");
+    }
 
     #[test]
     fn shift_tab_visits_every_mode_and_comes_back() {

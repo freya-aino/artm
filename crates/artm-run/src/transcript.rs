@@ -86,6 +86,9 @@ fn next_free_rotation(run_dir: &Path) -> Result<PathBuf> {
 pub struct RunTranscript {
     writer: transcript::Writer<File>,
     path: PathBuf,
+    /// Where [`Self::restart`] moved the transcript this one replaced, so the
+    /// note about throwing a turn away can say where it went.
+    put_aside: Option<PathBuf>,
 }
 
 impl RunTranscript {
@@ -110,7 +113,7 @@ impl RunTranscript {
         })?;
         let writer = transcript::Writer::create(file, &Header::new(model, system))?;
         tracing::debug!(path = %path.display(), "transcript created");
-        Ok(Self { writer, path })
+        Ok(Self { writer, path, put_aside: None })
     }
 
     /// Start a run's transcript and write the conversation it already holds.
@@ -152,6 +155,7 @@ impl RunTranscript {
     /// truncating it.
     pub fn restart(run_dir: &Path, model: Model, conversation: &Conversation) -> Result<Self> {
         let path = transcript_path(run_dir);
+        let mut moved = None;
         if path.exists() {
             let put_aside = next_free_rotation(run_dir)?;
             std::fs::rename(&path, &put_aside).map_err(|e| {
@@ -169,8 +173,18 @@ impl RunTranscript {
                 to = %put_aside.display(),
                 "the transcript was put aside; a new conversation starts here"
             );
+            moved = Some(put_aside);
         }
-        Self::begin(run_dir, model, conversation)
+        let mut fresh = Self::begin(run_dir, model, conversation)?;
+        fresh.put_aside = moved;
+        Ok(fresh)
+    }
+
+    /// Where the transcript this one replaced was put, if this one was started
+    /// by [`Self::restart`] and there was one to move.
+    #[must_use]
+    pub fn put_aside(&self) -> Option<&Path> {
+        self.put_aside.as_deref()
     }
 
     /// Continue an existing transcript after a restart.
@@ -182,7 +196,7 @@ impl RunTranscript {
         let path = transcript_path(run_dir);
         let file = OpenOptions::new().append(true).open(&path)?;
         tracing::debug!(path = %path.display(), "transcript reopened for append");
-        Ok(Self { writer: transcript::Writer::resume(file), path })
+        Ok(Self { writer: transcript::Writer::resume(file), path, put_aside: None })
     }
 
     /// Append one message, then flush.
@@ -222,7 +236,11 @@ impl RunTranscript {
             .write(true)
             .open("/dev/full")
             .expect("/dev/full exists, so it opens for writing");
-        Some(Self { writer: transcript::Writer::resume(file), path: PathBuf::from("/dev/full") })
+        Some(Self {
+            writer: transcript::Writer::resume(file),
+            path: PathBuf::from("/dev/full"),
+            put_aside: None,
+        })
     }
 }
 
@@ -392,6 +410,7 @@ pub(crate) mod tests {
 
         let aside = s.0.join("conversation.1.jsonl");
         assert!(aside.exists(), "the old one is kept: {:?}", std::fs::read_dir(&s.0));
+        assert_eq!(second.put_aside(), Some(aside.as_path()), "and says where it went");
 
         // And what each file holds is the conversation it belongs to.
         let now = read(&s.0).expect("readable").expect("present");
@@ -426,6 +445,7 @@ pub(crate) mod tests {
             .expect("nothing to rotate is not a failure");
         assert_eq!(t.path(), transcript_path(&s.0));
         assert!(!s.0.join("conversation.1.jsonl").exists(), "nothing was put aside");
+        assert_eq!(t.put_aside(), None, "and it does not claim otherwise");
     }
 
     /// A `create` that got no further is an absence with a different shape, not

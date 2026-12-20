@@ -83,8 +83,10 @@ impl std::fmt::Display for Refusal {
             ),
             Self::SecretEnvPassed { name } => write!(
                 f,
-                "rule 6: {name} reads as a credential, so it may not be passed through. Set an \
-                 explicit value if the run genuinely needs one.",
+                "rule 6: {name} reads as a credential, so a profile may neither pass it \
+                 through (sandbox.env_allow) nor set it (sandbox.env_set) - a value set there \
+                 sits in plain text in the config, which is worse than passing it. There is no \
+                 way to hand a run a credential yet; remove the variable from both lists.",
             ),
             Self::UnsafeTraversal { path, reason } => {
                 write!(f, "rule 7: {} is unsafe to bind: {reason}", path.display())
@@ -716,6 +718,32 @@ mod tests {
         for name in crate::profile::DEFAULT_ENV_PASS {
             assert!(!env_name_is_secret(name), "{name} must stay allowable");
         }
+    }
+
+    /// Rule 6 covers both arms: a value written into the profile is a
+    /// credential in plain text in a config file, which is worse than one
+    /// passed through, not better. The message used to recommend this.
+    #[test]
+    fn an_api_key_cannot_be_set_either() {
+        for name in ["GITHUB_TOKEN", "OPENAI_API_KEY", "MY_SERVICE_PASSWORD"] {
+            let mut p = profile();
+            p.env.set.push((name.to_owned(), "fake".to_owned()));
+            let refusals = check(&p, &plain_facts());
+            let refusal = refusals
+                .iter()
+                .find(|r| matches!(r, Refusal::SecretEnvPassed { .. }))
+                .unwrap_or_else(|| panic!("{name} must be refused, got {refusals:?}"));
+            let said = refusal.to_string();
+            assert!(said.contains("nor set it"), "the message names the set arm: {said}");
+            assert!(!said.contains("Set an explicit value"), "and does not recommend it: {said}");
+        }
+        // Setting an ordinary variable is still fine.
+        let mut p = profile();
+        p.env.set.push(("CARGO_TERM_COLOR".to_owned(), "never".to_owned()));
+        assert!(
+            !check(&p, &plain_facts()).iter().any(|r| matches!(r, Refusal::SecretEnvPassed { .. })),
+            "an ordinary variable may be set"
+        );
     }
 
     #[test]

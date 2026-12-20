@@ -110,7 +110,9 @@ none is a credential; the list is short enough to audit by eye, which is the
 point.
 
 The parent's whole environment is refused rather than ignored (rule 5), and a
-name that reads as a credential cannot be allow-listed at all (rule 6) — a
+name that reads as a credential can be neither allow-listed nor set to an
+explicit value (rule 6) — a value written into a profile is a credential in
+plain text in a config file, which is worse than one passed through. The match is a
 prefix and fragment match covering `*_TOKEN`, `*SECRET*`, `AWS_*`, `GITHUB_*`,
 `ANTHROPIC_*`, `SSH_*` and the rest. `SSH_AUTH_SOCK` is in scope deliberately: it
 is not a secret itself, it is a handle to every key the agent holds.
@@ -146,7 +148,10 @@ A profile may be built only when none of these apply:
    *under* `$HOME` stays perfectly ordinary while `$HOME`, `/home` and `/` do
    not.
 5. **The parent's whole environment.**
-6. **An allow-listed variable whose name says it is a credential.**
+6. **An allow-listed or explicitly set variable whose name says it is a
+   credential.** Both arms: `env.pass` and `env.set`. There is no sanctioned way
+   to hand a run a credential yet, and the refusal says so rather than pointing
+   at an arm it would refuse too.
 7. **A symlink or an unexpected device boundary**, for writable binds. An
    *unobserved* writable bind is refused too: it is precisely the one whose
    symlink nobody checked. Read-only binds are exempt, which is a real

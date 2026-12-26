@@ -32,4 +32,4 @@ pub use kill::{Ladder, Reach, Rung, SysReach};
 pub use linux::LinuxPtySupervisor;
 pub use mock::{MockSupervisor, Script};
 pub use spawn::{PtyPair, get_winsize, open_pty, set_winsize};
-pub use supervisor::{ExitStatus, PtyConfig, PtyHandle, PtySupervisor, Signal};
+pub use supervisor::{ExitStatus, PtyConfig, PtyHandle, PtySupervisor, Signal, has_exited};

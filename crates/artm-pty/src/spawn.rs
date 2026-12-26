@@ -42,8 +42,16 @@ pub fn open_pty(size: Size) -> Result<PtyPair> {
     rustix::pty::grantpt(&controller).map_err(io_err)?;
     rustix::pty::unlockpt(&controller).map_err(io_err)?;
 
-    let user = rustix::pty::ioctl_tiocgptpeer(&controller, OpenptFlags::RDWR | OpenptFlags::NOCTTY)
-        .map_err(io_err)?;
+    // CLOEXEC like the controller: the child gets the user side through the
+    // dup2 onto 0, 1 and 2 that `spawn_child` arranges, which clears the flag
+    // on those three. Without it every *other* process this one forks would
+    // inherit a pts too, and a daemonised grandchild holding it would keep the
+    // pane from ever seeing EOF.
+    let user = rustix::pty::ioctl_tiocgptpeer(
+        &controller,
+        OpenptFlags::RDWR | OpenptFlags::NOCTTY | OpenptFlags::CLOEXEC,
+    )
+    .map_err(io_err)?;
 
     set_winsize(controller.as_fd(), size)?;
     set_nonblocking(controller.as_fd())?;
@@ -219,6 +227,15 @@ mod tests {
         let mut buf = [0u8; 16];
         let err = f.read(&mut buf).expect_err("an idle pty must not block");
         assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock);
+    }
+
+    #[test]
+    fn both_sides_are_close_on_exec() {
+        let pair = open_pty(Size::new(20, 5)).unwrap();
+        for fd in [pair.controller.as_fd(), pair.user.as_fd()] {
+            let flags = rustix::io::fcntl_getfd(fd).unwrap();
+            assert!(flags.contains(rustix::io::FdFlags::CLOEXEC), "{fd:?}");
+        }
     }
 
     #[test]

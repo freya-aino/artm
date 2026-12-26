@@ -35,6 +35,15 @@ pub enum JobOutcome {
     },
     /// The run ended while it was still live, so it died with the process group.
     DiedWithRun,
+    /// It outlived a ceiling, and artm stopped tracking it **without**
+    /// signalling it, because it could not prove the process group it would
+    /// signal was still this job's: its leader had already exited, it was never
+    /// confirmed, or its pids belong to the sandbox's own PID namespace. It may
+    /// still be running. Distinct from [`Self::KilledByPolicy`] so artm never
+    /// claims a kill it did not make.
+    Abandoned {
+        rule: &'static str,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -88,6 +97,9 @@ impl DetachedJob {
                 format!("killed by artm ({rule})")
             }
             JobState::Done(JobOutcome::DiedWithRun) => "died with the run".to_owned(),
+            JobState::Done(JobOutcome::Abandoned { rule }) => {
+                format!("no longer tracked by artm ({rule}); not signalled, may still run")
+            }
         };
         let log =
             self.log_path.as_ref().map_or_else(String::new, |p| format!(", log {}", p.display()));

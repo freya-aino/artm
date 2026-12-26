@@ -109,10 +109,14 @@ pub fn plan_shell(
 ) -> Result<LaunchedShell> {
     let home = prepare_run_dir(run_dir)?;
     let shell_dir = run_dir.join("shell");
-    let plan = ShellPlan::prepare(&shell_dir, user_rc, settings.budget, settings.shell, cols)?;
+    let mut plan = ShellPlan::prepare(&shell_dir, user_rc, settings.budget, settings.shell, cols)?;
     let ctl = open_control_fifo(&plan)?;
 
     let profile = run_profile(worktree, run_dir, &plan);
+    // Whether the pids the shell reports mean anything on the host is the
+    // sandbox's answer, not configuration's. `artm-shell` watches and signals
+    // detached jobs by pid only when this is true.
+    plan.config.host_pids = profile.host_pids_visible();
     let facts = vec![PathFacts::observe(worktree, worktree), PathFacts::observe(run_dir, run_dir)];
     let ctx = ProfileContext::new(&profile, None).with_facts(&facts);
     let spec = backend.plan(&ctx, &Environment::from_parent())?;
@@ -258,6 +262,11 @@ mod tests {
         assert!(argv.contains(&"-i".to_owned()), "job control is the detach mechanism");
         assert!(launched.home.is_dir());
         assert!(launched.plan.ctl_path.exists());
+        assert_eq!(
+            launched.plan.config.host_pids,
+            run_profile(&worktree, &run_dir, &launched.plan).host_pids_visible(),
+            "the shell is told whether its pids are host pids by the profile it runs in"
+        );
     }
 
     #[test]

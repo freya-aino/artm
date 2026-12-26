@@ -514,6 +514,7 @@ impl Painter {
         // The weight is this module's decision and the glyphs are the
         // compositor's: focus is the heavy set because focus is where typing
         // goes, and artm-term is not told what `focused` means.
+        let mut wordmark = None;
         for (role, rect) in bench.frames(self.size)? {
             let weight = if bench.focus() == role { Weight::Heavy } else { Weight::Light };
             let mark = role.frame_title(self.compositor.caps().unicode);
@@ -522,9 +523,30 @@ impl Painter {
                 (PaneRole::Tree, _, Some(t)) => sidebar_frame_title(mark, &sanitize(t), rect.w),
                 _ => mark.to_owned(),
             };
+            if role == PaneRole::Tree {
+                wordmark = Some((rect, weight, mark.chars().count()));
+            }
             chrome.borders.push(Frame::new(rect, weight).titled(title));
         }
         self.compositor.compose(&grids, &chrome);
+        // **The wordmark is the brand, not the frame, so it does not fade with
+        // focus.** The compositor draws a title in its frame's colour, which
+        // put `▌artm` in the muted chrome whenever the view had focus -- that
+        // is, nearly always. Focus is already said by the frame's weight and
+        // colour; the count after the mark stays in the frame's colour and
+        // fades with it.
+        if let Some((rect, weight, width)) = wordmark
+            && rect.w >= 5
+            && rect.h >= 2
+        {
+            let width = u16::try_from(width).unwrap_or(u16::MAX).min(rect.w - 4);
+            let flip = match weight {
+                Weight::Light => self.brand.chrome_attrs,
+                Weight::Heavy => artm_grid::Attrs::empty(),
+            };
+            let edit = artm_term::Restyle { flip, fg: Some(self.brand.accent), bg: None };
+            self.compositor.restyle(Rect::new(rect.x + 2, rect.y, width, 1), edit);
+        }
         // The status row, patched in like a locally composed pane: it is one
         // now, with spans in colour, and `cells_of` is where a span's text is
         // sanitized on its way to the screen.
@@ -2485,6 +2507,38 @@ mod tests {
             let top = painter.row_text(tree.y);
             assert!(top.contains(&format!(" {mark} ")), "{top:?}");
             assert!(!top.contains("agents"), "{top:?}");
+        }
+    }
+
+    /// The wordmark is the brand and stays in the accent whichever pane has
+    /// focus; only the frame and the count after it fade.
+    #[test]
+    fn the_wordmark_keeps_the_accent_when_the_sidebar_is_not_focused() {
+        for appearance in [Some(Appearance::Dark), None] {
+            let brand = artm_term::Brand::new(appearance.unwrap_or(Appearance::Unknown), true);
+            for focus in [PaneRole::View, PaneRole::Tree] {
+                let mut bench = Workbench::new();
+                bench.focus_role(focus);
+                let mut painter = Painter::new(SCREEN, caps());
+                if let Some(a) = appearance {
+                    painter.set_appearance(a);
+                }
+                painter.set_sidebar_title(Some("2 projects".into()));
+                let mut backend = NullBackend::with_caps(SCREEN, caps());
+                painter.paint(&mut backend, &bench, &[], "", None, &[]).unwrap();
+                let frames = bench.frames(SCREEN).unwrap();
+                let (_, tree) = frames.iter().find(|(r, _)| *r == PaneRole::Tree).unwrap();
+                let cell = |dx: u16| painter.screen().get(tree.x + dx, tree.y).expect("on screen");
+                // ` ▌artm · 2 projects `: the mark is columns 2..=6.
+                for dx in 2..=6 {
+                    assert_eq!(cell(dx).fg, brand.accent, "{focus:?} {appearance:?} col {dx}");
+                    assert!(!cell(dx).attrs.contains(artm_grid::Attrs::DIM), "{:?}", cell(dx));
+                }
+                let count = cell(10);
+                assert_eq!(count.text.as_char(), Some('2'));
+                let frame = if focus == PaneRole::Tree { brand.accent } else { brand.chrome };
+                assert_eq!(count.fg, frame, "the count is the frame's: {focus:?} {appearance:?}");
+            }
         }
     }
 

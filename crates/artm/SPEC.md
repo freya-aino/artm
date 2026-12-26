@@ -154,6 +154,10 @@ The requirements, in order of what breaks if they are dropped:
      where the row the frame costs comes from.
    - **The frame is the only focus indicator.** The titles stop carrying
      emphasis of their own, because two indicators that can disagree will.
+     The one exception is the sidebar's `▌artm` wordmark, which is the brand
+     and not part of the frame: it stays in the accent whichever pane has
+     focus. The view has focus nearly always, so a wordmark in the frame's
+     colour was a grey brand. The count after it fades with the frame.
 8. **The sidebar has a ceiling** (`MAX_SIDEBAR_COLS`). A proportion that reads
    well at 80 columns is seventy columns of short labels at 300. A horizontal
    resize pins the sidebar where the user put it and `=` gives the ceiling

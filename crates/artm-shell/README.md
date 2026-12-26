@@ -286,7 +286,16 @@ preference to a test that defines the gap out of existence.
 - **A job with no `pidfd` is polled via `/proc`**, which carries a pid-reuse
   hazard: a recycled pid makes a finished job look live until the lifetime
   policy ends it. That is the safe direction to fail in, and it is still a
-  defect.
+  defect. The poll only ever reads a status: a job is **signalled** solely
+  through the `pidfd` confirmed when it detached (`PtySupervisor::watch_job`
+  checks the leader's group and parent, then that the pidfd is still alive), and
+  only while that pidfd says its leader lives. A job that cannot be signalled
+  that way ends as `JobOutcome::Abandoned`, never as a kill artm did not make.
+- **Under an isolated PID namespace jobs are not tracked by pid at all.**
+  `ShellConfig::host_pids` is false by default and `artm-run` sets it from
+  `SandboxProfile::host_pids_visible`; while it is false no job is watched,
+  polled or signalled, and the lifetime policy abandons a job rather than
+  killing it.
 - **Unbounded in one place: `AgentShell::jobs` grows.** Finished jobs are kept
   for the roster and never evicted. Over a long run that is a slow leak of a few
   hundred bytes per detached job.

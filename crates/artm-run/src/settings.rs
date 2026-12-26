@@ -177,6 +177,10 @@ pub fn shell_config(cfg: &artm_config::schema::ShellConfig) -> ShellConfig {
         interrupt_step: cfg.interrupt_step.to_duration(),
         degrade_after_prompts: cfg.degrade_after_prompts,
         jobs: job_policy(&cfg.jobs),
+        // Not configuration: a fact about the sandbox the shell will run in,
+        // which `lifecycle::plan_shell` sets from the profile it builds. Until
+        // then, the safe reading -- pids are not host pids.
+        host_pids: false,
     }
 }
 

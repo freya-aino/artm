@@ -343,6 +343,21 @@ answer:
 > and the two would disagree about where a sequence ended. The decoder gained an
 > `OSC` state for this, which it had never had: an `OSC` used to decode as
 > `Alt+]` followed by its own text as keystrokes.
+>
+> That state is also entered by a real `Alt+]`, so it times out with the chord
+> timeout: an `OSC` still open when `flush_timeout` fires was a keypress, and
+> it is delivered as `Alt+]` followed by the bytes after it decoded as keys. A
+> terminal's reply arrives whole and terminated, well inside the timeout. A
+> bracketed paste is bounded the same way: it is delivered as a paste at
+> `MAX_PASTE` (16 MiB) or at the idle timeout if its end marker never comes.
+
+> **Normative.** A composed row never holds half of a double-width glyph. A
+> lone `WIDE` cell is drawn two columns wide and shifts the rest of the row
+> right; a lone spacer draws nothing and shifts it left. `compose`, `patch` and
+> `Screen::write_str` repair the rows they touch, turning an orphaned half into
+> a blank in its own style; a diff span is widened so it never starts on a
+> spacer or splits a glyph; and the ANSI backend draws any half that still
+> reaches it as one blank column.
 
 > **Normative.** There is **one** relative-luminance function, in
 > `appearance::relative_luminance`. The review that prompted this records that

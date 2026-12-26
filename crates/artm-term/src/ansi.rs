@@ -11,7 +11,7 @@
 use std::io::Write;
 
 use artm_core::{Pos, Result, Size};
-use artm_grid::{Attrs, Cell, Color, CursorShape, ModeFlags, Underline};
+use artm_grid::{Attrs, Cell, CellText, Color, CursorShape, ModeFlags, Underline};
 
 use crate::render::{RenderBackend, RenderOp, TermCaps};
 
@@ -365,9 +365,28 @@ impl<W: Write + std::fmt::Debug> RenderBackend for AnsiBackend<W> {
             match op {
                 RenderOp::MoveTo(pos) => self.move_to(*pos),
                 RenderOp::Cells(runs) => {
-                    for run in runs {
-                        for _ in 0..run.len {
-                            self.write_cell(run.cell);
+                    // The cells in order, each with the one after it, so a
+                    // half of a wide glyph that arrives without its partner is
+                    // caught here too. The compositor keeps its rows whole,
+                    // but a backend that trusts that and is wrong shifts the
+                    // rest of the row by a column.
+                    let mut cells =
+                        runs.iter().flat_map(|r| std::iter::repeat_n(r.cell, usize::from(r.len)));
+                    let mut next = cells.next();
+                    let mut prev_wide = false;
+                    while let Some(cell) = next {
+                        next = cells.next();
+                        let wide = cell.attrs.contains(Attrs::WIDE);
+                        let lone_spacer = cell.text.is_spacer() && !prev_wide;
+                        let lone_wide = wide && next.is_some_and(|n| !n.text.is_spacer());
+                        if lone_spacer || lone_wide {
+                            let mut attrs = cell.attrs;
+                            attrs.remove(Attrs::WIDE);
+                            self.write_cell(Cell { text: CellText::BLANK, attrs, ..cell });
+                            prev_wide = false;
+                        } else {
+                            self.write_cell(cell);
+                            prev_wide = wide;
                         }
                     }
                 }
@@ -608,6 +627,36 @@ mod tests {
 
     fn truecolor() -> TermCaps {
         TermCaps { truecolor: true, scroll_region: true, ..TermCaps::minimal() }
+    }
+
+    #[test]
+    fn half_of_a_wide_glyph_is_drawn_as_one_blank_column() {
+        // A lone spacer used to draw nothing, so the next cell landed one
+        // column left; a lone wide cell drew two, pushing it one right.
+        let wide = Cell { attrs: Attrs::WIDE, ..cell('\u{4F60}') };
+        let spacer = Cell { text: CellText::SPACER, ..Cell::BLANK };
+        let out = render(
+            truecolor(),
+            &[
+                RenderOp::MoveTo(Pos::new(0, 0)),
+                RenderOp::Cells(vec![Run::new(1, spacer), Run::new(1, cell('a'))]),
+                RenderOp::MoveTo(Pos::new(0, 1)),
+                RenderOp::Cells(vec![Run::new(1, wide), Run::new(1, cell('b'))]),
+                RenderOp::MoveTo(Pos::new(0, 2)),
+                RenderOp::Cells(vec![
+                    Run::new(1, wide),
+                    Run::new(1, spacer),
+                    Run::new(1, cell('c')),
+                ]),
+            ],
+        );
+        assert!(out.contains(" a"), "a lone spacer is a blank column: {out:?}");
+        assert!(out.contains(" b") && !out.contains("\u{4F60}b"), "a lone wide cell too: {out:?}");
+        let row3 = out.rsplit("\x1b[3;1H").next().unwrap_or_default();
+        assert!(
+            row3.contains("\u{4F60}") && !row3.contains(' '),
+            "a whole glyph is untouched: {out:?}"
+        );
     }
 
     #[test]

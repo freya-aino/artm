@@ -46,6 +46,22 @@ pub struct MockSupervisor {
     scripts: VecDeque<Script>,
     /// Fail the next `spawn` with this error.
     pub fail_next_spawn: Option<String>,
+    /// Background jobs a test has declared, for [`PtySupervisor::watch_job`].
+    /// Behind a `RefCell` because `watch_job` takes `&self`, as the real one
+    /// does, and still has to remember the pipe it handed out.
+    jobs: std::cell::RefCell<Vec<MockJob>>,
+}
+
+/// A pretend job. Its "pidfd" is the read end of a pipe whose write ends the
+/// mock holds; ending the job drops them, so the read end reports hang-up
+/// exactly as a pidfd reports exit.
+#[derive(Debug)]
+struct MockJob {
+    leader: i32,
+    pgid: i32,
+    parent: i32,
+    alive: bool,
+    writers: Vec<std::os::fd::OwnedFd>,
 }
 
 /// What a mock child will do.
@@ -140,6 +156,27 @@ impl MockSupervisor {
         let e = self.slots.get_mut(h).ok_or_else(|| Error::NotFound(format!("{h:?}")))?;
         e.output.push_back(bytes.as_ref().to_vec());
         Ok(())
+    }
+
+    /// Declare a background job, as `(leader, pgid, parent)`, that
+    /// [`PtySupervisor::watch_job`] will confirm.
+    pub fn add_job(&self, leader: i32, pgid: i32, parent: i32) {
+        self.jobs.borrow_mut().push(MockJob {
+            leader,
+            pgid,
+            parent,
+            alive: true,
+            writers: Vec::new(),
+        });
+    }
+
+    /// The job led by `leader` exits: every pidfd handed out for it becomes
+    /// readable, and it can no longer be confirmed or signalled.
+    pub fn end_job(&self, leader: i32) {
+        for j in self.jobs.borrow_mut().iter_mut().filter(|j| j.leader == leader) {
+            j.alive = false;
+            j.writers.clear();
+        }
     }
 
     /// Make the child exit now.
@@ -258,6 +295,35 @@ impl PtySupervisor for MockSupervisor {
     }
 
     fn signal_pgrp(&mut self, h: PtyHandle, pgid: i32, sig: Signal) -> Result<()> {
+        let e = self.slots.get_mut(h).ok_or_else(|| Error::NotFound("pty handle".into()))?;
+        e.pgrp_signals.push((pgid, sig));
+        Ok(())
+    }
+
+    fn watch_job(&self, leader: i32, pgid: i32, parent: i32) -> Result<std::os::fd::OwnedFd> {
+        let mut jobs = self.jobs.borrow_mut();
+        let j = jobs
+            .iter_mut()
+            .find(|j| j.leader == leader && j.alive)
+            .ok_or_else(|| Error::NotFound(format!("no live job led by {leader}")))?;
+        if j.pgid != pgid || j.parent != parent {
+            return Err(Error::Refused(format!("pid {leader} is not the job described")));
+        }
+        let (r, w) = rustix::pipe::pipe().map_err(|e| Error::Io(e.into()))?;
+        j.writers.push(w);
+        Ok(r)
+    }
+
+    fn signal_job(
+        &mut self,
+        h: PtyHandle,
+        leader: std::os::fd::BorrowedFd<'_>,
+        pgid: i32,
+        sig: Signal,
+    ) -> Result<()> {
+        if crate::supervisor::has_exited(leader) {
+            return Err(Error::NotFound("the job's leader has exited".into()));
+        }
         let e = self.slots.get_mut(h).ok_or_else(|| Error::NotFound("pty handle".into()))?;
         e.pgrp_signals.push((pgid, sig));
         Ok(())

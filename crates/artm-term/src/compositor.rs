@@ -64,6 +64,48 @@ impl Screen {
         &self.cells[start..(start + w).min(self.cells.len())]
     }
 
+    /// Restore the wide-cell invariant on one row: every `WIDE` cell is
+    /// followed by a spacer, and every spacer follows a `WIDE` cell.
+    ///
+    /// Overwriting one half of a double-width glyph -- a border drawn over a
+    /// pane's last column, a status overlay ending mid-glyph, a pane clipped
+    /// through one -- leaves the other half alone. A lone `WIDE` is still
+    /// drawn two columns wide by the terminal and pushes the rest of the row
+    /// one column right; a lone spacer draws nothing and pulls it one left.
+    /// The orphaned half becomes a blank in its own style, which is what a
+    /// terminal shows when one half of a wide glyph is overwritten.
+    ///
+    /// One left-to-right pass over a fixed range: each step looks only at its
+    /// neighbours and writes only its own cell.
+    pub fn repair_wide_row(&mut self, row: u16) {
+        if row >= self.size.rows {
+            return;
+        }
+        let w = self.size.cols as usize;
+        let start = row as usize * w;
+        let Some(cells) = self.cells.get_mut(start..start + w) else { return };
+        for i in 0..w {
+            let cell = cells[i];
+            let orphan = if cell.text.is_spacer() {
+                i == 0 || !cells[i - 1].attrs.contains(artm_grid::Attrs::WIDE)
+            } else if cell.attrs.contains(artm_grid::Attrs::WIDE) {
+                cells.get(i + 1).is_none_or(|next| !next.text.is_spacer())
+            } else {
+                false
+            };
+            if orphan {
+                cells[i] = blank_like(cell);
+            }
+        }
+    }
+
+    /// [`Self::repair_wide_row`] for every row.
+    pub fn repair_wide(&mut self) {
+        for row in 0..self.size.rows {
+            self.repair_wide_row(row);
+        }
+    }
+
     /// Write a string at a position with a given style, clipped to the screen.
     ///
     /// **By grapheme cluster, and two columns for a double-width one**, which
@@ -109,7 +151,18 @@ impl Screen {
             }
             c = c.saturating_add(u16::try_from(w).unwrap_or(1));
         }
+        // The first and last cells written may have landed on half of a wide
+        // glyph that was already here.
+        self.repair_wide_row(row);
     }
+}
+
+/// A single-width blank carrying `cell`'s colours and attributes, for the half
+/// of a wide glyph whose other half is gone.
+fn blank_like(cell: Cell) -> Cell {
+    let mut attrs = cell.attrs;
+    attrs.remove(artm_grid::Attrs::WIDE);
+    Cell { text: artm_grid::CellText::BLANK, attrs, ..cell }
 }
 
 /// A change to the styling of cells that are already composed.
@@ -447,6 +500,9 @@ impl Compositor {
         for (row, text, style) in &chrome.overlays {
             self.back.write_str(0, *row, text, *style);
         }
+        // A pane clipped through a wide glyph, or a border drawn over half of
+        // one, leaves the other half orphaned.
+        self.back.repair_wide();
     }
 
     /// Draw every frame as one set of lines.
@@ -570,9 +626,14 @@ impl Compositor {
         for row in 0..rect.h {
             for col in 0..rect.w {
                 let i = usize::from(row) * usize::from(rect.w) + usize::from(col);
-                let Some(cell) = cells.get(i) else { return };
+                let Some(cell) = cells.get(i) else { break };
                 self.back.set(rect.x.saturating_add(col), rect.y.saturating_add(row), *cell);
             }
+        }
+        // A patch can begin or end on half of a wide glyph, either its own or
+        // one already composed there, and can be clipped through one.
+        for row in rect.y..rect.y.saturating_add(rect.h) {
+            self.back.repair_wide_row(row);
         }
     }
 
@@ -730,6 +791,22 @@ impl Compositor {
                     probe += 1;
                 }
                 debug_assert!(end > start, "the span must advance past `start`");
+                // Never split a wide glyph across a span boundary. A span that
+                // starts on a spacer would move the cursor to it and draw
+                // nothing there, so the next cell landed one column left; one
+                // that ends on a wide cell is fine only if its spacer is not
+                // also new. Widen by one either way: `start` only ever moves
+                // back and `end` only forward, so `col = end` still advances.
+                let start =
+                    if start > 0 && back[start].text.is_spacer() { start - 1 } else { start };
+                let end = if end < back.len()
+                    && back[end - 1].attrs.contains(artm_grid::Attrs::WIDE)
+                    && back[end].text.is_spacer()
+                {
+                    end + 1
+                } else {
+                    end
+                };
 
                 let Ok(start_col) = u16::try_from(start) else { break };
                 let runs = Self::runs_of(&back[start..end]);
@@ -1409,5 +1486,96 @@ mod tests {
         s.write_str(3, 0, "overflowing", Cell::BLANK);
         assert!(s.get(99, 99).is_none());
         assert_eq!(s.size(), Size::new(5, 2));
+    }
+
+    /// No row of `screen` holds half of a double-width glyph.
+    fn assert_wide_cells_whole(screen: &Screen) {
+        let size = screen.size();
+        for row in 0..size.rows {
+            for col in 0..size.cols {
+                let cell = screen.get(col, row).unwrap();
+                if cell.attrs.contains(artm_grid::Attrs::WIDE) {
+                    let next = screen.get(col + 1, row);
+                    assert!(
+                        next.is_some_and(|n| n.text.is_spacer()),
+                        "a wide cell at ({col},{row}) has no spacer after it"
+                    );
+                }
+                if cell.text.is_spacer() {
+                    assert!(
+                        col > 0
+                            && screen
+                                .get(col - 1, row)
+                                .unwrap()
+                                .attrs
+                                .contains(artm_grid::Attrs::WIDE),
+                        "a spacer at ({col},{row}) has no wide cell before it"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn overwriting_either_half_of_a_wide_glyph_blanks_the_other() {
+        let mut s = Screen::new(Size::new(6, 1));
+        s.write_str(0, 0, "\u{4F60}\u{597D}x", Cell::BLANK);
+        // Over the spacer of the first glyph.
+        s.write_str(1, 0, "a", Cell::BLANK);
+        assert_wide_cells_whole(&s);
+        assert_eq!(s.get(0, 0).unwrap().text.as_char(), Some(' '), "its wide half is blanked");
+        assert_eq!(s.get(1, 0).unwrap().text.as_char(), Some('a'));
+        // Over the wide half of the second.
+        s.write_str(2, 0, "b", Cell::BLANK);
+        assert_wide_cells_whole(&s);
+        assert_eq!(s.get(3, 0).unwrap().text.as_char(), Some(' '), "its spacer is blanked");
+        assert_eq!(s.get(4, 0).unwrap().text.as_char(), Some('x'), "nothing else moved");
+    }
+
+    #[test]
+    fn a_pane_clipped_through_a_wide_glyph_leaves_no_half_on_screen() {
+        // The pane is three columns wide and its content is two wide glyphs:
+        // the second one's spacer falls outside the rect.
+        let g = grid_with("\u{4F60}\u{597D}", Size::new(4, 1));
+        let mut c = Compositor::new(Size::new(6, 1), caps());
+        c.compose(&[(Rect::new(0, 0, 3, 1), &g)], &Chrome::default());
+        assert_wide_cells_whole(c.back_buffer());
+        assert_eq!(c.back_buffer().get(2, 0).unwrap().text.as_char(), Some(' '));
+    }
+
+    #[test]
+    fn a_patch_over_half_of_a_wide_glyph_blanks_the_other_half() {
+        let g = grid_with("\u{4F60}\u{597D}", Size::new(4, 1));
+        let mut c = Compositor::new(Size::new(6, 1), caps());
+        c.compose(&[(Rect::new(0, 0, 4, 1), &g)], &Chrome::default());
+        c.patch(Rect::new(1, 0, 2, 1), &[cell_of('p'), cell_of('q')]);
+        assert_wide_cells_whole(c.back_buffer());
+        assert_eq!(text_at(&c, 0), " pq");
+    }
+
+    fn cell_of(ch: char) -> Cell {
+        Cell { text: artm_grid::CellText::from_char(ch), ..Cell::BLANK }
+    }
+
+    #[test]
+    fn a_diff_span_never_starts_on_a_spacer() {
+        // Only the spacer's style changes between frames. The span must start
+        // at the wide glyph, or the backend moves the cursor to the spacer,
+        // draws nothing there, and the cell after lands one column left.
+        let mut c = Compositor::new(Size::new(8, 1), caps());
+        c.back.write_str(2, 0, "\u{4F60}", Cell::BLANK);
+        let _ = c.diff();
+        c.back.write_str(2, 0, "\u{4F60}", Cell::BLANK);
+        let spacer = c.back.get(3, 0).unwrap();
+        c.back.set(3, 0, Cell { attrs: artm_grid::Attrs::BOLD, ..spacer });
+        let ops = c.diff();
+        let moves: Vec<_> = ops
+            .iter()
+            .filter_map(|o| match o {
+                RenderOp::MoveTo(p) => Some(p.col),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(moves, vec![2], "the span starts at the wide half: {ops:?}");
     }
 }

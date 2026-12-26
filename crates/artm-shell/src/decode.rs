@@ -50,6 +50,10 @@ enum St {
 const MAX_CSI: usize = 32;
 const MAX_OSC: usize = 512;
 
+/// CAN and SUB cancel whatever sequence is in progress (ECMA-48 § 8.3.6, 8.3.148).
+const CAN: u8 = 0x18;
+const SUB: u8 = 0x1a;
+
 /// The stream decoder. One per shell, living as long as the shell does.
 #[derive(Debug)]
 pub struct Decoder {
@@ -96,6 +100,8 @@ impl Decoder {
             },
             St::Esc => {
                 self.st = match b {
+                    // A nested ESC restarts the sequence rather than ending it.
+                    0x1b => St::Esc,
                     b'[' => {
                         self.csi.clear();
                         St::Csi
@@ -113,7 +119,12 @@ impl Decoder {
             }
             St::EscInter => self.st = St::Text,
             St::Csi => {
-                if (0x40..=0x7e).contains(&b) {
+                if matches!(b, CAN | SUB) {
+                    self.st = St::Text;
+                } else if b == 0x1b {
+                    // An ESC mid-CSI abandons it and starts a new sequence.
+                    self.st = St::Esc;
+                } else if (0x40..=0x7e).contains(&b) {
                     self.classify_csi(b, out);
                     self.st = St::Text;
                 } else {
@@ -131,6 +142,7 @@ impl Decoder {
                     self.st = St::Text;
                 }
                 0x1b => self.st = St::StrEsc,
+                CAN | SUB => self.abort_string(),
                 _ => {
                     if self.osc.len() < MAX_OSC {
                         self.osc.push(b);
@@ -140,6 +152,7 @@ impl Decoder {
             St::Dcs => match b {
                 0x07 => self.st = St::Text,
                 0x1b => self.st = St::StrEsc,
+                CAN | SUB => self.abort_string(),
                 _ => {}
             },
             St::StrEsc => {
@@ -147,11 +160,24 @@ impl Decoder {
                     self.finish_osc(out);
                     self.st = St::Text;
                 } else {
-                    // A stray ESC inside the string; resume it.
-                    self.st = St::Osc;
+                    // An ESC that is not the start of ST ends the string
+                    // unfinished and begins a new sequence, as it does in a
+                    // real terminal. Resuming the string instead meant one
+                    // unterminated OSC swallowed every byte after it --
+                    // including the mark that ends the turn.
+                    self.abort_string();
+                    self.st = St::Esc;
+                    self.byte(b, out);
                 }
             }
         }
+    }
+
+    /// Drop a string that never reached its terminator. Nothing in it is acted
+    /// on: an unterminated mark is not a mark.
+    fn abort_string(&mut self) {
+        self.osc.clear();
+        self.st = St::Text;
     }
 
     fn finish_osc(&mut self, out: &mut impl FnMut(Event)) {
@@ -329,8 +355,54 @@ mod tests {
     }
 
     #[test]
-    fn a_stray_escape_inside_an_osc_does_not_end_it() {
+    fn an_escape_inside_an_osc_ends_it_and_starts_a_new_sequence() {
+        // As a real terminal does. `ESC t` is a complete two-byte escape, so
+        // what follows it is text again.
         let events = collect(framing(), &[b"a\x1b]0;ti\x1btle\x07b"]);
+        assert_eq!(text_of(&events), "aleb");
+    }
+
+    #[test]
+    fn an_unterminated_osc_does_not_swallow_the_mark_that_ends_the_turn() {
+        // A command printed `ESC ] 0;title` and never terminated it. The next
+        // ESC is the start of artm's own end mark, which must still be seen,
+        // and so must the text after it.
+        let d = format!("\x1b]133;D;0;artm={N}:4\x07");
+        for split in [None, Some(3), Some(9)] {
+            let input = format!("out\x1b]0;half a title{d}after");
+            let bytes = input.as_bytes();
+            let chunks: Vec<&[u8]> = match split {
+                None => vec![bytes],
+                Some(n) => vec![&bytes[..n], &bytes[n..]],
+            };
+            let events = collect(framing(), &chunks);
+            assert!(
+                events.contains(&Event::Mark(Mark::OutputEnd { seq: TurnSeq(4), exit: 0 })),
+                "split {split:?}: {events:?}"
+            );
+            assert_eq!(text_of(&events), "outafter", "split {split:?}");
+        }
+    }
+
+    #[test]
+    fn can_and_sub_abort_a_string_or_a_csi() {
+        for cancel in [0x18u8, 0x1a] {
+            let mut input = b"a\x1b]0;title".to_vec();
+            input.push(cancel);
+            input.extend_from_slice(b"b\x1b[12");
+            input.push(cancel);
+            input.extend_from_slice(b"c\x1bPdcs");
+            input.push(cancel);
+            input.extend_from_slice(b"d");
+            let events = collect(framing(), &[&input]);
+            assert_eq!(text_of(&events), "abcd", "cancel {cancel:#x}");
+        }
+    }
+
+    #[test]
+    fn an_escape_inside_a_csi_starts_a_new_sequence() {
+        let events = collect(framing(), &[b"a\x1b[12\x1b[2Jb"]);
         assert_eq!(text_of(&events), "ab");
+        assert!(events.contains(&Event::Positioning), "the second CSI was parsed: {events:?}");
     }
 }

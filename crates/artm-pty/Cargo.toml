@@ -30,6 +30,6 @@ unimplemented = "deny"
 
 [dependencies]
 artm-core.workspace = true
-rustix = { workspace = true, features = ["std", "pty", "process", "termios", "fs", "event"] }
+rustix = { workspace = true, features = ["std", "pty", "process", "termios", "fs", "event", "pipe"] }
 thiserror.workspace = true
 tracing.workspace = true

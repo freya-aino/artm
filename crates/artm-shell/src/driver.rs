@@ -51,8 +51,16 @@ use crate::shell::{AgentShell, ShellEvent};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DriverConfig {
     /// The PTY read buffer. One read per wakeup, repeated until the kernel says
-    /// it has nothing left.
+    /// it has nothing left or `drain_cap` is reached.
     pub read_buf: usize,
+    /// The most PTY bytes one wakeup will consume before giving the deadlines,
+    /// the control channel and every other task on the `LocalSet` a turn.
+    ///
+    /// Without it a command like `yes` keeps the PTY permanently readable, the
+    /// drain never sees `WouldBlock`, and nothing else ever runs: the turn's
+    /// deadline never fires, so it is never interrupted or detached, and every
+    /// other shell in the daemon stalls with it.
+    pub drain_cap: usize,
     /// How long to keep draining a burst of output before handing the batch of
     /// events to the caller.
     ///
@@ -72,6 +80,9 @@ impl Default for DriverConfig {
     fn default() -> Self {
         Self {
             read_buf: 64 * 1024,
+            // Four reads' worth: big enough that ordinary output still drains
+            // in one go, small enough that a flood yields within milliseconds.
+            drain_cap: 256 * 1024,
             // Two milliseconds: far below the time any human or model notices,
             // far above the gap between two reads of one command's output.
             read_coalesce: Duration::from_millis(2),
@@ -123,6 +134,14 @@ pub struct ShellDriver {
     partial: Vec<u8>,
     jobs: Vec<JobWatch>,
     stopped: bool,
+    /// The last drain stopped at `drain_cap` rather than at `WouldBlock`, so
+    /// there are bytes the reactor will not announce again: its readiness was
+    /// cleared before the drain. The next step reads without waiting.
+    pty_pending: bool,
+    /// The previous step acted on a due deadline. A deadline that is due and
+    /// stays due must not shut out the PTY and the control channel, so a due
+    /// deadline jumps the queue only every other step.
+    last_was_deadline: bool,
 }
 
 impl ShellDriver {
@@ -178,6 +197,8 @@ impl ShellDriver {
             jobs: Vec::new(),
             cfg,
             stopped: false,
+            pty_pending: false,
+            last_was_deadline: false,
         })
     }
 
@@ -222,7 +243,15 @@ impl ShellDriver {
             .any(|j| j.fd.is_none() && j.pid.is_some())
             .then_some(self.cfg.job_poll);
 
-        let wake = {
+        let due = deadline.is_some_and(|d| d <= Instant::now());
+        let wake = if due && !self.last_was_deadline {
+            // Checked before anything else can be read, so a flood of output
+            // cannot hold a due deadline off: `yes` is still interrupted,
+            // escalated and detached on time.
+            Wake::Deadline
+        } else if self.pty_pending {
+            Wake::Pty
+        } else {
             // Only immutable borrows in here, so the branches can be written
             // without fighting the handler's `&mut self`.
             let pty = &self.pty;
@@ -248,18 +277,31 @@ impl ShellDriver {
             }
         };
 
+        self.last_was_deadline = wake == Wake::Deadline;
         match wake {
             Wake::Pty => {
                 self.drain_pty(sup, &mut out)?;
                 self.coalesce(sup, &mut out).await?;
+                // However much was read, let the rest of the `LocalSet` run
+                // before reading more.
+                tokio::task::yield_now().await;
             }
-            Wake::Ctl => self.drain_ctl(sup, &mut out)?,
+            Wake::Ctl => {
+                // The shell writes a turn's end mark to the PTY before it
+                // writes the end record to the FIFO. Reading the PTY first
+                // keeps that order, so the record is never judged against
+                // a mark that is merely still in the kernel's buffer.
+                self.drain_pty(sup, &mut out)?;
+                if !self.stopped {
+                    self.drain_ctl(sup, &mut out)?;
+                }
+            }
             Wake::Job(job) => self.job_exited(job, &mut out),
             Wake::JobPoll => self.poll_unwatched_jobs(&mut out),
             Wake::Deadline => out.extend(self.shell.on_deadline(sup, Instant::now())?),
         }
 
-        self.track_jobs(sup, &out);
+        self.track_jobs(&out);
         Ok(out)
     }
 
@@ -315,10 +357,22 @@ impl ShellDriver {
 
     // --------------------------------------------------------------- reading
 
-    /// Read until the PTY has nothing left, feeding every chunk straight through.
+    /// Read until the PTY has nothing left or `drain_cap` bytes have been read,
+    /// feeding every chunk straight through.
+    ///
+    /// Stopping at the cap sets `pty_pending`, because the reactor's readiness
+    /// was cleared before the drain and will not be re-announced for bytes that
+    /// were already there.
     fn drain_pty(&mut self, sup: &mut dyn PtySupervisor, out: &mut Vec<ShellEvent>) -> Result<()> {
         let h = self.shell.handle();
+        let cap = self.cfg.drain_cap.max(1);
+        let mut taken = 0usize;
+        self.pty_pending = false;
         loop {
+            if taken >= cap {
+                self.pty_pending = true;
+                return Ok(());
+            }
             match sup.read(h, &mut self.buf) {
                 Ok(0) => {
                     // The child closed the terminal. Nothing more will ever
@@ -328,6 +382,7 @@ impl ShellDriver {
                     return Ok(());
                 }
                 Ok(n) => {
+                    taken = taken.saturating_add(n);
                     let evs = self.shell.on_pty_bytes(&self.buf[..n], Instant::now());
                     out.extend(evs);
                 }
@@ -350,10 +405,13 @@ impl ShellDriver {
         let until = Instant::now() + self.cfg.read_coalesce;
         while !self.stopped && !out.iter().any(urgent) {
             let now = Instant::now();
-            if now >= until {
+            if now >= until || self.shell.next_deadline().is_some_and(|d| d <= now) {
                 return Ok(());
             }
-            let more = {
+            let more = if self.pty_pending {
+                // Bytes already waiting that the reactor will not announce.
+                true
+            } else {
                 let pty = &self.pty;
                 match tokio::time::timeout(until - now, pty.readable()).await {
                     Ok(Ok(mut g)) => {
@@ -407,25 +465,34 @@ impl ShellDriver {
     // ------------------------------------------------------------------ jobs
 
     /// Start or stop watching jobs, from the events the core just produced.
-    fn track_jobs(&mut self, sup: &mut dyn PtySupervisor, events: &[ShellEvent]) {
+    fn track_jobs(&mut self, events: &[ShellEvent]) {
         for e in events {
             match e {
                 ShellEvent::JobDetached { job, leader, .. } => {
-                    let fd = leader.and_then(|pid| match sup.watch_pid(pid) {
-                        Ok(fd) => register(fd, Interest::READABLE)
+                    // The core confirmed and kept a pidfd if it could; a dup of
+                    // it is what is waited on here. Nothing in the driver opens
+                    // a pidfd by number, so nothing here can be fooled by a
+                    // recycled pid.
+                    let fd = self.shell.job_fd(*job).and_then(|fd| {
+                        fd.try_clone_to_owned()
+                            .map_err(Error::Io)
+                            .and_then(|fd| register(fd, Interest::READABLE))
                             .inspect_err(|error| {
                                 tracing::warn!(%job, %error, "could not register a job pidfd");
                             })
-                            .ok(),
-                        Err(error) => {
-                            // Expected inside a PID namespace. The job is then
-                            // polled instead, and if even that fails it stays
-                            // live until the lifetime policy ends it.
-                            tracing::info!(%job, %error, "no pidfd for a detached job; polling");
-                            None
-                        }
+                            .ok()
                     });
-                    self.jobs.push(JobWatch { job: *job, pid: *leader, fd });
+                    // Without one, a host pid is polled through `/proc` -- for
+                    // its status only, never to signal it. `leader` is `None`
+                    // when the pids are not host pids, so a job in an isolated
+                    // PID namespace is never polled by a number that means
+                    // something else here; it stays live until the lifetime
+                    // policy abandons it.
+                    let pid = if fd.is_none() && self.shell.host_pids() { *leader } else { None };
+                    if fd.is_none() && pid.is_none() {
+                        tracing::info!(%job, "detached job cannot be watched from the host");
+                    }
+                    self.jobs.push(JobWatch { job: *job, pid, fd });
                 }
                 ShellEvent::JobFinished(job, _) => self.jobs.retain(|w| w.job != *job),
                 _ => {}
@@ -821,6 +888,44 @@ mod tests {
             "the deadline fired and the foreground group was suspended: {:?}",
             r.typed()
         );
+    }
+
+    #[tokio::test]
+    async fn a_flood_of_output_cannot_hold_off_a_due_deadline() {
+        // `yes` keeps the PTY readable forever. The drain stops at its cap, and
+        // a due deadline is acted on before any more is read, so the command
+        // is still detached on time.
+        let cfg = DriverConfig {
+            read_buf: 1024,
+            drain_cap: 4096,
+            read_coalesce: Duration::ZERO,
+            ..DriverConfig::default()
+        };
+        let mut r = Rig::new("flood", cfg);
+        r.prompt();
+        r.until("ready", |e| e.iter().any(|e| matches!(e, ShellEvent::Ready))).await;
+
+        let seq = r.dispatch("yes", Some(Duration::from_millis(20)));
+        r.pty(format!("\x1b]133;C;artm={NONCE}:{seq}\x07").as_bytes());
+        // Far more than one drain's worth, and less than a pipe's capacity so
+        // the write cannot block the test.
+        r.pty(&b"y\n".repeat(24 * 1024));
+        r.step().await;
+        assert!(r.driver.pty_pending, "the drain stopped at its cap with bytes left");
+        assert!(!r.typed().contains('\x1a'));
+
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        r.step().await;
+        assert!(
+            r.typed().contains('\x1a'),
+            "the very next step acted on the deadline, flood or not: {:?}",
+            r.typed()
+        );
+        assert!(r.driver.pty_pending, "with the flood still unread");
+
+        // And the flood is still read afterwards, without a new wakeup.
+        r.step().await;
+        assert!(!r.driver.last_was_deadline);
     }
 
     #[tokio::test]

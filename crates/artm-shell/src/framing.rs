@@ -290,10 +290,26 @@ pub fn render_rc(p: &RcParams<'_>) -> String {
     s.push_str("  return $__e\n");
     s.push_str("}\n\n");
 
+    // The shell's own pid and process group, so artm can tell "the shell is in
+    // the foreground" from "a command is" without trusting
+    // `PtySupervisor::pid`, which under a sandbox is the sandbox's launcher and
+    // not bash. Read from `/proc/$$/stat` with `read` alone, once, at the first
+    // prompt -- by then job control has put bash in a group of its own. Field 4
+    // after the pid is the pgrp; `(bash)` is one field because bash's comm has
+    // no space in it, and a stat that does not look like that reports `-`.
+    s.push_str("__artm_self() {\n");
+    s.push_str("  local -a __f\n");
+    s.push_str("  __ARTM_SELF=\"$$ -\"\n");
+    s.push_str("  if read -r -a __f </proc/$$/stat 2>/dev/null && [[ ${__f[1]} == *')' && ${__f[4]} =~ ^[0-9]+$ ]]; then\n");
+    s.push_str("    __ARTM_SELF=\"$$ ${__f[4]}\"\n");
+    s.push_str("  fi\n");
+    s.push_str("}\n\n");
+
     s.push_str("__artm_prompt() {\n");
     s.push_str("  local __e=$?\n");
+    s.push_str("  [[ -n ${__ARTM_SELF:-} ]] || __artm_self\n");
     s.push_str(
-        "  __artm_ctl \"A ${__ARTM_SEQ:-0} ${__ARTM_ACTOR:-human} ${PWD@Q} $(__artm_envhash)\"\n",
+        "  __artm_ctl \"A ${__ARTM_SEQ:-0} ${__ARTM_ACTOR:-human} ${PWD@Q} $(__artm_envhash) $__ARTM_SELF\"\n",
     );
     s.push_str("  return $__e\n");
     s.push_str("}\n");

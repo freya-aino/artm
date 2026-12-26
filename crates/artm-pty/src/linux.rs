@@ -296,9 +296,69 @@ impl PtySupervisor for LinuxPtySupervisor {
         })
     }
 
+    fn watch_job(&self, leader: i32, pgid: i32, parent: i32) -> Result<OwnedFd> {
+        let fd = self.watch_pid(leader)?;
+        // Read after the pidfd is open, and checked against it afterwards: if
+        // the pidfd's process is still alive once the stat has been read, it
+        // held `leader` throughout, so the stat was its own.
+        let (ppid, pgrp) = proc_parent_and_group(leader)
+            .ok_or_else(|| Error::NotFound(format!("no readable /proc/{leader}/stat")))?;
+        if ppid != parent || pgrp != pgid {
+            return Err(Error::Refused(format!(
+                "pid {leader} has parent {ppid} and group {pgrp}, not the job's \
+                 {parent} and {pgid}; it is not the job the shell reported"
+            )));
+        }
+        if crate::supervisor::has_exited(fd.as_fd()) {
+            return Err(Error::NotFound(format!("job leader {leader} has already exited")));
+        }
+        Ok(fd)
+    }
+
+    fn signal_job(
+        &mut self,
+        h: PtyHandle,
+        leader: BorrowedFd<'_>,
+        pgid: i32,
+        sig: Signal,
+    ) -> Result<()> {
+        let _ = self.entry(h)?;
+        if crate::supervisor::has_exited(leader) {
+            return Err(Error::NotFound("the job's leader has exited".into()));
+        }
+        // Through the pidfd first: this cannot reach any process but the one
+        // it was opened on, and it fails if that process is gone.
+        rustix::process::pidfd_send_signal(leader, raw_signal(sig))
+            .map_err(|e| Error::NotFound(format!("the job's leader is gone: {e}")))?;
+        let pid = Pid::from_raw(pgid).ok_or_else(|| Error::NotFound("pgid 0".into()))?;
+        match rustix::process::kill_process_group(pid, raw_signal(sig)) {
+            // The leader was the whole group, or the group emptied since.
+            Ok(()) | Err(rustix::io::Errno::SRCH) => Ok(()),
+            Err(e) => Err(Error::Io(e.into())),
+        }
+    }
+
     fn len(&self) -> usize {
         self.slots.len()
     }
+}
+
+/// `ppid` and `pgrp` from `/proc/<pid>/stat`.
+///
+/// The command name is the second field, in parentheses, and may itself contain
+/// spaces and parentheses, so parsing starts after the **last** `)`.
+fn proc_parent_and_group(pid: i32) -> Option<(i32, i32)> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    parse_stat_parent_and_group(&stat)
+}
+
+fn parse_stat_parent_and_group(stat: &str) -> Option<(i32, i32)> {
+    let after = &stat[stat.rfind(')')? + 1..];
+    let mut f = after.split_ascii_whitespace();
+    let _state = f.next()?;
+    let ppid = f.next()?.parse().ok()?;
+    let pgrp = f.next()?.parse().ok()?;
+    Some((ppid, pgrp))
 }
 
 #[cfg(test)]
@@ -789,5 +849,63 @@ mod tests {
         assert!(matches!(sup.close(bogus), Err(Error::NotFound(_))));
         assert!(sup.exit_fd(bogus).is_none());
         assert!(sup.pid(bogus).is_none());
+    }
+
+    #[test]
+    fn a_stat_line_is_parsed_after_the_last_parenthesis() {
+        assert_eq!(parse_stat_parent_and_group("42 (bash) S 7 42 42 0"), Some((7, 42)));
+        // A command name may contain both spaces and parentheses.
+        assert_eq!(parse_stat_parent_and_group("42 (a) b (c) S 7 9 9 0"), Some((7, 9)));
+        assert_eq!(parse_stat_parent_and_group("garbage"), None);
+    }
+
+    #[test]
+    fn a_job_is_watched_only_when_it_is_the_process_described_and_signalled_only_while_alive() {
+        use std::os::unix::process::CommandExt as _;
+
+        let mut sup = LinuxPtySupervisor::new();
+        // Any live handle: `signal_job` refuses a stale one.
+        let pane = sup
+            .spawn(&PtyConfig::new("/bin/sh", "/tmp", Size::new(20, 5)).arg("-c").arg("sleep 5"))
+            .unwrap();
+
+        // A child of this test in a process group of its own, so signalling
+        // that group can reach nothing else.
+        let mut child = std::process::Command::new("/bin/sh")
+            .args(["-c", "sleep 30"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .process_group(0)
+            .spawn()
+            .expect("spawn sleep");
+        let pid = i32::try_from(child.id()).unwrap();
+        let me = i32::try_from(std::process::id()).unwrap();
+
+        assert!(
+            matches!(sup.watch_job(pid, pid + 1, me), Err(Error::Refused(_))),
+            "the wrong group is not this job"
+        );
+        assert!(
+            matches!(sup.watch_job(pid, pid, me + 1), Err(Error::Refused(_))),
+            "the wrong parent is not this job"
+        );
+        let fd = sup.watch_job(pid, pid, me).expect("the job as described");
+
+        sup.signal_job(pane, fd.as_fd(), pid, Signal::Kill).expect("signalled while alive");
+        let st = child.wait().expect("wait");
+        assert!(!st.success(), "the job died of the signal: {st:?}");
+
+        // Exited and reaped: its pid is free to be reused, and nothing is sent.
+        assert!(
+            matches!(sup.signal_job(pane, fd.as_fd(), pid, Signal::Kill), Err(Error::NotFound(_))),
+            "a dead leader's group is never signalled by number"
+        );
+        assert!(sup.watch_job(pid, pid, me).is_err(), "a reaped job cannot be confirmed");
+
+        sup.kill_tree(pane, Duration::from_millis(100)).unwrap();
+        sup.escalate_kills(Instant::now() + Duration::from_secs(1));
+        wait_for_exit(&mut sup, pane);
+        sup.close(pane).unwrap();
     }
 }

@@ -12,11 +12,13 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use artm_core::{ClientId, Confidence, Error, Result};
+use std::os::fd::{AsFd as _, BorrowedFd, OwnedFd};
+
 use artm_pty::{ExitStatus, PtyHandle, PtySupervisor, Signal};
 
 use crate::budget::Budget;
 use crate::capture::Capture;
-use crate::ctl::{Actor, Record};
+use crate::ctl::{Actor, Record, ShellIds};
 use crate::decode::{Decoder, Event};
 use crate::framing::{Framing, Mark, RcParams, ShellNonce, TurnSeq, render_rc};
 use crate::jobs::{
@@ -37,6 +39,16 @@ pub struct ShellConfig {
     /// Consecutive prompts with no mark before artm declares framing degraded.
     pub degrade_after_prompts: u32,
     pub jobs: JobPolicy,
+    /// Whether pids the shell reports are host pids — true only when the
+    /// sandbox shares the host's PID namespace
+    /// (`SandboxProfile::host_pids_visible`).
+    ///
+    /// `false`, the default, is the safe reading: under an isolated PID
+    /// namespace a job's pid is a number in somebody else's numbering, and
+    /// signalling it from the host could reach an unrelated process. With it
+    /// off, artm never watches or signals a detached job by pid, and learns the
+    /// shell's own process group from the terminal rather than from the shell.
+    pub host_pids: bool,
 }
 
 impl Default for ShellConfig {
@@ -48,6 +60,7 @@ impl Default for ShellConfig {
             // a tool like direnv is mid-rewrite of PROMPT_COMMAND.
             degrade_after_prompts: 3,
             jobs: JobPolicy::default(),
+            host_pids: false,
         }
     }
 }
@@ -188,9 +201,25 @@ pub struct AgentShell {
     handle: PtyHandle,
     decoder: Decoder,
     plan: ShellPlan,
-    /// The shell's own pid, which is also its process group: when the PTY's
-    /// foreground group is this, nothing is running.
-    shell_pid: Option<i32>,
+    /// bash's own `$$` and process group, as the rc reported them on a prompt
+    /// record — in the shell's PID namespace, which is the host's only when
+    /// [`ShellConfig::host_pids`] says so.
+    shell_ids: Option<ShellIds>,
+    /// The shell's process group **as the host sees it**, which is what
+    /// `foreground_pgrp` returns: when the PTY's foreground group is this,
+    /// nothing is running, and it is the one group artm must never signal.
+    ///
+    /// Not `PtySupervisor::pid`: under a sandbox that is the launcher's pid,
+    /// not bash's, so the guard built on it never matched. With host pids it is
+    /// the group the rc reported; otherwise it is the terminal's foreground
+    /// group sampled at a prompt record with no turn running, when bash itself
+    /// holds the terminal. `None` until learned, and while it is `None` artm
+    /// signals no process group at all.
+    shell_pgrp: Option<i32>,
+    /// A pidfd per detached job whose leader was confirmed alive and as
+    /// described when it was opened. A job is only ever signalled through one
+    /// of these.
+    job_fds: Vec<(JobId, OwnedFd)>,
 
     holder: Holder,
     at_prompt: bool,
@@ -226,14 +255,19 @@ impl AgentShell {
     /// Takes the handle rather than spawning, so tests drive the state machine
     /// over `MockSupervisor` and production wraps a sandboxed bash, with no
     /// difference in behaviour between them.
+    ///
+    /// `sup` is no longer consulted for the shell's pid — see `shell_pgrp` —
+    /// and is kept so the call sites read the same.
     #[must_use]
-    pub fn attach(sup: &dyn PtySupervisor, handle: PtyHandle, plan: ShellPlan) -> Self {
+    pub fn attach(_sup: &dyn PtySupervisor, handle: PtyHandle, plan: ShellPlan) -> Self {
         Self {
             handle,
             // The decoder is the only thing that needs the framing: it is the
             // one place terminal bytes are interpreted.
             decoder: Decoder::new(Some(Framing::new(plan.nonce.clone()))),
-            shell_pid: sup.pid(handle),
+            shell_ids: None,
+            shell_pgrp: None,
+            job_fds: Vec::new(),
             plan,
             holder: Holder::Nobody,
             at_prompt: false,
@@ -280,6 +314,29 @@ impl AgentShell {
     #[must_use]
     pub const fn at_prompt(&self) -> bool {
         self.at_prompt
+    }
+
+    /// The shell's process group as the host sees it, once learned.
+    #[must_use]
+    pub const fn shell_pgrp(&self) -> Option<i32> {
+        self.shell_pgrp
+    }
+
+    /// Whether the shell's pids are host pids. See [`ShellConfig::host_pids`].
+    #[must_use]
+    pub const fn host_pids(&self) -> bool {
+        self.plan.config.host_pids
+    }
+
+    /// The confirmed pidfd for a detached job, for a driver to wait on. `None`
+    /// for a job artm could not confirm, which is never signalled.
+    #[must_use]
+    pub fn job_fd(&self, job: JobId) -> Option<BorrowedFd<'_>> {
+        self.job_fds.iter().find(|(j, _)| *j == job).map(|(_, fd)| fd.as_fd())
+    }
+
+    fn forget_job_fd(&mut self, job: JobId) {
+        self.job_fds.retain(|(j, _)| *j != job);
     }
 
     #[must_use]
@@ -492,7 +549,7 @@ impl AgentShell {
         now: Instant,
     ) -> Vec<ShellEvent> {
         match crate::ctl::parse(line) {
-            Ok(r) => self.on_record(r, now),
+            Ok(r) => self.on_record(sup, r, now),
             Err(e) => {
                 // Never guessed at: a malformed record degrades the framing
                 // rather than inventing a status.
@@ -508,10 +565,16 @@ impl AgentShell {
         self.take_events()
     }
 
-    fn on_record(&mut self, r: Record, now: Instant) {
+    fn on_record(&mut self, sup: &mut dyn PtySupervisor, r: Record, now: Instant) {
         match r {
-            Record::Prompt { cwd, env_hash, .. } => {
+            Record::Prompt { cwd, env_hash, shell, .. } => {
                 self.at_prompt = true;
+                if shell.is_some() {
+                    self.shell_ids = shell;
+                }
+                if self.shell_pgrp.is_none() {
+                    self.shell_pgrp = self.learn_shell_pgrp(sup);
+                }
                 if !self.ready {
                     self.ready = true;
                     self.holder = Holder::Nobody;
@@ -575,22 +638,56 @@ impl AgentShell {
             }
             Record::Job { pgid, leader, .. } => {
                 if let Some(id) = self.awaiting_job.take() {
-                    if let Some(j) = self.jobs.iter_mut().find(|j| j.id == id) {
-                        j.pgid = Some(pgid);
-                        j.leader = Some(leader);
+                    // Host pids only. Under an isolated PID namespace these
+                    // numbers name processes in another numbering, and nothing
+                    // keyed on them may leave this function.
+                    let (pgid, leader) = if self.plan.config.host_pids {
+                        (Some(pgid), Some(leader))
+                    } else {
+                        (None, None)
+                    };
+                    if let (Some(pg), Some(ld), Some(parent)) =
+                        (pgid, leader, self.shell_ids.map(|i| i.pid))
+                    {
+                        match sup.watch_job(ld, pg, parent) {
+                            Ok(fd) => self.job_fds.push((id, fd)),
+                            Err(error) => {
+                                // Exited already, or not the process the shell
+                                // described. Either way it is never signalled.
+                                tracing::info!(%id, %error, "detached job not confirmed");
+                            }
+                        }
                     }
-                    self.events.push_back(ShellEvent::JobDetached {
-                        job: id,
-                        pgid: Some(pgid),
-                        leader: Some(leader),
-                    });
+                    if let Some(j) = self.jobs.iter_mut().find(|j| j.id == id) {
+                        j.pgid = pgid;
+                        j.leader = leader;
+                    }
+                    self.events.push_back(ShellEvent::JobDetached { job: id, pgid, leader });
                 }
             }
         }
     }
 
+    /// The shell's process group in host terms. See `shell_pgrp`.
+    fn learn_shell_pgrp(&self, sup: &dyn PtySupervisor) -> Option<i32> {
+        if self.plan.config.host_pids
+            && let Some(pgid) = self.shell_ids.and_then(|i| i.pgid)
+        {
+            return Some(pgid);
+        }
+        // A prompt record with no turn in flight: bash has taken the terminal
+        // back and is about to read a line, so the foreground group is its own.
+        // A wrong sample can only name a command's group, which then is never
+        // signalled -- the safe direction to be wrong in.
+        if self.active.is_some() {
+            return None;
+        }
+        sup.foreground_pgrp(self.handle).ok().filter(|g| *g > 0)
+    }
+
     /// A detached job exited, as reported by the driver's pidfd.
     pub fn on_job_exit(&mut self, job: JobId, st: ExitStatus, _now: Instant) -> Vec<ShellEvent> {
+        self.forget_job_fd(job);
         if let Some(j) = self.jobs.iter_mut().find(|j| j.id == job)
             && j.is_live()
         {
@@ -647,12 +744,18 @@ impl AgentShell {
             match level.escalate() {
                 Some(next) if next <= ceiling => match self.send_interrupt(sup, next, now) {
                     Ok(()) => {}
-                    // The shell is back in the foreground: the command has
-                    // ended and its end record is on the way. Nothing is left
-                    // to signal, and the turn is not broken.
-                    Err(Error::Refused(_)) => {
+                    // A rung artm may not take -- the foreground group is the
+                    // shell's own, or the shell's group is unknown -- is
+                    // skipped, not fatal: the ladder carries on to its end (or
+                    // its ceiling) and reports the shell broken, rather than
+                    // erroring out of the driver or signalling bash. A command
+                    // that has really ended sends its end record within the
+                    // step, which ends the turn first.
+                    Err(Error::Refused(why)) => {
+                        tracing::warn!(?next, %why, "interrupt rung skipped");
                         if let Some(t) = self.active.as_mut() {
-                            t.interrupt_at = None;
+                            t.interrupted_with = Some(next);
+                            t.interrupt_at = Some(now + self.plan.config.interrupt_step);
                         }
                     }
                     Err(e) => return Err(e),
@@ -705,7 +808,7 @@ impl AgentShell {
         // The shell's own group in the foreground means nothing is running, so
         // this is a framing problem rather than a blocked read.
         let fg = sup.foreground_pgrp(self.handle).ok();
-        let running = match (fg, self.shell_pid) {
+        let running = match (fg, self.shell_pgrp) {
             (Some(fg), Some(shell)) => fg != shell,
             // Without the information, do not claim to know.
             _ => return,
@@ -719,23 +822,41 @@ impl AgentShell {
         }
     }
 
+    /// End every job past its lifetime.
+    ///
+    /// A job is signalled only through the pidfd confirmed when it detached,
+    /// and only while that pidfd says its leader is alive: a group id is a
+    /// number, and once the leader is gone the number can belong to anybody.
+    /// A job that cannot be signalled that way is abandoned rather than
+    /// reported killed.
     fn expire_jobs(&mut self, sup: &mut dyn PtySupervisor, now: Instant) {
         let max = self.plan.config.jobs.max_lifetime;
-        let mut killed = Vec::new();
-        for j in self.jobs.iter_mut().filter(|j| j.is_live()) {
-            if j.elapsed(now) >= max {
-                if let Some(pgid) = j.pgid {
-                    let _ = sup.signal_pgrp(self.handle, pgid, Signal::Term);
-                }
-                j.state = JobState::Done(JobOutcome::KilledByPolicy { rule: RULE_MAX_LIFETIME });
-                killed.push(j.id);
+        let expired: Vec<(JobId, Option<i32>)> = self
+            .jobs
+            .iter()
+            .filter(|j| j.is_live() && j.elapsed(now) >= max)
+            .map(|j| (j.id, j.pgid))
+            .collect();
+        for (id, pgid) in expired {
+            let signalled = match (self.job_fd(id), pgid) {
+                (Some(fd), Some(pgid)) => sup
+                    .signal_job(self.handle, fd, pgid, Signal::Term)
+                    .inspect_err(|error| {
+                        tracing::info!(%id, %error, "expired job not signalled");
+                    })
+                    .is_ok(),
+                _ => false,
+            };
+            let outcome = if signalled {
+                JobOutcome::KilledByPolicy { rule: RULE_MAX_LIFETIME }
+            } else {
+                JobOutcome::Abandoned { rule: RULE_MAX_LIFETIME }
+            };
+            if let Some(j) = self.jobs.iter_mut().find(|j| j.id == id) {
+                j.state = JobState::Done(outcome.clone());
             }
-        }
-        for id in killed {
-            self.events.push_back(ShellEvent::JobFinished(
-                id,
-                JobOutcome::KilledByPolicy { rule: RULE_MAX_LIFETIME },
-            ));
+            self.forget_job_fd(id);
+            self.events.push_back(ShellEvent::JobFinished(id, outcome));
         }
     }
 
@@ -797,8 +918,15 @@ impl AgentShell {
             // group only, so the shell itself is never touched.
             Some(b) => write_all(sup, self.handle, &[b])?,
             None => {
+                let Some(shell) = self.shell_pgrp else {
+                    return Err(Error::Refused(
+                        "the shell's own process group is not known yet, so no group \
+                         is signalled"
+                            .into(),
+                    ));
+                };
                 let fg = sup.foreground_pgrp(self.handle)?;
-                if Some(fg) == self.shell_pid {
+                if fg == shell {
                     // Signalling this would kill the shell and every turn's
                     // accumulated state with it.
                     return Err(Error::Refused(
@@ -846,6 +974,14 @@ impl AgentShell {
         }
         if !t.saw_start_mark && ctl_exit.is_some() {
             self.degrade("a turn completed with no in-band marks at all".into());
+            confidence = Confidence::Low;
+        }
+        // The output opened and the control channel says the turn ended, but
+        // the mark that closes the output never arrived: something in the
+        // stream swallowed it -- an unterminated escape, say -- and whatever it
+        // swallowed with it is missing from the text. Not `Certain`.
+        if t.saw_start_mark && t.mark_exit.is_none() && ctl_exit.is_some() {
+            tracing::debug!(?seq, "turn ended with no end mark");
             confidence = Confidence::Low;
         }
         if lost.is_some() || self.degraded {

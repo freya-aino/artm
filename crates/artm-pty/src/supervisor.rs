@@ -5,6 +5,7 @@
 //! tested without a real child process.
 
 use std::ffi::OsString;
+use std::os::fd::{BorrowedFd, OwnedFd};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -256,12 +257,60 @@ pub trait PtySupervisor: std::fmt::Debug {
         Err(Error::Unsupported("watch_pid".into()))
     }
 
+    /// A pidfd for a backgrounded job's leader, handed out only once the
+    /// process behind it is **confirmed** to be the one the shell described.
+    ///
+    /// A pid is a number, and by the time a control record naming it is read the
+    /// job may have exited, been reaped and had its pid recycled. So the pidfd
+    /// is opened first and the claim checked afterwards: `leader` must be in
+    /// process group `pgid` and be a child of `parent` (the shell), and the
+    /// pidfd must still report it alive after that check — which proves the
+    /// check read the process the pidfd holds. Any mismatch is an error, and the
+    /// job is then never signalled by number.
+    ///
+    /// Only meaningful where the pids are host pids; inside a separate PID
+    /// namespace there is nothing to confirm against.
+    fn watch_job(&self, _leader: i32, _pgid: i32, _parent: i32) -> Result<OwnedFd> {
+        Err(Error::Unsupported("watch_job".into()))
+    }
+
+    /// Signal a job's process group, but only while its leader — held by a
+    /// pidfd from [`Self::watch_job`] — is still alive.
+    ///
+    /// While the leader lives its pid, and so the group id equal to it, cannot
+    /// be reused, so a group named by number is the job's and nobody else's.
+    /// The leader is signalled through the pidfd, which no pid reuse can
+    /// redirect, and then the rest of its group. A leader that has exited is
+    /// `NotFound` and nothing is signalled.
+    fn signal_job(
+        &mut self,
+        _h: PtyHandle,
+        _leader: BorrowedFd<'_>,
+        _pgid: i32,
+        _sig: Signal,
+    ) -> Result<()> {
+        Err(Error::Unsupported("signal_job".into()))
+    }
+
     /// Live PTYs.
     fn len(&self) -> usize;
 
     fn is_empty(&self) -> bool {
         self.len() == 0
     }
+}
+
+/// Whether a pidfd — or anything pollable standing in for one — reports its
+/// process gone, without blocking.
+///
+/// An error while polling counts as gone: this answers "may I still signal the
+/// process behind it?", and the safe answer to a question that could not be
+/// asked is no.
+#[must_use]
+pub fn has_exited(fd: BorrowedFd<'_>) -> bool {
+    let mut fds = [rustix::event::PollFd::new(&fd, rustix::event::PollFlags::IN)];
+    let zero = rustix::fs::Timespec { tv_sec: 0, tv_nsec: 0 };
+    !matches!(rustix::event::poll(&mut fds, Some(&zero)), Ok(0))
 }
 
 #[cfg(test)]

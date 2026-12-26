@@ -1683,6 +1683,15 @@ pressed. It lives for `NOTE_TTL` (five seconds), as the note always has.
   frame after the terminal grows.
 - `artm-paint attach-toast` draws one.
 
+The status row says who holds the view **only when your keys will not reach
+it**: `read only` in a typing mode with the view focused, when its shell has
+exited or there is no pane to type into. It used to name the lease in every
+state, and four of five repeated the screen: `view: waiting on you` beside a
+view titled `waiting 11m`, `view: yours` while typing worked, and `agents:
+lease unknown — artm will not type blind` whenever the sidebar had focus, where
+nobody types. The lease is derived afresh for the row as well as read, because
+the stored one follows the tree's rebuilds and a shell can exit between two.
+
 ## Asking for a line, and choosing from a list
 
 A dozen-odd of the default bindings need one of two primitives the client did

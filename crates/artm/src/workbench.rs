@@ -272,6 +272,18 @@ impl LeaseView {
         matches!(self, Self::Nobody | Self::Blocked)
     }
 
+    /// The status row's words for a pane that will not take typing, or
+    /// `None` when typing works -- or claims the pane, which is the same thing
+    /// to the person typing.
+    #[must_use]
+    pub const fn refusal(self) -> Option<&'static str> {
+        match self {
+            Self::Unknown => Some("read only"),
+            Self::OtherClient => Some("read only \u{b7} another client is typing"),
+            Self::Nobody | Self::Mine | Self::Blocked => None,
+        }
+    }
+
     /// What the shell pane's header says.
     #[must_use]
     pub const fn describe(self) -> &'static str {
@@ -599,6 +611,22 @@ impl Workbench {
 
 #[cfg(test)]
 mod tests {
+
+    /// Only the leases that refuse a keystroke have words for the status row:
+    /// one that claims on the first key is as good as held.
+    #[test]
+    fn only_a_refusing_lease_has_a_refusal() {
+        for (lease, refuses) in [
+            (LeaseView::Unknown, true),
+            (LeaseView::OtherClient, true),
+            (LeaseView::Nobody, false),
+            (LeaseView::Mine, false),
+            (LeaseView::Blocked, false),
+        ] {
+            assert_eq!(lease.refusal().is_some(), refuses, "{lease:?}");
+            assert_eq!(refuses, !lease.may_type() && !lease.could_claim(), "{lease:?}");
+        }
+    }
     use super::*;
     use artm_core::Dir;
 

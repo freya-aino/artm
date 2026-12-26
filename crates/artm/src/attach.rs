@@ -5532,17 +5532,26 @@ impl<D: Duplex> Attachment<D> {
         {
             out.push(Segment::new(Priority::Turn, turn));
         }
-        out.push(
-            Segment::new(
-                Priority::Lease,
-                format!(
-                    "{}: {}",
-                    self.bench.focus().title(),
-                    self.bench.lease_of(self.bench.focus()).describe()
-                ),
-            )
-            .look(Look::Quiet),
-        );
+        // **Only when typing would be refused.** The segment used to say the
+        // lease in every state -- `view: waiting on you` beside a view titled
+        // `waiting 11m`, `view: yours` while typing worked, and `agents: lease
+        // unknown -- artm will not type blind` whenever the sidebar had focus,
+        // where nobody types. Four of the five said nothing the screen did not;
+        // the one worth a segment is "your keys will not reach this", and only
+        // in a mode where keys would otherwise go to the pane.
+        if mode.passes_to_pane()
+            && self.bench.focus() == PaneRole::View
+            // Derived afresh as well as read: the stored lease follows the
+            // tree's rebuilds, and a shell that exits between two of them is
+            // already refusing keys.
+            && let Some(why) = self
+                .bench
+                .lease_of(PaneRole::View)
+                .refusal()
+                .or_else(|| self.derive_view_lease().refusal())
+        {
+            out.push(Segment::new(Priority::Lease, why).look(Look::Strong));
+        }
         if let Some(back) = self.scrolled_back() {
             // A screen showing the past must say so. Without this the only
             // difference between a scrolled pane and a hung one is that the
@@ -6452,6 +6461,24 @@ mod tests {
         let status = a.note_text().to_owned();
         assert!(status.contains("nothing in it to type into"), "the state must be named: {status}");
         assert!(status.contains("exited"), "and why: {status}");
+    }
+
+    /// The status row speaks about the lease only when typing would be
+    /// refused: nothing for a live pane, `read only` once its shell has gone.
+    #[test]
+    fn the_status_row_names_the_lease_only_when_typing_would_be_refused() {
+        let g = grid_with("a shell", Size::new(60, 39));
+        let (mut a, _peer) = attached(vec![pane(0, None)], &[(pane_id(0), &g)]);
+        let (_exit, _b) = drive(&mut a, &[]);
+        let live = a.status_line();
+        assert!(!live.contains("read only"), "typing works, so nothing to say: {live:?}");
+        assert!(!live.contains("view:"), "and no standing lease words: {live:?}");
+        assert!(!live.contains("type to take it"), "{live:?}");
+
+        a.absorb(&DaemonMsg::PaneExit { pane: pane_id(0), code: Some(0), signal: None })
+            .expect("the daemon reports a pane that exited");
+        let gone = a.status_line();
+        assert!(gone.contains("read only"), "keys will not reach it, so say so: {gone:?}");
     }
 
     /// A pane with an agent in it is a terminal with a program in it.
@@ -8190,9 +8217,9 @@ mod tests {
             "and it must not have asked to detach either: {sent:?}"
         );
         assert!(
-            a.status_line().contains('d'),
-            "an unbound key says so on the status row rather than doing nothing silently: {}",
-            a.status_line()
+            a.note_text().contains('d'),
+            "an unbound key says so rather than doing nothing silently: {:?}",
+            a.note_text()
         );
     }
 

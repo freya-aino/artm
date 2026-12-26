@@ -182,6 +182,23 @@ refuses to own: the turn deadlines behind `next_deadline`, a short read-coalesci
 window, and the poll interval for a detached job no `pidfd` could be opened for.
 It emits only the core's own `ShellEvent`s.
 
+> **Normative.** One wakeup reads at most `DriverConfig::drain_cap` bytes from
+> the PTY and then yields to the `LocalSet`; a due deadline is acted on before
+> any further read (every other step, so a deadline that stays due cannot shut
+> the PTY out in turn); and the PTY is drained before the control FIFO is read,
+> because the shell writes a turn's end mark before its end record. Without the
+> cap, a command like `yes` kept the PTY readable forever: its deadline never
+> fired and every other shell in the daemon stalled with it.
+
+> **Normative.** The shell's own process group is never taken from
+> `PtySupervisor::pid`, which under a sandbox is the launcher's. The rc reports
+> bash's `$$` and process group as two trailing fields of every `A` record
+> (absent fields read as unknown, so an older rc still parses). With host pids
+> the reported group is used; otherwise the terminal's foreground group is
+> sampled at a prompt record with no turn running. While it is unknown, no
+> process group is signalled, and an interrupt rung that would signal the
+> shell's own group is skipped rather than taken.
+
 It must not require `Send`. artmd runs tokio's **current-thread** scheduler with
 a `LocalSet` because every crate below it owns its state behind `&mut self` with
 no locking; the multi-threaded scheduler would force `Send + 'static` on every
@@ -226,6 +243,14 @@ actually occurs:
 128 bits of nonce makes all three a non-event. It is also never printed: the
 `Debug` impl redacts it, because a nonce in a log ends up in a transcript, and
 from there a forged mark stops being an accident and becomes a copy-paste.
+
+**What an unterminated escape costs.** The decoder ends a string the way a
+terminal does: an ESC that is not the start of `ESC \` aborts it and begins a
+new sequence, and CAN or SUB cancel any sequence in progress. A command that
+prints half an OSC therefore loses that OSC and nothing after it, and in
+particular not the end mark. If the end mark is lost anyway — the control
+channel ends a turn whose output opened and never closed — the turn's text is
+reported at `Confidence::Low`, never `Certain`.
 
 ---
 

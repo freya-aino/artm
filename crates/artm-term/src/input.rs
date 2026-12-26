@@ -143,6 +143,14 @@ impl Default for InputDecoder {
 const PASTE_START: &[u8] = b"\x1b[200~";
 const PASTE_END: &[u8] = b"\x1b[201~";
 
+/// The most a single bracketed paste may hold before it is delivered anyway.
+///
+/// A paste whose end marker never arrives -- a terminal that died mid-paste, or
+/// a stray `ESC [200~` -- would otherwise swallow every later keystroke into a
+/// buffer that grows without bound. 16 MiB is far beyond any paste a person
+/// means to make and small enough to hold.
+pub const MAX_PASTE: usize = 16 * 1024 * 1024;
+
 impl InputDecoder {
     #[must_use]
     pub fn new() -> Self {
@@ -186,12 +194,45 @@ impl InputDecoder {
     /// Called after the chord timeout expires. Without it, pressing `Esc` once
     /// would do nothing until the next key — which is exactly the lag that makes
     /// `Esc`-based modes feel bad, and why artm does not use one.
+    ///
+    /// Two other states end here too, for the same reason: each is a state in
+    /// which nothing the user types would otherwise reach them.
+    ///
+    /// - **An OSC that never ended.** `Alt+]` is `ESC ]`, which is also how a
+    ///   terminal's reply to a query begins. A reply arrives whole and
+    ///   terminated, well inside the timeout; a keypress does not. So an OSC
+    ///   still open when the timeout fires was `Alt+]`, and the bytes after it
+    ///   were keys, and they are decoded as keys.
+    /// - **A bracketed paste with no end marker.** What arrived is delivered as
+    ///   a paste and input returns to normal.
     pub fn flush_timeout(&mut self, out: &mut Vec<InputEvent>) {
-        if self.state == State::Escape && self.pending.len() == 1 {
-            self.state = State::Ground;
-            self.pending.clear();
-            out.push(InputEvent::Key(Key::plain(KeyCode::Esc)));
+        match self.state {
+            State::Escape if self.pending.len() == 1 => {
+                self.state = State::Ground;
+                self.pending.clear();
+                out.push(InputEvent::Key(Key::plain(KeyCode::Esc)));
+            }
+            State::Osc => {
+                let held = std::mem::take(&mut self.pending);
+                self.state = State::Ground;
+                out.push(InputEvent::Key(Key::new(KeyCode::Char(']'), Mods::ALT)));
+                // Everything after `ESC ]`, once each, as typed. Finite, and no
+                // byte is put back, so this ends; anything it leaves open waits
+                // for the next timeout like any other sequence.
+                for &b in held.get(2..).unwrap_or_default() {
+                    self.byte(b, out);
+                }
+            }
+            State::Paste => self.flush_paste(out),
+            _ => {}
         }
+    }
+
+    /// Deliver whatever a bracketed paste has collected and leave paste mode.
+    fn flush_paste(&mut self, out: &mut Vec<InputEvent>) {
+        let content = std::mem::take(&mut self.paste);
+        self.state = State::Ground;
+        out.push(InputEvent::Paste(content));
     }
 
     fn byte(&mut self, b: u8, out: &mut Vec<InputEvent>) {
@@ -200,10 +241,12 @@ impl InputDecoder {
                 self.paste.push(b);
                 if self.paste.ends_with(PASTE_END) {
                     let len = self.paste.len() - PASTE_END.len();
-                    let content = self.paste[..len].to_vec();
-                    self.paste.clear();
-                    self.state = State::Ground;
-                    out.push(InputEvent::Paste(content));
+                    self.paste.truncate(len);
+                    self.flush_paste(out);
+                } else if self.paste.len() >= MAX_PASTE {
+                    // No end marker within any sane size: deliver it and stop
+                    // collecting, rather than grow until something gives.
+                    self.flush_paste(out);
                 }
             }
             State::Ground => self.ground(b, out),
@@ -946,5 +989,91 @@ mod tests {
         assert!(bytes.starts_with(PASTE_START));
         assert!(bytes.ends_with(PASTE_END));
         assert_eq!(decode(&bytes), vec![InputEvent::Paste(b"line one\nline two".to_vec())]);
+    }
+
+    #[test]
+    fn a_paste_with_no_end_marker_is_capped_and_input_returns_to_normal() {
+        let mut d = InputDecoder::new();
+        let mut out = Vec::new();
+        d.feed(PASTE_START, &mut out);
+        // Exactly the cap, then a key: the cap delivers the paste, and the key
+        // after it is a key again.
+        d.feed(&vec![b'x'; MAX_PASTE], &mut out);
+        d.feed(b"q", &mut out);
+        assert_eq!(out.len(), 2, "one paste and one key");
+        assert!(matches!(&out[0], InputEvent::Paste(p) if p.len() == MAX_PASTE));
+        assert_eq!(out[1], InputEvent::Key(Key::char('q')));
+        assert!(!d.is_mid_sequence());
+    }
+
+    #[test]
+    fn an_unterminated_paste_is_delivered_when_input_goes_idle() {
+        let mut d = InputDecoder::new();
+        let mut out = Vec::new();
+        d.feed(PASTE_START, &mut out);
+        d.feed(b"half a paste", &mut out);
+        assert!(out.is_empty() && d.is_mid_sequence());
+        d.flush_timeout(&mut out);
+        assert_eq!(out, vec![InputEvent::Paste(b"half a paste".to_vec())]);
+        out.clear();
+        d.feed(b"k", &mut out);
+        assert_eq!(out, vec![InputEvent::Key(Key::char('k'))], "typing works again");
+    }
+
+    #[test]
+    fn alt_close_bracket_times_out_into_a_key_and_the_keys_after_it_survive() {
+        // `ESC ]` opens an OSC, which is also Alt+]. Before, it swallowed up to
+        // 256 bytes of typing waiting for a terminator that never comes.
+        let mut d = InputDecoder::new();
+        let mut out = Vec::new();
+        d.feed(b"\x1b]", &mut out);
+        d.feed(b"ab\x1b[A", &mut out);
+        assert!(out.is_empty(), "still undecided before the timeout");
+        d.flush_timeout(&mut out);
+        assert_eq!(
+            out,
+            vec![
+                InputEvent::Key(Key::new(KeyCode::Char(']'), Mods::ALT)),
+                InputEvent::Key(Key::char('a')),
+                InputEvent::Key(Key::char('b')),
+                InputEvent::Key(Key::plain(KeyCode::Up)),
+            ]
+        );
+        assert!(!d.is_mid_sequence());
+
+        // A lone Alt+] is a key too.
+        out.clear();
+        d.feed(b"\x1b]", &mut out);
+        d.flush_timeout(&mut out);
+        assert_eq!(out, vec![InputEvent::Key(Key::new(KeyCode::Char(']'), Mods::ALT))]);
+    }
+
+    #[test]
+    fn a_terminated_osc_reply_is_not_touched_by_the_timeout() {
+        let mut d = InputDecoder::new();
+        let mut out = Vec::new();
+        d.feed(b"\x1b]11;rgb:0000/0000/0000\x07", &mut out);
+        let before = out.clone();
+        assert!(!before.is_empty());
+        d.flush_timeout(&mut out);
+        assert_eq!(out, before, "a finished reply leaves nothing for the timeout");
+    }
+
+    #[test]
+    fn an_osc_left_open_by_the_reprocessed_bytes_waits_for_the_next_timeout() {
+        // The flush reprocesses each held byte once; if those bytes open
+        // another OSC it is left for the next timeout, never looped on.
+        let mut d = InputDecoder::new();
+        let mut out = Vec::new();
+        d.feed(b"\x1b]x\x1b]", &mut out);
+        d.flush_timeout(&mut out);
+        assert!(d.is_mid_sequence());
+        d.flush_timeout(&mut out);
+        assert!(!d.is_mid_sequence());
+        let alt_brackets = out
+            .iter()
+            .filter(|e| **e == InputEvent::Key(Key::new(KeyCode::Char(']'), Mods::ALT)))
+            .count();
+        assert_eq!(alt_brackets, 2, "{out:?}");
     }
 }

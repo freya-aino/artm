@@ -150,3 +150,20 @@ fn the_clipboard_helper_is_never_waited_on_in_a_way_that_can_block() {
          interface: {blocking:?}"
     );
 }
+
+/// **Every descriptor this crate duplicates is close-on-exec.**
+///
+/// `TtyGuard::enter_stdin` duplicates the real terminal, and the clipboard
+/// helper is a child forked while that duplicate is alive. A plain `dup` would
+/// hand the helper a second, untracked handle on the terminal artm is drawing
+/// on. `enter_stdin` is unreachable from tests by construction, so this is
+/// checked over the source rather than by calling it.
+#[test]
+fn no_descriptor_is_duplicated_without_close_on_exec() {
+    for (path, text) in sources() {
+        for needle in ["io::dup(", "io::dup2(", "fcntl_dupfd("] {
+            let bad = offending_lines(&text, needle);
+            assert!(bad.is_empty(), "{} duplicates an fd without CLOEXEC: {bad:?}", path.display());
+        }
+    }
+}

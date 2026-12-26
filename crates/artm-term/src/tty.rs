@@ -169,7 +169,10 @@ impl TtyGuard {
                     .into(),
             ));
         }
-        let owned = rustix::io::dup(stdin).map_err(io_err)?;
+        // Close-on-exec, like every other descriptor artm owns: a child forked
+        // while the guard is alive must not inherit a second handle on the
+        // real terminal under a number nobody tracks.
+        let owned = rustix::io::fcntl_dupfd_cloexec(stdin, 0).map_err(io_err)?;
         Self::enter_raw(owned)
     }
 

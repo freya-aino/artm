@@ -43,33 +43,56 @@ use crate::framing::TurnSeq;
 /// Mode 0600: control records carry the working directory and every command a
 /// human typed in the shell.
 ///
-/// An existing FIFO at `path` is reused rather than refused, so relaunching a
-/// shell into the same run directory works.
+/// **Never through a symlink.** The directory the FIFO lives in is writable
+/// from inside the sandbox, so whatever is at `path` may have been planted
+/// there: a symlink to a file artm can write would turn this open into a write
+/// primitive outside the sandbox. So the entry is created and opened relative
+/// to a descriptor on its directory: any existing entry is unlinked (a
+/// relaunch into the same run directory gets a fresh FIFO), the FIFO is made
+/// with `mknodat`, opened with `O_NOFOLLOW`, and the opened descriptor is
+/// `fstat`ed and refused unless it is a FIFO. An entry planted between the
+/// unlink and the `mknodat` makes the `mknodat` fail, which is refused too.
 pub fn open_fifo(path: &Path) -> Result<OwnedFd, artm_core::Error> {
-    use std::os::unix::fs::OpenOptionsExt as _;
+    use rustix::fs::{AtFlags, FileType, Mode, OFlags};
 
-    match rustix::fs::mknodat(
-        rustix::fs::CWD,
-        path,
-        rustix::fs::FileType::Fifo,
-        rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
-        0,
-    ) {
-        Ok(()) | Err(rustix::io::Errno::EXIST) => {}
-        Err(e) => return Err(artm_core::Error::Io(std::io::Error::from(e))),
+    let io = |e: rustix::io::Errno| artm_core::Error::Io(std::io::Error::from(e));
+    let name = path.file_name().ok_or_else(|| {
+        artm_core::Error::Config(format!("{} names no file for a FIFO", path.display()))
+    })?;
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let dir = rustix::fs::open(
+        parent,
+        OFlags::DIRECTORY | OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+        Mode::empty(),
+    )
+    .map_err(io)?;
+
+    match rustix::fs::unlinkat(&dir, name, AtFlags::empty()) {
+        Ok(()) | Err(rustix::io::Errno::NOENT) => {}
+        Err(e) => return Err(io(e)),
     }
+    rustix::fs::mknodat(&dir, name, FileType::Fifo, Mode::RUSR | Mode::WUSR, 0).map_err(io)?;
 
-    let f = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        // Non-blocking from the start: this fd is read from an event loop, and
-        // one blocking read would stall every other shell in the daemon.
-        .custom_flags(
-            i32::try_from(rustix::fs::OFlags::NONBLOCK.bits())
-                .map_err(|_| artm_core::Error::Config("O_NONBLOCK does not fit an i32".into()))?,
-        )
-        .open(path)?;
-    Ok(OwnedFd::from(f))
+    // Non-blocking from the start: this fd is read from an event loop, and one
+    // blocking read would stall every other shell in the daemon.
+    let fd = rustix::fs::openat(
+        &dir,
+        name,
+        OFlags::RDWR | OFlags::NONBLOCK | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(io)?;
+    let st = rustix::fs::fstat(&fd).map_err(io)?;
+    if FileType::from_raw_mode(st.st_mode) != FileType::Fifo {
+        return Err(artm_core::Error::Refused(format!(
+            "{} is not the FIFO artm just made; refusing to use it",
+            path.display()
+        )));
+    }
+    Ok(fd)
 }
 
 /// Who is driving the shell for this record.
@@ -657,12 +680,12 @@ mod tests {
     /// run so a failure reproduces.
     struct Lcg(u64);
     impl Lcg {
-        fn next(&mut self) -> u64 {
+        fn next(&mut self) -> usize {
             self.0 = self
                 .0
                 .wrapping_mul(6_364_136_223_846_793_005)
                 .wrapping_add(1_442_695_040_888_963_407);
-            self.0 >> 33
+            usize::try_from(self.0 >> 33).unwrap_or(0)
         }
     }
 
@@ -697,10 +720,10 @@ mod tests {
         ];
         let mut rng = Lcg(0x5eed);
         for _ in 0..20_000 {
-            let len = (rng.next() % 24) as usize;
+            let len = rng.next() % 24;
             let mut line = String::new();
             for _ in 0..len {
-                line.push_str(ATOMS[(rng.next() as usize) % ATOMS.len()]);
+                line.push_str(ATOMS[rng.next() % ATOMS.len()]);
             }
             let _ = parse(line.as_bytes());
             let _ = parse(format!("A 0 human {line}").as_bytes());
@@ -708,12 +731,52 @@ mod tests {
         }
         // And raw bytes, including truncated UTF-8 sequences.
         for _ in 0..20_000 {
-            let len = (rng.next() % 24) as usize;
+            let len = rng.next() % 24;
             let mut line = b"A 0 human '".to_vec();
             for _ in 0..len {
-                line.push((rng.next() & 0xff) as u8);
+                line.push(u8::try_from(rng.next() & 0xff).unwrap_or(0));
             }
             let _ = parse(&line);
         }
+    }
+
+    #[test]
+    fn a_symlink_planted_at_the_fifo_path_is_never_followed() {
+        let dir = std::env::temp_dir().join(format!(
+            "artm-ctl-symlink-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let victim = dir.join("victim");
+        std::fs::write(&victim, b"precious").unwrap();
+        let ctl = dir.join("ctl");
+        std::os::unix::fs::symlink(&victim, &ctl).unwrap();
+
+        let fd = open_fifo(&ctl).expect("a fresh FIFO replaces the planted link");
+        let st = rustix::fs::fstat(&fd).unwrap();
+        assert_eq!(rustix::fs::FileType::from_raw_mode(st.st_mode), rustix::fs::FileType::Fifo);
+        assert!(
+            !std::fs::symlink_metadata(&ctl).unwrap().file_type().is_symlink(),
+            "the link is gone"
+        );
+        assert_eq!(std::fs::read(&victim).unwrap(), b"precious", "its target untouched");
+        assert!(
+            rustix::fs::fstat(
+                rustix::fs::open(&victim, rustix::fs::OFlags::RDONLY, rustix::fs::Mode::empty())
+                    .unwrap()
+            )
+            .map(|s| rustix::fs::FileType::from_raw_mode(s.st_mode))
+            .unwrap()
+                == rustix::fs::FileType::RegularFile
+        );
+
+        // And reopening — a relaunch into the same directory — still works.
+        drop(fd);
+        let again = open_fifo(&ctl).expect("reopened");
+        drop(again);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

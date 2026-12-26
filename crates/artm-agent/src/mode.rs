@@ -136,14 +136,19 @@ impl Shared {
         self.0.store(mode.to_u8(), Ordering::Relaxed);
     }
 
-    /// Switch to auto, but have the next command asked about once more.
+    /// Have the next command asked about once more, and switch to auto only
+    /// if that question is answered yes.
     ///
     /// What `a` at an approval prompt does. Auto is a session-wide trust
     /// decision, and `a` is one unshifted letter at a prompt a person may be
     /// answering without reading, so the decision is confirmed by the next
-    /// question rather than taken by the first.
+    /// question rather than taken by the first. **The mode in force is
+    /// unchanged until then**: it used to switch to auto at once, so a "no" at
+    /// the confirming question declined one command and left auto on for every
+    /// one after it. The interface calls [`Self::set`] with [`Mode::Auto`] on
+    /// the yes, and nothing on the no.
     pub fn auto_after_one_more(&self) {
-        self.0.store(Mode::Auto.to_u8() | ONE_MORE, Ordering::Relaxed);
+        self.0.store(self.get().to_u8() | ONE_MORE, Ordering::Relaxed);
     }
 
     /// Whether a question is owed by [`Self::auto_after_one_more`], clearing it.
@@ -165,15 +170,20 @@ impl Shared {
 mod tests {
     use super::*;
 
-    /// `a` owes exactly one more question, and `Shift+Tab` forgives it.
+    /// `a` owes exactly one more question, leaves the mode alone until it is
+    /// answered, and `Shift+Tab` forgives it.
     #[test]
     fn auto_after_one_more_asks_once_and_then_never() {
         let shared = Shared::new(Mode::Ask);
         shared.auto_after_one_more();
-        assert_eq!(shared.get(), Mode::Auto);
+        assert_eq!(shared.get(), Mode::Ask, "not auto until the last question says yes");
         assert!(shared.take_one_more(), "the one more question");
-        assert!(!shared.take_one_more(), "and then plain auto");
-        assert_eq!(shared.get(), Mode::Auto);
+        assert!(!shared.take_one_more(), "asked once");
+        assert_eq!(shared.get(), Mode::Ask, "a no leaves the mode it was");
+
+        let plan = Shared::new(Mode::Plan);
+        plan.auto_after_one_more();
+        assert_eq!(plan.get(), Mode::Plan, "the mode survives the owed question");
 
         shared.auto_after_one_more();
         shared.set(Mode::Ask);

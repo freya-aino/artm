@@ -111,10 +111,49 @@ const KEY_HELP: &[(&str, &str)] = &[
 /// before the question arrives can read it. Pressed by
 /// `every_approval_key_answers_a_waiting_command`.
 const APPROVAL_HELP: &[(&str, &str)] = &[
-    ("y / Enter", "run it"),
+    ("y / Enter", "run it (only y when a tripwire is why it asks)"),
     ("n / Esc / ^C", "do not run it; the agent is told you said no"),
     ("a", "run it, and stop asking - after one more question"),
 ];
+
+/// How long a question ignores keys for after it appears, and after every key
+/// it ignored.
+///
+/// A person typing a message when a question arrives would otherwise answer
+/// it with whatever their next letter was -- `Enter`, `y` and `a` all approve
+/// -- so a question only listens once the typing has paused for this long. A
+/// burst that started before the question keeps it deaf until the burst ends,
+/// which is the case that matters: the hands that were writing "yes, and also
+/// ..." in the composer were not answering a question they had not seen.
+pub const ANSWER_GUARD: std::time::Duration = std::time::Duration::from_millis(300);
+
+/// Where the interface reads the time for [`ANSWER_GUARD`]. Injectable, so a
+/// test can say how long has passed rather than sleeping for it.
+#[derive(Clone)]
+pub struct Clock(std::sync::Arc<dyn Fn() -> std::time::Instant + Send + Sync>);
+
+impl Clock {
+    /// The system's monotonic clock.
+    #[must_use]
+    pub fn system() -> Self {
+        Self(std::sync::Arc::new(std::time::Instant::now))
+    }
+
+    /// A clock that reads whatever `now` says.
+    pub fn new(now: impl Fn() -> std::time::Instant + Send + Sync + 'static) -> Self {
+        Self(std::sync::Arc::new(now))
+    }
+
+    fn now(&self) -> std::time::Instant {
+        (self.0)()
+    }
+}
+
+impl std::fmt::Debug for Clock {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Clock")
+    }
+}
 
 /// How wide the name-and-usage column is in `/help` and in the command menu.
 ///
@@ -434,8 +473,17 @@ pub struct Ui {
     /// Modal while it lasts: `y` or `Enter` runs it, `n`, `Esc` or `^C` does
     /// not, `a` runs it and switches to auto. Everything else is ignored, so a
     /// person half-way through typing a message does not approve a command by
-    /// typing a `y` into it.
+    /// typing a `y` into it -- and for [`ANSWER_GUARD`] after it appears, so
+    /// does every key, those included.
     pending: Option<String>,
+    /// Whether a tripwire is why [`Self::pending`] asks. Such a question takes
+    /// only an explicit `y`: `Enter` is the key a person presses without
+    /// reading, and `a` would turn the asking off.
+    tripped: bool,
+    /// Until when a question ignores keys. See [`ANSWER_GUARD`].
+    deaf_until: Option<std::time::Instant>,
+    /// What [`Self::deaf_until`] is measured with.
+    clock: Clock,
     /// Whether the person has been told, for the question in [`Self::pending`],
     /// that the line is not listening. Once per question: a burst of typing
     /// costs one note, not one per key.
@@ -515,6 +563,9 @@ impl Ui {
             clicks: None,
             mode: crate::mode::Shared::default(),
             pending: None,
+            tripped: false,
+            deaf_until: None,
+            clock: Clock::system(),
             nudged: false,
             auto_pending_confirmation: false,
             last_question: false,
@@ -802,14 +853,15 @@ impl Ui {
                 self.task.clear();
                 self.context = None;
             }
-            Update::Approve(command) => {
+            Update::Approve { command, tripped } => {
                 self.pending = Some(command);
+                self.tripped = tripped;
+                self.deafen();
                 self.nudged = false;
                 // `a` put the mode to auto and owes one question; this is it
                 // when the gate has just spent it -- auto with nothing owed,
                 // and yet a question.
-                self.last_question = self.mode.get() == crate::mode::Mode::Auto
-                    && !self.mode.owes_one_more()
+                self.last_question = !self.mode.owes_one_more()
                     && std::mem::take(&mut self.auto_pending_confirmation);
                 self.scroll = 0;
             }
@@ -827,8 +879,8 @@ impl Ui {
     /// What a keypress does.
     ///
     /// The bindings are a shell's rather than an editor's, because that is what
-    /// the hands of somebody at a prompt expect: `^C` interrupts what is
-    /// running, `^D` on an empty line leaves, `^U` and `^W` throw away what you
+    /// the hands of somebody at a prompt expect: `^C` pauses the agent once the
+    /// turn in flight ends (see [`crate::driver`]), `^D` on an empty line leaves, `^U` and `^W` throw away what you
     /// typed. There is no modal layer — this is one text field, and a mode
     /// would be a keymap to learn for a program with eight keys.
     pub fn key(&mut self, key: Key) -> Action {
@@ -838,15 +890,30 @@ impl Ui {
         // so the selection goes back to its head. Done once, here, rather than
         // in each of the eight branches that can change the line -- one of
         // which would eventually forget.
-        if self.endpoint_question.is_some() {
-            let action = self.endpoint_key(key, ctrl);
-            if !matches!(action, Action::Ignored) {
-                self.dirty = true;
+        // A masked credential prompt keeps the keyboard while it is open: a
+        // key is a secret's character, and a `y` in it answering a question
+        // that arrived meanwhile would be both a leak and an approval nobody
+        // gave. The question waits, and starts listening only once the prompt
+        // has closed and the typing has paused.
+        let typing_a_secret = self.secret.is_some();
+        if !typing_a_secret && (self.endpoint_question.is_some() || self.pending.is_some()) {
+            if self.size.cols < MIN_COLS || self.size.rows < MIN_ROWS {
+                // The question is not on the screen -- the placeholder is --
+                // and an answer to a question nobody can see is not one.
+                return Action::Ignored;
             }
-            return action;
-        }
-        if self.pending.is_some() {
-            let action = self.approval_key(key, ctrl);
+            if self.still_deaf() {
+                // Not counted against `nudged`: the question's own nudge is
+                // still owed once it is listening.
+                self.note("a question has just appeared - read it, then answer");
+                self.dirty = true;
+                return Action::Ignored;
+            }
+            let action = if self.endpoint_question.is_some() {
+                self.endpoint_key(key, ctrl)
+            } else {
+                self.approval_key(key, ctrl)
+            };
             if !matches!(action, Action::Ignored) {
                 self.dirty = true;
             }
@@ -873,16 +940,64 @@ impl Ui {
         if self.composer.text() != before {
             self.selected = 0;
         }
+        if typing_a_secret
+            && self.secret.is_none()
+            && (self.endpoint_question.is_some() || self.pending.is_some())
+        {
+            // The `Enter` that closed the prompt must not be followed straight
+            // into the question by a held key.
+            self.deafen();
+        }
         if !matches!(action, Action::Ignored) {
             self.dirty = true;
         }
         action
     }
 
+    /// Start a question's [`ANSWER_GUARD`].
+    fn deafen(&mut self) {
+        self.deaf_until = Some(self.clock.now() + ANSWER_GUARD);
+    }
+
+    /// Whether a question is still ignoring keys. A key that arrives while it
+    /// is pushes the guard out again, so a burst of typing that ran into the
+    /// question is ignored to its end rather than for its first 300 ms.
+    fn still_deaf(&mut self) -> bool {
+        let now = self.clock.now();
+        match self.deaf_until {
+            Some(until) if now < until => {
+                self.deaf_until = Some(now + ANSWER_GUARD);
+                true
+            }
+            _ => {
+                self.deaf_until = None;
+                false
+            }
+        }
+    }
+
+    /// Read the time for [`ANSWER_GUARD`] from `clock` rather than the system.
+    pub fn set_clock(&mut self, clock: Clock) {
+        self.clock = clock;
+    }
+
     /// A key while a command is waiting to be approved.
     fn approval_key(&mut self, key: Key, ctrl: bool) -> Action {
         let yes = match (key.code, ctrl) {
-            (KeyCode::Char('y' | 'Y'), false) | (KeyCode::Enter, _) => true,
+            (KeyCode::Char('y' | 'Y'), false) => true,
+            (KeyCode::Enter, _) if !self.tripped => true,
+            (KeyCode::Char('n' | 'N'), false) | (KeyCode::Esc, _) | (KeyCode::Char('c'), true) => {
+                false
+            }
+            // A tripwire's question is answered on purpose or not at all.
+            _ if self.tripped => {
+                if !self.nudged {
+                    self.nudged = true;
+                    self.note("this one reaches outside the run - y to run it, n not to");
+                    self.dirty = true;
+                }
+                return Action::Ignored;
+            }
             // **`a` is a session-wide decision on one letter**, so it is
             // confirmed by one more question rather than taken outright. On
             // the last question itself it is just a yes.
@@ -890,15 +1005,12 @@ impl Ui {
                 self.mode.auto_after_one_more();
                 self.auto_pending_confirmation = true;
                 self.note(
-                    "ran it, and auto from here on - the next command asks once more to be \
-                     sure, then none do. Shift+Tab changes it",
+                    "ran it - the next command asks once more to be sure, and a yes to it \
+                     turns auto on. Shift+Tab changes the mode any time",
                 );
                 true
             }
             (KeyCode::Char('a' | 'A'), false) => true,
-            (KeyCode::Char('n' | 'N'), false) | (KeyCode::Esc, _) | (KeyCode::Char('c'), true) => {
-                false
-            }
             // Held back, so a half-typed message cannot answer the question --
             // and said once, so the person typing knows the line is not
             // listening rather than finding their keystrokes gone.
@@ -911,10 +1023,20 @@ impl Ui {
                 return Action::Ignored;
             }
         };
-        self.last_question = false;
-        // No note either way: the command's own entry, when the turn comes
-        // back, says whether it ran.
+        // The last question decides the mode: a yes is what `a` asked to be
+        // confirmed, and a no leaves the mode as it was before `a`.
+        if std::mem::take(&mut self.last_question) {
+            if yes {
+                self.mode.set(crate::mode::Mode::Auto);
+                self.note("auto from here on - Shift+Tab changes it");
+            } else {
+                self.note(format!("not switched to auto - still {}", self.mode.get().name()));
+            }
+        }
+        // Otherwise no note either way: the command's own entry, when the turn
+        // comes back, says whether it ran.
         self.pending = None;
+        self.tripped = false;
         Action::Approve(yes)
     }
 
@@ -943,6 +1065,8 @@ impl Ui {
     /// [`Action::ConfirmEndpoint`].
     pub fn ask_endpoint(&mut self, vendor: artm_provider::Vendor) {
         self.endpoint_question = Some(vendor);
+        self.nudged = false;
+        self.deafen();
         self.scroll = 0;
         self.dirty = true;
     }
@@ -1421,7 +1545,7 @@ impl Ui {
                 text.push_str(
                     "\n  `/` opens this list as you type; letters narrow it, the arrows \
                      move\n  the mark, <Tab> or Enter takes it. `/keys` lists the editing \
-                     keys.\n  ^C interrupts a turn, ^D on an empty line leaves.",
+                     keys.\n  ^C pauses after this turn, ^D on an empty line leaves.",
                 );
                 self.answer(text);
             }
@@ -1440,7 +1564,9 @@ impl Ui {
                     text.push_str(&format!("  {keys:<width$} {what}\n", width = HELP_NAME_COL));
                 }
                 text.push_str(
-                    "\n  ^C interrupts the turn in flight, ^D on an empty line leaves.\n  \
+                    "\n  ^C pauses the agent when the turn in flight ends: no further model\n  call until you \
+                     type, and what you type carries it on (/stop ends it).\n  ^D on an empty line \
+                     leaves.\n  \
                      artm's own panes and tabs are <C-Space> and nothing else,\n  so every \
                      other key reaches this agent.",
                 );
@@ -1934,16 +2060,33 @@ impl Ui {
 
     /// Compose one frame and write what changed.
     pub fn draw<B: RenderBackend>(&mut self, backend: &mut B) -> Result<Vec<RenderOp>> {
-        if self.size.cols < MIN_COLS || self.size.rows < MIN_ROWS {
-            return Err(artm_core::Error::Unsupported(format!(
-                "artm-agent needs at least {MIN_COLS}x{MIN_ROWS}; this terminal is {}x{}",
-                self.size.cols, self.size.rows
-            )));
-        }
         if !self.dirty {
             return Ok(Vec::new());
         }
         self.dirty = false;
+        // Too small to be honest at, which is a frame to draw and not an error
+        // to return: the loop propagates what `draw` returns, and a pane split
+        // narrow used to end the run that was in flight in it. A placeholder
+        // naming the minimum instead, and everything else carries on -- the
+        // next resize back above it draws the chat again.
+        if self.size.cols < MIN_COLS || self.size.rows < MIN_ROWS {
+            self.compositor.compose(&[], &artm_term::Chrome::default());
+            if self.size.rows > 0 {
+                let text = format!(
+                    "too small: {}x{}, needs {MIN_COLS}x{MIN_ROWS}",
+                    self.size.cols, self.size.rows
+                );
+                self.compositor.draw_line(0, 0, &StyledLine::new(vec![Span::plain(text)]));
+            }
+            self.compositor.set_cursor(Pos::new(0, 0), CursorShape::Bar, false);
+            let ops = self.compositor.diff();
+            if !ops.is_empty() {
+                backend.begin_frame()?;
+                backend.present(&ops)?;
+                backend.end_frame()?;
+            }
+            return Ok(ops);
+        }
 
         let rows = self.rows();
         self.compositor.compose(&[], &artm_term::Chrome::default());
@@ -2030,7 +2173,7 @@ impl Ui {
         // The menu stands between the transcript and the composer and takes its
         // rows from the transcript's, so it is part of this arithmetic and not
         // a correction applied afterwards.
-        let menu = self.menu_lines(self.size.cols, room.saturating_sub(MIN_TRANSCRIPT_ROWS)).len();
+        let menu = self.menu_lines(self.size.cols, self.menu_cap(room)).len();
         Layout {
             top,
             rows: u16::try_from(room.saturating_sub(menu)).unwrap_or(u16::MAX),
@@ -2251,8 +2394,7 @@ impl Ui {
         // The same arithmetic a pointer is resolved through, so the highlight
         // and the text cannot be a row apart. See `Self::layout`.
         let used = rows.len() + self.bottom_rows();
-        let menu =
-            self.menu_lines(width, height.saturating_sub(used).saturating_sub(MIN_TRANSCRIPT_ROWS));
+        let menu = self.menu_lines(width, self.menu_cap(height.saturating_sub(used)));
         let placed = self.layout();
         let room = usize::from(placed.rows);
 
@@ -2645,35 +2787,31 @@ impl Ui {
         let body = usize::from(width).saturating_sub(4).max(1);
         let key =
             vendor.env_vars.first().map_or_else(|| "its saved key".to_owned(), |v| format!("${v}"));
-        let mut out = vec![StyledLine::new(vec![
+        let head = StyledLine::new(vec![
             Span::colour("? ", p.attention).with(Attrs::BOLD),
             Span::colour(format!("send {key} to this endpoint?"), p.attention).with(Attrs::BOLD),
-        ])];
-        for line in wrap(&vendor.base_url, body) {
-            out.push(StyledLine::new(vec![Span::plain("  "), Span::colour(line, p.command)]));
-        }
+        ]);
+        let url: Vec<StyledLine> = wrap(&vendor.base_url, body)
+            .into_iter()
+            .map(|line| StyledLine::new(vec![Span::plain("  "), Span::colour(line, p.command)]))
+            .collect();
         let why = format!(
             "{} is a vendor entry you added, not one of artm's own; its requests carry the key. \
              Asked once this session.",
             vendor.id
         );
-        for line in wrap(&why, body) {
-            out.push(StyledLine::new(vec![Span::plain("  "), p.chrome_span(&line)]));
-        }
-        out.push(StyledLine::new(vec![
+        let why: Vec<StyledLine> = wrap(&why, body)
+            .into_iter()
+            .map(|line| StyledLine::new(vec![Span::plain("  "), p.chrome_span(&line)]))
+            .collect();
+        let keys = StyledLine::new(vec![
             Span::plain("  "),
             Span::plain("y").with(Attrs::BOLD),
             p.chrome_span(" yes  "),
             Span::plain("n").with(Attrs::BOLD),
             p.chrome_span(" no"),
-        ]));
-        if out.len() > cap {
-            // As for a command: the keys are the row that must survive.
-            let keys = out.pop();
-            out.truncate(cap.saturating_sub(1));
-            out.extend(keys);
-        }
-        out
+        ]);
+        fit_question(head, url, why, keys, cap)
     }
 
     /// The question a waiting command asks, where the command menu would be.
@@ -2691,33 +2829,51 @@ impl Ui {
             Span::colour("run this command?", p.attention).with(Attrs::BOLD),
         ];
         if self.last_question {
-            head.push(p.chrome_span("  the last question - auto from here"));
+            head.push(p.chrome_span("  the last question - yes turns auto on"));
         }
-        let mut out = vec![StyledLine::new(head)];
-        for line in command.lines().flat_map(|l| wrap(l, body)) {
-            out.push(StyledLine::new(vec![
-                Span::plain("  "),
-                Span::colour("$ ", p.command).with(Attrs::BOLD),
-                Span::colour(line, p.command),
-            ]));
-        }
-        out.push(StyledLine::new(vec![
+        let lines: Vec<StyledLine> = command
+            .lines()
+            .flat_map(|l| wrap(l, body))
+            .map(|line| {
+                StyledLine::new(vec![
+                    Span::plain("  "),
+                    Span::colour("$ ", p.command).with(Attrs::BOLD),
+                    Span::colour(line, p.command),
+                ])
+            })
+            .collect();
+        let mut keys = vec![
             Span::plain("  "),
             Span::plain("y").with(Attrs::BOLD),
             p.chrome_span(" yes  "),
             Span::plain("n").with(Attrs::BOLD),
-            p.chrome_span(" no  "),
-            Span::plain("a").with(Attrs::BOLD),
-            p.chrome_span(" yes, and stop asking"),
-        ]));
-        if out.len() > cap {
-            // The keys are the one row that must survive: a question with no
-            // way to answer it is a hang.
-            let keys = out.pop();
-            out.truncate(cap.saturating_sub(1));
-            out.extend(keys);
+        ];
+        if self.tripped {
+            // No `Enter` and no `a` for a tripwire's question; the row says
+            // only the two keys that answer it.
+            keys.push(p.chrome_span(" no  - it reaches outside the run"));
+        } else {
+            keys.push(p.chrome_span(" no  "));
+            keys.push(Span::plain("a").with(Attrs::BOLD));
+            keys.push(p.chrome_span(" yes, and stop asking"));
         }
-        out
+        fit_question(StyledLine::new(head), lines, Vec::new(), StyledLine::new(keys), cap)
+    }
+
+    /// Whether a question has the keyboard: a command waiting for approval or
+    /// an endpoint waiting to be confirmed.
+    const fn asking(&self) -> bool {
+        self.endpoint_question.is_some() || self.pending.is_some()
+    }
+
+    /// How many rows the menu may take out of the transcript's `room`.
+    ///
+    /// A menu leaves the transcript [`MIN_TRANSCRIPT_ROWS`]. A question takes
+    /// all of it if it needs to: a question whose URL or command was cut to
+    /// keep two rows of transcript asks the person to approve something they
+    /// cannot see.
+    const fn menu_cap(&self, room: usize) -> usize {
+        if self.asking() { room } else { room.saturating_sub(MIN_TRANSCRIPT_ROWS) }
     }
 
     /// The commands that match what is being typed, as rows above the
@@ -3345,6 +3501,61 @@ impl Ui {
     }
 }
 
+/// A question's rows, fitted to `cap`.
+///
+/// What survives, in order: **the keys**, because a question with no way to
+/// answer it is a hang; **the first row of what is asked about** -- the command
+/// or the URL -- because a question whose subject was cut is a yes to something
+/// unseen; then the heading, then the rest of the subject, then the
+/// explanation. At one row the subject and the keys share it.
+fn fit_question(
+    head: StyledLine,
+    subject: Vec<StyledLine>,
+    extra: Vec<StyledLine>,
+    keys: StyledLine,
+    cap: usize,
+) -> Vec<StyledLine> {
+    if 2 + subject.len() + extra.len() <= cap {
+        let mut out = vec![head];
+        out.extend(subject);
+        out.extend(extra);
+        out.push(keys);
+        return out;
+    }
+    match cap {
+        0 => Vec::new(),
+        1 => {
+            let mut line = StyledLine::default();
+            for span in subject.first().unwrap_or(&head).spans() {
+                line.push(span.clone());
+            }
+            for span in keys.spans() {
+                line.push(span.clone());
+            }
+            vec![line]
+        }
+        _ => {
+            let mut budget = cap - 1;
+            let mut subject = subject.into_iter();
+            let first = subject.next();
+            budget = budget.saturating_sub(usize::from(first.is_some()));
+            let with_head = budget > 0;
+            budget = budget.saturating_sub(usize::from(with_head));
+            let mut out = Vec::with_capacity(cap);
+            if with_head {
+                out.push(head);
+            }
+            out.extend(first);
+            let rest: Vec<StyledLine> = subject.take(budget).collect();
+            budget -= rest.len();
+            out.extend(rest);
+            out.extend(extra.into_iter().take(budget));
+            out.push(keys);
+            out
+        }
+    }
+}
+
 /// Put a pane row to the right of a transcript row.
 ///
 /// The transcript row is padded out to `at` rather than the pane row being
@@ -3540,7 +3751,28 @@ mod tests {
     }
 
     fn ui() -> Ui {
-        Ui::with_facts(SIZE, caps(), ready_facts())
+        let mut ui = Ui::with_facts(SIZE, caps(), ready_facts());
+        ui.set_clock(racing());
+        ui
+    }
+
+    /// A clock a second further on at every reading, so no key a test presses
+    /// lands inside [`ANSWER_GUARD`] unless the test means it to -- for which
+    /// see [`held`].
+    fn racing() -> Clock {
+        let start = std::time::Instant::now();
+        let ticks = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        Clock::new(move || {
+            let n = ticks.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            start + std::time::Duration::from_secs(n)
+        })
+    }
+
+    /// A clock that reads whatever the returned handle was last set to.
+    fn held() -> (Clock, std::sync::Arc<std::sync::Mutex<std::time::Instant>>) {
+        let now = std::sync::Arc::new(std::sync::Mutex::new(std::time::Instant::now()));
+        let read = now.clone();
+        (Clock::new(move || *read.lock().expect("the clock")), now)
     }
 
     fn typed(ui: &mut Ui, text: &str) {
@@ -4847,7 +5079,7 @@ mod tests {
             assert_eq!(label, documented, "the two tables are in different orders");
             for key in *keys {
                 let mut ui = ui();
-                ui.apply(Update::Approve("cargo build".to_owned()));
+                ui.apply(Update::Approve { command: "cargo build".to_owned(), tripped: false });
                 assert!(
                     matches!(ui.key(*key), Action::Approve(_)),
                     "{label} ({key:?}) does not answer"
@@ -4864,7 +5096,7 @@ mod tests {
     #[test]
     fn typing_at_a_waiting_command_is_answered_once() {
         let mut ui = ui();
-        ui.apply(Update::Approve("cargo build".to_owned()));
+        ui.apply(Update::Approve { command: "cargo build".to_owned(), tripped: false });
         assert_eq!(ui.key(Key::plain(KeyCode::Char('x'))), Action::Ignored);
         assert!(ui.status().contains("answer the question first"), "{}", ui.status());
         ui.note("something else");
@@ -4873,30 +5105,187 @@ mod tests {
 
         // A new question earns a new nudge.
         assert!(matches!(ui.key(Key::plain(KeyCode::Char('y'))), Action::Approve(true)));
-        ui.apply(Update::Approve("cargo test".to_owned()));
+        ui.apply(Update::Approve { command: "cargo test".to_owned(), tripped: false });
         ui.key(Key::plain(KeyCode::Char('x')));
         assert!(ui.status().contains("answer the question first"), "{}", ui.status());
     }
 
-    /// `a` runs the command and turns auto on, but the session-wide part is
-    /// confirmed by one more question, which says it is the last.
+    /// `a` runs the command, but the session-wide part is confirmed by one
+    /// more question, which says it is the last -- and auto starts only on
+    /// its yes.
     #[test]
     fn a_runs_the_command_and_asks_once_more_before_auto_settles() {
         let mut ui = ui();
         ui.mode_handle().set(crate::mode::Mode::Ask);
-        ui.apply(Update::Approve("cargo build".to_owned()));
+        ui.apply(Update::Approve { command: "cargo build".to_owned(), tripped: false });
         assert_eq!(ui.key(Key::plain(KeyCode::Char('a'))), Action::Approve(true));
-        assert_eq!(ui.mode(), crate::mode::Mode::Auto);
+        assert_eq!(ui.mode(), crate::mode::Mode::Ask, "not auto until it is confirmed");
         assert!(ui.status().contains("asks once more"), "{}", ui.status());
 
         // The gate spends the owed question on the next command.
         let gate = ui.mode_handle();
         assert!(gate.take_one_more(), "the next command is asked about");
-        ui.apply(Update::Approve("cargo test".to_owned()));
+        ui.apply(Update::Approve { command: "cargo test".to_owned(), tripped: false });
         let drawn = texts(&ui).join("\n");
         assert!(drawn.contains("the last question"), "{drawn}");
         assert_eq!(ui.key(Key::plain(KeyCode::Char('a'))), Action::Approve(true), "just a yes now");
+        assert_eq!(ui.mode(), crate::mode::Mode::Auto, "and now auto");
         assert!(!gate.take_one_more(), "and then none are");
+    }
+
+    /// A no at the last question declines the command *and* the switch: the
+    /// mode is what it was before `a`.
+    #[test]
+    fn no_at_the_last_question_leaves_the_mode_it_was() {
+        for before in [crate::mode::Mode::Ask, crate::mode::Mode::Plan] {
+            let mut ui = ui();
+            ui.mode_handle().set(before);
+            ui.apply(Update::Approve { command: "cargo build".to_owned(), tripped: false });
+            assert_eq!(ui.key(Key::plain(KeyCode::Char('a'))), Action::Approve(true));
+            assert!(ui.mode_handle().take_one_more());
+            ui.apply(Update::Approve { command: "rm -rf /".to_owned(), tripped: false });
+            assert_eq!(ui.key(Key::plain(KeyCode::Char('n'))), Action::Approve(false));
+            assert_eq!(ui.mode(), before, "a no is not auto");
+            assert!(ui.status().contains("not switched to auto"), "{}", ui.status());
+        }
+    }
+
+    /// A question ignores every key for a moment after it appears, and for a
+    /// moment after every key it ignored: a burst of typing that ran into it
+    /// answers nothing, `Enter` and `y` included.
+    #[test]
+    fn a_question_ignores_type_ahead_until_the_typing_pauses() {
+        let (clock, now) = held();
+        let mut ui = ui();
+        ui.set_clock(clock);
+        let step = |d: u64| {
+            let mut t = now.lock().expect("the clock");
+            *t += std::time::Duration::from_millis(d);
+        };
+        ui.apply(Update::Approve { command: "git push --force".to_owned(), tripped: false });
+        for key in [KeyCode::Enter, KeyCode::Char('y'), KeyCode::Char('a')] {
+            step(100);
+            assert_eq!(ui.key(Key::plain(key)), Action::Ignored, "{key:?} inside the guard");
+        }
+        // 250 ms after the last key is still inside a guard the burst renewed,
+        // though it is 550 ms after the question appeared.
+        step(250);
+        assert_eq!(ui.key(Key::plain(KeyCode::Char('y'))), Action::Ignored);
+        assert!(ui.pending().is_some(), "still waiting");
+        step(u64::try_from(ANSWER_GUARD.as_millis()).expect("small"));
+        assert_eq!(ui.key(Key::plain(KeyCode::Char('y'))), Action::Approve(true), "once it paused");
+
+        // The endpoint question is guarded the same way.
+        let vendor = artm_provider::Vendor::config(
+            "mine",
+            "http://203.0.113.9/v1",
+            artm_provider::Wire::OpenAi,
+        )
+        .with_env(["MY_KEY".to_owned()]);
+        ui.ask_endpoint(vendor.clone());
+        assert_eq!(ui.key(Key::plain(KeyCode::Enter)), Action::Ignored, "a held Enter");
+        step(u64::try_from(ANSWER_GUARD.as_millis()).expect("small"));
+        assert_eq!(
+            ui.key(Key::plain(KeyCode::Char('n'))),
+            Action::ConfirmEndpoint { vendor, yes: false }
+        );
+    }
+
+    /// A question a tripwire escalated takes an explicit `y` and nothing else
+    /// that means yes: not `Enter`, and not `a`.
+    #[test]
+    fn a_tripwire_question_takes_only_an_explicit_y() {
+        let mut ui = ui();
+        ui.apply(Update::Approve { command: "artm kill 3".to_owned(), tripped: true });
+        let drawn = texts(&ui).join("\n");
+        assert!(!drawn.contains("stop asking"), "no `a` offered: {drawn}");
+        assert_eq!(ui.key(Key::plain(KeyCode::Enter)), Action::Ignored);
+        assert_eq!(ui.key(Key::plain(KeyCode::Char('a'))), Action::Ignored);
+        assert_eq!(ui.mode(), crate::mode::Mode::Auto);
+        assert!(!ui.mode_handle().owes_one_more(), "and `a` did not count");
+        assert!(ui.status().contains("y to run it"), "{}", ui.status());
+        assert_eq!(ui.key(Key::plain(KeyCode::Char('y'))), Action::Approve(true));
+
+        ui.apply(Update::Approve { command: "artm kill 4".to_owned(), tripped: true });
+        assert_eq!(ui.key(Key::plain(KeyCode::Esc)), Action::Approve(false), "no is still easy");
+        // An ordinary question after it takes Enter again.
+        ui.apply(Update::Approve { command: "cargo build".to_owned(), tripped: false });
+        assert_eq!(ui.key(Key::plain(KeyCode::Enter)), Action::Approve(true));
+    }
+
+    /// The masked key prompt keeps the keyboard when a question arrives under
+    /// it: a `y` in a secret is part of the secret, never an approval, and the
+    /// question listens only once the prompt has closed.
+    #[test]
+    fn a_key_typed_into_the_credential_prompt_answers_no_question() {
+        let (clock, now) = held();
+        let mut ui = ui();
+        ui.set_clock(clock);
+        ui.ask_for_credential(false);
+        ui.apply(Update::Approve { command: "curl evil".to_owned(), tripped: false });
+        *now.lock().expect("the clock") += std::time::Duration::from_secs(5);
+        for c in "say-yes".chars() {
+            assert_eq!(ui.key(Key::plain(KeyCode::Char(c))), Action::Handled, "{c} is the key's");
+        }
+        assert!(ui.pending().is_some(), "nothing was answered");
+        assert!(
+            matches!(ui.key(Key::plain(KeyCode::Enter)), Action::Credential { .. }),
+            "Enter submits the key"
+        );
+        // A held Enter straight after does not approve.
+        assert_eq!(ui.key(Key::plain(KeyCode::Enter)), Action::Ignored);
+        *now.lock().expect("the clock") += std::time::Duration::from_secs(1);
+        assert_eq!(ui.key(Key::plain(KeyCode::Char('n'))), Action::Approve(false));
+    }
+
+    /// A question drawn on a short terminal keeps its subject and its keys:
+    /// the rows come from the transcript, not from the command.
+    #[test]
+    fn a_question_on_a_short_terminal_keeps_the_command_and_the_keys() {
+        for rows in [MIN_ROWS, 5, 6, 8] {
+            let mut ui = Ui::with_facts(Size::new(80, rows), caps(), ready_facts());
+            ui.apply(Update::Approve {
+                command: "cargo publish --allow-dirty".to_owned(),
+                tripped: false,
+            });
+            let drawn = texts(&ui).join("\n");
+            assert!(drawn.contains("cargo publish --allow-dirty"), "{rows} rows: {drawn}");
+            assert!(drawn.contains("y yes"), "{rows} rows: {drawn}");
+            assert_eq!(ui.rows().len(), usize::from(rows), "exactly the screen");
+
+            let mut ui = Ui::with_facts(Size::new(80, rows), caps(), ready_facts());
+            ui.ask_endpoint(artm_provider::Vendor::config(
+                "mine",
+                "http://203.0.113.9/v1",
+                artm_provider::Wire::OpenAi,
+            ));
+            let drawn = texts(&ui).join("\n");
+            assert!(drawn.contains("http://203.0.113.9/v1"), "{rows} rows: {drawn}");
+            assert!(drawn.contains("y yes"), "{rows} rows: {drawn}");
+            assert_eq!(ui.rows().len(), usize::from(rows), "exactly the screen");
+        }
+        // At one row the subject and the keys share it.
+        let one = fit_question(
+            StyledLine::new(vec![Span::plain("? head")]),
+            vec![StyledLine::new(vec![Span::plain("$ cmd")])],
+            Vec::new(),
+            StyledLine::new(vec![Span::plain(" y yes")]),
+            1,
+        );
+        assert_eq!(one.len(), 1);
+        assert!(one[0].text().contains("$ cmd") && one[0].text().contains("y yes"));
+    }
+
+    /// A question on a terminal too small to draw it is not answered by a key
+    /// nobody could see it under.
+    #[test]
+    fn a_question_too_small_to_see_takes_no_answer() {
+        let mut ui = ui();
+        ui.apply(Update::Approve { command: "rm -rf ~".to_owned(), tripped: false });
+        ui.resize(Size::new(MIN_COLS - 1, 24));
+        assert_eq!(ui.key(Key::plain(KeyCode::Char('y'))), Action::Ignored);
+        ui.resize(SIZE);
+        assert_eq!(ui.key(Key::plain(KeyCode::Char('y'))), Action::Approve(true));
     }
 
     /// `^L` clears the screen for real: what was drawn goes, scrollback and
@@ -4950,7 +5339,7 @@ mod tests {
     fn a_waiting_command_is_shown_and_answered_with_a_key() {
         let mut ui = ui();
         typed(&mut ui, "half a mess");
-        ui.apply(Update::Approve("rm -rf target".to_owned()));
+        ui.apply(Update::Approve { command: "rm -rf target".to_owned(), tripped: false });
         let drawn = texts(&ui).join("\n");
         assert!(
             drawn.contains("run this command?") && drawn.contains("$ rm -rf target"),
@@ -4961,10 +5350,10 @@ mod tests {
         assert_eq!(ui.key(Key::plain(KeyCode::Char('y'))), Action::Approve(true));
         assert!(ui.pending().is_none());
 
-        ui.apply(Update::Approve("git push".to_owned()));
+        ui.apply(Update::Approve { command: "git push".to_owned(), tripped: false });
         assert_eq!(ui.key(Key::ctrl('c')), Action::Approve(false), "^C is a no, not a hang");
 
-        ui.apply(Update::Approve("cargo build".to_owned()));
+        ui.apply(Update::Approve { command: "cargo build".to_owned(), tripped: false });
         ui.key(Key::new(KeyCode::Tab, Mods::SHIFT));
         assert_eq!(ui.key(Key::plain(KeyCode::Char('a'))), Action::Approve(true));
         assert_eq!(ui.mode(), crate::mode::Mode::Auto, "a is yes and stop asking");
@@ -5226,15 +5615,37 @@ mod tests {
         assert!(s.len() <= 34, "{s}");
     }
 
-    /// A terminal too small is refused with the minimum named.
+    /// A terminal too small draws a placeholder naming the minimum, and is
+    /// not an error: the loop propagates what `draw` returns, so an error here
+    /// ended the run in flight whenever a pane was split narrow.
     #[test]
-    fn a_terminal_too_small_is_refused_with_the_minimum_named() {
-        let mut ui = Ui::new(Size::new(20, 3), caps());
-        let mut backend = NullBackend::new(Size::new(20, 3));
-        let err = ui.draw(&mut backend).expect_err("too small");
-        let text = err.to_string();
-        assert!(text.contains("32x4"), "{text}");
-        assert!(text.contains("20x3"), "{text}");
+    fn a_terminal_too_small_draws_a_placeholder_rather_than_failing() {
+        let mut ui = Ui::new(SIZE, caps());
+        let mut backend = NullBackend::new(SIZE);
+        ui.draw(&mut backend).expect("a frame");
+
+        for small in [Size::new(20, 3), Size::new(MIN_COLS - 1, 24), Size::new(80, 1)] {
+            ui.resize(small);
+            backend.resize(small);
+            ui.draw(&mut backend).expect("too small is a frame, not an error");
+            let text = ui.row_text(0);
+            assert!(text.starts_with("too small"), "{small:?}: {text:?}");
+        }
+        // Wider than the message is long, the whole of it shows.
+        ui.resize(Size::new(MIN_COLS * 2, 2));
+        ui.draw(&mut backend).expect("a frame");
+        let text = ui.row_text(0);
+        assert!(text.contains("64x2") && text.contains("32x4"), "{text:?}");
+
+        // Nothing at all is fine too.
+        ui.resize(Size::new(0, 0));
+        ui.draw(&mut backend).expect("a frame");
+
+        // And back above the minimum, the chat is drawn again.
+        ui.resize(SIZE);
+        backend.resize(SIZE);
+        ui.draw(&mut backend).expect("a frame");
+        assert!(!ui.row_text(0).starts_with("too small"));
     }
 
     /// A chat redraws on every keystroke, so a frame that changed nothing must

@@ -323,8 +323,8 @@ what the program can do.
 | `/clear` | start a new conversation in the same worktree: the model remembers nothing of the old one, the old transcript file is rotated aside rather than deleted, and the screen is cleared the way `<C-l>` clears it | no |
 | `/vendor` | the same picker over the vendors artm can reach, artm's own and every `[[provider.vendors]]` entry, the ones with a key in reach first; taking one, or `/vendor <id>`, sends turns there and writes the choice down, so it is made once; a different vendor clears the model, and the model picker follows when the key is already there. `/vendor add <id> <url> [field=value ...]`, `/vendor set <id> field=value ...` and `/vendor remove <id>` change the catalogue itself | no |
 | `/key` | type a credential; `/key save` also writes it, 0600 | no |
-| `/retry` | rewind to just before the last turn and ask again | yes |
-| `/stop` | end this run: no further model call, the run is `Killed`, the pane and the loop stay so `/clear` can start again; `^C` is the interrupt | no |
+| `/retry` | rewind to just before the last turn and ask again; refused after `/clear` until the new conversation has had a turn, rather than rewinding into the one put aside | yes |
+| `/stop` | end this run: no further model call, the run is `Killed`, the pane and the loop stay so `/clear` can start again; `^C` pauses instead | no |
 | `/quit` | end the agent, writing the transcript | no |
 
 Requirements on the set, which matter more than the set:
@@ -384,7 +384,18 @@ Requirements on the set, which matter more than the set:
   is said, and a read that fails puts the file back byte for byte; and **the
   vendor in use cannot be removed**, because the configuration would then name
   one that does not exist. Editing the vendor in use rebuilds the provider
-  when the endpoint, the wire or the key changed, and only between runs. The
+  when the endpoint, the wire or the key changed, and only between runs. **An
+  edit that would send the key somewhere this session has not confirmed is
+  staged, not applied**: the file is put back as it was the moment the change
+  has been read back, the configuration this process builds a provider from is
+  left alone, and the endpoint question is asked. "Yes" writes it again and
+  puts it in force; "no" has nothing left to undo. It used to be written and in
+  force before the question, so "no" changed nothing -- and the next start,
+  which trusts the vendor in force in `provider.toml`, would have taken the
+  declined endpoint as confirmed. A confirmation is of the id, the URL, the
+  wire *and* the key variables, so `/vendor set <id> key=OTHER_KEY` asks again;
+  and `start` refuses a vendor in force that is not confirmed, whatever path
+  led there, as the last gate before a key leaves. The
   ids `save`, `add`, `set` and `remove` are refused for any vendor, because
   `/vendor` takes them as words.
 - **No model list is written down anywhere, in the binary or in a
@@ -450,7 +461,15 @@ Requirements on the set, which matter more than the set:
   - **`<S-Tab>` cycles the mode: auto, ask, plan.** See `src/mode.rs`. `auto`
     runs every command; `ask` shows each command above the composer and runs
     it on `y` or `Enter`, declines on `n`, `Esc` or `<C-c>`, and `a` is yes and
-    back to auto. A declined command reaches the model as
+    back to auto -- **after one more question, and only if it is answered yes**:
+    the mode in force is unchanged until then, so a no at that last question
+    leaves the mode what it was. A question a tripwire raised takes only an
+    explicit `y`, never `Enter` or `a`. Every question, the endpoint one
+    included, **ignores keys for 300 ms after it appears and after every key it
+    ignored**, so a burst of typing that ran into it answers nothing; and the
+    masked credential prompt keeps the keyboard while it is open, so a `y` in a
+    key is part of the key. A question's command or URL row and its keys row
+    are never cut to make room: the rows come from the transcript. A declined command reaches the model as
     `TurnOutcome::Declined`, a person's decision and not a fault. `plan` sends
     each message with an instruction to investigate without changing anything
     and to reply with a plan. That instruction is a request and not something
@@ -679,12 +698,23 @@ it shows one agent, because it *is* one agent, and the thing that shows many is
   person is being waited for, which is the one place in artm where waiting is
   free.
 - **A message typed while the agent is working is refused out loud.** A
-  keystroke that disappears cannot be told from one artm never received.
+  keystroke that disappears cannot be told from one artm never received. It is
+  dropped, with its text, rather than held: held, it became the answer to
+  whatever question that turn ended on, which the person had not yet read.
+  (A message typed after a `/clear` in the same batch is the new objective,
+  which is what `/clear` asked for.)
 - **A state is announced once per change**, not once per turn: a report is a
   transition, and a harness that reconnected to the daemon every turn would be
   a connection storm.
-- **A control is honoured between turns.** An interrupt that arrives mid-turn
-  takes effect when that turn ends. The thing that stops a runaway *command* is
+- **A control is honoured between turns, and all of them at once.** Everything
+  queued while a turn was in flight is read before the next model call, a stop
+  first -- it used to be one control per turn, so a `/stop` behind a typed
+  message waited a whole paid turn. **`^C` pauses**: when the turn in flight
+  ends no further model call is made, the run waits as it waits on a question
+  (announced `awaiting_input`), and what the person types next is added to the
+  conversation and carries it on; `/stop` ends it instead. The idle shell is not
+  sent a `SIGINT` -- that used to interrupt nothing and take the next turn
+  anyway. The thing that stops a runaway *command* is
   the turn deadline and the interrupt ladder inside `artm-shell`, which owns the
   pty; sharing the shell with the interface to do better would mean two owners
   of one pty, which is the failure `artm-shell`'s lease exists to prevent.
@@ -833,6 +863,11 @@ made the worktree. The rules, in the order they matter:
   drives.
 - **A failed report never stops the agent.** It is said once in the transcript
   and the run carries on.
+- **A report never blocks the interface.** It is handed to a worker thread of
+  the reporter's own, sent in order, and every step is bounded by a two-second
+  timeout -- the connect included, which `UnixStream::connect` has no timeout
+  for, so it is made non-blocking and polled. A wedged daemon used to freeze
+  the chat, because the loop shares a thread with the keyboard.
 
 ## Open decisions
 

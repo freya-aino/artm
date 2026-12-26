@@ -15,7 +15,7 @@
 //! [`crate::paint`] turns the lines into cells; [`crate::attach`] decides when
 //! one is open.
 //!
-//! Three decisions:
+//! Four decisions:
 //!
 //! - **The panel is the keymap's own answer, not a written-down list.** Every
 //!   row comes from [`Keymap::iter`], so a binding added in a user's
@@ -29,13 +29,15 @@
 //!   of prose per action would read better and would be stale the first time
 //!   somebody adds an action without remembering it exists, and a row that
 //!   says nothing is worse than a row that says the action's name.
+//! - **It is grouped by what a key is for**, from [`Group::of`] — derived
+//!   from the action like the description, for the same reason.
 //! - **It clips rather than scrolls.** A panel with its own cursor would be a
 //!   mode, and a mode needs keys, and those keys would be the ones the panel
 //!   exists to explain. What does not fit is counted and the count is on the
 //!   footer, which is honest and costs one line.
 
 use artm_config::keymap::Binding;
-use artm_config::{Chord, Focus, Key, Keymap, Mode};
+use artm_config::{Chord, Focus, Group, Key, Keymap, Mode};
 use artm_core::{Pos, Rect};
 
 use crate::paint::width_of;
@@ -47,6 +49,16 @@ pub struct Entry {
     /// panel is a mode's bindings and the tail when it is a prefix's menu.
     pub keys: String,
     pub what: String,
+    /// The column it is listed under. See [`Group::of`].
+    pub group: Group,
+}
+
+impl Entry {
+    /// The row for `binding`, reached by typing `keys`.
+    #[must_use]
+    pub fn of(keys: String, binding: &Binding) -> Self {
+        Self { keys, what: describe(binding), group: Group::of(&binding.action) }
+    }
 }
 
 /// The widest `keys` column the panel will give up to the key names.
@@ -64,8 +76,16 @@ const MAX_KEY_COL: usize = 12;
 /// smallest one it will explain itself on.
 const MIN_PANEL: (u16, u16) = (24, 7);
 
-/// Two spaces between a row's keys and its description, and between columns.
+/// Two spaces between a row's keys and its description.
 const GAP: usize = 2;
+
+/// Three between columns: one more than inside a row, so a description is
+/// never read as running on into the next column's keys.
+const COL_GAP: usize = 3;
+
+/// The narrowest a description is clipped to before the panel gives up a
+/// column instead. Below this "start an agent on a…" stops saying which.
+const MIN_WHAT: usize = 16;
 
 /// What the entries under `prefix` in `mode` are.
 ///
@@ -85,12 +105,11 @@ pub fn menu(keymap: &Keymap, mode: Mode, prefix: &[Key], focus: Focus) -> Vec<En
             *m == mode && chord.0.len() > prefix.len() && chord.0.starts_with(prefix)
         })
         .filter(|(m, chord, b)| !is_alias(keymap, *m, chord, b, focus))
-        .map(|(_, chord, binding)| Entry {
-            keys: Chord(chord.0[prefix.len()..].to_vec()).to_string(),
-            what: describe(binding),
+        .map(|(_, chord, binding)| {
+            Entry::of(Chord(chord.0[prefix.len()..].to_vec()).to_string(), binding)
         })
         .collect();
-    rows.sort_by(|a, b| order(&a.keys, &b.keys));
+    rows.sort_by(|a, b| a.group.cmp(&b.group).then_with(|| order(&a.keys, &b.keys)));
     rows
 }
 
@@ -104,9 +123,9 @@ pub fn all_of(keymap: &Keymap, mode: Mode, focus: Focus) -> Vec<Entry> {
         .iter_live(focus)
         .filter(|(m, _, _)| *m == mode)
         .filter(|(m, chord, b)| !is_alias(keymap, *m, chord, b, focus))
-        .map(|(_, chord, binding)| Entry { keys: chord.to_string(), what: describe(binding) })
+        .map(|(_, chord, binding)| Entry::of(chord.to_string(), binding))
         .collect();
-    rows.sort_by(|a, b| order(&a.keys, &b.keys));
+    rows.sort_by(|a, b| a.group.cmp(&b.group).then_with(|| order(&a.keys, &b.keys)));
     rows
 }
 
@@ -183,6 +202,59 @@ pub struct Panel {
     /// painter knows how to invert cells, and a second opinion about which row
     /// that is would be a second thing to keep in step.
     pub highlight: Option<Rect>,
+    /// Regions to draw in artm's accent, in the panel's own coordinates: the
+    /// keys, so the eye can run down a column of them, and the groups'
+    /// headings, which are also bold. Empty for every box but which-key.
+    pub accents: Vec<(Rect, Accent)>,
+}
+
+/// How an accented region of a [`Panel`] is drawn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Accent {
+    /// A binding's keys: the accent colour.
+    Key,
+    /// A group's heading: the accent colour, bold.
+    Heading,
+}
+
+/// One line of a column of the which-key panel.
+#[derive(Debug, Clone, Copy)]
+enum Cell<'a> {
+    Heading(Group),
+    Row(&'a Entry),
+    Blank,
+}
+
+/// Lay the groups out into columns at most `height` lines tall, in order.
+///
+/// A group starts a new column when it would not fit under the one before it,
+/// so a group is split only when it is taller than a whole column — and then
+/// it carries on at the top of the next one without a second heading, which
+/// is the order it would have been read in anyway.
+fn pack<'a>(groups: &[(Group, Vec<&'a Entry>)], height: usize) -> Vec<Vec<Cell<'a>>> {
+    let height = height.max(2);
+    let mut cols: Vec<Vec<Cell<'a>>> = vec![Vec::new()];
+    for (group, rows) in groups {
+        let cur = cols.last().expect("never empty");
+        let gap = usize::from(!cur.is_empty());
+        // The heading and at least its first row, or a column of its own.
+        let want = gap + 1 + rows.len().min(height - 1).max(1);
+        if !cur.is_empty() && cur.len() + want > height {
+            cols.push(Vec::new());
+        }
+        let cur = cols.last_mut().expect("never empty");
+        if !cur.is_empty() {
+            cur.push(Cell::Blank);
+        }
+        cur.push(Cell::Heading(*group));
+        for row in rows {
+            if cols.last().expect("never empty").len() >= height {
+                cols.push(Vec::new());
+            }
+            cols.last_mut().expect("never empty").push(Cell::Row(row));
+        }
+    }
+    cols
 }
 
 impl Panel {
@@ -224,12 +296,21 @@ impl Panel {
         Self::place(&title, &rows, area)
     }
 
-    /// Lay `rows` out as a centred box inside `area`.
+    /// Lay `rows` out as a centred box inside `area`, grouped.
     ///
-    /// Column-major, the way which-key panels are read: down the first column,
-    /// then the second. The number of columns is the fewest that shows every
-    /// row, capped by what the width allows, so a short menu is one tall
-    /// column rather than a wide band of mostly nothing.
+    /// **By what a key is for, not by its key code.** Sorted by key, `h` "move
+    /// left" sat between `G` "agent on a branch" and `H` "swap left", and the
+    /// `<C-w>` family was split across the list: the panel answered "what does
+    /// `H` do", which nobody opens it to ask, rather than "how do I swap a
+    /// pane". Each [`Group`] is a block with a heading, in the order the enum
+    /// declares, and the rows inside one are by key.
+    ///
+    /// **As many columns as the width holds without clipping a description**,
+    /// up to one a group, so a wide terminal reads like a page of headed lists
+    /// and a short one stacks groups in a column. A terminal too narrow for
+    /// that clips the descriptions, not the keys — the keys are what has to be
+    /// typed exactly — and one too small for even that counts what it hid on
+    /// the footer.
     #[must_use]
     pub fn place(title: &str, rows: &[Entry], area: Rect) -> Option<Self> {
         if area.w < MIN_PANEL.0 || area.h < MIN_PANEL.1 {
@@ -246,18 +327,99 @@ impl Panel {
         let body_h = max_h.saturating_sub(5).max(1);
         let inner_max = max_w.saturating_sub(2);
 
+        let mut groups: Vec<(Group, Vec<&Entry>)> = Vec::new();
+        for entry in rows {
+            match groups.last_mut() {
+                Some((g, members)) if *g == entry.group => members.push(entry),
+                _ => groups.push((entry.group, vec![entry])),
+            }
+        }
+        // Callers sort by group; one that did not still gets each group once.
+        groups.sort_by_key(|(g, _)| *g);
+        let mut merged: Vec<(Group, Vec<&Entry>)> = Vec::new();
+        for (g, members) in groups {
+            match merged.last_mut() {
+                Some((last, all)) if *last == g => all.extend(members),
+                _ => merged.push((g, members)),
+            }
+        }
+        let groups = merged;
+
         // Columns, not `char`s, throughout this function: the box is sized
         // from these numbers and its cells are written by `paint::fit`, so the
         // two measuring differently is how a box comes out a column wrong.
-        let key_w = rows.iter().map(|e| width_of(&e.keys)).max().unwrap_or(1).min(MAX_KEY_COL);
-        let what_w = rows.iter().map(|e| width_of(&e.what)).max().unwrap_or(1);
-        let col_w = key_w + GAP + what_w;
+        // Each column's keys are as wide as *its* widest, so one `<C-d> <C-d>`
+        // does not push every single-letter column's descriptions ten
+        // columns right.
+        let key_w = |col: &[Cell<'_>]| {
+            col.iter()
+                .filter_map(|c| match c {
+                    Cell::Row(e) => Some(width_of(&e.keys)),
+                    _ => None,
+                })
+                .max()
+                .unwrap_or(1)
+                .min(MAX_KEY_COL)
+        };
+        // What one column needs, with its descriptions clipped to `cap`.
+        let col_width = |col: &[Cell<'_>], cap: usize| {
+            let kw = key_w(col);
+            col.iter()
+                .map(|c| match c {
+                    Cell::Heading(g) => width_of(g.name()),
+                    Cell::Row(e) => kw.max(width_of(&e.keys)) + GAP + width_of(&e.what).min(cap),
+                    Cell::Blank => 0,
+                })
+                .max()
+                .unwrap_or(0)
+        };
+        let total = |cols: &[Vec<Cell<'_>>], cap: usize| {
+            cols.iter().map(|c| col_width(c, cap)).sum::<usize>()
+                + COL_GAP * cols.len().saturating_sub(1)
+        };
+        // The shortest packing into at most `n` columns, if one fits the height.
+        let shortest =
+            |n: usize| (2..=body_h.max(2)).map(|h| pack(&groups, h)).find(|cols| cols.len() <= n);
+        // The widest a description may be and still let `cols` share the
+        // width: zero when not even `MIN_WHAT` would.
+        let cap_for = |cols: &[Vec<Cell<'_>>]| {
+            (MIN_WHAT..=inner_max).rev().find(|cap| total(cols, *cap) <= inner_max).unwrap_or(0)
+        };
 
-        let wanted = rows.len().div_ceil(body_h).max(1);
-        let fits = (inner_max + GAP) / (col_w + GAP);
-        let cols = wanted.min(fits.max(1)).max(1);
-        let body_rows = rows.len().div_ceil(cols).min(body_h).max(1);
-        let shown = (cols * body_rows).min(rows.len());
+        let most = groups.len().max(1);
+        let mut chosen: Option<(Vec<Vec<Cell<'_>>>, usize)> = None;
+        // Unclipped, as many columns as fit, one a group at most.
+        for n in (1..=most).rev() {
+            if let Some(cols) = shortest(n)
+                && total(&cols, usize::MAX) <= inner_max
+            {
+                chosen = Some((cols, usize::MAX));
+                break;
+            }
+        }
+        // Clipped: the fewest columns the height allows, if the width can
+        // still give each a description worth reading.
+        if chosen.is_none() {
+            chosen = (1..=rows.len().max(1))
+                .filter_map(shortest)
+                .map(|cols| {
+                    let cap = cap_for(&cols);
+                    (cols, cap)
+                })
+                .find(|(_, cap)| *cap > 0);
+            if chosen.is_none() {
+                // Not everything fits: as many whole columns as the width
+                // holds, and a count of the rest.
+                let mut cols = pack(&groups, body_h);
+                while cols.len() > 1 && cap_for(&cols) == 0 {
+                    cols.pop();
+                }
+                let cap = cap_for(&cols).max(MIN_WHAT);
+                chosen = Some((cols, cap));
+            }
+        }
+        let (cols, cap) = chosen.expect("one of the three always chooses");
+        let shown = cols.iter().flatten().filter(|c| matches!(c, Cell::Row(_))).count();
         let hidden = rows.len() - shown;
 
         let footer = if hidden == 0 {
@@ -266,46 +428,63 @@ impl Panel {
             format!("{hidden} more · `artm keys list` prints every binding")
         };
 
-        // The widest thing the box has to hold, so the title and the footer
-        // are never clipped by a narrow menu.
-        let inner = (cols * col_w + (cols - 1) * GAP)
-            .max(width_of(title))
-            .max(width_of(&footer))
-            .min(inner_max)
-            .max(1);
+        let widths: Vec<usize> = cols.iter().map(|c| col_width(c, cap)).collect();
+        let inner =
+            total(&cols, cap).max(width_of(title)).max(width_of(&footer)).min(inner_max).max(1);
 
-        let mut body = Vec::with_capacity(body_rows + 2);
-        for r in 0..body_rows {
+        let height = cols.iter().map(Vec::len).max().unwrap_or(1).max(1);
+        let mut body = Vec::with_capacity(height + 4);
+        let mut accents = Vec::new();
+        for r in 0..height {
             let mut text = String::new();
-            for c in 0..cols {
-                // Column-major: the index walks down a column before moving to
-                // the next, which is what makes the first column alphabetical.
-                let Some(entry) = rows.get(c * body_rows + r) else { continue };
+            let mut x = 0usize;
+            for (c, col) in cols.iter().enumerate() {
                 if c > 0 {
-                    text.push_str(&" ".repeat(GAP));
+                    x += COL_GAP;
                 }
-                let pad_to = key_w.saturating_sub(width_of(&entry.keys));
-                text.push_str(&entry.keys);
-                text.push_str(&" ".repeat(pad_to + GAP));
-                text.push_str(&entry.what);
-                // Only the trailing padding of a short description is dropped;
-                // the next column re-pads from the full width.
+                let at = |x: usize, w: usize| {
+                    Rect::new(
+                        u16::try_from(x + 1).unwrap_or(u16::MAX),
+                        Self::BODY_TOP + u16::try_from(r).unwrap_or(u16::MAX),
+                        u16::try_from(w).unwrap_or(u16::MAX),
+                        1,
+                    )
+                };
+                let cell = match col.get(r) {
+                    Some(Cell::Heading(g)) => {
+                        accents.push((at(x, width_of(g.name())), Accent::Heading));
+                        g.name().to_owned()
+                    }
+                    Some(Cell::Row(e)) => {
+                        accents.push((at(x, width_of(&e.keys)), Accent::Key));
+                        let kw = key_w(col);
+                        let what_w = widths[c].saturating_sub(kw.max(width_of(&e.keys)) + GAP);
+                        let pad_to = kw.saturating_sub(width_of(&e.keys));
+                        format!("{}{}{}", e.keys, " ".repeat(pad_to + GAP), clip(&e.what, what_w))
+                    }
+                    Some(Cell::Blank) | None => String::new(),
+                };
                 let used = width_of(&text);
-                let want = (c + 1) * col_w + c * GAP;
-                if used < want {
-                    text.push_str(&" ".repeat(want - used));
+                if used < x {
+                    text.push_str(&" ".repeat(x - used));
                 }
+                text.push_str(&cell);
+                x += widths[c];
             }
-            // Every row out to the full menu width, including one whose last
-            // column had no row to draw, so that the width the box is sized to
-            // is the width the menu occupies rather than the width of whichever
-            // row happened to be longest.
-            let used = width_of(&text);
-            if used < inner {
-                text.push_str(&" ".repeat(inner - used));
-            }
-            body.push(text);
+            // Every row out to the full menu width, so the width the box is
+            // sized to is the width the menu occupies.
+            body.push(pad(&text, inner));
         }
+        // Nothing accented past the box's inner width: a clipped row must not
+        // colour the border.
+        let limit = u16::try_from(inner + 1).unwrap_or(u16::MAX);
+        accents.retain_mut(|(rect, _)| {
+            if rect.x >= limit {
+                return false;
+            }
+            rect.w = rect.w.min(limit - rect.x);
+            true
+        });
         // **The legend, because the status row's `◐0 ●2` had no key anywhere in
         // the product.** Generated from `RowStatus::ALL` rather than written
         // down, so a status added to that closed set appears here on the next
@@ -321,7 +500,9 @@ impl Panel {
             body.push(" ".repeat(inner));
             body.extend(legend);
         }
-        Self::boxed(title, &body, &footer, area)
+        let mut panel = Self::boxed(title, &body, &footer, area)?;
+        panel.accents = accents;
+        Some(panel)
     }
 
     /// Draw `body` in a centred box with `title` over it and `footer` under it.
@@ -380,7 +561,13 @@ impl Panel {
         let h = u16::try_from(lines.len()).unwrap_or(u16::MAX).min(area.h);
         let x = area.x + (area.w - w) / 2;
         let y = area.y + (area.h - h) / 2;
-        Some(Self { rect: Rect::new(x, y, w, h), lines, cursor: None, highlight: None })
+        Some(Self {
+            rect: Rect::new(x, y, w, h),
+            lines,
+            cursor: None,
+            highlight: None,
+            accents: Vec::new(),
+        })
     }
 
     /// The row of the box its first body line is drawn on.
@@ -399,6 +586,17 @@ impl Panel {
 /// box it was drawn in.
 fn pad(s: &str, width: usize) -> String {
     crate::paint::fit(s, width)
+}
+
+/// `s` in at most `width` columns, ending in `…` when anything was cut, so a
+/// clipped description says it was clipped rather than reading as finished.
+fn clip(s: &str, width: usize) -> String {
+    if width_of(s) <= width {
+        return s.to_owned();
+    }
+    let mut out = crate::paint::fit(s, width.saturating_sub(1)).trim_end().to_owned();
+    out.push('…');
+    out
 }
 
 /// The status glyphs and their words, wrapped to `width` columns.
@@ -574,7 +772,9 @@ mod tests {
             Panel::for_mode(&km, Mode::Normal, Rect::new(0, 0, 60, 8), Focus::View).unwrap();
         let footer = &short.lines[short.lines.len() - 2];
         assert!(footer.contains("more"), "{footer:?}");
-        let shown = short.lines.len() - 5;
+        // A drawn binding is a row whose keys are accented; headings are not
+        // bindings.
+        let shown = short.accents.iter().filter(|(_, a)| *a == Accent::Key).count();
         let hidden: usize = footer
             .trim_start_matches('\u{2502}')
             .split_whitespace()
@@ -637,5 +837,62 @@ mod tests {
             "a body row is frame at each end and nowhere else: {:?}",
             panel.lines[1]
         );
+    }
+
+    /// The panel is grouped by what a key is for: `h` sits with the other
+    /// keys that move, not between `G` and `H`; every group has one heading;
+    /// and the groups come in [`Group`]'s order.
+    #[test]
+    fn the_menu_is_grouped_by_intent_under_one_heading_each() {
+        let km = keymap();
+        let rows = all_of(&km, Mode::Normal, Focus::Tree);
+        let group = |k: &str| rows.iter().find(|e| e.keys == k).expect(k).group;
+        assert_eq!(group("h"), Group::Move);
+        assert_eq!(group("n"), Group::Agents);
+        assert_eq!(group("H"), Group::Panes);
+        assert_eq!(group("P"), Group::Project);
+        assert_eq!(group("?"), Group::Modes);
+        assert!(rows.windows(2).all(|w| w[0].group <= w[1].group), "sorted by group");
+        assert!(rows.iter().all(|e| e.group != Group::Other), "every default has a home");
+
+        let panel =
+            Panel::for_mode(&km, Mode::Normal, Rect::new(0, 0, 160, 44), Focus::Tree).unwrap();
+        let text = panel.lines.join("\n");
+        for g in [Group::Move, Group::Agents, Group::Panes, Group::Project, Group::Modes] {
+            let headings = panel
+                .lines
+                .iter()
+                .flat_map(|l| l.split("  "))
+                .filter(|cell| cell.trim_matches(['│', ' ']) == g.name())
+                .count();
+            assert_eq!(headings, 1, "{} is headed once:\n{text}", g.name());
+        }
+        let headings = panel.accents.iter().filter(|(_, a)| *a == Accent::Heading).count();
+        assert_eq!(headings, 5, "{text}");
+        assert_eq!(panel.accents.len() - headings, rows.len(), "every key is accented");
+    }
+
+    /// An accent sits exactly on the text it colours: a key's region covers
+    /// its keys, and nothing reaches the border.
+    #[test]
+    fn the_accents_cover_the_keys_and_stay_inside_the_box() {
+        let km = keymap();
+        for area in [Rect::new(0, 0, 160, 44), Rect::new(0, 0, 80, 23)] {
+            let panel = Panel::for_mode(&km, Mode::Normal, area, Focus::Tree).unwrap();
+            for (rect, accent) in &panel.accents {
+                assert!(rect.x >= 1 && rect.x + rect.w < panel.rect.w, "{rect:?}");
+                let line = &panel.lines[usize::from(rect.y)];
+                let text: String =
+                    line.chars().skip(usize::from(rect.x)).take(usize::from(rect.w)).collect();
+                assert!(!text.trim().is_empty() && !text.starts_with(' '), "{accent:?} {text:?}");
+            }
+        }
+    }
+
+    /// Clipping says so: a description cut to fit ends in `…`.
+    #[test]
+    fn a_clipped_description_ends_in_an_ellipsis() {
+        assert_eq!(clip("move to the pane on the left", 12), "move to the…");
+        assert_eq!(clip("start an agent", 14), "start an agent");
     }
 }

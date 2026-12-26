@@ -669,6 +669,18 @@ impl Painter {
         {
             compositor.restyle(area, artm_term::Restyle::reverse());
         }
+        // Keys in the accent, so the eye runs down a column of them rather
+        // than reading every row to find one; headings in it and bold.
+        for (local, accent) in &panel.accents {
+            if let Some(area) = clip_into(rect, *local) {
+                let flip = match accent {
+                    crate::help::Accent::Key => artm_grid::Attrs::empty(),
+                    crate::help::Accent::Heading => artm_grid::Attrs::BOLD,
+                };
+                compositor
+                    .restyle(area, artm_term::Restyle { flip, fg: Some(brand.accent), bg: None });
+            }
+        }
     }
 }
 

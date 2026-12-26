@@ -24,7 +24,7 @@ use std::path::{Path, PathBuf};
 use artm_core::{Error, Result};
 
 pub use discover::Paths;
-pub use keymap::{Chord, Focus, Key, KeyCode, KeyProblem, Keymap, Mode, Mods, When};
+pub use keymap::{Chord, Focus, Group, Key, KeyCode, KeyProblem, Keymap, Mode, Mods, When};
 pub use layer::{Document, Layer, Merged, Origin};
 pub use record::{forget_vendor, record_model, record_provider, record_vendor};
 pub use schema::{

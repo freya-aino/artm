@@ -537,6 +537,80 @@ pub fn validate_action(action: &str) -> Result<()> {
     Ok(())
 }
 
+/// What a binding is *for*, as the which-key panel groups it.
+///
+/// **Derived from the action, never written down per binding.** A user's own
+/// `[[bind]]` for `agent.spawn` with a harness argument lands under *Agents*
+/// with nothing to configure, and a binding added to the defaults cannot be
+/// left out of a group, because there is no list to forget it from. The
+/// namespace is the answer for almost every action; the exceptions are named
+/// in [`Group::of`], and they are all one kind: a key that moves where you are
+/// looking belongs with the other keys that move, whichever half of artm it
+/// reaches.
+///
+/// The order of the variants is the order of the panel's columns: getting
+/// around first, then the agents, which are the point of the product, then
+/// the panes they are in and the project they are in, then the copy modes'
+/// own groups, then the keys that change mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Group {
+    Move,
+    Agents,
+    Panes,
+    Project,
+    Search,
+    Copy,
+    Modes,
+    Other,
+}
+
+impl Group {
+    /// The heading the panel draws over the group.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Move => "Move",
+            Self::Agents => "Agents",
+            Self::Panes => "Panes",
+            Self::Project => "Project",
+            Self::Search => "Search",
+            Self::Copy => "Copy",
+            Self::Modes => "Modes",
+            Self::Other => "Other",
+        }
+    }
+
+    /// The group an action belongs to.
+    #[must_use]
+    pub fn of(action: &str) -> Self {
+        match action {
+            // Moving where you look, whichever namespace does it.
+            "pane.focus_left" | "pane.focus_right" | "pane.focus_up" | "pane.focus_down"
+            | "pane.next" | "pane.prev" | "tab.next" | "tab.prev" | "agent.next_pane"
+            | "agent.prev_pane" | "agent.swap" | "tree.enter" => Self::Move,
+            // A turn's record is about one agent, not about the screen.
+            "view.transcript" => Self::Agents,
+            "copy.yank" | "copy.yank_line" | "copy.open_under_cursor" => Self::Copy,
+            "mode.visual" | "mode.visual_line" | "mode.visual_block" => Self::Copy,
+            "mode.pane_resize" => Self::Panes,
+            "view.which_key" => Self::Modes,
+            _ => match action.split_once('.').map_or(action, |(ns, _)| ns) {
+                // copy mode's motions: what is left of `copy.*` after the
+                // three that copy.
+                "copy" => Self::Move,
+                "agent" | "run" => Self::Agents,
+                "pane" | "tab" => Self::Panes,
+                "session" | "workspace" | "worktree" | "tree" | "client" | "daemon" | "view" => {
+                    Self::Project
+                }
+                "search" => Self::Search,
+                "mode" => Self::Modes,
+                _ => Self::Other,
+            },
+        }
+    }
+}
+
 /// A resolved binding.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Binding {

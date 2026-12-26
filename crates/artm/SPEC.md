@@ -1543,6 +1543,21 @@ refused.
 promises that the agentic bindings sit under `<leader>` "where they are
 discoverable via which-key". `src/help.rs` is that panel. Requirements:
 
+- **Grouped by what a key is for**, under a heading each, in the order of
+  `artm_config::Group`: *Move*, *Agents*, *Panes*, *Project*, *Search*,
+  *Copy*, *Modes*. Sorted by key code, `h` "move left" sat between `G` "agent
+  on a branch" and `H` "swap left", and the `<C-w>` family was split across the
+  list. Inside a group the rows are by key.
+- **A binding's group comes from its action** (`Group::of`), never from a list
+  per binding, so a user's own `[[bind]]` lands in the right group with nothing
+  to configure. The namespace decides, except that a key which moves where you
+  look — `pane.focus_*`, `tab.next`, `agent.next_pane` — is under *Move*.
+- **As many columns as fit without clipping a description**, up to one a
+  group; a narrower panel clips descriptions with `…`, never keys; one too
+  small for even that counts what it hid on the footer.
+- **Keys are in the accent colour and headings in it and bold**, so the eye
+  runs down a column of keys.
+
 What each key means on each kind of row, which is the table
 [the sidebar section](#with-the-cursor-in-the-sidebar-the-run-scoped-keys-act-on-it)
 refers to and which the panel must agree with because it is drawn from the same

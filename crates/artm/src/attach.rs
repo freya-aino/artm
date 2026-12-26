@@ -5221,8 +5221,10 @@ impl<D: Duplex> Attachment<D> {
                     rows.insert(
                         0,
                         crate::help::Entry {
-                            keys: "(alone)".to_owned(),
-                            what: crate::help::describe(binding),
+                            // It leads whatever its group: what the key does
+                            // alone is the first answer to "what is this key".
+                            group: artm_config::Group::Move,
+                            ..crate::help::Entry::of("(alone)".to_owned(), binding)
                         },
                     );
                 }
@@ -10201,7 +10203,7 @@ mod tests {
             "the panel names the chord it is answering: {screen}"
         );
         assert!(
-            screen.contains("move to the pane on the left"),
+            screen.contains("move to the pane below"),
             "and shows what may follow it: {screen}"
         );
     }

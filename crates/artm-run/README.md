@@ -57,7 +57,7 @@ argument). **Reading one back into a live run is not wired up**: see
 | `driver` | `ShellSide` over artm-shell's async driver (feature `tokio`) | — |
 | `transcript` | The conversation's **file**: where it lives, append, recovery, and the `run.retain` sweep predicate ([ADR-0040](../../SPEC.md#adr-0040--a-run-is-recoverable-and-the-transcript-is-what-makes-it-so)) | 11 |
 
-105 tests pass with no network and no fork. Three more are `#[ignore]`d with a
+167 tests pass with no network and no fork (measured 2026-12-26). Seven more are `#[ignore]`d with a
 reason — they spawn a process, and nothing in this crate's default run forks.
 
 ## What has never run

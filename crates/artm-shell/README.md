@@ -35,8 +35,8 @@ decisions behind it are in [SPEC.md](SPEC.md).
 | `tests/safety.rs` | Terminal-safety invariants over this crate's own source | 7 |
 | `tests/real_bash.rs` | A real bash on a real PTY, `#[ignore]`d | 8 |
 
-**133 tests pass with default features, 141 with `tokio`**, plus the 8 ignored
-real-bash tests, which pass when run through `ci/real-bash.sh`. `shell` carries
+**167 tests pass with `tokio`** (measured 2026-12-26, through
+`scripts/test.sh`), plus 9 ignored, 8 of them the real-bash tests, which pass when run through `ci/real-bash.sh`. `shell` carries
 no unit tests of its own on purpose: it is a state machine over the other
 modules, and testing it in terms of invented events rather than terminal bytes
 would not catch the thing that breaks — a sequence classified wrongly.

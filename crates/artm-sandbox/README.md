@@ -23,7 +23,7 @@ outside a test. The design, the rules and ADR-0016 are in [SPEC.md](SPEC.md).
 | `tests/real_bwrap.rs` | A real sandbox, `#[ignore]`d | 9 |
 | `examples/dump-argv.rs` | Writes an argv to a file, for eyeballing | — |
 
-59 tests passing by default, plus 9 ignored that spawn a real `bwrap`.
+66 tests passing by default, plus 10 ignored that spawn a real `bwrap` (measured 2026-12-26).
 
 ## What the tests pin down
 

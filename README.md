@@ -15,7 +15,7 @@ called `ask_user`; when it says a command failed, it is because artm read the
 exit status out of band. There is no screen-scraping and no heuristic anywhere
 in the tree.
 
-Linux, Rust, 17 crates, 2,245 tests.
+Linux, Rust, 17 crates, 2,633 tests.
 
 > **Status: it runs, you can attach to it, and it has never called a model.**
 > `artmd` serves clients, owns PTYs and streams frames; `artm` talks to it; and
@@ -221,30 +221,32 @@ is a `grep -c '#[test]'`.
 
 | Crate | What it owns | Tests |
 |---|---|---|
-| [artm-core](crates/artm-core/README.md) | Ids, geometry, the task vocabulary, slot maps | 25 |
-| [artm-config](crates/artm-config/README.md) | Layered configuration, the trust gate, the keymap | 137 |
-| [artm-grid](crates/artm-grid/README.md) | Terminal emulation, scrollback, grid deltas | 82 |
-| [artm-pty](crates/artm-pty/README.md) | Forking onto a PTY; child exit as a `pidfd`; the cgroup join | 35 |
-| [artm-proto](crates/artm-proto/README.md) | The wire protocol, framing, negotiation | 89 |
-| [artm-session](crates/artm-session/README.md) | Sessions, windows, panes, the layout tree | 69 |
-| [artm-worktree](crates/artm-worktree/README.md) | Worktree lifecycle and the removal rails | 62 |
-| [artm-shell](crates/artm-shell/README.md) | The framed bash: dispatch, capture, the lease | 141 |
-| [artm-sandbox](crates/artm-sandbox/README.md) | The bubblewrap profile, its rails and its argv | 59 |
-| [artm-term](crates/artm-term/README.md) | The local terminal: TTY, compositor, input, the clipboard | 122 |
-| [artm-provider](crates/artm-provider/README.md) | The model call, SSE, interpretation, token usage, the probe, the transcript | 161 |
-| [artm-run](crates/artm-run/README.md) | The turn loop, the floor queue, the ceilings, the transcript it writes | 105 |
-| [artm-agent](crates/artm-agent/README.md) | The harness: one agent, one context, one chat | 41 |
-| [artm](crates/artm/README.md) | The client: CLI, protocol, the sidebar and the view, the attach loop, the selection | 562 |
-| [artmd](crates/artmd/README.md) | The daemon: sessions, panes, agents, the run's cgroup — and no turn loop of its own | 258 |
+| [artm-core](crates/artm-core/README.md) | Ids, geometry, the task vocabulary, slot maps | 27 |
+| [artm-config](crates/artm-config/README.md) | Layered configuration, the trust gate, the keymap | 172 |
+| [artm-grid](crates/artm-grid/README.md) | Terminal emulation, scrollback, grid deltas | 94 |
+| [artm-pty](crates/artm-pty/README.md) | Forking onto a PTY; child exit as a `pidfd`; the cgroup join | 40 |
+| [artm-proto](crates/artm-proto/README.md) | The wire protocol, framing, negotiation | 99 |
+| [artm-session](crates/artm-session/README.md) | Sessions, windows, panes, the layout tree | 72 |
+| [artm-worktree](crates/artm-worktree/README.md) | Worktree lifecycle and the removal rails | 77 |
+| [artm-shell](crates/artm-shell/README.md) | The framed bash: dispatch, capture, the lease | 167 |
+| [artm-sandbox](crates/artm-sandbox/README.md) | The bubblewrap profile, its rails and its argv | 66 |
+| [artm-term](crates/artm-term/README.md) | The local terminal: TTY, compositor, input, the clipboard | 157 |
+| [artm-provider](crates/artm-provider/README.md) | The model call, SSE, interpretation, token usage, the probe, the transcript | 219 |
+| [artm-run](crates/artm-run/README.md) | The turn loop, the floor queue, the ceilings, the transcript it writes | 167 |
+| [artm-agent](crates/artm-agent/README.md) | The harness: one agent, one context, one chat | 253 |
+| [artm](crates/artm/README.md) | The client: CLI, protocol, the sidebar and the view, the attach loop, the selection | 687 |
+| [artmd](crates/artmd/README.md) | The daemon: sessions, panes, agents, the run's cgroup — and no turn loop of its own | 303 |
+| [artm-paint](crates/artm-paint/README.md) | Renders artm's own screens to a picture, without a terminal | 28 |
 | [artm-tests](crates/artm-tests/README.md) | Cross-crate vocabulary tests | 5 |
 
-**1,953 tests pass and none fail**, with 24 more `#[ignore]`d because they fork
+**2,633 tests pass and none fail**, with 30 more `#[ignore]`d because they fork
 a real `bash`, a real `bwrap`, write into a real cgroup tree, or reach the real
-Anthropic API — measured on 2026-12-13 with
+Anthropic API — measured on 2026-12-26 with [`scripts/test.sh`](scripts/test.sh)
+after the code-review fixes. The table's per-crate figures are from the same
+run. On 2026-12-13
 [`scripts/test-in-container.sh`](scripts/test-in-container.sh), which runs every
-test binary in a container of its own. It does not run the one `#[ignore]`d doc
-test, which is why its ignored count is one lower than `scripts/test.sh`'s. The
-same script measured 1,496 before the which-key panel and 1,532 before the nine
+test binary in a container of its own and skips the one `#[ignore]`d doc test,
+measured 1,953. The same script measured 1,496 before the which-key panel and 1,532 before the nine
 parallel passes that closed gap 3 and served the keymap, both on the same day. The count has
 gone *down* twice, which is the direction worth explaining. Four when the
 daemon's turn loop was deleted: the tests that drove it were restated against

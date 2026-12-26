@@ -673,10 +673,22 @@ and the set of kinds is closed because `artm-run`'s turn decision is:
 | what the person said | `»` and the text, the one thing not elided |
 | the model's prose | `·` and the text, wrapped to the terminal |
 | a command it ran | `$` and the argv, then its output elided per the chat's rules, then its exit status |
-| a question | `?` and the question, with the composer armed and the state `awaiting_input` |
+| a question | a card above the composer while it is open (below); `?` and the question in the transcript once answered |
 | an end | `✓` or `✗`, and the reason |
 | artm's own voice | `~`, and never anything a model wrote |
 
+- **An open question is a card pinned above the composer**, edged in the
+  attention colour: `? the agent is asking · waiting 41s` on the top edge, the
+  question wrapped inside, `answer below - Enter sends it` on the bottom edge.
+  In the transcript it was one amber line among forty, in the weight of
+  everything above it, so a glance could not tell the agent was waiting on
+  you. It stays while the transcript scrolls and goes when an answer is sent.
+  The age counts from when the question arrived in this process; a resumed
+  run's question has none rather than a wrong one. While the card shows the
+  whole question the transcript leaves that entry out, so it is not drawn
+  twice; a question too tall for the card is cut there with `…` and kept in
+  the transcript. A command waiting for approval, an endpoint to confirm, a
+  list being chosen from and the `/` menu each outrank the card.
 - **The status row always says the model, the worktree and the sandbox**, and
   during a turn what the turn is doing and for how long. A user who cannot see
   which model is answering cannot audit the bill.

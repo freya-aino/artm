@@ -484,6 +484,13 @@ pub struct Ui {
     deaf_until: Option<std::time::Instant>,
     /// What [`Self::deaf_until`] is measured with.
     clock: Clock,
+    /// When the question now open was put, by [`Self::clock`]: the card's
+    /// "waiting 41s". `None` when no question has arrived in this process,
+    /// which a resumed run's question has not.
+    asked_at: Option<std::time::Instant>,
+    /// The card's age as last drawn, so a tick repaints only when it moves.
+    /// See [`Self::tick`].
+    card_age: String,
     /// Whether the person has been told, for the question in [`Self::pending`],
     /// that the line is not listening. Once per question: a burst of typing
     /// costs one note, not one per key.
@@ -566,6 +573,8 @@ impl Ui {
             tripped: false,
             deaf_until: None,
             clock: Clock::system(),
+            asked_at: None,
+            card_age: String::new(),
             nudged: false,
             auto_pending_confirmation: false,
             last_question: false,
@@ -687,6 +696,14 @@ impl Ui {
         if matches!(self.state, TaskState::Working | TaskState::Starting) {
             self.dirty = true;
         }
+        // A question's card counts how long it has waited, so it repaints when
+        // the count it would draw differs from the one on the screen -- once a
+        // second at most, and never on a frozen clock.
+        let age = self.card_age();
+        if age != self.card_age {
+            self.card_age = age;
+            self.dirty = true;
+        }
     }
 
     /// Which frame of the spinner is showing, for a test.
@@ -791,6 +808,9 @@ impl Ui {
         // arriving moves them, so the mark goes rather than sliding onto text
         // nobody pointed at.
         self.marked = None;
+        if matches!(entry, Entry::Asked { .. }) {
+            self.asked_at = Some(self.clock.now());
+        }
         self.chat.push(entry);
         // An arriving entry means there is something to read, so the vendor
         // list stops being the most useful thing on the screen.
@@ -2133,7 +2153,13 @@ impl Ui {
             self.setup_lines(placed.cols)
         } else {
             let opening = self.session_block(placed.cols);
-            self.chat.lines(placed.cols, self.palette, self.glyphs, &opening)
+            // Left out of the transcript only when the card holds all of it: a
+            // question cut short in the card must still be readable somewhere.
+            let pinned = self
+                .open_question()
+                .filter(|(_, q)| self.card_shown() && self.card_holds(q))
+                .map(|(at, _)| at);
+            self.chat.lines_without(placed.cols, self.palette, self.glyphs, &opening, pinned)
         }
     }
 
@@ -2872,8 +2898,151 @@ impl Ui {
     /// all of it if it needs to: a question whose URL or command was cut to
     /// keep two rows of transcript asks the person to approve something they
     /// cannot see.
-    const fn menu_cap(&self, room: usize) -> usize {
-        if self.asking() { room } else { room.saturating_sub(MIN_TRANSCRIPT_ROWS) }
+    fn menu_cap(&self, room: usize) -> usize {
+        if self.asking() || self.card_shown() {
+            room
+        } else {
+            room.saturating_sub(MIN_TRANSCRIPT_ROWS)
+        }
+    }
+
+    /// The question the run is waiting on, and where it is in the transcript.
+    ///
+    /// Open while the run is in `AwaitingInput` and nothing but artm's own
+    /// notes has been said since the model asked it: an answer is an
+    /// [`Entry::You`], and from then on the question is history.
+    fn open_question(&self) -> Option<(usize, &str)> {
+        if self.state != TaskState::AwaitingInput || self.setup {
+            return None;
+        }
+        let entries = self.chat.entries();
+        for (at, entry) in entries.iter().enumerate().rev() {
+            match entry {
+                Entry::Note { .. } => {}
+                Entry::Asked { question } => return Some((at, question.as_str())),
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    /// Whether the question card is on the screen: a question is open and
+    /// nothing with a stronger claim on the rows above the composer is.
+    ///
+    /// A command waiting for approval, an endpoint to confirm and a list being
+    /// chosen from each take the keyboard, so they outrank the card; so does
+    /// the command menu, because a `/` typed while answering is somebody
+    /// asking what they can say, and the card is one keystroke away again.
+    fn card_shown(&self) -> bool {
+        self.open_question().is_some()
+            && !self.asking()
+            && self.picker.is_none()
+            && self.menu().is_empty()
+            && self.secret.is_none()
+    }
+
+    /// Whether the card has the rows to show all of `question`.
+    ///
+    /// The same arithmetic as [`Self::layout`]: the card takes its rows from
+    /// the transcript's, all of them if it must, like any question.
+    fn card_holds(&self, question: &str) -> bool {
+        let (header, rules) = self.chrome();
+        let top = usize::from(header) + usize::from(header && rules);
+        let room = usize::from(self.size.rows).saturating_sub(top + self.bottom_rows());
+        let text_w = usize::from(self.size.cols).saturating_sub(4).max(1);
+        let lines: usize = question.lines().map(|l| wrap(l, text_w).len()).sum();
+        lines + 2 <= room
+    }
+
+    /// How long the open question has waited, as the card says it.
+    fn card_age(&self) -> String {
+        match (self.open_question(), self.asked_at) {
+            (Some(_), Some(at)) => duration(self.clock.now().saturating_duration_since(at)),
+            _ => String::new(),
+        }
+    }
+
+    /// The question, pinned above the composer until it is answered.
+    ///
+    /// **The state the product exists for, drawn as the one thing on the
+    /// screen with an edge in the attention colour.** As a transcript entry it
+    /// was one amber line at the bottom of a scrolling log, in the weight of
+    /// everything above it, and in a narrow pane one line among forty; a
+    /// person who glanced at the agent could not tell it was waiting on them
+    /// without reading. The card stays while the transcript scrolls — reading
+    /// back with PageUp to see what led to the question does not take the
+    /// question away — and goes the moment an answer is sent.
+    ///
+    /// The bottom edge says what to do, because the composer below is where
+    /// the answer goes and nothing else on the screen says that it is.
+    fn question_card(&self, question: &str, width: u16, cap: usize) -> Vec<StyledLine> {
+        let p = self.palette;
+        let b = self.glyphs.box_parts();
+        let width = usize::from(width);
+        let inner = width.saturating_sub(2);
+        let edge = |s: String| Span::colour(s, p.attention);
+
+        let age = self.card_age();
+        let mut title = format!(
+            "{} the agent is asking",
+            self.glyphs.marker(&Entry::Asked { question: String::new() })
+        );
+        if !age.is_empty() {
+            title.push_str(&format!("{}waiting {age}", self.glyphs.separator()));
+        }
+        let title = clip(&title, inner.saturating_sub(4), self.glyphs);
+        let used = 3 + title.chars().count();
+        let top = StyledLine::new(vec![
+            edge(format!("{}{} ", b.top_left, b.horizontal)),
+            Span::colour(title, p.attention).with(Attrs::BOLD),
+            edge(format!(" {}{}", b.horizontal.repeat(inner.saturating_sub(used)), b.top_right)),
+        ]);
+
+        let keys = clip("answer below - Enter sends it", inner.saturating_sub(4), self.glyphs);
+        let used = 3 + keys.chars().count();
+        let bottom = StyledLine::new(vec![
+            edge(format!("{}{} ", b.bottom_left, b.horizontal)),
+            p.chrome_span(keys),
+            edge(format!(" {}{}", b.horizontal.repeat(inner.saturating_sub(used)), b.bottom_right)),
+        ]);
+
+        let text_w = inner.saturating_sub(2).max(1);
+        let mut body: Vec<String> = question.lines().flat_map(|l| wrap(l, text_w)).collect();
+        // The edges and at least one line of the question, or the question on
+        // a line of its own: a box with no room for what it boxes is chrome.
+        if cap < 3 {
+            if cap == 0 {
+                return Vec::new();
+            }
+            let line = format!("? {}", question.split_whitespace().collect::<Vec<_>>().join(" "));
+            return vec![StyledLine::new(vec![
+                Span::colour(clip(&line, width, self.glyphs), p.attention).with(Attrs::BOLD),
+            ])];
+        }
+        if body.len() + 2 > cap {
+            body.truncate(cap - 2);
+            // The last line shown says there is more; PageUp does not help
+            // here, so the reader is told rather than left to guess.
+            if let Some(last) = body.last_mut() {
+                if last.chars().count() >= text_w {
+                    last.pop();
+                }
+                last.push('…');
+            }
+        }
+        let mut out = vec![top];
+        for line in body {
+            let fill = text_w.saturating_sub(line.chars().count());
+            out.push(StyledLine::new(vec![
+                edge(b.vertical.to_owned()),
+                Span::plain(" "),
+                Span::plain(line).with(Attrs::BOLD),
+                Span::plain(" ".repeat(fill + 1)),
+                edge(b.vertical.to_owned()),
+            ]));
+        }
+        out.push(bottom);
+        out
     }
 
     /// The commands that match what is being typed, as rows above the
@@ -2914,7 +3083,10 @@ impl Ui {
         }
         let candidates = self.menu();
         if candidates.is_empty() {
-            return Vec::new();
+            return match self.open_question() {
+                Some((_, question)) => self.question_card(question, width, cap),
+                None => Vec::new(),
+            };
         }
         let selected = self.selected.min(candidates.len() - 1);
 
@@ -6272,5 +6444,111 @@ mod tests {
             }
             self.key(Key::plain(KeyCode::Enter))
         }
+    }
+    // ---- the question card ----
+
+    fn asking(question: &str) -> Ui {
+        let (clock, now) = held();
+        let mut ui = Ui::with_facts(SIZE, caps(), ready_facts());
+        ui.set_clock(clock);
+        ui.push(Entry::You { text: "tidy the tests".to_owned() });
+        ui.push(Entry::Ran {
+            command: "cargo test".to_owned(),
+            outcome: "ok".to_owned(),
+            failed: false,
+        });
+        ui.apply(Update::State(TaskState::AwaitingInput));
+        ui.push(Entry::Asked { question: question.to_owned() });
+        *now.lock().expect("the clock") += std::time::Duration::from_secs(41);
+        ui.tick();
+        ui
+    }
+
+    /// A question is a card above the composer with an edge, how long it has
+    /// waited, the question, and where the answer goes -- drawn once, not also
+    /// as the transcript line right above it.
+    #[test]
+    fn a_question_is_pinned_above_the_composer_in_a_card() {
+        let ui = asking("May I delete build/ to clear a stale cache?");
+        let screen = above_composer(&ui);
+        assert!(screen.contains("the agent is asking"), "{screen}");
+        assert!(screen.contains("waiting 41s"), "{screen}");
+        assert!(screen.contains("answer below - Enter sends it"), "{screen}");
+        assert_eq!(
+            screen.matches("May I delete build/").count(),
+            1,
+            "the card, and not the transcript line too: {screen}"
+        );
+        let rows = texts(&ui);
+        let card = rows.iter().position(|r| r.contains("the agent is asking")).expect("card");
+        assert!(rows[card].starts_with('\u{256d}'), "an edge: {:?}", rows[card]);
+        assert!(rows[card + 1].contains("May I delete build/"), "{rows:?}");
+        assert!(rows[card + 2].starts_with('\u{2570}'), "{:?}", rows[card + 2]);
+        assert!(composer_text(&ui).contains("answer"), "{}", composer_text(&ui));
+    }
+
+    /// The answer ends the card, and the question goes back into the record.
+    #[test]
+    fn an_answer_takes_the_card_down_and_the_record_keeps_the_question() {
+        let mut ui = asking("May I commit?");
+        ui.push(Entry::You { text: "yes".to_owned() });
+        ui.apply(Update::State(TaskState::Working));
+        let screen = above_composer(&ui);
+        assert!(!screen.contains("the agent is asking"), "{screen}");
+        assert!(screen.contains("May I commit?"), "the record: {screen}");
+    }
+
+    /// A slash while answering is asking what can be said: the command menu
+    /// takes the rows, and the card is back when the slash is gone.
+    #[test]
+    fn a_slash_shows_the_commands_and_the_card_comes_back_after() {
+        let mut ui = asking("May I commit?");
+        typed(&mut ui, "/");
+        assert!(!above_composer(&ui).contains("the agent is asking"));
+        assert!(above_composer(&ui).contains("May I commit?"), "back in the transcript");
+        assert_eq!(ui.key(Key::plain(KeyCode::Backspace)), Action::Handled);
+        assert!(above_composer(&ui).contains("the agent is asking"));
+    }
+
+    /// A command waiting for approval is a question that takes the keyboard,
+    /// so it outranks the card.
+    #[test]
+    fn a_command_waiting_for_approval_outranks_the_card() {
+        let mut ui = asking("May I commit?");
+        ui.apply(Update::Approve { command: "git commit".to_owned(), tripped: false });
+        let screen = above_composer(&ui);
+        assert!(screen.contains("run this command?"), "{screen}");
+        assert!(!screen.contains("the agent is asking"), "{screen}");
+    }
+
+    /// A question taller than the room is cut in the card, says so, and stays
+    /// readable in the transcript.
+    #[test]
+    fn a_question_too_long_for_the_card_is_cut_and_kept_in_the_transcript() {
+        let long: String = (0..60).map(|i| format!("line {i} of the question\n")).collect();
+        let ui = asking(&long);
+        let rows = texts(&ui);
+        assert!(!ui.card_holds(&long));
+        assert!(rows.iter().any(|r| r.contains('…')), "{rows:?}");
+        // The bottom edge is still drawn: the box is closed.
+        assert!(rows.iter().any(|r| r.contains("answer below - Enter sends it")), "{rows:?}");
+    }
+
+    /// The age moves once a second, and a frozen clock repaints nothing.
+    #[test]
+    fn the_card_repaints_when_its_age_moves_and_not_otherwise() {
+        let (clock, now) = held();
+        let mut ui = Ui::with_facts(SIZE, caps(), ready_facts());
+        ui.set_clock(clock);
+        ui.apply(Update::State(TaskState::AwaitingInput));
+        ui.push(Entry::Asked { question: "ok?".to_owned() });
+        let mut backend = artm_term::NullBackend::new(SIZE);
+        ui.tick();
+        let _ = ui.draw(&mut backend).expect("draw");
+        ui.tick();
+        assert!(!ui.needs_draw(), "a frozen clock moves nothing");
+        *now.lock().expect("the clock") += std::time::Duration::from_secs(2);
+        ui.tick();
+        assert!(ui.needs_draw(), "two seconds later the card says so");
     }
 }

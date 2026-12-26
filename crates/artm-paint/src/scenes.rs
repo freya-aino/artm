@@ -255,11 +255,18 @@ fn agent(size: Size, fixture: Fixture, theme: Theme) -> Result<Screen, String> {
             for entry in working_transcript() {
                 ui.push(entry);
             }
+            // The question was put 41 seconds before the picture: the card
+            // counts from when it arrived, by the interface's own clock.
+            let asked = std::time::Instant::now();
+            ui.set_clock(artm_agent::screen::Clock::new(move || asked));
             ui.push(Entry::Asked {
                 question: "`cargo test -p artm-term` is the suite AGENT.md says to run capped. \
                            Shall I run it through scripts/test.sh instead?"
                     .to_owned(),
             });
+            ui.set_clock(artm_agent::screen::Clock::new(move || {
+                asked + std::time::Duration::from_secs(41)
+            }));
             ui.apply(artm_agent::driver::Update::State(TaskState::AwaitingInput));
             ui.apply(artm_agent::driver::Update::Tokens(artm_agent::driver::Tokens {
                 input: 96400,

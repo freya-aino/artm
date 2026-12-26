@@ -314,9 +314,33 @@ impl Chat {
         glyphs: Glyphs,
         opening: &[StyledLine],
     ) -> Vec<StyledLine> {
+        self.lines_without(width, palette, glyphs, opening, None)
+    }
+
+    /// [`Self::lines`], leaving out the entry at `skip`.
+    ///
+    /// For the question the screen has pinned in a card above the composer:
+    /// drawn twice, one directly over the other, it reads as a glitch. The
+    /// entry is still in the transcript, and is drawn again once it is
+    /// answered and the card has gone.
+    #[must_use]
+    pub fn lines_without(
+        &self,
+        width: u16,
+        palette: Palette,
+        glyphs: Glyphs,
+        opening: &[StyledLine],
+        skip: Option<usize>,
+    ) -> Vec<StyledLine> {
         let mut out: Vec<StyledLine> = opening.to_vec();
         let mut spoken = false;
-        for (i, entry) in self.entries.iter().enumerate() {
+        let mut first = true;
+        for (at, entry) in self.entries.iter().enumerate() {
+            if Some(at) == skip {
+                continue;
+            }
+            let i = usize::from(!first);
+            first = false;
             if i > 0 || !opening.is_empty() {
                 out.push(StyledLine::default());
             }

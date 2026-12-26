@@ -212,9 +212,9 @@ impl RowStatus {
     }
 
     /// The state in a few plain words, for a sentence a person reads: a
-    /// title, a status row. [`Self::word`] is the wire's spelling and stays
-    /// what `--json` and the legend say; `awaiting_input` in a title read like
-    /// a log line beside everything else artm says in English.
+    /// title, a status row, the which-key legend. [`Self::word`] is the
+    /// wire's spelling and stays what `--json` says; `awaiting_input` in a
+    /// title read like a log line beside everything else artm says in English.
     #[must_use]
     pub const fn phrase(self) -> &'static str {
         match self {
@@ -1531,7 +1531,10 @@ impl Roster {
     /// is about. A status added to the enum appears here on the next build.
     #[must_use]
     pub fn legend() -> Vec<(char, &'static str)> {
-        RowStatus::ALL.iter().map(|s| (s.glyph(), s.word())).collect()
+        // The phrases, not the wire's words: a legend is read by a person,
+        // and `awaiting_input` beside a sidebar that says `waiting` taught
+        // two names for one state.
+        RowStatus::ALL.iter().map(|s| (s.glyph(), s.phrase())).collect()
     }
 
     /// The run `agent.focus_prev_awaiting` should jump to.
@@ -2298,6 +2301,11 @@ mod tests {
         let before = words.len();
         words.dedup();
         assert_eq!(words.len(), before, "every status needs its own word");
+        // In the words the sidebar and the dashboard use, not the wire's.
+        for (_, word) in &legend {
+            assert!(!word.contains('_'), "a person reads the legend: {word:?}");
+        }
+        assert!(legend.contains(&(RowStatus::Awaiting.glyph(), "waiting")), "{legend:?}");
     }
 
     /// The words where there is room, the glyphs where there is not, and the

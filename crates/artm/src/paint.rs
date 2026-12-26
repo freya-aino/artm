@@ -600,6 +600,15 @@ impl Painter {
             // A cursor under the panel is a cursor in a pane the user cannot
             // see, blinking through the thing they asked to read.
             self.compositor.set_cursor(at, shape, visible && self.panel.is_none());
+        } else {
+            // **No cursor is an answer too, and it has to be said.** With the
+            // sidebar focused, a pane not primed yet, or history on screen,
+            // there is nowhere honest to put one, and saying nothing left the
+            // terminal's cursor wherever the last frame put it: a block in
+            // the middle of the view while the sidebar had focus, through the
+            // key menu, and a bar where a closed prompt's input used to be.
+            // Hidden, the way `paint_too_small` hides it.
+            self.compositor.set_cursor(Pos::new(0, 0), CursorShape::Bar, false);
         }
 
         // Encode, write, *then* commit. The compositor's baseline must not
@@ -1875,6 +1884,35 @@ mod tests {
             ["no agent is", "working in a", "worktree"]
         );
         assert_eq!(toast_lines("abcdefghijklmnopqrstuvwxyz", 10).len(), 1, "a long word is cut");
+    }
+
+    /// A frame with nowhere to put a cursor hides it, rather than leaving the
+    /// last frame's where it was.
+    ///
+    /// The second visual review found a block in the middle of the view while
+    /// the sidebar had focus, through the key menu, and a bar where a closed
+    /// prompt's input had been: each was the previous frame's cursor, kept
+    /// because the frame after it said nothing about the cursor at all.
+    #[test]
+    fn a_frame_with_no_cursor_hides_the_last_one() {
+        let mut bench = Workbench::new();
+        bench.bind_view(pane(1));
+        let mirror = Mirror::new();
+        let mut painter = Painter::new(SCREEN, caps());
+        let mut backend = NullBackend::with_caps(SCREEN, caps());
+        let panes = compose(&bench, &mirror, SCREEN);
+        let shown = Some((PaneRole::View, Pos::new(3, 2), CursorShape::Block, true));
+        let ops = painter.paint(&mut backend, &bench, &panes, "", shown, &[]).unwrap();
+        assert!(
+            ops.iter().any(|op| matches!(op, RenderOp::Cursor { visible: true, .. })),
+            "the pane's cursor is shown first: {ops:?}"
+        );
+        let ops = painter.paint(&mut backend, &bench, &panes, "", None, &[]).unwrap();
+        let last = ops.iter().rev().find(|op| matches!(op, RenderOp::Cursor { .. }));
+        assert!(
+            matches!(last, Some(RenderOp::Cursor { visible: false, .. })),
+            "and hidden once nothing claims it: {ops:?}"
+        );
     }
 
     /// A panel with a cursor of its own takes the cursor, and a panel with a

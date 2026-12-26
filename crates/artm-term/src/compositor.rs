@@ -467,6 +467,10 @@ pub struct Compositor {
     /// [`Self::repaint`] and strictly rarer: see [`Compositor::invalidate`].
     clear: bool,
     cursor: Option<(Pos, artm_grid::CursorShape, bool)>,
+    /// The cursor the terminal was last told about, as of the last
+    /// [`Compositor::commit`]. A frame that draws no cells and leaves the
+    /// cursor as it was says nothing, so an idle tick costs no write.
+    shown_cursor: Option<(Pos, artm_grid::CursorShape, bool)>,
     /// What colour the frames are drawn in. See [`FrameStyle`].
     frames: FrameStyle,
 }
@@ -481,6 +485,7 @@ impl Compositor {
             repaint: true,
             clear: true,
             cursor: None,
+            shown_cursor: None,
             frames: FrameStyle::default(),
         }
     }
@@ -875,7 +880,15 @@ impl Compositor {
             }
         }
 
-        if let Some((pos, shape, visible)) = self.cursor {
+        // Writing cells moves the terminal's cursor, so after any it is put
+        // back; otherwise only a cursor that changed is worth a write. It was
+        // sent every frame, which made every idle tick with a cursor on screen
+        // a frame — and once a frame with *no* cursor began hiding it (rather
+        // than leaving the last one where it was), every idle tick at all.
+        let drew = ops.iter().any(|o| !matches!(o, RenderOp::SyncBegin));
+        if let Some((pos, shape, visible)) = self.cursor
+            && (drew || self.cursor != self.shown_cursor)
+        {
             ops.push(RenderOp::Cursor { pos, shape, visible });
         }
         if self.caps.sync_output {
@@ -910,6 +923,7 @@ impl Compositor {
     pub fn commit(&mut self) {
         self.repaint = false;
         self.clear = false;
+        self.shown_cursor = self.cursor;
         std::mem::swap(&mut self.front, &mut self.back);
     }
 
@@ -1427,6 +1441,29 @@ mod tests {
         c.invalidate();
         c.compose(&[(Rect::new(0, 0, 20, 5), &g)], &Chrome::default());
         assert!(c.diff().iter().any(|o| matches!(o, RenderOp::ClearScreen)));
+    }
+
+    /// An idle frame with the same cursor costs nothing; a cursor that only
+    /// changed (hidden, moved) is still sent, on its own.
+    #[test]
+    fn the_cursor_is_sent_when_it_changed_or_cells_moved_it() {
+        let mut c = Compositor::new(Size::new(20, 5), caps());
+        let g = grid_with("hi", Size::new(20, 5));
+        c.compose(&[(Rect::new(0, 0, 20, 5), &g)], &Chrome::default());
+        c.set_cursor(Pos::new(2, 0), artm_grid::CursorShape::Block, true);
+        assert!(!c.diff().is_empty());
+
+        c.compose(&[(Rect::new(0, 0, 20, 5), &g)], &Chrome::default());
+        c.set_cursor(Pos::new(2, 0), artm_grid::CursorShape::Block, true);
+        assert_eq!(c.diff(), Vec::new(), "nothing new, nothing written");
+
+        c.compose(&[(Rect::new(0, 0, 20, 5), &g)], &Chrome::default());
+        c.set_cursor(Pos::new(0, 0), artm_grid::CursorShape::Bar, false);
+        let ops = c.diff();
+        assert!(
+            matches!(ops.as_slice(), [RenderOp::Cursor { visible: false, .. }]),
+            "hiding it is a change on its own: {ops:?}"
+        );
     }
 
     #[test]

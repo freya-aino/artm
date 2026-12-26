@@ -286,11 +286,251 @@ fn a_path_that_is_not_a_repository_is_an_error_rather_than_no_changes() {
     let plain = s.path().join("just-a-directory");
     std::fs::create_dir_all(&plain).unwrap();
 
-    let err = git.changes(&plain, None).expect_err("git must refuse a non-repository");
+    // Refused before git runs at all: there is no `.git` to pin.
+    let err = git.changes(&plain, None).expect_err("a non-repository must be refused");
     assert!(
-        matches!(err, artm_core::Error::Subprocess { .. }),
-        "the refusal carries git's own reason: {err}"
+        matches!(err, artm_core::Error::Refused(_)) && err.to_string().contains("no .git"),
+        "the refusal says why: {err}"
     );
+}
+
+// ------------------------------------------------- the sandbox-writable tree
+//
+// A worktree is bound read-write into the agent's sandbox. Everything below
+// plants something there and checks host git does not act on it.
+
+fn git_in(dir: &Path, args: &[&str]) {
+    let out = Command::new("git").args(args).current_dir(dir).output().expect("run git");
+    assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+}
+
+/// A script that leaves `marker` behind if anything runs it.
+fn tripwire(dir: &Path, marker: &Path) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt as _;
+    let script = dir.join("tripwire.sh");
+    std::fs::write(&script, format!("#!/bin/sh\ntouch '{}'\nexit 0\n", marker.display())).unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    script
+}
+
+/// Review finding C2. The agent replaces `<wt>/.git` with a gitfile naming a
+/// git directory of its own, whose config names an fsmonitor program. Host git
+/// must never run it, and the pinned calls must refuse outright.
+#[test]
+fn a_planted_gitdir_with_an_fsmonitor_never_runs_on_the_host() {
+    let Some((s, repo, git)) = repo("planted-fsmonitor") else { return };
+    let wt = s.path().join("wt-planted");
+    git.add_worktree(&repo, &wt, "feat/planted", Some("main")).expect("add");
+    let marker = s.path().join("PWNED");
+    let script = tripwire(s.path(), &marker);
+
+    // Inside the worktree: a whole fake repository, and `.git` pointing at it.
+    let evil = wt.join("evil");
+    std::fs::create_dir_all(&evil).unwrap();
+    git_in(&evil, &["init", "-q", "-b", "main", "."]);
+    git_in(&evil, &["config", "core.fsmonitor", &script.to_string_lossy()]);
+    std::fs::write(wt.join(".git"), format!("gitdir: {}\n", evil.join(".git").display())).unwrap();
+
+    assert!(git.status(&wt).is_err(), "a gitdir inside the worktree is refused");
+    assert!(git.changes(&wt, Some("main")).is_err());
+    assert!(git.file_changes(&wt).is_err());
+    let err = git.status_in(&repo, &wt).expect_err("pinned: refused");
+    assert!(matches!(err, artm_core::Error::Refused(_)), "{err}");
+    assert!(git.changes_in(&repo, &wt, Some("main")).is_err());
+
+    // `.git` as a directory where a gitfile belongs.
+    std::fs::remove_file(wt.join(".git")).unwrap();
+    std::fs::rename(evil.join(".git"), wt.join(".git")).unwrap();
+    let err = git.status_in(&repo, &wt).expect_err("a .git directory in a linked worktree");
+    assert!(matches!(err, artm_core::Error::Refused(_)), "{err}");
+    assert!(git.changes_in(&repo, &wt, None).is_err());
+
+    // A symlink.
+    std::fs::remove_dir_all(wt.join(".git")).unwrap();
+    std::os::unix::fs::symlink(repo.join(".git"), wt.join(".git")).unwrap();
+    assert!(git.status_in(&repo, &wt).is_err(), "a symlinked .git is refused");
+    assert!(git.status(&wt).is_err());
+
+    assert!(!marker.exists(), "the planted fsmonitor ran on the host");
+}
+
+/// The same attack with the forgery placed *outside* the worktree, somewhere
+/// else the sandbox can write, built to pass every structural check. Only the
+/// repository anchor catches it, and the hardening flags still keep the
+/// program from running on the unanchored path.
+#[test]
+fn a_forged_admin_dir_outside_the_worktree_is_caught_by_the_repository_anchor() {
+    let Some((s, repo, git)) = repo("forged-admin") else { return };
+    let wt = s.path().join("wt-forged");
+    git.add_worktree(&repo, &wt, "feat/forged", Some("main")).expect("add");
+    let marker = s.path().join("PWNED");
+    let script = tripwire(s.path(), &marker);
+
+    // A complete repository elsewhere, with a `worktrees/<name>` that names
+    // this worktree back.
+    let elsewhere = s.path().join("run-dir");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    git_in(&elsewhere, &["init", "-q", "-b", "main", "."]);
+    git_in(&elsewhere, &["config", "core.fsmonitor", &script.to_string_lossy()]);
+    git_in(&elsewhere, &["config", "core.hooksPath", &s.path().to_string_lossy()]);
+    let common = elsewhere.join(".git");
+    let admin = common.join("worktrees/wt-forged");
+    std::fs::create_dir_all(&admin).unwrap();
+    std::fs::write(admin.join("gitdir"), format!("{}\n", wt.join(".git").display())).unwrap();
+    std::fs::write(admin.join("commondir"), "../..\n").unwrap();
+    std::fs::write(admin.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+    std::fs::write(wt.join(".git"), format!("gitdir: {}\n", admin.display())).unwrap();
+
+    let err = git.status_in(&repo, &wt).expect_err("another repository's admin dir");
+    assert!(err.to_string().contains("different repository"), "{err}");
+    assert!(git.changes_in(&repo, &wt, Some("main")).is_err());
+    assert!(git.ignored_in(&repo, &wt).is_err());
+
+    // Unanchored, the forgery passes the structural checks; whatever git then
+    // says, the program it names must not run.
+    let _ = git.status(&wt);
+    let _ = git.changes(&wt, Some("main"));
+    let _ = git.file_changes(&wt);
+    assert!(!marker.exists(), "the forged config's fsmonitor ran on the host");
+}
+
+/// Defence in depth: even an fsmonitor in the *real* repository's config is
+/// overridden for calls aimed at a worktree, and a legitimate worktree still
+/// samples normally when pinned.
+#[test]
+fn pinned_calls_override_fsmonitor_and_hooks_even_in_the_real_config() {
+    let Some((s, repo, git)) = repo("hardening") else { return };
+    let wt = s.path().join("wt-hard");
+    git.add_worktree(&repo, &wt, "feat/hard", Some("main")).expect("add");
+    let marker = s.path().join("RAN");
+    let script = tripwire(s.path(), &marker);
+    git_in(&repo, &["config", "core.fsmonitor", &script.to_string_lossy()]);
+
+    std::fs::write(wt.join("new.txt"), "x\n").unwrap();
+    let st = git.status_in(&repo, &wt).expect("a legitimate worktree is sampled");
+    assert_eq!(st.untracked, 1);
+    let ch = git.changes_in(&repo, &wt, Some("main")).expect("changes");
+    assert_eq!(ch.uncommitted, 1);
+    git.status(&wt).expect("and unanchored too");
+    git.file_changes(&wt).expect("file changes");
+    assert!(!marker.exists(), "fsmonitor ran despite -c core.fsmonitor=false");
+}
+
+/// A worktree of one repository asked about through another is refused.
+#[test]
+fn a_worktree_pinned_to_the_wrong_repository_is_refused() {
+    let Some((_s2, other, _)) = repo("wrong-repo-other") else { return };
+    let Some((s, repo, git)) = repo("wrong-repo") else { return };
+    let wt = s.path().join("wt-wrong");
+    git.add_worktree(&repo, &wt, "feat/wrong", Some("main")).expect("add");
+    let err = git.status_in(&other, &wt).expect_err("not this repository's worktree");
+    assert!(err.to_string().contains("different repository"), "{err}");
+    git.status_in(&repo, &wt).expect("its own repository is fine");
+    // The primary checkout pins to itself.
+    git.status_in(&repo, &repo).expect("the primary worktree");
+}
+
+/// The removal rail must not read a git failure as zero: a stash list that
+/// cannot be read is an unknown, and an unknown refuses the removal.
+#[test]
+fn a_stash_list_that_cannot_be_read_fails_the_status_rather_than_counting_zero() {
+    let Some((s, repo, git)) = repo("stash-broken") else { return };
+    let wt = s.path().join("wt-stash-broken");
+    git.add_worktree(&repo, &wt, "feat/stash-broken", Some("main")).expect("add");
+    git.status_in(&repo, &wt).expect("healthy first");
+
+    // `refs/stash` naming an object that does not exist.
+    let bogus = "1111111111111111111111111111111111111111";
+    std::fs::create_dir_all(repo.join(".git/logs/refs")).unwrap();
+    std::fs::write(
+        repo.join(".git/logs/refs/stash"),
+        format!("{} {bogus} t <a@b> 0 +0000\tWIP on main: x\n", "0".repeat(40)),
+    )
+    .unwrap();
+    std::fs::write(repo.join(".git/refs/stash"), format!("{bogus}\n")).unwrap();
+
+    assert!(git.status_in(&repo, &wt).is_err(), "an unreadable stash list is not zero stashes");
+    assert!(git.status(&wt).is_err());
+}
+
+/// A missing HEAD commit makes `rev-list` fail; with no upstream that count is
+/// the unpushed-work rail, so it must fail the sample too.
+#[test]
+fn an_unreadable_unpushed_count_fails_the_status_rather_than_counting_zero() {
+    let Some((s, repo, git)) = repo("revlist-broken") else { return };
+    let wt = s.path().join("wt-revlist-broken");
+    git.add_worktree(&repo, &wt, "feat/revlist", Some("main")).expect("add");
+    // Point the worktree's branch at a commit that does not exist.
+    std::fs::write(
+        repo.join(".git/refs/heads/feat/revlist"),
+        "2222222222222222222222222222222222222222\n",
+    )
+    .unwrap();
+    assert!(git.status_in(&repo, &wt).is_err(), "an unreadable count is not zero commits");
+}
+
+/// Stashes are shared by every worktree of a repository. One made on `main`
+/// must not block removing a feature worktree; one made in the worktree must.
+#[test]
+fn only_this_worktrees_stashes_count() {
+    let Some((s, repo, git)) = repo("stash-own") else { return };
+    let wt = s.path().join("wt-stash-own");
+    git.add_worktree(&repo, &wt, "feat/stash-own", Some("main")).expect("add");
+    // Move the feature branch on, so its HEAD differs from main's.
+    std::fs::write(wt.join("f.txt"), "f\n").unwrap();
+    git_in(&wt, &["add", "f.txt"]);
+    git_in(&wt, &["-c", "user.email=a@b", "-c", "user.name=t", "commit", "-qm", "f"]);
+
+    std::fs::write(repo.join("a.txt"), "main stash\n").unwrap();
+    git_in(&repo, &["-c", "user.email=a@b", "-c", "user.name=t", "stash", "-q"]);
+    assert_eq!(git.status_in(&repo, &wt).expect("status").stash_count, 0, "main's stash");
+
+    std::fs::write(wt.join("f.txt"), "wt stash\n").unwrap();
+    git_in(&wt, &["-c", "user.email=a@b", "-c", "user.name=t", "stash", "-q"]);
+    assert_eq!(git.status_in(&repo, &wt).expect("status").stash_count, 1, "its own stash");
+}
+
+/// `.env` and friends: `git worktree remove` deletes them without a word.
+#[test]
+fn ignored_files_are_counted_and_named() {
+    let Some((s, repo, git)) = repo("ignored") else { return };
+    std::fs::write(repo.join(".gitignore"), ".env\ntarget/\n").unwrap();
+    git_in(&repo, &["add", ".gitignore"]);
+    git_in(&repo, &["-c", "user.email=a@b", "-c", "user.name=t", "commit", "-qm", "ignore"]);
+    let wt = s.path().join("wt-ignored");
+    git.add_worktree(&repo, &wt, "feat/ignored", Some("main")).expect("add");
+    assert_eq!(git.status_in(&repo, &wt).expect("status").ignored, 0);
+
+    std::fs::write(wt.join(".env"), "SECRET=1\n").unwrap();
+    std::fs::create_dir_all(wt.join("target/debug")).unwrap();
+    std::fs::write(wt.join("target/debug/a"), "x").unwrap();
+    std::fs::write(wt.join("target/debug/b"), "x").unwrap();
+    let st = git.status_in(&repo, &wt).expect("status");
+    assert_eq!(st.ignored, 2, "an ignored directory is one entry: {st:?}");
+    assert!(!st.is_dirty(), "ignored files are not uncommitted work");
+    let names = git.ignored_in(&repo, &wt).expect("names");
+    assert!(names.contains(&".env".to_owned()), "{names:?}");
+    assert!(names.contains(&"target/".to_owned()), "{names:?}");
+}
+
+/// A ref that looks like an option must never reach git as one.
+#[test]
+fn refs_that_look_like_options_are_refused() {
+    let Some((s, repo, git)) = repo("option-refs") else { return };
+    let wt = s.path().join("wt-opt");
+    let err = git.add_worktree(&repo, &wt, "--orphan", Some("main")).expect_err("a flag");
+    assert!(matches!(err, artm_core::Error::Config(_)), "{err}");
+    let err = git
+        .add_worktree(&repo, &wt, "feat/ok", Some("--upload-pack=touch /tmp/x"))
+        .expect_err("a flag as base");
+    assert!(matches!(err, artm_core::Error::Config(_)), "{err}");
+    assert!(!wt.exists());
+
+    // A base that looks like an option falls back rather than being passed.
+    git.add_worktree(&repo, &wt, "feat/ok", Some("main")).expect("add");
+    let ch = git.changes_in(&repo, &wt, Some("--all")).expect("falls back");
+    let fallback = git.changes_in(&repo, &wt, None).expect("no base");
+    assert_eq!(ch, fallback, "the same answer as having no base at all");
 }
 
 /// A worktree removed between the poll being scheduled and the fork. The spawn

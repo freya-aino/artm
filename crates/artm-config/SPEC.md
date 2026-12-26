@@ -378,10 +378,31 @@ choosing what runs, and
 [ADR-0026](../artm/SPEC.md#adr-0026--two-keys-and-a-verb)'s eager spawn makes
 the selection happen without anybody acting on it.
 
-The content digest is FNV-1a, not a cryptographic hash, and that is a deliberate
-non-claim: it detects honest edits, which is all it is for. The boundary is not
-the digest — it is that a project layer cannot set a gated key at all without an
-explicit grant, so a collision buys an attacker nothing they could execute.
+| `worktree.root`, `worktree.path_template` | where worktrees are created, and where automatic pruning deletes them |
+
+**Gated keys are matched bare, at every level.** The layer merge reads `+key` as
+"append to `key`" and `-key` as "remove from `key`", and creates `key` when it is
+absent, so `"+hook" = [...]` sets hooks and `[notify] "+command"` sets a notify
+argv. Until 2026-12-26 the gate matched only the literal spelling and both forms
+passed through a layer trusted without exec, and `"-hook"` could delete the
+user's own hooks. Stripping and the approval prompt (`exec_keys_set`) now compare
+`key.trim_start_matches(['+', '-'])` on every segment, and a test covers every
+gated key in all three spellings.
+
+`worktree.root` and `worktree.path_template` were gated on the same date:
+setting either moved where `git worktree add` writes and what the prune rails
+treat as "inside the root". `artm-worktree`'s `worktree_path` also refuses an
+expansion that is relative, contains `..`, or leaves the root.
+
+**The content digest is SHA-256**, stored as `sha256:<hex>`, and it is a
+security boundary. Until 2026-12-26 it was 64-bit FNV-1a, defended here as "a
+collision buys an attacker nothing they could execute". That was wrong: an
+approval *with* `allow_exec` is bound to the same digest, so a colliding edit
+kept exec rights, and the attacker wrote the approved file, which makes a
+chosen-prefix collision against 64 bits cheap. An entry from an older store
+holds a bare FNV value, which can never equal a `sha256:` digest, so it reads
+as **changed** and re-prompts; it is never honoured. SHA-256 comes from `ring`,
+which rustls already brought into the lock file.
 
 ## Hooks
 

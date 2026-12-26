@@ -199,6 +199,7 @@ impl WorktreeTable {
             jobs.push(crate::changes::Job {
                 worktree: id,
                 path: r.worktree.path.clone(),
+                repo: r.repo.clone(),
                 // The base is the ref artm branched from, and it exists only
                 // for a worktree artm made. An adopted one gets `None`, which
                 // the backend reads as "count against no remote" rather than

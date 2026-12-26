@@ -2875,7 +2875,7 @@ impl<D: Duplex> Attachment<D> {
             .iter()
             .map(|e| crate::picker::Row::new(e.line(PICKER_COLS), Choice::Agent(e.run)))
             .collect();
-        let picker = Picker::new("agents", rows);
+        let picker = Picker::new("agents", rows).entering("shows it");
         match self.tree.selected_agent() {
             Some(run) => picker.starting_at(Choice::Agent(run)),
             None => picker,
@@ -2899,7 +2899,7 @@ impl<D: Duplex> Attachment<D> {
                 crate::picker::Row::new(label, Choice::Session(s.session))
             })
             .collect();
-        let picker = Picker::new("sessions", rows);
+        let picker = Picker::new("sessions", rows).entering("switches to it");
         match self.session {
             Some(session) => picker.starting_at(Choice::Session(session)),
             None => picker,

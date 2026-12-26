@@ -387,6 +387,7 @@ impl Table<'_> {
             .with_header(header)
             .spanning()
             .saying_when_empty("no runs")
+            .entering("goes to it")
     }
 }
 

@@ -101,6 +101,8 @@ pub struct Picker {
     widest: usize,
     /// What the box says with no rows at all. See [`Self::saying_when_empty`].
     empty: &'static str,
+    /// What `<CR>` does, for the footer. See [`Self::entering`].
+    enter: &'static str,
 }
 
 impl Picker {
@@ -115,7 +117,16 @@ impl Picker {
             header: None,
             widest: WIDEST,
             empty: EMPTY,
+            enter: "chooses",
         }
+    }
+
+    /// Say what `<CR>` does in the footer's own words -- `goes to it` for a
+    /// list of places -- rather than the generic `chooses`.
+    #[must_use]
+    pub const fn entering(mut self, enter: &'static str) -> Self {
+        self.enter = enter;
+        self
     }
 
     /// What to say when there are no rows, in place of "nothing to choose
@@ -359,16 +370,22 @@ impl Picker {
         } else {
             format!("{} of {} shown", matching.len(), self.rows.len())
         };
-        let footer = if matching.is_empty() {
-            "<Esc> clears the filter · <Esc> again closes".to_owned()
-        } else if pages > 1 {
-            format!(
-                "{} of {of} · page {} of {pages} · <CR> takes · <Esc> abandons",
-                self.cursor + 1,
-                page + 1
-            )
+        // **What each key does, in words.** It said `<CR> takes · <Esc>
+        // abandons`, which named two keys in jargon and kept quiet about the
+        // third thing the box does: every letter typed filters it, and nothing
+        // on screen said so until one had been typed.
+        let enter = self.enter;
+        let keys = if self.filter.is_empty() {
+            format!("<CR> {enter} \u{b7} type to filter \u{b7} <Esc> closes")
         } else {
-            format!("{} of {of} · <CR> takes · <Esc> abandons", self.cursor + 1)
+            format!("<CR> {enter} \u{b7} <Esc> clears the filter")
+        };
+        let footer = if matching.is_empty() {
+            "<Esc> clears the filter \u{b7} <Esc> again closes".to_owned()
+        } else if pages > 1 {
+            format!("{} of {of} \u{b7} page {} of {pages} \u{b7} {keys}", self.cursor + 1, page + 1)
+        } else {
+            format!("{} of {of} \u{b7} {keys}", self.cursor + 1)
         };
 
         let mut panel = Panel::boxed(&caption, &body, &footer, area)?;
@@ -424,6 +441,19 @@ mod tests {
         )
     }
 
+    /// Once something has been typed the footer stops offering the filter
+    /// and says what `<Esc>` will do to it; a picker can name its own `<CR>`.
+    #[test]
+    fn the_footer_says_what_each_key_does_now() {
+        let mut p = picker(3).entering("goes to it");
+        let text = p.panel(AREA).unwrap().lines.join("\n");
+        assert!(text.contains("<CR> goes to it"), "{text}");
+        p.key(Key { code: KeyCode::Char('a'), mods: Mods::empty() });
+        let text = p.panel(AREA).unwrap().lines.join("\n");
+        assert!(text.contains("<Esc> clears the filter"), "{text}");
+        assert!(!text.contains("type to filter"), "{text}");
+    }
+
     /// What the box says with rows in it: the caption, a row per agent, the
     /// keys that end it, and a highlight on exactly one row.
     #[test]
@@ -435,7 +465,9 @@ mod tests {
         for i in 0..3 {
             assert!(text.contains(&format!("agent {i}")), "{text}");
         }
-        assert!(text.contains("<CR> takes"), "{text}");
+        assert!(text.contains("<CR> chooses"), "{text}");
+        assert!(text.contains("type to filter"), "the filter is said before it is used: {text}");
+        assert!(text.contains("<Esc> closes"), "{text}");
         let hl = panel.highlight.expect("a row is current");
         assert_eq!(hl.y, Panel::BODY_TOP, "the first row, which is where the cursor starts");
         assert_eq!(hl.h, 1);

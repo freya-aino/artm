@@ -66,6 +66,7 @@ version = "0.1.3"
 dependencies = [
  "artm-core",
  "bitflags",
+ "ring",
  "serde",
  "serde_json",
  "toml",

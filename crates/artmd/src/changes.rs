@@ -79,6 +79,9 @@ pub const MAX_PER_SWEEP: usize = 4;
 pub struct Job {
     pub worktree: WorktreeId,
     pub path: PathBuf,
+    /// The repository the worktree belongs to. Its `.git` is checked against
+    /// this before git runs there; see `GitBackend::changes_in`.
+    pub repo: PathBuf,
     /// The ref the worktree was branched from, which is what `commits` is
     /// counted against. `None` for one artm adopted: nobody recorded a base,
     /// and inventing one would be a heuristic.
@@ -175,7 +178,7 @@ impl Sampler for NoSampler {
 /// has just removed by hand, which is not a fault.
 #[must_use]
 pub fn perform(git: &dyn artm_worktree::GitBackend, job: &Job) -> Option<artm_worktree::Changes> {
-    match git.changes(&job.path, job.base.as_deref()) {
+    match git.changes_in(&job.repo, &job.path, job.base.as_deref()) {
         Ok(changes) => Some(changes),
         Err(e) => {
             tracing::debug!(
@@ -242,6 +245,7 @@ mod tests {
         Job {
             worktree: WorktreeId::from_parts(1, 1),
             path: PathBuf::from("/wt/feat"),
+            repo: PathBuf::from("/repo"),
             base: Some("main".to_owned()),
         }
     }

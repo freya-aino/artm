@@ -24,6 +24,11 @@
 #   third-party packages in Cargo.lock:                   179
 #     (193 [[package]] entries, of which 14 are artm's own members)
 #
+# 2026-12-26: `ring` became a direct dependency of artm-config for the
+# SHA-256 trust digest (code review C5). It was already in Cargo.lock through
+# rustls at the same version, so the lock count did not move; the direct count
+# went from 19 to 20.
+#
 # Ceilings are set just above those, with room for one or two arrivals:
 MAX_DIRECT=20
 MAX_LOCK=190

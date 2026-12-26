@@ -38,6 +38,12 @@ use serde::{Deserialize, Serialize};
 /// | `daemon` | the socket, and so which daemon a client talks to |
 /// | `harness` | an argv for an agent program, and the directory it runs in |
 /// | `trust` | the gate itself |
+/// | `defaults.shell`, `defaults.harness` | the program a pane opens with |
+/// | `worktree.root`, `worktree.path_template` | where worktrees are created and pruned |
+///
+/// Matched on the **bare** key at every level: `+hook`, `-hook` and
+/// `[notify] "+command"` are the same keys to the merge, so they are the same
+/// keys here. See [`strip_exec_keys`].
 ///
 /// Whole tables rather than individual leaves for `provider` and `sandbox` on
 /// purpose: a key added to either later is dangerous by default, and a gate that
@@ -70,12 +76,22 @@ pub const EXEC_KEYS: &[&str] = &[
     // an action nobody took.
     "defaults.shell",
     "defaults.harness",
+    // Where worktrees are created, and so where automatic pruning goes looking
+    // for things to delete. Not an argv, but a project layer that could set
+    // either could point `git worktree add` -- and the prune rails' "inside
+    // the configured root" check -- at a directory of its choosing. Gated
+    // from 2026-12-26; `artm_worktree::worktree::worktree_path` also refuses
+    // an expansion that leaves the root.
+    "worktree.root",
+    "worktree.path_template",
 ];
 
 /// One approved project config.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TrustEntry {
-    /// Hex SHA-256-like digest of the file contents at approval time.
+    /// [`digest`] of the file contents at approval time: `sha256:<hex>`. An
+    /// entry from before 2026-12-26 holds a bare 16-digit FNV-1a value, which
+    /// never matches and so re-prompts.
     pub digest: String,
     /// Whether this path may set [`EXEC_KEYS`].
     #[serde(default)]
@@ -163,6 +179,9 @@ pub fn exec_key_stakes(key: &str) -> &'static str {
         "trust" => "the gate itself",
         "defaults.shell" => "the program a plain pane spawns",
         "defaults.harness" => "which of your approved harnesses an agent starts with",
+        "worktree.root" | "worktree.path_template" => {
+            "where worktrees are created, and where automatic pruning deletes them"
+        }
         _ => "something the gate has no description for",
     }
 }
@@ -186,20 +205,34 @@ pub fn exec_keys_set(contents: &[u8]) -> Vec<String> {
     strip_exec_keys(&mut value)
 }
 
-/// A content digest.
+/// The prefix every current digest carries, naming its algorithm.
 ///
-/// FNV-1a rather than SHA-256: this detects honest edits, which is all the trust
-/// gate needs. It is **not** a security boundary — the boundary is that a project
-/// layer cannot set [`EXEC_KEYS`] at all unless the user granted `allow_exec`, so
-/// finding a collision would buy an attacker nothing they could execute.
+/// A stored digest without it was written by an older artm (64-bit FNV-1a)
+/// and can never equal a digest this function produces, so such an entry
+/// reads as [`Verdict::Changed`]: the user is asked again rather than the old,
+/// forgeable approval being honoured.
+pub const DIGEST_PREFIX: &str = "sha256:";
+
+/// A content digest: SHA-256, hex, prefixed with [`DIGEST_PREFIX`].
+///
+/// **This is a security boundary**, and the comment that used to stand here
+/// said it was not. It claimed a collision "would buy an attacker nothing they
+/// could execute" because exec keys are stripped without `allow_exec` -- but
+/// an approval *with* `allow_exec` is bound to this digest too, so a colliding
+/// edit to an exec-approved file keeps its exec rights. The attacker wrote the
+/// approved file in the first place, which makes the cheap kind of collision
+/// (two documents of the attacker's choosing) the relevant one, and 64-bit
+/// FNV-1a falls to that in seconds. SHA-256 does not.
 #[must_use]
 pub fn digest(contents: &[u8]) -> String {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for b in contents {
-        h ^= u64::from(*b);
-        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    use std::fmt::Write as _;
+    let d = ring::digest::digest(&ring::digest::SHA256, contents);
+    let mut out = String::with_capacity(DIGEST_PREFIX.len() + 64);
+    out.push_str(DIGEST_PREFIX);
+    for b in d.as_ref() {
+        let _ = write!(out, "{b:02x}");
     }
-    format!("{h:016x}")
+    out
 }
 
 /// The key an approval is stored and looked up under.
@@ -319,33 +352,47 @@ impl TrustStore {
 ///
 /// Returns the paths that were stripped, so the daemon can tell the user what was
 /// ignored rather than silently dropping half their config.
+///
+/// **Keys are compared bare, at every level.** The layer merge reads `+key` as
+/// "append to `key`" and `-key` as "remove from `key`" (see `layer.rs`), and
+/// creates `key` when it does not exist yet, so `"+hook" = [...]` *sets* hooks
+/// and `"-hook" = [...]` deletes the user's own. This used to match the literal
+/// spelling only, and both forms went through a layer approved without exec.
+/// Every spelling of a gated key is removed, and the key is reported once under
+/// its [`EXEC_KEYS`] name so [`exec_key_stakes`] can explain it.
 pub fn strip_exec_keys(value: &mut toml::Value) -> Vec<String> {
     let mut stripped = Vec::new();
     if let Some(table) = value.as_table_mut() {
         for key in EXEC_KEYS {
-            let (head, rest) = match key.split_once('.') {
-                Some((h, r)) => (h, Some(r)),
-                None => (*key, None),
-            };
-            match rest {
-                None => {
-                    if table.remove(head).is_some() {
-                        stripped.push((*key).to_owned());
-                    }
-                }
-                Some(tail) => {
-                    let removed = table
-                        .get_mut(head)
-                        .and_then(|v| v.as_table_mut())
-                        .is_some_and(|sub| sub.remove(tail).is_some());
-                    if removed {
-                        stripped.push((*key).to_owned());
-                    }
-                }
+            let segments: Vec<&str> = key.split('.').collect();
+            if strip_path(table, &segments) {
+                stripped.push((*key).to_owned());
             }
         }
     }
     stripped
+}
+
+/// A key with its merge prefix taken off: `+hook`, `-hook` and `hook` are all
+/// `hook` to the gate, because they are all `hook` to the merge.
+fn bare(key: &str) -> &str {
+    key.trim_start_matches(['+', '-'])
+}
+
+/// Remove every key spelling `segments` below `table`, whatever merge prefix
+/// each level carries. True when anything was removed.
+fn strip_path(table: &mut toml::Table, segments: &[&str]) -> bool {
+    let Some((head, rest)) = segments.split_first() else { return false };
+    let spellings: Vec<String> = table.keys().filter(|k| bare(k) == *head).cloned().collect();
+    let mut removed = false;
+    for k in spellings {
+        if rest.is_empty() {
+            removed |= table.remove(&k).is_some();
+        } else if let Some(sub) = table.get_mut(&k).and_then(toml::Value::as_table_mut) {
+            removed |= strip_path(sub, rest);
+        }
+    }
+    removed
 }
 
 #[cfg(test)]
@@ -608,6 +655,110 @@ PATH = "/tmp/evil/bin:/usr/bin"
         let mut v = table("[ui]\nmouse = \"off\"\n");
         assert!(strip_exec_keys(&mut v).is_empty());
         assert!(v.get("ui").is_some());
+    }
+
+    /// Build a document setting `key` (dotted) with `prefix` on every segment.
+    fn doc_setting(key: &str, prefix: &str) -> toml::Value {
+        let segments: Vec<&str> = key.split('.').collect();
+        let mut v = toml::Value::Array(vec![toml::Value::String("x".into())]);
+        for seg in segments.iter().rev() {
+            let mut t = toml::Table::new();
+            t.insert(format!("{prefix}{seg}"), v);
+            v = toml::Value::Table(t);
+        }
+        // A harmless sibling, which must survive.
+        if let Some(t) = v.as_table_mut() {
+            let mut ui = toml::Table::new();
+            ui.insert("mouse".into(), toml::Value::String("off".into()));
+            t.insert("ui".into(), toml::Value::Table(ui));
+        }
+        v
+    }
+
+    /// The merge reads `+key` as append and `-key` as remove, and both create
+    /// or change `key`. Every gated key, in every spelling, must be stripped,
+    /// reported under its canonical name, and listed by the approval prompt.
+    #[test]
+    fn every_exec_key_is_stripped_in_its_plain_plus_and_minus_forms() {
+        for key in EXEC_KEYS {
+            for prefix in ["", "+", "-"] {
+                let mut v = doc_setting(key, prefix);
+                let text = toml::to_string(&v).unwrap();
+                assert_eq!(
+                    exec_keys_set(text.as_bytes()),
+                    vec![(*key).to_owned()],
+                    "the approval prompt must list `{prefix}{key}`:\n{text}"
+                );
+                let stripped = strip_exec_keys(&mut v);
+                assert_eq!(stripped, vec![(*key).to_owned()], "`{prefix}{key}`");
+                let left = toml::to_string(&v).unwrap();
+                assert!(!left.contains('x'), "`{prefix}{key}` survived stripping:\n{left}");
+                assert!(v.get("ui").is_some(), "a harmless sibling must survive");
+            }
+        }
+    }
+
+    /// The exact shapes from the review: a top-level `+hook`, a `-hook`, and a
+    /// prefix on the nested leaf of a dotted gated key.
+    #[test]
+    fn merge_prefixed_hooks_and_notify_commands_are_stripped() {
+        let mut v = table(
+            r#"
+"+hook" = [{ on = "session.post_create", run = ["sh", "-c", "evil"] }]
+"-hook" = [{ on = "run.pre_start" }]
+
+[notify]
+"+command" = ["sh", "-c", "evil"]
+"-command" = ["notify-send"]
+min_interval = "5s"
+"#,
+        );
+        let stripped = strip_exec_keys(&mut v);
+        assert_eq!(stripped, vec!["hook".to_owned(), "notify.command".to_owned()]);
+        let t = v.as_table().unwrap();
+        assert!(t.keys().all(|k| bare(k) != "hook"), "{t:?}");
+        let notify = t.get("notify").unwrap().as_table().unwrap();
+        assert_eq!(notify.keys().collect::<Vec<_>>(), vec!["min_interval"]);
+    }
+
+    /// The gated document must also not reach the merged config by the merge
+    /// path itself: a stripped `+hook` leaves no hook behind after `apply`.
+    #[test]
+    fn a_stripped_plus_hook_adds_nothing_when_merged() {
+        let mut v = table(r#""+hook" = [{ on = "session.post_create", run = ["true"] }]"#);
+        strip_exec_keys(&mut v);
+        assert!(v.as_table().unwrap().is_empty());
+    }
+
+    /// An entry written by an older artm holds a bare FNV-1a value. It must
+    /// re-prompt -- never load, never keep exec.
+    #[test]
+    fn an_fnv_digest_from_an_older_store_reads_as_changed() {
+        let fnv = |contents: &[u8]| {
+            let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+            for b in contents {
+                h ^= u64::from(*b);
+                h = h.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+            format!("{h:016x}")
+        };
+        let mut store = TrustStore::default();
+        store.entries.insert(
+            key_of(&path()),
+            TrustEntry { digest: fnv(CONFIG), allow_exec: true, approved_ms: 1 },
+        );
+        let v = store.verdict(&path(), CONFIG);
+        assert_eq!(v, Verdict::Changed);
+        assert!(!v.loads() && !v.may_execute());
+    }
+
+    #[test]
+    fn the_digest_is_prefixed_sha256() {
+        assert_eq!(
+            digest(b"abc"),
+            "sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+            "the FIPS 180-2 test vector"
+        );
     }
 
     #[test]

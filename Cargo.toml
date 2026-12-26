@@ -71,6 +71,11 @@ vte = { version = "0.15.0", default-features = false, features = ["std"] }
 # does not need. `spawn_local` keeps tasks `!Send` and that invariant intact.
 tokio = { version = "1.54.1", default-features = false, features = ["rt", "macros", "net", "time", "io-util", "sync", "fs", "process", "signal"] }
 reqwest = { version = "0.12.28", default-features = false, features = ["json", "rustls-tls", "charset", "http2"] }
+# SHA-256 for the project-config trust digest (artm-config's `trust::digest`),
+# which gates exec and so must be collision-resistant. Named directly rather
+# than added: rustls already brings this exact version into Cargo.lock, so it
+# costs one line here and no new package. `sha2` would have added seven.
+ring = { version = "0.17.14", default-features = false }
 
 [workspace.lints.rust]
 # The zero-C invariant is retired, but the unsafe discipline is not. artm still

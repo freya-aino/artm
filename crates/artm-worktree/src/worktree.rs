@@ -58,7 +58,15 @@ pub struct Status {
     /// Commits not reachable from the default branch. Only meaningful without an
     /// upstream.
     pub unmerged_commits: u32,
+    /// Stashes made from this worktree's branch or `HEAD` -- not every stash
+    /// in the repository, which `refs/stash` is shared across.
     pub stash_count: u32,
+    /// Gitignored paths in the tree: `.env`, a local database, build output.
+    /// An ignored directory is one entry, not its contents. `git worktree
+    /// remove` deletes all of them without a word, which is why the rails count
+    /// them.
+    #[serde(default)]
+    pub ignored: u32,
     pub sampled_ms: u64,
 }
 
@@ -267,9 +275,16 @@ pub enum Refusal {
         age_ms: u64,
         required_ms: u64,
     },
-    /// Stashes referencing this worktree would be orphaned.
+    /// Stashes made from this worktree's branch or `HEAD`.
     HasStashes {
         count: u32,
+    },
+    /// Gitignored files that `git worktree remove` would delete without
+    /// asking. `paths` names some of them where the caller sampled them; it
+    /// may be empty, and `count` is the fact the rail acts on.
+    IgnoredFiles {
+        count: u32,
+        paths: Vec<String>,
     },
     /// Status could not be read, so cleanliness is unknown.
     StatusUnknown,
@@ -303,8 +318,20 @@ impl std::fmt::Display for Refusal {
                 age_ms / 1000,
                 required_ms / 1000
             ),
-            Self::HasStashes { count } => {
-                write!(f, "{count} stash entries reference it and would be orphaned")
+            Self::HasStashes { count } => write!(
+                f,
+                "{count} stash entries were made on this worktree's branch; apply or drop them \
+                 first (`git stash list`)"
+            ),
+            Self::IgnoredFiles { count, paths } => {
+                write!(f, "{count} gitignored path(s) would be deleted with it")?;
+                if !paths.is_empty() {
+                    write!(f, ", including {}", paths.join(", "))?;
+                    if paths.len() < *count as usize {
+                        f.write_str(", ...")?;
+                    }
+                }
+                f.write_str(". Move or delete them first; `git status --ignored` lists them.")
             }
             Self::StatusUnknown => {
                 f.write_str("git status could not be read, so cleanliness is unknown")
@@ -431,6 +458,12 @@ pub fn check_removable(ctx: &RemovalContext<'_>) -> Vec<Refusal> {
             if st.stash_count > 0 {
                 refusals.push(Refusal::HasStashes { count: st.stash_count });
             }
+            // `git worktree remove` deletes ignored files without asking, and
+            // they are exactly the ones that exist nowhere else: `.env`, a
+            // local database. No `--force` here either -- the user moves them.
+            if st.ignored > 0 {
+                refusals.push(Refusal::IgnoredFiles { count: st.ignored, paths: Vec::new() });
+            }
         }
     }
 
@@ -452,7 +485,27 @@ pub fn branch_slug(branch: &str) -> String {
         .unwrap_or_else(|_| branch.replace('/', "-"))
 }
 
+/// Name the gitignored paths behind an [`Refusal::IgnoredFiles`], at most
+/// `limit` of them, so the message says which files rather than how many.
+pub fn name_ignored(refusals: &mut [Refusal], paths: &[String], limit: usize) {
+    for r in refusals {
+        if let Refusal::IgnoredFiles { paths: named, .. } = r {
+            *named = paths.iter().take(limit).cloned().collect();
+        }
+    }
+}
+
 /// Where artm would put a worktree for `branch`.
+///
+/// **The expansion is checked by the same rules the removal rails apply**:
+/// absolute, no `..`, deep enough, not `$HOME`, not inside a `.git`, and
+/// strictly below `worktree_root`. A template is configuration and a branch
+/// name is input, and either could otherwise send `git worktree add` -- and
+/// later automatic pruning, which trusts "under the root" -- somewhere else.
+///
+/// # Errors
+///
+/// A template that does not expand, or an expansion the rules refuse.
 pub fn worktree_path(
     template: &str,
     worktree_root: &Path,
@@ -464,7 +517,26 @@ pub fn worktree_path(
         .set("workspace_name", workspace_name)
         .set("branch", branch)
         .set("branch_slug", branch_slug(branch));
-    Ok(PathBuf::from(crate::template::expand(template, &vars)?))
+    let path = PathBuf::from(crate::template::expand(template, &vars)?);
+    let refuse = |reason: String| {
+        Error::Config(format!(
+            "worktree.path_template expands to {}, which is refused: {reason}",
+            path.display()
+        ))
+    };
+    if !worktree_root.is_absolute() {
+        return Err(refuse(format!(
+            "the worktree root {} is not absolute",
+            worktree_root.display()
+        )));
+    }
+    if let Some(Refusal::UnsafePath { reason }) = check_path(&path, worktree_root, false) {
+        return Err(refuse(reason));
+    }
+    if path == worktree_root {
+        return Err(refuse("it is the worktree root itself".into()));
+    }
+    Ok(path)
 }
 
 /// Reading and mutating worktrees.
@@ -495,6 +567,28 @@ pub trait GitBackend: std::fmt::Debug {
     /// a path that is not a repository, a worktree removed from under the
     /// daemon, and a `git` that is not installed all arrive here.
     fn changes(&self, worktree: &Path, base: Option<&str>) -> Result<Changes>;
+    /// [`Self::status`], with the worktree **pinned to `repo`**.
+    ///
+    /// The worktree is writable by the sandboxed agent, so its `.git` file is
+    /// not evidence of anything. A backend that can should check it against
+    /// the repository's own record of the worktree and refuse when they
+    /// disagree; [`GitCli`] does. The default ignores `repo`, which is right
+    /// for a scripted backend and nothing else.
+    fn status_in(&self, repo: &Path, worktree: &Path) -> Result<Status> {
+        let _ = repo;
+        self.status(worktree)
+    }
+    /// [`Self::changes`], pinned to `repo` like [`Self::status_in`].
+    fn changes_in(&self, repo: &Path, worktree: &Path, base: Option<&str>) -> Result<Changes> {
+        let _ = repo;
+        self.changes(worktree, base)
+    }
+    /// The gitignored paths in a worktree, for naming them in a refusal. An
+    /// ignored directory is one entry. The default knows of none.
+    fn ignored_in(&self, repo: &Path, worktree: &Path) -> Result<Vec<String>> {
+        let _ = (repo, worktree);
+        Ok(Vec::new())
+    }
     fn add_worktree(
         &self,
         repo: &Path,
@@ -625,6 +719,8 @@ pub fn parse_status_v2(out: &str, sampled_ms: u64) -> Status {
             }
             Some("u") => s.conflicted += 1,
             Some("?") => s.untracked += 1,
+            // Only present when `--ignored` was asked for.
+            Some("!") => s.ignored += 1,
             _ => {}
         }
     }
@@ -764,24 +860,70 @@ impl GitCli {
         Self { binary: PathBuf::from("git") }
     }
 
-    /// Run git in `cwd` and return stdout, or a `Subprocess` error carrying
-    /// stderr. `GIT_*` overrides are cleared so a worktree an agent is sitting
-    /// in cannot steer artm's own git calls through its environment.
+    /// Run git in `cwd` against the repository found there, and return stdout,
+    /// or a `Subprocess` error carrying stderr.
+    ///
+    /// For the **user's repository** only: `list`, `add`, `remove`, `prune`.
+    /// Anything aimed at a worktree goes through [`Self::run_pinned`], because
+    /// a worktree is writable from inside the sandbox and this function would
+    /// read whatever `.git` it found there.
     fn run(&self, cwd: Option<&Path>, args: &[&str]) -> Result<String> {
+        self.exec(cwd, &[], args)
+    }
+
+    /// Run git against a worktree whose git directory has been [pinned](Pin).
+    ///
+    /// `--git-dir` and `--work-tree` are explicit, so `<worktree>/.git` is
+    /// never consulted -- the sandbox can rewrite it, and a gitfile pointing at
+    /// a directory whose `config` sets `core.fsmonitor` would otherwise run a
+    /// program of the agent's choosing **on the host, outside bwrap**, on every
+    /// status poll. The `-c` overrides are defence in depth against config
+    /// that reaches git some other way; command-line config wins over every
+    /// file, and git hands it on to any git it runs itself.
+    fn run_pinned(&self, pin: &Pin, args: &[&str]) -> Result<String> {
+        let mut prefix: Vec<std::ffi::OsString> = Vec::new();
+        for c in HARDENING {
+            prefix.push("-c".into());
+            prefix.push((*c).into());
+        }
+        let mut git_dir = std::ffi::OsString::from("--git-dir=");
+        git_dir.push(&pin.git_dir);
+        let mut work_tree = std::ffi::OsString::from("--work-tree=");
+        work_tree.push(&pin.work_tree);
+        prefix.push(git_dir);
+        prefix.push(work_tree);
+        self.exec(Some(&pin.work_tree), &prefix, args)
+    }
+
+    fn exec(
+        &self,
+        cwd: Option<&Path>,
+        prefix: &[std::ffi::OsString],
+        args: &[&str],
+    ) -> Result<String> {
         let mut cmd = std::process::Command::new(&self.binary);
-        cmd.args(args);
+        cmd.arg("--no-pager").args(prefix).args(args);
         if let Some(d) = cwd {
             cmd.current_dir(d);
         }
+        // `GIT_*` overrides are cleared so a worktree an agent is sitting in
+        // cannot steer artm's own git calls through its environment.
         cmd.env_remove("GIT_DIR")
             .env_remove("GIT_WORK_TREE")
             .env_remove("GIT_INDEX_FILE")
             .env_remove("GIT_OBJECT_DIRECTORY")
             .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
+            .env_remove("GIT_COMMON_DIR")
+            .env_remove("GIT_EXTERNAL_DIFF")
             .env("GIT_OPTIONAL_LOCKS", "0")
+            // A partial clone fetches missing objects on demand, which means a
+            // network round trip and a transport helper from a status poll.
+            // Ignored by a git older than 2.44.
+            .env("GIT_NO_LAZY_FETCH", "1")
+            .env("GIT_TERMINAL_PROMPT", "0")
             .env("LC_ALL", "C");
 
-        tracing::debug!(binary = ?self.binary, ?args, cwd = ?cwd, "git");
+        tracing::debug!(binary = ?self.binary, ?prefix, ?args, cwd = ?cwd, "git");
         let out = cmd.output().map_err(|e| match e.kind() {
             // ENOENT from a spawn is ambiguous: it is the binary *or* the
             // directory it was told to run in. Naming the wrong one sends a
@@ -789,10 +931,7 @@ impl GitCli {
             // is routine now that a worktree's status is polled — a removal
             // between the poll being scheduled and the fork is exactly this.
             std::io::ErrorKind::NotFound => match cwd {
-                Some(d) if !d.is_dir() => Error::NotFound(format!(
-                    "{} is gone: git cannot be run in a directory that no longer exists",
-                    d.display()
-                )),
+                Some(d) if !d.is_dir() => gone(d),
                 _ => Error::NotFound(format!(
                     "git binary {:?} not found; artm needs git >= {}.{}",
                     self.binary, MIN_GIT_VERSION.0, MIN_GIT_VERSION.1
@@ -812,6 +951,117 @@ impl GitCli {
         }
     }
 
+    /// The repository's common git directory, canonical.
+    fn common_dir(&self, repo: &Path) -> Result<PathBuf> {
+        let out =
+            self.run(Some(repo), &["rev-parse", "--path-format=absolute", "--git-common-dir"])?;
+        std::fs::canonicalize(out.trim()).map_err(Error::Io)
+    }
+
+    /// Work out, and check, which git directory a worktree belongs to.
+    ///
+    /// `repo` is the anchor: the repository artm ran `git worktree add` in,
+    /// which the sandbox cannot write. With it, the worktree's `.git` must be a
+    /// plain file naming `<repo's common dir>/worktrees/<name>`, and that admin
+    /// directory's own `gitdir` -- git's record of where the worktree is --
+    /// must name this worktree back. A primary checkout's `.git` directory must
+    /// *be* the common dir. Anything else is refused: a symlink, a directory
+    /// where a gitfile belongs, a gitfile naming another repository or a
+    /// directory inside the worktree.
+    ///
+    /// Without `repo` the same structural checks run, but nothing anchors the
+    /// common directory, so a forgery placed somewhere else the sandbox can
+    /// write would pass them. The hardening flags still apply. Callers that
+    /// know the repository -- the daemon always does -- use the `_in` methods.
+    fn pin(&self, repo: Option<&Path>, worktree: &Path) -> Result<Pin> {
+        let wt = std::fs::canonicalize(worktree).map_err(|e| match e.kind() {
+            std::io::ErrorKind::NotFound => gone(worktree),
+            _ => Error::Io(e),
+        })?;
+        let refuse = |why: String| {
+            Error::Refused(format!(
+                "{}: {why}; artm will not run git there until it is repaired",
+                wt.display()
+            ))
+        };
+        let anchor = repo.map(|r| self.common_dir(r)).transpose()?;
+        let dotgit = wt.join(".git");
+        let meta = std::fs::symlink_metadata(&dotgit)
+            .map_err(|_| refuse("not a git worktree: it has no .git".into()))?;
+
+        if meta.is_dir() {
+            let git_dir = std::fs::canonicalize(&dotgit).map_err(Error::Io)?;
+            if let Some(common) = &anchor
+                && git_dir != *common
+            {
+                return Err(refuse(format!(
+                    ".git is a directory, and the repository's git directory is {}",
+                    common.display()
+                )));
+            }
+            return Ok(Pin { git_dir, work_tree: wt });
+        }
+        if !meta.is_file() {
+            return Err(refuse(".git is neither a file nor a directory (a symlink?)".into()));
+        }
+
+        // Gitfiles are one short line. Anything long is not one.
+        let text = read_small(&dotgit).map_err(|_| refuse(".git cannot be read".into()))?;
+        let Some(named) = text.strip_prefix("gitdir:").map(str::trim) else {
+            return Err(refuse(".git is not a gitfile".into()));
+        };
+        let named = wt.join(named);
+        let admin = std::fs::canonicalize(&named)
+            .map_err(|_| refuse(format!(".git names {}, which does not exist", named.display())))?;
+        if admin.starts_with(&wt) {
+            return Err(refuse(".git names a directory inside the worktree".into()));
+        }
+        let common = match admin.parent() {
+            Some(p) if p.file_name().is_some_and(|n| n == "worktrees") => {
+                p.parent().map(Path::to_path_buf)
+            }
+            _ => None,
+        };
+        let Some(common) = common else {
+            return Err(refuse(format!(
+                ".git names {}, which is not a worktree's git directory",
+                admin.display()
+            )));
+        };
+        if let Some(anchor) = &anchor
+            && common != *anchor
+        {
+            return Err(refuse(format!(
+                ".git names {}, which belongs to a different repository than {}",
+                admin.display(),
+                anchor.display()
+            )));
+        }
+        // `commondir` is what git itself follows from the admin directory.
+        let commondir = read_small(&admin.join("commondir"))
+            .ok()
+            .and_then(|c| std::fs::canonicalize(admin.join(c.trim())).ok());
+        if commondir.as_deref() != Some(common.as_path()) {
+            return Err(refuse(format!(
+                "{} does not lead back to {}",
+                admin.display(),
+                common.display()
+            )));
+        }
+        // Git's own record of where this worktree is, kept where the sandbox
+        // cannot reach it. It must name this worktree's `.git`.
+        let back = read_small(&admin.join("gitdir"))
+            .ok()
+            .and_then(|b| std::fs::canonicalize(b.trim()).ok());
+        if back.as_deref() != Some(dotgit.as_path()) {
+            return Err(refuse(format!(
+                "the repository records {} as belonging to a different worktree",
+                admin.display()
+            )));
+        }
+        Ok(Pin { git_dir: admin, work_tree: wt })
+    }
+
     /// Whether `refs/heads/<branch>` already exists.
     fn branch_exists(&self, repo: &Path, branch: &str) -> Result<bool> {
         let r = format!("refs/heads/{branch}");
@@ -822,6 +1072,96 @@ impl GitCli {
             Err(Error::Subprocess { ref stderr, .. }) if stderr.is_empty() => Ok(false),
             Err(e) => Err(e),
         }
+    }
+
+    /// The removal sample, against a pinned worktree.
+    ///
+    /// Every part of it must be read or the whole is an error: the rails turn
+    /// an error into [`Refusal::StatusUnknown`], and a part that failed and
+    /// was counted as zero is how the only copy of some commits gets deleted.
+    fn sample_status(&self, pin: &Pin) -> Result<Status> {
+        // `--ignored=matching` lists an ignored directory as one entry rather
+        // than walking it. `--ignore-submodules=all` because a submodule's
+        // status is read through *its* `.git`, which lives in the worktree;
+        // `git worktree remove` refuses a worktree with submodules anyway.
+        let out = self.run_pinned(
+            pin,
+            &[
+                "status",
+                "--porcelain=v2",
+                "--branch",
+                "--untracked-files=all",
+                "--ignored=matching",
+                "--ignore-submodules=all",
+            ],
+        )?;
+        let mut st = parse_status_v2(&out, 0);
+        let (head_oid, branch) = parse_branch_head(&out);
+
+        let stashes = self.run_pinned(pin, &["stash", "list", "--format=%P%x09%gs"])?;
+        st.stash_count = count_own_stashes(&stashes, head_oid.as_deref(), branch.as_deref());
+
+        if !st.has_upstream {
+            // Commits reachable from HEAD but from no remote-tracking ref: the
+            // work that would vanish with the worktree.
+            let s = self.run_pinned(pin, &["rev-list", "--count", "HEAD", "--not", "--remotes"])?;
+            st.unmerged_commits = s.trim().parse().map_err(|_| Error::Subprocess {
+                program: "git rev-list --count HEAD --not --remotes".into(),
+                status: "0".into(),
+                stderr: format!("not a count: {:?}", s.trim()),
+            })?;
+        }
+        Ok(st)
+    }
+
+    fn sample_changes(&self, pin: &Pin, base: Option<&str>) -> Result<Changes> {
+        // Two differences from `status`, and both are about what a poll may
+        // cost. `--branch` is dropped: the ahead/behind pair it computes is not
+        // the number this question wants. And `--untracked-files=normal`
+        // replaces `=all`, so an untracked directory is reported as one entry
+        // instead of being walked to the leaves — a `target/` nobody has
+        // ignored is the difference between one line and two hundred thousand.
+        // The removal rails keep `=all`, because they must not lose a file;
+        // this is a magnitude for a sidebar and a directory is a change either
+        // way.
+        let out = self.run_pinned(
+            pin,
+            &["status", "--porcelain=v2", "--untracked-files=normal", "--ignore-submodules=all"],
+        )?;
+        let status = parse_status_v2(&out, 0);
+
+        // The commit count, from the base ref where there is one. A base git
+        // cannot resolve — a branch somebody deleted, a worktree artm adopted —
+        // falls back rather than failing: the fallback is a worse answer than
+        // the range and a far better one than reporting no changes at all.
+        // `--end-of-options` so a base that looks like an option is a revision.
+        let range = base.filter(|b| !b.starts_with('-')).map(|b| format!("{b}..HEAD"));
+        let counted = match &range {
+            Some(r) => self.run_pinned(pin, &["rev-list", "--count", "--end-of-options", r]).ok(),
+            None => None,
+        };
+        let counted = match counted {
+            Some(s) => Some(s),
+            None => {
+                self.run_pinned(pin, &["rev-list", "--count", "HEAD", "--not", "--remotes"]).ok()
+            }
+        };
+        let commits = counted.and_then(|s| s.trim().parse().ok()).unwrap_or(0);
+        Ok(Changes::of(&status, commits))
+    }
+
+    fn sample_ignored(&self, pin: &Pin) -> Result<Vec<String>> {
+        let out = self.run_pinned(
+            pin,
+            &[
+                "status",
+                "--porcelain=v2",
+                "--untracked-files=all",
+                "--ignored=matching",
+                "--ignore-submodules=all",
+            ],
+        )?;
+        Ok(out.lines().filter_map(|l| l.strip_prefix("! ")).map(ToOwned::to_owned).collect())
     }
 
     /// Every uncommitted file in `worktree`, with its line counts where git has
@@ -840,17 +1180,32 @@ impl GitCli {
     ///
     /// # Errors
     ///
-    /// When the status cannot be read. A missing *diff* is not an error: the
-    /// files are still worth listing without their line counts, and a
-    /// repository with no commit yet has no `HEAD` to diff against.
+    /// When the status cannot be read, or the worktree's `.git` fails the
+    /// structural checks in [`GitCli`]'s pinning. A missing *diff* is not an
+    /// error: the files are still worth listing without their line counts, and
+    /// a repository with no commit yet has no `HEAD` to diff against.
     pub fn file_changes(&self, worktree: &Path) -> Result<Vec<FileChange>> {
-        let out =
-            self.run(Some(worktree), &["status", "--porcelain=v2", "--untracked-files=normal"])?;
+        let pin = self.pin(None, worktree)?;
+        let out = self.run_pinned(
+            &pin,
+            &["status", "--porcelain=v2", "--untracked-files=normal", "--ignore-submodules=all"],
+        )?;
         let mut files = parse_status_files(&out);
 
         // Staged and unstaged together, which is what "uncommitted" means
-        // everywhere else in this module.
-        if let Ok(numstat) = self.run(Some(worktree), &["diff", "--numstat", "HEAD"]) {
+        // everywhere else in this module. No external diff and no textconv:
+        // both are programs, and both are chosen by attributes in the tree.
+        if let Ok(numstat) = self.run_pinned(
+            &pin,
+            &[
+                "diff",
+                "--numstat",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--ignore-submodules=all",
+                "HEAD",
+            ],
+        ) {
             for (path, lines) in parse_numstat(&numstat) {
                 if let Some(f) = files.iter_mut().find(|f| f.path == path) {
                     f.lines = lines;
@@ -859,6 +1214,95 @@ impl GitCli {
         }
         Ok(files)
     }
+}
+
+/// Config forced on every git run against a worktree. See
+/// [`GitCli::run_pinned`].
+const HARDENING: &[&str] = &[
+    // A program run on every status, named by config.
+    "core.fsmonitor=false",
+    // Hooks are programs; none of the commands run here should fire one, and
+    // if one does it must not be one the worktree chose.
+    "core.hooksPath=/dev/null",
+    // No transport at all: a status poll has no business on the network, and
+    // `ext::` and friends are commands.
+    "protocol.allow=never",
+    "core.sshCommand=false",
+    "core.pager=cat",
+    "core.askPass=false",
+    "credential.helper=",
+];
+
+/// A worktree whose git directory has been checked. See [`GitCli::pin`].
+#[derive(Debug)]
+struct Pin {
+    git_dir: PathBuf,
+    work_tree: PathBuf,
+}
+
+fn gone(d: &Path) -> Error {
+    Error::NotFound(format!(
+        "{} is gone: git cannot be run in a directory that no longer exists",
+        d.display()
+    ))
+}
+
+/// Read a file that should be a line or two, refusing anything larger.
+fn read_small(path: &Path) -> std::io::Result<String> {
+    use std::io::Read as _;
+    let mut s = String::new();
+    std::fs::File::open(path)?.take(4096).read_to_string(&mut s)?;
+    Ok(s)
+}
+
+/// `# branch.oid` and `# branch.head` from a `--branch` status, as
+/// `(HEAD's commit, branch name)`. Either is `None` when git says there is
+/// none: `(initial)` and `(detached)`.
+fn parse_branch_head(out: &str) -> (Option<String>, Option<String>) {
+    let mut oid = None;
+    let mut head = None;
+    for line in out.lines() {
+        if let Some(o) = line.strip_prefix("# branch.oid ") {
+            oid = (o != "(initial)").then(|| o.to_owned());
+        } else if let Some(h) = line.strip_prefix("# branch.head ") {
+            head = (h != "(detached)").then(|| h.to_owned());
+        }
+    }
+    (oid, head)
+}
+
+/// Count the stashes, from `git stash list --format=%P%x09%gs`, that were made
+/// on this worktree: on its branch, or on its current `HEAD`.
+///
+/// `refs/stash` is shared by every worktree of a repository, so counting all
+/// of it refused every removal in a repository where anyone had ever stashed.
+/// A stash's subject records the branch it was made on (`WIP on <branch>:` or
+/// `On <branch>:`) and its first parent is the commit it was made on.
+#[must_use]
+pub fn count_own_stashes(list: &str, head_oid: Option<&str>, branch: Option<&str>) -> u32 {
+    let n = list
+        .lines()
+        .filter(|line| {
+            let (parents, subject) = line.split_once('\t').unwrap_or((line, ""));
+            let base = parents.split(' ').next().unwrap_or("");
+            let on_head = head_oid.is_some_and(|h| !base.is_empty() && h == base);
+            let on_branch = branch.is_some_and(|b| {
+                let made_on =
+                    subject.strip_prefix("WIP on ").or_else(|| subject.strip_prefix("On "));
+                made_on.and_then(|r| r.split_once(": ")).is_some_and(|(name, _)| name == b)
+            });
+            on_head || on_branch
+        })
+        .count();
+    u32::try_from(n).unwrap_or(u32::MAX)
+}
+
+/// Refuse a ref name that git would read as an option.
+fn check_ref_arg(what: &str, r: &str) -> Result<()> {
+    if r.starts_with('-') || r.is_empty() {
+        return Err(Error::Config(format!("{what} {r:?} is not a usable ref name")));
+    }
+    Ok(())
 }
 
 impl GitBackend for GitCli {
@@ -872,63 +1316,28 @@ impl GitBackend for GitCli {
     }
 
     fn status(&self, worktree: &Path) -> Result<Status> {
-        let out = self.run(
-            Some(worktree),
-            &["status", "--porcelain=v2", "--branch", "--untracked-files=all"],
-        )?;
-        let mut st = parse_status_v2(&out, 0);
+        let pin = self.pin(None, worktree)?;
+        self.sample_status(&pin)
+    }
 
-        // Two counts porcelain=v2 does not carry. Both are advisory, so a
-        // failure degrades the sample rather than failing the call: a status we
-        // cannot fully take is still worth more than no status at all.
-        if let Ok(s) = self.run(Some(worktree), &["stash", "list"]) {
-            st.stash_count =
-                u32::try_from(s.lines().filter(|l| !l.is_empty()).count()).unwrap_or(u32::MAX);
-        }
-        if !st.has_upstream {
-            // Commits reachable from HEAD but from no remote-tracking ref: the
-            // work that would vanish with the worktree. This is the number the
-            // removal rails consult when there is no upstream to compare to.
-            if let Ok(s) =
-                self.run(Some(worktree), &["rev-list", "--count", "HEAD", "--not", "--remotes"])
-            {
-                st.unmerged_commits = s.trim().parse().unwrap_or(0);
-            }
-        }
-        Ok(st)
+    fn status_in(&self, repo: &Path, worktree: &Path) -> Result<Status> {
+        let pin = self.pin(Some(repo), worktree)?;
+        self.sample_status(&pin)
     }
 
     fn changes(&self, worktree: &Path, base: Option<&str>) -> Result<Changes> {
-        // Two differences from `status`, and both are about what a poll may
-        // cost. `--branch` is dropped: the ahead/behind pair it computes is not
-        // the number this question wants. And `--untracked-files=normal`
-        // replaces `=all`, so an untracked directory is reported as one entry
-        // instead of being walked to the leaves — a `target/` nobody has
-        // ignored is the difference between one line and two hundred thousand.
-        // The removal rails keep `=all`, because they must not lose a file;
-        // this is a magnitude for a sidebar and a directory is a change either
-        // way.
-        let out =
-            self.run(Some(worktree), &["status", "--porcelain=v2", "--untracked-files=normal"])?;
-        let status = parse_status_v2(&out, 0);
+        let pin = self.pin(None, worktree)?;
+        self.sample_changes(&pin, base)
+    }
 
-        // The commit count, from the base ref where there is one. A base git
-        // cannot resolve — a branch somebody deleted, a worktree artm adopted —
-        // falls back rather than failing: the fallback is a worse answer than
-        // the range and a far better one than reporting no changes at all.
-        let range = base.map(|b| format!("{b}..HEAD"));
-        let counted = match &range {
-            Some(r) => self.run(Some(worktree), &["rev-list", "--count", r]).ok(),
-            None => None,
-        };
-        let counted = match counted {
-            Some(s) => Some(s),
-            None => self
-                .run(Some(worktree), &["rev-list", "--count", "HEAD", "--not", "--remotes"])
-                .ok(),
-        };
-        let commits = counted.and_then(|s| s.trim().parse().ok()).unwrap_or(0);
-        Ok(Changes::of(&status, commits))
+    fn changes_in(&self, repo: &Path, worktree: &Path, base: Option<&str>) -> Result<Changes> {
+        let pin = self.pin(Some(repo), worktree)?;
+        self.sample_changes(&pin, base)
+    }
+
+    fn ignored_in(&self, repo: &Path, worktree: &Path) -> Result<Vec<String>> {
+        let pin = self.pin(Some(repo), worktree)?;
+        self.sample_ignored(&pin)
     }
 
     fn add_worktree(
@@ -938,18 +1347,21 @@ impl GitBackend for GitCli {
         branch: &str,
         from: Option<&str>,
     ) -> Result<()> {
+        check_ref_arg("branch", branch)?;
+        if let Some(base) = from {
+            check_ref_arg("base ref", base)?;
+        }
         let p = path.to_string_lossy();
         // Creating the branch and checking out an existing one are different
         // commands, and guessing wrong fails with a confusing git error. Ask
-        // first, so the invocation matches the intent.
+        // first, so the invocation matches the intent. `--end-of-options`
+        // (git 2.24) before the positional arguments, so nothing in them is
+        // ever read as a flag.
         let mut args: Vec<&str> = vec!["worktree", "add"];
         if self.branch_exists(repo, branch)? {
-            args.push(&p);
-            args.push(branch);
+            args.extend(["--end-of-options", &p, branch]);
         } else {
-            args.push("-b");
-            args.push(branch);
-            args.push(&p);
+            args.extend(["-b", branch, "--end-of-options", &p]);
             if let Some(base) = from {
                 args.push(base);
             }
@@ -962,7 +1374,7 @@ impl GitBackend for GitCli {
         // worktree may go; git's own refusal is the second line of defence, and
         // overriding it here would make those rails advisory.
         let p = path.to_string_lossy();
-        self.run(Some(repo), &["worktree", "remove", &p]).map(|_| ())
+        self.run(Some(repo), &["worktree", "remove", "--end-of-options", &p]).map(|_| ())
     }
 
     fn prune(&self, repo: &Path) -> Result<()> {
@@ -1238,6 +1650,73 @@ mod tests {
         )
         .unwrap();
         assert_eq!(p, PathBuf::from("/home/u/.local/share/artm/wt/proj/feat-auth"));
+    }
+
+    /// A template, or a raw branch name in one, must not place a worktree --
+    /// and with it the prune rails' idea of "under the root" -- anywhere else.
+    #[test]
+    fn a_worktree_path_that_leaves_the_root_is_refused() {
+        let root = Path::new(ROOT);
+        for (template, branch) in [
+            ("/home/u/elsewhere/${branch_slug}", "feat"),
+            ("${worktree_root}/../../${branch_slug}", "feat"),
+            ("${worktree_root}/${branch}", "../../../../etc"),
+            ("relative/${branch_slug}", "feat"),
+            ("${worktree_root}", "feat"),
+            ("${worktree_root}/.git/${branch_slug}", "feat"),
+            ("/${branch_slug}", "feat"),
+        ] {
+            let got = worktree_path(template, root, "proj", branch);
+            assert!(
+                matches!(got, Err(Error::Config(_))),
+                "{template} with {branch:?} must be refused, got {got:?}"
+            );
+        }
+        assert!(
+            worktree_path("${worktree_root}/${branch_slug}", Path::new("rel/root"), "p", "b")
+                .is_err(),
+            "a relative root is refused"
+        );
+        assert!(worktree_path("${worktree_root}/${branch}", root, "p", "feat/auth").is_ok());
+    }
+
+    #[test]
+    fn ignored_files_block_removal_and_are_named_when_known() {
+        let wt = worktree(Origin::CreatedByArtm { from_ref: "main".into() });
+        let st = Status { ignored: 3, ..clean() };
+        let mut refusals = check_removable(&ctx(&wt, Some(st)));
+        assert!(refusals.iter().any(|r| matches!(r, Refusal::IgnoredFiles { count: 3, .. })));
+
+        name_ignored(&mut refusals, &[".env".into(), "db.sqlite".into(), "target/".into()], 2);
+        let text = refusals.iter().map(ToString::to_string).collect::<Vec<_>>().join("\n");
+        assert!(text.contains(".env") && text.contains("db.sqlite"), "{text}");
+        assert!(!text.contains("target/"), "only the first `limit`: {text}");
+    }
+
+    #[test]
+    fn status_v2_counts_ignored_entries() {
+        let out = "# branch.oid abc\n# branch.head main\n! .env\n! target/\n? new.rs\n";
+        let st = parse_status_v2(out, 0);
+        assert_eq!((st.ignored, st.untracked), (2, 1));
+        assert_eq!(parse_branch_head(out), (Some("abc".to_owned()), Some("main".to_owned())));
+        assert_eq!(
+            parse_branch_head("# branch.oid (initial)\n# branch.head (detached)\n"),
+            (None, None)
+        );
+    }
+
+    /// `refs/stash` is shared by every worktree; only this one's count.
+    #[test]
+    fn only_stashes_made_on_this_worktree_are_counted() {
+        let list = "aaa\tWIP on feat/x: aaa msg\n\
+                    bbb\tOn feat/x: saved by hand\n\
+                    ccc\tWIP on main: ccc other worktree\n\
+                    ddd eee\tWIP on (no branch): ddd detached here\n\
+                    fff\tWIP on feat/x-longer: fff similar name\n";
+        assert_eq!(count_own_stashes(list, Some("zzz"), Some("feat/x")), 2);
+        assert_eq!(count_own_stashes(list, Some("ddd"), None), 1, "detached: by HEAD");
+        assert_eq!(count_own_stashes(list, Some("ccc"), Some("feat/x")), 3);
+        assert_eq!(count_own_stashes("", Some("aaa"), Some("main")), 0);
     }
 
     #[test]

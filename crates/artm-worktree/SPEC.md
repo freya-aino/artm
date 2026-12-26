@@ -106,14 +106,27 @@ A worktree may be removed only when none of these apply:
 
 1. Any uncommitted change, **including untracked files**.
 2. Unpushed or unmerged commits.
-3. A stash referencing the worktree.
+3. A stash made on this worktree: one whose subject names its branch, or whose
+   base commit is its `HEAD`. `refs/stash` is shared by every worktree of a
+   repository, and counting all of it (as before 2026-12-26) refused every
+   removal in a repository where anybody had stashed.
+3a. **Gitignored files.** `git worktree remove` deletes them without a word, and
+   they are exactly the ones that exist nowhere else: `.env`, a local database.
+   Counted with `status --ignored=matching`, so an ignored directory is one
+   entry, and named in the refusal (via `GitBackend::ignored_in`). There is no
+   `--force`: the user moves or deletes them. A Rust worktree with a `target/`
+   is therefore refused until `target/` is cleaned.
 4. A live process or an artm session inside it.
 5. A git lock on it.
 6. A dangerous path — a denylist, plus a minimum depth of three components, so
    `/`, `/home` and `/home/user` are all excluded. **`$HOME` itself is refused
    even at sufficient depth.**
 7. A path git does not know about.
-8. Unknown status — if artm cannot tell, it does not remove.
+8. Unknown status — if artm cannot tell, it does not remove. **Every part of
+   the sample must be read**: a failed `stash list` or a failed
+   `rev-list --count HEAD --not --remotes` fails the whole status, and so
+   refuses. Both used to be read as zero, which let the only copy of some
+   commits be deleted.
 9. Not created by artm: **adopted and primary worktrees are never
    auto-removable**, though an adopted one can be removed explicitly.
 10. Auto-prune is confined to the configured root, and a recent worktree is not
@@ -126,7 +139,38 @@ the right remedy.
 
 Branch names become safe path components via the `slug` filter, and the default
 path template puts worktrees **outside** the repository, so a worktree is never
-mistaken for untracked content of its own parent.
+mistaken for untracked content of its own parent. `worktree_path` checks its
+expansion by rule 6's own function, plus "strictly below the configured root",
+so neither a template nor a raw `${branch}` can place a worktree elsewhere.
+
+## Host git against a sandbox-writable worktree
+
+A worktree is bound read-write into the agent's sandbox, so its `.git` is not
+evidence of anything. Before 2026-12-26 host git ran with `current_dir(worktree)`
+and read whatever `.git` it found: an agent could replace it with a gitfile
+naming a git directory whose config sets `core.fsmonitor`, and the daemon's
+status polls would run that program **on the host, outside bwrap**.
+
+Every git call aimed at a worktree now goes through a **pin**:
+
+- `<wt>/.git` must be a regular file (not a symlink, not a directory) naming
+  `<common>/worktrees/<name>`, outside the worktree, whose `commondir` leads
+  back to `<common>` and whose `gitdir` — git's own record, kept where the
+  sandbox cannot write — names this worktree's `.git`. A primary checkout's
+  `.git` directory must be the common dir itself.
+- With the repository known (`status_in`, `changes_in`, `ignored_in`; the
+  daemon always knows it), `<common>` must be that repository's common dir, so
+  a forgery assembled elsewhere is refused. The path-only methods run the same
+  structural checks with no anchor, and say so.
+- git then runs with explicit `--git-dir` and `--work-tree`, so `<wt>/.git` is
+  never consulted, plus `-c core.fsmonitor=false -c core.hooksPath=/dev/null
+  -c protocol.allow=never` and a few more (`HARDENING` in `worktree.rs`),
+  `--ignore-submodules=all` (a submodule's status is read through *its* `.git`,
+  in the worktree), and `--no-ext-diff --no-textconv` on the diff.
+
+Refs passed to git (`add_worktree`'s branch and base, `changes`'s base) may not
+start with `-`, and positional arguments follow `--end-of-options` (git 2.24,
+below `MIN_GIT_VERSION`).
 
 ## Status sampling is ephemeral
 
@@ -207,7 +251,7 @@ believe.
 
 ### ENOENT from a spawn is ambiguous
 
-`GitCli::run` distinguishes a missing `git` binary from a missing working
+`GitCli::exec` distinguishes a missing `git` binary from a missing working
 directory, because the kernel does not: both arrive as `ErrorKind::NotFound`.
 Naming the wrong one sends somebody to install a git they already have. The
 directory case is routine now that a worktree's status is polled — a removal

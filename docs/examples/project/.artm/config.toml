@@ -42,8 +42,9 @@ max_lines = 3000
 
 [worktree]
 default_from = "origin/main"
-# This repository's branches are `area/topic`, which slugs to `area-topic`.
-path_template = "${worktree_root}/${workspace_name}/${branch_slug}"
+# `root` and `path_template` are not settable here: they decide where worktrees
+# are created and where automatic pruning deletes them, so the trust gate
+# treats them like an argv. Set them in your own config instead.
 
 [ui]
 pane_title = "{index}:{title}{state}"

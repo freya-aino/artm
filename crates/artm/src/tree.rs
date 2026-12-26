@@ -873,8 +873,10 @@ impl AgentTree {
     /// 1. The agent's own note, when its state wants you (waiting, failed,
     ///    stalled), in the state's colour: "approve: rm -rf build/?" is the
     ///    whole reason to switch, and a person should not have to.
-    /// 2. Otherwise where its work is, dimmed: the branch and the change count.
-    /// 3. Otherwise a note it gave about a calmer state, dimmed.
+    /// 2. The agent's note when it finished and nobody has looked yet, dimmed:
+    ///    what the work came to is what you would switch to find out.
+    /// 3. Otherwise where its work is, dimmed: the branch and the change count.
+    /// 4. Otherwise a note it gave about a calmer state, dimmed.
     ///
     /// And nothing at all when there is nothing to say: a blank second line is
     /// a row of pane spent saying nothing.
@@ -924,11 +926,17 @@ impl AgentTree {
         let second = |text: &str| {
             Line::new(format!("{edge}{indent}{INDENT}"), "", text).name_first().edged(edge_colour)
         };
+        // A finish nobody has looked at says what it came to, the way a
+        // waiting agent says what it wants: "opened 3 files, +42 -7" is the
+        // result, and the branch alone sent you to the dashboard for it.
+        // Dimmed, not in the state's colour: amber is for what waits on you.
+        let unseen = status == RowStatus::Unseen;
         let second = match (note, work) {
             (Some(note), _) if wants_you => {
                 let tone = status.colour(view.appearance).map_or(Tone::Plain, Tone::State);
                 Some(second(note).toned(tone))
             }
+            (Some(note), _) if unseen => Some(second(note).toned(Tone::Quiet)),
             (_, Some(work)) => {
                 let mut line = second(work).toned(Tone::Quiet);
                 if let Some(c) = changed.clone() {
@@ -942,7 +950,8 @@ impl AgentTree {
         // The change count is a fact about the agent's work whether or not
         // the inventory has described where that work is. When no second line
         // carries the branch beside it, it stays on the first.
-        let branch_drawn = second.is_some() && work.is_some() && !(wants_you && note.is_some());
+        let branch_drawn =
+            second.is_some() && work.is_some() && !((wants_you || unseen) && note.is_some());
         if !branch_drawn && let Some(c) = changed {
             first = first.then(c);
         }
@@ -2194,6 +2203,27 @@ pub(crate) mod tests {
         assert!(!under.text.contains("reading"), "{under:?}");
         let span = under.spans.last().expect("a span");
         assert!(span.attrs.contains(artm_grid::Attrs::DIM), "{span:?}");
+    }
+
+    /// **A finish nobody has looked at says what it came to.** The note takes
+    /// the branch's line, dimmed rather than in the state's colour, and the
+    /// change count moves up beside the name as it does for a waiting agent.
+    #[test]
+    fn an_unseen_finish_shows_its_result_where_the_branch_was() {
+        let (first, second) = worktree_agent(
+            &[
+                started(1, 10, 10, "fix-cart"),
+                reported(2, 0, 10, TaskState::Finished, "opened 3 files, +42 -7"),
+            ],
+            None,
+        );
+        assert!(first[0].text.contains(RowStatus::Unseen.glyph()), "{:?}", first[0].text);
+        assert_eq!(second.len(), 1, "{second:?}");
+        assert!(second[0].text.contains("opened 3 files, +42 -7"), "{:?}", second[0].text);
+        assert!(!second[0].text.contains("artm/fix-cart-0"), "{:?}", second[0].text);
+        assert!(first[0].text.contains("\u{b1}4"), "the count moves up: {:?}", first[0].text);
+        let note = second[0].spans.last().expect("the note's span");
+        assert!(note.attrs.contains(artm_grid::Attrs::DIM), "dimmed, not amber: {note:?}");
     }
 
     /// **The age counts from when the state began, by the daemon's clock**,

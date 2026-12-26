@@ -306,8 +306,21 @@ in this order:
    stalled — drawn in the state's colour. `approve: rm -rf build/?` is the whole
    reason to switch, and a sidebar that only said *waiting* made you switch to
    find out. The change count moves up to the first line rather than being lost.
-2. Otherwise **the branch and its change count**, dimmed.
-3. Otherwise a note given with a calmer state, dimmed.
+2. **The agent's own note, when it finished and nobody has looked yet** (`◆`),
+   dimmed rather than in the state's colour, which is for what waits on you.
+   `opened 3 files, +42 -7` is what the work came to, and the branch alone sent
+   you to the dashboard for it. The change count moves up, as in 1.
+3. Otherwise **the branch and its change count** (`±N`, uncommitted paths plus
+   commits), dimmed.
+4. Otherwise a note given with a calmer state, dimmed.
+
+The change count is a count of paths and commits, not lines: the daemon's
+`WorktreeChanged` carries `uncommitted` and `commits` and nothing finer. A
+`+42 −7` line diffstat on the branch line would need a sampled added/removed
+pair on that message (an appended wire field, so a `PROTO_MINOR` and a feature
+bit assigned centrally) and a `git diff --shortstat HEAD` per sample in the
+daemon; `artm-worktree`'s `file_changes` already reads per-file numstat for
+the changes pane, on request only.
 
 A note is the harness's `--note` (`Reason::HarnessReported::detail`), shown and
 never parsed, and it lasts exactly as long as the state it was reported with: a

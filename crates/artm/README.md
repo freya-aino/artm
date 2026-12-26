@@ -17,6 +17,7 @@ own echo arrives as a delta and is composed onto the screen.
 | `client` | The handshake, the request/reply pairs, the event stream | Complete against `transport::loopback` |
 | `transport` | `Duplex`: a blocking byte channel. The real one is a `UnixStream`; the tested one is in-process | Complete |
 | `mirror` | An arriving `Snapshot` or `GridDelta` applied to a local `Grid` | Complete |
+| `pending` | What the attach loop has asked the daemon and not yet heard back about, so each resync, refresh and listing is sent once, and the fence that ties a `CreateSession` to its answer | Complete |
 | `paint` | Those grids composed into the two panes and diffed by `artm_term::Compositor` | Complete |
 | `workbench` | The layout: a sidebar, a view, a status row, focus and the lease | Complete |
 | `keys` | artm-config's keymap joined to artm-term's decoder, with the mode switch as the floor under any mode a config strands you in | Complete |

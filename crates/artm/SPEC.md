@@ -1180,6 +1180,19 @@ decisions, each of which could have gone the other way:
   status row for company. Checked for every scrolled pane rather than only the
   staled ones, because a dropped delta is resynced with a viewport snapshot and
   would not have staled the window.
+- **A window is adopted only while one is wanted.** A scroll into history
+  marks the pane as wanting one; returning to the bottom clears it. A window
+  that answers a scroll the user has since abandoned arrives after the return,
+  and adopting it would put the pane back into history with nothing on screen
+  to say why. The wire carries no request id to match a window to its scroll,
+  so the mirror drops every window it is not waiting for.
+- **Each question is asked once.** A resync (`RequestSnapshot`) and a window
+  refresh (`Scroll { Lines(0) }`) are recorded per pane until a snapshot for
+  that pane answers them, and the baseline listings until their reply arrives
+  — every message used to re-send them while the answer was in flight, which
+  is load exactly when the daemon is shedding it. Everything outstanding is
+  forgotten whenever an `Attached` is adopted, so a refused or lost reply
+  cannot wedge a question for good. `src/pending.rs` holds the bookkeeping.
 
 The status row says how far back the view is, read from the region the daemon
 served rather than from the one that was asked for. The terminal cursor is
@@ -1633,7 +1646,7 @@ claims.
 |---|---|
 | `<C-Space> m` | the label prompt, starting from the label it is replacing, sent as `RunAction::SetLabel` |
 | `<C-Space> p` | a line typed into the selected agent's **own pane**, with a `<CR>` after it. Every agent is a child process in a pane's pty, so prompting one *is* typing into it, and `ClientMsg::Input` is the message |
-| `<C-Space> O` | `CreateSession` with the name, in the attached session's folder, followed by an `Attach` of this client's own — the daemon answers with the session it made and leaves the attachment where it was |
+| `<C-Space> O` | `CreateSession` with the name, in the attached session's folder, followed by an `Attach` of this client's own — the daemon answers with the session it made and leaves the attachment where it was. The reply carries no request id, so a `Ping` goes out just ahead of the `CreateSession` as a fence: the first `Attached` for another session, or the first `Error`, after its `Pong` is the answer. That `Attached` is followed and not adopted; the reply to the `Attach` is what moves the client. An `Attached` for a session nobody asked for is ignored |
 | `<C-Space> F`, `<C-Space> G` | the branch for a worktree session or a worktree agent, as `CreateSession { branch }` and `SpawnHarness { branch }` |
 | `:` | a command line over a **small, closed** set of commands, each spelled as the action it runs so there is one implementation per thing artm does. Anything else is refused by name, with the list. `:q` detaches and does not kill, which is the one place this differs from vim on purpose |
 | `/`, `?` | a pattern to look for in the pane's history, with the direction carried as the prompt's own `Intent` so the key that opened the box is still known when the line comes back. `<CR>` hands it to [copy mode's](#copy-mode) matcher; `<Esc>` abandons without searching |
@@ -1801,6 +1814,18 @@ Requirements:
 - A refused handshake must print the actionable message the protocol produced,
   not a raw code.
 - Errors name the file, the rule or the session that caused them.
+- **Plain output is a terminal boundary.** Every daemon-supplied string — a
+  session name, an agent's label and harness, a branch, a path, a refusal's
+  text, a provider's fields — goes through `paint::sanitize` before it is
+  printed, which drops every C0 and C1 control (tab and newline included) and
+  the bidi overrides. An agent chooses its own label, and printed raw it could
+  carry OSC 52 to the user's clipboard or forge a column. `--json` is not
+  filtered: the document carries the value as it is, and serde escapes C0.
+- **`artm wait` with no `--timeout-ms` has no client deadline on its reply.**
+  The daemon waits as long as the run takes, so the client must too; the flat
+  ten-second ceiling used to fail it with exit 1 about a run still working.
+  With `--timeout-ms` the client waits that long plus the round trip. The
+  handshake before either is bounded as every verb's is.
 
 ## Open decisions
 

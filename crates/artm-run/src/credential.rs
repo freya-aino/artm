@@ -37,6 +37,7 @@
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use artm_config::CredentialSource;
 use artm_core::{Error, Result};
@@ -114,7 +115,10 @@ pub fn resolve(source: &CredentialSource) -> Result<Credential> {
 ///    `OpenOptions`, so there is no window in which the file is on disk and
 ///    world-readable. A `chmod` after the write is a race, and the thing
 ///    racing it is every other process on the machine.
-/// 2. **The directory is 0700**, for the same reason one level up.
+/// 2. **A directory artm creates is 0700**, for the same reason one level up.
+///    One that already exists is left exactly as it is: the parent may be
+///    `$HOME` or a directory other programs share, and tightening it to 0700
+///    would break whatever else lives there.
 /// 3. **Replaced, not appended.** A credential file with two keys in it
 ///    resolves to whichever is first, which is a stale key nobody can see.
 /// 4. **Nothing here logs the value**, and the returned path is what a caller
@@ -133,14 +137,14 @@ pub fn save(path: &Path, secret: &str) -> Result<()> {
         return Err(Error::Config("an empty credential is not a credential".into()));
     }
     if let Some(parent) = path.parent() {
-        if !parent.exists() {
+        // Only a directory created here gets a mode; `recursive` applies it to
+        // every level it makes. An existing one is not chmodded -- it may be
+        // `$HOME` -- and the file's own 0600 is what protects the secret.
+        if !parent.as_os_str().is_empty() && !parent.exists() {
             std::fs::DirBuilder::new().recursive(true).mode(0o700).create(parent).map_err(|e| {
                 Error::Io(std::io::Error::new(e.kind(), format!("{}: {e}", parent.display())))
             })?;
         }
-        // An existing directory may have been made by something else with a
-        // looser mode, so it is tightened rather than trusted.
-        let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
     }
     let mut file = std::fs::OpenOptions::new()
         .write(true)
@@ -185,27 +189,95 @@ fn read_file(path: &Path) -> Result<String> {
 /// would otherwise prompt for a passphrase fails instead of hanging the daemon
 /// for ever on a read nobody can answer — a `pass` with a locked key is the
 /// common case, and a hung daemon is a worse diagnosis than an error.
+///
+/// **Bounded by [`HELPER_DEADLINE`].** `/dev/null` stops a prompt, not a hang:
+/// a helper waiting on a network keyring or a hardware token that is not
+/// plugged in would otherwise block the caller for ever. The helper runs in a
+/// process group of its own and the whole group is killed at the deadline.
 fn run_command(program: &str, args: &[String]) -> Result<String> {
-    let out = Command::new(program)
+    run_command_within(program, args, HELPER_DEADLINE)
+}
+
+/// How long a credential helper may take. Generous for a keyring that asks
+/// an agent; far short of "the daemon is hung".
+pub const HELPER_DEADLINE: Duration = Duration::from_secs(30);
+
+/// The most a helper's stdout or stderr is read into memory. A secret is a
+/// line; anything past this is not one.
+const HELPER_OUTPUT_CAP: usize = 64 * 1024;
+
+fn run_command_within(program: &str, args: &[String], deadline: Duration) -> Result<String> {
+    use std::os::unix::process::CommandExt as _;
+
+    let mut child = Command::new(program)
         .args(args)
         .stdin(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .output()
+        .process_group(0)
+        .spawn()
         .map_err(|e| {
             Error::Missing(format!(
                 "the provider credential names command {program:?}, which could not be run: {e}"
             ))
         })?;
-    if !out.status.success() {
+    let group = rustix::process::Pid::from_child(&child);
+    // Read concurrently, so a helper that fills one pipe while artm waits on
+    // the other cannot deadlock against it.
+    let stdout = child.stdout.take().map(|p| std::thread::spawn(move || read_capped(p)));
+    let stderr = child.stderr.take().map(|p| std::thread::spawn(move || read_capped(p)));
+
+    let until = Instant::now() + deadline;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() < until => std::thread::sleep(Duration::from_millis(20)),
+            other => {
+                let _ = rustix::process::kill_process_group(group, rustix::process::Signal::KILL);
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(match other {
+                    Err(e) => Error::Io(e),
+                    _ => Error::Missing(format!(
+                        "the credential helper {program:?} did not finish within {}s and was \
+                         killed",
+                        deadline.as_secs()
+                    )),
+                });
+            }
+        }
+    };
+    let join = |h: Option<std::thread::JoinHandle<Vec<u8>>>| {
+        h.and_then(|h| h.join().ok()).unwrap_or_default()
+    };
+    let out = join(stdout);
+    let err = join(stderr);
+    if !status.success() {
         return Err(Error::Subprocess {
             program: program.to_owned(),
-            status: out.status.code().map_or_else(|| "signal".to_owned(), |c| c.to_string()),
+            status: status.code().map_or_else(|| "signal".to_owned(), |c| c.to_string()),
             // The helper's stderr, which is the only thing that ever explains a
             // locked keyring. Its stdout is the secret and is never reported.
-            stderr: String::from_utf8_lossy(&out.stderr).trim().to_owned(),
+            stderr: String::from_utf8_lossy(&err).trim().to_owned(),
         });
     }
-    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    Ok(String::from_utf8_lossy(&out).into_owned())
+}
+
+/// Read to the end, keeping at most [`HELPER_OUTPUT_CAP`] bytes.
+fn read_capped(pipe: impl std::io::Read) -> Vec<u8> {
+    let mut kept = Vec::new();
+    let mut pipe = pipe;
+    let mut chunk = [0u8; 4096];
+    loop {
+        match pipe.read(&mut chunk) {
+            Ok(0) | Err(_) => return kept,
+            Ok(n) => {
+                let room = HELPER_OUTPUT_CAP.saturating_sub(kept.len());
+                kept.extend_from_slice(&chunk[..n.min(room)]);
+            }
+        }
+    }
 }
 
 fn looks_like_oauth(path: &Path) -> bool {
@@ -379,6 +451,39 @@ mod tests {
     /// real world and the house rule is that nothing of mine spawns a process by
     /// default. Run it deliberately:
     /// `cargo test -p artm-run credential -- --ignored`.
+    /// `save` must never chmod a directory it did not create: the parent of
+    /// a credential file may be `$HOME`.
+    #[test]
+    fn saving_leaves_an_existing_parent_directorys_mode_alone() {
+        let dir = scratch("parent-mode");
+        std::fs::create_dir_all(&dir).expect("scratch");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        save(&dir.join("key"), "sk-ant-x").expect("saved");
+        let mode = std::fs::metadata(&dir).expect("stat").permissions().mode() & 0o777;
+        assert_eq!(mode, 0o755, "an existing directory is not tightened");
+
+        let made = dir.join("new").join("deeper");
+        save(&made.join("key"), "sk-ant-x").expect("saved");
+        let mode = std::fs::metadata(&made).expect("stat").permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700, "one artm made is private");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A helper that never finishes is killed at the deadline rather than
+    /// hanging the caller.
+    #[test]
+    #[ignore = "spawns a process; nothing in artm-run's default test run forks"]
+    fn a_credential_helper_that_hangs_is_killed_at_the_deadline() {
+        let started = Instant::now();
+        let e = run_command_within("sleep", &["30".to_owned()], Duration::from_millis(300))
+            .expect_err("timed out");
+        assert!(started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());
+        assert!(e.to_string().contains("did not finish"), "{e}");
+        let out = run_command_within("echo", &["sk-1".to_owned()], Duration::from_secs(10))
+            .expect("a quick helper still works");
+        assert_eq!(out.trim(), "sk-1");
+    }
+
     #[test]
     #[ignore = "spawns a process; nothing in artm-run's default test run forks"]
     fn a_credential_helper_that_cannot_be_run_names_the_program() {

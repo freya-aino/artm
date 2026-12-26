@@ -184,12 +184,14 @@ impl FloorQueue {
 
     /// Give the slot back.
     ///
-    /// The run goes to the **back** of the queue, which is the whole fairness
-    /// rule: a run that just took a turn has had its go, and four runs sharing
-    /// four slots must not be able to keep two others out indefinitely.
+    /// The run is **not** queued again here. It joins the back of the queue
+    /// the next time it actually asks, which is the whole fairness rule — a
+    /// run that just took a turn has had its go — without the failure the
+    /// eager version had: a run released into the queue that then never asked
+    /// again (suspended on a question, finished) sat at the front, and since
+    /// only the front is served, it held every other run out.
     pub fn release(&mut self, run: RunId) {
         self.holding.retain(|r| *r != run);
-        self.enqueue(run);
     }
 
     /// The run is over. It holds nothing and waits for nothing.
@@ -243,10 +245,12 @@ impl FloorQueue {
                 self.cool_down(retry_after.unwrap_or(default_cooldown), now);
                 FloorEffect::CooledDown { attempts: *attempts }
             }
-            // A transport refusal the rails called permanent is a spend cap or a
-            // limit a human has to raise: retrying cannot succeed, and letting
-            // five more runs each find that out costs five more calls.
-            RefusalKind::Transport { .. } => {
+            // A spend cap is true of every run at once and only a human can
+            // clear it: retrying cannot succeed, and letting five more runs
+            // each find that out costs five more calls. It is its own kind so
+            // that this is the *only* refusal that closes the floor -- a
+            // permanent transport failure (an unexpected 4xx) is one run's.
+            RefusalKind::SpendCapReached => {
                 self.close(&refusal.reason);
                 FloorEffect::Closed
             }
@@ -421,7 +425,7 @@ mod tests {
         let now = Instant::now();
         let mut f = FloorQueue::new(4);
         let refusal = Refusal::permanent(
-            RefusalKind::Transport { attempts: 1 },
+            RefusalKind::SpendCapReached,
             "the organisation's spend limit has been reached; a human must raise it",
         );
         assert_eq!(
@@ -448,6 +452,9 @@ mod tests {
             RefusalKind::Ambiguous { calls: 2 },
             RefusalKind::OutputTruncated { max_tokens: 32_000 },
             RefusalKind::PolicyDecline { category: None },
+            // A permanent transport failure -- an unexpected 4xx -- is not a
+            // spend cap, and closing the floor for every run on it was wrong.
+            RefusalKind::Transport { attempts: 1 },
         ] {
             let r = Refusal::permanent(kind, "one run's problem");
             assert_eq!(
@@ -458,6 +465,34 @@ mod tests {
         assert!(!f.is_closed());
         assert_eq!(f.cooling_until(), None);
         f.admit(id(1), now).expect("the floor never noticed");
+    }
+
+    /// A released run is not queued again until it asks. The eager version
+    /// left a run that never asked again at the front, and only the front is
+    /// served, so everyone behind it waited for ever.
+    #[test]
+    fn a_released_run_that_never_asks_again_does_not_block_the_queue() {
+        let now = Instant::now();
+        let mut f = FloorQueue::new(1);
+        f.admit(id(1), now).expect("slot");
+        f.release(id(1));
+        assert_eq!(f.queued(), 0, "release queues nothing");
+        // Run 1 is now waiting on a person and does not ask. Run 2 must get in.
+        f.admit(id(2), now).expect("nothing ahead of it");
+    }
+
+    /// Fairness still holds: a run that asks again after its turn goes behind
+    /// one that was already waiting.
+    #[test]
+    fn a_run_that_asks_again_goes_behind_the_ones_already_waiting() {
+        let now = Instant::now();
+        let mut f = FloorQueue::new(1);
+        f.admit(id(1), now).expect("slot");
+        assert!(f.admit(id(2), now).is_err(), "2 waits");
+        f.release(id(1));
+        let w = f.admit(id(1), now).expect_err("2 was first");
+        assert!(matches!(w, Wait::Queued { ahead: 1, .. }), "{w:?}");
+        f.admit(id(2), now).expect("2's turn");
     }
 
     #[test]

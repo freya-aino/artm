@@ -264,7 +264,7 @@ pub fn classify(failure: &WireFailure, attempt: u32, policy: RetryPolicy, seed: 
         WireFailure::Status { code: 429, error_code, retry_after, .. } => {
             if error_code.as_deref() == Some("enforced_spend_limit_reached") {
                 return Attempt::GiveUp(Refusal::permanent(
-                    RefusalKind::Transport { attempts: attempt },
+                    RefusalKind::SpendCapReached,
                     "the organisation's spend limit is reached; retrying cannot clear it",
                 ));
             }
@@ -410,6 +410,7 @@ mod tests {
             panic!("a spend cap must not be retried");
         };
         assert!(!r.retryable);
+        assert_eq!(r.kind, RefusalKind::SpendCapReached, "its own kind, so the floor can tell");
         assert!(r.reason.contains("spend limit"), "{}", r.reason);
     }
 

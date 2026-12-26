@@ -157,6 +157,11 @@ pub enum RefusalKind {
     /// The service never produced a usable response, after every retry that
     /// was correct to make.
     Transport { attempts: u32 },
+    /// A 429 carrying `enforced_spend_limit_reached`: the organisation's spend
+    /// limit. Distinct from [`Self::Transport`] because it is the one refusal
+    /// that is true of every run at once and cannot clear until a human raises
+    /// the limit, so it is the one that closes the floor.
+    SpendCapReached,
 }
 
 impl RefusalKind {
@@ -172,6 +177,7 @@ impl RefusalKind {
             Self::MalformedToolUse { tool, .. } => format!("malformed {tool} call"),
             Self::UnsupportedToolInput { tool, .. } => format!("unsupported {tool} input"),
             Self::Transport { attempts } => format!("unreachable after {attempts} attempt(s)"),
+            Self::SpendCapReached => "spend limit reached".into(),
         }
     }
 }

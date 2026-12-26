@@ -126,6 +126,14 @@ pub struct Run {
     transcript: Option<RunTranscript>,
     /// Why this run stopped being recoverable, if it did.
     transcript_fault: Option<String>,
+
+    /// What this run has spent across every provider and every process that
+    /// has driven it. `elapsed` here is the wall time of *earlier* processes;
+    /// this one's is added from `started` when the total is read.
+    spend: Spent,
+    /// The run directory [`Spent`] is written to after every call, if this
+    /// run is being written down at all.
+    spend_dir: Option<std::path::PathBuf>,
 }
 
 impl Run {
@@ -151,6 +159,8 @@ impl Run {
             pending: Vec::new(),
             transcript: None,
             transcript_fault: None,
+            spend: Spent::default(),
+            spend_dir: None,
         }
     }
 
@@ -187,13 +197,36 @@ impl Run {
         now: Instant,
     ) -> Self {
         let owes_an_answer = !pending.is_empty();
+        // A turn that was recorded and never answered *without* a tool call
+        // in it -- a refusal that kept its text, a turn cut off at max_tokens.
+        // Not sendable as it stands, and nothing is owed to it, so the run
+        // waits for the person: their next message is what follows it.
+        // Rewinding it off instead would discard a turn that was paid for.
+        let ends_on_the_model = conversation
+            .messages()
+            .last()
+            .is_some_and(|m| m.role == artm_provider::Role::Assistant);
         let mut run = Self::new(id, settings, conversation, now);
         run.pending = pending;
         run.description = "recovered from its transcript".to_owned();
         if owes_an_answer {
             run.enter(TaskState::AwaitingInput);
+        } else if ends_on_the_model {
+            run.question = Some(
+                "The model's last turn ended without a decision before artm stopped. \
+                 Reply to carry on."
+                    .to_owned(),
+            );
+            run.enter(TaskState::AwaitingInput);
         }
         run
+    }
+
+    /// Carry on from what this run had already spent, as read back by
+    /// [`Spent::read`]. The ceilings count it, so a resumed run does not get
+    /// a fresh budget.
+    pub fn seed_spend(&mut self, spent: Spent) {
+        self.spend = spent;
     }
 
     /// Write this run's conversation to `transcript` from here on.
@@ -203,8 +236,12 @@ impl Run {
     /// [`RunTranscript::resume`] opens for a recovered one. Nothing is written
     /// now — the pairing is the constructor's job, and doing it again here
     /// would duplicate the conversation a recovered run was restored from.
+    ///
+    /// The run's spend is written to the same directory from then on — see
+    /// [`crate::limits`] — so a run that can be resumed resumes its budget too.
     pub fn attach_transcript(&mut self, transcript: RunTranscript) {
         tracing::debug!(run = %self.id, path = %transcript.path().display(), "transcript attached");
+        self.spend_dir = transcript.path().parent().map(std::path::Path::to_path_buf);
         self.transcript = Some(transcript);
         self.transcript_fault = None;
     }
@@ -334,10 +371,26 @@ impl Run {
         self.turn_started.map(|t| now.saturating_duration_since(t))
     }
 
-    /// What this run has used, read from the provider's own ledger.
+    /// What this run has used: every call it made through every provider,
+    /// and its wall time across every process that has driven it.
     #[must_use]
-    pub fn spent(&self, ledger: &Ledger, now: Instant) -> Spent {
-        Spent::from_ledger(ledger, self.elapsed(now))
+    pub fn spent(&self, now: Instant) -> Spent {
+        Spent { elapsed: self.spend.elapsed.saturating_add(self.elapsed(now)), ..self.spend }
+    }
+
+    /// Add what one provider call cost, read as the change in that provider's
+    /// ledger, and write the new total down.
+    ///
+    /// Called around every call, successful or not, so a provider rebuilt
+    /// between turns — `/key`, a vendor switch — cannot reset the count. A
+    /// write that fails is logged and does not fail the run: the ceiling still
+    /// holds in this process, and only a resume after it would undercount.
+    pub fn absorb_call(&mut self, before: &Ledger, after: &Ledger, now: Instant) {
+        self.spend.absorb(before, after);
+        let Some(dir) = self.spend_dir.as_deref() else { return };
+        if let Err(e) = self.spent(now).write(dir) {
+            tracing::warn!(run = %self.id, error = %e, "the run's spend could not be written down");
+        }
     }
 
     /// Whether the run is waiting on the human rather than on artm.
@@ -438,12 +491,8 @@ impl Run {
     /// The check is here, before the model call, because checking afterwards
     /// means paying for the turn that crosses the line. A refusal puts the run
     /// in `Failed` with a reason naming the key to raise — see ADR-0028.
-    pub fn begin_turn(
-        &mut self,
-        ledger: &Ledger,
-        now: Instant,
-    ) -> std::result::Result<(), LimitStop> {
-        if let Some(stop) = self.settings.limits.check(&self.spent(ledger, now)) {
+    pub fn begin_turn(&mut self, now: Instant) -> std::result::Result<(), LimitStop> {
+        if let Some(stop) = self.settings.limits.check(&self.spent(now)) {
             self.stop_at_limit(stop);
             return Err(stop);
         }
@@ -457,9 +506,15 @@ impl Run {
     /// signed and bound to the conversation that produced them, so an edit to
     /// history is a 400 rather than a cache miss, and the way not to edit it is
     /// to append what arrived.
+    ///
+    /// **An empty reply is not recorded.** A call the provider gave up on with
+    /// nothing billed to keep has no content, and an assistant message with
+    /// none is a 400 on the next request; the decision is still adopted.
     pub fn record_decision(&mut self, decision: &TurnDecision, now: Instant) {
-        self.conversation.push_assistant(decision.reply.clone());
-        self.persist_last();
+        if !decision.reply.is_empty() {
+            self.conversation.push_assistant(decision.reply.clone());
+            self.persist_last();
+        }
         self.pending = decision.tool_use_ids.clone();
         self.turns = self.turns.saturating_add(1);
         self.turn_started = Some(now);
@@ -568,13 +623,27 @@ impl Run {
             // including `is_error`, has exactly one definition.
             content.extend(Message::tool_result(&r.tool_use_id, &r.text, r.is_error).content);
         }
-        if let Some(note) = note.filter(|n| !n.trim().is_empty()) {
+        // With no results to send, a note alone answers nothing -- and when no
+        // assistant turn was recorded (a refusal with nothing to keep) it would
+        // be a second user message in a row. Either way an empty message is a
+        // 400. The note is not lost: every turn carries the current one.
+        let after_the_model = self
+            .conversation
+            .messages()
+            .last()
+            .is_some_and(|m| m.role == artm_provider::Role::Assistant);
+        if !(results.is_empty() && !after_the_model)
+            && let Some(note) = note.filter(|n| !n.trim().is_empty())
+        {
             content.extend(Message::user_text(note).content);
+        }
+        self.pending.clear();
+        self.turn_started = None;
+        if content.is_empty() {
+            return Ok(());
         }
         self.conversation.push(Message { role: artm_provider::Role::User, content });
         self.persist_last();
-        self.pending.clear();
-        self.turn_started = None;
         self.conversation.validate().map_err(artm_core::Error::Protocol)
     }
 
@@ -1188,11 +1257,118 @@ mod tests {
             l.record(TurnSpend::new(artm_provider::Model::Opus55, Usage::default()));
             l
         };
-        let stop = r.begin_turn(&ledger, Instant::now()).expect_err("the ceiling bites");
+        r.absorb_call(&Ledger::default(), &ledger, Instant::now());
+        let stop = r.begin_turn(Instant::now()).expect_err("the ceiling bites");
         assert_eq!(stop.key(), "run.max_turns");
         assert_eq!(r.state(), TaskState::Failed);
         assert_eq!(r.outcome(), Some(OutcomeClass::Failure));
         assert!(r.stop_reason().expect("a reason").contains("run.max_turns"));
+    }
+
+    /// The finding: a provider rebuilt by `/key` or a vendor switch starts
+    /// with an empty ledger, and the ceiling used to be read off it.
+    #[test]
+    fn a_rebuilt_provider_does_not_reset_the_runs_spend() {
+        let mut settings = RunSettings::default();
+        settings.limits.max_turns = Some(2);
+        let mut r = run_with(settings);
+        for _ in 0..2 {
+            // A fresh ledger each time, as a fresh provider has.
+            let mut l = Ledger::default();
+            l.record_failure();
+            r.absorb_call(&Ledger::default(), &l, Instant::now());
+        }
+        assert_eq!(r.spent(Instant::now()).turns, 2);
+        assert!(r.begin_turn(Instant::now()).is_err(), "two calls is two, whichever provider");
+    }
+
+    /// Spend is written beside the transcript and a resumed run is seeded from
+    /// it: turns, tokens and wall time all carry on rather than restarting.
+    #[test]
+    fn spend_is_written_down_and_a_resumed_run_carries_it_on() {
+        let s = Scratch::new("state-spend");
+        let mut r = run();
+        r.attach_transcript(
+            RunTranscript::begin(&s.0, artm_provider::Model::default(), r.conversation())
+                .expect("a transcript"),
+        );
+        let mut l = Ledger::default();
+        l.record(TurnSpend::new(
+            artm_provider::Model::Opus55,
+            Usage { input_tokens: 300, output_tokens: 20, ..Usage::default() },
+        ));
+        let later = Instant::now() + Duration::from_secs(90);
+        r.absorb_call(&Ledger::default(), &l, later);
+
+        let back = Spent::read(&s.0).expect("readable").expect("written");
+        assert_eq!(back.turns, 1);
+        assert_eq!(back.tokens, 320);
+        assert!(back.elapsed >= Duration::from_secs(90), "{:?}", back.elapsed);
+
+        let mut settings = RunSettings::default();
+        settings.limits.max_turns = Some(1);
+        let mut resumed = Run::resumed(
+            <RunId as artm_core::Key>::from_parts(0, 1),
+            settings,
+            r.conversation().clone(),
+            Vec::new(),
+            Instant::now(),
+        );
+        resumed.seed_spend(back);
+        assert!(resumed.spent(Instant::now()).elapsed >= Duration::from_secs(90));
+        assert!(resumed.begin_turn(Instant::now()).is_err(), "the budget did not reset");
+    }
+
+    /// A refused call with nothing to keep has an empty reply. Recording it as
+    /// an assistant message, and answering it with an empty user message, were
+    /// both 400s on the next request.
+    #[test]
+    fn a_refusal_with_no_reply_leaves_no_empty_message_behind() {
+        let mut r = run();
+        let refused = TurnDecision {
+            confidence: Confidence::Certain,
+            decision: Decision::Refused(Refusal::transient(
+                RefusalKind::Transport { attempts: 3 },
+                "529",
+            )),
+            derivations: Vec::new(),
+            stop: StopReason::Unknown("no response".into()),
+            description: "unreachable".into(),
+            narration: None,
+            reply: Vec::new(),
+            tool_use_ids: Vec::new(),
+            spend: TurnSpend::new(artm_provider::Model::default(), Usage::default()),
+            latency: Duration::ZERO,
+            request_id: None,
+        };
+        r.record_decision(&refused, Instant::now());
+        r.finish_turn(&[], Some("1 job running")).expect("nothing to send is not an error");
+        assert_eq!(r.conversation().len(), 1, "only the task: nothing empty was pushed");
+        assert!(r.conversation().validate().is_ok());
+        assert!(r.conversation().messages().iter().all(|m| !m.content.is_empty()));
+    }
+
+    /// A transcript can end on a model turn with no tool call in it -- a kept
+    /// truncated reply, a refusal's text. It is not sendable and owes nothing,
+    /// so the resumed run waits for the person rather than sending a prefill.
+    #[test]
+    fn a_resumed_run_ending_on_a_turn_without_a_tool_call_waits_for_the_person() {
+        let mut conversation = Conversation::new(
+            SystemPrompt::harness(ToolSet::full(), Budget::default().into()),
+            "fix the build",
+        );
+        conversation.push_assistant(vec![json!({"type": "text", "text": "I was saying"})]);
+        let mut r = Run::resumed(
+            <RunId as artm_core::Key>::from_parts(0, 1),
+            RunSettings::default(),
+            conversation,
+            Vec::new(),
+            Instant::now(),
+        );
+        assert_eq!(r.state(), TaskState::AwaitingInput);
+        assert!(r.question().is_some(), "and says why");
+        r.answer("go on", Instant::now()).expect("answerable");
+        assert!(r.conversation().validate().is_ok());
     }
 
     #[test]

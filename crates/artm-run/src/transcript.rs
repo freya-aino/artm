@@ -75,6 +75,44 @@ fn next_free_rotation(run_dir: &Path) -> Result<PathBuf> {
     )))
 }
 
+/// Truncate `path` to the end of its last complete line, if it does not end on
+/// one.
+///
+/// The same rule [`artm_provider::transcript::read`] applies when it reports
+/// `dropped_partial_tail`: a final line without a newline is a write that did
+/// not finish. Found by scanning back from the end rather than reading the
+/// whole file, because the fragment is at most one record.
+fn drop_torn_tail(path: &Path) -> Result<()> {
+    use std::io::{Read, Seek, SeekFrom};
+
+    let mut file = OpenOptions::new().read(true).write(true).open(path)?;
+    let len = file.metadata()?.len();
+    let mut end = len;
+    let mut buf = [0u8; 4096];
+    // Walk back in blocks until a newline is found or the start is reached.
+    while end > 0 {
+        let start = end.saturating_sub(buf.len() as u64);
+        let n = usize::try_from(end - start).unwrap_or(buf.len());
+        file.seek(SeekFrom::Start(start))?;
+        file.read_exact(&mut buf[..n])?;
+        if let Some(i) = buf[..n].iter().rposition(|&b| b == b'\n') {
+            end = start + i as u64 + 1;
+            break;
+        }
+        end = start;
+    }
+    if end < len {
+        tracing::warn!(
+            path = %path.display(),
+            dropped = len - end,
+            "cutting a torn final record off the transcript before appending to it"
+        );
+        file.set_len(end)?;
+        file.sync_all()?;
+    }
+    Ok(())
+}
+
 /// An open transcript, appended to as the conversation grows.
 ///
 /// Holds the file rather than a path, so an append cannot silently land in a
@@ -192,8 +230,18 @@ impl RunTranscript {
     /// Opens for append and writes no second header. The file must exist:
     /// resuming a run whose transcript is missing is not resuming, and
     /// [`read`] is what a caller uses to find out whether there is one.
+    ///
+    /// **A torn final line is cut off first.** [`read`] drops a final line with
+    /// no newline — the append a crash interrupted — but the bytes are still in
+    /// the file, and appending after them would glue the next record onto the
+    /// fragment. That line is then no longer last, so every later `read` would
+    /// refuse it as [`TranscriptError::TornRecord`] and the run would be
+    /// unrecoverable for good. So the file is truncated to the end of its last
+    /// complete line before it is reopened: exactly what `read` already
+    /// discarded, and nothing else.
     pub fn resume(run_dir: &Path) -> Result<Self> {
         let path = transcript_path(run_dir);
+        drop_torn_tail(&path)?;
         let file = OpenOptions::new().append(true).open(&path)?;
         tracing::debug!(path = %path.display(), "transcript reopened for append");
         Ok(Self { writer: transcript::Writer::resume(file), path, put_aside: None })
@@ -493,6 +541,43 @@ pub(crate) mod tests {
         let back = read(&s.0).expect("read").expect("exists");
         assert_eq!(back.conversation.len(), 5);
         assert_eq!(back.conversation.messages()[4].role, Role::User);
+    }
+
+    /// H3: a crash mid-append leaves a torn final line. Resuming must cut it
+    /// off, or the next record is glued to the fragment and the file is
+    /// unreadable from then on.
+    #[test]
+    fn a_torn_tail_is_cut_off_on_resume_so_the_next_append_stays_readable() {
+        use std::io::Write as _;
+
+        let s = Scratch::new("resume-torn");
+        RunTranscript::begin(&s.0, Model::default(), &conversation()).expect("write");
+        let whole = std::fs::read(transcript_path(&s.0)).expect("read bytes");
+        {
+            let mut f = OpenOptions::new()
+                .append(true)
+                .open(transcript_path(&s.0))
+                .expect("open for the torn write");
+            f.write_all(br#"{"role":"assistant","content":[{"type":"te"#).expect("tear");
+        }
+        let torn = read(&s.0).expect("a torn tail is readable").expect("exists");
+        assert!(torn.dropped_partial_tail);
+
+        let mut t = RunTranscript::resume(&s.0).expect("resume");
+        assert_eq!(
+            std::fs::read(transcript_path(&s.0)).expect("read bytes"),
+            whole,
+            "exactly the fragment was removed"
+        );
+        t.append(&Message::assistant(vec![json!({ "type": "text", "text": "back" })]))
+            .expect("append");
+        t.append(&Message::user_text("and on")).expect("append");
+        drop(t);
+
+        let back = read(&s.0).expect("still readable after the append").expect("exists");
+        assert!(!back.dropped_partial_tail);
+        assert_eq!(back.conversation.len(), 5);
+        assert_eq!(back.conversation.messages()[3].content[0]["text"], "back");
     }
 
     #[test]

@@ -335,7 +335,7 @@ impl Palette {
         // foreground where it cannot. Distinct from every state colour below
         // either way, which is what makes artm's chrome recognisably not a
         // status.
-        let artm_term::Brand { accent, chrome, chrome_attrs } =
+        let artm_term::Brand { accent, chrome, chrome_attrs, .. } =
             artm_term::Brand::new(appearance, truecolor);
         Self {
             accent,

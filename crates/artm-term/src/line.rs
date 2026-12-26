@@ -141,17 +141,36 @@ impl Span {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct StyledLine {
     spans: Vec<Span>,
+    /// Whether the whole width of the line is drawn on the selection's
+    /// background, past the end of its text. A fact about the line rather
+    /// than a span, because a band runs across columns no span covers, and
+    /// the colour is the painter's to choose: it knows the brand and the
+    /// terminal, and whoever composed the line knows neither.
+    banded: bool,
 }
 
 impl StyledLine {
     #[must_use]
     pub const fn new(spans: Vec<Span>) -> Self {
-        Self { spans }
+        Self { spans, banded: false }
     }
 
     /// A whole line in the terminal's own foreground.
     pub fn plain(text: impl Into<String>) -> Self {
-        Self { spans: vec![Span::plain(text)] }
+        Self { spans: vec![Span::plain(text)], banded: false }
+    }
+
+    /// The same line, on the selection's band or off it.
+    #[must_use]
+    pub const fn banded(mut self, banded: bool) -> Self {
+        self.banded = banded;
+        self
+    }
+
+    /// Whether this line is drawn on the selection's band.
+    #[must_use]
+    pub const fn is_banded(&self) -> bool {
+        self.banded
     }
 
     #[must_use]

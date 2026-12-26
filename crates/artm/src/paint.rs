@@ -464,6 +464,22 @@ impl Painter {
                 _ => continue,
             };
             self.compositor.patch(*rect, &cells_of(*rect, &lines));
+            // The selected row's band: across the pane's whole width, past the
+            // end of the text, which is what makes it read as a row rather
+            // than as highlighted words. Only where the brand has a colour it
+            // is sure of; elsewhere the row's own edge marks it alone.
+            if let Some(bg) = self.brand.band {
+                let band = artm_term::Restyle { bg: Some(bg), ..artm_term::Restyle::default() };
+                for (i, line) in lines.iter().enumerate() {
+                    let Ok(dy) = u16::try_from(i) else { break };
+                    if dy >= rect.h {
+                        break;
+                    }
+                    if line.is_banded() {
+                        self.compositor.restyle(Rect::new(rect.x, rect.y + dy, rect.w, 1), band);
+                    }
+                }
+            }
         }
 
         // After the panes and before the diff, which is the contract
@@ -636,7 +652,7 @@ fn cells_of(rect: Rect, lines: &[StyledLine]) -> Vec<Cell> {
             if col >= w {
                 break;
             }
-            let fg = span.fg;
+            let (fg, attrs) = (span.fg, span.attrs);
             col += write_clusters(
                 &mut cells[row * w + col..(row + 1) * w],
                 &sanitize(&span.text),
@@ -644,6 +660,11 @@ fn cells_of(rect: Rect, lines: &[StyledLine]) -> Vec<Cell> {
                     if !fg.is_default() {
                         cell.fg = fg;
                     }
+                    // The weight too, which this used to drop: a dimmed branch
+                    // and a bold name reached the screen as plain text, and the
+                    // one distinction meant to carry what colour does not —
+                    // `Span::attrs` says so — never arrived.
+                    cell.attrs |= attrs;
                 },
             );
         }
@@ -2098,6 +2119,57 @@ mod tests {
             match role {
                 PaneRole::View => assert_eq!(cell.fg, brand.accent, "focus is the accent"),
                 PaneRole::Tree => assert_eq!(cell.fg, brand.chrome, "the rest is its muted family"),
+            }
+        }
+    }
+
+    /// A span's weight reaches its cells, as its colour does.
+    #[test]
+    fn a_spans_weight_reaches_the_screen() {
+        let rect = Rect::new(0, 0, 10, 1);
+        let bold = Span {
+            text: "ab".into(),
+            fg: artm_grid::Color::DEFAULT,
+            attrs: artm_grid::Attrs::BOLD,
+        };
+        let dim =
+            Span { text: "c".into(), fg: artm_grid::Color::DEFAULT, attrs: artm_grid::Attrs::DIM };
+        let cells = cells_of(rect, &[StyledLine::new(vec![bold, dim])]);
+        assert!(cells[0].attrs.contains(artm_grid::Attrs::BOLD), "{:?}", cells[0]);
+        assert!(cells[1].attrs.contains(artm_grid::Attrs::BOLD));
+        assert!(cells[2].attrs.contains(artm_grid::Attrs::DIM), "{:?}", cells[2]);
+        assert!(cells[3].attrs.is_empty(), "and nothing past the text: {:?}", cells[3]);
+    }
+
+    /// A banded line is drawn on the brand's band across the pane's whole
+    /// width, past the end of its text, which is what makes a selection read
+    /// as a row. Where the brand has no band, nothing is painted behind it.
+    #[test]
+    fn a_selected_row_is_a_band_across_the_sidebar_where_the_brand_has_one() {
+        let lines = vec![StyledLine::plain("koki"), StyledLine::plain("review").banded(true)];
+        for (appearance, band) in
+            [(Some(Appearance::Dark), Some(artm_term::brand::BAND_ON_DARK)), (None, None)]
+        {
+            let bench = Workbench::new();
+            let mut painter = Painter::new(SCREEN, caps());
+            if let Some(a) = appearance {
+                painter.set_appearance(a);
+            }
+            let mut backend = NullBackend::with_caps(SCREEN, caps());
+            let content = vec![(PaneRole::Tree, PaneContent::Lines(lines.clone()))];
+            painter.paint(&mut backend, &bench, &content, "", None, &[]).unwrap();
+            let rect = bench
+                .content_rects(SCREEN)
+                .unwrap()
+                .into_iter()
+                .find(|(r, _)| *r == PaneRole::Tree)
+                .map(|(_, r)| r)
+                .expect("a sidebar");
+            let bg = |x: u16, y: u16| painter.screen().get(x, y).expect("on screen").bg;
+            let want = band.unwrap_or(artm_grid::Color::DEFAULT);
+            for x in rect.x..rect.x + rect.w {
+                assert_eq!(bg(x, rect.y + 1), want, "the band at column {x}");
+                assert_eq!(bg(x, rect.y), artm_grid::Color::DEFAULT, "and not the row above");
             }
         }
     }

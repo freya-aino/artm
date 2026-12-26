@@ -95,7 +95,13 @@ pub struct Row {
     /// carry the same [`Node`] — the second is where the work is, not a thing
     /// of its own. The cursor walks nodes, so `AgentTree::nodes` drops these
     /// and `j` moves by whole rows however many lines a row happens to take.
+    ///
+    /// The blank line between two projects is a continuation too, of nothing:
+    /// it stands for [`Node::Elsewhere`], which the cursor never lands on.
     pub continuation: bool,
+    /// Whether the cursor is on this row. Every line of a selected row is,
+    /// so the band runs under both.
+    pub selected: bool,
 }
 
 /// Everything the tree draws from, borrowed for the length of one frame.
@@ -153,31 +159,30 @@ pub struct AgentTree {
     cursor: Option<Node>,
 }
 
-/// The marker for the row the cursor is on.
-const CURSOR: char = '▸';
+/// The edge on the selected row, in column zero, on every line of the row.
+///
+/// What took the place of a `▸` cursor column. A marker that only points is
+/// one column saying one thing; an edge in the row's own state colour, on a
+/// band across the row, says *which row* from across the room and *what state
+/// it is in* without looking for the glyph. The band is the painter's and only
+/// where the brand is sure of a background, so the edge is what carries the
+/// selection everywhere: glyph first, colour reinforces.
+const EDGE: char = '▌';
+
+/// [`EDGE`] on a terminal that cannot draw the block elements.
+const EDGE_ASCII: char = '>';
 
 /// The marker on the project this client is attached to.
 const HERE: char = '◀';
 
-/// The nesting trunk: a child with more below it.
-const TRUNK_MID: &str = "├─";
-
-/// The nesting trunk: the last child under a project.
-const TRUNK_END: &str = "└─";
-
-/// The nesting trunk, on a **continuation** line of a child that is not the
-/// last.
+/// One level of nesting.
 ///
-/// A bare `│`, which is the detail people get wrong: a second line drawn with
-/// `├─` repeats the branch the first line already made, and one drawn with
-/// nothing breaks the trunk in two. The trunk has to run unbroken past
-/// everything that belongs to the child above it.
-const TRUNK_ON: &str = "│ ";
-
-/// The nesting trunk, on a continuation line of the **last** child.
-///
-/// Blank, because there is nothing below it for the trunk to reach.
-const TRUNK_OFF: &str = "  ";
+/// Indentation and not a drawn trunk. `├─ │ └─` spent three columns a level on
+/// saying what the indentation already said, drew a second line's trunk in a
+/// glyph that had to be chosen by whether its row was the last, and put
+/// chrome between the edge of the pane and the state, which is the column
+/// the eye goes to first. The reference sidebars draw none.
+const INDENT: &str = "  ";
 
 /// The fewest columns a name is squeezed to before a tail token yields
 /// instead.
@@ -233,6 +238,9 @@ struct Line {
     colour: Option<u8>,
     /// How the text after the mark is drawn.
     tone: Tone,
+    /// The colour of the trunk's first column, which is the selection's edge
+    /// when the row is selected and a blank when it is not.
+    edge: Option<u8>,
 }
 
 /// How a line's text, as distinct from its mark, is drawn.
@@ -241,6 +249,8 @@ enum Tone {
     /// The terminal's own foreground: a row's name.
     #[default]
     Plain,
+    /// Bold: a project's name, and the selected row's.
+    Strong,
     /// Dimmed: a second line that qualifies the row above it, such as the
     /// branch it is on.
     Quiet,
@@ -260,7 +270,14 @@ impl Line {
             floor: NAME_FLOOR,
             colour: None,
             tone: Tone::Plain,
+            edge: None,
         }
+    }
+
+    /// Draw the edge column in this colour.
+    const fn edged(mut self, colour: Option<u8>) -> Self {
+        self.edge = colour;
+        self
     }
 
     /// Draw the text after the mark in this tone.
@@ -345,7 +362,13 @@ impl Line {
         let lead_w = if trunk_w + mark_w + 1 > w {
             mark_w
         } else {
-            out.push(Span::plain(self.trunk.clone()));
+            // The edge is the trunk's first column and is drawn in its own
+            // colour; the rest is indentation.
+            let mut chars = self.trunk.chars();
+            if let Some(edge) = chars.next() {
+                out.push(Span::maybe(edge.to_string(), self.edge));
+            }
+            out.push(Span::plain(chars.as_str().to_owned()));
             trunk_w + mark_w
         };
         out.push(Span::maybe(self.mark.clone(), self.colour));
@@ -366,25 +389,34 @@ impl Line {
         } else {
             clip(&self.name, u16::try_from(field).unwrap_or(u16::MAX))
         };
-        let mut rest: String = name.clone();
+        let mut tail = String::new();
         if keep > 0 {
             // Columns, not characters: a CJK name is two columns a character,
             // and padding it by its char count pushed the tail off the row.
             for _ in crate::paint::width_of(&name)..field {
-                rest.push(' ');
+                tail.push(' ');
             }
             for t in self.tail.iter().take(keep) {
-                rest.push(' ');
-                rest.push_str(t);
+                tail.push(' ');
+                tail.push_str(t);
             }
         }
-        out.push(match self.tone {
-            Tone::Plain => Span::plain(rest),
-            Tone::Quiet => {
-                Span { text: rest, fg: artm_grid::Color::DEFAULT, attrs: artm_grid::Attrs::DIM }
+        let styled = |text: String, attrs: artm_grid::Attrs| Span {
+            text,
+            fg: artm_grid::Color::DEFAULT,
+            attrs,
+        };
+        match self.tone {
+            Tone::Plain => out.push(Span::plain(name + &tail)),
+            // The name and nothing else: an age in bold would be an age
+            // claiming to be the row's identity.
+            Tone::Strong => {
+                out.push(styled(name, artm_grid::Attrs::BOLD));
+                out.push(Span::plain(tail));
             }
-            Tone::State(colour) => Span::fg(rest, colour),
-        });
+            Tone::Quiet => out.push(styled(name + &tail, artm_grid::Attrs::DIM)),
+            Tone::State(colour) => out.push(Span::fg(name + &tail, colour)),
+        }
         // A span of nothing is a span the painter would walk for no glyphs: a
         // continuation line has an empty mark, and every line at a width that
         // leaves no room for a name has an empty rest.
@@ -565,7 +597,10 @@ impl AgentTree {
     /// The lines the pane draws, styled, which is what reaches the screen.
     #[must_use]
     pub fn styled(&self, view: &View<'_>, width: u16, rows: u16) -> Vec<StyledLine> {
-        self.rows(view, width, rows).into_iter().map(|r| StyledLine::new(r.spans)).collect()
+        self.rows(view, width, rows)
+            .into_iter()
+            .map(|r| StyledLine::new(r.spans).banded(r.selected))
+            .collect()
     }
 
     /// The rows the pane draws, with what each one stands for.
@@ -580,8 +615,9 @@ impl AgentTree {
             return out;
         }
         // One row's worth of lines. The first carries the node; a second, where
-        // there is work to name, carries the same node and says so, so the
-        // cursor sees one row and the pane sees two lines.
+        // there is something to say under it, carries the same node and says
+        // so, so the cursor sees one row and the pane sees two lines.
+        let cursor = self.cursor;
         let push = |node: Node, depth: u8, lines: Vec<Line>, out: &mut Vec<Row>| -> bool {
             for (i, line) in lines.iter().enumerate() {
                 if out.len() >= usize::from(rows) {
@@ -599,21 +635,47 @@ impl AgentTree {
                     text: spans.iter().map(|s| s.text.as_str()).collect(),
                     spans,
                     continuation: i > 0,
+                    selected: cursor == Some(node),
                 });
             }
             true
         };
+        // A blank line between two groups: the projects are what the eye
+        // scans down, and a gap is how it finds where one ends without a rule
+        // or a frame to read. Never above the first, and never as the last
+        // line the pane has room for, where it would be a gap above nothing.
+        let gap = |out: &mut Vec<Row>| -> bool {
+            if out.is_empty() {
+                return true;
+            }
+            if out.len() + 1 >= usize::from(rows) {
+                return false;
+            }
+            out.push(Row {
+                node: Node::Elsewhere,
+                depth: 0,
+                text: String::new(),
+                spans: Vec::new(),
+                continuation: true,
+                selected: false,
+            });
+            true
+        };
+        let child = format!("{INDENT}{INDENT}");
 
         for session in self.project_order(view) {
             let Some(space) = view.spaces.entries().find(|s| s.session == session) else {
                 continue;
             };
+            if !gap(&mut out) {
+                return out;
+            }
             let here = view.attached == Some(session);
             if !push(Node::Project(session), 0, self.project_lines(view, space, here), &mut out) {
                 return out;
             }
-            // The children, gathered first: a trunk cannot be drawn without
-            // knowing which of them is the last one.
+            // The children, gathered first, so a project's agents come before
+            // its shells whichever order the panes are in.
             let agents: Vec<&crate::status::RosterEntry> =
                 view.roster.sorted().into_iter().filter(|e| e.session == Some(session)).collect();
             // Terminals, for the one project whose panes this client can see.
@@ -640,25 +702,18 @@ impl AgentTree {
                         .collect();
                     let tab_shells: Vec<&PaneSummary> =
                         in_tab.iter().copied().filter(|p| p.run.is_none()).collect();
-                    let last_tab = wi + 1 == windows.len();
-                    let lines =
-                        self.tab_lines(view, *window, wi + 1, &tab_agents, &tab_shells, last_tab);
+                    let lines = self.tab_lines(view, *window, wi + 1, &tab_agents, &tab_shells);
                     if !push(Node::Tab(*window), 1, lines, &mut out) {
                         return out;
                     }
-                    // Under the tab, the trunk of the tab itself continues past
-                    // its children unless it was the last one.
-                    let lead = if last_tab { TRUNK_OFF } else { TRUNK_ON };
-                    let last = tab_agents.len() + tab_shells.len();
-                    for (i, e) in tab_agents.iter().enumerate() {
-                        let lines = self.agent_lines(view, e, lead, i + 1 == last);
+                    for e in &tab_agents {
+                        let lines = self.agent_lines(view, e, &child);
                         if !push(Node::Agent(e.run), 2, lines, &mut out) {
                             return out;
                         }
                     }
-                    for (i, p) in tab_shells.iter().enumerate() {
-                        let lines =
-                            vec![self.terminal_line(p, lead, tab_agents.len() + i + 1 == last)];
+                    for p in &tab_shells {
+                        let lines = vec![self.terminal_line(view, p, &child)];
                         if !push(Node::Terminal(p.id), 2, lines, &mut out) {
                             return out;
                         }
@@ -669,28 +724,22 @@ impl AgentTree {
                 // rather than under a tab it cannot be placed in: a row that
                 // vanished because its pane had not arrived yet would be an
                 // agent the sidebar stopped reporting.
-                let homeless: Vec<&crate::status::RosterEntry> = agents
-                    .iter()
-                    .copied()
-                    .filter(|e| !view.panes.iter().any(|p| p.id == e.pane))
-                    .collect();
-                for (i, e) in homeless.iter().enumerate() {
-                    let lines = self.agent_lines(view, e, "", i + 1 == homeless.len());
+                for e in agents.iter().filter(|e| !view.panes.iter().any(|p| p.id == e.pane)) {
+                    let lines = self.agent_lines(view, e, INDENT);
                     if !push(Node::Agent(e.run), 1, lines, &mut out) {
                         return out;
                     }
                 }
                 continue;
             }
-            let last = agents.len() + shells.len();
-            for (i, e) in agents.iter().enumerate() {
-                let lines = self.agent_lines(view, e, "", i + 1 == last);
+            for e in &agents {
+                let lines = self.agent_lines(view, e, INDENT);
                 if !push(Node::Agent(e.run), 1, lines, &mut out) {
                     return out;
                 }
             }
-            for (i, p) in shells.iter().enumerate() {
-                let lines = vec![self.terminal_line(p, "", agents.len() + i + 1 == last)];
+            for p in &shells {
+                let lines = vec![self.terminal_line(view, p, INDENT)];
                 if !push(Node::Terminal(p.id), 1, lines, &mut out) {
                     return out;
                 }
@@ -701,16 +750,18 @@ impl AgentTree {
         let orphans: Vec<&crate::status::RosterEntry> =
             view.roster.sorted().into_iter().filter(|e| e.session.is_none()).collect();
         if !orphans.is_empty() {
-            // Three columns of lead so the group's name starts where a
-            // project's does, under a column one it deliberately leaves empty:
-            // "elsewhere" is not a thing with a state.
-            let trunk = format!("{}  ", self.marker(Node::Elsewhere));
-            if !push(Node::Elsewhere, 0, vec![Line::new(trunk, "", ELSEWHERE)], &mut out) {
+            if !gap(&mut out) {
                 return out;
             }
-            let last = orphans.len();
-            for (i, e) in orphans.iter().enumerate() {
-                let lines = self.agent_lines(view, e, "", i + 1 == last);
+            // The group's name starts where a project's does, under a state
+            // column it deliberately leaves empty: "elsewhere" is not a thing
+            // with a state.
+            let header = Line::new(self.edge(view, Node::Elsewhere), "  ", ELSEWHERE);
+            if !push(Node::Elsewhere, 0, vec![header], &mut out) {
+                return out;
+            }
+            for e in &orphans {
+                let lines = self.agent_lines(view, e, INDENT);
                 if !push(Node::Agent(e.run), 1, lines, &mut out) {
                     return out;
                 }
@@ -727,6 +778,7 @@ impl AgentTree {
                 spans: vec![Span::plain(text.clone())],
                 text,
                 continuation: false,
+                selected: false,
             });
         }
         out
@@ -757,7 +809,8 @@ impl AgentTree {
         space: &crate::spaces::Space,
         here: bool,
     ) -> Vec<Line> {
-        let cursor = self.marker(Node::Project(space.session));
+        let node = Node::Project(space.session);
+        let edge = self.edge(view, node);
         // Column one is **what is under this project**, by the claim order
         // from "The panes" — the same order that decides which pane claims the
         // view, because it is the same question asked of a row. A collapsed
@@ -781,7 +834,9 @@ impl AgentTree {
             name.push(' ');
             name.push(HERE);
         }
-        let mut first = Line::new(cursor.to_string(), mark, name);
+        let edge_colour = status.and_then(|(s, _)| s.colour(view.appearance));
+        let edge_colour = if self.cursor == Some(node) { edge_colour } else { None };
+        let mut first = Line::new(edge.clone(), mark, name).toned(Tone::Strong).edged(edge_colour);
         // The borrowed state keeps the borrowed colour. A project row's dot is
         // one of its agents' dots, so drawing it in a different colour from the
         // row it came from would be the parent disagreeing with the child about
@@ -816,7 +871,12 @@ impl AgentTree {
         // a blank second line is a row of pane spent saying nothing.
         if let Some(cwd) = space.cwd.as_deref().filter(|p| !p.is_empty()) {
             let home = std::env::var_os("HOME").and_then(|h| h.into_string().ok());
-            out.push(Line::new("   ", "", tildify(cwd, home.as_deref())).name_first());
+            out.push(
+                Line::new(format!("{edge}{INDENT}"), "", tildify(cwd, home.as_deref()))
+                    .name_first()
+                    .toned(Tone::Quiet)
+                    .edged(edge_colour),
+            );
         }
         out
     }
@@ -902,25 +962,31 @@ impl AgentTree {
     /// And nothing at all when there is nothing to say: a blank second line is
     /// a row of pane spent saying nothing.
     ///
-    /// `lead` is the trunk of whatever this row is *inside*: empty when an
-    /// agent hangs straight off its project, and the tab's own continuation
-    /// when the project has tabs drawn.
+    /// `indent` is how deep the row is: one [`INDENT`] under a project, two
+    /// under a tab.
+    ///
+    /// There is no urgency `!` beside the glyph any more. It sat pressed
+    /// against the name, where it read as part of it, and what it said the
+    /// glyph and the note under it already say: the states that are urgent
+    /// are the ones that want you, and those are the ones whose second line is
+    /// the question, in their own colour.
     fn agent_lines(
         &self,
         view: &View<'_>,
         e: &crate::status::RosterEntry,
-        lead: &str,
-        last: bool,
+        indent: &str,
     ) -> Vec<Line> {
         use crate::status::RowStatus;
-        let cursor = self.marker(Node::Agent(e.run));
-        let trunk = format!("{lead}{}", if last { TRUNK_END } else { TRUNK_MID });
+        let node = Node::Agent(e.run);
+        let selected = self.cursor == Some(node);
+        let edge = self.edge(view, node);
         let status = view.roster.row_status(e);
         let glyph = StateGlyph::for_row_in(status, e.confidence, view.unicode);
-        let urgent = if e.urgency == artm_core::Urgency::High { "!" } else { " " };
-        let mut first =
-            Line::new(format!("{cursor}{trunk}"), format!("{}{urgent}", glyph.render()), e.name())
-                .coloured(status, view.appearance);
+        let edge_colour = if selected { status.colour(view.appearance) } else { None };
+        let mut first = Line::new(format!("{edge}{indent}"), glyph.render(), e.name())
+            .coloured(status, view.appearance)
+            .toned(if selected { Tone::Strong } else { Tone::Plain })
+            .edged(edge_colour);
         if let (Some(now), Some(since)) = (view.now_ms, e.since_ms) {
             first = first.then(age(now.saturating_sub(since)));
         }
@@ -936,10 +1002,11 @@ impl AgentTree {
         let note = e.note.as_deref();
         let wants_you =
             matches!(status, RowStatus::Awaiting | RowStatus::Failed | RowStatus::Stalled);
-        // Indented to the name's own column, under a trunk that runs unbroken
-        // past the child it belongs to.
-        let cont = if last { TRUNK_OFF } else { TRUNK_ON };
-        let second = |text: &str| Line::new(format!(" {lead}{cont}   "), "", text).name_first();
+        // Indented to the name's own column, with the edge running down
+        // beside it when the row is selected.
+        let second = |text: &str| {
+            Line::new(format!("{edge}{indent}{INDENT}"), "", text).name_first().edged(edge_colour)
+        };
         let second = match (note, work) {
             (Some(note), _) if wants_you => {
                 let tone = status.colour(view.appearance).map_or(Tone::Plain, Tone::State);
@@ -983,10 +1050,9 @@ impl AgentTree {
         position: usize,
         agents: &[&crate::status::RosterEntry],
         shells: &[&PaneSummary],
-        last: bool,
     ) -> Vec<Line> {
-        let cursor = self.marker(Node::Tab(window));
-        let trunk = if last { TRUNK_END } else { TRUNK_MID };
+        let node = Node::Tab(window);
+        let edge = self.edge(view, node);
         let mut name = format!("tab {position}");
         if view.active_window == Some(window) {
             // The same brackets the status row uses, and for the same reason:
@@ -1016,9 +1082,15 @@ impl AgentTree {
             // same rule a project with no agents follows.
             None => "  ".to_owned(),
         };
-        let mut line = Line::new(format!("{cursor}{trunk}"), format!("{mark} "), name);
+        let mut line = Line::new(format!("{edge}{INDENT}"), mark, name);
         if let Some((status, _)) = best {
             line = line.coloured(status, view.appearance);
+            if self.cursor == Some(node) {
+                line = line.edged(status.colour(view.appearance));
+            }
+        }
+        if self.cursor == Some(node) {
+            line = line.toned(Tone::Strong);
         }
         if !shells.is_empty() {
             line = line.then(format!("{SHELL}{}", shells.len()));
@@ -1026,19 +1098,29 @@ impl AgentTree {
         vec![line]
     }
 
-    fn terminal_line(&self, pane: &PaneSummary, lead: &str, last: bool) -> Line {
-        let cursor = self.marker(Node::Terminal(pane.id));
-        let trunk = format!("{lead}{}", if last { TRUNK_END } else { TRUNK_MID });
-        // Two spaces after the glyph, not one, so a shell's `▫` lands in the
-        // same column as an agent's dot: the qualifier column an agent spends
-        // on its confidence is a column a shell has no use for, and a sidebar
-        // whose first column jumped about between row kinds would undo the
-        // whole point of putting the state in it.
-        Line::new(format!("{cursor}{trunk}"), format!("{SHELL}  "), pane.title.clone())
+    fn terminal_line(&self, view: &View<'_>, pane: &PaneSummary, indent: &str) -> Line {
+        let node = Node::Terminal(pane.id);
+        // Two columns, as an agent's mark is: the glyph, and a blank where an
+        // agent's confidence qualifier would go. So a shell's `▫` lands in the
+        // same column as an agent's dot, and its title where a name starts.
+        let line = Line::new(
+            format!("{}{indent}", self.edge(view, node)),
+            format!("{SHELL} "),
+            pane.title.clone(),
+        );
+        if self.cursor == Some(node) { line.toned(Tone::Strong) } else { line }
     }
 
-    fn marker(&self, node: Node) -> char {
-        if self.cursor == Some(node) { CURSOR } else { ' ' }
+    /// Column zero of a row: the selection's edge, or a blank.
+    fn edge(&self, view: &View<'_>, node: Node) -> String {
+        if self.cursor != Some(node) {
+            ' '
+        } else if view.unicode {
+            EDGE
+        } else {
+            EDGE_ASCII
+        }
+        .to_string()
     }
 }
 
@@ -1187,7 +1269,11 @@ pub(crate) mod tests {
         let (spaces, roster) = populated();
         let tree = AgentTree::new();
         let v = view(&spaces, &roster, &[]);
-        let rows = tree.rows(&v, 40, 20);
+        let all = tree.rows(&v, 40, 20);
+        let gap = all.iter().position(|r| r.text.is_empty()).expect("a gap between projects");
+        assert!(all[gap].continuation && all[gap].node == Node::Elsewhere, "{:?}", all[gap]);
+        assert!(all[gap - 1].node == Node::Agent(run(20)), "after the first project's rows");
+        let rows: Vec<Row> = all.into_iter().filter(|r| !r.text.is_empty()).collect();
 
         let shape: Vec<(u8, &str)> = rows.iter().map(|r| (r.depth, r.text.trim())).collect();
         // koki first: it holds the agent that is certainly waiting.
@@ -1213,7 +1299,10 @@ pub(crate) mod tests {
         let tree = AgentTree::new();
         let v = view(&spaces, &roster, &[]);
         let rows = tree.rows(&v, 40, 20);
-        let elsewhere = rows.iter().position(|r| r.node == Node::Elsewhere).expect("the group");
+        let elsewhere = rows
+            .iter()
+            .position(|r| r.node == Node::Elsewhere && !r.continuation)
+            .expect("the group");
         assert!(
             rows[..elsewhere].iter().all(|r| r.node != Node::Agent(run(7))),
             "the agent must not be drawn under the attached project: {rows:?}"
@@ -1421,7 +1510,8 @@ pub(crate) mod tests {
             .into_iter()
             .find(|r| r.node == Node::Agent(run(10)))
             .expect("the row");
-        assert!(row.text.starts_with(CURSOR), "the cursor is marked where it is: {:?}", row.text);
+        assert!(row.selected, "the cursor is on the row it says it is");
+        assert!(row.text.starts_with(EDGE), "and its edge is drawn there: {:?}", row.text);
     }
 
     /// The view pane follows the cursor, and a row with no pane says so rather
@@ -1831,7 +1921,7 @@ pub(crate) mod tests {
         assert!(under.contains("artm/fix-1") && under.contains("\u{b1}4"), "{under:?}");
 
         // Narrower: the change count goes before the branch it qualifies.
-        let under = second(18).expect("a second line");
+        let under = second(16).expect("a second line");
         assert!(under.contains("artm/fix-1"), "{under:?}");
         assert!(!under.contains("\u{b1}4"), "the count yields first: {under:?}");
 
@@ -1908,12 +1998,12 @@ pub(crate) mod tests {
         assert!(bare.contains("artm"), "but it is still a row with a name: {bare:?}");
     }
 
-    /// Nesting keeps its trunk: the first line of a child row carries `└─` or
-    /// `├─` and **continuation lines carry a bare `│`**. The continuation is
-    /// the detail people get wrong — a second `├─` repeats a branch that was
-    /// already made, and nothing at all breaks the trunk in two.
+    /// Nesting is indentation, and nothing is drawn for it: a child starts one
+    /// [`INDENT`] in from its project, and its second line starts under its
+    /// name. No box-drawing character sits between the pane's edge and the
+    /// state, which is the column the eye goes to first.
     #[test]
-    fn the_nesting_trunk_runs_unbroken_past_a_two_line_child() {
+    fn nesting_is_indentation_and_a_second_line_starts_under_the_name() {
         let mut spaces = Spaces::new();
         spaces.adopt(&[summary(1, "artm")]);
         let mut roster = Roster::new();
@@ -1932,21 +2022,16 @@ pub(crate) mod tests {
         let text: Vec<&str> = rows.iter().map(|r| r.text.as_str()).collect();
 
         // Row 0 is the project; 1 and 2 are the first child; 3 and 4 the last.
-        assert!(text[1].starts_with(&format!(" {TRUNK_MID}")), "{:?}", text[1]);
-        assert!(
-            text[2].starts_with(&format!(" {TRUNK_ON}")),
-            "a continuation under a child with more below it carries a bare trunk: {:?}",
-            text[2]
-        );
-        assert!(text[3].starts_with(&format!(" {TRUNK_END}")), "the last child: {:?}", text[3]);
-        assert!(
-            text[4].starts_with(&format!(" {TRUNK_OFF}")),
-            "and nothing is below it for the trunk to reach: {:?}",
-            text[4]
-        );
+        for (i, line) in text.iter().enumerate().skip(1) {
+            assert!(line.starts_with(&format!(" {INDENT}")), "line {i}: {line:?}");
+            assert!(
+                !line.chars().any(|c| ('\u{2500}'..='\u{257f}').contains(&c)),
+                "no box drawing in a row: {line:?}"
+            );
+        }
         // The branch on a continuation line starts in the same column as the
         // name on the line above it.
-        // Char positions, not byte offsets: a trunk is three bytes wide and
+        // Char positions, not byte offsets: a glyph is three bytes wide and
         // one column wide, and the two are the whole question here.
         let column = |line: &str, needle: &str| {
             let at = line.find(needle).expect("the token");
@@ -2078,13 +2163,16 @@ pub(crate) mod tests {
         spaces.set_current(session(1));
 
         let mut roster = Roster::new();
+        // Drawn ten minutes after the epoch, which every event here is
+        // stamped against.
+        let now = 600_000;
         roster.apply_all(&[
             started(1, 10, 10, "review-docs"),
-            changed(2, 10, TaskState::AwaitingInput, Confidence::Certain),
+            reported(2, now - 120_000, 10, TaskState::AwaitingInput, "approve: rm -rf build/?"),
             started(3, 11, 11, "fix-tests"),
-            changed(4, 11, TaskState::Working, Confidence::Certain),
+            reported(4, now - 41_000, 11, TaskState::Working, ""),
             started(5, 12, 12, "write-specs"),
-            changed(6, 12, TaskState::Finished, Confidence::Certain),
+            reported(6, now - 540_000, 12, TaskState::Finished, ""),
         ]);
         roster.adopt_agents(&[
             AgentSummary { worktree: Some(worktree(1)), ..agent(10, 1, Some("artm-agent")) },
@@ -2109,7 +2197,8 @@ pub(crate) mod tests {
         }];
 
         let tree = AgentTree::new();
-        let lines = tree.render(&view(&spaces, &roster, &panes), 34, 20);
+        let v = View { now_ms: Some(now), ..view(&spaces, &roster, &panes) };
+        let lines = tree.render(&v, 34, 20);
         assert_eq!(lines.join("\n"), SKETCH, "\n{}", lines.join("\n"));
     }
 
@@ -2173,7 +2262,11 @@ pub(crate) mod tests {
         assert!(first[0].text.contains("\u{b1}4"), "the count moves up: {:?}", first[0].text);
         // In the attention colour, which the glyph above already carries.
         let note = second[0].spans.last().expect("the note's span");
-        let glyph = &first[0].spans[1];
+        let glyph = first[0]
+            .spans
+            .iter()
+            .find(|s| s.text.starts_with(RowStatus::Awaiting.glyph()))
+            .expect("the glyph's span");
         assert!(glyph.text.starts_with(RowStatus::Awaiting.glyph()), "{glyph:?}");
         assert_eq!(note.fg, glyph.fg, "{note:?}");
         assert_ne!(note.fg, artm_grid::Color::DEFAULT, "{note:?}");
@@ -2235,13 +2328,14 @@ pub(crate) mod tests {
     const SKETCH: &str = concat!(
         " ◐ artm ◀                      ±16\n",
         "   /home/u/src/artm\n",
-        " ├─◐ !review-docs\n",
-        " │    artm/docs\n",
-        " ├─◆  write-specs\n",
-        " │    artm/specs               ±12\n",
-        " ├─●  fix-tests\n",
-        " │    artm/fix-1                ±4\n",
-        " └─▫  shell\n",
+        "   ◐ review-docs                2m\n",
+        "     approve: rm -rf build/?\n",
+        "   ◆ write-specs                9m\n",
+        "     artm/specs                ±12\n",
+        "   ● fix-tests                 41s\n",
+        "     artm/fix-1                 ±4\n",
+        "   ▫ shell\n",
+        "\n",
         "   koki                         ▫1\n",
         "   /home/u/src/koki",
     );
@@ -2323,8 +2417,10 @@ pub(crate) mod tests {
             .collect();
         assert!(!coloured.is_empty(), "something is coloured");
         assert!(!coloured.contains("review"), "a name must not be: {coloured:?}");
-        assert!(!coloured.contains(TRUNK_MID), "nor a trunk: {coloured:?}");
-        assert!(!coloured.contains(CURSOR), "nor the cursor marker: {coloured:?}");
+        assert!(
+            coloured.contains(EDGE),
+            "the selected row's edge is, in its state's colour: {coloured:?}"
+        );
         assert!(
             coloured.contains(RowStatus::Awaiting.glyph()),
             "and the waiting glyph is: {coloured:?}"

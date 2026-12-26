@@ -35,6 +35,14 @@ pub const CHROME_ON_DARK: Color = Color::rgb(0x3E, 0x6B, 0x66);
 /// And on a light one.
 pub const CHROME_ON_LIGHT: Color = Color::rgb(0x6D, 0x95, 0x8F);
 
+/// The selected row's background on a dark terminal: a step up from a dark
+/// background, toward the accent's blue-green rather than toward grey.
+pub const BAND_ON_DARK: Color = Color::rgb(0x2A, 0x31, 0x40);
+
+/// The selected row's background on a light terminal: a step down, in the
+/// same family.
+pub const BAND_ON_LIGHT: Color = Color::rgb(0xDC, 0xE6, 0xE2);
+
 /// artm's brand, for one terminal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Brand {
@@ -48,6 +56,12 @@ pub struct Brand {
     /// is a real colour, `DIM` when it is the terminal's own foreground
     /// standing in for one.
     pub chrome_attrs: Attrs,
+    /// The background of a selected row, or `None` where artm cannot pick
+    /// one that is sure to read: a terminal that cannot draw a triple, or one
+    /// that has not said how dark it is. A background is the one colour a
+    /// wrong guess makes *unreadable* rather than merely ugly, so it is never
+    /// guessed; a selection is still marked by its edge without it.
+    pub band: Option<Color>,
 }
 
 impl Brand {
@@ -63,15 +77,20 @@ impl Brand {
                 accent: ACCENT_ON_DARK,
                 chrome: CHROME_ON_DARK,
                 chrome_attrs: Attrs::empty(),
+                band: Some(BAND_ON_DARK),
             },
             (true, Appearance::Light) => Self {
                 accent: ACCENT_ON_LIGHT,
                 chrome: CHROME_ON_LIGHT,
                 chrome_attrs: Attrs::empty(),
+                band: Some(BAND_ON_LIGHT),
             },
-            _ => {
-                Self { accent: Color::indexed(6), chrome: Color::DEFAULT, chrome_attrs: Attrs::DIM }
-            }
+            _ => Self {
+                accent: Color::indexed(6),
+                chrome: Color::DEFAULT,
+                chrome_attrs: Attrs::DIM,
+                band: None,
+            },
         }
     }
 }
@@ -93,8 +112,10 @@ mod tests {
         assert_eq!(dark.accent.as_rgb(), Some((0x45, 0xC3, 0xB0)));
         assert_eq!(dark.chrome.as_rgb(), Some((0x3E, 0x6B, 0x66)));
         assert!(dark.chrome_attrs.is_empty());
+        assert_eq!(dark.band, Some(BAND_ON_DARK));
         let light = Brand::new(Appearance::Light, true);
         assert_eq!(light.accent.as_rgb(), Some((0x0A, 0x6B, 0x5E)));
+        assert_eq!(light.band, Some(BAND_ON_LIGHT));
     }
 
     #[test]
@@ -107,6 +128,7 @@ mod tests {
             assert_eq!(b.accent, Color::indexed(6));
             assert_eq!(b.chrome, Color::DEFAULT);
             assert_eq!(b.chrome_attrs, Attrs::DIM);
+            assert_eq!(b.band, None, "a background is never guessed");
         }
     }
 }

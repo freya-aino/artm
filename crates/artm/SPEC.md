@@ -216,15 +216,16 @@ about itself. [ADR-0043](../../SPEC.md#adr-0043--a-sidebar-row-is-a-dot-a-name-a
 is the argument; these are the rules.
 
 ```
- ◐ artm ◀                      ±19
+ ◐ artm ◀                      ±16
    ~/src/artm
- ├─◐ !review-docs            2m ±3
- │    approve: rm -rf build/?
- ├─◆  write-specs               9m
- │    artm/specs               ±12
- ├─●  fix-tests                41s
- │    artm/fix-1                ±4
- └─▫  shell
+   ◐ review-docs                2m
+     approve: rm -rf build/?
+   ◆ write-specs                9m
+     artm/specs                ±12
+   ● fix-tests                 41s
+     artm/fix-1                 ±4
+   ▫ shell
+
    koki                         ▫1
    ~/src/koki
 ```
@@ -234,16 +235,16 @@ tab → {agents, shells}: panes carry their window in `PaneSummary::window` and 
 agent is in a pane, so both group under the window they are in.
 
 ```
- ◐ artm ◀                      ±15
+ ◐ artm ◀                      ±12
    ~/src/artm
- ├─   tab 1                     ▫1
- │ └─▫  shell
- └─◐  [tab 2]                   ▫1
-   ├─◐ !review-docs          2m ±3
-   │    approve: rm -rf build/?
-   ├─◆  write-specs             9m
-   │    artm/specs             ±12
-   └─▫  shell
+     tab 1                      ▫1
+       ▫ shell
+   ◐ [tab 2]                    ▫1
+       ◐ review-docs            2m
+         approve: rm -rf build/?
+       ◆ write-specs            9m
+         artm/specs            ±12
+       ▫ shell
 ```
 
 - **A project with one window draws no tab row at all**, and the flat shape
@@ -308,14 +309,27 @@ question is not still the question once the agent is working again.
   the state of a run is the thing this product exists to surface. One dot, first
   column, in the state's own colour.
 
-  "Column one" is the first column of the row's **content**, after the cursor
-  marker and the nesting trunk, which are chrome: a cursor nobody can see is
-  worse than a dot one column in, and the sample above already indents a child
-  by two. What the rule forbids is what it was written against — a dot buried
-  among per-state counts and attachment markers, with text of the same weight
-  on both sides of it. The order within the lead is settled where the width
-  policy is: **the trunk yields before the glyph**, because indentation is
-  recoverable from the rows above and a state is not.
+  "Column one" is the first column of the row's **content**, after the
+  selection edge and the indentation, which are chrome. What the rule forbids
+  is what it was written against — a dot buried among per-state counts and
+  attachment markers, with text of the same weight on both sides of it. The
+  order within the lead is settled where the width policy is: **the
+  indentation yields before the glyph**, because it is recoverable from the
+  rows above and a state is not.
+- **Nesting is indentation**, two columns a level, and nothing is drawn for
+  it. The `├─ │ └─` trunk this sidebar used to draw spent three columns a level
+  saying what indentation already said, and put chrome between the pane's edge
+  and the state. **A blank line separates projects**, never above the first.
+- **The selected row is a band with an edge.** Every line of it carries `▌`
+  (`>` without the block elements) in column zero, in the row's state colour,
+  and its name in bold; where the terminal draws a triple and has said how
+  dark it is, the whole width also takes a background (`artm_term::Brand`'s
+  `band`). The edge is what carries the selection everywhere, so it is never
+  colour alone; the background is never guessed, because a wrong background is
+  unreadable rather than merely ugly.
+- **There is no urgency `!`.** It sat pressed against the name and read as part
+  of it, and the states that are urgent are the ones whose glyph is distinct
+  and whose second line is the question in their colour.
 - **The colours are a closed table, not a palette**, because `TaskState` is a
   closed set. `AwaitingInput` is the one that has to be seen without looking:
 

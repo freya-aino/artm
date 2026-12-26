@@ -265,29 +265,9 @@ pub struct BoxParts {
     pub vertical: &'static str,
 }
 
-/// artm's brand hue, for a terminal whose background is **dark**.
-///
-/// A teal, which is where the accent already was in spirit — index 6 is cyan —
-/// pulled off the terminal's guess and onto one value. Light enough to clear
-/// 4.5:1 against black and saturated enough not to read as grey beside the
-/// status colours, which is the pair of constraints
-/// `the_brand_accent_is_readable_on_the_background_it_was_chosen_for` checks
-/// rather than trusts.
-const ACCENT_ON_DARK: Color = Color::rgb(0x45, 0xC3, 0xB0);
-
-/// And for a **light** one. The same hue, taken down until it clears 4.5:1
-/// against white — a teal that reads on black is a teal that disappears on
-/// paper, which is the specific failure the old "no bright range" rule was a
-/// blunt guard against.
-const ACCENT_ON_LIGHT: Color = Color::rgb(0x0A, 0x6B, 0x5E);
-
-/// The muted member of the accent's family, for structure, on a dark
-/// background. Quiet enough to sit under the text on every row of the pane
-/// divider and still be a *colour* rather than an absence.
-const CHROME_ON_DARK: Color = Color::rgb(0x3E, 0x6B, 0x66);
-
-/// And on a light one.
-const CHROME_ON_LIGHT: Color = Color::rgb(0x6D, 0x95, 0x8F);
+// The brand hue and its muted family live in `artm_term::brand`, shared with
+// the multiplexer so the two halves of artm are drawn as one product. This
+// palette takes its `accent`, `chrome` and `chrome_attrs` from there.
 
 /// The colour vocabulary: a brand hue, and a slot per state.
 ///
@@ -350,16 +330,13 @@ impl Palette {
     /// interface with the terminal's cyan where artm's teal would have been.
     #[must_use]
     pub fn new(appearance: Appearance, truecolor: bool) -> Self {
-        let (accent, chrome, chrome_attrs) = match (truecolor, appearance) {
-            (true, Appearance::Dark) => (ACCENT_ON_DARK, CHROME_ON_DARK, Attrs::empty()),
-            (true, Appearance::Light) => (ACCENT_ON_LIGHT, CHROME_ON_LIGHT, Attrs::empty()),
-            // Cyan, and the terminal's own cyan: distinct from every state
-            // colour below, which is what makes artm's own chrome recognisably
-            // not a status. The structure colour goes back to being the
-            // terminal's foreground, dimmed, which is the one thing that cannot
-            // clash with its own background.
-            _ => (Color::indexed(6), Color::DEFAULT, Attrs::DIM),
-        };
+        // From the shared brand: artm's teal where the terminal can draw it
+        // and has said how dark it is, and its own cyan and a dimmed
+        // foreground where it cannot. Distinct from every state colour below
+        // either way, which is what makes artm's chrome recognisably not a
+        // status.
+        let artm_term::Brand { accent, chrome, chrome_attrs } =
+            artm_term::Brand::new(appearance, truecolor);
         Self {
             accent,
             chrome,

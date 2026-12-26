@@ -2209,6 +2209,9 @@ impl<D: Duplex> Attachment<D> {
         }
         tracing::debug!(from = %self.appearance, to = %now, "the terminal's appearance changed");
         self.appearance = now;
+        // The frames' colours are a function of the appearance too, so the
+        // painter learns it before the repaint draws them.
+        self.painter.set_appearance(now);
         self.painter.invalidate();
         self.needs_paint = true;
     }

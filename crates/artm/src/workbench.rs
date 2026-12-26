@@ -96,6 +96,22 @@ impl PaneRole {
         }
     }
 
+    /// What the pane's frame is labelled with.
+    ///
+    /// The sidebar's frame carries artm's wordmark, `▌artm` as artm-agent
+    /// draws it, because the multiplexer otherwise never says what program
+    /// you are in. [`Self::title`] stays the pane's name in a sentence ("the
+    /// agents pane takes no typing"). Plain `artm` where the terminal cannot
+    /// draw the bar.
+    #[must_use]
+    pub const fn frame_title(self, unicode: bool) -> &'static str {
+        match (self, unicode) {
+            (Self::Tree, true) => "\u{258c}artm",
+            (Self::Tree, false) => "artm",
+            (Self::View, _) => "view",
+        }
+    }
+
     /// Whether this pane's content comes from the daemon's grids.
     ///
     /// Only the view does. The sidebar is composed locally from events, which

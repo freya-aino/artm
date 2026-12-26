@@ -220,27 +220,63 @@ impl Restyle {
 /// one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Weight {
-    /// U+2500's set, in the dim colour.
+    /// U+2500's set, in [`FrameStyle`]'s quiet colour.
     #[default]
     Light,
-    /// U+2501's set, in the bright one.
+    /// U+2501's set, in its bright one.
     Heavy,
 }
 
-impl Weight {
-    /// The colour this weight is drawn in.
-    ///
-    /// Colour reinforces the weight rather than carrying the distinction alone:
-    /// the light and heavy sets differ in shape, so a frame still reads as
-    /// focused on a terminal whose palette has been recoloured into
-    /// indistinguishability, and the colour makes it read at a glance on one
-    /// that has not.
-    #[must_use]
-    pub const fn colour(self) -> artm_grid::Color {
-        match self {
-            Self::Light => artm_grid::Color::indexed(8),
-            Self::Heavy => artm_grid::Color::indexed(4),
+/// The colours frames are drawn in, one per [`Weight`].
+///
+/// Colour reinforces the weight rather than carrying the distinction alone:
+/// the light and heavy sets differ in shape, so a frame still reads as focused
+/// on a terminal whose palette has been recoloured into indistinguishability,
+/// and the colour makes it read at a glance on one that has not.
+///
+/// The caller's choice rather than this crate's, because which hue a frame
+/// should be is a question about the product drawing it. The default is the
+/// terminal's own grey and blue; artm's screens use [`Self::branded`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FrameStyle {
+    pub light: artm_grid::Color,
+    pub light_attrs: artm_grid::Attrs,
+    pub heavy: artm_grid::Color,
+    pub heavy_attrs: artm_grid::Attrs,
+}
+
+impl Default for FrameStyle {
+    fn default() -> Self {
+        Self {
+            light: artm_grid::Color::indexed(8),
+            light_attrs: artm_grid::Attrs::empty(),
+            heavy: artm_grid::Color::indexed(4),
+            heavy_attrs: artm_grid::Attrs::empty(),
         }
+    }
+}
+
+impl FrameStyle {
+    /// Frames in artm's own colours: focus in the accent, the rest in the
+    /// accent's muted family.
+    #[must_use]
+    pub const fn branded(brand: crate::Brand) -> Self {
+        Self {
+            light: brand.chrome,
+            light_attrs: brand.chrome_attrs,
+            heavy: brand.accent,
+            heavy_attrs: artm_grid::Attrs::empty(),
+        }
+    }
+
+    /// A blank cell styled as a line of this weight.
+    #[must_use]
+    pub fn cell(self, weight: Weight) -> Cell {
+        let (fg, attrs) = match weight {
+            Weight::Light => (self.light, self.light_attrs),
+            Weight::Heavy => (self.heavy, self.heavy_attrs),
+        };
+        Cell { fg, attrs, ..Cell::BLANK }
     }
 }
 
@@ -431,6 +467,8 @@ pub struct Compositor {
     /// [`Self::repaint`] and strictly rarer: see [`Compositor::invalidate`].
     clear: bool,
     cursor: Option<(Pos, artm_grid::CursorShape, bool)>,
+    /// What colour the frames are drawn in. See [`FrameStyle`].
+    frames: FrameStyle,
 }
 
 impl Compositor {
@@ -443,7 +481,22 @@ impl Compositor {
             repaint: true,
             clear: true,
             cursor: None,
+            frames: FrameStyle::default(),
         }
+    }
+
+    /// What the terminal can do, as this compositor was told.
+    #[must_use]
+    pub const fn caps(&self) -> TermCaps {
+        self.caps
+    }
+
+    /// Draw frames in these colours from the next `compose` on.
+    ///
+    /// A setting rather than a field of [`Chrome`], because it changes when
+    /// the terminal's appearance does and not with every frame.
+    pub fn set_frame_style(&mut self, style: FrameStyle) {
+        self.frames = style;
     }
 
     #[must_use]
@@ -539,7 +592,9 @@ impl Compositor {
             // replacement boxes on a Linux VT. See `TermCaps::unicode`.
             cell.text =
                 artm_grid::CellText::from_char(if unicode { a.glyph() } else { a.ascii_glyph() });
-            cell.fg = a.weight().colour();
+            let styled = self.frames.cell(a.weight());
+            cell.fg = styled.fg;
+            cell.attrs = styled.attrs;
             self.back.set(*col, *row, cell);
         }
         for frame in frames {
@@ -599,7 +654,7 @@ impl Compositor {
         }
         let budget = usize::from(rect.w - 4);
         let clipped: String = title.chars().take(budget).collect();
-        let style = Cell { fg: frame.weight.colour(), ..Cell::BLANK };
+        let style = self.frames.cell(frame.weight);
         self.back.write_str(rect.x + 1, rect.y, &format!(" {clipped} "), style);
     }
 
@@ -1197,6 +1252,34 @@ mod tests {
         assert_eq!(glyph_at(&c, 1, 0), Some('\u{2501}'), "focused is the heavy set");
         assert_eq!(glyph_at(&c, 0, 1), Some('\u{2503}'), "on both axes");
         assert_eq!(c.back_buffer().get(1, 0).unwrap().fg, artm_grid::Color::indexed(4));
+    }
+
+    /// A caller's frame style colours the lines and the titles alike, attrs
+    /// included: a dimmed fallback that lost its `DIM` would be a quiet frame
+    /// drawn at full strength.
+    #[test]
+    fn a_frame_style_colours_the_lines_and_the_titles() {
+        let style = FrameStyle {
+            light: artm_grid::Color::DEFAULT,
+            light_attrs: artm_grid::Attrs::DIM,
+            heavy: artm_grid::Color::rgb(0x45, 0xC3, 0xB0),
+            heavy_attrs: artm_grid::Attrs::empty(),
+        };
+        let mut c = Compositor::new(Size::new(30, 3), caps());
+        c.set_frame_style(style);
+        let chrome = Chrome {
+            borders: vec![
+                Frame::new(Rect::new(0, 0, 15, 3), Weight::Light).titled("tree"),
+                Frame::new(Rect::new(14, 0, 16, 3), Weight::Heavy).titled("view"),
+            ],
+            ..Chrome::default()
+        };
+        c.compose(&[], &chrome);
+        let at = |col| c.back_buffer().get(col, 0).unwrap();
+        assert!(at(1).attrs.contains(artm_grid::Attrs::DIM), "light rule keeps its DIM");
+        assert!(at(3).attrs.contains(artm_grid::Attrs::DIM), "and so does its title");
+        assert_eq!(at(17).fg, style.heavy, "the heavy title takes the heavy colour");
+        assert_eq!(at(28).fg, style.heavy, "and so does its rule");
     }
 
     /// A junction between a focused frame and an unfocused one is drawn heavy.

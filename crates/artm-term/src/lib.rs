@@ -15,6 +15,7 @@
 
 pub mod ansi;
 pub mod appearance;
+pub mod brand;
 pub mod clipboard;
 pub mod compositor;
 pub mod input;
@@ -26,8 +27,9 @@ pub mod tty;
 
 pub use ansi::AnsiBackend;
 pub use appearance::{Appearance, AppearanceProbe, Rgb, relative_luminance};
+pub use brand::Brand;
 pub use clipboard::{Copied, osc52};
-pub use compositor::{Chrome, Compositor, Frame, FrameStats, Restyle, Screen, Weight};
+pub use compositor::{Chrome, Compositor, Frame, FrameStats, FrameStyle, Restyle, Screen, Weight};
 pub use input::{InputDecoder, InputEvent, MouseEvent, Wheel, bracketed_paste, encode};
 pub use line::{Span, StyledLine};
 pub use notify::{Notified, Protocol as NotifyProtocol};

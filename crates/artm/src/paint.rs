@@ -105,6 +105,9 @@ pub struct Painter {
     /// so it is a value passed in rather than a mode the painter keeps: see
     /// [`Painter::set_panel`].
     panel: Option<Panel>,
+    /// artm's own colours for this terminal: the frames, the panel's outline.
+    /// See [`Painter::set_appearance`].
+    brand: artm_term::Brand,
 }
 
 /// The style the status overlay uses.
@@ -297,7 +300,24 @@ pub fn fit(s: &str, cols: usize) -> String {
 impl Painter {
     #[must_use]
     pub fn new(size: Size, caps: TermCaps) -> Self {
-        Self { compositor: Compositor::new(size, caps), size, panel: None }
+        let mut painter = Self {
+            compositor: Compositor::new(size, caps),
+            size,
+            panel: None,
+            brand: artm_term::Brand::default(),
+        };
+        painter.set_appearance(artm_term::Appearance::Unknown);
+        painter
+    }
+
+    /// Adopt the terminal's appearance: artm's frames are drawn in the brand
+    /// chosen for it, the same teal artm-agent draws its wordmark in, so the
+    /// multiplexer and the agent read as one product. A terminal that has said
+    /// nothing, or cannot draw a triple, gets its own cyan for focus and a
+    /// dimmed foreground for the rest.
+    pub fn set_appearance(&mut self, appearance: artm_term::Appearance) {
+        self.brand = artm_term::Brand::new(appearance, self.compositor.caps().truecolor);
+        self.compositor.set_frame_style(artm_term::FrameStyle::branded(self.brand));
     }
 
     #[must_use]
@@ -425,7 +445,8 @@ impl Painter {
         // goes, and artm-term is not told what `focused` means.
         for (role, rect) in bench.frames(self.size)? {
             let weight = if bench.focus() == role { Weight::Heavy } else { Weight::Light };
-            chrome.borders.push(Frame::new(rect, weight).titled(role.title()));
+            let title = role.frame_title(self.compositor.caps().unicode);
+            chrome.borders.push(Frame::new(rect, weight).titled(title));
         }
         self.compositor.compose(&grids, &chrome);
 
@@ -461,7 +482,7 @@ impl Painter {
         // under its rows would make half of them unreadable, and a rule drawn
         // through it would look like a pane boundary that is not there.
         if let Some(panel) = self.panel.as_ref() {
-            Self::draw_panel(&mut self.compositor, panel);
+            Self::draw_panel(&mut self.compositor, panel, self.brand);
         }
 
         // A panel with a cursor of its own takes the cursor, and that is the
@@ -555,7 +576,7 @@ impl Painter {
     /// by being told where the edges are — [`crate::help`] drew the box, and a
     /// second opinion here about which rows are border is a second thing to
     /// keep in step with it.
-    fn draw_panel(compositor: &mut Compositor, panel: &Panel) {
+    fn draw_panel(compositor: &mut Compositor, panel: &Panel, brand: artm_term::Brand) {
         let rect = panel.rect;
         if rect.is_empty() {
             return;
@@ -565,7 +586,8 @@ impl Painter {
         for (row, line) in panel.lines.iter().take(usize::from(rect.h)).enumerate() {
             write_clusters(&mut cells[row * w..(row + 1) * w], &sanitize(line), |cell, c| {
                 if crate::help::is_frame(c) {
-                    cell.fg = artm_grid::Color::indexed(8);
+                    cell.fg = brand.chrome;
+                    cell.attrs = brand.chrome_attrs;
                 }
             });
         }
@@ -1084,12 +1106,12 @@ mod tests {
         let panes = compose_panes(&bench, &empty, &AgentTree::new(), &view, SCREEN);
         painter.paint(&mut backend, &bench, &panes, "", None, &[]).unwrap();
 
-        // The pane names itself on its frame's top edge, which is the row above
-        // its content — so every row of the content is content.
+        // The sidebar carries artm's wordmark on its frame's top edge, which is
+        // the row above its content — so every row of the content is content.
         let frame = bench.frames(SCREEN).unwrap();
         let frame = frame.iter().find(|(r, _)| *r == PaneRole::Tree).unwrap().1;
         assert!(
-            painter.row_text(frame.y).starts_with("\u{250c} agents "),
+            painter.row_text(frame.y).starts_with("\u{250c} \u{258c}artm "),
             "the pane names itself on its frame: {:?}",
             painter.row_text(frame.y)
         );
@@ -2039,5 +2061,76 @@ mod tests {
         );
         assert!(cells[1].text.is_spacer(), "and the column beside it is its continuation");
         assert_eq!(cells[2].text.as_char(), Some('x'), "so the next glyph lands at column 2");
+    }
+
+    /// Paint one empty frame and return the painter, the frames' rects, and
+    /// which role has focus.
+    fn painted(caps: TermCaps, appearance: Option<Appearance>) -> (Painter, Vec<(PaneRole, Rect)>) {
+        let mut bench = Workbench::new();
+        bench.focus_role(PaneRole::View);
+        let mut painter = Painter::new(SCREEN, caps);
+        if let Some(a) = appearance {
+            painter.set_appearance(a);
+        }
+        let mut backend = NullBackend::with_caps(SCREEN, caps);
+        painter.paint(&mut backend, &bench, &[], "", None, &[]).unwrap();
+        (painter, bench.frames(SCREEN).unwrap())
+    }
+
+    /// The top-edge cell one column right of a frame's title, which is plain rule.
+    fn rule_cell(painter: &Painter, rect: Rect) -> Cell {
+        painter.screen().get(rect.x + rect.w - 2, rect.y).expect("on screen")
+    }
+
+    /// The multiplexer's frames are drawn in artm's brand, the teal
+    /// artm-agent draws its wordmark in, rather than the terminal's blue and
+    /// grey, so the two halves of artm read as one product.
+    #[test]
+    fn frames_are_drawn_in_artms_brand_once_the_terminal_says_how_dark_it_is() {
+        let brand = artm_term::Brand::new(Appearance::Dark, true);
+        let (painter, frames) = painted(caps(), Some(Appearance::Dark));
+        for (role, rect) in frames {
+            let cell = rule_cell(&painter, rect);
+            match role {
+                PaneRole::View => assert_eq!(cell.fg, brand.accent, "focus is the accent"),
+                PaneRole::Tree => assert_eq!(cell.fg, brand.chrome, "the rest is its muted family"),
+            }
+        }
+    }
+
+    /// Until the terminal has answered, or where it cannot draw a triple, the
+    /// frames fall back to the terminal's own cyan and a dimmed foreground: a
+    /// guessed teal on an unknown background is the failure the brand's
+    /// appearance probe exists to avoid.
+    #[test]
+    fn a_terminal_that_has_said_nothing_gets_its_own_cyan_and_a_dim_rule() {
+        let no_truecolor = TermCaps { truecolor: false, ..TermCaps::minimal() };
+        for (caps, appearance) in [(caps(), None), (no_truecolor, Some(Appearance::Dark))] {
+            let (painter, frames) = painted(caps, appearance);
+            for (role, rect) in frames {
+                let cell = rule_cell(&painter, rect);
+                match role {
+                    PaneRole::View => assert_eq!(cell.fg, artm_grid::Color::indexed(6)),
+                    PaneRole::Tree => {
+                        assert_eq!(cell.fg, artm_grid::Color::DEFAULT);
+                        assert!(cell.attrs.contains(artm_grid::Attrs::DIM));
+                    }
+                }
+            }
+        }
+    }
+
+    /// The sidebar's frame carries the wordmark, so the multiplexer says what
+    /// program you are in. ASCII terminals get it without the bar.
+    #[test]
+    fn the_sidebar_is_titled_with_the_wordmark() {
+        let ascii = TermCaps { unicode: false, ..caps() };
+        for (caps, mark) in [(caps(), "\u{258c}artm"), (ascii, "artm")] {
+            let (painter, frames) = painted(caps, Some(Appearance::Dark));
+            let (_, tree) = frames.iter().find(|(r, _)| *r == PaneRole::Tree).unwrap();
+            let top = painter.row_text(tree.y);
+            assert!(top.contains(&format!(" {mark} ")), "{top:?}");
+            assert!(!top.contains("agents"), "{top:?}");
+        }
     }
 }

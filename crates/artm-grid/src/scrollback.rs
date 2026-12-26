@@ -309,6 +309,25 @@ impl Scrollback {
         self.rows = 0;
         self.bytes = 0;
     }
+
+    /// Visit every retained run's cell, oldest first, so the grid can remap
+    /// grapheme-arena indices when it compacts the arena. Returns the number
+    /// of runs visited.
+    ///
+    /// Byte accounting is unaffected: a remap changes which index a run names,
+    /// never whether it names one.
+    pub(crate) fn for_each_cell_mut(&mut self, mut f: impl FnMut(&mut Cell)) -> usize {
+        let mut visited = 0;
+        for chunk in &mut self.chunks {
+            for row in &mut chunk.rows {
+                for run in &mut row.runs {
+                    f(&mut run.cell);
+                    visited += 1;
+                }
+            }
+        }
+        visited
+    }
 }
 
 impl Default for Scrollback {

@@ -23,8 +23,117 @@ pub struct Unhandled {
     pub sgr: u64,
     /// Device status reports, which would need a reply path back to the PTY.
     pub query: u64,
-    /// Grapheme arena exhausted; a combining mark was dropped.
+    /// A combining mark was dropped: its cluster had reached
+    /// [`GraphemeArena::MAX_CLUSTER_BYTES`](crate::cell::GraphemeArena::MAX_CLUSTER_BYTES),
+    /// or the arena itself was exhausted.
     pub arena_full: u64,
+}
+
+/// The longest OSC string, in bytes, the parser is allowed to accumulate.
+///
+/// `vte` with its `std` feature buffers an OSC payload in a `Vec` with no cap,
+/// so `printf '\e]0;'; yes` used to grow the daemon until something killed it.
+/// The grid therefore tracks OSC length itself ([`OscGuard`]) and, past this
+/// many bytes, aborts the sequence and discards the rest of it unparsed. Sixteen
+/// KiB is four times the longest title kept ([`crate::grid::MAX_TITLE_BYTES`])
+/// and comfortably longer than any OSC 8 hyperlink; OSC 52 clipboard payloads
+/// can be longer, and are not acted on here anyway.
+pub const MAX_OSC_BYTES: usize = 16 * 1024;
+
+/// A conservative shadow of `vte`'s OSC state, kept so an OSC string can be
+/// bounded without patching the parser.
+///
+/// It only needs to know one thing: whether the parser is inside an OSC string,
+/// and how many bytes it has buffered there. That is decidable from the bytes
+/// alone because `vte` enters the OSC state on `ESC ]` from *any* state (ESC
+/// moves every state to Escape) and leaves it on exactly BEL, CAN, SUB or ESC.
+/// The count includes bytes `vte` would discard (some C0 controls), so it is
+/// never lower than the parser's buffer: the bound errs towards aborting early.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum OscGuard {
+    #[default]
+    Ground,
+    /// The last byte was an ESC that may open an OSC.
+    Esc,
+    /// Inside an OSC string with this many payload bytes seen.
+    Osc(usize),
+    /// An overlong OSC was aborted; its remaining bytes are dropped until it
+    /// terminates.
+    Skipping,
+}
+
+/// What [`Grid::feed`](crate::grid::Grid::feed) should do with the next bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OscStep {
+    /// Hand this many bytes to the parser.
+    Feed(usize),
+    /// Drop this many bytes: the tail of an aborted OSC.
+    Skip(usize),
+    /// Hand this many bytes to the parser, then abort the OSC it is inside.
+    Abort(usize),
+}
+
+const fn ends_osc(b: u8) -> bool {
+    matches!(b, 0x07 | 0x18 | 0x1a | 0x1b)
+}
+
+impl OscGuard {
+    /// Classify a prefix of `bytes`, advancing the shadow state over it.
+    pub(crate) fn step(&mut self, bytes: &[u8]) -> OscStep {
+        if *self == Self::Skipping {
+            return match bytes.iter().position(|&b| ends_osc(b)) {
+                None => OscStep::Skip(bytes.len()),
+                Some(k) => {
+                    *self = Self::Ground;
+                    // An ESC is left for the parser, which sees it from ground
+                    // and so parses the `\` of a string terminator as it would
+                    // have after an OSC it had dispatched.
+                    OscStep::Skip(if bytes[k] == 0x1b { k } else { k + 1 })
+                }
+            };
+        }
+        let mut i = 0;
+        while i < bytes.len() {
+            match *self {
+                Self::Ground => match bytes[i..].iter().position(|&b| b == 0x1b) {
+                    None => return OscStep::Feed(bytes.len()),
+                    Some(k) => {
+                        *self = Self::Esc;
+                        i += k + 1;
+                    }
+                },
+                Self::Esc => {
+                    *self = match bytes[i] {
+                        b']' => Self::Osc(0),
+                        0x1b => Self::Esc,
+                        _ => Self::Ground,
+                    };
+                    i += 1;
+                }
+                Self::Osc(seen) => {
+                    let rest = &bytes[i..];
+                    let term = rest.iter().position(|&b| ends_osc(b));
+                    let body = term.unwrap_or(rest.len());
+                    if seen + body > MAX_OSC_BYTES {
+                        *self = Self::Skipping;
+                        return OscStep::Abort(i + (MAX_OSC_BYTES - seen));
+                    }
+                    match term {
+                        Some(k) => {
+                            *self = if rest[k] == 0x1b { Self::Esc } else { Self::Ground };
+                            i += k + 1;
+                        }
+                        None => {
+                            *self = Self::Osc(seen + body);
+                            i = bytes.len();
+                        }
+                    }
+                }
+                Self::Skipping => return OscStep::Feed(i),
+            }
+        }
+        OscStep::Feed(bytes.len())
+    }
 }
 
 impl Unhandled {
@@ -86,6 +195,8 @@ impl vte::Perform for GridPerform<'_> {
             // LF, VT and FF all move down one line.
             0x0a..=0x0c => self.g.line_feed(),
             0x0d => self.g.carriage_return(),
+            // The CAN the grid injects to abort an overlong OSC; see `Grid::feed`.
+            0x18 if self.g.osc_aborted => self.g.osc_aborted = false,
             // NUL and SO/SI (charset shifts) are deliberately no-ops; artm does
             // not implement the G0/G1 charset machinery.
             0x00 | 0x0e | 0x0f => {}
@@ -107,6 +218,12 @@ impl vte::Perform for GridPerform<'_> {
     }
 
     fn osc_dispatch(&mut self, params: &[&[u8]], _bell_terminated: bool) {
+        // An OSC aborted for length is dispatched by `vte` truncated; acting on
+        // a prefix of it (a cut-off title) would be wrong, so it is only counted.
+        if self.g.osc_aborted {
+            self.g.unhandled_mut().osc += 1;
+            return;
+        }
         let Some(&kind) = params.first() else { return };
         match kind {
             // Window and icon title.

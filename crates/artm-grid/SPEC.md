@@ -116,10 +116,23 @@ entry's length is estimated — at 32 bytes, which covers a seven-scalar ZWJ
 sequence and deliberately over-charges a two-scalar combining pair.
 
 **What is approximated, and in which direction.** Over-charging is the safe
-direction and the arena is why: `GraphemeArena` only ever grows, so the bytes a
-scrolled-out row interned are *still allocated* after that row has been evicted,
-and charging for them while the row is retained is the only pressure that keeps
-the process near its budget at all. Not counted at all: the allocator's own
+direction and the arena is why: an entry a scrolled-out row interned is *still
+allocated* after that row has been evicted, until the grid next compacts the
+arena, and charging for it while the row is retained is what keeps the process
+near its budget in between.
+
+**How the arena itself is bounded.** Three rules, each pinned by a test in
+`grid.rs`. A cluster is at most `GraphemeArena::MAX_CLUSTER_BYTES` (32) bytes;
+further combining marks are dropped and counted in `Unhandled::arena_full`
+(without the cap, `e` plus N marks interned N growing copies, N² bytes).
+Interning deduplicates. And the grid compacts the arena — rebuilds it from the
+indices the viewport and the retained scrollback still name, remapping them —
+whenever it has grown to twice what survived the last compaction and to an
+eighth of the runs that compaction walked, so the garbage is a fixed fraction of
+what the budget already charges and the cost per cluster is constant. RIS keeps
+both the scrollback (as xterm does) and the arena its rows index into.
+
+Not counted at all: the allocator's own
 per-allocation header, `Vec` and `String` over-allocation, the chunk ring's spare
 capacity, and the live viewport (`Grid::memory_bytes` reports that separately).
 The budget is therefore a bound on retained *scrollback payload*, not on RSS, and
@@ -179,12 +192,23 @@ Normative behaviour, each pinned by a test:
 - A combining mark attaches to the preceding cell.
 - Scroll regions confine line feeds; insert and delete line respect the region.
 - Save and restore cursor round-trips.
-- Title comes from OSC 0 and OSC 2.
+- Title comes from OSC 0 and OSC 2, clamped to `MAX_TITLE_BYTES` (4 KiB) on a
+  character boundary, so a title can never push a snapshot past the wire's
+  payload cap.
+- An OSC string longer than `MAX_OSC_BYTES` (16 KiB) is aborted, not acted on,
+  and its remaining bytes are discarded up to its terminator. `vte`'s `std`
+  buffer has no cap of its own, so `Grid::feed` shadows the parser's OSC state
+  (`OscGuard`) and injects a CAN at the cap; `tests/osc_memory.rs` feeds 100 MB
+  of one OSC and checks the resident set.
 - An escape sequence split across two `feed` calls still parses.
 - Unhandled sequences are counted, never fatal.
-- A one-column grid does not panic; a zero size clamps to one.
+- A one-column grid does not panic; a zero size clamps to one; a 65 535-column
+  grid does not overflow tab-stop arithmetic.
 
 ## Resize
+
+A resize resets the scroll region to the whole screen, both edges, as xterm
+does.
 
 Resize **truncates and clamps the cursor**. Rewrap is **refused rather than
 approximated**: `Reflow` reports that it will not, instead of silently producing

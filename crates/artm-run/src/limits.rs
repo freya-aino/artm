@@ -30,11 +30,23 @@
 //! against `input_tokens`: a run that has been going for hours and reports 4K
 //! input tokens is not cheap, it is cached, and billing a ceiling against the
 //! uncached remainder would make a long run effectively unbounded.
+//!
+//! ## Where the running total lives
+//!
+//! On the [`crate::Run`], not on the provider's ledger. A provider is rebuilt
+//! by `/key`, by a vendor switch and by a restart, and each new one starts
+//! with an empty ledger; a ceiling read off it reset every time. So the run
+//! adds what each call cost ([`Spent::absorb`]) and writes the total to
+//! [`SPEND_FILE`] in its run directory after every call. A resumed run seeds
+//! its counters from that file — turns, tokens and wall time — so a run that
+//! crashes and is resumed over and over still meets its ceilings.
 
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use artm_config::schema::RunConfig;
 use artm_provider::Ledger;
+use serde::{Deserialize, Serialize};
 
 /// The three ceilings on one run.
 ///
@@ -120,6 +132,114 @@ impl Spent {
             tokens: ledger.usage.prompt_tokens().saturating_add(ledger.usage.output_tokens),
         }
     }
+
+    /// Add what one provider call cost: the difference between the provider's
+    /// ledger before the call and after it.
+    ///
+    /// A difference rather than the ledger itself, because the ledger belongs
+    /// to a provider and a provider does not live as long as a run: `/key`, a
+    /// vendor switch and a restart all build a new one with an empty ledger,
+    /// and a ceiling read off that would reset every time. The run keeps the
+    /// running total; the provider only says what each call added.
+    pub fn absorb(&mut self, before: &Ledger, after: &Ledger) {
+        let call = Self::from_ledger(after, Duration::ZERO);
+        let prior = Self::from_ledger(before, Duration::ZERO);
+        self.turns = self.turns.saturating_add(call.turns.saturating_sub(prior.turns));
+        self.tokens = self.tokens.saturating_add(call.tokens.saturating_sub(prior.tokens));
+    }
+
+    /// Read what a run had spent before this process, from its run directory.
+    ///
+    /// `None` when there is no record — a run from before this file existed,
+    /// or one that never made a call. A record that exists and cannot be read
+    /// is an error: resuming at zero is the failure this file exists to stop,
+    /// because a crash loop would otherwise never reach its ceiling.
+    pub fn read(run_dir: &Path) -> artm_core::Result<Option<Self>> {
+        let path = spend_path(run_dir);
+        let text = match std::fs::read_to_string(&path) {
+            Ok(t) => t,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => {
+                return Err(artm_core::Error::Io(std::io::Error::new(
+                    e.kind(),
+                    format!("{}: {e}", path.display()),
+                )));
+            }
+        };
+        let record: SpendRecord = serde_json::from_str(&text)
+            .map_err(|e| artm_core::Error::Config(format!("{}: {e}", path.display())))?;
+        if record.version != SPEND_VERSION {
+            return Err(artm_core::Error::Config(format!(
+                "{} is version {}; this build understands {SPEND_VERSION}, and resuming a run \
+                 with its spend forgotten would reset its ceilings",
+                path.display(),
+                record.version
+            )));
+        }
+        Ok(Some(Self {
+            turns: record.turns,
+            tokens: record.tokens,
+            elapsed: Duration::from_millis(record.elapsed_ms),
+        }))
+    }
+
+    /// Write this record into `run_dir`, atomically: a new file renamed over
+    /// the old one, so a crash mid-write leaves the previous record rather
+    /// than half of this one.
+    ///
+    /// The file sits directly in the run directory, which is host-only: the
+    /// sandbox can write `home/` and `shell/` beneath it and nothing else, so
+    /// an agent cannot lower its own spend.
+    pub fn write(&self, run_dir: &Path) -> artm_core::Result<()> {
+        let record = SpendRecord {
+            version: SPEND_VERSION,
+            turns: self.turns,
+            tokens: self.tokens,
+            elapsed_ms: u64::try_from(self.elapsed.as_millis()).unwrap_or(u64::MAX),
+        };
+        let body = serde_json::to_string(&record)
+            .map_err(|e| artm_core::Error::Config(format!("spend could not be rendered: {e}")))?;
+        let path = spend_path(run_dir);
+        let tmp = run_dir.join(format!("{SPEND_FILE}.tmp"));
+        let io = |e: std::io::Error, p: &Path| {
+            artm_core::Error::Io(std::io::Error::new(e.kind(), format!("{}: {e}", p.display())))
+        };
+        // Removed first, so a symlink left at the temporary name is replaced
+        // rather than followed.
+        let _ = std::fs::remove_file(&tmp);
+        {
+            use std::io::Write as _;
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp)
+                .map_err(|e| io(e, &tmp))?;
+            f.write_all(body.as_bytes()).map_err(|e| io(e, &tmp))?;
+            f.sync_all().map_err(|e| io(e, &tmp))?;
+        }
+        std::fs::rename(&tmp, &path).map_err(|e| io(e, &path))
+    }
+}
+
+/// The file a run's spend is kept in, inside its run directory.
+pub const SPEND_FILE: &str = "spend.json";
+
+/// The schema this build writes and understands.
+pub const SPEND_VERSION: u32 = 1;
+
+/// Where a run's spend record lives.
+#[must_use]
+pub fn spend_path(run_dir: &Path) -> PathBuf {
+    run_dir.join(SPEND_FILE)
+}
+
+/// [`Spent`] as it is written down.
+#[derive(Debug, Serialize, Deserialize)]
+struct SpendRecord {
+    version: u32,
+    turns: u32,
+    tokens: u64,
+    elapsed_ms: u64,
 }
 
 /// Which ceiling stopped the run.
@@ -255,6 +375,40 @@ mod tests {
     fn a_never_wall_clock_is_no_ceiling_at_all() {
         let cfg = RunConfig { max_wall: artm_config::Millis::NEVER, ..RunConfig::default() };
         assert_eq!(Limits::from_config(&cfg).max_wall, None);
+    }
+
+    /// A rebuilt provider starts with an empty ledger; the run's total only
+    /// ever gains what each call added.
+    #[test]
+    fn absorbing_a_call_adds_its_difference_and_survives_a_fresh_ledger() {
+        let usage = Usage { input_tokens: 100, output_tokens: 10, ..Usage::default() };
+        let mut spent = Spent::default();
+        let mut ledger = Ledger::default();
+        let before = ledger.clone();
+        ledger.record(TurnSpend::new(Model::Opus55, usage));
+        spent.absorb(&before, &ledger);
+        // A new provider: its ledger starts at zero again.
+        let mut fresh = Ledger::default();
+        let before = fresh.clone();
+        fresh.record_failure();
+        spent.absorb(&before, &fresh);
+        assert_eq!(spent.turns, 2);
+        assert_eq!(spent.tokens, 110);
+    }
+
+    #[test]
+    fn spend_written_to_a_run_directory_reads_back() {
+        let dir = std::env::temp_dir().join(format!("artm-spend-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("scratch");
+        assert_eq!(Spent::read(&dir).expect("absent is fine"), None);
+        let spent = Spent { turns: 7, elapsed: Duration::from_millis(12_345), tokens: 9_000 };
+        spent.write(&dir).expect("write");
+        spent.write(&dir).expect("and again, over the first");
+        assert_eq!(Spent::read(&dir).expect("read"), Some(spent));
+        assert!(!dir.join("spend.json.tmp").exists(), "the temporary was renamed away");
+        std::fs::write(spend_path(&dir), "{").expect("corrupt it");
+        assert!(Spent::read(&dir).is_err(), "a damaged record is an error, not a reset");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

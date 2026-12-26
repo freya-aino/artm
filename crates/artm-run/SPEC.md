@@ -92,6 +92,13 @@ the only discipline that can be argued for without pretending to know
 something, and "I cannot know, so I will not pretend to" is the same argument
 the pivot made about screen scraping.
 
+A run joins the queue only when it actually asks — `admit` enqueues on a
+refusal, and `release` frees the slot and queues nothing. Going to the back is
+then what happens the next time a run that just had its turn asks. An earlier
+`release` re-queued the run eagerly, and a run that then never asked again —
+suspended on a question, finished — sat at the front; since only the front is
+served, it held every other run out.
+
 **A rate limit is shared, so the back-off is shared.** Six runs against one
 organisation's quota do not each have their own 429. When one run's turn comes
 back rate-limited, `cool_down` holds the **whole floor** until the server's own
@@ -106,7 +113,9 @@ where the herd actually is.
 produces no cooldown: it **closes the floor**, with a reason, and nothing is
 admitted until somebody reopens it. artm-provider already refuses such a
 response rather than retrying it; `apply_refusal` is the same decision at run
-scope.
+scope. It is keyed on its own refusal kind, `RefusalKind::SpendCapReached`, and
+that is the only refusal that closes the floor: any other permanent transport
+failure — an unexpected 4xx — is one run's problem and leaves the floor alone.
 
 **Consequences.** A queued run is visibly queued, with a number — `Wait`'s
 `Display` names `run.max_concurrent` — rather than mysteriously slow. The floor

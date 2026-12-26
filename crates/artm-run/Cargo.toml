@@ -37,6 +37,10 @@ artm-pty.workspace = true
 artm-sandbox.workspace = true
 artm-shell.workspace = true
 artm-worktree.workspace = true
+# For the hook executor: a hook runs in a process group of its own, and a
+# timeout signals the whole group -- `SIGTERM`, then `SIGKILL` -- rather than
+# only the direct child. Safe functions only; this crate has no `unsafe`.
+rustix = { workspace = true, features = ["std", "process"] }
 serde = { workspace = true }
 # For `facts.rs`, which writes a run's worktree and branch beside its
 # transcript. Already in this crate's graph through artm-provider, so it is a

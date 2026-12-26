@@ -305,31 +305,14 @@ impl HookExecutor {
             },
             Venue::Host => spawn_and_wait(&argv, &vars.worktree, timeout, None),
             Venue::RunSandbox => match (sandbox, profile) {
-                (Some(backend), Some(base)) => {
-                    let argv_os: Vec<OsString> =
-                        argv.iter().map(|w| OsString::from(w.clone())).collect();
-                    let mut hook_profile = base.clone();
-                    hook_profile.argv = argv_os;
-                    // A hook is not on a pty and wants no controlling terminal.
-                    hook_profile.on_pty = false;
-                    let ctx = ProfileContext::new(&hook_profile, None);
-                    match backend.plan(&ctx, &Environment::from_parent()) {
-                        Ok(spec) => {
-                            let host_argv: Vec<String> = spec
-                                .argv
-                                .iter()
-                                .map(|a| a.to_string_lossy().into_owned())
-                                .collect();
-                            spawn_and_wait(
-                                &host_argv,
-                                &spec.host_cwd,
-                                timeout,
-                                Some(&spec.host_env),
-                            )
-                        }
-                        Err(e) => HookOutcome::NotRun { reason: e.to_string() },
+                (Some(backend), Some(base)) => match plan_sandboxed_hook(backend, base, &argv) {
+                    Ok(spec) => {
+                        let host_argv: Vec<String> =
+                            spec.argv.iter().map(|a| a.to_string_lossy().into_owned()).collect();
+                        spawn_and_wait(&host_argv, &spec.host_cwd, timeout, Some(&spec.host_env))
                     }
-                }
+                    Err(e) => HookOutcome::NotRun { reason: e.to_string() },
+                },
                 _ => HookOutcome::NotRun {
                     reason: format!(
                         "a {point} hook runs inside the run's sandbox, and no sandbox was \
@@ -349,22 +332,85 @@ impl HookExecutor {
     }
 }
 
+/// Plan a `run.*` hook inside the run's sandbox: the run's profile with the
+/// hook's argv, off the pty, and every writable bind observed.
+///
+/// The observation is what rule 7 requires — an unobserved writable bind is
+/// refused — and planning without it refused **every** sandboxed hook. Each
+/// writable source is checked against the tree it belongs to (the worktree or
+/// the run directory), the same pairing `lifecycle::plan_shell` uses for the
+/// shell itself.
+fn plan_sandboxed_hook(
+    backend: &dyn SandboxBackend,
+    base: &SandboxProfile,
+    argv: &[String],
+) -> Result<artm_sandbox::LaunchSpec> {
+    let mut hook_profile = base.clone();
+    hook_profile.argv = argv.iter().map(OsString::from).collect();
+    // A hook is not on a pty and wants no controlling terminal.
+    hook_profile.on_pty = false;
+    // TODO(merge): the sandbox branch adds `PathFacts::observe_binds`, which is
+    // this; prefer it once both have landed, and pass the user's home here as
+    // `lifecycle` does for the shell.
+    let facts = observe_writable_binds(&hook_profile);
+    let ctx = ProfileContext::new(&hook_profile, None).with_facts(&facts);
+    backend.plan(&ctx, &Environment::from_parent())
+}
+
+/// [`artm_sandbox::PathFacts`] for every writable bind in `profile`, each
+/// observed against the tree it lives in.
+fn observe_writable_binds(profile: &SandboxProfile) -> Vec<artm_sandbox::PathFacts> {
+    profile
+        .binds
+        .iter()
+        .filter(|b| !matches!(b.mode, artm_sandbox::BindMode::ReadOnly))
+        .map(|b| {
+            let tree = if b.src.starts_with(&profile.worktree) {
+                profile.worktree.as_path()
+            } else if b.src.starts_with(&profile.run_dir) {
+                profile.run_dir.as_path()
+            } else {
+                b.src.as_path()
+            };
+            artm_sandbox::PathFacts::observe(&b.src, tree)
+        })
+        .collect()
+}
+
 /// Spawn an argv with no shell and wait for it, bounded by `timeout`.
 ///
 /// Separate from the executor so the signalling ladder is one function with one
 /// description. stdin is `/dev/null`: a hook that reads from the terminal would
 /// be reading from the daemon's, which it does not have.
+///
+/// Three things here are load-bearing:
+///
+/// - **stderr is drained while the hook runs**, on a thread, into a buffer
+///   bounded at [`MAX_STDERR`]. Read only after exit, a hook that printed more
+///   than a pipe holds (64 KiB) blocked on its write, never exited, and was
+///   reported as timed out.
+/// - **The hook gets a process group of its own**, and a timeout signals the
+///   group — `SIGTERM`, then `SIGKILL` after [`GRACE`] — so a hook that
+///   started children does not leave them behind.
+/// - **Waiting for stderr after exit is bounded.** A background child that
+///   inherited the pipe keeps it open after the hook itself is gone; the
+///   outcome is reported with what had been read by then rather than waiting
+///   on a process artm did not start directly.
 fn spawn_and_wait(
     argv: &[String],
     cwd: &Path,
     timeout: Duration,
     env: Option<&[(OsString, OsString)]>,
 ) -> HookOutcome {
+    use std::os::unix::process::CommandExt as _;
+
     let Some((program, args)) = argv.split_first() else {
         return HookOutcome::NotRun { reason: "an empty argv".into() };
     };
     let mut cmd = std::process::Command::new(program);
     cmd.args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
+    // A group of its own, so a timeout can reach everything the hook started.
+    cmd.process_group(0);
     if cwd.is_dir() {
         cmd.current_dir(cwd);
     }
@@ -380,12 +426,14 @@ fn spawn_and_wait(
         Ok(c) => c,
         Err(e) => return HookOutcome::NotRun { reason: format!("{program}: {e}") },
     };
+    let group = rustix::process::Pid::from_child(&child);
+    let stderr = StderrDrain::start(child.stderr.take());
 
     let deadline = Instant::now() + timeout;
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
-                let stderr = read_stderr(&mut child);
+                let stderr = stderr.finish(GRACE);
                 return if status.success() {
                     HookOutcome::Ok
                 } else {
@@ -393,21 +441,25 @@ fn spawn_and_wait(
                 };
             }
             Ok(None) => {}
-            Err(e) => return HookOutcome::NotRun { reason: e.to_string() },
+            Err(e) => {
+                let _ = rustix::process::kill_process_group(group, rustix::process::Signal::KILL);
+                let _ = child.wait();
+                return HookOutcome::NotRun { reason: e.to_string() };
+            }
         }
         if Instant::now() >= deadline {
-            // `Child::kill` is `SIGKILL`, with no gentle rung before it.
-            // `artm-shell` has a whole escalating ladder for a turn, and a hook
-            // deserves the same courtesy, but sending `SIGTERM` needs a signal
-            // API this crate does not have a dependency for. Recorded in
-            // `README.md` § Known gaps rather than papered over: a hook that
-            // holds a lock file will not get to remove it.
-            let _ = child.kill();
-            let killed = Instant::now();
-            while killed.elapsed() < GRACE && matches!(child.try_wait(), Ok(None)) {
+            // The gentle rung first, to the whole group: a hook holding a lock
+            // file gets the chance to remove it.
+            let _ = rustix::process::kill_process_group(group, rustix::process::Signal::TERM);
+            let termed = Instant::now();
+            while termed.elapsed() < GRACE && matches!(child.try_wait(), Ok(None)) {
                 std::thread::sleep(POLL);
             }
+            // Then everything left in the group, the hook or its children.
+            let _ = rustix::process::kill_process_group(group, rustix::process::Signal::KILL);
+            let _ = child.kill();
             let _ = child.wait();
+            drop(stderr);
             return HookOutcome::TimedOut {
                 after_ms: u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
             };
@@ -416,14 +468,68 @@ fn spawn_and_wait(
     }
 }
 
-fn read_stderr(child: &mut std::process::Child) -> String {
-    use std::io::Read as _;
-    let Some(mut e) = child.stderr.take() else { return String::new() };
-    let mut raw = Vec::new();
-    let _ = e.read_to_end(&mut raw);
-    let mut buf = String::from_utf8_lossy(&raw).trim().to_owned();
-    // Truncated at a char boundary at or below the cap, so a multi-byte
-    // sequence is never cut in half.
+/// A hook's stderr, read on a thread of its own into a bounded buffer.
+///
+/// Concurrent because a pipe holds 64 KiB and a hook that writes more than
+/// that blocks until somebody reads; bounded because what is kept is a journal
+/// line, not a log. Everything past [`MAX_STDERR`] is read and discarded, so
+/// the hook is never blocked by it.
+struct StderrDrain {
+    kept: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+    done: Option<std::sync::mpsc::Receiver<()>>,
+}
+
+impl StderrDrain {
+    fn start(pipe: Option<std::process::ChildStderr>) -> Self {
+        let kept = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let Some(pipe) = pipe else { return Self { kept, done: None } };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let sink = std::sync::Arc::clone(&kept);
+        let spawned =
+            std::thread::Builder::new().name("artm-hook-stderr".into()).spawn(move || {
+                drain_bounded(pipe, &sink);
+                let _ = tx.send(());
+            });
+        // A thread that could not be started leaves the pipe unread, which is
+        // the deadlock this exists to avoid -- but only for a hook that
+        // writes 64 KiB, and the timeout still bounds it.
+        Self { kept, done: spawned.ok().map(|_| rx) }
+    }
+
+    /// What was kept, waiting at most `grace` for the pipe to close. A pipe
+    /// still open after that is held by something the hook left behind, and
+    /// its reader is left to finish on its own.
+    fn finish(self, grace: Duration) -> String {
+        if let Some(done) = &self.done {
+            let _ = done.recv_timeout(grace);
+        }
+        let raw = self.kept.lock().map(|k| k.clone()).unwrap_or_default();
+        clip_stderr(&raw)
+    }
+}
+
+/// Read `pipe` to its end, keeping the first [`MAX_STDERR`] bytes in `kept`.
+fn drain_bounded(mut pipe: impl std::io::Read, kept: &std::sync::Mutex<Vec<u8>>) {
+    let mut chunk = [0u8; 4096];
+    loop {
+        match pipe.read(&mut chunk) {
+            Ok(0) => return,
+            Ok(n) => {
+                if let Ok(mut k) = kept.lock() {
+                    let room = MAX_STDERR.saturating_sub(k.len());
+                    k.extend_from_slice(&chunk[..n.min(room)]);
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => return,
+        }
+    }
+}
+
+/// Trim and clip to [`MAX_STDERR`] at a char boundary, so a multi-byte
+/// sequence is never cut in half.
+fn clip_stderr(raw: &[u8]) -> String {
+    let mut buf = String::from_utf8_lossy(raw).trim().to_owned();
     if buf.len() > MAX_STDERR {
         let cut = (0..=MAX_STDERR).rev().find(|i| buf.is_char_boundary(*i)).unwrap_or(0);
         buf.truncate(cut);
@@ -627,5 +733,97 @@ mod tests {
         }];
         x.run_point("session.post_create", &hooks, &vars(), None, None).expect("warn");
         assert!(matches!(x.journal()[0].outcome, HookOutcome::TimedOut { .. }));
+    }
+
+    /// Rule 7 refuses an unobserved writable bind, and sandboxed hooks used to
+    /// be planned with no observations at all, so every one was refused. The
+    /// plan now observes them; `NullSandbox` still runs every rail and forks
+    /// nothing.
+    #[test]
+    fn a_sandboxed_hook_is_planned_with_its_writable_binds_observed() {
+        let root = std::env::temp_dir().join(format!("artm-hook-plan-{}", std::process::id()));
+        let (wt, run_dir) = (root.join("wt"), root.join("run"));
+        std::fs::create_dir_all(&wt).expect("worktree");
+        std::fs::create_dir_all(&run_dir).expect("run dir");
+        let base = SandboxProfile::for_run(&wt, &run_dir, vec!["bash".into()]);
+        let backend = artm_sandbox::NullSandbox::because("a test plans, it does not run");
+
+        let unobserved = ProfileContext::new(&base, None);
+        assert!(backend.plan(&unobserved, &Environment::from_parent()).is_err(), "rule 7");
+
+        let spec = plan_sandboxed_hook(&backend, &base, &["true".to_owned()])
+            .expect("observed binds pass rule 7");
+        assert_eq!(spec.argv, [OsString::from("true")]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The drain keeps a bounded prefix and still reads to the end, so a
+    /// writer is never left blocked on a full pipe.
+    #[test]
+    fn the_stderr_drain_reads_everything_and_keeps_a_bounded_prefix() {
+        let big = vec![b'e'; 1024 * 1024];
+        let kept = std::sync::Mutex::new(Vec::new());
+        let mut reader = std::io::Cursor::new(big);
+        drain_bounded(&mut reader, &kept);
+        assert_eq!(reader.position(), 1024 * 1024, "read to the end");
+        assert_eq!(kept.lock().expect("unpoisoned").len(), MAX_STDERR);
+        assert_eq!(clip_stderr("  é \n".as_bytes()), "é");
+    }
+
+    /// A hook that writes more than a pipe holds to stderr used to block on
+    /// the write, never exit, and be reported as timed out.
+    #[test]
+    #[ignore = "spawns a process; nothing in artm-run's default test run forks"]
+    fn a_hook_that_floods_stderr_still_finishes_and_keeps_a_bounded_prefix() {
+        let mut x = HookExecutor::new(true);
+        let hooks = vec![HookSpec {
+            timeout: Millis(10_000),
+            ..spec("session.post_create", &["sh", "-c", "head -c 300000 /dev/zero >&2; exit 3"])
+        }];
+        x.run_point("session.post_create", &hooks, &vars(), None, None).expect("warn");
+        let HookOutcome::Failed { code, stderr } = &x.journal()[0].outcome else {
+            panic!("{:?}", x.journal()[0].outcome)
+        };
+        assert_eq!(*code, Some(3));
+        assert_eq!(stderr.len(), MAX_STDERR);
+    }
+
+    /// A background child that inherits stderr keeps the pipe open after the
+    /// hook exits; the executor must not wait on it for ever.
+    #[test]
+    #[ignore = "spawns a process; nothing in artm-run's default test run forks"]
+    fn a_background_child_holding_stderr_does_not_hold_the_hook_open() {
+        let mut x = HookExecutor::new(true);
+        let hooks = vec![HookSpec {
+            timeout: Millis(10_000),
+            ..spec("session.post_create", &["sh", "-c", "sleep 5 & echo bye >&2; exit 1"])
+        }];
+        let started = Instant::now();
+        x.run_point("session.post_create", &hooks, &vars(), None, None).expect("warn");
+        assert!(started.elapsed() < Duration::from_secs(3), "{:?}", started.elapsed());
+        assert!(
+            matches!(&x.journal()[0].outcome, HookOutcome::Failed { stderr, .. } if stderr == "bye")
+        );
+    }
+
+    /// A timeout reaches the hook's whole process group, not only its first
+    /// process.
+    #[test]
+    #[ignore = "spawns a process; nothing in artm-run's default test run forks"]
+    fn a_timeout_kills_the_hooks_whole_process_group() {
+        let dir = std::env::temp_dir().join(format!("artm-hook-pg-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("scratch");
+        let marker = dir.join("survived");
+        let script = format!("(sleep 2; touch {}) & sleep 30", marker.display());
+        let mut x = HookExecutor::new(true);
+        let hooks = vec![HookSpec {
+            timeout: Millis(300),
+            ..spec("session.post_create", &["sh", "-c", &script])
+        }];
+        x.run_point("session.post_create", &hooks, &vars(), None, None).expect("warn");
+        assert!(matches!(x.journal()[0].outcome, HookOutcome::TimedOut { .. }));
+        std::thread::sleep(Duration::from_secs(3));
+        assert!(!marker.exists(), "the background child was killed with the group");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

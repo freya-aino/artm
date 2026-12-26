@@ -709,6 +709,69 @@ fn taking_over_a_running_turn_is_refused_until_it_is_interrupted() {
     h.shell.acquire_human(me, h.now).expect("now it is free");
 }
 
+/// `shell.interrupt_max`: the ladder starts at ^C and stops at the ceiling the
+/// caller set, rather than climbing to SIGKILL regardless.
+#[test]
+fn the_interrupt_ladder_stops_at_the_ceiling_it_was_given() {
+    let mut h = Harness::new("ceiling", 64);
+    h.start();
+    h.expect(Behaviour::Hang);
+    h.dispatch("trap '' INT QUIT; sleep 300", None);
+    h.run();
+    // A command is in the foreground, and it ignores every keystroke: the
+    // fake shell is not stepped, so nothing answers the ^C.
+    h.sup.set_foreground_pgrp(h.handle, 9999);
+    let before = h.sup.written(h.handle).unwrap_or_default().len();
+
+    h.shell
+        .interrupt_up_to(
+            &mut h.sup,
+            artm_shell::InterruptLevel::Int,
+            artm_shell::InterruptLevel::Quit,
+        )
+        .expect("interrupt");
+    for _ in 0..6 {
+        h.advance(Duration::from_secs(3));
+    }
+    let written = h.sup.written(h.handle).unwrap_or_default()[before..].to_vec();
+    assert_eq!(written, vec![0x03, 0x1c], "^C, then ^\\, and no further");
+    assert!(
+        h.sup.pgrp_signals(h.handle).unwrap_or_default().is_empty(),
+        "no SIGTERM or SIGKILL past a Quit ceiling"
+    );
+    assert!(!h.has_event(|e| matches!(e, ShellEvent::Broken { .. })), "{:?}", h.events);
+}
+
+/// The deadline fires just as the command ends: the shell is back in the
+/// foreground and the next rung is refused. That is a finished turn, not an
+/// error out of `on_deadline`.
+#[test]
+fn escalating_into_a_shell_already_back_at_its_prompt_is_not_an_error() {
+    let mut h = Harness::new("ceiling-late", 64);
+    h.start();
+    h.expect(Behaviour::Hang);
+    h.dispatch("sleep 300", None);
+    h.run();
+    h.sup.set_foreground_pgrp(h.handle, 9999);
+    h.shell
+        .interrupt_up_to(
+            &mut h.sup,
+            artm_shell::InterruptLevel::Quit,
+            artm_shell::InterruptLevel::Kill,
+        )
+        .expect("interrupt");
+    // The command ended; the shell's own group is in the foreground again.
+    let shell = h.sup.pid(h.handle).expect("the mock has a pid");
+    h.sup.set_foreground_pgrp(h.handle, shell);
+    h.advance(Duration::from_secs(3));
+    h.advance(Duration::from_secs(3));
+    assert!(
+        h.sup.pgrp_signals(h.handle).unwrap_or_default().is_empty(),
+        "the shell's own group is never signalled"
+    );
+    assert!(!h.has_event(|e| matches!(e, ShellEvent::Broken { .. })), "{:?}", h.events);
+}
+
 #[test]
 fn a_command_blocked_on_terminal_input_is_surfaced() {
     // The state the whole product exists to notice -- and here it is observed

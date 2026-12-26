@@ -135,6 +135,12 @@ pub fn resume(
 
     let owes_an_answer = !pending.is_empty();
     let mut run = Run::resumed(id, settings, conversation, pending, now);
+    // The budget comes back with the conversation. Without it every resume
+    // was a fresh one, and a run that crashed and was resumed in a loop never
+    // met a ceiling.
+    if let Some(spent) = crate::limits::Spent::read(run_dir)? {
+        run.seed_spend(spent);
+    }
     // Appended to, not begun: a second header would make the file two
     // transcripts in one, and `read` takes the first.
     run.attach_transcript(RunTranscript::resume(run_dir)?);
@@ -314,5 +320,24 @@ mod tests {
             .expect("readable")
             .expect("present");
         assert!(again.messages > 1, "the turn taken after the resume is in the file too");
+    }
+
+    /// A resumed run's ceilings count what it spent before the restart.
+    #[test]
+    fn resuming_carries_the_runs_spend_on() {
+        let s = Scratch::new("resume-spend");
+        write_run(&s.0, Vec::new());
+        crate::limits::Spent { turns: 5, elapsed: std::time::Duration::from_secs(60), tokens: 77 }
+            .write(&s.0)
+            .expect("spend");
+        let mut cfg = settings();
+        cfg.limits.max_turns = Some(5);
+        let mut r =
+            resume(&s.0, id(), cfg, std::time::Instant::now()).expect("readable").expect("present");
+        let spent = r.run.spent(std::time::Instant::now());
+        assert_eq!(spent.turns, 5);
+        assert_eq!(spent.tokens, 77);
+        assert!(spent.elapsed >= std::time::Duration::from_secs(60));
+        assert!(r.run.begin_turn(std::time::Instant::now()).is_err(), "no fresh budget");
     }
 }

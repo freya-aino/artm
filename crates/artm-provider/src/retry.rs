@@ -50,6 +50,35 @@ use std::time::Duration;
 use artm_core::Error;
 
 use crate::decision::{Refusal, RefusalKind};
+use crate::usage::Usage;
+
+/// A call that failed, and what the service had billed for it by then.
+///
+/// Distinct from [`WireFailure`] because the rails decide on the failure alone,
+/// while the ledger needs the other half: a stream that dies after
+/// `message_start` has already been charged for its whole prompt, and a call
+/// recorded as costing nothing is how a run that fails over and over comes in
+/// under its own token ceiling.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CallFailure {
+    /// Boxed so the `Err` side of every call stays small.
+    pub(crate) failure: Box<WireFailure>,
+    /// Zero when nothing was reported before the failure.
+    pub(crate) billed: Usage,
+}
+
+impl CallFailure {
+    pub(crate) fn new(failure: WireFailure, billed: Usage) -> Self {
+        Self { failure: Box::new(failure), billed }
+    }
+}
+
+impl From<WireFailure> for CallFailure {
+    /// A failure before the service reported any usage.
+    fn from(failure: WireFailure) -> Self {
+        Self::new(failure, Usage::default())
+    }
+}
 
 /// What came back instead of a usable turn.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -235,7 +264,7 @@ pub fn classify(failure: &WireFailure, attempt: u32, policy: RetryPolicy, seed: 
         WireFailure::Status { code: 429, error_code, retry_after, .. } => {
             if error_code.as_deref() == Some("enforced_spend_limit_reached") {
                 return Attempt::GiveUp(Refusal::permanent(
-                    RefusalKind::Transport { attempts: attempt },
+                    RefusalKind::SpendCapReached,
                     "the organisation's spend limit is reached; retrying cannot clear it",
                 ));
             }
@@ -381,6 +410,7 @@ mod tests {
             panic!("a spend cap must not be retried");
         };
         assert!(!r.retryable);
+        assert_eq!(r.kind, RefusalKind::SpendCapReached, "its own kind, so the floor can tell");
         assert!(r.reason.contains("spend limit"), "{}", r.reason);
     }
 

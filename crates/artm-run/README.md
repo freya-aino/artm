@@ -111,17 +111,24 @@ reason — they spawn a process, and nothing in this crate's default run forks.
   reasons in [ADR-0029](SPEC.md#adr-0029--a-total-request-deadline-becomes-an-inactivity-deadline).
   The honest fix is renaming the key in artm-config's schema, which is a schema
   change and therefore not this crate's to make quietly.
-- **`shell.turn_deadline` and `shell.interrupt_max` have no home in
-  `artm_shell::ShellConfig`.** `AgentShell` bounds a turn only by `async_after`,
-  which *detaches* rather than interrupts, and its interrupt ladder escalates to
-  `Kill` with no ceiling. Both land in `TurnPolicy` here and are enforced by
-  this crate's loop, which means two layers can each think they own a turn's
-  deadline. Nothing has gone wrong yet because only one of them is wired up.
+- **`shell.turn_deadline` has no home in `artm_shell::ShellConfig`.**
+  `AgentShell` bounds a turn only by `async_after`, which *detaches* rather
+  than interrupts, so the deadline lands in `TurnPolicy` here and is enforced
+  by `DriverShell`. When it fires the ladder starts at `^C` and
+  `AgentShell::on_deadline` climbs it no higher than `shell.interrupt_max`,
+  which is handed over through `AgentShell::interrupt_up_to`; it used to open
+  at the ceiling (by default `SIGKILL`, with no `^C` first) and then ignore it.
+  A deadline that fires as the command ends finds the shell back in the
+  foreground, and that is read as a finished turn rather than a failed run.
 - **`Spent::from_ledger` counts failed turns against `max_turns`.** Right for
   the unreachable-service case and arguably harsh for a run whose single 500 was
   retried successfully. It is one number either way, and the alternative — two
   ceilings, one for attempts and one for turns — is more configuration than the
-  problem has earned.
+  problem has earned. The running total is the run's, not the provider's: each
+  call adds the difference it made to the provider's ledger, so `/key` or a
+  vendor switch building a new provider does not reset it, and it is written to
+  `spend.json` in the run directory after every call so a resumed run carries
+  its turns, tokens and wall time on rather than starting a fresh budget.
 
 ## Testing it
 

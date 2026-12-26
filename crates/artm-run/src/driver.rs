@@ -11,11 +11,13 @@
 //! **The turn deadline.** `AgentShell` bounds a command only by `async_after`,
 //! which *detaches* rather than interrupts, so `shell.turn_deadline` has no
 //! field anywhere in `artm-shell`. This module races the step loop against the
-//! deadline and calls `AgentShell::interrupt` when it expires — at the
-//! configured ceiling, not at `Int`, because a user who set
-//! `interrupt_max = "int"` asked for the ladder to stop there. The escalation
-//! *after* that first rung is `AgentShell::on_deadline`'s, which climbs to
-//! `Kill` regardless; see `README.md` § Rough edges.
+//! deadline and calls `AgentShell::interrupt_up_to` when it expires. The
+//! first rung is `Int` — `^C`, what a person would press, and the one a program
+//! can clean up after — and `AgentShell::on_deadline` escalates from there one
+//! rung per `interrupt_step`, stopping at the configured ceiling: a user who set
+//! `interrupt_max = "int"` asked for the ladder to stop at `^C`. A deadline
+//! that fires just as the command ends finds the shell already back in the
+//! foreground; that is a finished turn, and the end record is read as usual.
 //!
 //! **Nothing here requires `Send`.** The supervisor arrives as a per-call
 //! `&mut dyn`, exactly as `ShellDriver` takes it, so one `spawn_local` task per
@@ -154,7 +156,24 @@ impl<S: PtySupervisor> DriverShell<S> {
                 Some(w) if w.is_zero() && !interrupted => {
                     interrupted = true;
                     tracing::info!(%seq, "the turn outlived shell.turn_deadline; interrupting");
-                    self.driver.shell_mut().interrupt(&mut self.sup, ceiling)?
+                    // ^C first, as a person would, and up the ladder no
+                    // further than the configured ceiling.
+                    match self.driver.shell_mut().interrupt_up_to(
+                        &mut self.sup,
+                        InterruptLevel::Int,
+                        ceiling,
+                    ) {
+                        Ok(events) => events,
+                        // The shell is already back in the foreground: the
+                        // command ended as the deadline fired, and its end
+                        // record is still to be read. That is a finished
+                        // turn, not a failed run.
+                        Err(Error::Refused(why)) => {
+                            tracing::debug!(%seq, %why, "nothing left to interrupt");
+                            Vec::new()
+                        }
+                        Err(e) => return Err(e),
+                    }
                 }
                 Some(w) if !w.is_zero() => {
                     match tokio::time::timeout(w, self.driver.step(&mut self.sup)).await {
@@ -198,7 +217,7 @@ impl<S: PtySupervisor> ShellSide for DriverShell<S> {
     }
 
     fn interrupt(&mut self, ceiling: InterruptLevel) -> Result<()> {
-        let events = self.driver.shell_mut().interrupt(&mut self.sup, ceiling)?;
+        let events = self.driver.shell_mut().interrupt_up_to(&mut self.sup, ceiling, ceiling)?;
         self.events.extend(events);
         Ok(())
     }

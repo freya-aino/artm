@@ -476,6 +476,23 @@ impl Conversation {
         if first.role != Role::User {
             return Err("a conversation must begin with a user message".into());
         }
+        self.check_alternation_and_content()
+    }
+
+    /// Roles alternate, and no message is empty.
+    ///
+    /// An empty `content` array is a 400 on the next request whichever role
+    /// carries it, and it used to arrive two ways: a refused turn recorded as
+    /// an assistant message with nothing in it, and the user message that then
+    /// answered no tool calls. Both are now never pushed; this is what says so
+    /// when something else tries.
+    fn check_alternation_and_content(&self) -> std::result::Result<(), String> {
+        if let Some(i) = self.messages.iter().position(|m| m.content.is_empty()) {
+            return Err(format!(
+                "message {i} ({:?}) has no content, which the API rejects",
+                self.messages[i].role
+            ));
+        }
         for (i, pair) in self.messages.windows(2).enumerate() {
             if pair[0].role == pair[1].role {
                 return Err(format!(
@@ -524,16 +541,7 @@ impl Conversation {
                     .into(),
             );
         }
-        for (i, pair) in self.messages.windows(2).enumerate() {
-            if pair[0].role == pair[1].role {
-                return Err(format!(
-                    "messages {i} and {} are both {:?}: roles must alternate",
-                    i + 1,
-                    pair[0].role
-                ));
-            }
-        }
-        Ok(())
+        self.check_alternation_and_content()
     }
 
     /// The `messages` array, with the sliding cache breakpoint in place.
@@ -807,5 +815,22 @@ mod tests {
         assert_eq!(m.content[0]["is_error"], true);
         let ok = Message::tool_result("toolu_1", "fine", false);
         assert!(ok.content[0].get("is_error").is_none());
+    }
+
+    /// An empty message is a 400 on the next request, so neither door lets one
+    /// in: not the sendability check, and not recovery.
+    #[test]
+    fn a_message_with_no_content_is_rejected() {
+        let mut c = Conversation::new(
+            SystemPrompt::harness(ToolSet::full(), Budget::default().into()),
+            "fix the build",
+        );
+        c.push_assistant(Vec::new());
+        c.push(Message::user_text("carry on"));
+        let e = c.validate().expect_err("an empty assistant message");
+        assert!(e.contains("no content"), "{e}");
+        let e = Conversation::restore_suspended(c.system().clone(), c.messages().to_vec())
+            .expect_err("and recovery refuses it too");
+        assert!(e.contains("no content"), "{e}");
     }
 }

@@ -23,13 +23,13 @@ use std::time::{Duration, Instant};
 use artm_core::{Error, Result};
 use serde_json::{Value, json};
 
-use crate::decision::{Decision, Refusal, StopReason, TurnDecision, confidence_for};
-use crate::interpret::{CallFacts, CommandPolicy, interpret};
+use crate::decision::TurnDecision;
+use crate::interpret::{CallFacts, CommandPolicy, interpret, refused_turn};
 use crate::model::{Effort, Model};
 use crate::provider::{Provider, TurnFuture, TurnPrompt};
-use crate::retry::{Attempt, RetryPolicy, WireFailure, classify};
-use crate::sse::{Assembler, MessagesResponse, SseDecoder};
-use crate::usage::{Ledger, TurnSpend, Usage};
+use crate::retry::{Attempt, CallFailure, RetryPolicy, WireFailure, classify};
+use crate::sse::{MessagesResponse, StreamReader};
+use crate::usage::{Ledger, TurnSpend};
 
 /// The API version this build speaks.
 ///
@@ -304,7 +304,7 @@ impl AnthropicProvider {
     async fn attempt(
         &self,
         body: &Value,
-    ) -> std::result::Result<(MessagesResponse, Option<String>), WireFailure> {
+    ) -> std::result::Result<(MessagesResponse, Option<String>), CallFailure> {
         let url = format!("{}/v1/messages", self.config.base_url.trim_end_matches('/'));
         let mut req = self
             .client
@@ -334,54 +334,32 @@ impl AnthropicProvider {
 
         if !status.is_success() {
             let text = response.text().await.unwrap_or_default();
-            return Err(status_failure(status.as_u16(), retry_after, &text));
+            return Err(status_failure(status.as_u16(), retry_after, &text).into());
         }
 
-        let mut decoder = SseDecoder::new();
-        let mut assembler = Assembler::new();
+        // Everything decided about the stream is in `StreamReader`, where a
+        // test can reach it; this loop only waits. A failure part-way carries
+        // what had been billed by then, so the ledger records the prompt the
+        // service already charged for.
+        let mut reader = StreamReader::new();
         let mut response = response;
         loop {
             let next = tokio::time::timeout(self.config.inactivity_timeout, response.chunk()).await;
             let chunk = match next {
                 Err(_) => {
-                    return Err(WireFailure::Timeout { after: self.config.inactivity_timeout });
+                    return Err(
+                        reader.fail(WireFailure::Timeout { after: self.config.inactivity_timeout })
+                    );
                 }
-                Ok(Err(e)) => return Err(WireFailure::Transport(e.to_string())),
+                Ok(Err(e)) => return Err(reader.fail(WireFailure::Transport(e.to_string()))),
                 Ok(Ok(None)) => break,
                 Ok(Ok(Some(chunk))) => chunk,
             };
-            for event in decoder.feed(&chunk) {
-                assembler.push(&event)?;
-            }
-            if assembler.is_complete() {
+            if reader.feed(&chunk)? {
                 break;
             }
         }
-        assembler.finish().map(|r| (r, request_id))
-    }
-
-    /// A refused turn, for the paths where there is no response to price.
-    fn refused(
-        &self,
-        refusal: Refusal,
-        latency: Duration,
-        request_id: Option<String>,
-    ) -> TurnDecision {
-        let description = refusal.kind.label();
-        let decision = Decision::Refused(refusal);
-        TurnDecision {
-            decision,
-            confidence: confidence_for(&[]),
-            derivations: Vec::new(),
-            stop: StopReason::Unknown("no response".into()),
-            description,
-            narration: None,
-            reply: Vec::new(),
-            tool_use_ids: Vec::new(),
-            spend: TurnSpend::new(self.config.model, Usage::default()),
-            latency,
-            request_id,
-        }
+        reader.finish().map(|r| (r, request_id))
     }
 
     async fn run_turn(&mut self, prompt: &TurnPrompt<'_>) -> Result<TurnDecision> {
@@ -393,6 +371,10 @@ impl AnthropicProvider {
         let started = Instant::now();
         let mut attempt = 1;
         let mut last_request_id = None;
+        // The content of the last response that arrived and was not usable as
+        // a decision -- a turn cut off at `max_tokens` -- so a refusal can keep
+        // what was billed. See `refused_turn`.
+        let mut billed_content: Option<Vec<Value>>;
 
         loop {
             let outcome = self.attempt(&body).await;
@@ -427,13 +409,15 @@ impl AnthropicProvider {
                         // before the retry rails see the failure.
                         Err(failure) => {
                             self.ledger.record(TurnSpend::new(self.config.model, response.usage));
+                            billed_content = Some(response.content);
                             failure
                         }
                     }
                 }
-                Err(failure) => {
-                    self.ledger.record_failure();
-                    failure
+                Err(CallFailure { failure, billed }) => {
+                    self.ledger.record_failed_call(self.config.model, billed);
+                    billed_content = None;
+                    *failure
                 }
             };
 
@@ -450,7 +434,13 @@ impl AnthropicProvider {
                 }
                 Attempt::GiveUp(refusal) => {
                     tracing::warn!(attempt, reason = %refusal.reason, "giving up on the turn");
-                    return Ok(self.refused(refusal, started.elapsed(), last_request_id));
+                    return Ok(refused_turn(
+                        refusal,
+                        self.config.model,
+                        started.elapsed(),
+                        last_request_id,
+                        billed_content.as_deref(),
+                    ));
                 }
                 Attempt::Fatal(what) => return Err(failure_error(failure, &what)),
             }

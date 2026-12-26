@@ -131,9 +131,11 @@ impl Default for LeasePolicy {
 
 /// What bounds one turn, as opposed to what bounds the whole run.
 ///
-/// Both fields are config keys with nowhere to go in `artm-shell`: it bounds a
-/// turn only by `async_after` (a *detach*, not an interrupt) and its ladder has
-/// no ceiling. The loop in [`crate::turn`] applies these.
+/// `artm-shell` bounds a turn only by `async_after` (a *detach*, not an
+/// interrupt), so the deadline is this crate's to enforce: the loop in
+/// [`crate::turn`] applies it, and [`crate::DriverShell`] interrupts at `Int`
+/// and lets the shell's ladder climb no higher than `interrupt_ceiling`, which
+/// it hands over through `AgentShell::interrupt_up_to`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TurnPolicy {
     /// How long one command may run before artm interrupts it. `None` for

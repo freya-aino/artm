@@ -20,13 +20,13 @@ use std::time::Duration;
 use artm_core::{Error, Result};
 use serde_json::Value;
 
-use crate::decision::{Decision, Refusal, StopReason, TurnDecision, confidence_for};
-use crate::interpret::{CallFacts, interpret};
+use crate::decision::TurnDecision;
+use crate::interpret::{CallFacts, interpret, refused_turn};
 use crate::model::{Effort, Model};
 use crate::provider::{Provider, TurnFuture, TurnPrompt};
-use crate::retry::{Attempt, RetryPolicy, WireFailure, classify};
-use crate::sse::{Assembler, MessagesResponse, SseDecoder};
-use crate::usage::{Ledger, TurnSpend, Usage};
+use crate::retry::{Attempt, CallFailure, RetryPolicy, WireFailure, classify};
+use crate::sse::{MessagesResponse, StreamReader};
+use crate::usage::{Ledger, TurnSpend};
 
 /// One canned answer.
 #[derive(Debug, Clone)]
@@ -49,20 +49,26 @@ impl Recording {
     /// decodes before it blames the decision logic — a malformed recording and
     /// a wrong decision look identical from the far end of a run.
     pub fn response(&self) -> std::result::Result<MessagesResponse, WireFailure> {
+        self.decode().map_err(|f| *f.failure)
+    }
+
+    /// [`Self::response`], with what a failed stream had been billed for.
+    ///
+    /// A stream goes through the same `StreamReader` a live call's bytes do,
+    /// so a recording that dies after `message_start` is charged to the ledger
+    /// exactly as a real one would be.
+    fn decode(&self) -> std::result::Result<MessagesResponse, CallFailure> {
         match self {
             Self::Stream(text) => {
-                let mut decoder = SseDecoder::new();
-                let mut assembler = Assembler::new();
+                let mut reader = StreamReader::new();
                 // One chunk, because the chunk-boundary behaviour is tested
                 // exhaustively in `crate::sse` and does not need repeating at
                 // every call site.
-                for event in decoder.feed(text.as_bytes()) {
-                    assembler.push(&event)?;
-                }
-                assembler.finish()
+                reader.feed(text.as_bytes())?;
+                reader.finish()
             }
-            Self::Body(v) => MessagesResponse::from_json(v),
-            Self::Failure(f) => Err(f.clone()),
+            Self::Body(v) => Ok(MessagesResponse::from_json(v)?),
+            Self::Failure(f) => Err(f.clone().into()),
         }
     }
 }
@@ -123,23 +129,6 @@ impl ReplayProvider {
         self.script.len()
     }
 
-    fn refused(&self, refusal: Refusal) -> TurnDecision {
-        let description = refusal.kind.label();
-        TurnDecision {
-            decision: Decision::Refused(refusal),
-            confidence: confidence_for(&[]),
-            derivations: Vec::new(),
-            stop: StopReason::Unknown("no response".into()),
-            description,
-            narration: None,
-            reply: Vec::new(),
-            tool_use_ids: Vec::new(),
-            spend: TurnSpend::new(self.model, Usage::default()),
-            latency: Duration::ZERO,
-            request_id: None,
-        }
-    }
-
     fn run_turn(&mut self, prompt: &TurnPrompt<'_>) -> Result<TurnDecision> {
         prompt.conversation.validate().map_err(Error::Protocol)?;
         self.sent.push(serde_json::json!({
@@ -149,6 +138,7 @@ impl ReplayProvider {
         }));
 
         let mut attempt = 1;
+        let mut billed_content: Option<Vec<Value>>;
         loop {
             let Some(recording) = self.script.pop_front() else {
                 // The one path that is an error rather than a refusal: the test
@@ -160,7 +150,7 @@ impl ReplayProvider {
                 ));
             };
 
-            let failure = match recording.response() {
+            let failure = match recording.decode() {
                 Ok(response) => {
                     let facts = CallFacts { max_tokens: self.max_tokens, ..CallFacts::default() };
                     match interpret(&response, prompt.tools, self.model, prompt.policy, &facts) {
@@ -170,13 +160,15 @@ impl ReplayProvider {
                         }
                         Err(failure) => {
                             self.ledger.record(TurnSpend::new(self.model, response.usage));
+                            billed_content = Some(response.content);
                             failure
                         }
                     }
                 }
-                Err(failure) => {
-                    self.ledger.record_failure();
-                    failure
+                Err(CallFailure { failure, billed }) => {
+                    self.ledger.record_failed_call(self.model, billed);
+                    billed_content = None;
+                    *failure
                 }
             };
 
@@ -185,7 +177,15 @@ impl ReplayProvider {
                     self.waits.push(after);
                     attempt += 1;
                 }
-                Attempt::GiveUp(refusal) => return Ok(self.refused(refusal)),
+                Attempt::GiveUp(refusal) => {
+                    return Ok(refused_turn(
+                        refusal,
+                        self.model,
+                        Duration::ZERO,
+                        None,
+                        billed_content.as_deref(),
+                    ));
+                }
                 Attempt::Fatal(_) => return Err(failure.into_error()),
             }
         }
@@ -221,7 +221,9 @@ impl Provider for ReplayProvider {
 mod tests {
     use super::*;
     use crate::conv::{BASH_TOOL, Conversation, Message, OutputBrief, SystemPrompt, ToolSet};
+    use crate::decision::{Decision, RefusalKind};
     use crate::provider::block_on;
+    use crate::usage::Usage;
     use artm_core::{Confidence, TaskState};
     use artm_shell::{Budget, TurnIntent};
     use serde_json::json;
@@ -513,5 +515,64 @@ mod tests {
         let d = block_on(p.turn(&prompt)).expect("ambiguity is reportable");
         assert_eq!(d.task_state(), TaskState::Failed);
         assert_eq!(d.tool_use_ids, vec!["toolu_a".to_string(), "toolu_b".to_string()]);
+    }
+
+    /// A stream that dies after `message_start` was billed for its prompt. The
+    /// ledger records that usage rather than a free failed call, so a run that
+    /// keeps failing still reaches its token ceiling.
+    #[test]
+    fn a_stream_that_dies_after_message_start_charges_its_prompt_to_the_ledger() {
+        let c = convo();
+        let cut = Recording::Stream(
+            concat!(
+                "event: message_start\n",
+                r#"data: {"type":"message_start","message":{"id":"m","model":"claude-opus-5-5","content":[],"usage":{"input_tokens":700,"cache_read_input_tokens":9000,"output_tokens":1}}}"#,
+                "\n\n",
+            )
+            .to_owned(),
+        );
+        let mut p = ReplayProvider::new(Model::Opus55, vec![cut])
+            .with_retry(RetryPolicy { max_attempts: 1, ..RetryPolicy::default() });
+        let prompt = TurnPrompt::new(&c);
+        let d = block_on(p.turn(&prompt)).expect("a refusal, not an error");
+        assert_eq!(d.task_state(), TaskState::Failed);
+        assert!(d.reply.is_empty(), "nothing usable arrived");
+        assert_eq!(p.ledger().usage.prompt_tokens(), 9_700, "the prompt was paid for");
+        assert_eq!(p.ledger().failed_turns, 0);
+    }
+
+    /// A turn cut off at `max_tokens` was billed in full. When every block in it
+    /// can be replayed, it is kept as the refused turn's reply rather than
+    /// thrown away, and its `tool_use` ids come with it to be answered.
+    #[test]
+    fn a_truncated_turn_keeps_its_billed_reply_when_it_can_be_replayed() {
+        let c = convo();
+        let mut p = ReplayProvider::new(
+            Model::Opus55,
+            vec![body(bash_call("cargo test"), "max_tokens", usage())],
+        );
+        let prompt = TurnPrompt::new(&c);
+        let d = block_on(p.turn(&prompt)).expect("a refusal");
+        let Decision::Refused(r) = &d.decision else { panic!("{:?}", d.decision) };
+        assert!(matches!(r.kind, RefusalKind::OutputTruncated { .. }), "{:?}", r.kind);
+        assert_eq!(d.reply, bash_call("cargo test").as_array().cloned().expect("an array"));
+        assert_eq!(d.tool_use_ids, vec!["toolu_1".to_owned()]);
+        assert_eq!(d.stop, crate::decision::StopReason::MaxTokens);
+        assert_eq!(p.ledger().usage.output_tokens, 100);
+        assert_eq!(d.spend.usage, Usage::default(), "already in the ledger, not counted twice");
+    }
+
+    /// A thinking block cut off before its signature cannot be sent back, and
+    /// dropping it would be an edit: the reply is discarded whole.
+    #[test]
+    fn a_truncated_turn_with_an_unsigned_thinking_block_keeps_nothing() {
+        let c = convo();
+        let content = json!([{ "type": "thinking", "thinking": "half a tho" }]);
+        let mut p = ReplayProvider::new(Model::Opus55, vec![body(content, "max_tokens", usage())]);
+        let prompt = TurnPrompt::new(&c);
+        let d = block_on(p.turn(&prompt)).expect("a refusal");
+        assert_eq!(d.task_state(), TaskState::Failed);
+        assert!(d.reply.is_empty());
+        assert!(d.tool_use_ids.is_empty());
     }
 }

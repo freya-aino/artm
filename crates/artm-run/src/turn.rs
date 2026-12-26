@@ -209,7 +209,7 @@ pub async fn step(
         });
     }
 
-    if let Err(stop) = run.begin_turn(provider.ledger(), now) {
+    if let Err(stop) = run.begin_turn(now) {
         return Ok(Step::Stopped {
             state: run.state(),
             reason: stop.to_string(),
@@ -217,16 +217,23 @@ pub async fn step(
         });
     }
 
+    // What the call costs is read off the provider's ledger as a difference,
+    // and kept on the run: a provider is rebuilt by `/key` and by a vendor
+    // switch, and the run's ceilings must not reset with it.
+    let before = provider.ledger().clone();
     let decision = {
         let prompt = TurnPrompt {
             conversation: run.conversation(),
             tools: shape.tools,
             policy: shape.policy,
         };
-        // `Err` here means artm is wrong, so it propagates: a missing
-        // credential or a malformed request will not fix itself on turn two.
-        provider.turn(&prompt).await?
+        provider.turn(&prompt).await
     };
+    run.absorb_call(&before, provider.ledger(), Instant::now());
+    // `Err` here means artm is wrong, so it propagates: a missing credential
+    // or a malformed request will not fix itself on turn two. What it cost is
+    // already counted.
+    let decision = decision?;
     run.record_decision(&decision, now);
     let mut report = TurnReport { said: decision.narration.clone(), ..TurnReport::default() };
 

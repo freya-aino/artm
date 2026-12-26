@@ -121,6 +121,21 @@ impl Ledger {
         self.failed_turns = self.failed_turns.saturating_add(1);
     }
 
+    /// Note a call that failed, with whatever it had been billed for first.
+    ///
+    /// A stream that dies after `message_start` has been charged for its
+    /// prompt, and recording it as a call with no usage would under-count
+    /// exactly the runs that keep failing — the ones a token ceiling exists
+    /// for. So a failure with usage is recorded as a turn with that usage, and
+    /// only one with none at all is a [`Self::record_failure`].
+    pub fn record_failed_call(&mut self, model: Model, billed: Usage) {
+        if billed == Usage::default() {
+            self.record_failure();
+        } else {
+            self.record(TurnSpend::new(model, billed));
+        }
+    }
+
     /// One line for the status bar.
     #[must_use]
     pub fn summary(&self) -> String {
@@ -178,6 +193,19 @@ mod tests {
         l.record(TurnSpend::new(Model::Opus55, Usage::default()));
         assert_eq!(l.turns, 1);
         assert_eq!(l.failed_turns, 2);
+    }
+
+    /// A stream that failed after `message_start` was billed for its prompt,
+    /// and the ledger says so rather than recording a free failure.
+    #[test]
+    fn a_failed_call_with_billed_usage_is_counted_with_that_usage() {
+        let mut l = Ledger::default();
+        let billed = Usage { input_tokens: 12, cache_read_input_tokens: 4_000, ..Usage::default() };
+        l.record_failed_call(Model::Opus55, billed);
+        l.record_failed_call(Model::Opus55, Usage::default());
+        assert_eq!(l.usage.prompt_tokens(), 4_012, "the prompt was paid for");
+        assert_eq!(l.turns, 1);
+        assert_eq!(l.failed_turns, 1, "only the call with nothing billed is a bare failure");
     }
 
     #[test]

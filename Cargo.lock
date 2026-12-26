@@ -161,6 +161,7 @@ dependencies = [
  "artm-sandbox",
  "artm-shell",
  "artm-worktree",
+ "rustix",
  "serde",
  "serde_json",
  "tokio",

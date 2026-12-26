@@ -336,10 +336,10 @@ impl HookExecutor {
 /// hook's argv, off the pty, and every writable bind observed.
 ///
 /// The observation is what rule 7 requires — an unobserved writable bind is
-/// refused — and planning without it refused **every** sandboxed hook. Each
-/// writable source is checked against the tree it belongs to (the worktree or
-/// the run directory), the same pairing `lifecycle::plan_shell` uses for the
-/// shell itself.
+/// refused — and planning without it refused **every** sandboxed hook. Every
+/// bind is observed with [`artm_sandbox::PathFacts::observe_binds`] and the
+/// user's home is passed, exactly as `lifecycle::plan_shell` does for the
+/// shell itself, so a hook is held to the same rails as the commands.
 fn plan_sandboxed_hook(
     backend: &dyn SandboxBackend,
     base: &SandboxProfile,
@@ -349,32 +349,10 @@ fn plan_sandboxed_hook(
     hook_profile.argv = argv.iter().map(OsString::from).collect();
     // A hook is not on a pty and wants no controlling terminal.
     hook_profile.on_pty = false;
-    // TODO(merge): the sandbox branch adds `PathFacts::observe_binds`, which is
-    // this; prefer it once both have landed, and pass the user's home here as
-    // `lifecycle` does for the shell.
-    let facts = observe_writable_binds(&hook_profile);
-    let ctx = ProfileContext::new(&hook_profile, None).with_facts(&facts);
+    let facts = artm_sandbox::PathFacts::observe_binds(&hook_profile);
+    let home = crate::lifecycle::user_home();
+    let ctx = ProfileContext::new(&hook_profile, home.as_deref()).with_facts(&facts);
     backend.plan(&ctx, &Environment::from_parent())
-}
-
-/// [`artm_sandbox::PathFacts`] for every writable bind in `profile`, each
-/// observed against the tree it lives in.
-fn observe_writable_binds(profile: &SandboxProfile) -> Vec<artm_sandbox::PathFacts> {
-    profile
-        .binds
-        .iter()
-        .filter(|b| !matches!(b.mode, artm_sandbox::BindMode::ReadOnly))
-        .map(|b| {
-            let tree = if b.src.starts_with(&profile.worktree) {
-                profile.worktree.as_path()
-            } else if b.src.starts_with(&profile.run_dir) {
-                profile.run_dir.as_path()
-            } else {
-                b.src.as_path()
-            };
-            artm_sandbox::PathFacts::observe(&b.src, tree)
-        })
-        .collect()
 }
 
 /// Spawn an argv with no shell and wait for it, bounded by `timeout`.
@@ -744,7 +722,8 @@ mod tests {
         let root = std::env::temp_dir().join(format!("artm-hook-plan-{}", std::process::id()));
         let (wt, run_dir) = (root.join("wt"), root.join("run"));
         std::fs::create_dir_all(&wt).expect("worktree");
-        std::fs::create_dir_all(&run_dir).expect("run dir");
+        std::fs::create_dir_all(run_dir.join("home")).expect("run home");
+        std::fs::create_dir_all(run_dir.join("shell")).expect("run shell");
         let base = SandboxProfile::for_run(&wt, &run_dir, vec!["bash".into()]);
         let backend = artm_sandbox::NullSandbox::because("a test plans, it does not run");
 

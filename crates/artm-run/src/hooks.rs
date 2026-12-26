@@ -305,31 +305,14 @@ impl HookExecutor {
             },
             Venue::Host => spawn_and_wait(&argv, &vars.worktree, timeout, None),
             Venue::RunSandbox => match (sandbox, profile) {
-                (Some(backend), Some(base)) => {
-                    let argv_os: Vec<OsString> =
-                        argv.iter().map(|w| OsString::from(w.clone())).collect();
-                    let mut hook_profile = base.clone();
-                    hook_profile.argv = argv_os;
-                    // A hook is not on a pty and wants no controlling terminal.
-                    hook_profile.on_pty = false;
-                    let ctx = ProfileContext::new(&hook_profile, None);
-                    match backend.plan(&ctx, &Environment::from_parent()) {
-                        Ok(spec) => {
-                            let host_argv: Vec<String> = spec
-                                .argv
-                                .iter()
-                                .map(|a| a.to_string_lossy().into_owned())
-                                .collect();
-                            spawn_and_wait(
-                                &host_argv,
-                                &spec.host_cwd,
-                                timeout,
-                                Some(&spec.host_env),
-                            )
-                        }
-                        Err(e) => HookOutcome::NotRun { reason: e.to_string() },
+                (Some(backend), Some(base)) => match plan_sandboxed_hook(backend, base, &argv) {
+                    Ok(spec) => {
+                        let host_argv: Vec<String> =
+                            spec.argv.iter().map(|a| a.to_string_lossy().into_owned()).collect();
+                        spawn_and_wait(&host_argv, &spec.host_cwd, timeout, Some(&spec.host_env))
                     }
-                }
+                    Err(e) => HookOutcome::NotRun { reason: e.to_string() },
+                },
                 _ => HookOutcome::NotRun {
                     reason: format!(
                         "a {point} hook runs inside the run's sandbox, and no sandbox was \
@@ -347,6 +330,51 @@ impl HookExecutor {
             elapsed_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
         }
     }
+}
+
+/// Plan a `run.*` hook inside the run's sandbox: the run's profile with the
+/// hook's argv, off the pty, and every writable bind observed.
+///
+/// The observation is what rule 7 requires — an unobserved writable bind is
+/// refused — and planning without it refused **every** sandboxed hook. Each
+/// writable source is checked against the tree it belongs to (the worktree or
+/// the run directory), the same pairing `lifecycle::plan_shell` uses for the
+/// shell itself.
+fn plan_sandboxed_hook(
+    backend: &dyn SandboxBackend,
+    base: &SandboxProfile,
+    argv: &[String],
+) -> Result<artm_sandbox::LaunchSpec> {
+    let mut hook_profile = base.clone();
+    hook_profile.argv = argv.iter().map(OsString::from).collect();
+    // A hook is not on a pty and wants no controlling terminal.
+    hook_profile.on_pty = false;
+    // TODO(merge): the sandbox branch adds `PathFacts::observe_binds`, which is
+    // this; prefer it once both have landed, and pass the user's home here as
+    // `lifecycle` does for the shell.
+    let facts = observe_writable_binds(&hook_profile);
+    let ctx = ProfileContext::new(&hook_profile, None).with_facts(&facts);
+    backend.plan(&ctx, &Environment::from_parent())
+}
+
+/// [`artm_sandbox::PathFacts`] for every writable bind in `profile`, each
+/// observed against the tree it lives in.
+fn observe_writable_binds(profile: &SandboxProfile) -> Vec<artm_sandbox::PathFacts> {
+    profile
+        .binds
+        .iter()
+        .filter(|b| !matches!(b.mode, artm_sandbox::BindMode::ReadOnly))
+        .map(|b| {
+            let tree = if b.src.starts_with(&profile.worktree) {
+                profile.worktree.as_path()
+            } else if b.src.starts_with(&profile.run_dir) {
+                profile.run_dir.as_path()
+            } else {
+                b.src.as_path()
+            };
+            artm_sandbox::PathFacts::observe(&b.src, tree)
+        })
+        .collect()
 }
 
 /// Spawn an argv with no shell and wait for it, bounded by `timeout`.
@@ -705,6 +733,28 @@ mod tests {
         }];
         x.run_point("session.post_create", &hooks, &vars(), None, None).expect("warn");
         assert!(matches!(x.journal()[0].outcome, HookOutcome::TimedOut { .. }));
+    }
+
+    /// Rule 7 refuses an unobserved writable bind, and sandboxed hooks used to
+    /// be planned with no observations at all, so every one was refused. The
+    /// plan now observes them; `NullSandbox` still runs every rail and forks
+    /// nothing.
+    #[test]
+    fn a_sandboxed_hook_is_planned_with_its_writable_binds_observed() {
+        let root = std::env::temp_dir().join(format!("artm-hook-plan-{}", std::process::id()));
+        let (wt, run_dir) = (root.join("wt"), root.join("run"));
+        std::fs::create_dir_all(&wt).expect("worktree");
+        std::fs::create_dir_all(&run_dir).expect("run dir");
+        let base = SandboxProfile::for_run(&wt, &run_dir, vec!["bash".into()]);
+        let backend = artm_sandbox::NullSandbox::because("a test plans, it does not run");
+
+        let unobserved = ProfileContext::new(&base, None);
+        assert!(backend.plan(&unobserved, &Environment::from_parent()).is_err(), "rule 7");
+
+        let spec = plan_sandboxed_hook(&backend, &base, &["true".to_owned()])
+            .expect("observed binds pass rule 7");
+        assert_eq!(spec.argv, [OsString::from("true")]);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// The drain keeps a bounded prefix and still reads to the end, so a

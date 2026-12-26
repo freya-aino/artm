@@ -124,6 +124,41 @@ pub const KILL_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
 /// pane's I/O path; see `Daemon::nudge_winsize` and this crate's SPEC.
 pub const NUDGE_MS: u64 = 50;
 
+/// How many bytes one pane's pty is read for on one tick.
+///
+/// A budget, not a single read: a pane is read until its pty would block or
+/// this much has gone by, whichever is first. 1 MiB at 60 Hz is 60 MB/s per
+/// pane, past what any terminal can show, and small enough that one pane
+/// spewing output does not delay every other pane and the frame behind it.
+pub const PTY_TICK_BUDGET: usize = 1024 * 1024;
+
+/// How much of a reaped child's remaining output is read before its pty is
+/// closed.
+///
+/// Bounded so a pty whose other end is still held open by a grandchild that
+/// keeps writing cannot keep the loop reading; large enough for any final
+/// burst a process prints on its way out.
+pub const PTY_EXIT_DRAIN: usize = 16 * 1024 * 1024;
+
+/// The largest terminal a client may ask for, in columns.
+///
+/// A client's size is a number off the wire that becomes allocations in every
+/// pane of a session: a single `Resize` to 65535×65535 asked the daemon for
+/// tens of gigabytes. Sizes past these bounds are **clamped**, not refused —
+/// a client on an absurdly large terminal gets a session that fits in its
+/// top-left corner rather than an error it can do nothing about. No real
+/// terminal comes near either number.
+pub const MAX_COLS: u16 = 1000;
+
+/// The largest terminal a client may ask for, in rows. See [`MAX_COLS`].
+pub const MAX_ROWS: u16 = 500;
+
+/// Clamp a client-supplied size to [`MAX_COLS`] × [`MAX_ROWS`].
+#[must_use]
+pub fn clamp_client_size(size: Size) -> Size {
+    Size::new(size.cols.min(MAX_COLS), size.rows.min(MAX_ROWS))
+}
+
 /// How many events are kept for a subscriber that resumes with `since_seq`.
 ///
 /// Bounded, because a monitoring client that never reconnects must not cost
@@ -599,13 +634,16 @@ impl Daemon {
                 client,
                 name.as_deref(),
                 cwd.as_deref(),
-                *size,
+                // Clamped here, at the boundary, like every size a client
+                // sends: see `MAX_COLS`.
+                clamp_client_size(*size),
                 branch.as_deref(),
                 from_ref.as_deref(),
                 now_ms,
             ),
             ClientMsg::Attach { session, caps, passthrough } => {
-                self.attach(client, *session, *caps, *passthrough, now_ms)
+                let caps = ClientCaps { size: clamp_client_size(caps.size), ..*caps };
+                self.attach(client, *session, caps, *passthrough, now_ms)
             }
             ClientMsg::Detach => self.detach(client, now_ms),
             ClientMsg::KillSession { session } => self.kill_session(client, *session, now_ms),
@@ -615,7 +653,7 @@ impl Daemon {
                 out
             }
             ClientMsg::Input { pane, bytes } => self.input(client, *pane, bytes),
-            ClientMsg::Resize { size } => self.resize(client, *size, now_ms),
+            ClientMsg::Resize { size } => self.resize(client, clamp_client_size(*size), now_ms),
             ClientMsg::SetLayout { window, op } => self.set_layout(client, *window, op, now_ms),
             ClientMsg::Scroll { pane, to } => self.scroll(client, *pane, *to),
             ClientMsg::RequestSnapshot { pane, region } => self.snapshot(client, *pane, *region),
@@ -1583,6 +1621,10 @@ impl Daemon {
 
     /// Apply a size to a session: its layout, its grids and its ptys.
     fn apply_size(&mut self, session: SessionId, size: Size, now_ms: u64) -> Vec<Out> {
+        // Already clamped where it arrived; clamped again here because this is
+        // where the allocation happens, and a path that forgot the boundary
+        // must not be the one that asks for tens of gigabytes.
+        let size = clamp_client_size(size);
         if size.cols == 0 || size.rows == 0 {
             return Vec::new();
         }
@@ -3666,8 +3708,21 @@ impl Daemon {
     }
 
     /// Read what the children have written, and reap the ones that are gone.
+    ///
+    /// Each pane is read until its pty would block, up to
+    /// [`PTY_TICK_BUDGET`] bytes. Not until the first short read: a pty master
+    /// hands over about 4 KiB per read whatever the buffer, so "shorter than
+    /// my buffer" never meant "nothing more is waiting" — it capped every pane
+    /// at one read per tick and, worse, left a dying child's output in the pty
+    /// when the reap below closed it. The budget is what keeps one pane that
+    /// writes without pause from starving the others and the frame.
+    ///
+    /// A child that has been reaped is then drained to EOF — bounded by
+    /// [`PTY_EXIT_DRAIN`] — **before** [`Self::pane_exited`] closes its pty,
+    /// because what a process prints just before it exits (the compiler
+    /// error, the test summary) is exactly the output somebody is waiting for.
     fn drain_ptys(&mut self, now_ms: u64) -> Vec<Out> {
-        let mut buf = [0u8; 64 * 1024];
+        let mut buf = vec![0u8; 64 * 1024];
         let panes: Vec<(SessionId, PaneId, artm_pty::PtyHandle)> = self
             .reg
             .iter()
@@ -3678,28 +3733,17 @@ impl Daemon {
         let mut out = Vec::new();
         for (session, pane, handle) in panes {
             let mut passthrough: Vec<u8> = Vec::new();
-            loop {
-                match self.sup.read(handle, &mut buf) {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        if let Some(s) = self.reg.get_mut(session)
-                            && let Some(p) = s.pane_mut(pane)
-                        {
-                            p.feed(&buf[..n]);
-                            if p.passthrough {
-                                passthrough.extend_from_slice(&buf[..n]);
-                            }
-                        }
-                        if n < buf.len() {
-                            break;
-                        }
-                    }
-                    Err(e) if e.is_would_block() => break,
-                    Err(e) => {
-                        tracing::debug!(%pane, error = %e, "a pty read ended");
-                        break;
-                    }
-                }
+            let ended = self.read_pane(
+                (session, pane, handle),
+                PTY_TICK_BUDGET,
+                &mut buf,
+                &mut passthrough,
+            );
+            let exited = self.sup.reap(handle).ok().flatten();
+            if exited.is_some() && !ended {
+                // The child is gone; what it wrote is not. Read it before the
+                // pty is closed, or it is lost with the descriptor.
+                self.read_pane((session, pane, handle), PTY_EXIT_DRAIN, &mut buf, &mut passthrough);
             }
             if !passthrough.is_empty() {
                 for c in self.clients.attached_to(session).collect::<Vec<_>>() {
@@ -3711,11 +3755,46 @@ impl Daemon {
                     }
                 }
             }
-            if let Ok(Some(status)) = self.sup.reap(handle) {
+            if let Some(status) = exited {
                 out.extend(self.pane_exited(session, pane, handle, status, now_ms));
             }
         }
         out
+    }
+
+    /// Read one pane's pty into its grid until it would block, ends, or
+    /// `budget` bytes have gone by. Returns whether it ended — EOF, or the
+    /// `EIO` a pty master reports once the last slave descriptor is closed.
+    fn read_pane(
+        &mut self,
+        (session, pane, handle): (SessionId, PaneId, artm_pty::PtyHandle),
+        budget: usize,
+        buf: &mut [u8],
+        passthrough: &mut Vec<u8>,
+    ) -> bool {
+        let mut read = 0usize;
+        while read < budget {
+            match self.sup.read(handle, buf) {
+                Ok(0) => return true,
+                Ok(n) => {
+                    read += n;
+                    if let Some(s) = self.reg.get_mut(session)
+                        && let Some(p) = s.pane_mut(pane)
+                    {
+                        p.feed(&buf[..n]);
+                        if p.passthrough {
+                            passthrough.extend_from_slice(&buf[..n]);
+                        }
+                    }
+                }
+                Err(e) if e.is_would_block() => return false,
+                Err(e) => {
+                    tracing::debug!(%pane, error = %e, "a pty read ended");
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     fn pane_exited(
@@ -9698,5 +9777,128 @@ pub(crate) mod tests {
             "the asker's acknowledgement is the plain message `artm kill` prints off"
         );
         assert_eq!(reason_sent_to(&out, asker), None, "the asker is not told news it sent");
+    }
+
+    // ---- draining ptys ----
+
+    /// `n` numbered lines and then a marker, as one chunk of pty output.
+    fn many_lines(n: usize, marker: &str) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        for i in 0..n {
+            bytes.extend_from_slice(format!("line {i:06} of some output\r\n").as_bytes());
+        }
+        bytes.extend_from_slice(marker.as_bytes());
+        bytes
+    }
+
+    fn shows(d: &Daemon, pane: PaneId, marker: &str) -> bool {
+        d.reg
+            .find_pane(pane)
+            .is_some_and(|(_, p)| p.grid.tail_lines(24).iter().any(|l| l.contains(marker)))
+    }
+
+    /// A pty hands over about 4 KiB per read whatever the buffer. The drain
+    /// used to stop at the first read shorter than its buffer, which on a real
+    /// pty is every read: one read per pane per tick.
+    #[test]
+    fn one_tick_reads_past_a_short_read_until_the_pty_would_block() {
+        let mut sup = MockSupervisor::new();
+        sup.read_cap = Some(4096);
+        sup.push_script(Script::stream([many_lines(2000, "THE-END")]));
+        let mut d = daemon_with(sup, Box::new(RefusingProber));
+        let c = join(&mut d);
+        let session = create(&mut d, c, "work");
+        let pane = first_pane(&d, session);
+        d.tick(1);
+        assert!(shows(&d, pane, "THE-END"), "the whole burst is read in one tick");
+    }
+
+    /// One pane writing without pause gets its budget and no more, so the
+    /// others — and the frame — are not starved behind it.
+    #[test]
+    fn a_pane_is_read_for_at_most_its_budget_per_tick() {
+        let big = many_lines(PTY_TICK_BUDGET / 30 + 20_000, "THE-END");
+        assert!(big.len() > PTY_TICK_BUDGET);
+        let mut sup = MockSupervisor::new();
+        sup.read_cap = Some(4096);
+        sup.push_script(Script::stream([big]));
+        let mut d = daemon_with(sup, Box::new(RefusingProber));
+        let c = join(&mut d);
+        let session = create(&mut d, c, "work");
+        let pane = first_pane(&d, session);
+        d.tick(1);
+        assert!(!shows(&d, pane, "THE-END"), "a tick stops at the budget");
+        d.tick(2);
+        assert!(shows(&d, pane, "THE-END"), "and the next tick carries on");
+    }
+
+    /// A child that exits with output still in its pty — reaped before
+    /// anybody read it, which is the kernel's order — has all of it read
+    /// before the pty is closed. The compiler error printed on the way out is
+    /// the output somebody is waiting for.
+    #[test]
+    fn a_dying_childs_last_output_is_read_before_its_pty_is_closed() {
+        // More than a tick's budget, so the exit drain is what reads the tail.
+        let last = many_lines(PTY_TICK_BUDGET / 30 + 20_000, "error: THE-END");
+        let mut sup = MockSupervisor::new();
+        sup.read_cap = Some(4096);
+        sup.reap_before_drain = true;
+        sup.push_script(alive());
+        sup.push_script(Script::stream([last]).exiting(1));
+        let mut cfg = config();
+        cfg.config.harness = vec![harness_spec("claude", false)];
+        let mut d = Daemon::new(cfg, Box::new(sup), Box::new(RefusingProber), 0);
+        let c = join(&mut d);
+        let session = create(&mut d, c, "work");
+        spawn_claude(&mut d, c, session);
+        let pane = d.runs.iter().next().expect("a run").pane;
+
+        d.tick(1);
+        let p = d.reg.find_pane(pane).map(|(_, p)| p).expect("a run's pane is kept");
+        assert!(p.exit.is_some(), "the child was reaped");
+        assert!(p.pty.is_none(), "and its pty closed");
+        assert!(shows(&d, pane, "error: THE-END"), "with its last output read first");
+    }
+
+    // ---- client sizes ----
+
+    /// A client's size becomes an allocation in every pane of the session,
+    /// so it is clamped where it arrives. A resize to 65535x65535 used to ask
+    /// for tens of gigabytes.
+    #[test]
+    fn a_client_size_past_the_bounds_is_clamped_at_create_attach_and_resize() {
+        let huge = Size::new(u16::MAX, u16::MAX);
+        let bound = Size::new(MAX_COLS, MAX_ROWS);
+        let mut d = daemon();
+        let c = join(&mut d);
+        let out = d.handle(
+            c,
+            &ClientMsg::CreateSession {
+                name: Some("big".to_owned()),
+                cwd: Some("/tmp".to_owned()),
+                size: huge,
+                branch: None,
+                from_ref: None,
+            },
+            10,
+        );
+        assert!(!only(&out, c).iter().any(|m| matches!(m, DaemonMsg::Error { .. })), "{out:?}");
+        let session = d.reg.find_by_name("big").expect("created");
+        let pane = first_pane(&d, session);
+        let size = |d: &Daemon| d.reg.find_pane(pane).unwrap().1.grid.size();
+        assert!(size(&d).cols <= MAX_COLS && size(&d).rows <= MAX_ROWS, "{:?}", size(&d));
+
+        let caps = ClientCaps { size: huge, ..caps() };
+        d.handle(c, &ClientMsg::Attach { session: Some(session), caps, passthrough: false }, 11);
+        assert_eq!(d.areas.get(&session), Some(&bound), "an attach is clamped");
+        assert!(size(&d).cols <= MAX_COLS && size(&d).rows <= MAX_ROWS, "{:?}", size(&d));
+
+        d.handle(c, &ClientMsg::Resize { size: Size::new(80, 24) }, 12);
+        d.tick(13);
+        d.handle(c, &ClientMsg::Resize { size: huge }, 14);
+        d.tick(15);
+        assert_eq!(d.areas.get(&session), Some(&bound), "a resize is clamped");
+        assert!(size(&d).cols <= MAX_COLS && size(&d).rows <= MAX_ROWS, "{:?}", size(&d));
+        assert_eq!(clamp_client_size(Size::new(200, 50)), Size::new(200, 50), "a real one is not");
     }
 }

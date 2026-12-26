@@ -46,6 +46,20 @@ pub struct MockSupervisor {
     scripts: VecDeque<Script>,
     /// Fail the next `spawn` with this error.
     pub fail_next_spawn: Option<String>,
+    /// The most one `read` hands over, whatever the caller's buffer.
+    ///
+    /// A real pty master returns about 4 KiB per read however large the
+    /// buffer is, so "a read shorter than my buffer" does not mean "nothing
+    /// more is waiting". Without a cap the mock hands over whole chunks, and a
+    /// reader that stopped at the first short read looked correct.
+    pub read_cap: Option<usize>,
+    /// Let `reap` report a scripted exit while output is still buffered.
+    ///
+    /// The kernel's order: a child can exit, and be reaped, before anybody has
+    /// read what it wrote to the pty. By default the mock only reports an exit
+    /// once its output is drained, which hid a reader that closed the pty on
+    /// reap with the child's last output still in it.
+    pub reap_before_drain: bool,
 }
 
 /// What a mock child will do.
@@ -180,10 +194,11 @@ impl PtySupervisor for MockSupervisor {
     }
 
     fn read(&mut self, h: PtyHandle, buf: &mut [u8]) -> Result<usize> {
+        let cap = self.read_cap.unwrap_or(usize::MAX);
         let e = self.slots.get_mut(h).ok_or_else(|| Error::NotFound(format!("{h:?}")))?;
         match e.output.pop_front() {
             Some(chunk) => {
-                let n = chunk.len().min(buf.len());
+                let n = chunk.len().min(buf.len()).min(cap);
                 buf[..n].copy_from_slice(&chunk[..n]);
                 if n < chunk.len() {
                     // Short buffer: keep the remainder for the next read.
@@ -222,8 +237,9 @@ impl PtySupervisor for MockSupervisor {
     }
 
     fn reap(&mut self, h: PtyHandle) -> Result<Option<ExitStatus>> {
+        let early = self.reap_before_drain;
         let e = self.slots.get_mut(h).ok_or_else(|| Error::NotFound(format!("{h:?}")))?;
-        if e.exited.is_none() && e.output.is_empty() {
+        if e.exited.is_none() && (e.output.is_empty() || early) {
             e.exited = e.exit_after_drain;
         }
         Ok(e.exited)
@@ -339,6 +355,31 @@ mod tests {
         sup.fail_next_spawn = Some("no such harness".into());
         assert!(sup.spawn(&cfg()).is_err());
         assert!(sup.spawn(&cfg()).is_ok(), "only the next spawn fails");
+    }
+
+    #[test]
+    fn a_read_cap_makes_reads_short_with_more_still_waiting() {
+        let mut sup = MockSupervisor { read_cap: Some(3), ..MockSupervisor::default() };
+        sup.push_script(Script::stream([b"abcdefg".to_vec()]));
+        let h = sup.spawn(&cfg()).unwrap();
+        let mut buf = [0u8; 64];
+        assert_eq!(sup.read(h, &mut buf).unwrap(), 3, "short, though the buffer is not full");
+        assert_eq!(&buf[..3], b"abc");
+        assert_eq!(sup.read(h, &mut buf).unwrap(), 3);
+        assert_eq!(sup.read(h, &mut buf).unwrap(), 1);
+        assert!(sup.read(h, &mut buf).unwrap_err().is_would_block());
+    }
+
+    #[test]
+    fn reap_before_drain_reports_an_exit_with_output_still_buffered() {
+        let mut sup = MockSupervisor { reap_before_drain: true, ..MockSupervisor::default() };
+        sup.push_script(Script::say("last words").exiting(3));
+        let h = sup.spawn(&cfg()).unwrap();
+        assert_eq!(sup.reap(h).unwrap(), Some(ExitStatus { code: Some(3), signal: None }));
+        let mut buf = [0u8; 64];
+        let n = sup.read(h, &mut buf).unwrap();
+        assert_eq!(&buf[..n], b"last words", "the output is still there to be read");
+        assert_eq!(sup.read(h, &mut buf).unwrap(), 0, "and then EOF");
     }
 
     #[test]

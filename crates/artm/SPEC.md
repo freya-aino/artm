@@ -114,7 +114,11 @@ The requirements, in order of what breaks if they are dropped:
    that, which is arithmetic rather than a guess; anything else waits for
    `ListAgents`, and a wrong parent is never drawn.
 6. **The sidebar takes no typing**, and says so rather than swallowing a
-   keystroke.
+   keystroke. So the two never meet: focusing the sidebar leaves insert mode,
+   and entering insert mode with the sidebar focused — `<Esc>` from normal
+   mode, or the mode switch — moves the focus to the view, which is where
+   typing goes. The note that says "takes no typing" names the key that works
+   in the mode you are in (`l`, or `<C-Space> l`).
 7. **Every pane is outlined, and the outline is geometry.** A box per pane,
    its title in the top edge, the focused pane's frame bright (colour 4) and
    every other frame dim (colour 8) — see

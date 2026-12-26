@@ -1389,6 +1389,23 @@ impl<D: Duplex> Attachment<D> {
         }
     }
 
+    /// **And out of the sidebar means into the view**, the same rule the
+    /// other way round.
+    ///
+    /// Insert mode with the sidebar focused was a dead end: every key was
+    /// refused with "takes no typing", and the way out the note named, `l`,
+    /// was itself typing in that mode. `<Esc>` from normal mode got you there,
+    /// so a key the user presses to back out of something left them stuck.
+    /// Asking for insert mode is asking to type, and the view is where typing
+    /// goes, already bound to the row the cursor is on — which is what `<CR>`
+    /// on that row does too.
+    fn insert_means_the_view(&mut self, mode: Mode) {
+        if mode == Mode::Insert && self.bench.focus() == PaneRole::Tree {
+            self.bench.focus_role(PaneRole::View);
+            self.needs_paint = true;
+        }
+    }
+
     /// What the row is saying, or `""`.
     ///
     /// The whole of what a reader needs: expiry is `Self::expire_note`'s job
@@ -2477,6 +2494,7 @@ impl<D: Duplex> Attachment<D> {
             Dispatch::Action { action, count } => self.action(&action, count)?,
             Dispatch::ModeChanged(mode) => {
                 self.pending.clear();
+                self.insert_means_the_view(mode);
                 self.note(unserved_mode(mode).unwrap_or_default());
                 // Leaving the modes that read history puts the view back on the
                 // live pane. A client left scrolled back with every key going
@@ -3278,10 +3296,11 @@ impl<D: Duplex> Attachment<D> {
     fn forward_to_pane(&mut self, bytes: Vec<u8>) -> Result<()> {
         let role = self.bench.focus();
         if !role.is_mirrored() {
-            self.note(format!(
-                "the {} pane takes no typing; press l to focus the view",
-                role.title()
-            ));
+            // The key that works from here: bare `l` is a command only
+            // outside insert mode, and naming it in insert mode sent the user
+            // round the same refusal again.
+            let key = if self.router.mode() == Mode::Insert { "<C-Space> l" } else { "l" };
+            self.note(format!("the {} pane takes no typing; {key} focuses the view", role.title()));
             self.needs_paint = true;
             return Ok(());
         }
@@ -9620,6 +9639,32 @@ mod tests {
             !peer.received().expect("decode").iter().any(|m| matches!(m, ClientMsg::Input { .. })),
             "the key after it is a command, not an answer to the agent"
         );
+    }
+
+    /// Insert mode with the sidebar focused was a dead end: every key was
+    /// refused, including the `l` the refusal told you to press. Entering
+    /// insert mode from there now takes you to the view, by either key.
+    #[test]
+    fn entering_insert_mode_from_the_sidebar_focuses_the_view() {
+        for (how, keys) in [("<Esc>", &b"\x1b"[..]), ("the mode switch", &b"\x00\x00"[..])] {
+            let (mut a, mut peer, _run) = with_agent();
+            a.decoder_timeout = Duration::ZERO;
+            press(&mut a, b"\x00h");
+            assert_eq!(a.workbench().focus(), PaneRole::Tree, "{how}: the sidebar has it");
+            assert_eq!(a.router.mode(), Mode::Normal, "{how}: and focusing it left insert");
+            press(&mut a, keys);
+            assert_eq!(a.router.mode(), Mode::Insert, "{how}");
+            assert_eq!(a.workbench().focus(), PaneRole::View, "{how}: typing goes to the view");
+            let _ = peer.received().expect("drain");
+            press(&mut a, b"n");
+            assert!(
+                peer.received()
+                    .expect("decode")
+                    .iter()
+                    .any(|m| matches!(m, ClientMsg::Input { .. })),
+                "{how}: so a key is typing, not a refusal"
+            );
+        }
     }
 
     /// From insert mode the `<Esc>` would have gone to the pane itself.

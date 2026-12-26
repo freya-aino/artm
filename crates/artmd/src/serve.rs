@@ -63,6 +63,16 @@ use crate::runs::Deferred;
 /// exactly as it did when this was the message channel.
 const WAKE_SLOTS: usize = 1;
 
+/// How long a write may wait for the socket to become writable before the
+/// connection is given up on.
+///
+/// Per wait, not per flush: a slow link that is still taking bytes keeps its
+/// connection however long a big snapshot takes. What it bounds is a client
+/// that has stopped reading altogether, whose task would otherwise sit in
+/// `writable()` forever — not reading its socket, not noticing that the loop
+/// had dropped it, and never sending `Gone`.
+const FLUSH_STALL: Duration = Duration::from_secs(30);
+
 /// How often the state file is considered for a write.
 ///
 /// Considered, not written: [`Saver`] writes only when the state differs from
@@ -623,7 +633,7 @@ async fn run_connection(
                 // that gets no answer cannot tell a refusal from a hang.
                 tracing::info!(?reason, "a handshake was refused");
                 conn.queue(&DaemonMsg::HelloErr { reason })?;
-                flush(&stream, &mut conn).await?;
+                flush(&stream, &mut conn, None).await?;
                 return Ok(());
             }
         };
@@ -649,74 +659,124 @@ async fn run_connection(
         .await
         .map_err(|_| Error::protocol("the daemon never issued a client id".to_owned()))?;
 
-    conn.queue(&handshake::hello_ok(&negotiated, crate::DAEMON_VERSION, client))?;
-    flush(&stream, &mut conn).await?;
-    queued.set(conn.queued_bytes());
+    // From here on the daemon knows this client, so every way out of this
+    // function goes through `Gone`: a connection that ended without telling
+    // the loop leaves a client attached to a session nothing will ever write
+    // to again, and its lanes filling for nobody.
+    let hello_ok = handshake::hello_ok(&negotiated, crate::DAEMON_VERSION, client);
+    let sent = match conn.queue(&hello_ok) {
+        Ok(_) => flush(&stream, &mut conn, Some(&mut woken)).await,
+        Err(e) => Err(e),
+    };
+    let why = match sent {
+        Ok(()) => {
+            queued.set(conn.queued_bytes());
+            serve_client(
+                &stream, &mut conn, &mut buf, &mut woken, &lanes, &queued, &to_loop, client,
+            )
+            .await
+        }
+        Err(e) => format!("the connection failed on write: {e}"),
+    };
+    let _ = to_loop.send(Incoming::Gone { client: Some(client), why });
+    Ok(())
+}
 
-    let why = 'conn: loop {
+/// One handshaken client, until its connection ends. Returns why it ended.
+///
+/// Infallible by signature on purpose: the caller sends `Gone` with whatever
+/// this returns, and an `Err` propagated out of here with `?` used to skip
+/// that send.
+#[allow(clippy::too_many_arguments)]
+async fn serve_client(
+    stream: &UnixStream,
+    conn: &mut Connection,
+    buf: &mut [u8],
+    woken: &mut mpsc::Receiver<()>,
+    lanes: &RefCell<Lanes>,
+    queued: &Cell<usize>,
+    to_loop: &mpsc::UnboundedSender<Incoming>,
+    client: ClientId,
+) -> String {
+    loop {
         tokio::select! {
             nudge = woken.recv() => {
                 if nudge.is_none() {
-                    break "the daemon closed this connection".to_owned();
+                    return "the daemon closed this connection".to_owned();
                 }
                 // Drain the lanes rather than one message per wake: a wake is
                 // a fact about the lanes, not a message, and the loop may have
                 // queued several behind one of them.
                 loop {
                     let Some(msg) = lanes.borrow_mut().pop() else { break };
-                    if conn.queue(&msg)? == Queued::Dropped {
-                        tracing::debug!(?client, "the outbound frame queue was dropped");
+                    match conn.queue(&msg) {
+                        Ok(Queued::Dropped) => {
+                            tracing::debug!(?client, "the outbound frame queue was dropped");
+                        }
+                        Ok(Queued::Ok) => {}
+                        Err(e) => return format!("a message could not be encoded: {e}"),
                     }
                     // A write that fails ends this connection the same way a
                     // read of zero bytes does — through `Gone`, so the daemon
-                    // *learns*. Returning the error instead left the client
-                    // attached to a session nothing was ever going to tell it
-                    // about, and which half of a dead socket you notice first
-                    // is a race.
-                    if let Err(e) = flush(&stream, &mut conn).await {
-                        break 'conn format!("the connection failed on write: {e}");
+                    // *learns*.
+                    if let Err(e) = flush(stream, conn, Some(woken)).await {
+                        return format!("the connection failed on write: {e}");
                     }
                     queued.set(conn.queued_bytes());
                 }
             }
             readable = stream.readable() => {
-                readable.map_err(Error::Io)?;
-                match stream.try_read(&mut buf) {
-                    Ok(0) => break "the client hung up".to_owned(),
+                if let Err(e) = readable {
+                    return format!("the connection failed: {e}");
+                }
+                match stream.try_read(buf) {
+                    Ok(0) => return "the client hung up".to_owned(),
                     Ok(n) => conn.feed(&buf[..n]),
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
-                    Err(e) => break format!("the connection failed: {e}"),
+                    Err(e) => return format!("the connection failed: {e}"),
                 }
                 loop {
                     match conn.next_request() {
                         Ok(None) => break,
                         Ok(Some(msg)) => {
                             if to_loop.send(Incoming::Request { client, msg }).is_err() {
-                                return Ok(());
+                                return "the daemon stopped".to_owned();
                             }
                         }
                         Err(e) => {
                             // A protocol error is this client's problem and
-                            // nobody else's: tell it, and end its connection.
+                            // nobody else's: tell it, and **end its
+                            // connection**. Continuing was the bug: the bad
+                            // header was never consumed, so every later read
+                            // re-reported it, and the reader's buffer grew
+                            // with whatever the client kept sending.
                             let _ = conn.queue(&DaemonMsg::Error {
                                 code: artm_proto::ErrorCode::InvalidRequest,
                                 text: e.to_string(),
                             });
-                            let _ = flush(&stream, &mut conn).await;
-                            break;
+                            let _ = flush(stream, conn, Some(woken)).await;
+                            return format!("a protocol error: {e}");
                         }
                     }
                 }
             }
         }
-    };
-
-    let _ = to_loop.send(Incoming::Gone { client: Some(client), why });
-    Ok(())
+    }
 }
 
 /// Push whatever is queued, waiting for writability as often as it takes.
-async fn flush(stream: &UnixStream, conn: &mut Connection) -> Result<()> {
+///
+/// Each wait is bounded by [`FLUSH_STALL`], and by the loop dropping this
+/// connection (its wake channel closing), so a client that has stopped
+/// reading cannot hold its task here forever. A wake that arrives meanwhile is
+/// consumed and forgotten, which is safe: every caller drains the lanes
+/// completely after a flush, and a wake says only that the lanes are not
+/// empty.
+async fn flush(
+    stream: &UnixStream,
+    conn: &mut Connection,
+    mut woken: Option<&mut mpsc::Receiver<()>>,
+) -> Result<()> {
     loop {
         match conn.flush_to(&mut TryWrite(stream))? {
             FlushState::Drained => return Ok(()),
@@ -724,7 +784,35 @@ async fn flush(stream: &UnixStream, conn: &mut Connection) -> Result<()> {
                 if !conn.wants_write() {
                     return Ok(());
                 }
-                stream.writable().await.map_err(Error::Io)?;
+                let stall = tokio::time::sleep(FLUSH_STALL);
+                tokio::pin!(stall);
+                loop {
+                    tokio::select! {
+                        writable = stream.writable() => {
+                            writable.map_err(Error::Io)?;
+                            break;
+                        }
+                        () = &mut stall => {
+                            return Err(Error::protocol(format!(
+                                "the client took nothing for {}s",
+                                FLUSH_STALL.as_secs()
+                            )));
+                        }
+                        nudge = async {
+                            match woken.as_deref_mut() {
+                                Some(w) => w.recv().await,
+                                None => std::future::pending().await,
+                            }
+                        } => {
+                            if nudge.is_none() {
+                                return Err(Error::protocol(
+                                    "the daemon closed this connection while a write was stuck"
+                                        .to_owned(),
+                                ));
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -841,5 +929,130 @@ mod tests {
             IDLE_INTERVAL,
             "a daemon with no pane and no client does not need sixty wake-ups a second"
         );
+    }
+
+    /// Run `body` on a current-thread runtime with a `LocalSet`, as `serve`
+    /// does, and fail rather than hang if it takes longer than ten seconds.
+    fn on_the_loop(body: impl std::future::Future<Output = ()>) {
+        let runtime =
+            tokio::runtime::Builder::new_current_thread().enable_all().build().expect("a runtime");
+        let local = tokio::task::LocalSet::new();
+        local.block_on(&runtime, async {
+            tokio::time::timeout(Duration::from_secs(10), body)
+                .await
+                .expect("the connection must end, not linger");
+        });
+    }
+
+    /// A connection task on one end of a socket pair, handshaken, with the
+    /// loop's half of it handed back to the test.
+    async fn handshaken() -> (mpsc::UnboundedReceiver<Incoming>, UnixStream, Handle, ClientId) {
+        use artm_proto::MessageCodec as _;
+        use tokio::io::AsyncWriteExt as _;
+        let (server, mut client) = UnixStream::pair().expect("a socket pair");
+        let (to_loop, mut from_tasks) = mpsc::unbounded_channel();
+        tokio::task::spawn_local(async move {
+            let _ = run_connection(server, to_loop, true, false).await;
+        });
+        let hello = handshake::hello(artm_proto::Codec::Postcard, Features::client_default(), "t");
+        let mut payload = Vec::new();
+        artm_proto::PostcardCodec.encode(&hello, &mut payload).expect("encode");
+        let header = artm_proto::FrameHeader::new(
+            u32::try_from(payload.len()).expect("small"),
+            artm_proto::Codec::Postcard,
+        );
+        let mut bytes = header.encode().to_vec();
+        bytes.extend_from_slice(&payload);
+        client.write_all(&bytes).await.expect("write the hello");
+        let Some(Incoming::Handshook { handle, id, .. }) = from_tasks.recv().await else {
+            panic!("the connection did not complete a handshake");
+        };
+        let me = ClientId::from_parts(7, 1);
+        assert!(id.send(me).is_ok());
+        (from_tasks, client, handle, me)
+    }
+
+    /// A protocol error ends the connection and the loop is told. It used to
+    /// break only the inner loop: the bad header was never consumed, every
+    /// later read re-reported it, the reader's buffer grew with whatever the
+    /// client sent, and the loop never heard the client was gone.
+    #[test]
+    fn a_protocol_error_ends_the_connection_and_the_loop_is_told() {
+        on_the_loop(async {
+            use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+            let (mut from_tasks, mut client, _handle, me) = handshaken().await;
+            // A frame in a codec this connection did not negotiate.
+            let header = artm_proto::FrameHeader::new(2, artm_proto::Codec::Json);
+            let mut bytes = header.encode().to_vec();
+            bytes.extend_from_slice(b"{}");
+            client.write_all(&bytes).await.expect("write");
+            match from_tasks.recv().await {
+                Some(Incoming::Gone { client: Some(c), why }) => {
+                    assert_eq!(c, me);
+                    assert!(why.contains("protocol"), "{why}");
+                }
+                _ => panic!("expected the connection to end with Gone"),
+            }
+            let mut rest = Vec::new();
+            client.read_to_end(&mut rest).await.expect("the socket closes");
+            assert!(!rest.is_empty(), "after telling the client why");
+        });
+    }
+
+    /// A client that stops reading is let go when the loop drops it. Its task
+    /// used to wait in `writable()` forever, holding the socket and never
+    /// sending `Gone`.
+    #[test]
+    fn a_client_that_stops_reading_is_let_go_when_the_loop_drops_it() {
+        on_the_loop(async {
+            let (mut from_tasks, client, handle, me) = handshaken().await;
+            let big =
+                DaemonMsg::Passthrough { pane: PaneId::from_parts(0, 1), bytes: vec![0; 1 << 20] };
+            assert!(matches!(handle.lanes.borrow_mut().push(big), Push::Queued));
+            handle.wake.try_send(()).expect("a wake");
+            // Long enough for the task to be stuck on a socket nobody reads.
+            for _ in 0..100 {
+                tokio::task::yield_now().await;
+            }
+            // What `dispatch` does to a client it will not buffer for.
+            drop(handle);
+            match from_tasks.recv().await {
+                Some(Incoming::Gone { client: Some(c), .. }) => assert_eq!(c, me),
+                _ => panic!("expected the connection to end with Gone"),
+            }
+            drop(client);
+        });
+    }
+
+    /// The state file is rewritten only when the state changed.
+    #[test]
+    fn the_state_file_is_written_only_when_something_changed() {
+        let n = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let dir = std::env::temp_dir().join(format!("artmd-saver-{}-{n}", std::process::id()));
+        let cfg = ServeConfig {
+            runtime_dir: dir.clone(),
+            state_dir: dir.clone(),
+            session_name: "t".to_owned(),
+            loader: artm_config::Loader::new(artm_config::Paths::rooted(&dir)),
+        };
+        on_the_loop(async {
+            let mut daemon = crate::daemon::tests::idle_daemon();
+            let mut writer = Saver::default();
+            let file = persist::state_file(&dir, "t");
+            writer.save_now(&daemon, &cfg).await;
+            assert!(file.exists(), "the first save writes");
+            std::fs::remove_file(&file).expect("remove");
+            writer.save_now(&daemon, &cfg).await;
+            assert!(!file.exists(), "nothing changed, so nothing was written");
+
+            let state = persist::State { next_run_slot: 5, ..persist::State::default() };
+            daemon.restore(&state, 0);
+            writer.save_now(&daemon, &cfg).await;
+            assert!(file.exists(), "a change is written");
+            assert_eq!(persist::load(&dir, "t", 0).state.next_run_slot, 5);
+        });
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

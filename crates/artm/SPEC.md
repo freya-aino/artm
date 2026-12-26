@@ -1678,6 +1678,11 @@ of at most 56 columns, the third ending in `…` when there was more. It is draw
 last, over an open panel too, because the panel is usually what was just
 pressed. It lives for `NOTE_TTL` (five seconds), as the note always has.
 
+- **A run is named by its label**, the name the sidebar and the dashboard
+  show — `killing typecheck`, not `killing run:4` — and a project by its name.
+  Prompt titles follow the same rule (`send to fix-cart-total`). The id is
+  what is left for a run the roster has not heard of; `--json` and the logs
+  keep ids. `Attachment::run_name` is the one place this is decided.
 - **It is not on the status row any more.** The note was the row's last
   segment, behind the mode, the counts, the place and the lease, so on a narrow
   terminal the newest sentence was the first thing cut. The row keeps the

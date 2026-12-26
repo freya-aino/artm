@@ -1406,6 +1406,19 @@ impl<D: Duplex> Attachment<D> {
         }
     }
 
+    /// A run as the person reading the screen knows it: its label, the name
+    /// the sidebar and the dashboard show.
+    ///
+    /// Notes and prompt titles used to print the id (`send to run:0`,
+    /// `killing run:4`), which appears nowhere else on the attach screen, so
+    /// the one line saying what just happened named something the user had to
+    /// look up. The id is what is left for a run the roster has not heard of,
+    /// which is also what [`RosterEntry::name`](crate::status) falls back to
+    /// for a run with no label; `--json` and the logs keep ids throughout.
+    fn run_name(&self, run: RunId) -> String {
+        self.roster.get(run).map_or_else(|| run.to_string(), |e| e.name().to_owned())
+    }
+
     /// What the row is saying, or `""`.
     ///
     /// The whole of what a reader needs: expiry is `Self::expire_note`'s job
@@ -2708,7 +2721,7 @@ impl<D: Duplex> Attachment<D> {
                     self.note("a label cannot be empty".to_owned());
                     return Ok(());
                 }
-                self.note(format!("{run} is now {text:?}"));
+                self.note(format!("{} is now called {text:?}", self.run_name(*run)));
                 self.client.request(&ClientMsg::RunControl {
                     run: *run,
                     action: RunAction::SetLabel { label: text.to_owned() },
@@ -2768,8 +2781,9 @@ impl<D: Duplex> Attachment<D> {
         };
         let Some(summary) = self.panes.iter().find(|s| s.id == pane) else {
             self.note(format!(
-                "{run} is not in this session; put the cursor on its project and press <CR> to \
-                 attach there first"
+                "{} is not in this session; put the cursor on its project and press <CR> to \
+                 attach there first",
+                self.run_name(run)
             ));
             return Ok(());
         };
@@ -2779,7 +2793,7 @@ impl<D: Duplex> Attachment<D> {
         }
         let mut bytes = text.as_bytes().to_vec();
         bytes.push(b'\r');
-        self.note(format!("sent to {run}"));
+        self.note(format!("sent to {}", self.run_name(run)));
         self.client.request(&ClientMsg::Input { pane, bytes })
     }
 
@@ -3373,7 +3387,7 @@ impl<D: Duplex> Attachment<D> {
                 .keymap()
                 .chord_for(Mode::Normal, "agent.swap")
                 .map_or_else(|| "agent.swap".to_owned(), |c| c.to_string());
-            self.note(format!("{run} is on it; {key} goes back"));
+            self.note(format!("{} is on it; {key} goes back", self.run_name(run)));
         }
     }
 
@@ -3624,7 +3638,8 @@ impl<D: Duplex> Attachment<D> {
                 Some(run) => {
                     let was = self.roster.get(run).map_or("", |e| e.label.as_str()).to_owned();
                     self.open_prompt(
-                        Prompt::new(format!("label for {run}")).with_text(&was),
+                        Prompt::new(format!("new label for {}", self.run_name(run)))
+                            .with_text(&was),
                         Intent::Label(run),
                     );
                 }
@@ -3632,7 +3647,8 @@ impl<D: Duplex> Attachment<D> {
             },
             "run.send_prompt" => match self.selected_run() {
                 Some(run) => {
-                    self.open_prompt(Prompt::new(format!("send to {run}")), Intent::Send(run))
+                    let title = format!("send to {}", self.run_name(run));
+                    self.open_prompt(Prompt::new(title), Intent::Send(run));
                 }
                 None => self.note("there is no agent to send to".to_owned()),
             },
@@ -4819,7 +4835,7 @@ impl<D: Duplex> Attachment<D> {
     fn doom(&mut self, doom: Doom) -> Result<()> {
         match doom {
             Doom::Project(session) => {
-                self.note(format!("killing session {session}"));
+                self.note(format!("killing project {}", self.project_name(session)));
                 self.client.request(&ClientMsg::KillSession { session })?;
                 // **An exit only for this client's own project.** Killing the
                 // project you are looking at leaves nothing to look at, so the
@@ -4858,7 +4874,7 @@ impl<D: Duplex> Attachment<D> {
             }
             Doom::Agent(run) => {
                 self.last_run = Some(run);
-                self.note(format!("killing {run}"));
+                self.note(format!("killing {}", self.run_name(run)));
                 self.client.request(&ClientMsg::RunControl { run, action: RunAction::Kill })
             }
             Doom::Pane { window, pane } => {
@@ -10531,6 +10547,22 @@ mod tests {
             Vec::new(),
             "an abandoned prompt sends nothing of any kind"
         );
+    }
+
+    /// The prompt's title and the note after it name the run by the label the
+    /// sidebar shows, not by `run:N`, which appears nowhere else on screen.
+    #[test]
+    fn the_send_prompt_names_the_agent_by_its_label() {
+        let (mut a, _peer, _run) = with_agent();
+        press(&mut a, b"\x00p");
+        match a.overlay() {
+            Some(Overlay::Prompt { prompt, .. }) => {
+                assert_eq!(prompt.caption(), "send to fix");
+            }
+            other => panic!("the prompt is open: {other:?}"),
+        }
+        press(&mut a, b"yes\r");
+        assert_eq!(a.note_text(), "sent to fix");
     }
 
     /// Typing an answer to an agent, which is what `run.send_prompt` means

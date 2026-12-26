@@ -53,11 +53,13 @@ pub(crate) enum Scene {
     AttachKeys,
     /// The same, with the dashboard open.
     AttachDashboard,
+    /// The same, with a note showing as a toast over the view.
+    AttachToast,
 }
 
 impl Scene {
     /// Every scene, for `--all` and for the test that draws all of them.
-    pub(crate) const ALL: [Self; 12] = [
+    pub(crate) const ALL: [Self; 13] = [
         Self::Specimen,
         Self::AgentWorking,
         Self::AgentAsking,
@@ -70,6 +72,7 @@ impl Scene {
         Self::Attach,
         Self::AttachKeys,
         Self::AttachDashboard,
+        Self::AttachToast,
     ];
 
     /// The name a caller types.
@@ -88,6 +91,7 @@ impl Scene {
             Self::Attach => "attach",
             Self::AttachKeys => "attach-keys",
             Self::AttachDashboard => "attach-dashboard",
+            Self::AttachToast => "attach-toast",
         }
     }
 
@@ -120,6 +124,7 @@ impl Scene {
             Self::AttachDashboard => {
                 crate::attach::compose(size, theme, crate::attach::Over::Dashboard)
             }
+            Self::AttachToast => crate::attach::compose(size, theme, crate::attach::Over::Toast),
         }
     }
 }

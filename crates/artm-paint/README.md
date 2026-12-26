@@ -71,6 +71,7 @@ A proof sheet, not a terminal.
 | `attach` | `artm attach`: two projects in the sidebar, an agent in every state, the waiting one open |
 | `attach-keys` | the same, with the key menu open (`<C-Space> ?`) |
 | `attach-dashboard` | the same, with the dashboard open (`<C-Space> D`) |
+| `attach-toast` | the same, with a note as a toast over the view (`<C-Space> }` with no worktrees) |
 
 `--theme light` draws the same frame as a light terminal would. **Draw both.**
 artm's chrome is indexed colours so the user's theme supplies the hues, and half

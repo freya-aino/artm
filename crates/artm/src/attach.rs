@@ -766,7 +766,9 @@ pub enum Priority {
     /// The half-typed chord. The user is mid-gesture and this is the only
     /// evidence of it.
     Pending,
-    /// What just happened. The only copy of a sentence the user needs now.
+    /// What just happened. The loop's notes are a toast now (see
+    /// `Painter::set_toast`), so nothing on the live row has this priority;
+    /// it stays the highest for a caller that does put a sentence there.
     Note,
 }
 
@@ -1354,7 +1356,7 @@ impl<D: Duplex> Attachment<D> {
         })
     }
 
-    /// Say something on the status row, starting its clock.
+    /// Say something as a toast over the view, starting its clock.
     ///
     /// Every refusal, every confirmation and every piece of news in the attach
     /// loop goes through here, which is what gives them one lifetime instead of
@@ -5151,6 +5153,7 @@ impl<D: Duplex> Attachment<D> {
         self.note_seen();
         let panel = self.panel();
         self.painter.set_panel(panel);
+        self.painter.set_toast(self.note.as_ref().map(|(text, _)| text.clone()));
         self.painter.set_view_title(self.view_title());
         self.painter.set_sidebar_title(self.sidebar_title());
         let status = self.status_row();
@@ -5553,9 +5556,8 @@ impl<D: Duplex> Attachment<D> {
         if !self.pending.is_empty() {
             out.push(Segment::new(Priority::Pending, &self.pending));
         }
-        if let Some((note, _)) = &self.note {
-            out.push(Segment::new(Priority::Note, note));
-        }
+        // The note is not here: it is a toast over the view now. See
+        // `Painter::set_toast`.
         out
     }
 
@@ -6447,7 +6449,7 @@ mod tests {
             !sent.iter().any(|m| matches!(m, ClientMsg::Input { .. })),
             "input for a pane with no child is a refusal the client can make itself"
         );
-        let status = a.status_line();
+        let status = a.note_text().to_owned();
         assert!(status.contains("nothing in it to type into"), "the state must be named: {status}");
         assert!(status.contains("exited"), "and why: {status}");
     }
@@ -7713,8 +7715,15 @@ mod tests {
             Exit::Detached,
             "the refusal must not be what ended the attachment: the empty script is"
         );
-        assert!(a.status_line().contains("that worktree is dirty"), "{}", a.status_line());
-        assert!(a.status_line().contains("Refused"), "the code belongs there too for a script");
+        assert!(
+            a.note_text().to_owned().contains("that worktree is dirty"),
+            "{}",
+            a.note_text().to_owned()
+        );
+        assert!(
+            a.note_text().to_owned().contains("Refused"),
+            "the code belongs there too for a script"
+        );
     }
 
     /// A key bound to something this loop does not serve must say so.
@@ -7724,7 +7733,7 @@ mod tests {
         // `<C-Space> T` is `view.transcript`, which needs a
         // transcript view this client does not draw.
         let (_exit, _b) = drive(&mut a, &[b"\x00", b"T"]);
-        let line = a.status_line();
+        let line = a.note_text().to_owned();
         assert!(line.contains("view.transcript"), "the action must name itself: {line}");
         assert!(line.contains("not wired"), "{line}");
     }
@@ -7789,7 +7798,7 @@ mod tests {
 
         let (exit, _b) = drive(&mut a, &[b"\x00", b"R"]);
         assert_eq!(exit, Exit::Detached, "the refusal must not end the attachment");
-        let line = a.status_line();
+        let line = a.note_text().to_owned();
         assert!(line.contains("RUN_RESTART"), "the bit must be named: {line}");
         assert!(
             peer.received()
@@ -7950,7 +7959,11 @@ mod tests {
 
         let (_exit, _b) = drive(&mut a, &[b"\x00\x00", b"t", b"\t"]);
         assert!(layout_ops(&mut peer).is_empty(), "an unnegotiated op must not go on the wire");
-        assert!(a.status_line().contains("does not serve tabs"), "{}", a.status_line());
+        assert!(
+            a.note_text().to_owned().contains("does not serve tabs"),
+            "{}",
+            a.note_text().to_owned()
+        );
     }
 
     /// Three unusable columns are worse than a sentence.
@@ -8106,9 +8119,9 @@ mod tests {
         }
         assert!(!a.router.is_pending(), "`<Esc>` is what resolves it");
         assert!(
-            a.status_line().contains("cancelled"),
+            a.note_text().to_owned().contains("cancelled"),
             "and it says the user changed their mind rather than that a key meant nothing: {}",
-            a.status_line()
+            a.note_text().to_owned()
         );
         assert_eq!(a.router.mode(), artm_config::Mode::Insert, "and typing resumes");
     }
@@ -8749,9 +8762,9 @@ mod tests {
         }
         assert!(windows > 2, "the needle was in the first window, so this proves nothing");
         assert!(
-            a.status_line().contains("needle"),
+            a.note_text().to_owned().contains("needle"),
             "the match is reported on the status row: {}",
-            a.status_line()
+            a.note_text().to_owned()
         );
         let at = a.copy_cursor().expect("a cursor");
         assert!(at.line < 0, "the match is in the history, not on the live screen: {at:?}");
@@ -8764,7 +8777,7 @@ mod tests {
         let mut backend = NullBackend::new(SCREEN);
         into_copy_mode(&mut a, &mut backend);
         tap(&mut a, &mut backend, &[b"n"]);
-        assert!(a.status_line().contains("no pattern"), "{}", a.status_line());
+        assert!(a.note_text().to_owned().contains("no pattern"), "{}", a.note_text().to_owned());
     }
 
     /// The two refusals, which are decisions rather than gaps: a client's rows
@@ -8783,7 +8796,7 @@ mod tests {
         assert!(said.contains("screen-scraping"), "and why it will not guess: {said}");
 
         tap(&mut a, &mut backend, &[b"g", b"o"]);
-        let said = a.status_line();
+        let said = a.note_text().to_owned();
         assert!(said.contains("never spawns"), "{said}");
     }
     // ------------------------------------------- selecting with the mouse
@@ -8863,7 +8876,11 @@ mod tests {
         let release = sgr(0, rect.x + 3, rect.y + 2, false);
         let (_exit, backend) = drive(&mut a, &[&press, &release]);
         assert!(backend.clipboard.is_empty(), "an empty selection is not a copy of nothing");
-        assert!(a.status_line().contains("nothing selected"), "{}", a.status_line());
+        assert!(
+            a.note_text().to_owned().contains("nothing selected"),
+            "{}",
+            a.note_text().to_owned()
+        );
         assert_eq!(a.bench.focus(), PaneRole::View, "and the click still moved focus");
     }
 
@@ -8986,7 +9003,11 @@ mod tests {
             a.step(&mut driver, &mut backend).expect("step");
         }
         assert!(backend.clipboard.is_empty());
-        assert!(a.status_line().contains("nothing selected"), "{}", a.status_line());
+        assert!(
+            a.note_text().to_owned().contains("nothing selected"),
+            "{}",
+            a.note_text().to_owned()
+        );
 
         let mut driver = Scripted::new(&[
             &sgr(0, rect.x, rect.y, true),
@@ -9019,7 +9040,7 @@ mod tests {
                 &sgr(0, rect.x + 4, rect.y, false),
             ],
         );
-        let line = a.status_line();
+        let line = a.note_text().to_owned();
         assert!(line.contains("sent to the clipboard"), "{line}");
         assert!(line.contains("cannot confirm"), "{line}");
     }
@@ -9531,7 +9552,11 @@ mod tests {
         let mut driver = Scripted::new(&[b"\x00T"]);
         let _ = a.step(&mut driver, &mut backend).expect("step");
         assert_eq!(a.overlay(), None, "nothing is drawn for it");
-        assert!(a.status_line().contains("view.transcript"), "{}", a.status_line());
+        assert!(
+            a.note_text().to_owned().contains("view.transcript"),
+            "{}",
+            a.note_text().to_owned()
+        );
     }
 
     // ------------------------------------------------------- scrolling back
@@ -9805,7 +9830,11 @@ mod tests {
         .unwrap();
         let mut driver = Scripted::empty();
         a.step(&mut driver, &mut backend).expect("step");
-        assert!(a.status_line().contains("alternate screen"), "{}", a.status_line());
+        assert!(
+            a.note_text().to_owned().contains("alternate screen"),
+            "{}",
+            a.note_text().to_owned()
+        );
         assert_eq!(a.scrolled_back(), None);
     }
 
@@ -10090,7 +10119,7 @@ mod tests {
             })
             .collect();
         assert_eq!(closed, vec![pane_id(1), pane_id(3)], "the agent's pane and the view's stay");
-        let status = a.status_line();
+        let status = a.note_text().to_owned();
         assert!(status.contains("left alone"), "the row must say what it spared: {status}");
     }
 
@@ -10132,7 +10161,7 @@ mod tests {
             !sent.iter().any(|m| matches!(m, ClientMsg::SetLayout { .. })),
             "and the split half is not performed blind: {sent:?}"
         );
-        let status = a.status_line();
+        let status = a.note_text().to_owned();
         assert!(status.contains("pane of its own"), "the row must say so: {status}");
     }
 
@@ -10199,7 +10228,11 @@ mod tests {
                 .any(|m| matches!(m, ClientMsg::SetLayout { .. })),
             "one pane has no neighbour to swap with"
         );
-        assert!(a.status_line().contains("no pane to the right"), "{}", a.status_line());
+        assert!(
+            a.note_text().to_owned().contains("no pane to the right"),
+            "{}",
+            a.note_text().to_owned()
+        );
     }
 
     /// `<C-w> +` means *taller* — vim's spelling, which the keymap copies —
@@ -10892,7 +10925,11 @@ mod tests {
         a.action("tree.enter", 1).expect("the action must not fail");
         assert_eq!(a.router.mode(), Mode::Normal, "no mode change");
         assert_eq!(a.bench.focus(), PaneRole::Tree, "no focus change");
-        assert!(a.status_line().contains("nothing is selected"), "{}", a.status_line());
+        assert!(
+            a.note_text().to_owned().contains("nothing is selected"),
+            "{}",
+            a.note_text().to_owned()
+        );
     }
 
     /// `<C-Space> h` into the sidebar leaves insert mode, so a bare `j` and `k`
@@ -11066,9 +11103,9 @@ mod tests {
         let (mut a, _peer) = attached(vec![pane(1, None)], &[]);
         a.note("something just happened");
         assert!(
-            a.status_line().contains("something just happened"),
+            a.note_text().to_owned().contains("something just happened"),
             "the row says it at once: {}",
-            a.status_line()
+            a.note_text().to_owned()
         );
 
         // The clock, moved rather than waited on: a test that slept would be
@@ -11079,9 +11116,9 @@ mod tests {
 
         assert!(a.note_text().is_empty(), "and stops: {:?}", a.note_text());
         assert!(
-            !a.status_line().contains("something just happened"),
+            !a.note_text().to_owned().contains("something just happened"),
             "the row stops saying it too: {}",
-            a.status_line()
+            a.note_text().to_owned()
         );
         assert!(a.needs_paint, "an expiry is a frame, or the row keeps the sentence until a key");
     }

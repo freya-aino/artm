@@ -39,6 +39,9 @@ pub(crate) enum Over {
     Keys,
     /// The dashboard, `<C-Space> D`.
     Dashboard,
+    /// A note, as the toast over the view: `<C-Space> }` with no agent in a
+    /// worktree, which the client answers by saying so.
+    Toast,
 }
 
 /// A terminal that types a script and then says nothing, and is always
@@ -315,6 +318,7 @@ pub(crate) fn compose(size: Size, theme: Theme, over: Over) -> std::result::Resu
         Over::Nothing => {}
         Over::Keys => keys.push_back(b"\x00?".to_vec()),
         Over::Dashboard => keys.push_back(b"\x00D".to_vec()),
+        Over::Toast => keys.push_back(b"\x00}".to_vec()),
     }
     let mut driver = Typist { keys, size, shrink: least != size };
     let mut backend = artm::NullBackend::new(size);

@@ -111,6 +111,9 @@ pub struct Painter {
     /// What the sidebar's frame says after the wordmark: how many projects.
     /// See [`Painter::set_sidebar_title`].
     sidebar_title: Option<String>,
+    /// What just happened, as a toast at the top right of the view. See
+    /// [`Painter::set_toast`].
+    toast: Option<String>,
     /// artm's own colours for this terminal: the frames, the panel's outline.
     /// See [`Painter::set_appearance`].
     brand: artm_term::Brand,
@@ -312,6 +315,7 @@ impl Painter {
             panel: None,
             view_title: None,
             sidebar_title: None,
+            toast: None,
             brand: artm_term::Brand::default(),
         };
         painter.set_appearance(artm_term::Appearance::Unknown);
@@ -359,6 +363,19 @@ impl Painter {
     /// count, and the frame's top edge has the room already.
     pub fn set_sidebar_title(&mut self, title: Option<String>) {
         self.sidebar_title = title;
+    }
+
+    /// What the attach loop has just said, drawn as a toast over the top
+    /// right of the view; `None` for nothing.
+    ///
+    /// **A note was the status row's last segment, and lost every fight for
+    /// its width.** The row's standing facts -- the mode, what is waiting, the
+    /// place -- and the sentence about the key just pressed were one line, so
+    /// on a narrow terminal the newest thing said was the first thing cut.
+    /// A toast is where the eye already is, it is short-lived by the note's own
+    /// clock, and it costs the row nothing. Passed every frame, like the panel.
+    pub fn set_toast(&mut self, text: Option<String>) {
+        self.toast = text;
     }
 
     /// Force a full repaint.
@@ -551,6 +568,15 @@ impl Painter {
         if let Some(panel) = self.panel.as_ref() {
             Self::draw_panel(&mut self.compositor, panel, self.brand);
         }
+        // Last of all, over a panel too: the toast is the answer to the key
+        // just pressed, and a panel open under it is usually what was pressed.
+        if let Some(text) = self.toast.as_deref() {
+            let area = rects
+                .iter()
+                .find(|(r, _)| *r == PaneRole::View)
+                .map_or(Rect::new(0, 0, self.size.cols, status_row), |(_, r)| *r);
+            Self::draw_toast(&mut self.compositor, area, text, self.brand);
+        }
 
         // A panel with a cursor of its own takes the cursor, and that is the
         // whole difference between the which-key panel and a prompt: the first
@@ -643,6 +669,64 @@ impl Painter {
     /// by being told where the edges are — [`crate::help`] drew the box, and a
     /// second opinion here about which rows are border is a second thing to
     /// keep in step with it.
+    /// A toast: `text` wrapped to at most three lines in a box at the top
+    /// right of `area`, edged in the accent.
+    ///
+    /// Right-aligned, a column in from the edge, on the area's first row: out
+    /// of the way of where a shell prints and a prompt sits, and where the
+    /// peers put theirs. Opaque, so the text under it does not read through.
+    fn draw_toast(compositor: &mut Compositor, area: Rect, text: &str, brand: artm_term::Brand) {
+        const MOST_WIDE: usize = 56;
+        const MOST_LINES: usize = 3;
+        let unicode = compositor.caps().unicode;
+        let room = usize::from(area.w).saturating_sub(6).min(MOST_WIDE);
+        if room < 8 || area.h < 3 {
+            return;
+        }
+        let mut lines = toast_lines(&sanitize(text), room);
+        if lines.len() > MOST_LINES {
+            lines.truncate(MOST_LINES);
+            let last = &mut lines[MOST_LINES - 1];
+            // Room for the mark, then the mark: a line already as wide as the
+            // box would otherwise lose it off the end.
+            let kept = fit(last, room.saturating_sub(2)).trim_end().to_owned();
+            *last = format!("{kept} \u{2026}");
+        }
+        let inner = lines.iter().map(|l| width_of(l)).max().unwrap_or(0);
+        let w = inner + 4;
+        let h = (lines.len() + 2).min(usize::from(area.h));
+        let (Ok(w16), Ok(h16)) = (u16::try_from(w), u16::try_from(h)) else { return };
+        let x = area.x + area.w.saturating_sub(w16 + 1);
+        let rect = Rect::new(x, area.y, w16, h16);
+        let (tl, tr, bl, br, hz, vt) = if unicode {
+            ('\u{250c}', '\u{2510}', '\u{2514}', '\u{2518}', '\u{2500}', '\u{2502}')
+        } else {
+            ('+', '+', '+', '+', '-', '|')
+        };
+        let mut rows: Vec<String> = Vec::with_capacity(h);
+        rows.push(format!("{tl}{}{tr}", hz.to_string().repeat(w - 2)));
+        for line in &lines {
+            let pad = inner - width_of(line);
+            rows.push(format!("{vt} {line}{} {vt}", " ".repeat(pad)));
+        }
+        rows.push(format!("{bl}{}{br}", hz.to_string().repeat(w - 2)));
+        let mut cells = vec![Cell::BLANK; w * h];
+        for (r, row) in rows.iter().take(h).enumerate() {
+            let edge = r == 0 || r + 1 == h;
+            write_clusters(&mut cells[r * w..(r + 1) * w], row, |cell, c| {
+                if edge || c == vt {
+                    cell.fg = brand.accent;
+                }
+            });
+            // The side edges of a text row: the first and last cells.
+            if !edge {
+                cells[r * w].fg = brand.accent;
+                cells[r * w + w - 1].fg = brand.accent;
+            }
+        }
+        compositor.patch(rect, &cells);
+    }
+
     fn draw_panel(compositor: &mut Compositor, panel: &Panel, brand: artm_term::Brand) {
         let rect = panel.rect;
         if rect.is_empty() {
@@ -682,6 +766,29 @@ impl Painter {
             }
         }
     }
+}
+
+/// `text` word-wrapped to `room` columns, a word too long for a line cut to
+/// fit it.
+fn toast_lines(text: &str, room: usize) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut line = String::new();
+    for word in text.split_whitespace() {
+        let next = if line.is_empty() { word.to_owned() } else { format!("{line} {word}") };
+        if width_of(&next) <= room {
+            line = next;
+        } else {
+            if !line.is_empty() {
+                out.push(std::mem::take(&mut line));
+            }
+            // `fit` pads to the width; a line still being built must not be.
+            line = fit(word, room).trim_end().to_owned();
+        }
+    }
+    if !line.is_empty() {
+        out.push(line);
+    }
+    out
 }
 
 /// One locally composed pane's cells, in the layout [`Compositor::patch`] reads.
@@ -1713,6 +1820,61 @@ mod tests {
             "nothing of the box survives a frame with no panel: {drawn:?}"
         );
         assert!(drawn.contains("xxxx"), "the pane is back under it: {drawn:?}");
+    }
+
+    /// A note is a toast at the top right of the view: wrapped, boxed,
+    /// inside the view's frame, and gone the frame after it is cleared.
+    #[test]
+    fn a_toast_sits_at_the_top_right_of_the_view_and_goes_when_cleared() {
+        let bench = {
+            let mut b = Workbench::new();
+            b.bind_view(pane(1));
+            b
+        };
+        let mut mirror = Mirror::new();
+        mirror.ensure(pane(1), bench.view_size(SCREEN).unwrap());
+        let panes = compose(&bench, &mirror, SCREEN);
+        let mut painter = Painter::new(SCREEN, caps());
+        let mut backend = NullBackend::with_caps(SCREEN, caps());
+        let view = bench
+            .content_rects(SCREEN)
+            .unwrap()
+            .into_iter()
+            .find(|(r, _)| *r == PaneRole::View)
+            .map(|(_, r)| r)
+            .unwrap();
+        let words = "nothing selected; drag across a pane to choose what to copy ".repeat(3);
+        painter.set_toast(Some(words));
+        painter.paint(&mut backend, &bench, &panes, "status", None, &[]).unwrap();
+
+        let top = painter.row_text(view.y);
+        let corner = top.find('\u{250c}').expect("the toast's corner on the view's first row");
+        let corner = top[..corner].chars().count();
+        assert!(corner > usize::from(view.x), "inside the view, not over the sidebar: {top:?}");
+        let end = top.chars().position(|c| c == '\u{2510}').unwrap();
+        assert!(end < usize::from(view.x + view.w), "inside the view's frame: {top:?}");
+        assert!(end > usize::from(view.x + view.w / 2), "on the right: {top:?}");
+        let text: Vec<String> = (1..=3).map(|r| painter.row_text(view.y + r)).collect();
+        assert!(text[0].contains("nothing selected"), "{text:?}");
+        assert!(text[2].contains('\u{2026}'), "three lines at most, and says it cut: {text:?}");
+        assert!(painter.row_text(view.y + 4).contains('\u{2514}'), "then the box closes");
+        let status = painter.row_text(SCREEN.rows - 1);
+        assert!(!status.contains("nothing selected"), "not on the status row too: {status:?}");
+
+        painter.set_toast(None);
+        painter.paint(&mut backend, &bench, &panes, "status", None, &[]).unwrap();
+        assert!(!painter.row_text(view.y).contains('\u{250c}'), "gone when cleared");
+    }
+
+    /// A word wraps to the next line rather than being cut, and a line is
+    /// never padded while it is being built.
+    #[test]
+    fn a_toast_wraps_at_words() {
+        assert_eq!(
+            toast_lines("no agent is working in a worktree", 16),
+            ["no agent is", "working in a", "worktree"]
+        );
+        assert_eq!(toast_lines("abcdefghijklmnopqrstuvwxyz", 10).len(), 1, "a long word is cut");
     }
 
     /// A panel with a cursor of its own takes the cursor, and a panel with a

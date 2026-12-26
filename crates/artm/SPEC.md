@@ -1665,6 +1665,24 @@ leader and stopped is asking is "what is under this key". Requirements:
   and 600 ms in that order.
 - It never replaces an overlay that is already up.
 
+## What just happened: the toast
+
+Every refusal, confirmation and piece of news in the attach loop is a **note**,
+and a note is drawn as a toast: a box edged in artm's accent at the top right of
+the view, a column in from its frame, wrapped at words to at most three lines
+of at most 56 columns, the third ending in `…` when there was more. It is drawn
+last, over an open panel too, because the panel is usually what was just
+pressed. It lives for `NOTE_TTL` (five seconds), as the note always has.
+
+- **It is not on the status row any more.** The note was the row's last
+  segment, behind the mode, the counts, the place and the lease, so on a narrow
+  terminal the newest sentence was the first thing cut. The row keeps the
+  standing facts; the toast says what the key just did, where the eye is.
+- A view narrower than 14 columns or shorter than 3 rows has no toast; the
+  note is still kept, as `Attachment::note_text`, for the tests and for the
+  frame after the terminal grows.
+- `artm-paint attach-toast` draws one.
+
 ## Asking for a line, and choosing from a list
 
 A dozen-odd of the default bindings need one of two primitives the client did

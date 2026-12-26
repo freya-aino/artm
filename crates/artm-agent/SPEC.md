@@ -505,13 +505,14 @@ standing facts, and a standing fact belongs somewhere that does not scroll.
   lands and says so. This is the distinction `artm_worktree::worktree::Changes`
   has no `is_clean` for, kept for the same reason: a caller that reads "no
   answer" as "no changes" is the bug the type is shaped to prevent.
-- **The second half is the command itself, not the name of a tool.** This agent
-  has one tool that does any work -- `bash`; `ask_user` and `finish` end a turn
-  rather than doing anything -- so *which tool* is not a question worth a
-  column, and *what the command is* is. It is shown in full and **wrapped**,
-  because a command clipped at the far end (`cargo test -p artm-agent --…`)
-  keeps the least useful part of it; a command too long even for that is
-  elided with a count, the same bargain the transcript strikes with output.
+- **While a command runs, the second half is the command itself, not the name
+  of a tool.** This agent has one tool that does any work -- `bash`; `ask_user`
+  and `finish` end a turn rather than doing anything -- so *which tool* is not
+  a question worth a column, and *what the command is* is. Under a
+  `3 commands · running` row it is shown in full and **wrapped**, because a
+  command clipped at the far end (`cargo test -p artm-agent --…`) keeps the
+  least useful part of it; a command too long even for that is elided with a
+  count, the same bargain the transcript strikes with output.
 - **The command is reported, not guessed.** It comes from a decorator around
   the run's shell, which is the only place that knows a command is running
   rather than finished -- `Working` on the status row cannot tell thinking from
@@ -519,10 +520,16 @@ standing facts, and a standing fact belongs somewhere that does not scroll.
   transcript cannot disagree about what ran. It is withdrawn when the command
   ends, whatever the command did, and when the loop ends: a pane that only
   stopped claiming to be running on success would claim it forever on failure.
-- **Between commands the last one stays up, dimmed**, because what just ran is
-  the most informative thing the pane can say while nothing is running. How
-  many have run is counted where they are seen to start, which is the one place
-  that can neither miss one nor count it twice.
+- **Between commands the shell is one row**: `2 commands · last ✓ 0s`, the
+  count and then the last command's verdict (`✓` or `✗`, in the success or
+  failure colour) and how long it took, both read from its transcript entry's
+  `[exit N after T]` line. It is not the command again: the transcript beside
+  the pane already shows that in full, and repeating it cost four rows under a
+  bare number nobody could tell was a count. The rows go to the file list.
+  Before any command it reads `no commands yet`. How many have run is counted
+  where they are seen to start, which is the one place that can neither miss
+  one nor count it twice; a replayed transcript's commands are not counted and
+  get no verdict, because this pane never watched them.
 - **Nothing on the drawing path asks git anything.** The sample is two
   subprocesses in a task of its own on a fifteen-second interval, nudged by a
   command finishing, and reaches the interface as an `Update` like everything

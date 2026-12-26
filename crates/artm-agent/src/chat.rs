@@ -481,7 +481,7 @@ fn render(entry: &Entry, width: u16, palette: Palette, glyphs: Glyphs) -> Vec<St
 
 /// The `[exit N after Ms]` line the loop writes at the head of a command's
 /// outcome, taken apart: the status and the time, and the output after it.
-fn exit_line(outcome: &str) -> (Option<(i32, String)>, &str) {
+pub(crate) fn exit_line(outcome: &str) -> (Option<(i32, String)>, &str) {
     let (first, rest) = outcome.split_once('\n').unwrap_or((outcome, ""));
     let parsed =
         first.trim().strip_prefix("[exit ").and_then(|t| t.strip_suffix(']')).and_then(|t| {

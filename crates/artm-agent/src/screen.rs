@@ -842,6 +842,13 @@ impl Ui {
         // arriving moves them, so the mark goes rather than sliding onto text
         // nobody pointed at.
         self.marked = None;
+        // The pane's shell row says how the last command ended, and this is
+        // the one place that is told: the shell only says it has stopped.
+        if let Entry::Ran { outcome, failed, .. } = &entry {
+            let (status, _) = crate::chat::exit_line(outcome);
+            let failed = *failed || status.as_ref().is_some_and(|(exit, _)| *exit != 0);
+            self.pane.set_ended(failed, status.as_ref().map_or("", |(_, wall)| wall.as_str()));
+        }
         if matches!(entry, Entry::Asked { .. }) {
             self.asked_at = Some(self.clock.now());
             self.choice = 0;
@@ -3599,12 +3606,12 @@ impl Ui {
     ///
     /// None on the setup page: the pane's two facts are what an agent has
     /// touched and is running, and before a vendor there is no agent to have
-    /// done either. "not sampled yet" and "nothing has run yet" beside a
+    /// done either. "not sampled yet" and "no commands yet" beside a
     /// vendor list took the columns the list's notes were cut to fit.
     ///
     /// Below [`pane::ROOMY_COLS`] it also waits until it has something to
     /// say: an empty rail there cost the transcript a third of its width to
-    /// say "not sampled yet" and "nothing has run yet".
+    /// say "not sampled yet" and "no commands yet".
     fn pane_width(&self) -> u16 {
         let wanted = self.size.cols >= pane::ROOMY_COLS || !self.pane.is_empty();
         if self.size.cols >= pane::MIN_COLS && !self.setup && wanted { pane::WIDTH } else { 0 }
@@ -5014,7 +5021,7 @@ mod tests {
         let rows = texts(&ui);
         assert!(rows[0].contains("\u{25d0} waiting \u{b7} needs a vendor"), "{:?}", rows[0]);
         assert!(!rows[0].contains("starting"), "{:?}", rows[0]);
-        assert!(!rows.join("\n").contains("nothing has run yet"), "{rows:?}");
+        assert!(!rows.join("\n").contains("no commands yet"), "{rows:?}");
         assert_eq!(ui.waiting_on_setup(), Some("needs a vendor"));
     }
 
@@ -6674,7 +6681,7 @@ mod tests {
         let joined = drawn.join("\n");
         assert!(joined.contains("changes"), "{joined}");
         assert!(joined.contains("+227 -12"), "{joined}");
-        assert!(joined.contains("last command"), "{joined}");
+        assert!(joined.contains("no commands yet"), "{joined}");
 
         // Nothing the transcript wrote reaches the divider column: the pane is
         // a column of the screen rather than an overlay on one.
@@ -6723,13 +6730,34 @@ mod tests {
     fn an_empty_pane_waits_for_something_to_show_unless_there_is_room() {
         let mid = Size::new(crate::pane::MIN_COLS + 10, 24);
         let mut ui = Ui::with_facts(mid, caps(), ready_facts());
-        assert!(!texts(&ui).join("\n").contains("nothing has run yet"), "{:?}", texts(&ui));
+        assert!(!texts(&ui).join("\n").contains("no commands yet"), "{:?}", texts(&ui));
         ui.apply(Update::Running(Some("cargo test".to_owned())));
         assert!(texts(&ui).join("\n").contains("cargo test"), "it appears with something in it");
 
         let roomy = Size::new(crate::pane::ROOMY_COLS, 24);
         let ui = Ui::with_facts(roomy, caps(), ready_facts());
-        assert!(texts(&ui).join("\n").contains("nothing has run yet"), "{:?}", texts(&ui));
+        assert!(texts(&ui).join("\n").contains("no commands yet"), "{:?}", texts(&ui));
+    }
+
+    /// The rail's shell row takes its verdict from the transcript entry, which
+    /// is the only thing that knows how a command ended and how long it took.
+    #[test]
+    fn the_rail_says_how_the_last_command_ended() {
+        let mut ui = ui();
+        for (command, outcome, failed) in [
+            ("cargo test", "[exit 101 after 12s]\nFAILED", true),
+            ("rg x", "[exit 0 after 0s]\n", false),
+        ] {
+            ui.apply(Update::Running(Some(command.to_owned())));
+            ui.apply(Update::Running(None));
+            ui.push(Entry::Ran {
+                command: command.to_owned(),
+                outcome: outcome.to_owned(),
+                failed,
+            });
+        }
+        let joined = texts(&ui).join("\n");
+        assert!(joined.contains("2 commands \u{b7} last \u{2713} 0s"), "{joined}");
     }
 
     /// What the person typed is banded, and stays banded beside the pane.
@@ -6767,7 +6795,9 @@ mod tests {
         ui.apply(Update::Running(None));
         let idle = texts(&ui).join("\n");
         assert!(!idle.contains("running"), "{idle}");
-        assert!(idle.contains("cargo build --workspace"), "it stays up as the last one: {idle}");
+        // The transcript shows it once it is over, so the pane goes back to
+        // its one row rather than repeating it.
+        assert!(idle.contains("1 command"), "{idle}");
 
         // And an agent that stops while a command is in flight does not leave
         // the pane claiming it is still running.
@@ -6775,7 +6805,7 @@ mod tests {
         ui.apply(Update::Ended);
         let stopped = texts(&ui).join("\n");
         assert!(!stopped.contains("running"), "{stopped}");
-        assert!(stopped.contains("sleep 600"), "{stopped}");
+        assert!(stopped.contains("2 commands"), "{stopped}");
     }
 
     #[test]

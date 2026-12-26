@@ -358,7 +358,7 @@ fn agent(size: Size, fixture: Fixture, theme: Theme) -> Result<Screen, String> {
 
 /// Put [`working_transcript`] on the screen the way a run does: each command
 /// announced as running and then as done around its entry, so the pane's
-/// "last command" and count are what a real run would show beside it.
+/// command count and last verdict are what a real run would show beside it.
 fn replay(ui: &mut Ui) {
     for entry in working_transcript() {
         if let Entry::Ran { command, .. } = &entry {

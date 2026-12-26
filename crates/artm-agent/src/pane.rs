@@ -20,15 +20,22 @@
 //! rest of the interface is told: the thing that can block is the thing that
 //! must not be on the drawing path.
 //!
-//! ## The command is the whole of the second half
+//! ## The shell is one row, until something is running
 //!
 //! This agent has one tool that does anything -- `bash`; `ask_user` and
 //! `finish` end a turn rather than doing work -- so *which tool* is not a
-//! question worth a column. **What the command is** is the question, and it is
-//! shown in full, wrapped, because a command clipped at the interesting end
-//! (`cargo test -p artm-agent --…`) tells a reader the least useful part of
-//! it. When nothing is running the last command stays up, dimmed: between two
-//! commands, what just ran is the most informative thing the pane can say.
+//! question worth a column. Between commands the section is a single row,
+//! `2 commands · last ✓ 0s`: how many have run, how the last one ended and how
+//! long it took. It used to be a heading and then the last command again,
+//! wrapped over as many rows as it needed -- four rows repeating a line the
+//! transcript beside it already shows in full, under a bare number nobody could
+//! tell was a count. The rows that saves go to the file list, which nothing
+//! else on the screen shows.
+//!
+//! **While a command runs it is shown in full**, wrapped, because that is the
+//! one thing the transcript cannot say until afterwards, and a command clipped
+//! at the interesting end (`cargo test -p artm-agent --…`) tells a reader the
+//! least useful part of it.
 
 use artm_grid::Attrs;
 use artm_term::{Span, StyledLine};
@@ -64,14 +71,22 @@ pub struct Pane {
     changes: Option<Vec<FileChange>>,
     /// The command in the shell this instant.
     running: Option<String>,
-    /// The last command to finish, kept after it has. `None` until one has
-    /// run, which is a different thing from an agent sitting idle after a
-    /// hundred of them.
-    last: Option<String>,
-    /// How many commands have run. On the heading, because a number beside
-    /// *ran* is the cheapest possible answer to "has this agent done
-    /// anything".
+    /// How the last command to finish ended, once its transcript entry has
+    /// said. `None` until then: the shell reports a command over a moment
+    /// before the loop writes down how it went.
+    last: Option<Ended>,
+    /// How many commands have run. On the shell row, because a count is the
+    /// cheapest possible answer to "has this agent done anything".
     ran: u32,
+}
+
+/// How a finished command went, as its transcript entry says.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Ended {
+    failed: bool,
+    /// How long it took, as the loop wrote it (`12s`, `1m02s`); empty when the
+    /// loop did not say.
+    wall: String,
 }
 
 impl Pane {
@@ -84,9 +99,7 @@ impl Pane {
     /// and nothing run.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.changes.as_ref().is_none_or(Vec::is_empty)
-            && self.running.is_none()
-            && self.last.is_none()
+        self.changes.as_ref().is_none_or(Vec::is_empty) && self.running.is_none() && self.ran == 0
     }
 
     pub fn set_changes(&mut self, changes: Vec<FileChange>) {
@@ -124,8 +137,21 @@ impl Pane {
             Some(command) => {
                 self.ran += 1;
                 self.running = Some(command);
+                // Whatever the last one did, it is not this one's verdict.
+                self.last = None;
             }
-            None => self.last = self.running.take(),
+            None => self.running = None,
+        }
+    }
+
+    /// How the command that just finished went, from its transcript entry.
+    ///
+    /// Ignored before any command has been seen to start: a transcript
+    /// replayed on resume carries old commands, and a verdict beside
+    /// `no commands yet` would be about a run this pane never watched.
+    pub fn set_ended(&mut self, failed: bool, wall: &str) {
+        if self.ran > 0 {
+            self.last = Some(Ended { failed, wall: wall.to_owned() });
         }
     }
 
@@ -264,11 +290,11 @@ impl Pane {
         line
     }
 
-    /// The shell section: what is running, or what ran last.
+    /// The shell section: what is running, or one row saying what has run.
     ///
-    /// `height` counts the heading as well, so the command itself gets one row
-    /// fewer. Never zero rows: a pane with no room for this has no room for
-    /// anything, and the caller has already decided there is a pane.
+    /// `height` counts the row with the count on it, so a running command gets
+    /// one row fewer. Never zero rows: a pane with no room for this has no
+    /// room for anything, and the caller has already decided there is a pane.
     fn shell_lines(
         &self,
         height: usize,
@@ -276,28 +302,40 @@ impl Pane {
         palette: Palette,
         glyphs: Glyphs,
     ) -> Vec<StyledLine> {
-        let (running, command) = match (&self.running, &self.last) {
-            (Some(c), _) => (true, Some(c)),
-            (None, last) => (false, last.as_ref()),
+        let sep = glyphs.separator();
+        let count =
+            if self.ran == 1 { "1 command".to_owned() } else { format!("{} commands", self.ran) };
+        let Some(command) = &self.running else {
+            if self.ran == 0 {
+                return vec![StyledLine::new(vec![
+                    Span::plain("no commands yet").with(Attrs::DIM),
+                ])];
+            }
+            let mut line = heading(&count, palette);
+            if let Some(ended) = &self.last {
+                line.push(palette.chrome_span(format!("{sep}last ")));
+                let (glyph, colour) = if ended.failed {
+                    (glyphs.failed(), palette.failure)
+                } else {
+                    (glyphs.ok(), palette.success)
+                };
+                line.push(Span::colour(glyph, colour).with(Attrs::BOLD));
+                if !ended.wall.is_empty() {
+                    line.push(palette.chrome_span(format!(" {}", ended.wall)));
+                }
+            }
+            return vec![fit(&line, inner)];
         };
 
         let mut lines = Vec::with_capacity(height);
-        let count = if self.ran == 0 { String::new() } else { format!("  {}", self.ran) };
-        lines.push(heading(
-            &if running { format!("running{count}") } else { format!("last command{count}") },
-            palette,
-        ));
-        let Some(command) = command else {
-            lines
-                .push(StyledLine::new(vec![Span::plain("  nothing has run yet").with(Attrs::DIM)]));
-            return lines;
-        };
+        let mut first = heading(&count, palette);
+        first.push(palette.chrome_span(format!("{sep}running")));
+        lines.push(fit(&first, inner));
 
         // The marker is on the first row only, and the rest of the command is
         // indented under it: the same shape the transcript gives a wrapped
         // entry, so a command reads the same in both places.
         let (active, _, _) = glyphs.vendor_marks();
-        let marker = if running { active } else { " " };
         let wrapped = crate::chat::wrap(command, inner.saturating_sub(2));
         let room = height.saturating_sub(1);
         let fits = wrapped.len() <= room;
@@ -305,17 +343,12 @@ impl Pane {
         for (i, part) in wrapped.iter().take(shown).enumerate() {
             let mut line = StyledLine::default();
             if i == 0 {
-                line.push(if running {
-                    Span::colour(marker, palette.attention).with(Attrs::BOLD)
-                } else {
-                    Span::plain(marker)
-                });
+                line.push(Span::colour(active, palette.attention).with(Attrs::BOLD));
                 line.push(Span::plain(" "));
             } else {
                 line.push(Span::plain("  "));
             }
-            let text = Span::colour(part.clone(), palette.command);
-            line.push(if running { text.with(Attrs::BOLD) } else { text.with(Attrs::DIM) });
+            line.push(Span::colour(part.clone(), palette.command).with(Attrs::BOLD));
             lines.push(line);
         }
         if !fits {
@@ -326,6 +359,23 @@ impl Pane {
         }
         lines
     }
+}
+
+/// A row cut to `width` columns, span by span, so a long count on a narrow
+/// pane loses its tail rather than overrunning the pane.
+fn fit(line: &StyledLine, width: usize) -> StyledLine {
+    let mut out = StyledLine::default();
+    let mut left = width;
+    for span in line.spans() {
+        if left == 0 {
+            break;
+        }
+        let mut cut = span.clone();
+        cut.text = span.text.chars().take(left).collect();
+        left -= cut.text.chars().count();
+        out.push(cut);
+    }
+    out
 }
 
 /// `n files`, or `1 file`.
@@ -438,20 +488,69 @@ mod tests {
     fn the_command_in_the_shell_is_the_command_it_shows() {
         let mut pane = Pane::new();
         let fresh = drawn(&pane, 16).join("\n");
-        assert!(fresh.contains("nothing has run yet"), "{fresh}");
+        assert!(fresh.contains("no commands yet"), "{fresh}");
 
         pane.set_running(Some("cargo test -p artm-agent".to_owned()));
         let busy = drawn(&pane, 16).join("\n");
-        assert!(busy.contains("running"), "{busy}");
+        assert!(busy.contains("1 command \u{b7} running"), "{busy}");
         assert!(busy.contains("cargo test -p artm-agent"), "{busy}");
+    }
 
-        // It becomes the last command rather than vanishing: between two
-        // commands, what just ran is the most useful thing to say.
+    /// Between commands the shell is one row -- a count, and how the last one
+    /// went -- and never the command again: the transcript beside the pane
+    /// already shows it in full, and the rows go to the file list instead.
+    #[test]
+    fn between_commands_the_shell_is_one_row_with_a_count_and_a_verdict() {
+        let mut pane = Pane::new();
+        let command = "rg -n 'trailing run of matching cells' crates/artm-term/src/compositor.rs";
+        for _ in 0..2 {
+            pane.set_running(Some(command.to_owned()));
+            pane.set_running(None);
+        }
+        pane.set_ended(false, "0s");
+        let rows = drawn(&pane, 16);
+        let shell: Vec<&String> =
+            rows.iter().filter(|r| r.contains("command") || r.contains("rg -n")).collect();
+        assert_eq!(shell.len(), 1, "one row and no command: {rows:#?}");
+        assert!(shell[0].ends_with("2 commands \u{b7} last \u{2713} 0s"), "{rows:#?}");
+        assert!(rows.last().is_some_and(|r| r.contains("2 commands")), "pinned to the bottom");
+
+        // A failure says so with the other glyph.
+        pane.set_running(Some("false".to_owned()));
         pane.set_running(None);
-        let idle = drawn(&pane, 16).join("\n");
-        assert!(idle.contains("last command"), "{idle}");
-        assert!(idle.contains("cargo test -p artm-agent"), "{idle}");
-        assert!(!idle.contains("running"), "{idle}");
+        pane.set_ended(true, "12s");
+        let rows = drawn(&pane, 16).join("\n");
+        assert!(rows.contains("3 commands \u{b7} last \u{2717} 12s"), "{rows}");
+    }
+
+    /// What the shell row gives up is the file list's to use.
+    #[test]
+    fn the_rows_the_shell_saves_go_to_the_file_list() {
+        let mut pane = Pane::new();
+        pane.set_changes(
+            (0..12)
+                .map(|n| changed(&format!("file{n}.rs"), FileKind::Modified, Some((1, 0))))
+                .collect(),
+        );
+        pane.set_running(Some(
+            "rg -n 'trailing run of matching cells' crates/artm-term/src/compositor.rs".to_owned(),
+        ));
+        pane.set_running(None);
+        pane.set_ended(false, "0s");
+        let text = drawn(&pane, 15).join("\n");
+        assert!(text.contains("file11.rs"), "all twelve fit in fifteen rows: {text}");
+        assert!(!text.contains("more"), "{text}");
+    }
+
+    /// A replayed transcript's commands were not watched by this pane, so a
+    /// verdict on them does not appear beside `no commands yet`.
+    #[test]
+    fn a_verdict_before_any_command_started_is_ignored() {
+        let mut pane = Pane::new();
+        pane.set_ended(true, "3s");
+        let rows = drawn(&pane, 8).join("\n");
+        assert!(rows.contains("no commands yet"), "{rows}");
+        assert!(!rows.contains("last"), "{rows}");
     }
 
     /// Counted where a command is seen to start, which is the only place that
@@ -464,8 +563,7 @@ mod tests {
             pane.set_running(None);
         }
         let rows = drawn(&pane, 16).join("\n");
-        assert!(rows.contains("last command  3"), "{rows}");
-        assert!(rows.contains("echo 2"), "and the newest is the one shown: {rows}");
+        assert!(rows.contains("3 commands"), "{rows}");
     }
 
     /// A long command is wrapped rather than clipped: the interesting end of

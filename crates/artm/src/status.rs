@@ -470,6 +470,16 @@ pub struct RosterEntry {
     /// have changes attributed to it, so neither is ever drawn with a change
     /// marker, and `}` passes over both.
     pub worktree: Option<artm_core::WorktreeId>,
+    /// Whether `state` is a stand-in rather than something artm was told.
+    ///
+    /// [`Roster::ensure`] makes a row from the attach snapshot before any event
+    /// about the run has arrived, and has to draw *some* state. That guess must
+    /// not outrank the listing that follows: [`Roster::adopt_agents`] refuses
+    /// to overwrite a folded event's state, and without this flag it could not
+    /// tell a folded event from the guess, so an agent that was already
+    /// waiting when you attached stayed `Starting` until its next transition.
+    /// Cleared by the first event or listing that states the run's state.
+    pub placeholder: bool,
 }
 
 impl RosterEntry {
@@ -482,7 +492,10 @@ impl RosterEntry {
             harness: None,
             listed: false,
             label: String::new(),
-            fallback_name: format!("run {}", run.raw()),
+            // `run:3`, as every CLI listing writes it -- not `raw()`, which is
+            // the packed id with the generation in its high bits and read as
+            // `run 4294967300` in the sidebar.
+            fallback_name: run.to_string(),
             // Unknown, not Starting: artm has heard a run exists and nothing
             // more, and `TaskState::default()` is `Unknown` for this reason.
             state: TaskState::default(),
@@ -491,6 +504,7 @@ impl RosterEntry {
             in_state_ms: 0,
             exit_code: None,
             worktree: None,
+            placeholder: false,
         }
     }
 
@@ -986,6 +1000,15 @@ impl Roster {
                     {
                         e.label = label.clone();
                     }
+                    // A row the snapshot made has folded nothing, so there is
+                    // no fresher state for this listing to walk backwards.
+                    if e.placeholder {
+                        e.state = a.state;
+                        e.confidence = a.confidence;
+                        e.urgency = crate::status::urgency_for(a.state);
+                        e.exit_code = a.exit_code;
+                        e.placeholder = false;
+                    }
                 }
                 None => {
                     let mut e = RosterEntry::new(a.run, a.pane);
@@ -1029,6 +1052,7 @@ impl Roster {
         let mut e = RosterEntry::new(run, pane);
         e.session = Some(session);
         e.state = TaskState::Starting;
+        e.placeholder = true;
         self.entries.push(e);
     }
 
@@ -1278,6 +1302,7 @@ impl Roster {
                     e.confidence = *confidence;
                     e.urgency = *urgency;
                     e.in_state_ms = 0;
+                    e.placeholder = false;
                 }
             }
             RunEvent::Finished { run, code, outcome, .. } => {
@@ -1296,6 +1321,7 @@ impl Roster {
                     e.exit_code = *code;
                     e.urgency =
                         if e.state == TaskState::Failed { Urgency::High } else { Urgency::Normal };
+                    e.placeholder = false;
                 }
             }
             RunEvent::Orphaned { run } => {
@@ -1875,7 +1901,7 @@ mod tests {
             }),
         ));
         let e = r.get(run(1)).unwrap();
-        assert_eq!(e.name(), format!("run {}", run(1).raw()));
+        assert_eq!(e.name(), run(1).to_string());
         assert!(e.line(60).contains(e.name()), "{}", e.line(60));
     }
 
@@ -2663,5 +2689,65 @@ mod tests {
             "six columns is six columns, so nothing is clipped -- it used to count seven \
              `char`s and lose the r"
         );
+    }
+
+    // ---- an agent that was running before the client attached ----
+
+    /// The attach snapshot names a run before any event about it has arrived,
+    /// so `ensure` makes a row with a placeholder state. The listing that
+    /// follows is the only thing that knows the run's state, and it must win
+    /// over a placeholder: no event was ever folded into that row, so there is
+    /// nothing fresher for the listing to walk backwards.
+    #[test]
+    fn a_listing_fills_in_a_row_the_snapshot_made() {
+        let mut r = Roster::new();
+        let session = artm_core::SessionId::from_parts(1, 1);
+        r.ensure(run(3), pane(3), session);
+
+        let mut waiting = agent(3, None);
+        waiting.label = Some("fix-cart-total".into());
+        waiting.state = TaskState::AwaitingInput;
+        r.adopt_agents(&[waiting]);
+
+        let e = r.get(run(3)).expect("the row is still there");
+        assert_eq!(e.name(), "fix-cart-total", "the label from the listing is the name");
+        assert_eq!(
+            e.state,
+            TaskState::AwaitingInput,
+            "the listing's state replaces the placeholder"
+        );
+        assert_eq!(e.confidence, Confidence::Certain, "and so does its confidence");
+    }
+
+    /// A row that *has* folded an event keeps that event's state: the stream is
+    /// fresher than any listing, which is the rule `adopt_agents` exists for.
+    #[test]
+    fn a_listing_does_not_walk_back_a_state_an_event_set() {
+        let mut r = Roster::new();
+        let session = artm_core::SessionId::from_parts(1, 1);
+        r.ensure(run(3), pane(3), session);
+        r.apply(&started(1, 3, "done-one"));
+        r.apply(&changed(
+            2,
+            3,
+            TaskState::Finished,
+            Confidence::Certain,
+            urgency_for(TaskState::Finished),
+        ));
+
+        let mut stale = agent(3, None);
+        stale.state = TaskState::Working;
+        r.adopt_agents(&[stale]);
+
+        assert_eq!(r.get(run(3)).expect("row").state, TaskState::Finished);
+    }
+
+    /// A name nobody gave reads the way the CLI writes the id, `run:3`, not as
+    /// the packed `u64` with the generation in its high bits.
+    #[test]
+    fn an_unlabelled_run_is_named_as_the_cli_names_it() {
+        let e = RosterEntry::new(run(3), pane(3));
+        assert_eq!(e.name(), run(3).to_string());
+        assert!(!e.name().contains(&run(3).raw().to_string()));
     }
 }

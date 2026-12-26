@@ -274,7 +274,14 @@ pub fn caps_from(size: Size, caps: artm_term::TermCaps) -> ClientCaps {
 /// that get quantised away locally, paid for on the socket for nothing.
 #[must_use]
 pub fn features_for(caps: artm_term::TermCaps) -> Features {
-    let mut f = Features::EVENTS | Features::SCROLLBACK;
+    // Everything the build supports, less what the terminal decides. Starting
+    // from a short hand-written list is how this offer fell behind: it was
+    // written before `AGENT_STATE` and nine other bits existed, and nothing
+    // made it learn about them. See
+    // `the_terminal_narrows_the_offer_and_nothing_else_does`.
+    let terminal =
+        Features::TRUECOLOR | Features::SYNC_OUTPUT | Features::MOUSE_SGR | Features::KITTY_KBD;
+    let mut f = Features::client_default() & !terminal;
     if caps.truecolor {
         f |= Features::TRUECOLOR;
     }
@@ -561,6 +568,34 @@ mod tests {
             Features::client_default().contains(f & !Features::KITTY_KBD),
             "a capable terminal must not offer more than the client build supports"
         );
+    }
+
+    /// The interactive client offers everything this build supports that does
+    /// not depend on the terminal. It used to offer `EVENTS | SCROLLBACK` and
+    /// nothing else, having been written before `AGENT_STATE`, `SESSION_PATHS`
+    /// and `WORKTREE_ADMIN` existed. So `artm attach` never asked for the agent
+    /// listing, and an agent spawned before you attached was drawn as an
+    /// unlabelled `◌? run:N` for as long as it stayed quiet. Every test drove
+    /// the loop with `client_default()`, which is why none of them noticed.
+    #[test]
+    fn the_terminal_narrows_the_offer_and_nothing_else_does() {
+        let terminal =
+            Features::TRUECOLOR | Features::SYNC_OUTPUT | Features::MOUSE_SGR | Features::KITTY_KBD;
+        for caps in [
+            artm_term::TermCaps::minimal(),
+            artm_term::TermCaps {
+                truecolor: true,
+                sync_output: true,
+                mouse: true,
+                kitty_kbd: true,
+                scroll_region: true,
+                unicode: true,
+            },
+        ] {
+            let f = features_for(caps);
+            let missing = (Features::client_default() & !terminal) & !f;
+            assert!(missing.is_empty(), "the attach client does not offer {missing:?}");
+        }
     }
 
     #[test]

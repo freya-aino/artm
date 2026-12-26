@@ -362,13 +362,15 @@ impl Picker {
         };
 
         let pages = matching.len().div_ceil(height).max(1);
-        // `3 of 47 (12 shown)` -- the total is what the user is choosing from
-        // and the filtered count is what they are looking at, and a footer that
-        // printed only the second would hide how much the filter had hidden.
+        // `3 of 12 · 47 in all` -- where the cursor is among what the filter
+        // left, and then how many there are, because a footer that printed
+        // only the first would hide how much the filter had hidden. It was
+        // spelled `{cursor} of {matching} of {total} shown`, which came out
+        // as "1 of 1 of 5 shown".
         let of = if self.filter.is_empty() {
             format!("{}", self.rows.len())
         } else {
-            format!("{} of {} shown", matching.len(), self.rows.len())
+            format!("{} \u{b7} {} in all", matching.len(), self.rows.len())
         };
         // **What each key does, in words.** It said `<CR> takes · <Esc>
         // abandons`, which named two keys in jargon and kept quiet about the
@@ -611,7 +613,8 @@ mod tests {
         let panel = p.panel(AREA).expect("fits");
         let text = panel.lines.join("\n");
         assert!(text.contains("/agent-1"), "the caption carries the filter: {text}");
-        assert!(text.contains("11 of 30 shown"), "and the footer both counts: {text}");
+        assert!(text.contains("1 of 11 · 30 in all"), "and the footer both counts: {text}");
+        assert!(!text.contains(" of 11 of "), "each count said once: {text}");
     }
 
     /// A filter that matches nothing says so, and says a different thing from

@@ -211,6 +211,26 @@ impl RowStatus {
         }
     }
 
+    /// The state in a few plain words, for a sentence a person reads: a
+    /// title, a status row. [`Self::word`] is the wire's spelling and stays
+    /// what `--json` and the legend say; `awaiting_input` in a title read like
+    /// a log line beside everything else artm says in English.
+    #[must_use]
+    pub const fn phrase(self) -> &'static str {
+        match self {
+            Self::Awaiting => "waiting",
+            Self::Unseen => "done, not seen",
+            Self::Working => "working",
+            Self::Starting => "starting",
+            Self::Idle => "idle",
+            Self::Stalled => "stalled",
+            Self::Finished => "done",
+            Self::Failed => "failed",
+            Self::Killed => "killed",
+            Self::Unknown => "state unknown",
+        }
+    }
+
     /// The SGR colour index the glyph is drawn in, as the SPEC's table fixes
     /// it — and `None` for a status drawn in the terminal's own foreground.
     ///

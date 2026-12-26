@@ -5090,6 +5090,7 @@ impl<D: Duplex> Attachment<D> {
         self.note_seen();
         let panel = self.panel();
         self.painter.set_panel(panel);
+        self.painter.set_view_title(self.view_title());
         let status = self.status_row();
         let cursor = self.cursor();
         let content = crate::paint::compose_panes(
@@ -5450,7 +5451,12 @@ impl<D: Duplex> Attachment<D> {
                     .on_right(),
             );
         }
-        if let Some(turn) = self.turn_summary() {
+        // Not while the view's title is saying it already: the view shows the
+        // selected run, its frame names it and its state, and the same words
+        // twice on one screen is a row of status spent on nothing.
+        if let Some(turn) = self.turn_summary()
+            && self.view_run() != self.selected_run()
+        {
             out.push(Segment::new(Priority::Turn, turn));
         }
         out.push(
@@ -5573,6 +5579,41 @@ impl<D: Duplex> Attachment<D> {
     /// one, so this client has no clock on it, and a hard zero printed as a
     /// duration would be a lie rather than a gap.
     #[must_use]
+    /// The agent the view is showing, if it is showing one.
+    fn view_run(&self) -> Option<RunId> {
+        let pane = self.bench.view_pane()?;
+        self.roster.entries().find(|e| e.pane == pane).map(|e| e.run)
+    }
+
+    /// The view's frame title: what it shows, and in what state.
+    ///
+    /// `◐ fix-cart-total · waiting 41s` for an agent, `▫ shell` for a pane
+    /// with none, and `None` — the plain `view` — when the view shows nothing
+    /// of this session. In English words, not the wire's: `awaiting_input` is
+    /// what `--json` says.
+    #[must_use]
+    pub fn view_title(&self) -> Option<String> {
+        let pane = self.bench.view_pane()?;
+        if let Some(e) = self.roster.entries().find(|e| e.pane == pane) {
+            let status = self.roster.row_status(e);
+            let glyph = StateGlyph::for_row_in(status, e.confidence, self.caps.unicode).render();
+            let mut s = format!("{} {} · {}", glyph.trim_end(), e.name(), status.phrase());
+            if let Some(since) = e.since_ms {
+                let now = crate::cli::epoch_ms();
+                let _ = std::fmt::Write::write_fmt(
+                    &mut s,
+                    format_args!(" {}", crate::tree::age(now.saturating_sub(since))),
+                );
+            }
+            if let Some(code) = e.exit_code {
+                let _ = std::fmt::Write::write_fmt(&mut s, format_args!(" · exit {code}"));
+            }
+            return Some(s);
+        }
+        let p = self.panes.iter().find(|p| p.id == pane)?;
+        Some(format!("{} {}", crate::spaces::SHELL, p.title))
+    }
+
     pub fn turn_summary(&self) -> Option<String> {
         let entry = self.selected_run().and_then(|r| self.roster.get(r))?;
         let mut s =
@@ -6539,11 +6580,15 @@ mod tests {
         assert_eq!(a.workbench().focus(), PaneRole::View, "with focus in the pane that asked");
         let turn = a.turn_summary().expect("a selected run has a summary");
         assert!(turn.contains("fix"), "{turn:?}");
+        // On the view's own frame, in words, and not repeated on the status
+        // row beneath it.
+        let title = a.view_title().expect("the view shows the run");
         assert!(
-            a.status_line().contains("fix"),
-            "and it reaches the status row: {}",
-            a.status_line()
+            title.contains("fix") && title.contains(" · waiting"),
+            "the view is titled after the run it shows: {title:?}"
         );
+        assert!(!title.contains("awaiting_input"), "in English: {title:?}");
+        assert!(!a.status_line().contains("fix"), "and once: {}", a.status_line());
         assert_eq!(
             a.workbench().lease(),
             LeaseView::Blocked,

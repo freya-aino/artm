@@ -105,6 +105,9 @@ pub struct Painter {
     /// so it is a value passed in rather than a mode the painter keeps: see
     /// [`Painter::set_panel`].
     panel: Option<Panel>,
+    /// What the view's frame is titled: the agent or shell it shows. `None`
+    /// keeps the plain `view`. See [`Painter::set_view_title`].
+    view_title: Option<String>,
     /// artm's own colours for this terminal: the frames, the panel's outline.
     /// See [`Painter::set_appearance`].
     brand: artm_term::Brand,
@@ -304,6 +307,7 @@ impl Painter {
             compositor: Compositor::new(size, caps),
             size,
             panel: None,
+            view_title: None,
             brand: artm_term::Brand::default(),
         };
         painter.set_appearance(artm_term::Appearance::Unknown);
@@ -332,6 +336,16 @@ impl Painter {
     /// panel that outlived its own state would be a second place to close it.
     pub fn set_panel(&mut self, panel: Option<Panel>) {
         self.panel = panel;
+    }
+
+    /// Title the view's frame after what it shows.
+    ///
+    /// A value the caller passes each frame, as the panel is, because what the
+    /// view shows is the attach loop's to know: a frame titled `view` named
+    /// the pane's role, which the layout already makes obvious, rather than
+    /// its content, which it does not.
+    pub fn set_view_title(&mut self, title: Option<String>) {
+        self.view_title = title;
     }
 
     /// Force a full repaint.
@@ -457,7 +471,10 @@ impl Painter {
         // goes, and artm-term is not told what `focused` means.
         for (role, rect) in bench.frames(self.size)? {
             let weight = if bench.focus() == role { Weight::Heavy } else { Weight::Light };
-            let title = role.frame_title(self.compositor.caps().unicode);
+            let title = match (role, &self.view_title) {
+                (PaneRole::View, Some(t)) => sanitize(t),
+                _ => role.frame_title(self.compositor.caps().unicode).to_owned(),
+            };
             chrome.borders.push(Frame::new(rect, weight).titled(title));
         }
         self.compositor.compose(&grids, &chrome);

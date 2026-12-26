@@ -429,7 +429,7 @@ impl Line {
 /// still read: `41s`, `2m`, `3h`, `2d`. Whole units, rounded down, because a
 /// sidebar that said `1.5m` would be spending a column on precision nobody
 /// acts on.
-fn age(ms: u64) -> String {
+pub(crate) fn age(ms: u64) -> String {
     let s = ms / 1000;
     match s {
         0..=59 => format!("{s}s"),

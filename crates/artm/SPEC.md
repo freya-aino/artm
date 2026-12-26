@@ -262,9 +262,10 @@ agent is in a pane, so both group under the window they are in.
   drawn in one style cannot mark it with a colour a light terminal will not
   show. `crates/artm/src/status.rs`'s `tabs` has the rest of that argument,
   including why no wire type carries a window's *name*.
-- **The status row keeps its `tabs 1 [2] 3`.** Two views of one fact, on
-  purpose: the status row is the only one that survives a narrow or collapsed
-  sidebar and it costs no rows at all. They cannot **disagree**, because both
+- **The status row keeps its `tabs 1 [2] 3`** whenever there is more than one
+  tab, and draws none for one, as the sidebar draws no tab row for one. Two
+  views of one fact, on purpose: the status row is the only one that survives a
+  narrow or collapsed sidebar and it costs no rows at all. They cannot **disagree**, because both
   order the windows through `status::window_order` and both read the same
   adopted snapshot — so do not "fix" one of them by deleting it.
 - **A tab borrows its dot from the agents in it**, by the same claim order a

@@ -67,6 +67,10 @@ A proof sheet, not a terminal.
 | `agent-failed` | a run artm stopped |
 | `agent-empty` | a chat with nothing in it |
 | `agent-setup` | no credential: the vendor list, which is what opens instead of an error |
+| `agent-finished` | a run the model said it finished, with the end card |
+| `attach` | `artm attach`: two projects in the sidebar, an agent in every state, the waiting one open |
+| `attach-keys` | the same, with the key menu open (`<C-Space> ?`) |
+| `attach-dashboard` | the same, with the dashboard open (`<C-Space> D`) |
 
 `--theme light` draws the same frame as a light terminal would. **Draw both.**
 artm's chrome is indexed colours so the user's theme supplies the hues, and half

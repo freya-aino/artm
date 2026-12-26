@@ -30,6 +30,7 @@
 //! ligatures or cell aspect. Rounded box corners render square (see
 //! [`font`]). Treat it as a proof sheet, not as a terminal.
 
+mod attach;
 mod font;
 mod png;
 mod raster;

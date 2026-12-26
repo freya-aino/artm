@@ -90,6 +90,21 @@ kind of thing a test does not think to ask, which is the gap this crate fills.
   than by snapshot tests — is the right one, and a directory of approved PNGs
   would be a second source of truth that rots. The text dump exists for
   assertions; the picture is for a person.
-- **Only `artm-agent`'s screens are scenes.** The multiplexer's own composed
-  frame needs a `Painter` driven with mirrored panes, which is more fixture than
-  this crate currently carries. It is the obvious next scene.
+- **The attach scenes are the real client against a scripted daemon.** An
+  `artm::Attachment` over `artm::loopback`, with the handshake answered out of
+  `artm-proto`'s own `accept` and the daemon's side said by a `Peer`: the
+  session, the panes' contents, the session list and paths, the agent listing
+  and the events that put each run in its state. The keys that open an overlay
+  are typed into the loop as a terminal sends them, after the terminal's
+  `CSI ? 997 ; n` report of how dark it is. The frame is the painter's front
+  buffer; nothing in `src/attach.rs` draws.
+  - The events go before the agent listing, because a `Started` event makes a
+    roster row and the listing then says which project it is in.
+  - A project's branch is read from disk, as the client does, so the scene
+    writes a `.git/HEAD` for each project under the system's temporary
+    directory.
+  - Ages are relative to the moment of drawing, so they read the same every
+    time.
+  - Below the layout's minimum, `artm attach` refuses to attach, so the scene
+    attaches at the minimum and reports the picture's size as a resize. What
+    is drawn is then the client's own "artm needs 62x10" frame.

@@ -25,6 +25,9 @@ artm-core.workspace = true
 artm-grid.workspace = true
 artm-term.workspace = true
 artm-agent.workspace = true
+# The attach scenes drive the real client against a scripted daemon.
+artm.workspace = true
+artm-proto.workspace = true
 artm-provider.workspace = true
 artm-shell.workspace = true
 artm-worktree.workspace = true

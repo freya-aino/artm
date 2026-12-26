@@ -46,11 +46,18 @@ pub(crate) enum Scene {
     AgentKey,
     /// A run carried on from its transcript, as the chat shows it.
     AgentResumed,
+    /// `artm attach`: the sidebar with an agent in every state, across two
+    /// projects, and the agent that is asking open beside it.
+    Attach,
+    /// The same, with the key menu open.
+    AttachKeys,
+    /// The same, with the dashboard open.
+    AttachDashboard,
 }
 
 impl Scene {
     /// Every scene, for `--all` and for the test that draws all of them.
-    pub(crate) const ALL: [Self; 9] = [
+    pub(crate) const ALL: [Self; 12] = [
         Self::Specimen,
         Self::AgentWorking,
         Self::AgentAsking,
@@ -60,6 +67,9 @@ impl Scene {
         Self::AgentSetup,
         Self::AgentKey,
         Self::AgentResumed,
+        Self::Attach,
+        Self::AttachKeys,
+        Self::AttachDashboard,
     ];
 
     /// The name a caller types.
@@ -75,6 +85,9 @@ impl Scene {
             Self::AgentSetup => "agent-setup",
             Self::AgentKey => "agent-key",
             Self::AgentResumed => "agent-resumed",
+            Self::Attach => "attach",
+            Self::AttachKeys => "attach-keys",
+            Self::AttachDashboard => "attach-dashboard",
         }
     }
 
@@ -102,6 +115,11 @@ impl Scene {
             Self::AgentSetup => agent(size, Fixture::Setup, theme),
             Self::AgentKey => agent(size, Fixture::Key, theme),
             Self::AgentResumed => agent(size, Fixture::Resumed, theme),
+            Self::Attach => crate::attach::compose(size, theme, crate::attach::Over::Nothing),
+            Self::AttachKeys => crate::attach::compose(size, theme, crate::attach::Over::Keys),
+            Self::AttachDashboard => {
+                crate::attach::compose(size, theme, crate::attach::Over::Dashboard)
+            }
         }
     }
 }

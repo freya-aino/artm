@@ -464,7 +464,22 @@ impl Visual {
         let s = w.clamp(start);
         let e = w.clamp(end);
         let (sr, er) = (w.row_of(s.line)?, w.row_of(e.line)?);
-        Some((Pos::new(s.col, sr), Pos::new(e.col, er)))
+        let (mut sc, mut ec) = (s.col, e.col);
+        // A character run that continues past an edge of the window covers
+        // that edge's row entirely: from column 0 where it came in from above,
+        // to the last column where it goes on below. Keeping the clamped end's
+        // own column highlighted a run that started mid-row at the top or
+        // stopped mid-row at the bottom. A block's columns are its columns
+        // whatever rows are on hand, so it keeps them.
+        if matches!(self.shape, Shape::Char) {
+            if start.line < w.top_line() {
+                sc = 0;
+            }
+            if end.line > w.bottom_line() {
+                ec = w.cols().saturating_sub(1);
+            }
+        }
+        Some((Pos::new(sc, sr), Pos::new(ec, er)))
     }
 
     /// The character-wise or line-wise run, as `select`'s own model.
@@ -800,6 +815,28 @@ mod tests {
     }
 
     // ---- the selections ----
+
+    /// A character run that continues past the window covers the edge row
+    /// entirely: it came in at column 0 or goes on past the last column. The
+    /// clamped end used to keep its own column, so the run started or stopped
+    /// mid-row. A block keeps its columns.
+    #[test]
+    fn a_run_clamped_at_the_windows_edge_covers_the_edge_row() {
+        let g = grid_of(&["abcdef", "ghijkl"], SIZE);
+        let w = win(&g, 10, 2);
+
+        let mut from_above = Visual::begin(Shape::Char, Cursor::new(5, 3));
+        from_above.extend(Cursor::new(11, 2));
+        assert_eq!(from_above.text(w), "abcdef\nghi", "from column 0 of the top row");
+
+        let mut to_below = Visual::begin(Shape::Char, Cursor::new(10, 4));
+        to_below.extend(Cursor::new(20, 1));
+        assert_eq!(to_below.text(w), "ef\nghijkl", "to the end of the bottom row");
+
+        let mut block = Visual::begin(Shape::Block, Cursor::new(5, 1));
+        block.extend(Cursor::new(20, 2));
+        assert_eq!(block.text(w), "bc\nhi", "a block keeps its columns");
+    }
 
     #[test]
     fn a_character_selection_extended_by_a_motion_yanks_the_run_between() {

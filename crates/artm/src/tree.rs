@@ -338,7 +338,9 @@ impl Line {
         };
         let mut rest: String = name.clone();
         if keep > 0 {
-            for _ in name.chars().count()..field {
+            // Columns, not characters: a CJK name is two columns a character,
+            // and padding it by its char count pushed the tail off the row.
+            for _ in crate::paint::width_of(&name)..field {
                 rest.push(' ');
             }
             for t in self.tail.iter().take(keep) {
@@ -977,6 +979,19 @@ pub(crate) mod tests {
 
     fn session(n: u32) -> SessionId {
         SessionId::from_parts(n, 1)
+    }
+
+    /// The name is padded to its field in **columns**: a CJK name counted by
+    /// characters came up short of the field and the right-aligned tail was
+    /// pushed off the end of the row.
+    #[test]
+    fn a_wide_name_is_padded_by_columns_and_the_tail_stays_on_the_row() {
+        let line = Line::new("", "* ", "日本語").then("▫2");
+        for width in [12u16, 16, 24] {
+            let text: String = line.spans(width).iter().map(|s| s.text.as_str()).collect();
+            assert_eq!(crate::paint::width_of(&text), usize::from(width), "{text:?}");
+            assert!(text.ends_with("▫2"), "the tail is right-aligned: {text:?}");
+        }
     }
 
     fn pane(n: u32) -> PaneId {

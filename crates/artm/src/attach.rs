@@ -3828,18 +3828,10 @@ impl<D: Duplex> Attachment<D> {
     /// Move the sidebar's cursor, and point the view at what it lands on.
     fn move_cursor(&mut self, delta: i32) {
         self.cursor_chosen = true;
-        let view = crate::tree::View {
-            spaces: &self.spaces,
-            roster: &self.roster,
-            panes: &self.panes,
-            attached: self.session,
-            active_window: self.active_window,
-            appearance: self.appearance,
-            keys: self.router.keymap(),
-            unicode: self.caps.unicode,
-        };
+        // Taken out first so the view can borrow the rest of `self`: the one
+        // constructor, [`Self::tree_view`], rather than a copy of it here.
         let mut tree = std::mem::take(&mut self.tree);
-        tree.move_by(&view, delta);
+        tree.move_by(&self.tree_view(), delta);
         self.tree = tree;
         self.follow_selection();
     }
@@ -4780,18 +4772,13 @@ impl<D: Duplex> Attachment<D> {
         self.painter.set_panel(panel);
         let status = self.status_line();
         let cursor = self.cursor();
-        let view = crate::tree::View {
-            spaces: &self.spaces,
-            roster: &self.roster,
-            panes: &self.panes,
-            attached: self.session,
-            active_window: self.active_window,
-            appearance: self.appearance,
-            keys: self.router.keymap(),
-            unicode: self.caps.unicode,
-        };
-        let content =
-            crate::paint::compose_panes(&self.bench, &self.mirror, &self.tree, &view, self.screen);
+        let content = crate::paint::compose_panes(
+            &self.bench,
+            &self.mirror,
+            &self.tree,
+            &self.tree_view(),
+            self.screen,
+        );
         let highlight = self.highlight();
         self.painter.paint(backend, &self.bench, &content, &status, cursor, &highlight)?;
         Ok(())

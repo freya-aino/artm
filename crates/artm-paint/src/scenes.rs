@@ -243,9 +243,7 @@ fn agent(size: Size, fixture: Fixture, theme: Theme) -> Result<Screen, String> {
             }
         }
         Fixture::Working => {
-            for entry in working_transcript() {
-                ui.push(entry);
-            }
+            replay(&mut ui);
             ui.apply(artm_agent::driver::Update::State(TaskState::Working));
             ui.apply(artm_agent::driver::Update::Tokens(artm_agent::driver::Tokens {
                 input: 48210,
@@ -258,9 +256,7 @@ fn agent(size: Size, fixture: Fixture, theme: Theme) -> Result<Screen, String> {
             ui.set_elapsed(Some(std::time::Duration::from_secs(134)));
         }
         Fixture::Asking => {
-            for entry in working_transcript() {
-                ui.push(entry);
-            }
+            replay(&mut ui);
             // The question was put 41 seconds before the picture: the card
             // counts from when it arrived, by the interface's own clock.
             let asked = std::time::Instant::now();
@@ -292,9 +288,7 @@ fn agent(size: Size, fixture: Fixture, theme: Theme) -> Result<Screen, String> {
         // Drawn after the match, below.
         Fixture::Finished => {}
         Fixture::Failed => {
-            for entry in working_transcript() {
-                ui.push(entry);
-            }
+            replay(&mut ui);
             // The end is four minutes before the picture, by the interface's
             // own clock, as the question is in the asking scene.
             let ended = std::time::Instant::now();
@@ -315,9 +309,7 @@ fn agent(size: Size, fixture: Fixture, theme: Theme) -> Result<Screen, String> {
         }
     }
     if let Fixture::Finished = fixture {
-        for entry in working_transcript() {
-            ui.push(entry);
-        }
+        replay(&mut ui);
         let ended = std::time::Instant::now();
         ui.set_clock(artm_agent::screen::Clock::new(move || ended));
         ui.apply(artm_agent::driver::Update::State(TaskState::Finished));
@@ -334,13 +326,22 @@ fn agent(size: Size, fixture: Fixture, theme: Theme) -> Result<Screen, String> {
     Ok(ui.screen().clone())
 }
 
+/// Put [`working_transcript`] on the screen the way a run does: each command
+/// announced as running and then as done around its entry, so the pane's
+/// "last command" and count are what a real run would show beside it.
+fn replay(ui: &mut Ui) {
+    for entry in working_transcript() {
+        if let Entry::Ran { command, .. } = &entry {
+            ui.apply(artm_agent::driver::Update::Running(Some(command.clone())));
+            ui.apply(artm_agent::driver::Update::Running(None));
+        }
+        ui.push(entry);
+    }
+}
+
 /// A transcript with every shape of entry in it, in a plausible order.
 fn working_transcript() -> Vec<Entry> {
     vec![
-        Entry::Note {
-            text: "worktree ~/.local/share/artm/wt/artm-fix-build on artm/fix-build".to_owned(),
-        },
-        Entry::Note { text: "sandbox: bubblewrap".to_owned() },
         Entry::You { text: "the artm-term suite is failing on main, find out why".to_owned() },
         Entry::Said {
             text: "Looking at the failure first rather than the code: a count that disagrees with \
@@ -349,7 +350,8 @@ fn working_transcript() -> Vec<Entry> {
         },
         Entry::Ran {
             command: "./scripts/test.sh artm-term".to_owned(),
-            outcome: "running artm-term capped at 2048 MiB\n\
+            outcome: "[exit 101 after 12s]\n\
+                      running artm-term capped at 2048 MiB\n\
                       test result: FAILED. 89 passed; 1 failed\n\
                       \n\
                       failures:\n    \
@@ -365,7 +367,10 @@ fn working_transcript() -> Vec<Entry> {
         Entry::Ran {
             command: "rg -n 'trailing run of matching cells' crates/artm-term/src/compositor.rs"
                 .to_owned(),
-            outcome: "  741:            // subtract the trailing run of matching cells".to_owned(),
+            outcome:
+                "[exit 0 after 0s]\n  741:            // subtract the trailing run of matching \
+                      cells"
+                    .to_owned(),
             failed: false,
         },
     ]

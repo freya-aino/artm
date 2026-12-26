@@ -50,6 +50,10 @@ pub const WIDTH: u16 = 32;
 /// vanishes without comment on a narrow one.
 pub const MIN_COLS: u16 = 96;
 
+/// From this width the pane is drawn even while it is empty: there it costs
+/// the transcript little, and its headings say where the facts will appear.
+pub const ROOMY_COLS: u16 = 140;
+
 /// What the pane knows, and nothing else does.
 #[derive(Debug, Clone, Default)]
 pub struct Pane {
@@ -74,6 +78,15 @@ impl Pane {
     #[must_use]
     pub const fn new() -> Self {
         Self { changes: None, running: None, last: None, ran: 0 }
+    }
+
+    /// Whether there is nothing to show yet: no changed file, nothing running
+    /// and nothing run.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.changes.as_ref().is_none_or(Vec::is_empty)
+            && self.running.is_none()
+            && self.last.is_none()
     }
 
     pub fn set_changes(&mut self, changes: Vec<FileChange>) {

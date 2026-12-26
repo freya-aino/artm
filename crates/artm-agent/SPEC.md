@@ -227,8 +227,11 @@ the test that walks every glyph's ASCII stand-in grew to cover what they added.
   artm's own note is dim: it is an aside, and it used to be the loudest thing on
   a row it is not the subject of.
 - [x] **Open with a bordered session block.** `Ui::session_block` draws a
-  `╭─` panel with the task, the model, the sandbox and the branch, in the
-  accent. It is **one-time by being part of the transcript** rather than a
+  `╭─` panel with the task, the model, the sandbox, the branch and the
+  worktree's path (or `in <dir>  (no worktree)`), in the accent. The opening
+  notes no longer repeat the worktree and the sandbox on rows of their own;
+  warnings, such as a sandbox turned off or a worktree that could not be made,
+  are still notes. It is **one-time by being part of the transcript** rather than a
   region of the chrome: `Chat::lines` places it immediately above the first
   entry, so the first screenful of conversation pushes it off the top and
   `PageUp` reads back to it, exactly as for the first thing anybody said. After
@@ -740,7 +743,14 @@ and the set of kinds is closed because `artm-run`'s turn decision is:
   which model is answering cannot audit the bill.
 - **A wide terminal gets a pane beside the transcript**, with the two standing
   facts a transcript carries badly: *what has this agent touched* and *what is
-  it running this second*. The rules on it are in the next section.
+  it running this second*. The rules on it are in the next section. Below 140
+  columns it waits until it has something in it -- a changed file, a command
+  running or run -- rather than spending a third of the width on "not sampled
+  yet"; on the setup page it is not drawn at all.
+- **What you typed sits on a band**, the shared brand's band colour across the
+  transcript's width, in the terminal's own foreground with the `»` marker.
+  Blue text read as a link. Where the terminal gives no background artm is
+  sure of, the band is not drawn and the text keeps its blue.
 - **Streaming is visible**: prose appears as it arrives, because an agent that
   shows nothing for forty seconds is indistinguishable from one that has hung.
   A command's *output* is not streamed — it is elided when it finishes, and the

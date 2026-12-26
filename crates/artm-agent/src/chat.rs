@@ -392,7 +392,14 @@ fn render(entry: &Entry, width: u16, palette: Palette, glyphs: Glyphs) -> Vec<St
     let colour = palette.entry_colour(entry);
     let text_colour = palette.entry_text(entry);
     match entry {
-        Entry::You { text } => marked(marker, text, width, colour, text_colour, Attrs::BOLD),
+        // On a tinted block, as the peers that read as designed set the
+        // person's own words: a band across the transcript's width marks a
+        // turn's start at a glance. The painter draws it where the brand has
+        // a background it is sure of; elsewhere the marker and colour do.
+        Entry::You { text } => marked(marker, text, width, colour, text_colour, Attrs::BOLD)
+            .into_iter()
+            .map(|line| line.banded(true))
+            .collect(),
         Entry::Said { text } => marked(marker, text, width, colour, text_colour, Attrs::empty()),
         Entry::Note { text } => marked(marker, text, width, colour, text_colour, Attrs::DIM),
         // A question is the state the whole product exists to surface, so it is

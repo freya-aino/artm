@@ -306,6 +306,11 @@ pub struct Palette {
     pub failure: Color,
     /// An elision marker: a fact about what is missing.
     pub elision: Color,
+    /// The tint under what the person typed: the shared brand's band, which
+    /// is the attach sidebar's selection too. `None` where no background is
+    /// sure to read -- see [`artm_term::Brand::band`] -- and then what was
+    /// typed keeps [`Self::you`] as its colour instead.
+    pub band: Option<Color>,
 }
 
 impl Default for Palette {
@@ -335,7 +340,7 @@ impl Palette {
         // foreground where it cannot. Distinct from every state colour below
         // either way, which is what makes artm's chrome recognisably not a
         // status.
-        let artm_term::Brand { accent, chrome, chrome_attrs, .. } =
+        let artm_term::Brand { accent, chrome, chrome_attrs, band } =
             artm_term::Brand::new(appearance, truecolor);
         Self {
             accent,
@@ -355,6 +360,7 @@ impl Palette {
             // The same yellow as attention, because an elision is the same kind
             // of fact: something you need to know that is easy to read past.
             elision: Color::indexed(3),
+            band,
         }
     }
 
@@ -402,6 +408,9 @@ impl Palette {
     pub const fn entry_text(self, entry: &Entry) -> Color {
         match entry {
             Entry::Said { .. } | Entry::Note { .. } => Color::DEFAULT,
+            // On the band, what was typed is the terminal's own foreground:
+            // the tint says who spoke, and blue on it read as a link.
+            Entry::You { .. } if self.band.is_some() => Color::DEFAULT,
             _ => self.entry_colour(entry),
         }
     }

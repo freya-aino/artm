@@ -305,7 +305,8 @@ fn run(cli: Cli) -> Result<()> {
         )?;
         (worktree, prior.branch.clone())
     } else if cli.no_worktree && cli.branch.is_none() {
-        notes.push(format!("working in {} — no worktree of its own", here.display()));
+        // Said by the session block's `in ... (no worktree)` row, not again
+        // as a note under it.
         // No branch name is reported rather than guessed: this agent did not
         // choose one, and `${branch}` in a hook's argv must not quietly become
         // whatever HEAD happened to be.
@@ -329,7 +330,6 @@ fn run(cli: Cli) -> Result<()> {
                 (here.clone(), String::new())
             }
             Ok(path) => {
-                notes.push(format!("worktree {} on {branch}", path.display()));
                 // On the host, not in a sandbox: the point of a `worktree.post_create`
                 // hook is to touch the worktree that was just made — `direnv allow`,
                 // `npm ci`, a symlink into a shared cache — and a sandbox whose whole
@@ -379,7 +379,6 @@ fn run(cli: Cli) -> Result<()> {
              machine."
         ))
     })?;
-    notes.push(format!("sandbox: {}", sandbox.name()));
     // A required sandbox that could not be built failed the run above, so
     // `name == "none"` means only that the user turned it off: see
     // `facts::Sandbox`.

@@ -2253,6 +2253,23 @@ impl Ui {
             }
             self.compositor.draw_line(0, row, line);
         }
+        // The band under what the person typed, across the transcript's
+        // columns and not the pane's: after the lines, because drawing a line
+        // writes whole cells and would undo it, and before the diff, which is
+        // `Compositor::restyle`'s contract.
+        if let Some(bg) = self.palette.band {
+            let cols = self.layout().cols;
+            let band = artm_term::Restyle { bg: Some(bg), ..artm_term::Restyle::default() };
+            for (i, line) in rows.iter().enumerate() {
+                let Ok(row) = u16::try_from(i) else { break };
+                if row >= self.size.rows {
+                    break;
+                }
+                if line.is_banded() {
+                    self.compositor.restyle(artm_core::Rect::new(0, row, cols, 1), band);
+                }
+            }
+        }
 
         // The cursor's column inside the *window* the composer drew, not its
         // index in the text: a long line scrolls under the cursor.
@@ -2707,14 +2724,18 @@ impl Ui {
             },
         ));
         if !self.facts.workspace.branch.is_empty() {
-            facts.push((
-                "branch",
-                format!(
-                    "{}{}",
-                    self.facts.workspace.branch,
-                    if self.facts.workspace.is_worktree { "  (worktree)" } else { "" }
-                ),
-            ));
+            facts.push(("branch", self.facts.workspace.branch.clone()));
+        }
+        // Where the work is, which the opening notes used to say again on
+        // rows of their own under the block that already said the rest.
+        let path = &self.facts.workspace.path;
+        if !path.as_os_str().is_empty() {
+            let shown = short_path(path, inner.saturating_sub(12), self.glyphs);
+            if self.facts.workspace.is_worktree {
+                facts.push(("worktree", shown));
+            } else {
+                facts.push(("in", format!("{shown}  (no worktree)")));
+            }
         }
 
         // The widest label plus a gap, so the values line up in a column. Over
@@ -3551,8 +3572,13 @@ impl Ui {
     /// touched and is running, and before a vendor there is no agent to have
     /// done either. "not sampled yet" and "nothing has run yet" beside a
     /// vendor list took the columns the list's notes were cut to fit.
-    const fn pane_width(&self) -> u16 {
-        if self.size.cols >= pane::MIN_COLS && !self.setup { pane::WIDTH } else { 0 }
+    ///
+    /// Below [`pane::ROOMY_COLS`] it also waits until it has something to
+    /// say: an empty rail there cost the transcript a third of its width to
+    /// say "not sampled yet" and "nothing has run yet".
+    fn pane_width(&self) -> u16 {
+        let wanted = self.size.cols >= pane::ROOMY_COLS || !self.pane.is_empty();
+        if self.size.cols >= pane::MIN_COLS && !self.setup && wanted { pane::WIDTH } else { 0 }
     }
 
     /// The composer's lead-in, which is also where the cursor starts.
@@ -4115,7 +4141,7 @@ fn fit_question(
 /// stops being true, this clips rather than overflowing the terminal.
 fn beside(line: StyledLine, at: u16, right: &StyledLine) -> StyledLine {
     let at = usize::from(at);
-    let mut out = StyledLine::default();
+    let mut out = StyledLine::default().banded(line.is_banded());
     for span in line.spans() {
         out.push(span.clone());
     }
@@ -4683,8 +4709,10 @@ mod tests {
         // What the loop sends when it has put the conversation aside.
         ui.apply(Update::Cleared);
         assert!(ui.chat().is_empty(), "everything drawn of it went");
+        // The path itself stays, on the run card's worktree row; the answer
+        // that named it goes.
         assert!(
-            !above_composer(&ui).contains("/tmp/wt"),
+            !above_composer(&ui).contains(&answered),
             "the answer went with it: {:#?}",
             texts(&ui)
         );
@@ -6615,24 +6643,60 @@ mod tests {
     /// A terminal too narrow for both gives its columns to the transcript.
     #[test]
     fn a_narrow_terminal_has_no_pane() {
+        let changed = || {
+            Update::Changes(vec![artm_worktree::worktree::FileChange {
+                path: "src/lib.rs".to_owned(),
+                kind: artm_worktree::worktree::FileKind::Modified,
+                lines: Some((1, 0)),
+            }])
+        };
         let narrow = Size::new(crate::pane::MIN_COLS - 1, 24);
         let mut ui = Ui::with_facts(narrow, caps(), ready_facts());
-        ui.apply(Update::Changes(Vec::new()));
+        ui.apply(changed());
         let drawn = texts(&ui).join("\n");
-        assert!(
-            !drawn.contains("nothing uncommitted"),
-            "no pane at {} columns: {drawn}",
-            narrow.cols
-        );
+        assert!(!drawn.contains("changes"), "no pane at {} columns: {drawn}", narrow.cols);
 
         let wide = Size::new(crate::pane::MIN_COLS, 24);
         let mut ui = Ui::with_facts(wide, caps(), ready_facts());
-        ui.apply(Update::Changes(Vec::new()));
-        assert!(
-            texts(&ui).join("\n").contains("nothing uncommitted"),
-            "and a pane at {}",
-            wide.cols
-        );
+        ui.apply(changed());
+        assert!(texts(&ui).join("\n").contains("changes"), "and a pane at {}", wide.cols);
+    }
+
+    /// Below the roomy width an empty pane waits until it has something to
+    /// show; from it, the pane is there from the start.
+    #[test]
+    fn an_empty_pane_waits_for_something_to_show_unless_there_is_room() {
+        let mid = Size::new(crate::pane::MIN_COLS + 10, 24);
+        let mut ui = Ui::with_facts(mid, caps(), ready_facts());
+        assert!(!texts(&ui).join("\n").contains("nothing has run yet"), "{:?}", texts(&ui));
+        ui.apply(Update::Running(Some("cargo test".to_owned())));
+        assert!(texts(&ui).join("\n").contains("cargo test"), "it appears with something in it");
+
+        let roomy = Size::new(crate::pane::ROOMY_COLS, 24);
+        let ui = Ui::with_facts(roomy, caps(), ready_facts());
+        assert!(texts(&ui).join("\n").contains("nothing has run yet"), "{:?}", texts(&ui));
+    }
+
+    /// What the person typed is banded, and stays banded beside the pane.
+    #[test]
+    fn what_you_typed_is_banded() {
+        let mut ui = ui();
+        ui.push(Entry::You { text: "fix the build".to_owned() });
+        ui.push(Entry::Said { text: "on it".to_owned() });
+        let rows = ui.rows();
+        let you = rows.iter().find(|r| r.text().contains("fix the build")).expect("typed");
+        assert!(you.is_banded(), "{:?}", you.text());
+        let said = rows.iter().find(|r| r.text().contains("on it")).expect("said");
+        assert!(!said.is_banded());
+    }
+
+    /// The run card says where the work is, and the opening notes do not say
+    /// it again.
+    #[test]
+    fn the_run_card_names_the_worktree() {
+        let ui = ui();
+        let card = texts(&ui).join("\n");
+        assert!(card.contains("worktree  /tmp/wt"), "{card}");
     }
 
     /// The pane names the command while it runs, which is the one fact the

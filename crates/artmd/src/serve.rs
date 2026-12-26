@@ -63,8 +63,15 @@ use crate::runs::Deferred;
 /// exactly as it did when this was the message channel.
 const WAKE_SLOTS: usize = 1;
 
-/// How often state is written to disk while anything is running.
+/// How often the state file is considered for a write.
+///
+/// Considered, not written: [`Saver`] writes only when the state differs from
+/// what it last wrote.
 const SAVE_INTERVAL: Duration = Duration::from_secs(10);
+
+/// How many concluded runs the daemon remembers. See
+/// [`Daemon::prune_concluded_runs`].
+const KEEP_CONCLUDED_RUNS: usize = 200;
 
 /// The floor under `ui.frame_interval`.
 ///
@@ -178,6 +185,7 @@ pub async fn serve(
     let mut saver = tokio::time::interval(SAVE_INTERVAL);
     saver.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut current_interval = frame;
+    let mut state_writer = Saver::default();
 
     let started = daemon.started(now_ms());
     dispatch(&mut daemon, &mut handles, started);
@@ -312,7 +320,11 @@ pub async fn serve(
             }
 
             _ = saver.tick() => {
-                save(&daemon, &cfg);
+                let pruned = daemon.prune_concluded_runs(KEEP_CONCLUDED_RUNS);
+                if pruned > 0 {
+                    tracing::info!(pruned, "concluded runs forgotten; their directories are kept");
+                }
+                state_writer.save(&daemon, &cfg).await;
             }
 
             _ = sigterm.recv() => {
@@ -360,7 +372,7 @@ pub async fn serve(
         }
     }
 
-    save(&daemon, &cfg);
+    state_writer.save_now(&daemon, &cfg).await;
     daemon.stop_children();
     // The connection tasks hold the only other references to the sockets, and
     // they end when their channels close, which is now.
@@ -396,9 +408,66 @@ fn frame_interval(daemon: &Daemon) -> Duration {
     Duration::from_millis(daemon.cfg.config.ui.frame_interval.as_millis()).max(MIN_FRAME_INTERVAL)
 }
 
-fn save(daemon: &Daemon, cfg: &ServeConfig) {
-    if let Err(e) = persist::save(&cfg.state_dir, &daemon.state_snapshot(now_ms())) {
-        tracing::warn!(error = %e, "daemon state was not written");
+/// The state file's writer.
+///
+/// Two things it does that a plain `persist::save` on the tick did not:
+///
+/// - **Nothing changed, nothing written.** The snapshot is compared with the
+///   last one known to be on disk (with `saved_ms` zeroed, since that changes
+///   on every call), and an idle daemon stops rewriting and `fsync`ing an
+///   identical file every ten seconds. Comparing the snapshot rather than
+///   keeping a dirty flag is deliberate: a flag is one forgotten `mark_dirty`
+///   away from a change that is never saved, and the comparison cannot miss.
+/// - **Off the loop thread.** The write — now with two `fsync`s — runs on a
+///   blocking thread. At most one is in flight, so two writes can never race
+///   their renames and leave the older state on disk; a save asked for while
+///   one is running is skipped, and the next tick catches up because the state
+///   still differs from what was written.
+#[derive(Default)]
+struct Saver {
+    /// What is known to be on disk, `saved_ms` zeroed.
+    written: Option<persist::State>,
+    /// The write in flight and the snapshot it is writing.
+    inflight: Option<(persist::State, tokio::task::JoinHandle<Result<()>>)>,
+}
+
+impl Saver {
+    /// Collect a finished write, recording what it put on disk.
+    async fn settle(&mut self) {
+        let Some((snap, handle)) = self.inflight.take() else { return };
+        match handle.await {
+            Ok(Ok(())) => self.written = Some(snap),
+            Ok(Err(e)) => tracing::warn!(error = %e, "daemon state was not written"),
+            Err(e) => tracing::warn!(error = %e, "the daemon state writer failed"),
+        }
+    }
+
+    /// The snapshot to write, or `None` if it is what is already on disk.
+    fn changed(&self, daemon: &Daemon) -> Option<persist::State> {
+        let snap = daemon.state_snapshot(0);
+        (self.written.as_ref() != Some(&snap)).then_some(snap)
+    }
+
+    /// Start a write if the state changed and no write is in flight.
+    async fn save(&mut self, daemon: &Daemon, cfg: &ServeConfig) {
+        if self.inflight.as_ref().is_some_and(|(_, h)| !h.is_finished()) {
+            return;
+        }
+        self.settle().await;
+        let Some(snap) = self.changed(daemon) else { return };
+        let mut stamped = snap.clone();
+        stamped.saved_ms = now_ms();
+        let (dir, session) = (cfg.state_dir.clone(), cfg.session_name.clone());
+        let handle = tokio::task::spawn_blocking(move || persist::save(&dir, &session, &stamped));
+        self.inflight = Some((snap, handle));
+    }
+
+    /// The last save, on the way out: waited for, because nothing comes after
+    /// it to catch up.
+    async fn save_now(&mut self, daemon: &Daemon, cfg: &ServeConfig) {
+        self.settle().await;
+        self.save(daemon, cfg).await;
+        self.settle().await;
     }
 }
 

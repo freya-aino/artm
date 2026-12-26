@@ -10,7 +10,9 @@
 //!    start and silently use defaults.
 //! 2. Take the single-instance lock. Holding it is what makes removing a stale
 //!    socket safe — see [`artmd::SingleInstance`].
-//! 3. Read `state.json`, degrading to "no prior state" with a warning.
+//! 3. Read this session's state file (`state-<session>.json`), degrading to
+//!    "no prior state" with a warning, and raise the run counter past every
+//!    run directory on disk.
 //! 4. Bind, listen, serve.
 //!
 //! **Logging never goes to stderr by default.** A daemon started from a client
@@ -156,13 +158,20 @@ fn run(args: &Args) -> Result<()> {
         .with_sampler(Box::new(artmd::RealSampler::new(sample_tx)))
         .with_cgroups(cgroups);
 
-    let (state, warnings) = persist::load(&state_dir);
-    for w in warnings {
+    let loaded_state = persist::load(&state_dir, &args.session, now);
+    for w in &loaded_state.warnings {
         tracing::warn!(warning = %w, "daemon state");
     }
-    let (_, lost) = daemon.restore(&state, now);
+    let (_, lost) = daemon.restore(&loaded_state.state, now);
     for w in lost {
         tracing::warn!(warning = %w, "daemon state");
+    }
+    // Always, and decisive when the file was lost: a run directory is named
+    // after its run's id, so a counter that restarted below one on disk would
+    // send the next run into an old run's transcript.
+    let floor = daemon.floor_run_counter_from_disk();
+    if loaded_state.failed {
+        tracing::warn!(floor, "run ids rebuilt from the run directories on disk");
     }
     // After `restore`, never before: the sweep removes leaves that belong to no
     // run this daemon knows about, and until the state file has been read it

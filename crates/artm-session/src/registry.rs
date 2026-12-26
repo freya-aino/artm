@@ -14,12 +14,51 @@ use crate::session::{Session, Window};
 /// Everything the daemon knows about sessions.
 #[derive(Debug, Default)]
 pub struct Registry {
-    sessions: SlotMap<SessionId, Session>,
+    /// Keyed by an id minted from a never-reused counter, not by a slot map: a
+    /// slot map hands a freed slot back, so the first session after a restart
+    /// -- or after the only session closed -- would be `sess:0` again, and a
+    /// persisted run record naming `sess:0` would come to denote it.
+    sessions: BTreeMap<SessionId, Session>,
     /// Allocates window ids, which are not slot-mapped because windows live in a
     /// `Vec` ordered by tab position.
     next_window: SlotMap<WindowId, ()>,
     /// The next pane slot to hand out. See [`Registry::new_pane_id`].
     next_pane_slot: u32,
+    /// The next session slot to hand out. See [`Registry::create`].
+    next_session_slot: u32,
+}
+
+/// The first slot no id can be packed from.
+///
+/// `Key::from_parts` stores `slot + 1`, so `u32::MAX` is not a slot: it would
+/// carry into the generation field, and `from_parts` panics on it. A counter
+/// that has reached this value is exhausted, and a state file claiming it is
+/// refused rather than adopted.
+pub const SLOT_LIMIT: u32 = u32::MAX;
+
+/// Take the next slot from a never-reused counter, or say it is exhausted.
+///
+/// Fallible rather than saturating: a saturated counter would hand one id to
+/// every pane or session after it, which is precisely the reuse these counters
+/// exist to prevent.
+fn mint_slot(next: &mut u32, what: &str) -> Result<u32> {
+    let slot = *next;
+    if slot >= SLOT_LIMIT {
+        return Err(Error::Capacity(format!("the {what} id space is exhausted")));
+    }
+    *next = slot + 1;
+    Ok(slot)
+}
+
+/// Adopt a persisted counter: never backwards, and never at [`SLOT_LIMIT`].
+fn restore_slot(next: &mut u32, slot: u32, what: &str) -> Result<()> {
+    if slot >= SLOT_LIMIT {
+        return Err(Error::Config(format!(
+            "a persisted next {what} slot of {slot} cannot be honoured: no id can be packed from it"
+        )));
+    }
+    *next = (*next).max(slot);
+    Ok(())
 }
 
 /// Everything that describes a session at the moment it is created.
@@ -92,26 +131,35 @@ impl Registry {
             None => default_name(&|candidate| self.find_by_name(candidate).is_some()),
         };
 
+        // Both ids before anything is built, so an exhausted counter refuses
+        // the create without leaving half a session behind.
+        let session_slot = mint_slot(&mut self.next_session_slot, "session")?;
+        let pane_id = self.new_pane_id()?;
+        let id = <SessionId as artm_core::Key>::from_parts(session_slot, 1);
         let window = self.next_window.insert(());
         let mut panes = PaneSet::new();
-        let first = panes.insert(build_pane(self.new_pane_id(), window));
+        let first = panes.insert(build_pane(pane_id, window));
         let _ = size;
 
-        Ok(self.sessions.insert_with(|id| Session {
+        self.sessions.insert(
             id,
-            name: name.clone(),
-            workspace,
-            worktree,
-            cwd: cwd.clone(),
-            windows: vec![Window::new(window, "main".to_owned(), first)],
-            panes,
-            active_window: 0,
-            env: BTreeMap::new(),
-            attached: Vec::new(),
-            zoomed: None,
-            created_ms: now_ms,
-            last_activity_ms: now_ms,
-        }))
+            Session {
+                id,
+                name: name.clone(),
+                workspace,
+                worktree,
+                cwd: cwd.clone(),
+                windows: vec![Window::new(window, "main".to_owned(), first)],
+                panes,
+                active_window: 0,
+                env: BTreeMap::new(),
+                attached: Vec::new(),
+                zoomed: None,
+                created_ms: now_ms,
+                last_activity_ms: now_ms,
+            },
+        );
+        Ok(id)
     }
 
     /// Allocate a window id for a session that is adding a tab.
@@ -144,17 +192,16 @@ impl Registry {
     /// the wire changed to fix that — a `PaneId` is the same packed `u64` it
     /// always was — only where the number comes from.
     ///
-    /// # Panics
-    /// After `u32::MAX` panes in one daemon run. That is the same arithmetic
-    /// bound [`SlotMap::insert`](artm_core::SlotMap::insert) panics on and is
-    /// unreachable for the same reason; it panics rather than saturating
-    /// because a saturated counter would hand out one id for every pane after
-    /// it, which is precisely the bug this allocator exists to prevent.
-    pub fn new_pane_id(&mut self) -> PaneId {
-        let slot = self.next_pane_slot;
-        self.next_pane_slot =
-            slot.checked_add(1).expect("pane slot space exhausted after u32::MAX panes");
-        <PaneId as artm_core::Key>::from_parts(slot, 1)
+    /// # Errors
+    /// [`Error::Capacity`] once the slot space is exhausted. Unreachable by
+    /// counting, but reachable through a state file that names a counter near
+    /// the top -- which is why it is an error the caller reports rather than a
+    /// panic that takes the daemon and every session in it down. It never
+    /// saturates: a saturated counter would hand out one id for every pane
+    /// after it, which is precisely the bug this allocator exists to prevent.
+    pub fn new_pane_id(&mut self) -> Result<PaneId> {
+        let slot = mint_slot(&mut self.next_pane_slot, "pane")?;
+        Ok(<PaneId as artm_core::Key>::from_parts(slot, 1))
     }
 
     /// The next pane slot this registry would hand out, for persistence.
@@ -173,46 +220,70 @@ impl Registry {
     /// file descriptor — but a persisted *run* record names the pane it ran in,
     /// so a restart that restarted the pane numbering would have that record
     /// pointing at a pane created afterwards.
-    pub fn restore_pane_slot(&mut self, slot: u32) {
-        self.next_pane_slot = self.next_pane_slot.max(slot);
+    ///
+    /// # Errors
+    /// A slot at [`SLOT_LIMIT`] is refused and the counter left where it was:
+    /// no id can be packed from it, and adopting it used to turn the next
+    /// split into a panic.
+    pub fn restore_pane_slot(&mut self, slot: u32) -> Result<()> {
+        restore_slot(&mut self.next_pane_slot, slot, "pane")
+    }
+
+    /// The next session slot this registry would hand out, for persistence.
+    #[must_use]
+    pub const fn next_session_slot(&self) -> u32 {
+        self.next_session_slot
+    }
+
+    /// Resume session numbering where a previous daemon left off.
+    ///
+    /// For the pane counter's reason: sessions do not survive a restart, but
+    /// a persisted run record names the session it ran in, and a daemon that
+    /// numbered sessions from 0 again would have that record claim a session
+    /// created afterwards.
+    ///
+    /// # Errors
+    /// As [`Self::restore_pane_slot`].
+    pub fn restore_session_slot(&mut self, slot: u32) -> Result<()> {
+        restore_slot(&mut self.next_session_slot, slot, "session")
     }
 
     #[must_use]
     pub fn get(&self, id: SessionId) -> Option<&Session> {
-        self.sessions.get(id)
+        self.sessions.get(&id)
     }
 
     pub fn get_mut(&mut self, id: SessionId) -> Option<&mut Session> {
-        self.sessions.get_mut(id)
+        self.sessions.get_mut(&id)
     }
 
     /// Resolve a name, or a `sess:N` form, or a bare slot number.
     #[must_use]
     pub fn find_by_name(&self, name: &str) -> Option<SessionId> {
-        if let Some(id) = self.sessions.iter().find(|(_, s)| s.name == name).map(|(id, _)| id) {
+        if let Some(id) = self.sessions.iter().find(|(_, s)| s.name == name).map(|(id, _)| *id) {
             return Some(id);
         }
         let bare = name.strip_prefix("sess:").unwrap_or(name);
         let slot: u32 = bare.parse().ok()?;
-        self.sessions.keys().find(|k| artm_core::Key::slot(*k) == slot)
+        self.sessions.keys().copied().find(|k| artm_core::Key::slot(*k) == slot)
     }
 
     /// The session a new client should attach to: the most recently active one.
     #[must_use]
     pub fn most_recent(&self) -> Option<SessionId> {
-        self.sessions.iter().max_by_key(|(_, s)| s.last_activity_ms).map(|(id, _)| id)
+        self.sessions.iter().max_by_key(|(_, s)| s.last_activity_ms).map(|(id, _)| *id)
     }
 
     pub fn remove(&mut self, id: SessionId) -> Option<Session> {
-        self.sessions.remove(id)
+        self.sessions.remove(&id)
     }
 
     pub fn iter(&self) -> impl Iterator<Item = (SessionId, &Session)> + '_ {
-        self.sessions.iter()
+        self.sessions.iter().map(|(id, s)| (*id, s))
     }
 
     pub fn iter_mut(&mut self) -> impl Iterator<Item = (SessionId, &mut Session)> + '_ {
-        self.sessions.iter_mut()
+        self.sessions.iter_mut().map(|(id, s)| (*id, s))
     }
 
     /// Locate a pane anywhere in the registry.
@@ -228,16 +299,16 @@ impl Registry {
     /// every pane nameable by every client.
     #[must_use]
     pub fn find_pane(&self, pane: PaneId) -> Option<(SessionId, &Pane)> {
-        self.sessions.iter().find_map(|(id, s)| s.pane(pane).map(|p| (id, p)))
+        self.sessions.iter().find_map(|(id, s)| s.pane(pane).map(|p| (*id, p)))
     }
 
     pub fn find_pane_mut(&mut self, pane: PaneId) -> Option<(SessionId, &mut Pane)> {
-        self.sessions.iter_mut().find_map(|(id, s)| s.pane_mut(pane).map(|p| (id, p)))
+        self.sessions.iter_mut().find_map(|(id, s)| s.pane_mut(pane).map(|p| (*id, p)))
     }
 
     /// Detach a client from whatever it was attached to.
     pub fn detach_client(&mut self, client: ClientId) {
-        for (_, s) in self.sessions.iter_mut() {
+        for s in self.sessions.values_mut() {
             s.attached.retain(|c| *c != client);
         }
     }
@@ -247,7 +318,7 @@ impl Registry {
     /// Used before pruning: more than one live session referencing a worktree
     /// blocks automatic removal.
     pub fn sessions_using(&self, worktree: WorktreeId) -> impl Iterator<Item = SessionId> + '_ {
-        self.sessions.iter().filter(move |(_, s)| s.worktree == Some(worktree)).map(|(id, _)| id)
+        self.sessions.iter().filter(move |(_, s)| s.worktree == Some(worktree)).map(|(id, _)| *id)
     }
 
     /// Whether any session has a pane whose cwd lies inside `path`.
@@ -265,7 +336,7 @@ impl Registry {
         states: &dyn Fn(PaneId) -> Option<TaskState>,
     ) -> Vec<(TaskState, u32)> {
         let mut counts: BTreeMap<&'static str, (TaskState, u32)> = BTreeMap::new();
-        for (_, s) in self.sessions.iter() {
+        for s in self.sessions.values() {
             for (id, _) in s.panes.iter() {
                 if let Some(st) = states(id) {
                     counts.entry(st.as_str()).or_insert((st, 0)).1 += 1;
@@ -396,7 +467,7 @@ mod tests {
     /// Split the focused pane of `session`, the way the daemon does: mint from
     /// the registry's allocator, then hand the id to the session.
     fn split(reg: &mut Registry, session: SessionId) -> Option<PaneId> {
-        let id = reg.new_pane_id();
+        let id = reg.new_pane_id().ok()?;
         let s = reg.get_mut(session)?;
         let target = s.focus()?;
         s.split(id, target, crate::Axis::Cols, shell)
@@ -459,13 +530,13 @@ mod tests {
     #[test]
     fn restoring_the_pane_counter_never_reissues_an_id() {
         let mut reg = Registry::new();
-        let a = reg.new_pane_id();
-        let b = reg.new_pane_id();
+        let a = reg.new_pane_id().unwrap();
+        let b = reg.new_pane_id().unwrap();
         assert_eq!(reg.next_pane_slot(), 2);
-        reg.restore_pane_slot(1);
+        reg.restore_pane_slot(1).unwrap();
         assert_eq!(reg.next_pane_slot(), 2, "a stale number is ignored");
-        reg.restore_pane_slot(900);
-        let c = reg.new_pane_id();
+        reg.restore_pane_slot(900).unwrap();
+        let c = reg.new_pane_id().unwrap();
         assert!([a, b].iter().all(|id| *id != c));
         assert_eq!(Key::slot(c), 900, "numbering resumes where the file says");
     }
@@ -510,7 +581,7 @@ mod tests {
                         let target = sessions[(next() as usize) % sessions.len()];
                         let window = reg.get(target).unwrap().window().map(|w| w.id);
                         if let Some(w) = window {
-                            let id = reg.new_pane_id();
+                            let id = reg.new_pane_id().unwrap();
                             ever.push(id);
                             reg.get_mut(target).unwrap().new_window(w, "w".into(), id, shell);
                         }
@@ -556,6 +627,48 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A state file naming the top of the slot space used to be adopted, and
+    /// the next split then panicked inside `Key::from_parts` -- taking every
+    /// session in the daemon with it.
+    #[test]
+    fn an_unpackable_persisted_slot_is_refused_and_minting_never_panics() {
+        let mut reg = Registry::new();
+        assert!(reg.restore_pane_slot(u32::MAX).is_err(), "no id can be packed from it");
+        assert!(reg.restore_session_slot(u32::MAX).is_err());
+        assert_eq!(reg.next_pane_slot(), 0, "a refused value leaves the counter alone");
+        reg.new_pane_id().expect("minting still works");
+
+        // The last packable slot is honoured, and the one after it is an
+        // error rather than a panic or a repeat.
+        reg.restore_pane_slot(u32::MAX - 1).unwrap();
+        let last = reg.new_pane_id().expect("the last slot is usable");
+        assert_eq!(Key::slot(last), u32::MAX - 1);
+        assert!(matches!(reg.new_pane_id(), Err(Error::Capacity(_))));
+        assert!(matches!(reg.new_pane_id(), Err(Error::Capacity(_))), "and stays exhausted");
+        assert!(reg.create(spec(Some("x")), shell).is_err(), "a create is refused, not a panic");
+        assert!(reg.is_empty(), "and leaves nothing half-built");
+    }
+
+    /// Session ids are never reused -- not after the only session closes, and
+    /// not across a restart that restored the counter -- because a persisted
+    /// run record names the session it ran in.
+    #[test]
+    fn session_ids_are_never_reissued_and_survive_a_restart() {
+        let mut reg = Registry::new();
+        let a = make(&mut reg, Some("a"));
+        assert!(reg.remove(a).is_some());
+        let b = make(&mut reg, Some("b"));
+        assert_ne!(a, b, "a freed session slot is not handed back");
+        assert_eq!(reg.next_session_slot(), 2);
+
+        let mut after = Registry::new();
+        after.restore_session_slot(reg.next_session_slot()).unwrap();
+        let c = make(&mut after, Some("c"));
+        assert!(c != a && c != b, "a restarted daemon does not reissue {a:?} or {b:?}");
+        after.restore_session_slot(0).unwrap();
+        assert_eq!(after.next_session_slot(), 3, "never backwards");
     }
 
     #[test]

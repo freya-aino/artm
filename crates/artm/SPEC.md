@@ -217,7 +217,9 @@ The requirements, in order of what breaks if they are dropped:
 
 A project is a **heading**: its name in bold and the branch its folder is on.
 Under it, each row leads with a **coloured dot**, then a name, then what the row
-needs to say about itself. The sidebar's frame reads `▌artm · 2 projects`. [ADR-0043](../../SPEC.md#adr-0043--a-sidebar-row-is-a-dot-a-name-and-where-the-work-is)
+needs to say about itself. The sidebar's frame reads `▌artm · 2 projects`; where
+the frame is too narrow for that, the count is dropped whole and it reads `▌artm`,
+never a word cut mid-way. [ADR-0043](../../SPEC.md#adr-0043--a-sidebar-row-is-a-dot-a-name-and-where-the-work-is)
 is the argument; these are the rules.
 
 ```

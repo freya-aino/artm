@@ -119,6 +119,21 @@ pub struct Painter {
     brand: artm_term::Brand,
 }
 
+/// The sidebar frame's title: the wordmark, then the count when both fit.
+///
+/// The compositor clips a title to `width - 4` columns, which at 80 columns
+/// cut `▌artm · 2 projects` to `▌artm · 2 projec`, and a word broken mid-way
+/// reads as a bug. The count is the part worth losing, so it goes whole and
+/// the mark stands alone.
+fn sidebar_frame_title(mark: &str, count: &str, width: u16) -> String {
+    let full = format!("{mark} · {count}");
+    if full.chars().count() <= usize::from(width.saturating_sub(4)) {
+        full
+    } else {
+        mark.to_owned()
+    }
+}
+
 /// The style the status overlay uses.
 fn plain() -> Cell {
     Cell::BLANK
@@ -504,7 +519,7 @@ impl Painter {
             let mark = role.frame_title(self.compositor.caps().unicode);
             let title = match (role, &self.view_title, &self.sidebar_title) {
                 (PaneRole::View, Some(t), _) => sanitize(t),
-                (PaneRole::Tree, _, Some(t)) => format!("{mark} · {}", sanitize(t)),
+                (PaneRole::Tree, _, Some(t)) => sidebar_frame_title(mark, &sanitize(t), rect.w),
                 _ => mark.to_owned(),
             };
             chrome.borders.push(Frame::new(rect, weight).titled(title));
@@ -2470,6 +2485,28 @@ mod tests {
             let top = painter.row_text(tree.y);
             assert!(top.contains(&format!(" {mark} ")), "{top:?}");
             assert!(!top.contains("agents"), "{top:?}");
+        }
+    }
+
+    /// At 80 columns the sidebar's frame has no room for the count, and the
+    /// title drops it whole rather than cutting `projects` mid-word.
+    #[test]
+    fn a_sidebar_title_too_long_for_its_frame_drops_the_count_whole() {
+        let narrow = Size::new(80, 24);
+        for (size, want) in
+            [(narrow, " \u{258c}artm \u{2500}"), (SCREEN, " \u{258c}artm \u{b7} 2 projects ")]
+        {
+            let mut bench = Workbench::new();
+            bench.focus_role(PaneRole::View);
+            let mut painter = Painter::new(size, caps());
+            painter.set_sidebar_title(Some("2 projects".into()));
+            let mut backend = NullBackend::with_caps(size, caps());
+            painter.paint(&mut backend, &bench, &[], "", None, &[]).unwrap();
+            let frames = bench.frames(size).unwrap();
+            let (_, tree) = frames.iter().find(|(r, _)| *r == PaneRole::Tree).unwrap();
+            let top = painter.row_text(tree.y);
+            assert!(top.contains(want), "at {} columns: {top:?}", size.cols);
+            assert!(!top.contains("projec ") && !top.contains("projec\u{2500}"), "{top:?}");
         }
     }
 }

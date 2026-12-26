@@ -1898,8 +1898,8 @@ cannot specify one. What is needed is one request and one reply — a
 lines with the run's id and the range actually served, so a view can page
 through a conversation it does not hold — plus the daemon side that reads the
 file under the same ownership rules `artmd` applies to a run's directory. Until
-that exists `view.transcript` names itself on the status row, which is the
-honest answer, and the alternative — an empty box titled "transcript" — would
+that exists `<C-Space> T` says so in a toast ("an agent's recorded turn
+cannot be shown here yet"), which is the honest answer, and the alternative — an empty box titled "transcript" — would
 be a view that looks built.
 
 ## CLI surface

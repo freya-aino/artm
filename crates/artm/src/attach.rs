@@ -2934,7 +2934,20 @@ impl<D: Duplex> Attachment<D> {
             .roster
             .sorted()
             .iter()
-            .map(|e| crate::picker::Row::new(e.line(PICKER_COLS), Choice::Agent(e.run)))
+            .map(|e| {
+                // The project after the name, because the list spans every
+                // project and two agents can share a label.
+                let line = e.line(AGENT_NAME_COLS);
+                let text = match e.session {
+                    Some(session) => {
+                        let pad = usize::from(AGENT_NAME_COLS)
+                            .saturating_sub(crate::paint::width_of(&line));
+                        format!("{line}{}  {}", " ".repeat(pad), self.project_name(session))
+                    }
+                    None => line,
+                };
+                crate::picker::Row::new(text, Choice::Agent(e.run))
+            })
             .collect();
         let picker = Picker::new("agents", rows).entering("shows it");
         match self.tree.selected_agent() {
@@ -2960,7 +2973,7 @@ impl<D: Duplex> Attachment<D> {
                 crate::picker::Row::new(label, Choice::Session(s.session))
             })
             .collect();
-        let picker = Picker::new("sessions", rows).entering("switches to it");
+        let picker = Picker::new("projects", rows).entering("switches to it");
         match self.session {
             Some(session) => picker.starting_at(Choice::Session(session)),
             None => picker,
@@ -3655,12 +3668,12 @@ impl<D: Duplex> Attachment<D> {
             // Refused rather than half-done. See [`BROADCAST_REFUSAL`].
             "agent.broadcast" => self.note(BROADCAST_REFUSAL.to_owned()),
             "session.new" => self.open_prompt(
-                Prompt::new("name for a new session")
+                Prompt::new("name for a new project")
                     .with_hint("<CR> accepts · empty lets the daemon name it · <Esc> abandons"),
                 Intent::NewSession,
             ),
             "worktree.new_session" => self.open_prompt(
-                Prompt::new("branch for a new session's worktree"),
+                Prompt::new("branch for a new project's worktree"),
                 Intent::NewWorktreeSession,
             ),
             // Whatever is selected, by either hand: see `yank` and [`Marked`].
@@ -3794,7 +3807,18 @@ impl<D: Duplex> Attachment<D> {
                     self.clear_note();
                 }
             }
-            other => self.note(format!("{other} is not wired into the attach loop yet")),
+            // A default binding, so it gets a sentence rather than its action
+            // name: "view.transcript is not wired into the attach loop" was
+            // the code talking about itself. Why it cannot be drawn yet is in
+            // SPEC.md, under the event log.
+            "view.transcript" => self.note(
+                "an agent's recorded turn cannot be shown here yet: the daemon does not \
+                 serve transcripts"
+                    .to_owned(),
+            ),
+            // A user's own binding to an action this loop has no use for. The
+            // action is named, because the user wrote it in their keymap.
+            other => self.note(format!("{other} does nothing in the attach view")),
         }
         Ok(())
     }
@@ -4997,14 +5021,11 @@ impl<D: Duplex> Attachment<D> {
         let e = self.roster.get(run);
         let name = e.map_or_else(|| run.to_string(), |e| e.name().to_owned());
         let state = e.map_or(TaskState::Unknown, |e| e.state);
-        // `StateGlyph::describe` and not `{state:?}`: Rust's `Debug` spells
-        // this `AwaitingInput` where every other surface in the product says
-        // `awaiting_input` or `awaiting_input (derived)`. Two spellings for one
-        // closed set is the failure `crate::status`'s module doc warns about,
-        // in prose instead of glyphs -- and this is the dialog where the user
-        // is being asked to destroy something.
+        // `StateGlyph::say` and not `{state:?}` or the wire's spelling: this
+        // is the dialog where the user is being asked to destroy something,
+        // and it should name the state in the words the sidebar uses.
         let confidence = e.map_or(artm_core::Confidence::Low, |e| e.confidence);
-        Some(format!("kill agent {name} — {}?", StateGlyph::describe(state, confidence)))
+        Some(format!("kill agent {name} — {}?", StateGlyph::say(state, confidence)))
     }
 
     /// The question to ask before closing a pane, or `None` if its child has
@@ -5570,8 +5591,19 @@ impl<D: Duplex> Attachment<D> {
         // onboarding rather than furniture -- and the chord is resolved from the
         // keymap, not written here, for the reason the panel itself is.
         if !self.help_seen
-            && let Some(chord) = self.router.keymap().chord_for(Mode::Normal, "view.which_key")
+            && let Some(mut chord) = self.router.keymap().chord_for(Mode::Normal, "view.which_key")
         {
+            // `chord_for` spells it from insert mode, `<C-Space> ?`. In
+            // normal mode the prefix is not part of it: `?` alone opens the
+            // panel, and the row should not teach a longer chord than the one
+            // that works where the user is.
+            let keymap = self.router.keymap();
+            if self.router.mode() == Mode::Normal
+                && chord.0.len() > 1
+                && keymap.prefix.is_some_and(|p| chord.0.first() == Some(&p))
+            {
+                chord.0.remove(0);
+            }
             out.push(
                 Segment::new(Priority::HINT, format!("{chord} keys")).look(Look::Quiet).on_right(),
             );
@@ -5771,8 +5803,7 @@ impl<D: Duplex> Attachment<D> {
     #[must_use]
     pub fn turn_summary(&self) -> Option<String> {
         let entry = self.selected_run().and_then(|r| self.roster.get(r))?;
-        let mut s =
-            format!("{} {}", entry.name(), StateGlyph::describe(entry.state, entry.confidence));
+        let mut s = format!("{} {}", entry.name(), StateGlyph::say(entry.state, entry.confidence));
         if entry.urgency == artm_core::Urgency::High {
             s.push_str(" · urgent");
         }
@@ -5783,13 +5814,13 @@ impl<D: Duplex> Attachment<D> {
     }
 }
 
-/// How wide a picker's rows are rendered before the box clips them.
+/// How wide the agents picker draws a glyph and a name, before the project.
 ///
 /// The roster draws its own lines to a width and a picker is wider than the
-/// sidebar, so this is the width the rows are *made* at;
-/// [`crate::picker::Picker::panel`] is what clips them to the box the screen
-/// turned out to allow.
-const PICKER_COLS: u16 = 60;
+/// sidebar, so this is the width the name is *made* at, and the project goes
+/// after it; [`crate::picker::Picker::panel`] is what clips the whole row to
+/// the box the screen turned out to allow.
+const AGENT_NAME_COLS: u16 = 40;
 
 /// The commands `:` takes, as a wrong command is answered with them.
 const COMMANDS: &str = "`:detach`, `:new [name]`, `:label <text>`, `:kill-session` and `:keys`";
@@ -7783,6 +7814,12 @@ mod tests {
         assert!(a.status_line().contains(&chord), "the resolved chord: {}", a.status_line());
         assert!(a.status_line().contains("keys"), "and what it is for: {}", a.status_line());
 
+        // In normal mode the prefix is not part of it.
+        a.router.set_mode(Mode::Normal);
+        assert!(a.status_line().contains("? keys"), "{}", a.status_line());
+        assert!(!a.status_line().contains(&chord), "the bare key: {}", a.status_line());
+        a.router.set_mode(Mode::Insert);
+
         a.action("view.which_key", 1).expect("open it");
         assert!(
             !a.status_line().contains("keys"),
@@ -7825,8 +7862,7 @@ mod tests {
         // transcript view this client does not draw.
         let (_exit, _b) = drive(&mut a, &[b"\x00", b"T"]);
         let line = a.note_text().to_owned();
-        assert!(line.contains("view.transcript"), "the action must name itself: {line}");
-        assert!(line.contains("not wired"), "{line}");
+        assert!(line.contains("cannot be shown here yet"), "it says so: {line}");
     }
 
     // ------------------------------------------------ restart and cancel
@@ -9709,11 +9745,8 @@ mod tests {
         let mut driver = Scripted::new(&[b"\x00T"]);
         let _ = a.step(&mut driver, &mut backend).expect("step");
         assert_eq!(a.overlay(), None, "nothing is drawn for it");
-        assert!(
-            a.note_text().to_owned().contains("view.transcript"),
-            "{}",
-            a.note_text().to_owned()
-        );
+        assert!(a.note_text().contains("cannot be shown here yet"), "{}", a.note_text());
+        assert!(!a.note_text().contains("view.transcript"), "in words, not the action's name");
     }
 
     // ------------------------------------------------------- scrolling back

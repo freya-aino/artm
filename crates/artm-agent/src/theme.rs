@@ -229,9 +229,12 @@ impl Glyphs {
     }
 
     /// A vendor's readiness mark: ready, needs no key, waiting on one.
+    ///
+    /// A local server is `◇`, not `◐`: `◐` is "waiting on you" in artm's
+    /// legend, and the setup screen is often seen inside artm's view.
     #[must_use]
     pub const fn vendor_marks(self) -> (&'static str, &'static str, &'static str) {
-        if self.unicode { ("\u{25cf}", "\u{25d0}", "\u{25cb}") } else { ("*", "o", "-") }
+        if self.unicode { ("\u{25cf}", "\u{25c7}", "\u{25cb}") } else { ("*", "o", "-") }
     }
 
     /// Who an entry came from, in one column.

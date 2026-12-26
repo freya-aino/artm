@@ -663,7 +663,7 @@ mod tests {
             captured.lines(),
             vec![
                 "00:00:01 ◌  fix-tests started",
-                "00:00:02 ✗ !fix-tests (1) in 1.5s",
+                "00:00:02 ✗  fix-tests (1) in 1.5s",
                 // Not an event, so no clock: it is this client's own last word
                 // rather than something the daemon reported happening.
                 "the daemon stopped"

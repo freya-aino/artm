@@ -93,7 +93,7 @@ impl Prompt {
     pub fn new(caption: impl Into<String>) -> Self {
         Self {
             caption: caption.into(),
-            hint: "<CR> accepts · <Esc> abandons".to_owned(),
+            hint: "<CR> confirms · <Esc> cancels".to_owned(),
             chars: Vec::new(),
             cursor: 0,
         }
@@ -338,7 +338,7 @@ impl Confirm {
             // two that do not are named together because they are one answer.
             // **`y` and `n` only, and no key whose meaning flips.** `<CR>`
             // used to cancel here while `Prompt`'s hint three lines up says
-            // `<CR> accepts` -- so a user who had just learned the prompt
+            // `<CR> confirms` -- so a user who had just learned the prompt
             // pressed `<CR>` to confirm and got a cancel. Making a destructive
             // dialog's `<CR>` a cancel is defensible on its own; having it mean
             // the opposite of what it means in the box beside it is not.

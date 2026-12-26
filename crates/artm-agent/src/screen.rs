@@ -2890,7 +2890,9 @@ impl Ui {
             self.state.ascii_glyph().to_string()
         };
         line.push(Span::colour(format!("{glyph} "), colour).with(Attrs::BOLD));
-        line.push(Span::colour(self.state.as_str(), colour));
+        // The words artm's sidebar uses for the same run, not the wire's
+        // `awaiting_input`.
+        line.push(Span::colour(self.state.phrase(), colour));
         if let Some(elapsed) = self.elapsed {
             line.push(self.palette.chrome_span(format!("  {}", duration(elapsed))));
         }
@@ -3326,10 +3328,15 @@ impl Ui {
         let edge = |s: String| Span::colour(s, p.attention);
 
         let age = self.card_age();
-        let mut title = format!(
-            "{} the agent is asking",
-            self.glyphs.marker(&Entry::Asked { question: String::new(), options: Vec::new() })
-        );
+        // The waiting glyph, which is what the header beside it and artm's
+        // sidebar draw for this state. The transcript's `?` marker meant
+        // "state unknown" in artm's legend.
+        let glyph = if self.glyphs.unicode() {
+            TaskState::AwaitingInput.glyph()
+        } else {
+            TaskState::AwaitingInput.ascii_glyph()
+        };
+        let mut title = format!("{glyph} the agent is asking");
         if !age.is_empty() {
             title.push_str(&format!("{}waiting {age}", self.glyphs.separator()));
         }
@@ -7022,6 +7029,19 @@ mod tests {
         *now.lock().expect("the clock") += std::time::Duration::from_secs(41);
         ui.tick();
         ui
+    }
+
+    /// The header and the card name the state the way artm's sidebar does:
+    /// `waiting`, under the waiting glyph, not the wire's `awaiting_input`
+    /// under the transcript's `?`.
+    #[test]
+    fn waiting_is_said_in_the_sidebars_words() {
+        let ui = asking("May I delete build/ to clear a stale cache?");
+        let screen = above_composer(&ui);
+        assert!(!screen.contains("awaiting_input"), "{screen}");
+        let glyph = TaskState::AwaitingInput.glyph();
+        assert!(screen.contains(&format!("{glyph} waiting")), "the header: {screen}");
+        assert!(screen.contains(&format!("{glyph} the agent is asking")), "the card: {screen}");
     }
 
     /// A question is a card above the composer with an edge, how long it has

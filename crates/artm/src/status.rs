@@ -429,6 +429,22 @@ impl StateGlyph {
         }
     }
 
+    /// The long form in plain words, for a sentence on the attach screen: the
+    /// status row, a confirmation. `waiting (derived)` where [`Self::describe`]
+    /// says `awaiting_input (derived)` — that spelling is the wire's, and it
+    /// stays for `artm ls` and `--json`, where a script reads it.
+    #[must_use]
+    pub fn say(state: TaskState, confidence: Confidence) -> String {
+        // `seen` is true: "done, not seen" is about the sidebar's dot, and a
+        // sentence naming one run says what it did.
+        let words = RowStatus::of(state, true).phrase();
+        match confidence {
+            Confidence::Certain => words.to_owned(),
+            Confidence::Medium => format!("{words} (derived)"),
+            Confidence::Low => format!("{words} (unconfirmed)"),
+        }
+    }
+
     /// The long form, for a pane header or `artm ls`.
     #[must_use]
     pub fn describe(state: TaskState, confidence: Confidence) -> String {
@@ -581,11 +597,12 @@ impl RosterEntry {
         let mut s = String::new();
         let glyph = StateGlyph::of(self.state, self.confidence);
         s.push_str(&glyph.render());
-        if self.urgency == Urgency::High {
-            s.push('!');
-        } else {
-            s.push(' ');
-        }
+        // No `!` against the name for high urgency any more. The sidebar
+        // stopped printing one when its rows became two lines; this line is
+        // what the agents picker and `artm dash` show, and `!fix-cart-total`
+        // there read as part of the label. Urgency is the state's own: the
+        // waiting glyph says it, in amber where there is colour.
+        s.push(' ');
         let _ = write!(s, "{}", self.name());
         if let Some(code) = self.exit_code {
             let _ = write!(s, " ({code})");
@@ -1898,14 +1915,16 @@ mod tests {
     }
 
     #[test]
-    fn high_urgency_is_marked_and_lower_urgency_is_not() {
+    fn urgency_is_not_pressed_against_the_name() {
         let mut e = RosterEntry::new(run(1), pane(1));
         e.state = TaskState::AwaitingInput;
         e.confidence = Confidence::Certain;
+        e.label = "fix".to_owned();
         e.urgency = Urgency::High;
-        assert!(e.line(40).contains('!'), "{}", e.line(40));
+        let high = e.line(40);
         e.urgency = Urgency::Normal;
-        assert!(!e.line(40).contains('!'), "{}", e.line(40));
+        assert_eq!(high, e.line(40), "the glyph carries it, not a mark");
+        assert!(high.ends_with(" fix"), "{high:?}");
     }
 
     #[test]

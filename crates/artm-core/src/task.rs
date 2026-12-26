@@ -148,6 +148,30 @@ impl TaskState {
     }
 }
 
+impl TaskState {
+    /// The state in the words a person reads on a screen.
+    ///
+    /// [`Self::as_str`] is the wire's spelling and stays what `--json`, the
+    /// logs and hook variables say; `awaiting_input` in an interface read
+    /// like a log line. These are the words artm's sidebar, dashboard and
+    /// key legend use (`artm::status::RowStatus::phrase`), so the agent's own
+    /// header and the multiplexer around it say the same thing.
+    #[must_use]
+    pub const fn phrase(self) -> &'static str {
+        match self {
+            Self::Starting => "starting",
+            Self::Working => "working",
+            Self::Idle => "idle",
+            Self::AwaitingInput => "waiting",
+            Self::Stalled => "stalled",
+            Self::Finished => "done",
+            Self::Failed => "failed",
+            Self::Killed => "killed",
+            Self::Unknown => "state unknown",
+        }
+    }
+}
+
 impl std::fmt::Display for TaskState {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(self.as_str())

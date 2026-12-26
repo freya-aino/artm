@@ -423,6 +423,10 @@ pub struct Ui {
     glyphs: Glyphs,
     /// Whether the vendor list is showing instead of the transcript.
     setup: bool,
+    /// The row of the setup page's vendor list the mark is on, once a key has
+    /// moved it. `None` until then: the mark starts on the vendor in force,
+    /// or on the first row, which is the first one ready in this shell.
+    setup_cursor: Option<usize>,
     /// The vendors this agent can be pointed at: artm's own, plus whatever
     /// `[[provider.vendors]]` added.
     ///
@@ -566,6 +570,7 @@ impl Ui {
             truecolor: caps.truecolor,
             glyphs: Glyphs::new(caps.unicode),
             setup,
+            setup_cursor: None,
             catalogue,
             secret: None,
             selected: 0,
@@ -1144,10 +1149,77 @@ impl Ui {
     /// Open the vendor picker on the catalogue: the ones with a key in reach
     /// first, as the setup page orders them, each with its name and whether
     /// it is ready.
-    fn open_vendor_picker(&mut self) {
+    /// Every vendor, in the order both lists draw them: the ones whose key is
+    /// already in this shell first, then the rest in catalogue order.
+    fn vendor_order(&self) -> Vec<&artm_provider::Vendor> {
         let mut vendors: Vec<&artm_provider::Vendor> = self.catalogue.ready();
         vendors.extend(self.catalogue.iter().filter(|v| !(v.is_ready() && v.needs_key)));
-        vendors.dedup_by(|a, b| a.id == b.id);
+        vendors
+    }
+
+    /// The setup page's marked row: where a key put it, or the vendor in
+    /// force, or the first row.
+    fn setup_choice(&self) -> usize {
+        let order = self.vendor_order();
+        let current = self.facts.vendor.as_ref().filter(|_| self.facts.chosen.vendor);
+        self.setup_cursor
+            .or_else(|| current.and_then(|c| order.iter().position(|v| v.id == c.id)))
+            .unwrap_or(0)
+            .min(order.len().saturating_sub(1))
+    }
+
+    /// Whether the arrows and `Enter` choose from the setup page's list:
+    /// it is showing, nothing is typed, and nothing else has the keyboard.
+    fn on_setup_list(&self) -> bool {
+        self.setup
+            && self.composer.is_empty()
+            && self.secret.is_none()
+            && self.picker.is_none()
+            && self.pending.is_none()
+            && self.endpoint_question.is_none()
+            && !self.vendor_order().is_empty()
+    }
+
+    /// Whether what is typed on the setup page is a key rather than a line:
+    /// drawn masked, and never sent as a message.
+    fn key_shaped(&self) -> bool {
+        self.setup && self.secret.is_none() && looks_like_key(self.composer.text())
+    }
+
+    /// `Enter` on a key typed into the setup page's composer.
+    ///
+    /// With a vendor chosen it is that vendor's key, for this session, exactly
+    /// as `/key` would have taken it. With none there is nothing to give it
+    /// to, so it is dropped -- it was never drawn and is not kept -- and the
+    /// mark goes to the vendor its shape names, where the shape names one.
+    fn take_typed_key(&mut self) -> Action {
+        let Some(secret) = self.composer.take() else { return Action::Ignored };
+        let secret = secret.trim().to_owned();
+        if self.facts.chosen.vendor {
+            self.note("that looked like a key, so it was used as one - for this session only");
+            return Action::Credential { secret, save: false };
+        }
+        let guess =
+            key_vendor(&secret).and_then(|id| self.vendor_order().iter().position(|v| v.id == id));
+        match guess {
+            Some(at) => {
+                self.setup_cursor = Some(at);
+                let id = self.vendor_order()[at].id.clone();
+                self.note(format!(
+                    "that looks like a {id} key - it was not kept. Enter picks {id}, then \
+                     paste it again"
+                ));
+            }
+            None => self.note(
+                "that looks like a key - it was not kept. Choose its vendor first, then paste \
+                 it again",
+            ),
+        }
+        Action::Handled
+    }
+
+    fn open_vendor_picker(&mut self) {
+        let vendors = self.vendor_order();
         if vendors.is_empty() {
             self.answer("this agent knows no vendors: add one with `/vendor add <id> <url>`");
             return;
@@ -1301,6 +1373,22 @@ impl Ui {
 
     fn key_inner(&mut self, key: Key, ctrl: bool) -> Action {
         match (key.code, ctrl) {
+            // The setup page's list is a list: the arrows move its mark and
+            // Enter picks the marked vendor, as `/vendor <id>` would.
+            (KeyCode::Enter, _) if self.on_setup_list() => {
+                let id = self.vendor_order()[self.setup_choice()].id.clone();
+                self.vendor(&id)
+            }
+            (KeyCode::Up | KeyCode::Down, _) if self.on_setup_list() => {
+                let len = self.vendor_order().len();
+                let at = self.setup_choice();
+                let down = key.code == KeyCode::Down;
+                self.setup_cursor = Some(if down { (at + 1) % len } else { (at + len - 1) % len });
+                Action::Handled
+            }
+            // A key pasted where a key is the obvious thing to paste. It was
+            // drawn masked while it sat there; it is never sent as a message.
+            (KeyCode::Enter, _) if self.key_shaped() => self.take_typed_key(),
             // An empty composer under a question that offered answers sends
             // the marked one. Straight out as an answer, never through
             // `submit`: an option is the model's text, and one that happened
@@ -2326,7 +2414,7 @@ impl Ui {
         let height = self.composer_text_rows();
         let mut rows = Vec::with_capacity(height);
         let text: Vec<char> = self.composer.text().chars().collect();
-        if self.secret.is_some() || text.is_empty() {
+        if self.secret.is_some() || self.key_shaped() || text.is_empty() {
             rows.push(self.composer_line());
         } else {
             let lead = self.composer_lead();
@@ -2743,6 +2831,15 @@ impl Ui {
     /// loses nothing but the animation.
     fn state_text(&self) -> StyledLine {
         let mut line = StyledLine::default();
+        // Nothing is starting while the setup page waits for a choice: the
+        // agent is waiting on the person, and says so rather than spinning.
+        if self.setup && self.state == TaskState::Starting {
+            let glyph = if self.glyphs.unicode() { "\u{25cb}" } else { "o" };
+            let colour = self.palette.attention;
+            line.push(Span::colour(format!("{glyph} "), colour).with(Attrs::BOLD));
+            line.push(Span::colour("needs setup", colour));
+            return line;
+        }
         let colour = self.palette.state_colour(self.state);
         let spinning = matches!(self.state, TaskState::Working | TaskState::Starting);
         let glyph = if spinning {
@@ -3285,8 +3382,13 @@ impl Ui {
     /// [`Self::chrome`] yields: a narrow terminal needs its columns for the
     /// transcript, and a file list is the one part of this interface whose
     /// absence costs a reader nothing they cannot get another way.
+    ///
+    /// None on the setup page: the pane's two facts are what an agent has
+    /// touched and is running, and before a vendor there is no agent to have
+    /// done either. "not sampled yet" and "nothing has run yet" beside a
+    /// vendor list took the columns the list's notes were cut to fit.
     const fn pane_width(&self) -> u16 {
-        if self.size.cols >= pane::MIN_COLS { pane::WIDTH } else { 0 }
+        if self.size.cols >= pane::MIN_COLS && !self.setup { pane::WIDTH } else { 0 }
     }
 
     /// The composer's lead-in, which is also where the cursor starts.
@@ -3321,7 +3423,8 @@ impl Ui {
 
         let mut line = StyledLine::default();
         line.push(Span::colour(lead, self.palette.accent).with(Attrs::BOLD));
-        if let Some(save) = self.secret {
+        let masked = self.secret.or_else(|| self.key_shaped().then_some(false));
+        if let Some(save) = masked {
             // One dot per character, and the count is deliberate: a paste that
             // silently truncated is otherwise invisible, and the length is the
             // one property of a secret that can be shown without revealing it.
@@ -3335,10 +3438,16 @@ impl Ui {
             if typed > room {
                 line.push(Span::colour(format!("+{}", typed - room), self.palette.attention));
             }
-            line.push(
-                Span::plain(if save { "  (will be saved)" } else { "  (this session)" })
-                    .with(Attrs::DIM),
-            );
+            let label = if self.secret.is_none() && !self.facts.chosen.vendor {
+                "  (a key - hidden; choose its vendor first)"
+            } else if self.secret.is_none() {
+                "  (a key - hidden; Enter uses it this session)"
+            } else if save {
+                "  (will be saved)"
+            } else {
+                "  (this session)"
+            };
+            line.push(Span::plain(label).with(Attrs::DIM));
             return line;
         }
         if shown.is_empty() {
@@ -3350,7 +3459,7 @@ impl Ui {
             // used to say "say what this agent is for" to a resumed run that
             // was waiting on an answer to a question already above it.
             let hint = if !self.facts.chosen.vendor {
-                "choose a vendor to start - /vendor <id>, then /model"
+                "Enter picks the marked vendor - or paste a key, or /vendor <id>"
             } else if !self.facts.chosen.model {
                 "choose a model to start - /model <id>, or /model list"
             } else if !self.facts.can_take_a_turn() {
@@ -3573,105 +3682,97 @@ impl Ui {
     pub fn setup_lines(&self, width: u16) -> Vec<StyledLine> {
         let mut out = Vec::new();
         let p = self.palette;
+        let w = usize::from(width);
+        let heading = |what: &str, colour, rest: &str| {
+            let mut line = StyledLine::new(vec![Span::colour(what, colour).with(Attrs::BOLD)]);
+            if !rest.is_empty() {
+                line.push(Span::plain("  "));
+                for span in self.prose(rest) {
+                    line.push(span);
+                }
+            }
+            line
+        };
 
-        if !self.facts.chosen.vendor {
-            out.push(StyledLine::new(vec![
-                Span::colour("no vendor chosen", p.attention).with(Attrs::BOLD),
-                Span::plain("  pick one below - artm does not assume one").with(Attrs::DIM),
-            ]));
-        } else if !self.facts.chosen.model {
-            out.push(StyledLine::new(vec![
-                Span::colour("no model chosen", p.attention).with(Attrs::BOLD),
-                // The sentence `Facts::why_no_turn` says, so the two
-                // surfaces cannot describe two different commands.
-                Span::plain(
-                    "  `/model` picks from what the vendor serves, or `/model <id>` names one",
-                )
-                .with(Attrs::DIM),
-            ]));
+        let chosen = self.facts.chosen;
+        if !chosen.vendor {
+            out.push(heading("no vendor chosen", p.attention, "artm does not assume one"));
+        } else if !chosen.model {
+            // The sentence `Facts::why_no_turn` says, so the two surfaces
+            // cannot describe two different commands.
+            out.push(heading(
+                "no model chosen",
+                p.attention,
+                "`/model` picks from what the vendor serves, or `/model <id>` names one",
+            ));
         } else if let Credential::Missing { source, why } = &self.facts.credential {
-            out.push(StyledLine::new(vec![
-                Span::colour("no credential", p.attention).with(Attrs::BOLD),
-                // A hyphen rather than an em dash: this is prose artm composes
-                // and an em dash is one more glyph a Linux VT cannot draw.
-                Span::plain(format!("  {source} - {why}")).with(Attrs::DIM),
-            ]));
+            // A hyphen rather than an em dash: this is prose artm composes and
+            // an em dash is one more glyph a Linux VT cannot draw.
+            out.push(heading("no credential", p.attention, &format!("{source} - {why}")));
         } else {
-            out.push(StyledLine::new(vec![
-                Span::colour("vendors", p.accent).with(Attrs::BOLD),
-                Span::plain("  artm can send a turn to any of these").with(Attrs::DIM),
-            ]));
+            out.push(heading("vendors", p.accent, "artm can send a turn to any of these"));
         }
-        out.push(StyledLine::default());
-        // How to switch, before how to supply a key: a user with a key for some
-        // other vendor already in their shell needs the switch and nothing
-        // else, and the list below shows the id that goes after it.
-        let ready_one = self.catalogue.ready().first().copied();
-        let example = ready_one
-            .or_else(|| self.catalogue.iter().next())
-            .map_or_else(|| "<id>".to_owned(), |v| v.id.clone());
-        let switch = if self.facts.chosen.vendor {
+        // One line of how, where there were five sentences of it: the list
+        // answers the arrows now, so the keys are most of what needs saying.
+        let sep = self.glyphs.separator();
+        let arrows = if self.glyphs.unicode() { "\u{2191}\u{2193}" } else { "Up/Down" };
+        let how = if !chosen.vendor {
+            format!("{arrows} choose{sep}Enter picks it{sep}then a key, unless it is ready")
+        } else if chosen.model && matches!(self.facts.credential, Credential::Missing { .. }) {
             format!(
-                "Switch vendor with `/vendor`, which opens a list to pick from, or name one \
-                 by the id in the first column - `/vendor {example}`, say. The choice is kept \
-                 for next time, and `/model` then lists what that vendor serves."
+                "paste the key below{sep}`/key save` keeps it{sep}{arrows} Enter switches vendor"
             )
         } else {
-            format!(
-                "Choose one with `/vendor`, which opens a list to pick from, or name one by \
-                 the id in the first column - `/vendor {example}`, say. It is kept for next \
-                 time, and `/model` then lists what that vendor serves to pick from."
-            )
+            format!("{arrows} choose{sep}Enter switches vendor")
         };
-        for line in wrap(&switch, usize::from(width)) {
-            out.push(StyledLine::new(vec![Span::plain(line).with(Attrs::DIM)]));
-        }
-        // A key is for a vendor, so how to give one waits until there is one.
-        let key_help = if self.facts.chosen.vendor {
-            "Type `/key` to paste one now - `/key save` also writes it down, 0600, so it is \
-             still there next time. Or export one of the variables below and start again, or \
-             set provider.vendor in artm's config."
-        } else {
-            // The setup is three steps and the first screen showed one: say
-            // that a key comes next, so it is not a surprise after the pick.
-            "You will need a key for the one you pick, unless it is ready in this shell \
-             already; `/key` takes one once a vendor is chosen."
-        };
-        for line in wrap(key_help, usize::from(width)) {
-            out.push(StyledLine::new(vec![Span::plain(line).with(Attrs::DIM)]));
-        }
+        out.push(StyledLine::new(self.prose(&clip(&how, w, self.glyphs))));
         out.push(StyledLine::default());
 
         // The ones whose key is already in this environment come first and are
         // marked. Somebody with OPENAI_API_KEY already exported should be told
         // that, not asked to go and find a key they have.
-        let ready: Vec<&artm_provider::Vendor> = self.catalogue.ready();
-        if !ready.is_empty() {
-            out.push(StyledLine::new(vec![
-                Span::colour("ready in this shell", p.success).with(Attrs::BOLD),
-            ]));
-            for v in &ready {
-                out.push(self.vendor_line(v, width, true));
+        let ready = self.catalogue.ready().len();
+        let marked = self.setup_choice();
+        let shown = self.composer.is_empty() && self.secret.is_none();
+        for (i, v) in self.vendor_order().into_iter().enumerate() {
+            if i == 0 && ready > 0 {
+                out.push(StyledLine::new(vec![
+                    Span::colour("ready in this shell", p.success).with(Attrs::BOLD),
+                ]));
             }
-            out.push(StyledLine::default());
-            out.push(StyledLine::new(vec![Span::plain("the rest").with(Attrs::DIM)]));
-        }
-        for v in &self.catalogue {
-            if v.is_ready() && v.needs_key {
-                continue;
+            if i == ready && ready > 0 {
+                out.push(StyledLine::default());
+                out.push(StyledLine::new(vec![Span::plain("the rest").with(Attrs::DIM)]));
             }
-            out.push(self.vendor_line(v, width, false));
+            out.push(self.vendor_line(v, width, i < ready, shown && i == marked));
         }
         out.push(StyledLine::default());
-        for line in wrap(
-            "Any other endpoint speaking the OpenAI shape works too: set provider.base_url. \
-             Model ids are the vendor's and change often, so the ones above are examples \
-             rather than a catalogue.",
-            usize::from(width),
-        ) {
-            out.push(StyledLine::new(vec![Span::plain(line).with(Attrs::DIM)]));
-        }
+        let mut tail = vec![
+            Span::plain(clip("any other OpenAI-shaped endpoint works too: set ", w, self.glyphs))
+                .with(Attrs::DIM),
+        ];
+        tail.extend(self.prose("`provider.base_url`"));
+        out.push(StyledLine::new(tail));
         out
+    }
+
+    /// A sentence with `inline code` in it, as spans: the code in the accent
+    /// colour and the backticks gone, the rest dim.
+    ///
+    /// The setup page used to print the backticks, which is markdown shown to
+    /// somebody who is not reading markdown.
+    fn prose(&self, text: &str) -> Vec<Span> {
+        text.split('`')
+            .enumerate()
+            .filter(|(_, part)| !part.is_empty())
+            .map(|(i, part)| {
+                if i % 2 == 1 {
+                    Span::colour(part, self.palette.accent)
+                } else {
+                    Span::plain(part).with(Attrs::DIM)
+                }
+            })
+            .collect()
     }
 
     /// One vendor: the mark, the id, the variable, then the name and note.
@@ -3679,7 +3780,13 @@ impl Ui {
     /// The id leads because it is what `/vendor` takes. The label used to lead,
     /// and "Kimi Coding" is not something `/vendor` answers to -- `kimi-coding`
     /// is, and nothing on the page said so.
-    fn vendor_line(&self, v: &artm_provider::Vendor, width: u16, ready: bool) -> StyledLine {
+    fn vendor_line(
+        &self,
+        v: &artm_provider::Vendor,
+        width: u16,
+        ready: bool,
+        marked: bool,
+    ) -> StyledLine {
         let p = self.palette;
         let mut line = StyledLine::default();
         // The mark is a glyph before it is a colour, which is the rule.
@@ -3691,7 +3798,14 @@ impl Ui {
         } else {
             (waiting_mark, artm_grid::Color::DEFAULT)
         };
-        line.push(Span::colour(format!("  {glyph} "), colour));
+        // The menu's mark where the list's mark is, in the margin the row
+        // already leaves, so marking a row moves nothing on it.
+        line.push(if marked {
+            Span::colour(self.glyphs.select(), p.accent).with(Attrs::BOLD)
+        } else {
+            Span::plain("  ")
+        });
+        line.push(Span::colour(format!("{glyph} "), colour));
         // Padded *and* clipped. Padding alone is not a column: three of these
         // labels are longer than the field, and one of them is long enough to
         // push the variable off the right-hand edge — which is what the first
@@ -3699,7 +3813,11 @@ impl Ui {
         const ID: usize = 14;
         const VARIABLE: usize = 22;
         let id = pad(&clip(&v.id, ID - 1, self.glyphs), ID);
-        line.push(Span::plain(id).with(Attrs::BOLD));
+        line.push(if marked {
+            Span::colour(id, p.accent).with(Attrs::BOLD)
+        } else {
+            Span::plain(id).with(Attrs::BOLD)
+        });
 
         let variable = match v.env_vars.first() {
             Some(var) => var.as_str(),
@@ -3926,6 +4044,35 @@ fn wrap(text: &str, width: usize) -> Vec<String> {
 }
 
 /// `2m14s`, `41s`, `1h02m`.
+/// Whether a line typed on the setup page is a key rather than words.
+///
+/// One unbroken run of 20 or more key characters with letters and digits in
+/// it, not starting with `/`: every vendor key artm knows has that shape, and
+/// nothing a person types to an agent on a page with no agent yet does.
+fn looks_like_key(text: &str) -> bool {
+    let text = text.trim();
+    text.len() >= 20
+        && !text.starts_with('/')
+        && text.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        && text.chars().any(|c| c.is_ascii_digit())
+        && text.chars().any(|c| c.is_ascii_alphabetic())
+}
+
+/// The vendor a key's prefix names, where it names exactly one. A bare
+/// `sk-` is several vendors' and names none.
+fn key_vendor(key: &str) -> Option<&'static str> {
+    [
+        ("sk-ant-", "anthropic"),
+        ("sk-or-", "openrouter"),
+        ("gsk_", "groq"),
+        ("xai-", "xai"),
+        ("AIza", "google"),
+    ]
+    .into_iter()
+    .find(|(prefix, _)| key.starts_with(prefix))
+    .map(|(_, id)| id)
+}
+
 fn duration(d: std::time::Duration) -> String {
     let secs = d.as_secs();
     if secs < 60 {
@@ -4522,7 +4669,7 @@ mod tests {
         assert!(!page.contains("no credential"), "{page}");
         assert!(ui.status().contains("no vendor"), "{}", ui.status());
         assert!(!ui.status().contains("opus"), "the default is not named: {}", ui.status());
-        assert!(composer_text(&ui).contains("choose a vendor"), "{}", composer_text(&ui));
+        assert!(composer_text(&ui).contains("picks the marked vendor"), "{}", composer_text(&ui));
 
         let kimi = ui.catalogue.find("kimi-coding").cloned().expect("kimi");
         ui.vendor_changed(kimi, "https://x".to_owned(), Credential::Ready { source: "x".into() });
@@ -4536,27 +4683,107 @@ mod tests {
     }
 
     /// The list shows what `/vendor` takes, not only what a human calls it,
-    /// and says how to switch.
+    /// says in one line how to choose, and prints no markdown.
     #[test]
     fn the_vendor_list_shows_the_id_to_type_and_how_to_switch() {
         let ui = Ui::new(SIZE, caps());
         let all: Vec<String> = ui.setup_lines(SIZE.cols).iter().map(StyledLine::text).collect();
         let all = all.join("\n");
-        assert!(all.contains("`/vendor`, which opens a list"), "{all}");
-        // The example is whichever vendor the page lists first, which depends
-        // on the keys in the tester's environment; derive it the same way
-        // rather than pinning one machine's answer.
-        let first = ui.catalogue.ready().first().copied().or_else(|| ui.catalogue.iter().next());
-        let example = format!("`/vendor {}`", first.expect("a catalogue").id);
-        assert!(all.contains(&example), "and the id form, by example: {all}");
-        // The list's row, not the prose above it, which may use kimi-coding
-        // as its example.
-        let kimi = all
-            .lines()
-            .find(|l| l.contains("kimi-coding") && !l.contains('`'))
-            .expect("listed by id");
+        assert!(all.contains("Enter switches vendor"), "{all}");
+        assert!(!all.contains('`'), "code is coloured, not backticked: {all}");
+        let kimi = all.lines().find(|l| l.contains("kimi-coding")).expect("listed by id");
         assert!(kimi.contains("KIMI_API_KEY"), "{kimi}");
         assert!(ui.status().contains("no key for anthropic"), "{}", ui.status());
+    }
+
+    fn fresh() -> Ui {
+        let mut ui = Ui::new(SIZE, caps());
+        ui.facts.chosen = crate::facts::Chosen::NEITHER;
+        ui.setup = true;
+        ui
+    }
+
+    /// The list is a list: the mark starts on the first row, the arrows move
+    /// it and wrap, and Enter picks the marked vendor as `/vendor <id>` would.
+    #[test]
+    fn the_setup_list_is_chosen_from_with_the_arrows_and_enter() {
+        let mut ui = fresh();
+        assert!(ui.in_setup());
+        let order: Vec<String> = ui.vendor_order().iter().map(|v| v.id.clone()).collect();
+        let marked = |ui: &Ui| {
+            let lines: Vec<String> =
+                ui.setup_lines(SIZE.cols).iter().map(StyledLine::text).collect();
+            lines.into_iter().filter(|l| l.starts_with('\u{25b8}')).collect::<Vec<_>>()
+        };
+        assert_eq!(marked(&ui).len(), 1, "one mark");
+        assert!(marked(&ui)[0].contains(&order[0]), "on the first row: {:?}", marked(&ui));
+        assert_eq!(ui.key(Key::plain(KeyCode::Down)), Action::Handled);
+        assert!(marked(&ui)[0].contains(&order[1]), "{:?}", marked(&ui));
+        assert_eq!(ui.key(Key::plain(KeyCode::Up)), Action::Handled);
+        assert_eq!(ui.key(Key::plain(KeyCode::Up)), Action::Handled);
+        assert!(marked(&ui)[0].contains(order.last().expect("a row")), "wraps");
+        match ui.key(Key::plain(KeyCode::Enter)) {
+            Action::SetVendor { vendor } => assert_eq!(&vendor.id, order.last().expect("row")),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// A key pasted before any vendor is chosen is never drawn and never
+    /// sent: it is dropped, and the mark goes to the vendor its prefix names.
+    #[test]
+    fn a_key_pasted_with_no_vendor_is_hidden_and_points_at_its_vendor() {
+        let mut ui = fresh();
+        ui.paste("sk-ant-api03-abcdefghijklmnop1234");
+        let screen = texts(&ui).join("\n");
+        assert!(!screen.contains("abcdefgh"), "masked: {screen}");
+        assert!(screen.contains("choose its vendor first"), "{screen}");
+        assert_eq!(ui.key(Key::plain(KeyCode::Enter)), Action::Handled);
+        assert!(ui.composer.is_empty(), "not kept");
+        let at = ui.setup_choice();
+        assert_eq!(ui.vendor_order()[at].id, "anthropic");
+        assert!(texts(&ui).join("\n").contains("anthropic key"), "said why");
+    }
+
+    /// With a vendor chosen, a key pasted into the page is that vendor's key
+    /// for this session, as `/key` would have taken it.
+    #[test]
+    fn a_key_pasted_with_a_vendor_chosen_is_used_as_the_key() {
+        let mut ui = Ui::new(SIZE, caps());
+        assert!(ui.in_setup(), "a vendor and model, but no key");
+        ui.paste("sk-ant-api03-abcdefghijklmnop1234");
+        assert!(!texts(&ui).join("\n").contains("abcdefgh"));
+        assert_eq!(
+            ui.key(Key::plain(KeyCode::Enter)),
+            Action::Credential {
+                secret: "sk-ant-api03-abcdefghijklmnop1234".to_owned(),
+                save: false
+            }
+        );
+    }
+
+    /// Words are words: an ordinary line on the setup page is not mistaken
+    /// for a key.
+    #[test]
+    fn only_key_shaped_text_is_a_key() {
+        assert!(looks_like_key("sk-proj-Ab12Cd34Ef56Gh78Ij90"));
+        assert!(!looks_like_key("fix the build please"));
+        assert!(!looks_like_key("/vendor anthropic"));
+        assert!(!looks_like_key("abcdefghijklmnopqrstuvwxyz"), "no digit");
+        assert!(!looks_like_key("sk-12"), "too short");
+        assert_eq!(key_vendor("gsk_abc"), Some("groq"));
+        assert_eq!(key_vendor("sk-proj-abc"), None, "sk- alone names nobody");
+    }
+
+    /// The header says the agent is waiting on a choice, not spinning, and
+    /// the empty side pane gives its columns to the list.
+    #[test]
+    fn the_setup_page_says_needs_setup_and_has_no_side_pane() {
+        let mut ui = fresh();
+        ui.resize(Size { cols: 140, rows: 40 });
+        let rows = texts(&ui);
+        assert!(rows[0].contains("needs setup"), "{:?}", rows[0]);
+        assert!(!rows[0].contains("starting"), "{:?}", rows[0]);
+        assert!(!rows.join("\n").contains("nothing has run yet"), "{rows:?}");
     }
 
     /// And the composer still works, which is what makes it a page rather than

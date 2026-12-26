@@ -584,6 +584,31 @@ its pid, as it always has.
   interrupted rather than showing an empty outcome, because an empty outcome
   reads as a command that printed nothing.
 
+### The setup page is a list you choose from
+
+Until a vendor, a model and a key are in place the transcript's rows hold the
+vendor list. It is chosen from like any other list:
+
+- **The arrows move a mark and Enter picks**, exactly as `/vendor <id>` would.
+  The mark starts on the vendor in force, or on the first row, and the first
+  rows are the vendors whose key is already in this shell. The arrows and
+  Enter answer the list only while the composer is empty; a typed line is
+  still a line, and `/vendor <id>` still works.
+- **How to use it is one line**, `↑↓ choose · Enter picks it · then a key,
+  unless it is ready`, where there were five sentences. Inline code is drawn in
+  the accent colour without its backticks, which were markdown shown to
+  somebody not reading markdown.
+- **The header says `○ needs setup`**, in the attention colour, rather than a
+  spinner and `starting`: the agent is waiting on the person, not working.
+- **The side pane stays away.** What an agent touched and is running mean
+  nothing before there is an agent, and its columns were the list's.
+- **A key pasted into the composer is treated as a key.** A line of 20 or more
+  key characters with letters and digits and no leading `/` is drawn masked,
+  like the `/key` prompt. With a vendor chosen, Enter uses it as that vendor's
+  key for this session. With none it is dropped, never sent or drawn, and the
+  mark moves to the vendor its prefix names where one does (`sk-ant-`,
+  `sk-or-`, `gsk_`, `xai-`, `AIza`; a bare `sk-` names several and so none).
+
 ### Taking a credential, which is the one secret this program holds
 
 The interface opens without a key and lists the vendors; `/key` is how one gets

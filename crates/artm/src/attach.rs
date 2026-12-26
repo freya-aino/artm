@@ -904,7 +904,7 @@ impl Segment {
     /// who has just pressed a key cares about nothing else that frame, and the
     /// mode indicator is two letters they can rediscover by pressing `<Esc>`.
     ///
-    /// The right zone is pushed against the right edge, at least [`GAP`]
+    /// The right zone is pushed against the right edge, at least `GAP`
     /// columns clear of the left; the left zone reads from the left edge.
     #[must_use]
     pub fn compose_line(segments: &[Self], cols: usize) -> StyledLine {

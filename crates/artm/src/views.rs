@@ -262,7 +262,7 @@ impl Table<'_> {
     /// is the screen somebody running eight agents wants.
     ///
     /// In [`Roster::sorted`]'s order — waiting first — which is the sidebar's
-    /// claim order and the order `n` walks. Each row is a [`Picker`] row whose
+    /// claim order and the order `n` walks. Each row is a [`Picker`](crate::picker::Picker) row whose
     /// choice is the run, so `<CR>` goes to it the way `<C-Space> a` does, and
     /// typing filters on the whole line: `waiting` leaves the waiting ones,
     /// a project's name that project's.

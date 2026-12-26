@@ -145,7 +145,7 @@ impl Picker {
         self
     }
 
-    /// As wide as the area allows, rather than [`WIDEST`]: a table whose
+    /// As wide as the area allows, rather than `WIDEST`: a table whose
     /// columns are the point.
     #[must_use]
     pub const fn spanning(mut self) -> Self {

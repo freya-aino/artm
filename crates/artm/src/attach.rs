@@ -5897,27 +5897,50 @@ impl<D: Duplex> Attachment<D> {
     /// with none, and `None` — the plain `view` — when the view shows nothing
     /// of this session. In English words, not the wire's: `awaiting_input` is
     /// what `--json` says.
+    ///
+    /// **An agent in another project is titled too**, with its project after
+    /// its name: `✗ typecheck · infra · failed 2m`. The view cannot show its
+    /// screen, but the cursor is on it and the roster knows its state, and a
+    /// frame titled `view` over a sentence was an empty screen at exactly the
+    /// moment you are deciding whether to go there.
     #[must_use]
     pub fn view_title(&self) -> Option<String> {
-        let pane = self.bench.view_pane()?;
+        let Some(pane) = self.bench.view_pane() else {
+            let e = self.tree.selected_agent().and_then(|r| self.roster.get(r))?;
+            let session = e.session.filter(|s| Some(*s) != self.session)?;
+            let project = self
+                .spaces
+                .entries()
+                .find(|s| s.session == session)
+                .map(crate::spaces::Space::label);
+            return Some(self.run_title(e, project));
+        };
         if let Some(e) = self.roster.entries().find(|e| e.pane == pane) {
-            let status = self.roster.row_status(e);
-            let glyph = StateGlyph::for_row_in(status, e.confidence, self.caps.unicode).render();
-            let mut s = format!("{} {} · {}", glyph.trim_end(), e.name(), status.phrase());
-            if let Some(since) = e.since_ms {
-                let now = crate::cli::epoch_ms();
-                let _ = std::fmt::Write::write_fmt(
-                    &mut s,
-                    format_args!(" {}", crate::tree::age(now.saturating_sub(since))),
-                );
-            }
-            if let Some(code) = e.exit_code {
-                let _ = std::fmt::Write::write_fmt(&mut s, format_args!(" · exit {code}"));
-            }
-            return Some(s);
+            return Some(self.run_title(e, None));
         }
         let p = self.panes.iter().find(|p| p.id == pane)?;
         Some(format!("{} {}", crate::spaces::SHELL, p.title))
+    }
+
+    /// One run as a frame title: glyph, name, the project when it is not this
+    /// one, the state in words with its age, and an exit code if it has one.
+    fn run_title(&self, e: &crate::status::RosterEntry, project: Option<&str>) -> String {
+        use std::fmt::Write as _;
+        let status = self.roster.row_status(e);
+        let glyph = StateGlyph::for_row_in(status, e.confidence, self.caps.unicode).render();
+        let mut s = format!("{} {}", glyph.trim_end(), e.name());
+        if let Some(project) = project {
+            let _ = write!(s, " · {project}");
+        }
+        let _ = write!(s, " · {}", status.phrase());
+        if let Some(since) = e.since_ms {
+            let now = crate::cli::epoch_ms();
+            let _ = write!(s, " {}", crate::tree::age(now.saturating_sub(since)));
+        }
+        if let Some(code) = e.exit_code {
+            let _ = write!(s, " · exit {code}");
+        }
+        s
     }
 
     /// What the selected run is doing, for the status row.
@@ -9607,6 +9630,71 @@ mod tests {
             panic!("the other project must be in the sidebar:\n{}", sidebar.join("\n"))
         });
         assert!(row.contains("▫3"), "and say how many shells are in it: {row:?}");
+    }
+
+    /// The cursor on an agent in another project is the moment you decide
+    /// whether to go there. The view used to be titled `view` over one
+    /// sentence; it is titled like any run, with the project named, and says
+    /// what the roster knows: the note, the branch and the spend.
+    #[test]
+    fn an_agent_in_another_project_titles_the_view_and_says_what_is_known() {
+        let g = grid_with("the shell is here", Size::new(48, 39));
+        let (mut a, _p) = attached(vec![pane(0, None)], &[(pane_id(0), &g)]);
+        let infra = SessionId::from_parts(2, 1);
+        a.set_spaces(&[
+            SessionSummary { name: "webshop".to_owned(), ..snapshot(Vec::new()).summary },
+            SessionSummary { id: infra, name: "infra".to_owned(), ..snapshot(Vec::new()).summary },
+        ]);
+        let run = artm_core::RunId::from_parts(9, 1);
+        let wt = artm_core::WorktreeId::from_parts(3, 1);
+        a.roster.adopt_worktrees(&[artm_proto::WorktreeSummary {
+            id: wt,
+            path: "/src/wt/typecheck".to_owned(),
+            repo: "/src/infra".to_owned(),
+            branch: Some("artm/typecheck".to_owned()),
+            created_by_artm: true,
+            in_use_by: 1,
+        }]);
+        a.roster.adopt_agents(&[artm_proto::AgentSummary {
+            session: infra,
+            pane: artm_core::PaneId::from_parts(40, 1),
+            run,
+            label: Some("typecheck".to_owned()),
+            harness: Some("claude".to_owned()),
+            state: TaskState::Failed,
+            confidence: Confidence::Certain,
+            exit_code: Some(2),
+            worktree: Some(wt),
+        }]);
+        a.roster.adopt_notes(&[artm_proto::AgentNote {
+            run,
+            state_since_ms: crate::cli::epoch_ms().saturating_sub(120_000),
+            note: Some("3 type errors in billing.rs".to_owned()),
+        }]);
+        a.roster.adopt_tokens(&[artm_proto::RunTokens {
+            run,
+            tokens: artm_proto::TokenCount { input: 96_400, cached: 0, output: 7_250 },
+        }]);
+        a.tree.select_agent(run);
+        a.follow_selection();
+        a.needs_paint = true;
+        let (_exit, _b) = drive(&mut a, &[]);
+
+        assert_eq!(a.workbench().view_pane(), None, "its screen is not this client's");
+        let title = a.view_title().expect("an agent elsewhere is titled");
+        assert!(
+            title.starts_with("✗ typecheck · infra · failed 2m"),
+            "titled like a run here, with its project: {title:?}"
+        );
+        assert!(title.ends_with("· exit 2"), "{title:?}");
+
+        let screen: Vec<String> = (0..SCREEN.rows).map(|r| a.painter().row_text(r)).collect();
+        let screen = screen.join("\n");
+        assert!(screen.contains("typecheck · infra · failed"), "on the frame: {screen}");
+        assert!(screen.contains("<CR> attaches to it"), "{screen}");
+        assert!(screen.contains("3 type errors in billing.rs"), "the note: {screen}");
+        assert!(screen.contains("artm/typecheck"), "the branch: {screen}");
+        assert!(screen.contains("96k in 7.2k out"), "the spend: {screen}");
     }
 
     // ------------------------------------------------ modes with nothing in them

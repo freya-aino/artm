@@ -42,6 +42,10 @@ pub(crate) enum Over {
     /// A note, as the toast over the view: `<C-Space> }` with no agent in a
     /// worktree, which the client answers by saying so.
     Toast,
+    /// The sidebar's cursor on an agent in the other project, walked there
+    /// with `<C-Space> h` and `j`: what the view says about an agent whose
+    /// screen this client cannot draw.
+    Elsewhere,
 }
 
 /// A terminal that types a script and then says nothing, and is always
@@ -361,6 +365,12 @@ pub(crate) fn compose(size: Size, theme: Theme, over: Over) -> std::result::Resu
         Over::Keys => keys.push_back(b"\x00?".to_vec()),
         Over::Dashboard => keys.push_back(b"\x00D".to_vec()),
         Over::Toast => keys.push_back(b"\x00}".to_vec()),
+        // From the waiting agent: past this project's three other agents, its
+        // shell and the other project's row, onto that project's first agent.
+        Over::Elsewhere => {
+            keys.push_back(b"\x00h".to_vec());
+            keys.push_back(b"jjjjjj".to_vec());
+        }
     }
     let mut driver = Typist { keys, size, shrink: least != size };
     let mut backend = artm::NullBackend::new(size);
@@ -416,5 +426,15 @@ mod tests {
         assert!(dash.contains("dashboard"), "{dash}");
         assert!(dash.contains("6 runs"), "every agent in both projects: {dash}");
         assert!(dash.contains("website"), "{dash}");
+    }
+
+    /// The keys reach the other project's agent, and the view is titled
+    /// after it rather than `view`.
+    #[test]
+    fn the_elsewhere_scene_titles_the_view_after_the_other_projects_agent() {
+        let screen = text(Over::Elsewhere);
+        assert!(screen.contains("tidy the landing page · website · working"), "{screen}");
+        assert!(screen.contains("<CR> attaches to it"), "{screen}");
+        assert!(screen.contains("21k in 3.1k out"), "what it has spent: {screen}");
     }
 }

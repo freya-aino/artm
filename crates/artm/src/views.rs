@@ -401,7 +401,7 @@ impl Table<'_> {
 
 /// A token count in at most four characters, the way the agent's own footer
 /// writes it: `950`, `7.2k`, `96k`, `1.3M`.
-fn compact(n: u64) -> String {
+pub(crate) fn compact(n: u64) -> String {
     // Integer arithmetic, so a count never rounds up past its unit's edge
     // into `1000k`.
     match n {

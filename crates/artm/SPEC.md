@@ -97,6 +97,17 @@ The requirements, in order of what breaks if they are dropped:
    shows, so the two cannot disagree about which agent you are looking at.
    `<C-Space> n` moves the cursor to the next agent that wants you and focuses
    the view.
+
+   **An agent in another project still gets the view.** Its screen is not
+   this client's to draw — the daemon serves a pane only to a client attached
+   to its session — but the frame is titled like any run, with the project
+   after the name (`✗ typecheck · infra · failed 2m`), and under the sentence
+   naming `<CR>` the view says what the roster carries: the agent's note, its
+   branch and its token spend, each only when known. That is the moment you
+   are deciding whether to switch, and a frame titled `view` over one
+   sentence was an empty screen at exactly that moment. A preview of the
+   pane's last lines would need the daemon to answer `RequestSnapshot` for a
+   pane outside the attached session, which it refuses today.
 3. **A cursor artm chose yields; a cursor the user moved does not.** An attach
    opens on whatever is waiting, or failing that on the session's own focused
    pane. Once the user has moved it, a second agent reporting must not drag the

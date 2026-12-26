@@ -977,7 +977,7 @@ pub fn compose_panes<'a>(
                 // daemon sends a snapshot per pane of the session it attached
                 // you to, and nothing for any other.
                 if bench.view_pane().is_some() {
-                    UNATTACHED.to_owned()
+                    PaneContent::Waiting(UNATTACHED.to_owned())
                 } else {
                     unbound(tree, view)
                 }
@@ -993,8 +993,8 @@ pub fn compose_panes<'a>(
 /// something with a screen, or the thing the cursor is on lives in a project
 /// this client is not attached to. One message for all three would make the
 /// commonest state of the pane — "I am on a project row" — read like a fault.
-fn unbound(tree: &AgentTree, view: &crate::tree::View<'_>) -> String {
-    match tree.cursor() {
+fn unbound(tree: &AgentTree, view: &crate::tree::View<'_>) -> PaneContent<'static> {
+    let why = match tree.cursor() {
         None => nothing_selected(view.keys),
         Some(crate::tree::Node::Project(session)) => {
             if view.attached == Some(session) {
@@ -1006,11 +1006,53 @@ fn unbound(tree: &AgentTree, view: &crate::tree::View<'_>) -> String {
         Some(crate::tree::Node::Elsewhere) => nothing_selected(view.keys),
         Some(_) => match tree.selected_project(view) {
             Some(session) if view.attached != Some(session) => {
-                "this agent is in another project — <CR> attaches to it".to_owned()
+                let entry = tree.selected_agent().and_then(|r| view.roster.get(r));
+                return PaneContent::Lines(elsewhere(entry, view.roster));
             }
             _ => UNATTACHED.to_owned(),
         },
+    };
+    PaneContent::Waiting(why)
+}
+
+/// What the view says about an agent in a project this client is not in.
+///
+/// **The moment the cursor is here is the moment you are deciding whether to
+/// switch**, so an empty screen with one sentence on it was the wrong answer
+/// even though the sentence was true. The agent's screen is not this client's
+/// to draw — the daemon serves a pane only to a client attached to its session
+/// — but the roster already holds what the sidebar row is made of, and the
+/// view has the room to say it whole: what the agent last said, the branch it
+/// is working on, and what it has spent. Each only when the roster has it; an
+/// absent fact is a missing line, never a placeholder. The state and its age
+/// are on the frame's title, as they are for an agent in this project.
+fn elsewhere(
+    entry: Option<&crate::status::RosterEntry>,
+    roster: &crate::status::Roster,
+) -> Vec<StyledLine> {
+    let mut out =
+        vec![StyledLine::plain("… this agent is in another project — <CR> attaches to it")];
+    let Some(e) = entry else { return out };
+    let mut facts = Vec::new();
+    if let Some(note) = e.note.as_deref().filter(|n| !n.trim().is_empty()) {
+        facts.push(StyledLine::plain(note));
     }
+    if let Some(work) = roster.work_of(e) {
+        facts.push(StyledLine::new(vec![Span::dim(work)]));
+    }
+    if let Some(t) = e.tokens {
+        let spent = format!(
+            "{} in {} out",
+            crate::views::compact(t.input),
+            crate::views::compact(t.output)
+        );
+        facts.push(StyledLine::new(vec![Span::dim(spent)]));
+    }
+    if !facts.is_empty() {
+        out.push(StyledLine::default());
+        out.extend(facts);
+    }
+    out
 }
 
 /// What the view says with no cursor anywhere, with the key it names resolved.
@@ -1041,10 +1083,10 @@ const UNATTACHED: &str = "not attached";
 fn mirrored<'a>(
     mirror: &'a Mirror,
     pane: Option<PaneId>,
-    unbound: impl FnOnce() -> String,
+    unbound: impl FnOnce() -> PaneContent<'a>,
 ) -> PaneContent<'a> {
     match pane.and_then(|p| mirror.get(p)) {
-        None => PaneContent::Waiting(unbound()),
+        None => unbound(),
         // A scrolled view is drawn before the live checks, and ahead of
         // staleness: it is a snapshot in its own right, and it was true when it
         // was served. A dropped delta is a fact about the *live* rows, so

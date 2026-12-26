@@ -164,7 +164,15 @@ impl RunTable {
     /// Never backwards: a state file that says less than this table has
     /// already handed out is a state file from a stale write, and honouring it
     /// would mint a `RunId` that already denotes something.
+    ///
+    /// A slot of `u32::MAX` is ignored: no id can be packed from it, and
+    /// adopting it would make the next mint the one `Key::from_parts` asserts
+    /// against. Only a damaged state file says it.
     pub fn restore_slot(&mut self, slot: u32) {
+        if slot == u32::MAX {
+            tracing::warn!(slot, "a persisted run counter no id can be packed from was ignored");
+            return;
+        }
         self.next_slot = self.next_slot.max(slot);
     }
 

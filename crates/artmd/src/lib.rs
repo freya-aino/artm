@@ -47,6 +47,7 @@
 //! pane per tick that usually returns `EAGAIN`. See `README.md` for the measured
 //! shape of that trade and for what would change the answer.
 
+pub mod addwt;
 pub mod cgroup;
 pub mod changes;
 pub mod clients;
@@ -66,6 +67,7 @@ pub mod runs;
 pub mod serve;
 pub mod worktrees;
 
+pub use addwt::{Adder, InlineAdder, RealAdder};
 pub use changes::{NoSampler, RealSampler, Sampler};
 pub use clients::{ClientState, ClientTable};
 pub use conn::{Connection, peer_is_us};

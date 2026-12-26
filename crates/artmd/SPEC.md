@@ -60,6 +60,16 @@ As built, the first five rows are tokio's reactor and its `interval`, and the
 sixth is a channel. `Pty` is the one row that is *not* a wake-up: panes are
 drained on the tick. See README.md for why, and for what it costs.
 
+**A pane is drained until its pty would block, within a budget.** Each tick
+reads a pane until `EAGAIN`, EOF or `PTY_TICK_BUDGET` (1 MiB) bytes, whichever
+comes first — never "until the first short read", which on a pty is every read:
+a master hands over about 4 KiB per `read` whatever the buffer. The budget is
+what stops one pane that writes without pause from starving the others and the
+frame. A child that has been **reaped is drained to EOF** — bounded by
+`PTY_EXIT_DRAIN` (16 MiB) — **before** its pty is closed, because the output a
+process prints on its way out (the compiler error, the test summary) is exactly
+what somebody is waiting to read, and closing the master discards it.
+
 - **One `timerfd`** drives the frame tick *and* every deadline
   (`shell.turn_deadline`, `run.stalled_after`, `run.retain` sweeps). Not a timer
   per concern. The list used to say "debounce windows"; there is no debounce any
@@ -110,6 +120,16 @@ broken (or disconnect that one client), and leave everything else running.
   read does**: the daemon is told the client is gone. Which half of a dead
   socket is noticed first is a race, and a client the daemon still thinks is
   attached is a client it keeps computing frames nothing will ever deliver.
+  **Every** way a handshaken connection ends sends that `Gone`, including an
+  error that used to leave the task with `?`.
+- **A protocol error ends the connection**, after the client is sent an
+  `Error` saying why. Carrying on is not an option: the bad frame is never
+  consumed, so every later read would report it again while the reader's buffer
+  grew with whatever the client kept sending.
+- **A write waits for the socket at most `FLUSH_STALL` (30 s) without
+  progress**, and not at all once the loop has dropped the connection. A client
+  that has stopped reading otherwise holds its task in `writable()` forever,
+  never noticing it was disconnected and never sending `Gone`.
 - Publish the event stream with resumable sequence numbers, so a monitoring
   client can reconnect without replaying the world.
 
@@ -123,9 +143,11 @@ A session ends in exactly two ways, and **both go through one function**,
 
 A session's end is seven things, and the reason there is one teardown is that
 seven is seven chances for two code paths to disagree. Every surviving child is
-killed with the grace; every run in it is concluded with an outcome, so an
-`artm wait` is answered rather than left blocked on a session that no longer
-exists; each run's cgroup leaf is queued for reclaim *after* the kill grace,
+killed with the grace; every run in it that is still going is concluded with an
+outcome, so an `artm wait` is answered rather than left blocked on a session
+that no longer exists — and a run that had already ended (`Finished`, `Failed`,
+`Killed`) keeps the outcome it ended with, rather than having a `Success`
+rewritten as `UserAbort`; each run's cgroup leaf is queued for reclaim *after* the kill grace,
 never now; every attached client is detached and told why if it negotiated
 `Features::DETACH_REASON`; the session leaves the registry; `areas`,
 `pending_size` and `winch_nudge` drop their entries; and `idle_since_ms` is set
@@ -197,6 +219,15 @@ deltas computed for the old geometry are discarded rather than applied, and
 every attached client is sent the new layout and fresh snapshots. The size a
 client sends is **the pane it is showing**'s and not its terminal's, because
 the pane layout is the client's own and the daemon knows nothing about it.
+
+**A client's size is clamped to `MAX_COLS` × `MAX_ROWS` (1000 × 500)** where
+it arrives — `CreateSession`, `Attach` and `Resize` — and again where it is
+applied. It is a number off the wire that becomes an allocation in every pane,
+and a single `Resize` to 65535 × 65535 used to ask for tens of gigabytes: an
+OOM, which on a host with `systemd-oomd` can take the terminal's scope with it.
+Clamped rather than refused, because a client on an absurdly large terminal can
+do nothing useful with an error; it gets a session that fits in the corner of
+its screen. No real terminal comes near either bound.
 
 This is the "last client to resize wins" rule, stated because its consequences
 are easy to meet and hard to guess at:
@@ -696,6 +727,14 @@ a new pane of a session. What it owes:
   that fails for reasons outside artm, and a pane created first would have to be
   unwound. A `git` that fails after the pane is spawned leaves nothing behind
   either: the pane is removed and the failure is the client's answer.
+- **`git worktree add` runs off the loop thread** (`addwt.rs`). A checkout of a
+  large repository is seconds, and it used to run inside `handle`, freezing every
+  session in the daemon. The daemon computes the path, hands an `AddJob` to the
+  `Adder`, and returns; the real adder runs `git` on a blocking thread and
+  `serve` hands its answer to `Daemon::worktree_added`, which records the
+  worktree and starts the harness, reading the session and the `[[harness]]`
+  entry again because seconds may have passed. The asking client's reply goes
+  out then. Tests keep an inline adder over their scripted `git`.
 - The git backend is **injected**, like the prober, because it is one of the two
   things in the daemon that reach outside the process — and both answers have to
   be reachable in a test with neither a repository nor a network in sight.
@@ -1149,6 +1188,15 @@ with the opposite justification — the daemon is the right process to ask a
 **host** question, because every agent it spawns runs on that host, and because
 asking once is what makes two runs agree.
 
+### A killed leaf's `rmdir` is retried
+
+`rmdir` straight after `cgroup.kill` usually fails with `EBUSY`: the kernel
+tears a killed cgroup's members down asynchronously. Such a leaf is queued and
+its `rmdir` retried once a tick, through the same `HostLeaves::owns` guard as
+every other destructive call, for up to `RMDIR_RETRIES` (about ten seconds);
+one still there after that is something holding it, and is left to the next
+startup sweep rather than retried forever. It used to wait for a restart.
+
 ### Blocking I/O, named rather than discovered
 
 These are small synchronous `std::fs` writes on the current-thread runtime, the
@@ -1235,22 +1283,47 @@ executed by nothing. The executor belongs here:
 
 ## Persistence
 
-`state.json` under the state directory, holding sessions, panes, runs and their
-outcomes. Ids are safe to persist precisely because
+`state-<session>.json` under the state directory — one file per `--session`,
+because two daemons with different session names are independent and sharing
+one file had each overwrite the other's every ten seconds. The name is
+percent-encoded outside `[A-Za-z0-9._-]`. The `state.json` every daemon used to
+share is adopted by the default session's daemon on its first start, and by no
+other. The file holds sessions, panes, runs and their outcomes. Ids are safe to
+persist precisely because
 [they are never reused](../artm-core/SPEC.md#typed-ids): a `RunId` in a state
 file cannot later denote a different run.
 
 That guarantee is a counter as well as a generation, so the counters are
-persisted too: `next_run_slot`, `next_worktree_slot` and `next_pane_slot`, each
-restored with a never-backwards `max`. The pane one is the subtle member of the
-three, because panes are the one thing a restart does **not** bring back: every
-`RunState` names the pane its run was in, so a daemon that restarted pane
-numbering at zero would have those ids denote panes it creates afterwards. A
-stale pane id must resolve to "that pane is gone" for as long as the id is
-written down anywhere, and this file is where it is written down.
+persisted too: `next_run_slot`, `next_worktree_slot`, `next_pane_slot` and
+`next_session_slot`, each restored with a never-backwards `max`. The pane and
+session ones are the subtle members, because panes and sessions are the things a
+restart does **not** bring back: every `RunState` names the pane and session its
+run was in, so a daemon that restarted their numbering at zero would have those
+ids denote panes and sessions it creates afterwards. Session ids used to come
+from a slot map that started at 0 on every start; they now come from a counter
+like pane ids. A counter no id can be packed from (`u32::MAX`) is refused with a
+warning, and minting is fallible rather than a panic.
 
-Writes are atomic (write-then-rename). A corrupt state file must degrade to
-"no prior state" with a warning, not prevent startup.
+**A run directory is never reused, whatever the counter says.** It is named
+`artmd-<run id>`, so a lost counter would send the next run into an old run's
+directory and the agent would resume a conversation that is not its own. Two
+things stop that: at startup the run counter is raised past every `artmd-*`
+directory on disk, and each mint skips an id whose directory already exists.
+
+Writes are atomic **and durable**: a temporary file, `fsync`, rename, `fsync`
+of the directory. They run on a blocking thread, one at a time, and only when
+the snapshot differs from what was last written, so an idle daemon writes
+nothing. A corrupt or foreign-version file degrades to "no prior state" with a
+warning, not a refused start — and is **moved aside** to
+`state-<session>.json.corrupt-<ms>` rather than overwritten by the next save.
+
+**Concluded runs are pruned.** Past the most recent 200 concluded runs, the
+oldest are forgotten — never one that is live, one whose pane still exists, or
+one a pending restart, cgroup reclaim or `artm wait` names. Only the record
+goes; the run directory stays. A pruned run cannot be carried on with `R` from
+the roster, because that resolves the directory through the record, but its
+transcript is still listed by `artm-agent --list-resumable`, which is what the
+daemon's refusal for a run it has no record of points at.
 
 ## What exists to build on
 

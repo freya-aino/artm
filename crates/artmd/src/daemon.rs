@@ -132,6 +132,41 @@ pub const FOREGROUND_POLL_MS: u64 = 250;
 /// pane's I/O path; see `Daemon::nudge_winsize` and this crate's SPEC.
 pub const NUDGE_MS: u64 = 50;
 
+/// How many bytes one pane's pty is read for on one tick.
+///
+/// A budget, not a single read: a pane is read until its pty would block or
+/// this much has gone by, whichever is first. 1 MiB at 60 Hz is 60 MB/s per
+/// pane, past what any terminal can show, and small enough that one pane
+/// spewing output does not delay every other pane and the frame behind it.
+pub const PTY_TICK_BUDGET: usize = 1024 * 1024;
+
+/// How much of a reaped child's remaining output is read before its pty is
+/// closed.
+///
+/// Bounded so a pty whose other end is still held open by a grandchild that
+/// keeps writing cannot keep the loop reading; large enough for any final
+/// burst a process prints on its way out.
+pub const PTY_EXIT_DRAIN: usize = 16 * 1024 * 1024;
+
+/// The largest terminal a client may ask for, in columns.
+///
+/// A client's size is a number off the wire that becomes allocations in every
+/// pane of a session: a single `Resize` to 65535×65535 asked the daemon for
+/// tens of gigabytes. Sizes past these bounds are **clamped**, not refused —
+/// a client on an absurdly large terminal gets a session that fits in its
+/// top-left corner rather than an error it can do nothing about. No real
+/// terminal comes near either number.
+pub const MAX_COLS: u16 = 1000;
+
+/// The largest terminal a client may ask for, in rows. See [`MAX_COLS`].
+pub const MAX_ROWS: u16 = 500;
+
+/// Clamp a client-supplied size to [`MAX_COLS`] × [`MAX_ROWS`].
+#[must_use]
+pub fn clamp_client_size(size: Size) -> Size {
+    Size::new(size.cols.min(MAX_COLS), size.rows.min(MAX_ROWS))
+}
+
 /// How many events are kept for a subscriber that resumes with `since_seq`.
 ///
 /// Bounded, because a monitoring client that never reconnects must not cost
@@ -147,6 +182,20 @@ pub const JOURNAL_CAPACITY: usize = 4096;
 /// anyway: `cgroup: None` at a call site now says *this pane is not a run*
 /// rather than being the seventh `None` in a row.
 /// What [`Daemon::launch_harness`] needs, named rather than positional.
+/// A harness spawn whose worktree is being made off the loop.
+///
+/// Everything [`Daemon::worktree_added`] needs to finish the request, copied
+/// when it arrived. The harness is held by name and looked up again on
+/// completion, so a reload in between starts what the configuration says then
+/// or refuses by name.
+#[derive(Debug, Clone)]
+struct PendingAdd {
+    client: ClientId,
+    session: SessionId,
+    harness: String,
+    label: Option<String>,
+}
+
 struct Launch<'a> {
     client: ClientId,
     session: SessionId,
@@ -282,6 +331,12 @@ pub struct Daemon {
     /// it is the one thing in here that reaches for another program, and a test
     /// must be able to drive both answers without a repository.
     git: Box<dyn artm_worktree::GitBackend>,
+    /// Who runs `git worktree add`: on a blocking thread in production, inline
+    /// through [`Self::git`] in tests. See [`crate::addwt`].
+    adder: Box<dyn crate::addwt::Adder>,
+    /// Harness spawns waiting on their worktree, by ticket.
+    pending_adds: BTreeMap<u64, PendingAdd>,
+    next_ticket: u64,
     /// Incremented whenever the daemon's view of a session is rebuilt, so a
     /// delta computed against the old layout is discarded rather than applied
     /// to the new one.
@@ -418,6 +473,9 @@ impl Daemon {
             coalesced: 0,
             pending_restarts: Vec::new(),
             git,
+            adder: Box::new(crate::addwt::InlineAdder),
+            pending_adds: BTreeMap::new(),
+            next_ticket: 0,
             epoch: 1,
             areas: BTreeMap::new(),
             pending_size: BTreeMap::new(),
@@ -616,13 +674,16 @@ impl Daemon {
                 client,
                 name.as_deref(),
                 cwd.as_deref(),
-                *size,
+                // Clamped here, at the boundary, like every size a client
+                // sends: see `MAX_COLS`.
+                clamp_client_size(*size),
                 branch.as_deref(),
                 from_ref.as_deref(),
                 now_ms,
             ),
             ClientMsg::Attach { session, caps, passthrough } => {
-                self.attach(client, *session, *caps, *passthrough, now_ms)
+                let caps = ClientCaps { size: clamp_client_size(caps.size), ..*caps };
+                self.attach(client, *session, caps, *passthrough, now_ms)
             }
             ClientMsg::Detach => self.detach(client, now_ms),
             ClientMsg::KillSession { session } => self.kill_session(client, *session, now_ms),
@@ -632,7 +693,7 @@ impl Daemon {
                 out
             }
             ClientMsg::Input { pane, bytes } => self.input(client, *pane, bytes),
-            ClientMsg::Resize { size } => self.resize(client, *size, now_ms),
+            ClientMsg::Resize { size } => self.resize(client, clamp_client_size(*size), now_ms),
             ClientMsg::SetLayout { window, op } => self.set_layout(client, *window, op, now_ms),
             ClientMsg::Scroll { pane, to } => self.scroll(client, *pane, *to),
             ClientMsg::RequestSnapshot { pane, region } => self.snapshot(client, *pane, *region),
@@ -898,6 +959,26 @@ impl Daemon {
     pub fn with_remover(mut self, remover: Box<dyn crate::remove::Remover>) -> Self {
         self.remover = remover;
         self
+    }
+
+    /// Give this daemon a way to make worktrees off the loop thread.
+    ///
+    /// The default makes them inline through the injected git backend, which
+    /// is what a test with a scripted `git` wants and what production must not
+    /// do: `git worktree add` on a large repository is seconds of every
+    /// session in the daemon standing still.
+    #[must_use]
+    pub fn with_adder(mut self, adder: Box<dyn crate::addwt::Adder>) -> Self {
+        self.adder = adder;
+        self
+    }
+
+    /// The channel finished worktree adds arrive on, for `serve` to read.
+    /// `None` for an adder that answers inline.
+    pub fn take_worktree_completions(
+        &mut self,
+    ) -> Option<tokio::sync::mpsc::UnboundedReceiver<crate::addwt::Added>> {
+        self.adder.completions()
     }
 
     /// Give this daemon a way to sample what is in its worktrees.
@@ -1457,11 +1538,13 @@ impl Daemon {
     /// acknowledgement from the caller instead of being told news it already
     /// has. Nothing else about the teardown varies.
     ///
-    /// Every run is concluded, including one that was already over. That is
-    /// what killing has always done, and it is deliberately not softened for
-    /// the self-ending path: a session that still holds a run never reaches
-    /// that path at all ([`Self::end_if_spent`]), so there is no case where
-    /// this rewrites a finish somebody wanted.
+    /// Every run that is still going is concluded `Killed`. One that had
+    /// already ended -- `Finished`, `Failed` or `Killed` -- keeps the outcome it
+    /// ended with: killing the session it sat in afterwards is not news about
+    /// the run, and concluding it again used to turn a `Success` into a
+    /// `UserAbort` in the roster and the state file. Its cgroup leaf is still
+    /// queued for reclamation, because a finished agent's process can still be
+    /// alive and waiting to be answered.
     fn close_session(
         &mut self,
         session: SessionId,
@@ -1487,14 +1570,19 @@ impl Daemon {
         let run_ids: Vec<RunId> = self.runs.in_session(session).map(|r| r.id).collect();
         let mut out = Vec::new();
         for run in run_ids {
-            out.extend(self.conclude_run(
-                run,
-                TaskState::Killed,
-                why,
-                None,
-                OutcomeClass::UserAbort,
-                now_ms,
-            ));
+            let ended = self.runs.get(run).is_some_and(|r| {
+                matches!(r.state, TaskState::Finished | TaskState::Failed | TaskState::Killed)
+            });
+            if !ended {
+                out.extend(self.conclude_run(
+                    run,
+                    TaskState::Killed,
+                    why,
+                    None,
+                    OutcomeClass::UserAbort,
+                    now_ms,
+                ));
+            }
             // After the ladder, not now: see `cgroup_reclaim`.
             self.cgroup_reclaim.push((
                 run,
@@ -1601,6 +1689,10 @@ impl Daemon {
 
     /// Apply a size to a session: its layout, its grids and its ptys.
     fn apply_size(&mut self, session: SessionId, size: Size, now_ms: u64) -> Vec<Out> {
+        // Already clamped where it arrived; clamped again here because this is
+        // where the allocation happens, and a path that forgot the boundary
+        // must not be the one that asks for tens of gigabytes.
+        let size = clamp_client_size(size);
         if size.cols == 0 || size.rows == 0 {
             return Vec::new();
         }
@@ -1803,8 +1895,13 @@ impl Daemon {
         // fails costs a number out of a 32-bit slot space and buys a borrow
         // that is not split in two.
         let fresh_window = matches!(op, LayoutOp::NewWindow).then(|| self.reg.new_window_id());
-        let fresh_pane = matches!(op, LayoutOp::NewWindow | LayoutOp::Split { .. })
-            .then(|| self.reg.new_pane_id());
+        let fresh_pane = match matches!(op, LayoutOp::NewWindow | LayoutOp::Split { .. })
+            .then(|| self.reg.new_pane_id())
+            .transpose()
+        {
+            Ok(p) => p,
+            Err(e) => return self.fail(client, ErrorCode::Internal, e.to_string()),
+        };
         let Some(s) = self.reg.get_mut(session) else {
             return self.fail(client, ErrorCode::NotFound, "the session vanished");
         };
@@ -2236,50 +2333,125 @@ impl Daemon {
         // The worktree first: it is the part that can fail for reasons outside
         // artm, and a pane created before it would have to be unwound.
         let wants_worktree = spec.worktree || branch.is_some();
-        let cwd = if wants_worktree {
+        if wants_worktree {
             let branch = branch.map_or_else(
                 || format!("artm/{}-{}", spec.name, self.runs.next_slot()),
                 ToOwned::to_owned,
             );
-            match self.make_worktree(&session_cwd, &session_name, &branch, now_ms) {
-                Ok(path) => {
-                    // The worktree exists; the hook that wants to touch it runs
-                    // off this thread, so the pane is spawned without waiting
-                    // for it. A hook that must finish *before* the agent starts
-                    // is `run.pre_start`, which the agent's own process runs
-                    // inside the run's sandbox — that ordering is available and
-                    // this one is not, which is a distinction worth keeping
-                    // rather than papering over by blocking here.
-                    self.queue_hook("worktree.post_create", session, &path, Some(&branch));
-                    path
-                }
-                Err(e) => {
-                    return self.fail(
-                        client,
-                        ErrorCode::Refused,
-                        format!(
-                            "harness {harness:?} wants a worktree of its own and this session \
-                             cannot have one: {e}. Set `worktree = false` on the harness to run \
-                             it in {} instead.",
-                            session_cwd.display()
-                        ),
-                    );
-                }
-            }
-        } else {
-            session_cwd.clone()
-        };
+            let job = match self.plan_worktree(&session_cwd, &session_name, &branch) {
+                Ok(job) => job,
+                Err(e) => return self.refuse_worktree(client, harness, &session_cwd, &e),
+            };
+            // Handed off rather than run here: `git worktree add` checks out a
+            // whole tree, and this thread serves every session. An adder that
+            // answers at once (the tests' inline one) is finished right away;
+            // the real one answers later through `serve`, and the client's
+            // reply goes out then.
+            let ticket = self.next_ticket;
+            self.next_ticket = self.next_ticket.wrapping_add(1);
+            self.pending_adds.insert(
+                ticket,
+                PendingAdd {
+                    client,
+                    session,
+                    harness: harness.to_owned(),
+                    label: label.map(ToOwned::to_owned),
+                },
+            );
+            return match self.adder.add(ticket, job, &*self.git) {
+                Some(done) => self.worktree_added(done, now_ms),
+                None => Vec::new(),
+            };
+        }
 
-        let worktree =
-            if wants_worktree { None } else { self.reg.get(session).and_then(|s| s.worktree) };
+        let worktree = self.reg.get(session).and_then(|s| s.worktree);
         self.launch_harness(Launch {
             client,
             session,
             spec: &spec,
             label,
-            cwd: &cwd,
+            cwd: &session_cwd,
             size,
             worktree,
+            run_dir: None,
+            now_ms,
+        })
+    }
+
+    /// The refusal for a harness that wants a worktree and cannot have one.
+    fn refuse_worktree(
+        &mut self,
+        client: ClientId,
+        harness: &str,
+        session_cwd: &std::path::Path,
+        e: &dyn std::fmt::Display,
+    ) -> Vec<Out> {
+        self.fail(
+            client,
+            ErrorCode::Refused,
+            format!(
+                "harness {harness:?} wants a worktree of its own and this session cannot have \
+                 one: {e}. Set `worktree = false` on the harness to run it in {} instead.",
+                session_cwd.display()
+            ),
+        )
+    }
+
+    /// A worktree add finished: record it and start the harness, or tell the
+    /// client why not.
+    ///
+    /// Called inline for an adder that answers at once, and by `serve` for one
+    /// that answered later. Everything about the session is read again here
+    /// rather than trusted from the request, because seconds may have passed:
+    /// the session may be gone, resized, or reloaded without the harness.
+    pub fn worktree_added(&mut self, done: crate::addwt::Added, now_ms: u64) -> Vec<Out> {
+        let Some(pending) = self.pending_adds.remove(&done.ticket) else {
+            tracing::warn!(ticket = done.ticket, "a worktree add finished for nothing pending");
+            return Vec::new();
+        };
+        let PendingAdd { client, session, harness, label } = pending;
+        let crate::addwt::Added { job, result, .. } = done;
+        if let Err(e) = result {
+            return self.refuse_worktree(client, &harness, &job.repo, &e);
+        }
+        // The worktree exists; record it before anything else can fail, so
+        // `artm worktree rm` can name what git made even if the spawn below
+        // is refused.
+        self.record_worktree(&job, now_ms);
+        let Some(s) = self.reg.get(session) else {
+            return self.fail(
+                client,
+                ErrorCode::NotFound,
+                format!(
+                    "session {session} ended while its worktree was being made; the worktree is \
+                     at {} and `artm worktree ls` lists it",
+                    job.path.display()
+                ),
+            );
+        };
+        let size = s.panes.values().next().map_or(Size::new(80, 24), |p| p.grid.size());
+        let Some(spec) = self.cfg.config.harness.iter().find(|h| h.name == harness).cloned() else {
+            return self.fail(
+                client,
+                ErrorCode::NotFound,
+                format!("no harness named {harness:?} any more; the configuration was reloaded"),
+            );
+        };
+        // The hook that wants to touch the worktree runs off this thread, so
+        // the pane is spawned without waiting for it. A hook that must finish
+        // *before* the agent starts is `run.pre_start`, which the agent's own
+        // process runs inside the run's sandbox — that ordering is available
+        // and this one is not, which is a distinction worth keeping rather than
+        // papering over by blocking here.
+        self.queue_hook("worktree.post_create", session, &job.path, Some(&job.branch));
+        self.launch_harness(Launch {
+            client,
+            session,
+            spec: &spec,
+            label: label.as_deref(),
+            cwd: &job.path,
+            size,
+            worktree: None,
             run_dir: None,
             now_ms,
         })
@@ -2302,7 +2474,10 @@ impl Daemon {
         // named after it and the leaf has to exist before anything is forked
         // into it. The record itself is still made after the spawn, which is
         // where it has an exit to record.
-        let run = self.runs.next_id();
+        let run = match self.mint_run() {
+            Ok(run) => run,
+            Err(e) => return self.fail(client, ErrorCode::Internal, e.to_string()),
+        };
 
         // The leaf, before the pane, for the same reason the worktree is: it
         // can fail for reasons outside artm, and a pane created first would
@@ -2346,7 +2521,13 @@ impl Daemon {
         // Minted before the session is borrowed, as everywhere else: the
         // allocator is the registry's, because a pane id means one thing across
         // this whole daemon.
-        let fresh_pane = self.reg.new_pane_id();
+        let fresh_pane = match self.reg.new_pane_id() {
+            Ok(p) => p,
+            Err(e) => {
+                self.cgroups.reclaim(run);
+                return self.fail(client, ErrorCode::Internal, e.to_string());
+            }
+        };
         let Some(s) = self.reg.get_mut(session) else {
             self.cgroups.reclaim(run);
             return self.fail(client, ErrorCode::NotFound, format!("no session {session}"));
@@ -2445,18 +2626,61 @@ impl Daemon {
         self.cfg.paths.run_dir(&format!("artmd-{}", run.raw()))
     }
 
-    /// Make a worktree for an agent to work in, or say why not.
+    /// Mint a run id whose directory does not exist yet.
     ///
-    /// The git backend is injected for the same reason the launcher is: this is
-    /// the one operation in the daemon that reaches for another program, and a
-    /// test must be able to drive the refusal path without a repository.
-    fn make_worktree(
-        &mut self,
+    /// "Never reused" is a property of the counter, and the counter can be
+    /// wrong: a lost or corrupt `state.json`, a stale write, or another daemon
+    /// under a different `--session` sharing the runs directory. A run whose
+    /// directory already exists would hand the agent an old run's transcript,
+    /// and the agent would resume a conversation that is not its own. So the
+    /// directory is checked here — one `stat` per mint, the only file-system
+    /// question this struct asks on the loop — and an id whose directory
+    /// exists is skipped, which bumps the counter past it.
+    ///
+    /// Bounded, so a runs directory full of stale names cannot spin the loop:
+    /// [`Self::floor_run_counter_from_disk`] at startup is what keeps the
+    /// bound from ever mattering.
+    fn mint_run(&mut self) -> Result<RunId> {
+        const TRIES: u32 = 4096;
+        for _ in 0..TRIES {
+            let run = self.runs.next_id();
+            let dir = self.run_dir_for(run);
+            if !dir.exists() {
+                return Ok(run);
+            }
+            tracing::warn!(
+                %run,
+                dir = %dir.display(),
+                "a run directory with this id already exists; skipping the id rather than reusing it"
+            );
+        }
+        Err(artm_core::Error::Capacity(format!(
+            "{TRIES} consecutive run ids already have a directory under {}",
+            self.cfg.paths.runs_dir().display()
+        )))
+    }
+
+    /// Raise the run counter past every `artmd-*` directory on disk.
+    ///
+    /// Called at startup after [`Self::restore`]. With a good state file it
+    /// changes nothing; with a lost or corrupt one it is what stops the next
+    /// run from landing in an old run's directory. Returns the floor it found.
+    pub fn floor_run_counter_from_disk(&mut self) -> u32 {
+        let floor = crate::persist::run_slot_floor(&self.cfg.paths.runs_dir());
+        self.runs.restore_slot(floor);
+        floor
+    }
+
+    /// Work out the worktree an agent would get, without making it.
+    ///
+    /// The pure half of making one: the path from the configured template.
+    /// The `git` half runs through [`crate::addwt`], off this thread.
+    fn plan_worktree(
+        &self,
         repo: &std::path::Path,
         workspace_name: &str,
         branch: &str,
-        now_ms: u64,
-    ) -> Result<std::path::PathBuf> {
+    ) -> Result<crate::addwt::AddJob> {
         let cfg = &self.cfg.config.worktree;
         let root = cfg.root.clone().unwrap_or_else(|| self.cfg.paths.worktree_root());
         let path = artm_worktree::worktree::worktree_path(
@@ -2465,23 +2689,27 @@ impl Daemon {
             workspace_name,
             branch,
         )?;
-        // `list_worktrees` is the cheapest question that fails for every reason
-        // a worktree cannot be made here: not a repository, no git, a git too
-        // old. Asking it first means the refusal names the cause instead of
-        // being whatever `worktree add` said.
-        self.git.list_worktrees(repo)?;
-        self.git.add_worktree(repo, &path, branch, Some(&cfg.default_from))?;
-        // Recorded, because a worktree artm made and cannot name is a worktree
-        // artm cannot remove: `artm worktree rm` takes an id, and this is where
-        // the id comes from. `WorktreeId` on the wire carried `None` for every
-        // session and every agent until this line existed.
+        Ok(crate::addwt::AddJob {
+            repo: repo.to_path_buf(),
+            path,
+            branch: branch.to_owned(),
+            from: cfg.default_from.clone(),
+        })
+    }
+
+    /// Record a worktree `git` has just made.
+    ///
+    /// Recorded, because a worktree artm made and cannot name is a worktree
+    /// artm cannot remove: `artm worktree rm` takes an id, and this is where
+    /// the id comes from.
+    fn record_worktree(&mut self, job: &crate::addwt::AddJob, now_ms: u64) {
         let id = self.worktrees.next_id();
         self.worktrees.insert(crate::worktrees::WorktreeRecord::new(
             artm_worktree::Worktree {
                 id,
                 workspace: WorkspaceId::from_parts(0, 1),
-                path: path.clone(),
-                branch: Some(branch.to_owned()),
+                path: job.path.clone(),
+                branch: Some(job.branch.clone()),
                 // Not asked for. The head sha would be one more `git` call at
                 // the moment a user is waiting for an agent to appear, and
                 // nothing in the removal rails reads it. Empty says "not
@@ -2489,16 +2717,15 @@ impl Daemon {
                 // `branch: None` would mean.
                 head: String::new(),
                 origin: artm_worktree::worktree::Origin::CreatedByArtm {
-                    from_ref: cfg.default_from.clone(),
+                    from_ref: job.from.clone(),
                 },
                 locked: false,
                 created_ms: now_ms,
                 last_seen_ms: now_ms,
                 status: None,
             },
-            repo.to_path_buf(),
+            job.repo.clone(),
         ));
-        Ok(path)
     }
 
     /// Interrupt or kill an agent that is a child in a pane.
@@ -2831,11 +3058,20 @@ impl Daemon {
     ) -> (RunId, Vec<Out>) {
         let run = self.runs.next_id();
         let limits = self.limits();
-        let fresh = self.reg.new_pane_id();
+        // A pane id for the replacement shell. Out of ids, the agent still
+        // gets its run: the shell's slot is simply not refilled.
+        let fresh = match self.reg.new_pane_id() {
+            Ok(p) => Some(p),
+            Err(e) => {
+                tracing::error!(error = %e, "no pane id for the shell that replaces an agent's");
+                None
+            }
+        };
         let standing_in = self.procs.cwd(shell_pid);
         let worktree = self.reg.get(session).and_then(|s| s.worktree);
         let mut replacement = None;
-        if let Some(s) = self.reg.get_mut(session)
+        if let Some(fresh) = fresh
+            && let Some(s) = self.reg.get_mut(session)
             && let Some((window, size, cwd)) = s.pane(pane).map(|p| {
                 (p.window, p.grid.size(), standing_in.clone().unwrap_or_else(|| p.cwd.clone()))
             })
@@ -2845,15 +3081,15 @@ impl Daemon {
                 if s.zoomed == Some(pane) {
                     s.zoomed = Some(fresh);
                 }
-                replacement = Some((size, cwd));
+                replacement = Some((fresh, size, cwd));
             } else {
                 // Not in its window's layout, which a plain shell pane always
                 // is: there is no slot to fill, so there is no shell to add.
                 s.panes.remove(fresh);
             }
-            if let Some(p) = s.pane_mut(pane) {
-                p.run = Some(run);
-            }
+        }
+        if let Some(p) = self.reg.get_mut(session).and_then(|s| s.pane_mut(pane)) {
+            p.run = Some(run);
         }
         self.runs.insert(RunRecord {
             id: run,
@@ -2877,7 +3113,7 @@ impl Daemon {
             detected: Some(crate::runs::Detected { shell_pid, pgid }),
         });
         let mut out = Vec::new();
-        if let Some((size, cwd)) = replacement {
+        if let Some((fresh, size, cwd)) = replacement {
             if let Err(e) = self.spawn_shell(session, fresh, size, &cwd) {
                 tracing::error!(error = %e, "the shell that replaces an agent's did not start");
             }
@@ -3480,7 +3716,13 @@ impl Daemon {
         let Some(p) = s.panes.get(pane) else { return Vec::new() };
         let (cwd, size) = (p.cwd.clone(), p.grid.size());
 
-        let run = self.runs.next_id();
+        let run = match self.mint_run() {
+            Ok(run) => run,
+            Err(e) => {
+                tracing::warn!(error = %e, "the restart was abandoned");
+                return Vec::new();
+            }
+        };
         let bounds = crate::cgroup::Bounds::from_config(&self.cfg.config.run);
         let leaf = match self.cgroups.open(run, &bounds) {
             Ok(dir) => Some(dir),
@@ -3845,8 +4087,21 @@ impl Daemon {
     }
 
     /// Read what the children have written, and reap the ones that are gone.
+    ///
+    /// Each pane is read until its pty would block, up to
+    /// [`PTY_TICK_BUDGET`] bytes. Not until the first short read: a pty master
+    /// hands over about 4 KiB per read whatever the buffer, so "shorter than
+    /// my buffer" never meant "nothing more is waiting" — it capped every pane
+    /// at one read per tick and, worse, left a dying child's output in the pty
+    /// when the reap below closed it. The budget is what keeps one pane that
+    /// writes without pause from starving the others and the frame.
+    ///
+    /// A child that has been reaped is then drained to EOF — bounded by
+    /// [`PTY_EXIT_DRAIN`] — **before** [`Self::pane_exited`] closes its pty,
+    /// because what a process prints just before it exits (the compiler
+    /// error, the test summary) is exactly the output somebody is waiting for.
     fn drain_ptys(&mut self, now_ms: u64) -> Vec<Out> {
-        let mut buf = [0u8; 64 * 1024];
+        let mut buf = vec![0u8; 64 * 1024];
         let panes: Vec<(SessionId, PaneId, artm_pty::PtyHandle)> = self
             .reg
             .iter()
@@ -3857,28 +4112,17 @@ impl Daemon {
         let mut out = Vec::new();
         for (session, pane, handle) in panes {
             let mut passthrough: Vec<u8> = Vec::new();
-            loop {
-                match self.sup.read(handle, &mut buf) {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        if let Some(s) = self.reg.get_mut(session)
-                            && let Some(p) = s.pane_mut(pane)
-                        {
-                            p.feed(&buf[..n]);
-                            if p.passthrough {
-                                passthrough.extend_from_slice(&buf[..n]);
-                            }
-                        }
-                        if n < buf.len() {
-                            break;
-                        }
-                    }
-                    Err(e) if e.is_would_block() => break,
-                    Err(e) => {
-                        tracing::debug!(%pane, error = %e, "a pty read ended");
-                        break;
-                    }
-                }
+            let ended = self.read_pane(
+                (session, pane, handle),
+                PTY_TICK_BUDGET,
+                &mut buf,
+                &mut passthrough,
+            );
+            let exited = self.sup.reap(handle).ok().flatten();
+            if exited.is_some() && !ended {
+                // The child is gone; what it wrote is not. Read it before the
+                // pty is closed, or it is lost with the descriptor.
+                self.read_pane((session, pane, handle), PTY_EXIT_DRAIN, &mut buf, &mut passthrough);
             }
             if !passthrough.is_empty() {
                 for c in self.clients.attached_to(session).collect::<Vec<_>>() {
@@ -3890,11 +4134,46 @@ impl Daemon {
                     }
                 }
             }
-            if let Ok(Some(status)) = self.sup.reap(handle) {
+            if let Some(status) = exited {
                 out.extend(self.pane_exited(session, pane, handle, status, now_ms));
             }
         }
         out
+    }
+
+    /// Read one pane's pty into its grid until it would block, ends, or
+    /// `budget` bytes have gone by. Returns whether it ended — EOF, or the
+    /// `EIO` a pty master reports once the last slave descriptor is closed.
+    fn read_pane(
+        &mut self,
+        (session, pane, handle): (SessionId, PaneId, artm_pty::PtyHandle),
+        budget: usize,
+        buf: &mut [u8],
+        passthrough: &mut Vec<u8>,
+    ) -> bool {
+        let mut read = 0usize;
+        while read < budget {
+            match self.sup.read(handle, buf) {
+                Ok(0) => return true,
+                Ok(n) => {
+                    read += n;
+                    if let Some(s) = self.reg.get_mut(session)
+                        && let Some(p) = s.pane_mut(pane)
+                    {
+                        p.feed(&buf[..n]);
+                        if p.passthrough {
+                            passthrough.extend_from_slice(&buf[..n]);
+                        }
+                    }
+                }
+                Err(e) if e.is_would_block() => return false,
+                Err(e) => {
+                    tracing::debug!(%pane, error = %e, "a pty read ended");
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     fn pane_exited(
@@ -4090,6 +4369,9 @@ impl Daemon {
     /// first for the same reason `close_cgroup` reads them first — the
     /// directory is about to stop existing.
     fn reclaim_due_cgroups(&mut self, now_ms: u64) {
+        // Leaves already killed whose `rmdir` the kernel refused while it tore
+        // them down. Nothing pending is one comparison.
+        self.cgroups.retry_pending();
         if self.cgroup_reclaim.is_empty() {
             return;
         }
@@ -4437,6 +4719,7 @@ impl Daemon {
             runs,
             next_run_slot: self.runs.next_slot(),
             next_pane_slot: self.reg.next_pane_slot(),
+            next_session_slot: self.reg.next_session_slot(),
             worktrees,
             next_worktree_slot: self.worktrees.next_slot(),
         }
@@ -4472,7 +4755,15 @@ impl Daemon {
         // restarted its pane numbering would have that id denote a pane this
         // daemon creates later. The panes themselves are gone — a pty does not
         // outlive its process — so the id must resolve to nothing, forever.
-        self.reg.restore_pane_slot(state.next_pane_slot);
+        if let Err(e) = self.reg.restore_pane_slot(state.next_pane_slot) {
+            warnings.push(e.to_string());
+        }
+        // And the session counter, for the same reason: a restored run names
+        // the session it ran in, and a session this daemon creates must never
+        // be the one that name resolves to.
+        if let Err(e) = self.reg.restore_session_slot(state.next_session_slot) {
+            warnings.push(e.to_string());
+        }
         // Worktrees come back where sessions do not, and the asymmetry is the
         // same one: a worktree is a directory, and a directory survives the
         // process that made it. A restart that forgot them would leave
@@ -4552,6 +4843,52 @@ impl Daemon {
     pub fn wants_frames(&self) -> bool {
         self.reg.iter().any(|(_, s)| s.panes.values().any(|p| p.pty.is_some()))
             || self.clients.iter().any(|(_, c)| c.attached.is_some())
+    }
+
+    /// Forget all but the most recent `keep` concluded runs.
+    ///
+    /// Without this the run table — and `state.json`, which is rewritten from
+    /// it — grows by one record per agent ever started, forever.
+    ///
+    /// **What is never pruned.** A run that is live (anything but `Finished`,
+    /// `Failed` or `Killed`); a run whose pane still exists, because the pane's
+    /// scrollback is what the user is reading and the roster row is how they
+    /// reach it; and a run something is still waiting on — a pending restart,
+    /// a cgroup leaf not yet reclaimed, or an `artm wait` naming it.
+    ///
+    /// **What pruning costs, and how it is recovered.** The run directory is
+    /// left on disk; only the daemon's record goes. A pruned run can no longer
+    /// be carried on with `R` from the roster, because that resolves the
+    /// directory through the record, but its transcript is still listed by
+    /// `artm-agent --list-resumable` — which is what the refusal for a run with
+    /// no record already points at. And because `mint_run` skips any id
+    /// whose directory exists, forgetting a record can never let its id, or its
+    /// directory, be handed to a new run.
+    ///
+    /// Returns how many were forgotten.
+    pub fn prune_concluded_runs(&mut self, keep: usize) -> usize {
+        let mut prunable: Vec<RunId> = self
+            .runs
+            .iter()
+            .filter(|r| {
+                matches!(r.state, TaskState::Finished | TaskState::Failed | TaskState::Killed)
+            })
+            .filter(|r| self.reg.find_pane(r.pane).is_none())
+            .filter(|r| !self.pending_restarts.iter().any(|p| p.previous == r.id))
+            .filter(|r| !self.cgroup_reclaim.iter().any(|(run, _)| *run == r.id))
+            .filter(|r| !self.waits.iter().any(|w| w.run == Some(r.id)))
+            .map(|r| r.id)
+            .collect();
+        if prunable.len() <= keep {
+            return 0;
+        }
+        // Ids are minted in increasing order, so the oldest are first.
+        prunable.sort_unstable();
+        let excess = prunable.len() - keep;
+        for run in prunable.into_iter().take(excess) {
+            self.runs.remove(run);
+        }
+        excess
     }
 }
 
@@ -5097,6 +5434,38 @@ pub(crate) mod tests {
             "and then it goes: {:?}",
             log.borrow()
         );
+    }
+
+    /// Killing a session concludes the runs still going in it, and leaves the
+    /// ones that had already ended as they ended. A `Success` used to become a
+    /// `UserAbort` here.
+    #[test]
+    fn closing_a_session_does_not_rewrite_a_run_that_had_already_ended() {
+        let mut d =
+            daemon_with_cgroups(ScriptedCgroups::default(), artm_config::RunConfig::default());
+        let c = join(&mut d);
+        let session = create(&mut d, c, "work");
+        spawn_claude(&mut d, c, session);
+        spawn_claude(&mut d, c, session);
+        let ids: Vec<RunId> = d.runs.iter().map(|r| r.id).collect();
+        assert_eq!(ids.len(), 2);
+        {
+            let done = d.runs.get_mut(ids[0]).unwrap();
+            done.state = TaskState::Finished;
+            done.outcome = Some(OutcomeClass::Success);
+            done.exit_code = Some(0);
+            done.stop_reason = None;
+        }
+
+        d.handle(c, &ClientMsg::KillSession { session }, 100);
+        let done = d.runs.get(ids[0]).unwrap();
+        assert_eq!(done.state, TaskState::Finished, "an ended run keeps its state");
+        assert_eq!(done.outcome, Some(OutcomeClass::Success), "and its outcome");
+        assert_eq!(done.exit_code, Some(0));
+        assert_eq!(done.stop_reason, None);
+        let live = d.runs.get(ids[1]).unwrap();
+        assert_eq!(live.state, TaskState::Killed, "a run still going is concluded");
+        assert_eq!(live.outcome, Some(OutcomeClass::UserAbort));
     }
 
     /// A spawn that fails leaves no leaf behind: one per failed spawn is how a
@@ -7331,6 +7700,162 @@ pub(crate) mod tests {
         let after = next.reg.get(fresh).and_then(artm_session::Session::focus).unwrap();
         assert_ne!(after, pane, "a pane id in a state file must not be minted again");
         assert!(next.reg.find_pane(pane).is_none(), "the pane it named is gone, and stays gone");
+    }
+
+    /// The session counter, for the pane counter's reason. Session ids came
+    /// from a slot map that started at 0 on every start, so a restored run's
+    /// `session` named the first session the new daemon made.
+    #[test]
+    fn a_restored_daemon_does_not_reissue_a_session_id_a_state_file_names() {
+        let mut d = daemon();
+        let c = join(&mut d);
+        let old = create(&mut d, c, "work");
+        let state = d.state_snapshot(100);
+        assert!(state.next_session_slot > 0, "the counter is written down");
+
+        let mut next = daemon();
+        let (_, warnings) = next.restore(&state, 200);
+        assert!(!warnings.iter().any(|w| w.contains("cannot be honoured")), "{warnings:?}");
+        let c2 = join(&mut next);
+        let fresh = create(&mut next, c2, "work");
+        assert_ne!(fresh, old, "a session id in a state file must not be minted again");
+    }
+
+    /// A state file whose counters no id can be packed from is reported, not
+    /// adopted — adopting it used to make the next split panic.
+    #[test]
+    fn a_state_file_with_an_unpackable_counter_warns_and_the_daemon_still_works() {
+        let state = crate::persist::State {
+            next_pane_slot: u32::MAX,
+            next_session_slot: u32::MAX,
+            next_run_slot: u32::MAX,
+            ..crate::persist::State::default()
+        };
+        let mut d = daemon();
+        let (_, warnings) = d.restore(&state, 0);
+        assert_eq!(
+            warnings.iter().filter(|w| w.contains("cannot be honoured")).count(),
+            2,
+            "{warnings:?}"
+        );
+        let c = join(&mut d);
+        create(&mut d, c, "still-works");
+        assert!(d.runs.next_slot() < u32::MAX);
+    }
+
+    /// A daemon whose state directory is a fresh temporary one, so run
+    /// directories can be made where it will look for them.
+    fn daemon_in(root: &std::path::Path, spec: artm_config::HarnessSpec) -> Daemon {
+        let mut cfg = artm_config::Loader::new(artm_config::Paths::rooted(root))
+            .load()
+            .expect("the defaults must load");
+        cfg.config.harness = vec![spec];
+        let mut sup = MockSupervisor::new();
+        for _ in 0..8 {
+            sup.push_script(alive());
+        }
+        Daemon::new(cfg, Box::new(sup), Box::new(RefusingProber), 0)
+    }
+
+    fn scratch_root(tag: &str) -> std::path::PathBuf {
+        let n = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let p = std::env::temp_dir().join(format!("artmd-{tag}-{}-{n}", std::process::id()));
+        std::fs::create_dir_all(&p).expect("scratch");
+        p
+    }
+
+    /// The whole of H5 in one scenario: the state file is gone, the counter
+    /// starts at 0, and old run directories are on disk. The new run must not
+    /// land in one of them — that is an agent resuming somebody else's
+    /// conversation.
+    #[test]
+    fn a_new_run_never_lands_in_an_existing_run_directory() {
+        let root = scratch_root("rundir-reuse");
+        let mut d = daemon_in(&root, harness_spec("claude", false));
+        // Two directories the counter does not know about.
+        for slot in [0u32, 1] {
+            let dir = d.run_dir_for(<RunId as artm_core::Key>::from_parts(slot, 1));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(artm_run::transcript_path(&dir), b"someone else's\n").unwrap();
+        }
+        let c = join(&mut d);
+        let session = create(&mut d, c, "work");
+        let out = d.handle(
+            c,
+            &ClientMsg::SpawnHarness {
+                session,
+                harness: "claude".to_owned(),
+                label: None,
+                branch: None,
+            },
+            20,
+        );
+        assert!(!only(&out, c).iter().any(|m| matches!(m, DaemonMsg::Error { .. })), "{out:?}");
+        let run = d.runs.iter().next().expect("a run");
+        assert_eq!(artm_core::Key::slot(run.id), 2, "ids with a directory are skipped");
+        assert!(!run.run_dir.as_ref().unwrap().exists(), "and the directory is a fresh one");
+
+        // And the floor a restart computes from disk is past all of them.
+        let mut again = daemon_in(&root, harness_spec("claude", false));
+        std::fs::create_dir_all(again.run_dir_for(<RunId as artm_core::Key>::from_parts(9, 1)))
+            .unwrap();
+        assert_eq!(again.floor_run_counter_from_disk(), 10);
+        assert_eq!(again.runs.next_slot(), 10);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Concluded runs are forgotten past a bound, oldest first, and never a
+    /// live one or one whose pane is still on screen.
+    #[test]
+    fn only_the_oldest_concluded_runs_with_no_pane_are_pruned() {
+        let mut d = daemon();
+        let c = join(&mut d);
+        let session = create(&mut d, c, "work");
+        let visible = first_pane(&d, session);
+        let gone = PaneId::from_parts(9_999, 1);
+        let mut ids = Vec::new();
+        for (i, (state, pane)) in [
+            (TaskState::Killed, gone),
+            (TaskState::Failed, gone),
+            (TaskState::Working, gone),
+            (TaskState::Finished, visible),
+            (TaskState::Finished, gone),
+            (TaskState::Killed, gone),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let id = d.runs.next_id();
+            ids.push(id);
+            d.runs.insert(RunRecord {
+                id,
+                session,
+                pane,
+                label: Some(format!("r{i}")),
+                harness: None,
+                run_dir: None,
+                worktree: None,
+                state,
+                started_ms: 0,
+                state_since_ms: 0,
+                question: None,
+                summary: None,
+                stop_reason: None,
+                exit_code: None,
+                outcome: None,
+                peak_memory: None,
+                peak_pids: None,
+                reporters: BTreeMap::new(),
+                detected: None,
+            });
+        }
+        // Prunable: 0, 1, 4, 5. Keep two of them: the two newest.
+        assert_eq!(d.prune_concluded_runs(2), 2);
+        let left: Vec<RunId> = d.runs.iter().map(|r| r.id).collect();
+        assert_eq!(left, vec![ids[2], ids[3], ids[4], ids[5]], "the oldest concluded went");
+        assert_eq!(d.prune_concluded_runs(2), 0, "and the bound is now met");
     }
 
     // ---- geometry ----
@@ -9904,5 +10429,197 @@ pub(crate) mod tests {
             "the asker's acknowledgement is the plain message `artm kill` prints off"
         );
         assert_eq!(reason_sent_to(&out, asker), None, "the asker is not told news it sent");
+    }
+
+    // ---- draining ptys ----
+
+    /// `n` numbered lines and then a marker, as one chunk of pty output.
+    fn many_lines(n: usize, marker: &str) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        for i in 0..n {
+            bytes.extend_from_slice(format!("line {i:06} of some output\r\n").as_bytes());
+        }
+        bytes.extend_from_slice(marker.as_bytes());
+        bytes
+    }
+
+    fn shows(d: &Daemon, pane: PaneId, marker: &str) -> bool {
+        d.reg
+            .find_pane(pane)
+            .is_some_and(|(_, p)| p.grid.tail_lines(24).iter().any(|l| l.contains(marker)))
+    }
+
+    /// A pty hands over about 4 KiB per read whatever the buffer. The drain
+    /// used to stop at the first read shorter than its buffer, which on a real
+    /// pty is every read: one read per pane per tick.
+    #[test]
+    fn one_tick_reads_past_a_short_read_until_the_pty_would_block() {
+        let mut sup = MockSupervisor::new();
+        sup.read_cap = Some(4096);
+        sup.push_script(Script::stream([many_lines(2000, "THE-END")]));
+        let mut d = daemon_with(sup, Box::new(RefusingProber));
+        let c = join(&mut d);
+        let session = create(&mut d, c, "work");
+        let pane = first_pane(&d, session);
+        d.tick(1);
+        assert!(shows(&d, pane, "THE-END"), "the whole burst is read in one tick");
+    }
+
+    /// One pane writing without pause gets its budget and no more, so the
+    /// others — and the frame — are not starved behind it.
+    #[test]
+    fn a_pane_is_read_for_at_most_its_budget_per_tick() {
+        let big = many_lines(PTY_TICK_BUDGET / 30 + 20_000, "THE-END");
+        assert!(big.len() > PTY_TICK_BUDGET);
+        let mut sup = MockSupervisor::new();
+        sup.read_cap = Some(4096);
+        sup.push_script(Script::stream([big]));
+        let mut d = daemon_with(sup, Box::new(RefusingProber));
+        let c = join(&mut d);
+        let session = create(&mut d, c, "work");
+        let pane = first_pane(&d, session);
+        d.tick(1);
+        assert!(!shows(&d, pane, "THE-END"), "a tick stops at the budget");
+        d.tick(2);
+        assert!(shows(&d, pane, "THE-END"), "and the next tick carries on");
+    }
+
+    /// A child that exits with output still in its pty — reaped before
+    /// anybody read it, which is the kernel's order — has all of it read
+    /// before the pty is closed. The compiler error printed on the way out is
+    /// the output somebody is waiting for.
+    #[test]
+    fn a_dying_childs_last_output_is_read_before_its_pty_is_closed() {
+        // More than a tick's budget, so the exit drain is what reads the tail.
+        let last = many_lines(PTY_TICK_BUDGET / 30 + 20_000, "error: THE-END");
+        let mut sup = MockSupervisor::new();
+        sup.read_cap = Some(4096);
+        sup.reap_before_drain = true;
+        sup.push_script(alive());
+        sup.push_script(Script::stream([last]).exiting(1));
+        let mut cfg = config();
+        cfg.config.harness = vec![harness_spec("claude", false)];
+        let mut d = Daemon::new(cfg, Box::new(sup), Box::new(RefusingProber), 0);
+        let c = join(&mut d);
+        let session = create(&mut d, c, "work");
+        spawn_claude(&mut d, c, session);
+        let pane = d.runs.iter().next().expect("a run").pane;
+
+        d.tick(1);
+        let p = d.reg.find_pane(pane).map(|(_, p)| p).expect("a run's pane is kept");
+        assert!(p.exit.is_some(), "the child was reaped");
+        assert!(p.pty.is_none(), "and its pty closed");
+        assert!(shows(&d, pane, "error: THE-END"), "with its last output read first");
+    }
+
+    // ---- client sizes ----
+
+    /// A client's size becomes an allocation in every pane of the session,
+    /// so it is clamped where it arrives. A resize to 65535x65535 used to ask
+    /// for tens of gigabytes.
+    #[test]
+    fn a_client_size_past_the_bounds_is_clamped_at_create_attach_and_resize() {
+        let huge = Size::new(u16::MAX, u16::MAX);
+        let bound = Size::new(MAX_COLS, MAX_ROWS);
+        let mut d = daemon();
+        let c = join(&mut d);
+        let out = d.handle(
+            c,
+            &ClientMsg::CreateSession {
+                name: Some("big".to_owned()),
+                cwd: Some("/tmp".to_owned()),
+                size: huge,
+                branch: None,
+                from_ref: None,
+            },
+            10,
+        );
+        assert!(!only(&out, c).iter().any(|m| matches!(m, DaemonMsg::Error { .. })), "{out:?}");
+        let session = d.reg.find_by_name("big").expect("created");
+        let pane = first_pane(&d, session);
+        let size = |d: &Daemon| d.reg.find_pane(pane).unwrap().1.grid.size();
+        assert!(size(&d).cols <= MAX_COLS && size(&d).rows <= MAX_ROWS, "{:?}", size(&d));
+
+        let caps = ClientCaps { size: huge, ..caps() };
+        d.handle(c, &ClientMsg::Attach { session: Some(session), caps, passthrough: false }, 11);
+        assert_eq!(d.areas.get(&session), Some(&bound), "an attach is clamped");
+        assert!(size(&d).cols <= MAX_COLS && size(&d).rows <= MAX_ROWS, "{:?}", size(&d));
+
+        d.handle(c, &ClientMsg::Resize { size: Size::new(80, 24) }, 12);
+        d.tick(13);
+        d.handle(c, &ClientMsg::Resize { size: huge }, 14);
+        d.tick(15);
+        assert_eq!(d.areas.get(&session), Some(&bound), "a resize is clamped");
+        assert!(size(&d).cols <= MAX_COLS && size(&d).rows <= MAX_ROWS, "{:?}", size(&d));
+        assert_eq!(clamp_client_size(Size::new(200, 50)), Size::new(200, 50), "a real one is not");
+    }
+
+    // ---- worktree adds off the loop ----
+
+    /// An adder that takes the job and answers later, like the real one.
+    #[derive(Debug, Default)]
+    struct DeferringAdder {
+        jobs: std::rc::Rc<std::cell::RefCell<Vec<(u64, crate::addwt::AddJob)>>>,
+    }
+
+    impl crate::addwt::Adder for DeferringAdder {
+        fn add(
+            &mut self,
+            ticket: u64,
+            job: crate::addwt::AddJob,
+            _git: &dyn artm_worktree::GitBackend,
+        ) -> Option<crate::addwt::Added> {
+            self.jobs.borrow_mut().push((ticket, job));
+            None
+        }
+    }
+
+    /// `git worktree add` used to run inside `handle`, so starting an agent
+    /// froze every session until the checkout finished. Now the request
+    /// returns at once with nothing started, and the spawn completes when the
+    /// add does.
+    #[test]
+    fn a_harness_worktree_is_made_off_the_loop_and_the_spawn_finishes_when_it_lands() {
+        let adder = DeferringAdder::default();
+        let jobs = std::rc::Rc::clone(&adder.jobs);
+        let mut d = daemon_with_harness(harness_spec("claude", true), ScriptedGit::default())
+            .with_adder(Box::new(adder));
+        let c = join(&mut d);
+        let session = create(&mut d, c, "work");
+        let msg = |label: &str| ClientMsg::SpawnHarness {
+            session,
+            harness: "claude".to_owned(),
+            label: Some(label.to_owned()),
+            branch: None,
+        };
+
+        let out = d.handle(c, &msg("first"), 20);
+        assert!(out.is_empty(), "nothing is owed until git answers: {out:?}");
+        assert_eq!(d.runs.len(), 0, "and nothing was started");
+        let (ticket, job) = jobs.borrow()[0].clone();
+        assert!(job.branch.starts_with("artm/claude-"), "{job:?}");
+
+        let out =
+            d.worktree_added(crate::addwt::Added { ticket, job: job.clone(), result: Ok(()) }, 30);
+        assert!(!only(&out, c).iter().any(|m| matches!(m, DaemonMsg::Error { .. })), "{out:?}");
+        let run = d.runs.iter().next().expect("the spawn finished");
+        assert_eq!(run.label.as_deref(), Some("first"));
+        assert_eq!(d.worktree_listing().len(), 1, "and the worktree is recorded");
+
+        // A failed add is a refusal, with git's sentence in it.
+        d.handle(c, &msg("second"), 40);
+        let (ticket, job) = jobs.borrow()[1].clone();
+        let out = d.worktree_added(
+            crate::addwt::Added { ticket, job, result: Err("not a git repository".to_owned()) },
+            50,
+        );
+        assert!(
+            only(&out, c).iter().any(|m| matches!(
+                m,
+                DaemonMsg::Error { code: ErrorCode::Refused, text } if text.contains("not a git repository")
+            )),
+            "{out:?}"
+        );
+        assert_eq!(d.runs.len(), 1, "and nothing more was started");
     }
 }

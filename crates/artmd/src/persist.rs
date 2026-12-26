@@ -19,10 +19,29 @@
 //! is gone". The alternative — presenting a run as `Working` when nothing is
 //! working on it — would be artm asserting something it did not observe.
 //!
-//! Writes are atomic: a temporary file in the same directory, then a rename. A
-//! corrupt file degrades to "no prior state" with a warning rather than
+//! Writes are atomic **and durable**: a temporary file in the same directory,
+//! `fsync`ed, renamed over the target, and the directory `fsync`ed after the
+//! rename. Without the two syncs a crash can leave a zero-length or torn
+//! `state.json` behind a rename the kernel had already reported done.
+//!
+//! A corrupt file degrades to "no prior state" with a warning rather than
 //! stopping startup, because a daemon that will not start is worse than a
-//! daemon that has forgotten.
+//! daemon that has forgotten. It is **moved aside** to
+//! `state-<session>.json.corrupt-<ms>` rather than left to be overwritten, so
+//! whatever it still holds can be read by a person. And forgetting must not
+//! mean renumbering: a run's directory is named after its id, so the daemon
+//! rebuilds its run counter from the `artmd-*` directories on disk
+//! ([`run_slot_floor`]) — otherwise the next run would land in an old run's
+//! directory and resume a conversation that is not its own.
+//!
+//! ## One file per daemon
+//!
+//! The file is named after the daemon's `--session`
+//! ([`state_file`]), because two daemons with different session names are two
+//! independent sets of sessions, runs and counters, and sharing one file made
+//! each overwrite the other's every ten seconds. A `state.json` from before
+//! this is adopted by the default session's daemon on its first start, and by
+//! no other.
 
 use std::path::{Path, PathBuf};
 
@@ -148,6 +167,14 @@ pub struct State {
     /// every session anyway, so there is no number in it to honour.
     #[serde(default)]
     pub next_pane_slot: u32,
+    /// The next session slot, for the pane counter's reason: every `RunState`
+    /// names the session it ran in, and session ids used to come from a slot
+    /// map that started at 0 on every start — so a restored run's session id
+    /// denoted the first session the new daemon made.
+    ///
+    /// `#[serde(default)]` so an older file still reads.
+    #[serde(default)]
+    pub next_session_slot: u32,
 }
 
 /// One worktree's record, as the state file keeps it.
@@ -177,74 +204,179 @@ impl Default for State {
             worktrees: Vec::new(),
             next_worktree_slot: 0,
             next_pane_slot: 0,
+            next_session_slot: 0,
         }
     }
 }
 
-/// Where the state file lives under the state directory.
+/// The file every daemon shared before the session name was in the path.
 #[must_use]
-pub fn state_file(state_dir: &Path) -> PathBuf {
+pub fn legacy_state_file(state_dir: &Path) -> PathBuf {
     state_dir.join("state.json")
 }
 
-/// Write state atomically: temp file beside the target, then rename.
+/// Where the state file of the daemon serving `session` lives.
+///
+/// `state-<session>.json`, with every byte outside `[A-Za-z0-9._-]`
+/// percent-encoded so a session name can neither leave the directory nor
+/// collide with another name: `a/b` and `a_b` are two files.
+#[must_use]
+pub fn state_file(state_dir: &Path, session: &str) -> PathBuf {
+    use std::fmt::Write as _;
+    let mut name = String::from("state-");
+    for b in session.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-') {
+            name.push(char::from(b));
+        } else {
+            let _ = write!(name, "%{b:02X}");
+        }
+    }
+    name.push_str(".json");
+    state_dir.join(name)
+}
+
+/// Write state atomically and durably: temp file beside the target, `fsync`,
+/// rename, `fsync` the directory.
 ///
 /// Beside, not in `/tmp`: `rename` is only atomic within a filesystem, and a
 /// state directory on a different mount from the temp directory would turn this
-/// into a copy that can be interrupted half-way.
-pub fn save(state_dir: &Path, state: &State) -> Result<()> {
+/// into a copy that can be interrupted half-way. The file is synced before the
+/// rename so the name never points at blocks that were not written, and the
+/// directory after it so the rename itself survives a crash.
+pub fn save(state_dir: &Path, session: &str, state: &State) -> Result<()> {
+    use std::io::Write as _;
     std::fs::create_dir_all(state_dir)?;
-    let target = state_file(state_dir);
+    let target = state_file(state_dir, session);
     let tmp = target.with_extension(format!("tmp{}", std::process::id()));
     let json = serde_json::to_vec_pretty(state)
         .map_err(|e| artm_core::Error::Config(format!("serialising daemon state: {e}")))?;
-    std::fs::write(&tmp, &json)?;
-    std::fs::rename(&tmp, &target)?;
+    let written = (|| -> std::io::Result<()> {
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(&json)?;
+        f.sync_all()?;
+        drop(f);
+        std::fs::rename(&tmp, &target)?;
+        std::fs::File::open(state_dir)?.sync_all()
+    })();
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    written?;
     Ok(())
+}
+
+/// Move a state file that could not be used out of the way, keeping it.
+///
+/// Returns where it went. The next save would otherwise overwrite the only
+/// copy of whatever the file still held.
+fn set_aside(path: &Path, now_ms: u64) -> Option<PathBuf> {
+    let mut aside = path.as_os_str().to_owned();
+    aside.push(format!(".corrupt-{now_ms}"));
+    let aside = PathBuf::from(aside);
+    std::fs::rename(path, &aside).ok().map(|()| aside)
+}
+
+/// The run slot a daemon must start at, given the run directories on disk.
+///
+/// One past the highest slot of any `artmd-<raw id>` directory under
+/// `runs_dir`, or 0. This is the counter that matters when the state file is
+/// lost: a run directory is named after the run's id, so a counter that
+/// restarted below an existing directory would send the next run into an old
+/// run's transcript. A directory whose name does not parse is ignored; an
+/// unreadable `runs_dir` is 0, and the per-mint check in the daemon still
+/// refuses to reuse a directory that exists.
+#[must_use]
+pub fn run_slot_floor(runs_dir: &Path) -> u32 {
+    let Ok(entries) = std::fs::read_dir(runs_dir) else { return 0 };
+    entries
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name();
+            let raw: u64 = name.to_str()?.strip_prefix("artmd-")?.parse().ok()?;
+            let id = RunId::from_raw(raw)?;
+            artm_core::Key::slot(id).checked_add(1)
+        })
+        .max()
+        .unwrap_or(0)
+}
+
+/// What [`load`] found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Loaded {
+    pub state: State,
+    /// Things a person should be told, for the log.
+    pub warnings: Vec<String>,
+    /// Whether a state file existed and could not be used — torn, corrupt,
+    /// unreadable or from another version. The counters in `state` are then
+    /// zero and must be rebuilt from what is on disk.
+    pub failed: bool,
 }
 
 /// Read state back, degrading to none.
 ///
-/// Returns `(state, warnings)`. A missing file is not a warning — a first start
-/// is the normal case — but a corrupt or future-versioned one is, because
-/// silently forgetting a user's sessions is the kind of thing they should be
-/// told about.
+/// A missing file is not a warning — a first start is the normal case — but a
+/// corrupt or future-versioned one is, because silently forgetting a user's
+/// sessions is the kind of thing they should be told about. Such a file is
+/// moved aside (to `state-<session>.json.corrupt-<ms>`) rather than left for the next save to
+/// overwrite.
+///
+/// The default session adopts the pre-session-name `state.json` when its own
+/// file does not exist yet. No other session does: that file was written by
+/// whichever daemon saved last, and only the default one can claim it without
+/// guessing.
 #[must_use]
-pub fn load(state_dir: &Path) -> (State, Vec<String>) {
-    let path = state_file(state_dir);
+pub fn load(state_dir: &Path, session: &str, now_ms: u64) -> Loaded {
+    let path = state_file(state_dir, session);
+    let mut warnings = Vec::new();
+    if session == artm_proto::DEFAULT_SESSION && !path.exists() {
+        let legacy = legacy_state_file(state_dir);
+        if legacy.exists() {
+            match std::fs::rename(&legacy, &path) {
+                Ok(()) => warnings.push(format!(
+                    "{} was adopted as {}; state is now kept per session",
+                    legacy.display(),
+                    path.display()
+                )),
+                Err(e) => warnings.push(format!(
+                    "{} could not be moved to {} ({e}); starting with no prior state",
+                    legacy.display(),
+                    path.display()
+                )),
+            }
+        }
+    }
+    let fail = |mut warnings: Vec<String>, why: String| {
+        let kept = set_aside(&path, now_ms)
+            .map_or_else(String::new, |aside| format!("; it was kept as {}", aside.display()));
+        warnings.push(format!("{why}; starting with no prior state{kept}"));
+        Loaded { state: State::default(), warnings, failed: true }
+    };
     let bytes = match std::fs::read(&path) {
         Ok(b) => b,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return (State::default(), Vec::new());
+            return Loaded { state: State::default(), warnings, failed: false };
         }
         Err(e) => {
-            return (
-                State::default(),
-                vec![format!(
-                    "{} could not be read ({e}); starting with no prior state",
-                    path.display()
-                )],
-            );
+            // Not set aside: a file that cannot be read cannot be moved
+            // knowingly either, and the error may be transient.
+            warnings.push(format!(
+                "{} could not be read ({e}); starting with no prior state",
+                path.display()
+            ));
+            return Loaded { state: State::default(), warnings, failed: true };
         }
     };
     match serde_json::from_slice::<State>(&bytes) {
-        Ok(s) if s.version == STATE_VERSION => (s, Vec::new()),
-        Ok(s) => (
-            State::default(),
-            vec![format!(
-                "{} is version {} and this daemon writes version {STATE_VERSION}; starting with \
-                 no prior state",
+        Ok(s) if s.version == STATE_VERSION => Loaded { state: s, warnings, failed: false },
+        Ok(s) => fail(
+            warnings,
+            format!(
+                "{} is version {} and this daemon writes version {STATE_VERSION}",
                 path.display(),
                 s.version
-            )],
+            ),
         ),
-        Err(e) => (
-            State::default(),
-            vec![format!(
-                "{} is not valid daemon state ({e}); starting with no prior state",
-                path.display()
-            )],
-        ),
+        Err(e) => fail(warnings, format!("{} is not valid daemon state ({e})", path.display())),
     }
 }
 
@@ -305,36 +437,49 @@ mod tests {
             }],
             next_worktree_slot: 1,
             next_pane_slot: 1,
+            next_session_slot: 1,
         }
     }
+
+    const S: &str = artm_proto::DEFAULT_SESSION;
 
     #[test]
     fn state_survives_a_round_trip_through_the_file() {
         let dir = scratch("persist-round");
-        save(&dir, &sample()).expect("save");
-        let (back, warnings) = load(&dir);
-        assert_eq!(back, sample());
-        assert!(warnings.is_empty(), "{warnings:?}");
+        save(&dir, S, &sample()).expect("save");
+        let loaded = load(&dir, S, 0);
+        assert_eq!(loaded.state, sample());
+        assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
+        assert!(!loaded.failed);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn a_first_start_finds_nothing_and_says_nothing() {
         let dir = scratch("persist-empty");
-        let (state, warnings) = load(&dir);
-        assert_eq!(state, State::default());
-        assert!(warnings.is_empty(), "a missing state file is the normal first start");
+        let loaded = load(&dir, S, 0);
+        assert_eq!(loaded.state, State::default());
+        assert!(loaded.warnings.is_empty(), "a missing state file is the normal first start");
+        assert!(!loaded.failed, "and nothing failed");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A corrupt file is kept, under a name the next save will not write to.
+    /// It used to stay where it was and be overwritten ten seconds later, which
+    /// destroyed the only copy of whatever it still held.
     #[test]
-    fn a_corrupt_state_file_warns_and_does_not_stop_a_start() {
+    fn a_corrupt_state_file_is_set_aside_rather_than_overwritten() {
         let dir = scratch("persist-corrupt");
-        std::fs::write(state_file(&dir), b"{ this is not json").expect("write");
-        let (state, warnings) = load(&dir);
-        assert_eq!(state, State::default(), "degraded to no prior state");
-        assert_eq!(warnings.len(), 1);
-        assert!(warnings[0].contains("not valid daemon state"), "{:?}", warnings[0]);
+        std::fs::write(state_file(&dir, S), b"{ this is not json").expect("write");
+        let loaded = load(&dir, S, 1234);
+        assert_eq!(loaded.state, State::default(), "degraded to no prior state");
+        assert!(loaded.failed, "and says the counters must be rebuilt");
+        assert_eq!(loaded.warnings.len(), 1);
+        assert!(loaded.warnings[0].contains("not valid daemon state"), "{:?}", loaded.warnings);
+        let aside = dir.join(format!("state-{S}.json.corrupt-1234"));
+        assert_eq!(std::fs::read(&aside).expect("kept"), b"{ this is not json");
+        assert!(loaded.warnings[0].contains("corrupt-1234"), "and says where");
+        assert!(!state_file(&dir, S).exists(), "the next save writes a fresh file");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -343,10 +488,57 @@ mod tests {
         let dir = scratch("persist-future");
         let mut future = sample();
         future.version = STATE_VERSION + 7;
-        save(&dir, &future).expect("save");
-        let (state, warnings) = load(&dir);
-        assert_eq!(state, State::default());
-        assert!(warnings[0].contains("version"), "{:?}", warnings[0]);
+        save(&dir, S, &future).expect("save");
+        let loaded = load(&dir, S, 5);
+        assert_eq!(loaded.state, State::default());
+        assert!(loaded.failed);
+        assert!(loaded.warnings[0].contains("version"), "{:?}", loaded.warnings[0]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Two daemons with different `--session` names keep two files, and only
+    /// the default one adopts the file they all used to share.
+    #[test]
+    fn state_is_kept_per_session_and_the_default_adopts_the_old_shared_file() {
+        let dir = scratch("persist-session");
+        let mut shared = sample();
+        shared.next_run_slot = 77;
+        std::fs::write(legacy_state_file(&dir), serde_json::to_vec(&shared).unwrap()).unwrap();
+
+        let other = load(&dir, "work", 0);
+        assert_eq!(other.state, State::default(), "another session does not claim it");
+        assert!(legacy_state_file(&dir).exists(), "and does not move it");
+
+        let default = load(&dir, S, 0);
+        assert_eq!(default.state.next_run_slot, 77, "the default session adopts it");
+        assert!(!legacy_state_file(&dir).exists());
+        assert!(state_file(&dir, S).exists());
+
+        let mut mine = sample();
+        mine.next_run_slot = 5;
+        save(&dir, "work", &mine).unwrap();
+        assert_eq!(load(&dir, "work", 0).state.next_run_slot, 5);
+        assert_eq!(load(&dir, S, 0).state.next_run_slot, 77, "neither overwrote the other");
+
+        assert_ne!(state_file(&dir, "a/b"), state_file(&dir, "a_b"));
+        assert_eq!(state_file(&dir, "../x").parent(), Some(dir.as_path()), "it stays put");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The run counter is rebuilt from the run directories, so a lost state
+    /// file cannot send a new run into an old run's directory.
+    #[test]
+    fn the_run_counter_floor_is_one_past_the_highest_run_directory() {
+        let dir = scratch("persist-floor");
+        assert_eq!(run_slot_floor(&dir.join("absent")), 0);
+        for slot in [0u32, 4, 2] {
+            let raw = RunId::from_parts(slot, 1).raw();
+            std::fs::create_dir_all(dir.join(format!("artmd-{raw}"))).unwrap();
+        }
+        std::fs::create_dir_all(dir.join("12345")).unwrap();
+        std::fs::create_dir_all(dir.join("artmd-junk")).unwrap();
+        std::fs::create_dir_all(dir.join("artmd-0")).unwrap();
+        assert_eq!(run_slot_floor(&dir), 5);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -355,17 +547,17 @@ mod tests {
     #[test]
     fn saving_twice_leaves_one_file_and_no_temporaries() {
         let dir = scratch("persist-atomic");
-        save(&dir, &sample()).expect("first");
+        save(&dir, S, &sample()).expect("first");
         let mut second = sample();
         second.saved_ms = 9;
-        save(&dir, &second).expect("second");
+        save(&dir, S, &second).expect("second");
         let entries: Vec<String> = std::fs::read_dir(&dir)
             .expect("read_dir")
             .flatten()
             .map(|e| e.file_name().to_string_lossy().into_owned())
             .collect();
-        assert_eq!(entries, vec!["state.json".to_owned()], "{entries:?}");
-        assert_eq!(load(&dir).0.saved_ms, 9);
+        assert_eq!(entries, vec![format!("state-{S}.json")], "{entries:?}");
+        assert_eq!(load(&dir, S, 0).state.saved_ms, 9);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

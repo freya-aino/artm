@@ -160,6 +160,9 @@ struct ActiveTurn {
     /// Set once the ladder has been started, so an outcome can say so.
     interrupted_with: Option<InterruptLevel>,
     interrupt_at: Option<Instant>,
+    /// The highest rung the ladder may climb to for this turn. `Kill` unless
+    /// the caller set one with [`AgentShell::interrupt_up_to`].
+    interrupt_ceiling: InterruptLevel,
     /// True once artm has asked for a detach and is waiting for the end record.
     detaching: bool,
     /// Reported to the model: this turn's text may contain a job's output.
@@ -373,6 +376,7 @@ impl AgentShell {
             last_output: now,
             interrupted_with: None,
             interrupt_at: None,
+            interrupt_ceiling: InterruptLevel::Kill,
             detaching: false,
             contaminated_by: self.jobs.iter().filter(|j| j.is_live()).map(|j| j.id).collect(),
             stdin_reported: false,
@@ -629,13 +633,34 @@ impl AgentShell {
         self.expire_jobs(sup, now);
 
         // Escalate an interrupt that did not take.
-        let escalate = self
-            .active
-            .as_ref()
-            .and_then(|t| t.interrupt_at.filter(|at| *at <= now).and(t.interrupted_with));
-        if let Some(level) = escalate {
+        let escalate = self.active.as_ref().and_then(|t| {
+            t.interrupt_at
+                .filter(|at| *at <= now)
+                .and(t.interrupted_with)
+                .map(|l| (l, t.interrupt_ceiling))
+        });
+        if let Some((level, ceiling)) = escalate {
             match level.escalate() {
-                Some(next) => self.send_interrupt(sup, next, now)?,
+                Some(next) if next <= ceiling => match self.send_interrupt(sup, next, now) {
+                    Ok(()) => {}
+                    // The shell is back in the foreground: the command has
+                    // ended and its end record is on the way. Nothing is left
+                    // to signal, and the turn is not broken.
+                    Err(Error::Refused(_)) => {
+                        if let Some(t) = self.active.as_mut() {
+                            t.interrupt_at = None;
+                        }
+                    }
+                    Err(e) => return Err(e),
+                },
+                // At the ceiling the caller set: the ladder stops here and the
+                // command is left to end on its own.
+                Some(_) => {
+                    tracing::info!(?ceiling, "the interrupt ladder reached its ceiling");
+                    if let Some(t) = self.active.as_mut() {
+                        t.interrupt_at = None;
+                    }
+                }
                 None => {
                     // The ladder is exhausted and the shell never came back.
                     let reason = "the command survived SIGKILL and the shell never \
@@ -725,6 +750,25 @@ impl AgentShell {
         // the shell carries on to emit its end record and draw a prompt.
         write_all(sup, self.handle, &[SUSPEND_BYTE])?;
         Ok(())
+    }
+
+    /// Start the interrupt ladder at `level`, and let [`Self::on_deadline`]
+    /// escalate it no higher than `ceiling`.
+    ///
+    /// For a caller with a configured ceiling (`shell.interrupt_max`): the
+    /// first rung is `level`, each later one comes `interrupt_step` after the
+    /// last, and the ladder stops at `ceiling` rather than climbing to
+    /// `SIGKILL`. `level` above `ceiling` is clamped to it.
+    pub fn interrupt_up_to(
+        &mut self,
+        sup: &mut dyn PtySupervisor,
+        level: InterruptLevel,
+        ceiling: InterruptLevel,
+    ) -> Result<Vec<ShellEvent>> {
+        if let Some(t) = self.active.as_mut() {
+            t.interrupt_ceiling = ceiling;
+        }
+        self.interrupt(sup, level.min(ceiling))
     }
 
     /// Start or advance the interrupt ladder.

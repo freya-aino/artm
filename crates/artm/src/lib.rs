@@ -67,6 +67,7 @@ pub mod keys;
 pub mod mirror;
 pub mod out;
 pub mod paint;
+pub mod pending;
 pub mod picker;
 pub mod prompt;
 pub mod select;

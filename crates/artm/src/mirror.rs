@@ -197,6 +197,16 @@ pub struct PaneMirror {
     /// scrollback alone but a resize need not, and a counter read absolutely
     /// would walk backwards the one time it mattered.
     archived_mark: u64,
+    /// Set by [`Self::want_window`] when a scroll into history goes out,
+    /// cleared by [`Self::to_bottom`]: whether a window is wanted at all.
+    ///
+    /// A window still in flight when the user left history — the answer to a
+    /// scroll sent a moment earlier — must not put the pane back into
+    /// scrollback, or the pane sits frozen on the past with nothing on screen
+    /// to say why. The wire carries no request id to match a window to its
+    /// scroll, so the client records whether it *wants* one, and drops the
+    /// rest.
+    window_wanted: bool,
 }
 
 impl PaneMirror {
@@ -221,6 +231,7 @@ impl PaneMirror {
             scroll: None,
             scrolled: 0,
             archived_mark: 0,
+            window_wanted: false,
         }
     }
 
@@ -323,6 +334,20 @@ impl PaneMirror {
     /// would lose the user's place every time a delta was dropped.
     pub fn to_bottom(&mut self) {
         self.scroll = None;
+        self.window_wanted = false;
+    }
+
+    /// A scroll into history went out, so the window that answers it is
+    /// wanted, until [`Self::to_bottom`] says otherwise.
+    pub fn want_window(&mut self) {
+        self.window_wanted = true;
+    }
+
+    /// Whether a window would be adopted if one arrived now: a scroll into
+    /// history was asked for and not abandoned since.
+    #[must_use]
+    pub const fn wants_window(&self) -> bool {
+        self.window_wanted
     }
 
     /// Adopt a window of history the daemon served.
@@ -332,7 +357,14 @@ impl PaneMirror {
     /// of the transcript, not a strip floating in a blank pane. The region is
     /// kept as served — never as asked for — because it is the only honest
     /// answer to "how far back am I, and was there that much?".
+    ///
+    /// A window nobody wants — one arriving after [`Self::to_bottom`] with no
+    /// scroll asked for since — is dropped: it answers a question the user
+    /// has stopped asking.
     pub fn apply_window(&mut self, snap: &Snapshot) -> Result<()> {
+        if !self.window_wanted {
+            return Ok(());
+        }
         let mut local = snap.clone();
         local.region = Region {
             top: 0,
@@ -570,6 +602,13 @@ impl Mirror {
     pub fn to_bottom(&mut self, pane: PaneId) {
         if let Some(m) = self.panes.get_mut(&pane) {
             m.to_bottom();
+        }
+    }
+
+    /// A scroll into `pane`'s history went out. See [`PaneMirror::want_window`].
+    pub fn want_window(&mut self, pane: PaneId) {
+        if let Some(m) = self.panes.get_mut(&pane) {
+            m.want_window();
         }
     }
 
@@ -1138,6 +1177,9 @@ mod tests {
             daemon.feed(format!("line {i}\r\n").as_bytes());
         }
         m.apply_snapshot(pane(1), &daemon.snapshot(Region::viewport(SCREEN))).unwrap();
+        // The client has asked to scroll: every test here is about the window
+        // that answers it.
+        m.want_window(pane(1));
         (m, daemon)
     }
 
@@ -1233,6 +1275,24 @@ mod tests {
         m.to_bottom(pane(1));
         assert!(!m.get(pane(1)).unwrap().is_scrolled());
         assert!(m.needing_scroll_refresh().is_empty());
+    }
+
+    /// A window still in flight when the user went back to the bottom answers
+    /// a scroll they have abandoned. Adopting it put the pane back into
+    /// history and left it frozen there.
+    #[test]
+    fn a_window_arriving_after_the_user_went_to_the_bottom_is_dropped() {
+        let (mut m, daemon) = with_history(60);
+        m.to_bottom(pane(1));
+        m.handle(&DaemonMsg::Snapshot { pane: pane(1), grid: Box::new(window(&daemon, 8)) })
+            .unwrap();
+        assert!(!m.get(pane(1)).unwrap().is_scrolled(), "the late window must not be adopted");
+
+        // Asking again is what makes the next window wanted.
+        m.want_window(pane(1));
+        m.handle(&DaemonMsg::Snapshot { pane: pane(1), grid: Box::new(window(&daemon, 8)) })
+            .unwrap();
+        assert!(m.get(pane(1)).unwrap().is_scrolled());
     }
 
     // ---- the absolute line frame ----

@@ -158,6 +158,11 @@ pub struct Spaces {
     /// has no sessions" from "nobody has asked yet", which look the same in an
     /// empty vector and read very differently in a pane.
     listed: bool,
+    /// Sessions a `SessionPaths` answer arrived without. The daemon has said
+    /// it does not know their folder, so asking again would be asked forever;
+    /// see [`Self::wants_paths`]. Counts need no such set: a listing either
+    /// counts a session or drops it, see [`Self::merge`].
+    paths_absent: Vec<SessionId>,
 }
 
 /// The glyph a pane count is drawn with, the same one the sidebar's own
@@ -203,15 +208,24 @@ impl Spaces {
                 space.cwd = Some(path.cwd.clone());
             }
         }
+        // The answer is the daemon's whole knowledge as of now: a session
+        // listed here and still without a folder has none to give, and is
+        // not asked about again.
+        self.paths_absent =
+            self.spaces.iter().filter(|s| s.cwd.is_none()).map(|s| s.session).collect();
     }
 
     /// Whether any listed space is still waiting for its folder.
     ///
     /// What the client asks before asking the daemon again: a session created
     /// while attached has a name and no path until the next answer arrives.
+    ///
+    /// A space the last answer already left without a folder is not waiting:
+    /// the daemon has said it does not know, and asking on every event batch
+    /// would ask forever.
     #[must_use]
     pub fn wants_paths(&self) -> bool {
-        self.spaces.iter().any(|s| s.cwd.is_none())
+        self.spaces.iter().any(|s| s.cwd.is_none() && !self.paths_absent.contains(&s.session))
     }
 
     /// Whether any space is missing its pane count, so the client knows to ask
@@ -542,6 +556,26 @@ mod tests {
         ));
         assert!(spaces.wants_paths(), "the new session has no folder yet");
         assert_eq!(spaces.sorted()[1].label(), "fresh", "and reads as its name until it does");
+    }
+
+    /// The daemon answered and named no folder for a session: it does not know
+    /// one, and asking again on every event batch would ask forever.
+    #[test]
+    fn a_path_the_answer_left_out_is_not_asked_for_again() {
+        let mut spaces = Spaces::new();
+        spaces.adopt(&[summary(1, "work", 1)]);
+        assert!(spaces.wants_paths());
+        spaces.adopt_paths(&[]);
+        assert!(!spaces.wants_paths(), "known to be absent");
+        spaces.apply(&ev(
+            1,
+            Payload::SessionCreated {
+                session: session(2),
+                name: "fresh".to_owned(),
+                workspace: workspace(1),
+            },
+        ));
+        assert!(spaces.wants_paths(), "a session nobody has asked about still asks");
     }
 
     #[test]

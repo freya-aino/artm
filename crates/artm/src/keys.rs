@@ -249,6 +249,15 @@ impl InputRouter {
         !self.pending.is_empty() || self.oneshot || self.decoder.is_mid_sequence()
     }
 
+    /// Whether the decoder is holding the front of a sequence — a lone `Esc`
+    /// or half an escape sequence — which only a clock can release. Unlike
+    /// [`Self::is_pending`], a half-typed chord does not count: it waits for
+    /// a key, not for a deadline.
+    #[must_use]
+    pub fn holds_bytes(&self) -> bool {
+        self.decoder.is_mid_sequence()
+    }
+
     /// The chord so far, for a which-key popup.
     ///
     /// A one-shot chord is spelled as it was *typed* — the prefix, then the
@@ -510,6 +519,13 @@ impl InputRouter {
         if events.is_empty() {
             return Vec::new();
         }
+        // The same hazard at the other end: a read that *ends* mid-sequence
+        // leaves the decoder holding its tail, and forwarding `bytes` verbatim
+        // would send that tail now and the whole key again when the rest
+        // arrives -- `x\x1b` became `x\x1b\x1b`, a split UTF-8 character
+        // became mojibake. Only a feed the decoder consumed completely, from a
+        // clean start, may take the fast path.
+        let holds_a_tail = self.decoder.is_mid_sequence();
 
         let mut out = Vec::new();
         let mut pass: Vec<u8> = Vec::new();
@@ -593,7 +609,7 @@ impl InputRouter {
             // The fast path: artm took nothing out of this buffer, so the
             // buffer goes to the pane exactly as the terminal wrote it. No
             // re-encoding, and an unfamiliar sequence survives intact.
-            if consumed_anything || straddles_a_feed {
+            if consumed_anything || straddles_a_feed || holds_a_tail {
                 out.push(Dispatch::ToPane(pass));
             } else {
                 out.push(Dispatch::ToPane(bytes.to_vec()));
@@ -1623,6 +1639,31 @@ mod tests {
         assert!(r.feed(b"\x1b[").is_empty(), "half an arrow key must not become anything");
         assert!(r.is_pending());
         assert_eq!(only_pane(&r.feed(b"A")), b"\x1b[A".to_vec());
+    }
+
+    /// H10: a read that *ends* mid-sequence must not forward the held tail on
+    /// the fast path, or the pane receives it twice.
+    #[test]
+    fn a_read_ending_mid_sequence_forwards_only_what_was_decoded() {
+        // A lone Esc at the end of a read, resolved by the timeout.
+        let mut r = router();
+        assert_eq!(only_pane(&r.feed(b"x\x1b")), b"x".to_vec());
+        assert_eq!(only_pane(&r.flush_timeout()), b"\x1b".to_vec());
+
+        // Half an arrow key at the end of a read.
+        let mut r = router();
+        assert_eq!(only_pane(&r.feed(b"ab\x1b[")), b"ab".to_vec());
+        assert_eq!(only_pane(&r.feed(b"A")), b"\x1b[A".to_vec());
+
+        // A UTF-8 character split across reads.
+        let mut r = router();
+        assert_eq!(only_pane(&r.feed(b"a\xe2")), b"a".to_vec());
+        assert_eq!(only_pane(&r.feed(b"\x82\xac")), "\u{20ac}".as_bytes().to_vec());
+
+        // A bracketed paste whose end has not arrived yet.
+        let mut r = router();
+        assert_eq!(only_pane(&r.feed(b"a\x1b[200~hel")), b"a".to_vec());
+        assert_eq!(r.feed(b"lo\x1b[201~"), vec![Dispatch::Paste(b"hello".to_vec())]);
     }
 
     #[test]

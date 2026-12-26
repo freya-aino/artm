@@ -788,7 +788,8 @@ pub fn render_sessions_in(
                 .collect::<Vec<_>>()
                 .join(" ")
         };
-        let mut line = format!("{}\t{}\t{}\t{}\t{states}", s.name, s.panes, s.windows, s.attached);
+        let mut line =
+            format!("{}\t{}\t{}\t{}\t{states}", clean(&s.name), s.panes, s.windows, s.attached);
         if mem {
             line.push_str(&format!("\t{}", human_bytes(s.memory_bytes)));
         }
@@ -910,7 +911,10 @@ fn render_json(out: &mut Output, verb: &Verb, reply: &DaemonMsg) -> Result<Outco
             Outcome::Done,
         ),
         (_, DaemonMsg::Error { code, text }) => {
-            return Err(Error::Unsupported(format!("the daemon refused: {text} ({code:?})")));
+            return Err(Error::Unsupported(format!(
+                "the daemon refused: {} ({code:?})",
+                clean(text)
+            )));
         }
         // Everything else has no document defined for it, and inventing one
         // per verb as it is reached is how a contract becomes a guess. The
@@ -939,10 +943,12 @@ fn render_message(out: &mut Output, verb: &Verb, reply: &DaemonMsg) -> Result<()
         // handed a name and no way to spend it, and `created work` is the last
         // line artm prints before they have to guess.
         (Verb::New(_), DaemonMsg::Attached { session, .. }) => {
-            let name = &session.summary.name;
+            let name = clean(&session.summary.name);
             out.line(&format!("created {name} (artm attach {name})"))
         }
-        (Verb::Kill { target }, DaemonMsg::Detached) => out.line(&format!("killed {target}")),
+        (Verb::Kill { target }, DaemonMsg::Detached) => {
+            out.line(&format!("killed {}", clean(target)))
+        }
         (Verb::KillServer, DaemonMsg::Detached) => out.line("the daemon is stopping"),
         (Verb::Wait(_), DaemonMsg::WaitResult { run, state, code, timed_out }) => {
             let suffix = match code {
@@ -963,7 +969,7 @@ fn render_message(out: &mut Output, verb: &Verb, reply: &DaemonMsg) -> Result<()
             render_worktrees(out, worktrees, removal.as_ref())
         }
         (_, DaemonMsg::Error { code, text }) => {
-            Err(Error::Unsupported(format!("the daemon refused: {text} ({code:?})")))
+            Err(Error::Unsupported(format!("the daemon refused: {} ({code:?})", clean(text))))
         }
         (_, other) => Err(Error::protocol(format!(
             "the daemon answered with {} where this command expected something else",
@@ -994,7 +1000,7 @@ fn render_worktrees(
         } else {
             out.line(&format!("{} NOT removed, because:", r.worktree))?;
             for reason in &r.refusals {
-                out.line(&format!("\t{reason}"))?;
+                out.line(&format!("\t{}", clean(reason)))?;
             }
         }
     }
@@ -1016,8 +1022,8 @@ fn render_worktrees(
             w.id,
             origin,
             used,
-            w.branch.as_deref().unwrap_or("(detached)"),
-            w.path
+            clean(w.branch.as_deref().unwrap_or("(detached)")),
+            clean(&w.path)
         ))?;
     }
     Ok(())
@@ -1039,14 +1045,15 @@ pub fn render_provider(
     status: &artm_proto::ProviderStatus,
     asked_to_probe: bool,
 ) -> Result<()> {
-    out.line(&format!("kind\t{}", status.kind))?;
-    out.line(&format!("model\t{}", status.model))?;
-    out.line(&format!("effort\t{}", status.effort))?;
-    out.line(&format!("endpoint\t{}", status.endpoint))?;
-    out.line(&format!("credential\t{}", status.credential_source))?;
+    // Every value is the daemon's, and so sanitized: see [`clean`].
+    out.line(&format!("kind\t{}", clean(&status.kind)))?;
+    out.line(&format!("model\t{}", clean(&status.model)))?;
+    out.line(&format!("effort\t{}", clean(&status.effort)))?;
+    out.line(&format!("endpoint\t{}", clean(&status.endpoint)))?;
+    out.line(&format!("credential\t{}", clean(&status.credential_source)))?;
     match (&status.credential, &status.credential_error) {
-        (Some(d), _) => out.line(&format!("\tresolved to {d}"))?,
-        (None, Some(e)) => out.line(&format!("\tDID NOT RESOLVE: {e}"))?,
+        (Some(d), _) => out.line(&format!("\tresolved to {}", clean(d)))?,
+        (None, Some(e)) => out.line(&format!("\tDID NOT RESOLVE: {}", clean(e)))?,
         (None, None) => out.line("\tDID NOT RESOLVE, and the daemon said why not")?,
     }
     if !status.provider_reachable {
@@ -1069,7 +1076,7 @@ pub fn render_provider(
                 if p.verdict.is_proven() { "ok" } else { "NOT proven" },
                 p.latency_ms
             ))?;
-            out.line(&format!("\t{}", p.detail))?;
+            out.line(&format!("\t{}", clean(&p.detail)))?;
         }
     }
     Ok(())
@@ -1097,17 +1104,34 @@ fn render_agents(out: &mut Output, agents: &[artm_proto::AgentSummary]) -> Resul
         // characters no script can match and no `TERM=linux` console can draw,
         // and `state` beside it says the same thing in words. See `--json` for
         // the form a script should actually read.
-        let host = a.harness.clone().unwrap_or_else(|| "-".to_owned());
+        //
+        // The harness and the label are chosen by whoever started the run --
+        // an agent can pick its own label -- so both are sanitized: a label
+        // carrying OSC 52 would otherwise write the user's clipboard.
+        let host = clean(a.harness.as_deref().unwrap_or("-"));
         out.line(&format!(
             "{}\t{}\t{}\t{}\t{}",
             a.run,
             crate::status::StateGlyph::describe(a.state, a.confidence),
             host,
-            a.label.as_deref().unwrap_or("-"),
+            clean(a.label.as_deref().unwrap_or("-")),
             a.session
         ))?;
     }
     Ok(())
+}
+
+/// A daemon-supplied string, made safe to print as one field of a line.
+///
+/// **The CLI's plain output is a terminal boundary** exactly as the attach
+/// view's is: a label, a branch, a path or an error text the daemon relays may
+/// have been chosen by an agent, and printed raw it can carry OSC 52 (the
+/// clipboard), a window title, or a bidi override. [`crate::paint::sanitize`]
+/// is the one rule for both. It removes tab and newline as well, so a field
+/// cannot forge a column or a line either. `--json` is not passed through it:
+/// serde escapes the C0 set, and a document must carry the value as it is.
+fn clean(s: &str) -> String {
+    crate::paint::sanitize(s)
 }
 
 /// A daemon message's name, without putting a pane's contents in an error.
@@ -1177,17 +1201,22 @@ const DEFAULT_CONFIG: &str = include_str!("../../../docs/examples/config.toml");
 /// It was not, and the consequence was that `artm wait --timeout-ms 60000` gave
 /// up after ten seconds on a daemon that was going to answer in sixty -- a
 /// client timeout reported as a failure, about a run that was still working.
-/// The slack is the round trip; a `wait` with no timeout of its own still gets
-/// the flat ceiling, because then there is nothing to be longer than.
+/// The slack is the round trip.
+///
+/// **`None` is no deadline at all**, and it is what a `wait` with no
+/// `--timeout-ms` gets: it asks the daemon to wait until the run gets there,
+/// however long that is. It used to get the flat ceiling, so a plain
+/// `artm wait <run>` failed with exit 1 after ten seconds about a run that was
+/// still working. Only the verb's own reply is unbounded; the handshake and
+/// any session lookup before it keep [`REPLY_TIMEOUT`].
 #[must_use]
-pub fn reply_timeout(verb: &Verb) -> std::time::Duration {
+pub fn reply_timeout(verb: &Verb) -> Option<std::time::Duration> {
     match verb {
-        Verb::Provider(ProviderVerb::Check { probe: true }) => PROBE_REPLY_TIMEOUT,
-        Verb::Wait(a) => match a.timeout_ms {
-            Some(ms) => std::time::Duration::from_millis(ms).saturating_add(REPLY_TIMEOUT),
-            None => REPLY_TIMEOUT,
-        },
-        _ => REPLY_TIMEOUT,
+        Verb::Provider(ProviderVerb::Check { probe: true }) => Some(PROBE_REPLY_TIMEOUT),
+        Verb::Wait(a) => a
+            .timeout_ms
+            .map(|ms| std::time::Duration::from_millis(ms).saturating_add(REPLY_TIMEOUT)),
+        _ => Some(REPLY_TIMEOUT),
     }
 }
 
@@ -1278,7 +1307,12 @@ pub fn run_remote(
     // defaults to the same constant on both sides.
     let socket_name = cli.session.clone().unwrap_or_else(|| artm_proto::DEFAULT_SESSION.to_owned());
     let stream = connect_for(&paths.runtime, &socket_name, cli.verb(), start)?;
-    stream.set_read_timeout(Some(reply_timeout(cli.verb()))).map_err(Error::Io)?;
+    // The setup exchanges are bounded by the flat ceiling whatever the verb;
+    // the verb's own deadline is set just before its request goes out. The
+    // clone is the same socket, so setting the option on it sets it for the
+    // client too.
+    stream.set_read_timeout(Some(REPLY_TIMEOUT)).map_err(Error::Io)?;
+    let deadline = stream.try_clone().map_err(Error::Io)?;
     let mut client = crate::Client::new(stream, artm_proto::AnyCodec::default());
     client.handshake(artm_proto::Features::client_default())?;
 
@@ -1331,6 +1365,7 @@ pub fn run_remote(
             )));
         }
     };
+    deadline.set_read_timeout(reply_timeout(cli.verb())).map_err(Error::Io)?;
     let reply = client.exchange(&msg)?;
     render_reply_as(out, cli.verb(), &reply, cli.json)
 }
@@ -2276,6 +2311,65 @@ mod tests {
         assert_eq!(captured.text().trim(), "no agents");
     }
 
+    /// An agent can choose its own label, and `artm agent ls` prints it onto
+    /// the user's terminal: an OSC 52 in it would write their clipboard, a
+    /// tab would forge a column, a bidi override would reverse the line.
+    #[test]
+    fn daemon_strings_in_plain_output_cannot_steer_the_terminal() {
+        let osc52 = "pwn\x1b]52;c;ZXZpbA==\x07\tforged\n\u{202e}x\u{9b}31m";
+        let agent = artm_proto::AgentSummary {
+            session: session_id(),
+            pane: artm_core::PaneId::from_parts(0, 1),
+            run: artm_core::RunId::from_parts(2, 1),
+            label: Some(osc52.to_owned()),
+            harness: Some(osc52.to_owned()),
+            state: artm_core::TaskState::Working,
+            confidence: artm_core::Confidence::Certain,
+            exit_code: None,
+            worktree: None,
+        };
+        let (mut out, captured) = Output::buffer();
+        render_agents(&mut out, std::slice::from_ref(&agent)).expect("render");
+        let text = captured.text();
+        let clean = |t: &str| {
+            !t.chars().any(|c| (c.is_control() && c != '\t' && c != '\n') || c == '\u{202e}')
+        };
+        assert!(clean(&text), "no control or override reaches the terminal: {text:?}");
+        let row = text.lines().nth(1).expect("one row");
+        assert_eq!(row.split('\t').count(), 5, "and no forged column: {row:?}");
+        assert_eq!(text.lines().count(), 2, "or forged line");
+        assert!(row.contains("pwn]52;c;ZXZpbA==forged"), "the text itself survives: {row:?}");
+
+        // The same rule for the other listings and the refusal text.
+        let (mut out, captured) = Output::buffer();
+        let wt = artm_proto::WorktreeSummary {
+            id: artm_core::WorktreeId::from_parts(1, 1),
+            path: osc52.to_owned(),
+            repo: "/r".to_owned(),
+            branch: Some(osc52.to_owned()),
+            created_by_artm: true,
+            in_use_by: 0,
+        };
+        render_worktrees(&mut out, &[wt], None).expect("render");
+        assert!(clean(&captured.text()), "{:?}", captured.text());
+        let (mut out, captured) = Output::buffer();
+        render_sessions_in(
+            &mut out,
+            &[SessionSummary { name: osc52.to_owned(), ..summary() }],
+            false,
+            false,
+        )
+        .expect("render");
+        assert!(clean(&captured.text()), "{:?}", captured.text());
+        let refused = render_reply(
+            &mut Output::buffer().0,
+            &verb(&["ls"]),
+            &DaemonMsg::Error { code: artm_proto::ErrorCode::Refused, text: osc52.to_owned() },
+        )
+        .expect_err("a refusal is an error");
+        assert!(clean(&refused.to_string()), "{refused}");
+    }
+
     // ---- the surface parses ----
 
     #[test]
@@ -2605,8 +2699,9 @@ mod tests {
     /// about a daemon that was about to answer.
     #[test]
     fn a_probe_waits_longer_than_the_daemon_takes_to_give_up() {
-        assert_eq!(reply_timeout(&verb(&["provider", "check"])), REPLY_TIMEOUT);
-        let probing = reply_timeout(&verb(&["provider", "check", "--probe"]));
+        assert_eq!(reply_timeout(&verb(&["provider", "check"])), Some(REPLY_TIMEOUT));
+        let probing =
+            reply_timeout(&verb(&["provider", "check", "--probe"])).expect("a probe is bounded");
         assert!(probing > REPLY_TIMEOUT, "{probing:?}");
         assert!(
             probing > std::time::Duration::from_secs(15),
@@ -2886,15 +2981,16 @@ mod tests {
     /// moves the *reply* deadline out with it.
     #[test]
     fn waits_reply_deadline_outlasts_its_own_timeout() {
-        let long = reply_timeout(&verb(&["wait", "--timeout-ms", "60000"]));
+        let long = reply_timeout(&verb(&["wait", "--timeout-ms", "60000"])).expect("bounded");
         assert!(
             long > std::time::Duration::from_millis(60_000),
             "the client must outlast the daemon it is asking: {long:?}"
         );
         assert_eq!(
             reply_timeout(&verb(&["wait"])),
-            REPLY_TIMEOUT,
-            "with no timeout of its own there is nothing to be longer than"
+            None,
+            "with no timeout of its own the daemon waits as long as the run takes, \
+             and so must the client: the flat ceiling failed a plain wait after 10s"
         );
     }
 

@@ -96,6 +96,7 @@ use crate::copy::{self, Motion, Shape, Toward, Visual};
 use crate::keys::{Dispatch, InputRouter};
 use crate::mirror::Mirror;
 use crate::paint::Painter;
+use crate::pending::Listing;
 use crate::picker::{Choice, Picked, Picker};
 use crate::prompt::{Answer, Confirm, Prompt};
 use crate::select::{Phase, Selection};
@@ -399,7 +400,10 @@ pub trait Driver: std::fmt::Debug {
     /// Wait for either descriptor, or for `timeout` to expire.
     fn wait(&mut self, timeout: Duration) -> Result<Wake>;
 
-    /// Read what the terminal has to say. Returns `0` on end of input.
+    /// Read what the terminal has to say. Returns `0` on end of input, and
+    /// only then: a read that was interrupted or found nothing yet (`EINTR`,
+    /// `EAGAIN`) is [`Error::WouldBlock`], which the loop ignores. Folding
+    /// those into `0` used to detach the user over a stray signal.
     fn read_input(&mut self, buf: &mut [u8]) -> Result<usize>;
 
     /// The terminal's size now, or `None` where it cannot be measured.
@@ -488,8 +492,7 @@ impl Driver for Terminal {
     fn read_input(&mut self, buf: &mut [u8]) -> Result<usize> {
         match rustix::io::read(&self.tty, buf) {
             Ok(n) => Ok(n),
-            Err(rustix::io::Errno::INTR) => Ok(0),
-            Err(rustix::io::Errno::AGAIN) => Ok(0),
+            Err(rustix::io::Errno::INTR | rustix::io::Errno::AGAIN) => Err(Error::WouldBlock),
             Err(e) => Err(Error::Io(std::io::Error::from(e))),
         }
     }
@@ -965,12 +968,15 @@ pub struct Attachment<D: Duplex> {
     ///
     /// `keymap.which_key_delay`, which was configured and read by nothing.
     chord_hint_after: Duration,
-    /// A `CreateSession` is in flight and its answer is to be followed.
+    /// Requests sent and not yet answered: resyncs, scroll refreshes,
+    /// listings, an `Attach`, and a `CreateSession` whose answer is to be
+    /// followed.
     ///
-    /// See [`Attachment::create_session`]: the daemon answers with the session
-    /// it made and does **not** move this client's attachment, so the client
-    /// has to ask for that itself once it knows the id.
-    follow_new_session: bool,
+    /// See [`crate::pending`], and [`Attachment::create_session`] for the
+    /// follow: the daemon answers with the session it made and does **not**
+    /// move this client's attachment, so the client has to ask for that itself
+    /// once it knows the id.
+    owed: crate::pending::Pending,
     /// The last thing worth saying on the status row, and when it was said.
     ///
     /// **The timestamp is what makes it a message rather than furniture.** This
@@ -1118,7 +1124,7 @@ impl<D: Duplex> Attachment<D> {
             overlay: None,
             events: Self::seeded_log(loaded),
             chord_hint_after: Duration::from_millis(loaded.config.keymap.which_key_delay.0),
-            follow_new_session: false,
+            owed: crate::pending::Pending::new(),
             note: Self::opening_note(loaded).map(|n| (n, Instant::now())),
             mouse: loaded.config.ui.mouse,
             clipboard: match loaded.config.ui.clipboard {
@@ -1410,7 +1416,7 @@ impl<D: Duplex> Attachment<D> {
             topics: artm_proto::TopicSet::interactive(),
             ..artm_proto::Subscription::default()
         })?;
-        self.request_baselines()?;
+        self.request_baselines(true)?;
         Ok(())
     }
 
@@ -1426,14 +1432,27 @@ impl<D: Duplex> Attachment<D> {
     /// is not asked at all — sending an ungated message is a protocol error on
     /// this side, not something to discover from the peer — and the spaces
     /// pane falls back to session names.
-    fn request_baselines(&mut self) -> Result<()> {
-        if self.spaces.wants_counts() {
+    ///
+    /// `baseline` is the first call's: every listing goes out. After that only
+    /// the listing whose fact is actually missing is asked for, and never while
+    /// the same question is still unanswered — an event batch used to send all
+    /// four every time any one predicate fired, and again on every batch until
+    /// the answers landed. A fact the answer still lacks is recorded as absent
+    /// by the model that adopts it, so it is not asked for forever either.
+    fn request_baselines(&mut self, baseline: bool) -> Result<()> {
+        if self.spaces.wants_counts() && self.owed.ask_listing(Listing::Sessions) {
             self.client.request(&ClientMsg::ListSessions)?;
         }
-        if self.agreed(artm_proto::Features::SESSION_PATHS) {
+        if self.agreed(artm_proto::Features::SESSION_PATHS)
+            && (baseline || self.spaces.wants_paths())
+            && self.owed.ask_listing(Listing::Paths)
+        {
             self.client.request(&ClientMsg::ListSessionPaths)?;
         }
-        if self.agreed(artm_proto::Features::AGENT_STATE) {
+        if self.agreed(artm_proto::Features::AGENT_STATE)
+            && (baseline || self.roster.wants_inventory())
+            && self.owed.ask_listing(Listing::Agents)
+        {
             self.client.request(&ClientMsg::ListAgents)?;
         }
         // The worktree inventory, which this loop did not ask for at all until
@@ -1447,7 +1466,10 @@ impl<D: Duplex> Attachment<D> {
         // error on this side rather than something to discover from the peer,
         // and a daemon that withholds the bit leaves every row's second line
         // undrawn — which is exactly what it is.
-        if self.agreed(artm_proto::Features::WORKTREE_ADMIN) && self.roster.wants_worktrees() {
+        if self.agreed(artm_proto::Features::WORKTREE_ADMIN)
+            && self.roster.wants_worktrees()
+            && self.owed.ask_listing(Listing::Worktrees)
+        {
             self.client.request(&ClientMsg::ListWorktrees)?;
         }
         self.poll_changes()?;
@@ -1549,15 +1571,19 @@ impl<D: Duplex> Attachment<D> {
 
     /// How long to wait.
     ///
-    /// A pending chord shortens the wait so its deadline is noticed near when
-    /// it passes; it does not *set* the wait, because the deadline is measured
-    /// against a clock rather than against whichever poll happened to expire.
+    /// Bytes the decoder is holding shorten the wait so their deadline is
+    /// noticed near when it passes; it does not *set* the wait, because the
+    /// deadline is measured against a clock rather than against whichever poll
+    /// happened to expire. A half-typed **chord** does not shorten it: a chord
+    /// has no deadline (see [`Self::flush_held_bytes`]), and keying this on
+    /// [`InputRouter::is_pending`] woke the loop every `keymap.timeout` for as
+    /// long as somebody sat with the leader pressed.
     ///
     /// [`IDLE_TICK`] is the ceiling and the [`Timer`] can only bring it in,
     /// which is what makes a damped transition land near its own deadline
     /// however busy the socket is.
     fn tick(&self) -> Duration {
-        let ceiling = if self.router.is_pending() {
+        let ceiling = if self.router.holds_bytes() {
             IDLE_TICK.min(self.decoder_timeout.max(Duration::from_millis(1)))
         } else {
             IDLE_TICK
@@ -1672,6 +1698,26 @@ impl<D: Duplex> Attachment<D> {
     /// that knows which of them are about grid content, and it answers `None`
     /// for the rest.
     fn absorb(&mut self, msg: &DaemonMsg) -> Result<()> {
+        // Before the mirror sees it: an `Attached` for a session nobody asked
+        // for must not be mirrored either, and the answer to a followed
+        // `CreateSession` is followed rather than adopted -- the daemon is
+        // still streaming the old session until the `Attach` it prompts is
+        // answered, and that answer is what gets adopted.
+        if let DaemonMsg::Attached { session, .. } = msg {
+            let id = session.summary.id;
+            match self.owed.attached(id, self.session) {
+                crate::pending::AttachedIs::Adopt => {}
+                crate::pending::AttachedIs::Follow => return self.send_attach(id),
+                crate::pending::AttachedIs::Ignore => {
+                    tracing::debug!(session = %id, "ignored an Attached for a session not asked for");
+                    return Ok(());
+                }
+            }
+            self.owed.reattached();
+        }
+        if let DaemonMsg::Snapshot { pane, grid } = msg {
+            self.owed.snapshot_arrived(*pane, grid.region.top >= 0);
+        }
         if let Some(verdicts) = self.mirror.handle(msg)? {
             if !verdicts.is_empty() {
                 self.needs_paint = true;
@@ -1700,7 +1746,14 @@ impl<D: Duplex> Attachment<D> {
                 // Expected traffic, not corruption: the daemon drops deltas on
                 // purpose under backpressure, and the only correct answer is to
                 // ask for authoritative state.
+                // Once per pane until its snapshot arrives: asking again on
+                // every message is load exactly when the daemon is shedding it.
                 for req in self.mirror.resync_requests() {
+                    if let ClientMsg::RequestSnapshot { pane, .. } = &req
+                        && !self.owed.ask_resync(*pane)
+                    {
+                        continue;
+                    }
                     self.client.request(&req)?;
                 }
             }
@@ -1721,30 +1774,25 @@ impl<D: Duplex> Attachment<D> {
             }
         }
         match msg {
-            DaemonMsg::Attached { session, .. } => {
-                let elsewhere = Some(session.summary.id) != self.session;
-                self.adopt(session);
-                // A session this client asked for: the reply says what was made
-                // and leaves the attachment where it was, so the follow-up is
-                // what actually moves the frames. See [`Self::create_session`].
-                if std::mem::take(&mut self.follow_new_session) && elsewhere {
-                    let id = self.session.ok_or_else(|| {
-                        Error::protocol("the daemon's Attached named no session".to_owned())
-                    })?;
-                    self.send_attach(id)?;
-                }
-            }
+            // Already vetted at the top: this is the session shown, the first
+            // one, or the answer to an `Attach` this client sent.
+            DaemonMsg::Attached { session, .. } => self.adopt(session),
+            // The fence ahead of a `CreateSession`. See [`crate::pending`].
+            DaemonMsg::Pong { token } => self.owed.pong(*token),
             // A listing asked for mid-loop, to fill in what an event could not
             // carry. Merged rather than adopted: see `Spaces::merge`.
             DaemonMsg::SessionList(list) => {
+                self.owed.listing_answered(Listing::Sessions);
                 self.spaces.merge(list);
                 self.needs_paint = true;
             }
             DaemonMsg::SessionPaths(paths) => {
+                self.owed.listing_answered(Listing::Paths);
                 self.spaces.adopt_paths(paths);
                 self.needs_paint = true;
             }
             DaemonMsg::AgentList(agents) => {
+                self.owed.listing_answered(Listing::Agents);
                 self.roster.adopt_agents(agents);
                 self.follow_selection();
                 self.needs_paint = true;
@@ -1753,6 +1801,7 @@ impl<D: Duplex> Attachment<D> {
             // merges; no cursor movement, for the same reason an arriving
             // `WorktreeChanges` moves none.
             DaemonMsg::WorktreeList { worktrees, .. } => {
+                self.owed.listing_answered(Listing::Worktrees);
                 self.roster.adopt_worktrees(worktrees);
                 self.needs_paint = true;
             }
@@ -1808,7 +1857,7 @@ impl<D: Duplex> Attachment<D> {
                     || self.roster.wants_inventory()
                     || self.roster.wants_worktrees()
                 {
-                    self.request_baselines()?;
+                    self.request_baselines(false)?;
                 }
                 // The session this client is in is the one session whose run
                 // counts it can keep live: a run event names a run and not a
@@ -1861,11 +1910,11 @@ impl<D: Duplex> Attachment<D> {
             // the screen the user came to read.
             DaemonMsg::Error { code, text } => {
                 self.note(format!("{text} ({code:?})"));
-                // Whatever was refused, a session that was not made is not one
-                // to follow. Left armed, the next rebuild's `Attached` would be
-                // answered with an attach to the session this client is already
-                // in.
-                self.follow_new_session = false;
+                // A session that was not made is not one to follow -- but only
+                // the error that answers the `CreateSession` says so. One that
+                // answers an older request arrives before the fence's `Pong`
+                // and leaves the follow armed. See [`crate::pending`].
+                self.owed.error_arrived();
                 self.needs_paint = true;
             }
             _ => {}
@@ -2093,7 +2142,14 @@ impl<D: Duplex> Attachment<D> {
     /// Read the terminal once and route what it said.
     fn absorb_input<R: Driver>(&mut self, driver: &mut R) -> Result<()> {
         let mut buf = [0u8; INPUT_CHUNK];
-        let n = driver.read_input(&mut buf)?;
+        let n = match driver.read_input(&mut buf) {
+            Ok(n) => n,
+            // Nothing read, which is not the same as the end of input: a
+            // signal landed mid-read or the poll's readiness was spurious.
+            // The next wake reads again.
+            Err(e) if e.is_would_block() => return Ok(()),
+            Err(e) => return Err(e),
+        };
         if n == 0 {
             // The terminal is gone. Detaching is the honest response: the runs
             // are the daemon's and must outlive this client.
@@ -2489,9 +2545,11 @@ impl<D: Duplex> Attachment<D> {
     /// it made, and that reply does **not** move this client's attachment — the
     /// daemon keeps sending frames for the session it was already showing. So
     /// the client follows with an `Attach` of its own once it knows the id,
-    /// which is what [`Self::follow_new_session`] is for; adopting the snapshot
-    /// and stopping there would leave the sidebar pointing at a session the
-    /// daemon is not sending anything about.
+    /// and adopts the reply to *that*; adopting the `CreateSession`'s snapshot
+    /// would leave the sidebar pointing at a session the daemon is not sending
+    /// anything about. The reply carries no request id, so a `Ping` goes out
+    /// just ahead of it as a fence — see [`crate::pending`] for why that ties
+    /// the next `Attached` or `Error` to this request and nothing older.
     ///
     /// The folder is the attached session's, when the daemon has said what that
     /// is. "A new session in this project" is what the key is for, and the
@@ -2514,7 +2572,8 @@ impl<D: Duplex> Attachment<D> {
             .entries()
             .find(|s| Some(s.session) == self.session)
             .and_then(|s| s.cwd.clone());
-        self.follow_new_session = true;
+        let token = self.owed.fence_create();
+        self.client.request(&ClientMsg::Ping { token })?;
         self.note(match (&name, &branch) {
             (_, Some(b)) => format!("making a session on {b}"),
             (Some(n), None) => format!("making {n}"),
@@ -3744,6 +3803,11 @@ impl<D: Duplex> Attachment<D> {
             } else if !stale.contains(&pane) {
                 continue;
             }
+            // A refresh already out is not asked for again: the stale window
+            // is re-marked by every delta, and every delta used to send one.
+            if !alt && !self.owed.ask_refresh(pane) {
+                continue;
+            }
             let to = if alt { ScrollTarget::Bottom } else { ScrollTarget::Lines(0) };
             self.client.request(&ClientMsg::Scroll { pane, to })?;
         }
@@ -3792,6 +3856,10 @@ impl<D: Duplex> Attachment<D> {
         }
         if matches!(to, ScrollTarget::Bottom) {
             self.mirror.to_bottom(pane);
+        } else {
+            // The window that answers this is wanted; one that answered an
+            // earlier scroll, after the user went back to the bottom, is not.
+            self.mirror.want_window(pane);
         }
         self.client.request(&ClientMsg::Scroll { pane, to })?;
         Ok(true)
@@ -3804,8 +3872,15 @@ impl<D: Duplex> Attachment<D> {
     /// would be showing the past the next time the user looked at it with no
     /// mode on the status row to explain why.
     fn scroll_to_bottom(&mut self) -> Result<()> {
-        let scrolled: Vec<_> =
-            self.mirror.iter().filter(|(_, m)| m.is_scrolled()).map(|(id, _)| id).collect();
+        // A pane whose first window is still in flight is not scrolled *yet*,
+        // but it wants that window, and the window must not land after the
+        // user has asked for the bottom.
+        let scrolled: Vec<_> = self
+            .mirror
+            .iter()
+            .filter(|(_, m)| m.is_scrolled() || m.wants_window())
+            .map(|(id, _)| id)
+            .collect();
         for pane in scrolled {
             self.mirror.to_bottom(pane);
             if self.agreed(artm_proto::Features::SCROLLBACK) {
@@ -3910,18 +3985,10 @@ impl<D: Duplex> Attachment<D> {
     /// Move the sidebar's cursor, and point the view at what it lands on.
     fn move_cursor(&mut self, delta: i32) {
         self.cursor_chosen = true;
-        let view = crate::tree::View {
-            spaces: &self.spaces,
-            roster: &self.roster,
-            panes: &self.panes,
-            attached: self.session,
-            active_window: self.active_window,
-            appearance: self.appearance,
-            keys: self.router.keymap(),
-            unicode: self.caps.unicode,
-        };
+        // Taken out first so the view can borrow the rest of `self`: the one
+        // constructor, [`Self::tree_view`], rather than a copy of it here.
         let mut tree = std::mem::take(&mut self.tree);
-        tree.move_by(&view, delta);
+        tree.move_by(&self.tree_view(), delta);
         self.tree = tree;
         self.follow_selection();
     }
@@ -4299,6 +4366,7 @@ impl<D: Duplex> Attachment<D> {
         let size = self.bench.view_size(self.screen)?;
         let caps = crate::client::caps_from(size, self.caps);
         self.sent = Some(size);
+        self.owed.attaching(session);
         self.client.request(&ClientMsg::Attach { session: Some(session), caps, passthrough: false })
     }
 
@@ -4861,18 +4929,13 @@ impl<D: Duplex> Attachment<D> {
         self.painter.set_panel(panel);
         let status = self.status_line();
         let cursor = self.cursor();
-        let view = crate::tree::View {
-            spaces: &self.spaces,
-            roster: &self.roster,
-            panes: &self.panes,
-            attached: self.session,
-            active_window: self.active_window,
-            appearance: self.appearance,
-            keys: self.router.keymap(),
-            unicode: self.caps.unicode,
-        };
-        let content =
-            crate::paint::compose_panes(&self.bench, &self.mirror, &self.tree, &view, self.screen);
+        let content = crate::paint::compose_panes(
+            &self.bench,
+            &self.mirror,
+            &self.tree,
+            &self.tree_view(),
+            self.screen,
+        );
         let highlight = self.highlight();
         self.painter.paint(backend, &self.bench, &content, &status, cursor, &highlight)?;
         Ok(())
@@ -6131,6 +6194,41 @@ mod tests {
         );
     }
 
+    /// Asked once, not once per message: a pane waiting for its snapshot
+    /// refuses every delta after the first gap, and each of those used to send
+    /// another `RequestSnapshot` — load, exactly while the daemon is shedding
+    /// it. The snapshot's arrival is what lets the next gap ask again.
+    #[test]
+    fn a_resync_is_not_asked_again_while_one_is_outstanding() {
+        let (mut a, mut peer, g) = plain_shell();
+        let _ = peer.received();
+        let gap = || {
+            let mut other = grid_with("elsewhere", g.size());
+            other.feed(b"more");
+            let mut delta = other.take_delta();
+            delta.base_seq = 9999;
+            DaemonMsg::FrameDelta { epoch: 1, panes: vec![(pane_id(0), delta)], focus: pane_id(0) }
+        };
+        for _ in 0..4 {
+            peer.say(&gap()).expect("say");
+        }
+        let mut backend = NullBackend::new(SCREEN);
+        let _ = a.step(&mut Scripted::wire_only(), &mut backend).expect("step");
+        let resyncs = |sent: &[ClientMsg]| {
+            sent.iter().filter(|m| matches!(m, ClientMsg::RequestSnapshot { .. })).count()
+        };
+        assert_eq!(resyncs(&peer.received().expect("decode")), 1);
+
+        peer.say(&DaemonMsg::Snapshot {
+            pane: pane_id(0),
+            grid: Box::new(g.snapshot(artm_core::Region::viewport(g.size()))),
+        })
+        .expect("say");
+        peer.say(&gap()).expect("say");
+        let _ = a.step(&mut Scripted::wire_only(), &mut backend).expect("step");
+        assert_eq!(resyncs(&peer.received().expect("decode")), 1, "the next gap asks again");
+    }
+
     /// The product's central gesture: jump to whatever is waiting.
     #[test]
     fn focus_next_awaiting_points_the_agent_pane_at_the_run_that_wants_you() {
@@ -6707,6 +6805,56 @@ mod tests {
         assert!(rows[0].contains("work"), "the attached project leads: {rows:?}");
         assert!(rows[0].contains('◀'), "and is marked as the one you are in: {rows:?}");
         assert!(rows.iter().any(|r| r.contains("review")), "the other project too: {rows:?}");
+    }
+
+    /// A batch that leaves one fact missing asks for that one listing, once:
+    /// not all four every time any predicate fired, not again on every batch
+    /// while the answer is in flight, and not at all once the daemon has
+    /// answered without it.
+    #[test]
+    fn an_event_batch_asks_only_for_the_missing_listing_and_only_once() {
+        let g = grid_with("shell", Size::new(60, 39));
+        let (mut a, mut peer) = attached(vec![pane(0, None)], &[(pane_id(0), &g)]);
+        let _ = peer.received();
+        let mut backend = NullBackend::new(SCREEN);
+        let started = |seq: u64, n: u32| Event {
+            seq,
+            ts_ms: 0,
+            payload: Payload::Run(RunEvent::Started {
+                run: artm_core::RunId::from_parts(n, 1),
+                pane: artm_core::PaneId::from_parts(40 + n, 1),
+                label: None,
+                worktree: None,
+            }),
+        };
+        let listings = |sent: &[ClientMsg]| -> Vec<&'static str> {
+            sent.iter()
+                .filter_map(|m| match m {
+                    ClientMsg::ListSessions => Some("sessions"),
+                    ClientMsg::ListSessionPaths => Some("paths"),
+                    ClientMsg::ListAgents => Some("agents"),
+                    ClientMsg::ListWorktrees => Some("worktrees"),
+                    _ => None,
+                })
+                .collect()
+        };
+
+        // The attach's own baseline is still outstanding, and that alone
+        // must hold the next ask back; answer it first.
+        peer.say(&DaemonMsg::Events(vec![started(1, 6)])).expect("say");
+        let _ = a.step(&mut Scripted::wire_only(), &mut backend).expect("step");
+        assert_eq!(listings(&peer.received().expect("decode")), Vec::<&str>::new());
+        peer.say(&DaemonMsg::AgentList(Vec::new())).expect("say");
+        peer.say(&DaemonMsg::Events(vec![started(1, 7)])).expect("say");
+        peer.say(&DaemonMsg::Events(vec![started(2, 8)])).expect("say");
+        let _ = a.step(&mut Scripted::wire_only(), &mut backend).expect("step");
+        assert_eq!(listings(&peer.received().expect("decode")), vec!["agents"]);
+
+        // Answered without either run: they are known to be absent.
+        peer.say(&DaemonMsg::AgentList(Vec::new())).expect("say");
+        peer.say(&DaemonMsg::Events(vec![started(3, 7)])).expect("say");
+        let _ = a.step(&mut Scripted::wire_only(), &mut backend).expect("step");
+        assert_eq!(listings(&peer.received().expect("decode")), Vec::<&str>::new());
     }
 
     /// The spaces pane labels a space by its folder, and the folder comes from
@@ -7436,6 +7584,64 @@ mod tests {
     /// first idle wake: the behaviour under test is what happens *at* the
     /// deadline, and a test that slept for the real 500 ms would be measuring
     /// the clock rather than the code.
+    /// Only bytes the decoder holds shorten the poll. A chord has no deadline,
+    /// so sitting on the leader used to wake the loop every `keymap.timeout`
+    /// for nothing.
+    #[test]
+    fn a_pending_chord_does_not_shorten_the_tick_but_a_held_byte_does() {
+        let g = grid_with("shell", Size::new(60, 39));
+        let (mut a, _peer) = attached(vec![pane(0, None)], &[(pane_id(0), &g)]);
+        a.decoder_timeout = Duration::from_secs(5);
+        press(&mut a, b"\x00");
+        assert!(a.router.is_pending(), "the leader is waiting for its next key");
+        assert!(!a.router.holds_bytes());
+        a.decoder_timeout = Duration::from_millis(3);
+        assert!(a.tick() > Duration::from_millis(3), "a chord is not on a clock: {:?}", a.tick());
+
+        let mut fresh = attached(vec![pane(0, None)], &[(pane_id(0), &g)]).0;
+        fresh.decoder_timeout = Duration::from_secs(5);
+        press(&mut fresh, b"\x1b");
+        assert!(fresh.router.holds_bytes(), "a lone Esc is held until its timeout");
+        fresh.decoder_timeout = Duration::from_millis(3);
+        assert!(fresh.tick() <= Duration::from_millis(3), "{:?}", fresh.tick());
+    }
+
+    /// `EINTR` and `EAGAIN` on the tty read are "nothing yet", not the end of
+    /// input. Folded into `0`, a signal landing mid-read detached the user.
+    #[test]
+    fn an_interrupted_read_is_not_the_end_of_input() {
+        #[derive(Debug)]
+        struct Interrupted(u32);
+        impl Driver for Interrupted {
+            fn wait(&mut self, _t: Duration) -> Result<Wake> {
+                Ok(Wake { input: true, wire: false, resized: false })
+            }
+
+            fn read_input(&mut self, _buf: &mut [u8]) -> Result<usize> {
+                self.0 += 1;
+                Err(Error::WouldBlock)
+            }
+
+            fn screen_size(&mut self) -> Option<Size> {
+                Some(SCREEN)
+            }
+        }
+
+        let g = grid_with("shell", Size::new(60, 39));
+        let (mut a, mut peer) = attached(vec![pane(0, None)], &[(pane_id(0), &g)]);
+        let _ = peer.received();
+        let mut backend = NullBackend::new(SCREEN);
+        let mut driver = Interrupted(0);
+        for _ in 0..3 {
+            assert!(a.step(&mut driver, &mut backend).expect("step").is_none(), "still attached");
+        }
+        assert!(driver.0 >= 3, "and it read each time it was woken");
+        assert!(
+            !peer.received().expect("decode").iter().any(|m| matches!(m, ClientMsg::Detach)),
+            "nothing told the daemon this client left"
+        );
+    }
+
     #[test]
     fn a_chord_nobody_finished_waits_until_escape_rather_than_a_deadline() {
         #[derive(Debug)]
@@ -7962,6 +8168,8 @@ mod tests {
         let (mut a, mut peer) = attached(vec![pane(0, None)], &[(pane_id(0), &g)]);
         let mut backend = NullBackend::new(SCREEN);
         into_copy_mode(&mut a, &mut backend);
+        // Standing in for the `Scroll` the window below answers.
+        a.mirror.want_window(pane_id(0));
 
         let rows = i64::from(g.size().rows);
         let window = g.snapshot_window(
@@ -8990,6 +9198,8 @@ mod tests {
         let (mut a, mut peer) = attached(vec![pane(0, None)], &[(pane_id(0), &g)]);
         let mut backend = NullBackend::new(SCREEN);
         into_copy_mode(&mut a, &mut backend);
+        // Standing in for the `Scroll` the window below answers.
+        a.mirror.want_window(pane_id(0));
 
         let rows = i64::from(g.size().rows);
         let window = g.snapshot_window(
@@ -9048,6 +9258,8 @@ mod tests {
         let (mut a, mut peer) = attached(vec![pane(0, None)], &[(pane_id(0), &g)]);
         let mut backend = NullBackend::new(SCREEN);
         into_copy_mode(&mut a, &mut backend);
+        // Standing in for the `Scroll` the window below answers.
+        a.mirror.want_window(pane_id(0));
 
         let rows = i64::from(g.size().rows);
         let window = g.snapshot_window(
@@ -9077,6 +9289,81 @@ mod tests {
             sent.iter().any(|m| matches!(m, ClientMsg::Scroll { to: ScrollTarget::Bottom, .. })),
             "and the daemon is told, so the two agree about where this client is: {sent:?}"
         );
+    }
+
+    /// Every delta under a window stales it again, and each one used to send
+    /// another `Scroll { Lines(0) }`. One is asked for until a window answers.
+    #[test]
+    fn a_stale_window_is_refreshed_once_until_the_refresh_arrives() {
+        let mut g = shell_with_history();
+        let (mut a, mut peer) = attached(vec![pane(0, None)], &[(pane_id(0), &g)]);
+        let mut backend = NullBackend::new(SCREEN);
+        into_copy_mode(&mut a, &mut backend);
+        a.mirror.want_window(pane_id(0));
+        let rows = i64::from(g.size().rows);
+        let region = artm_core::Region { top: -20, bot: rows - 20, left: 0, right: g.size().cols };
+        let window = g.snapshot_window(region, g.size().rows);
+        peer.say(&DaemonMsg::Snapshot { pane: pane_id(0), grid: Box::new(window) }).unwrap();
+        a.step(&mut Scripted::new(&[b"z"]), &mut backend).expect("step");
+        assert_eq!(a.scrolled_back(), Some(20));
+        let _ = peer.received();
+
+        for i in 0..3 {
+            g.feed(format!("more {i}\r\n").as_bytes());
+            peer.say(&DaemonMsg::FrameDelta {
+                epoch: 1,
+                panes: vec![(pane_id(0), g.take_delta())],
+                focus: pane_id(0),
+            })
+            .unwrap();
+        }
+        a.step(&mut Scripted::new(&[b"z"]), &mut backend).expect("step");
+        let refreshes = |sent: &[ClientMsg]| {
+            sent.iter()
+                .filter(|m| matches!(m, ClientMsg::Scroll { to: ScrollTarget::Lines(0), .. }))
+                .count()
+        };
+        assert_eq!(refreshes(&peer.received().expect("decode")), 1);
+
+        // The refresh arrives; the next delta under it may ask again.
+        let window = g.snapshot_window(region, g.size().rows);
+        peer.say(&DaemonMsg::Snapshot { pane: pane_id(0), grid: Box::new(window) }).unwrap();
+        g.feed(b"again\r\n");
+        peer.say(&DaemonMsg::FrameDelta {
+            epoch: 1,
+            panes: vec![(pane_id(0), g.take_delta())],
+            focus: pane_id(0),
+        })
+        .unwrap();
+        a.step(&mut Scripted::new(&[b"z"]), &mut backend).expect("step");
+        assert_eq!(refreshes(&peer.received().expect("decode")), 1);
+    }
+
+    /// Going back to the bottom while a scroll is still unanswered: the window
+    /// that answers it lands after the user has left history, and must not put
+    /// the pane back into it.
+    #[test]
+    fn a_window_answering_an_abandoned_scroll_does_not_scroll_the_view_back() {
+        let g = shell_with_history();
+        let (mut a, mut peer) = attached(vec![pane(0, None)], &[(pane_id(0), &g)]);
+        let mut backend = NullBackend::new(SCREEN);
+        into_copy_mode(&mut a, &mut backend);
+        // `<C-u>` asks for history; `q` leaves before the answer arrives.
+        a.step(&mut Scripted::new(&[b"\x15"]), &mut backend).expect("step");
+        a.step(&mut Scripted::new(&[b"q"]), &mut backend).expect("step");
+        let sent = peer.received().expect("decode");
+        assert!(
+            sent.iter().any(|m| matches!(m, ClientMsg::Scroll { to: ScrollTarget::Bottom, .. })),
+            "the in-flight scroll is undone on the daemon's side too: {sent:?}"
+        );
+        let rows = i64::from(g.size().rows);
+        let window = g.snapshot_window(
+            artm_core::Region { top: -20, bot: rows - 20, left: 0, right: g.size().cols },
+            g.size().rows,
+        );
+        peer.say(&DaemonMsg::Snapshot { pane: pane_id(0), grid: Box::new(window) }).unwrap();
+        a.step(&mut Scripted::new(&[b"a"]), &mut backend).expect("step");
+        assert_eq!(a.scrolled_back(), None, "the late window is dropped");
     }
 
     /// A refusal from the daemon — the alternate screen is the one left — is a
@@ -9699,12 +9986,40 @@ mod tests {
             "{sent:?}"
         );
 
+        let token = sent
+            .iter()
+            .find_map(|m| match m {
+                ClientMsg::Ping { token } => Some(*token),
+                _ => None,
+            })
+            .expect("a fence goes out ahead of the CreateSession");
+        let shown = a.session;
+
+        // Before the fence: answers to older requests. Neither an error nor a
+        // rebuild of the session shown may consume the follow.
+        let mut backend = NullBackend::new(SCREEN);
+        peer.say(&DaemonMsg::Error {
+            code: artm_proto::ErrorCode::InvalidRequest,
+            text: "an older refusal".to_owned(),
+        })
+        .expect("say");
+        peer.say(&DaemonMsg::Attached {
+            session: Box::new(snapshot(vec![pane(0, None)])),
+            epoch: 1,
+        })
+        .expect("say");
+        peer.say(&DaemonMsg::Pong { token }).expect("say");
+        let _ = a.step(&mut Scripted::wire_only(), &mut backend).expect("step");
+        assert!(
+            !peer.received().expect("decode").iter().any(|m| matches!(m, ClientMsg::Attach { .. })),
+            "nothing has answered the CreateSession yet"
+        );
+
         let made = SessionId::from_parts(2, 1);
         let mut snap = snapshot(vec![pane(4, None)]);
         snap.summary.id = made;
         snap.summary.name = "review".to_owned();
-        peer.say(&DaemonMsg::Attached { session: Box::new(snap), epoch: 1 }).expect("say");
-        let mut backend = NullBackend::new(SCREEN);
+        peer.say(&DaemonMsg::Attached { session: Box::new(snap.clone()), epoch: 1 }).expect("say");
         let _ = a.step(&mut Scripted::wire_only(), &mut backend).expect("step");
         let sent = peer.received().expect("decode");
         assert!(
@@ -9712,6 +10027,49 @@ mod tests {
                 .any(|m| matches!(m, ClientMsg::Attach { session, .. } if *session == Some(made))),
             "the reply alone does not move the frames: {sent:?}"
         );
+        assert_eq!(a.session, shown, "and is not adopted: the daemon still streams the old one");
+
+        // The answer to the `Attach` is what moves the client.
+        peer.say(&DaemonMsg::Attached { session: Box::new(snap), epoch: 2 }).expect("say");
+        let _ = a.step(&mut Scripted::wire_only(), &mut backend).expect("step");
+        assert_eq!(a.session, Some(made));
+    }
+
+    /// The error that answers a fenced `CreateSession` disarms the follow, and
+    /// an `Attached` for a session nobody asked for is neither followed nor
+    /// adopted.
+    #[test]
+    fn a_refused_new_session_is_not_followed_and_a_stray_attached_is_ignored() {
+        let (mut a, mut peer, _g) = plain_shell();
+        let _ = peer.received().expect("drain the attach");
+        press(&mut a, b"\x00O");
+        press(&mut a, b"review\r");
+        let token = peer
+            .received()
+            .expect("decode")
+            .iter()
+            .find_map(|m| match m {
+                ClientMsg::Ping { token } => Some(*token),
+                _ => None,
+            })
+            .expect("a fence");
+        let shown = a.session;
+        let mut backend = NullBackend::new(SCREEN);
+        peer.say(&DaemonMsg::Pong { token }).expect("say");
+        peer.say(&DaemonMsg::Error {
+            code: artm_proto::ErrorCode::AlreadyExists,
+            text: "a session named review exists".to_owned(),
+        })
+        .expect("say");
+        let mut stray = snapshot(vec![pane(4, None)]);
+        stray.summary.id = SessionId::from_parts(3, 1);
+        peer.say(&DaemonMsg::Attached { session: Box::new(stray), epoch: 1 }).expect("say");
+        let _ = a.step(&mut Scripted::wire_only(), &mut backend).expect("step");
+        assert!(
+            !peer.received().expect("decode").iter().any(|m| matches!(m, ClientMsg::Attach { .. })),
+            "a refused session is not followed"
+        );
+        assert_eq!(a.session, shown, "and a stray Attached is not adopted");
     }
 
     /// The two branch-taking keys. The daemon refuses a worktree today and says

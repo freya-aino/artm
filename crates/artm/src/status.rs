@@ -779,6 +779,14 @@ pub struct Roster {
     /// Whether a `WorktreeList` has been adopted at all, which distinguishes
     /// "this daemon has no worktrees" from "nobody has asked yet".
     worktrees_listed: bool,
+    /// Worktrees an agent names that the last `WorktreeList` did not describe.
+    ///
+    /// The daemon answered and does not know them, so asking again on every
+    /// event batch would ask forever. See [`Self::wants_worktrees`].
+    worktrees_absent: std::collections::BTreeSet<artm_core::WorktreeId>,
+    /// Runs the last `AgentList` did not describe, by the same argument. See
+    /// [`Self::wants_inventory`].
+    unlisted: std::collections::BTreeSet<RunId>,
     /// Which finished runs this viewer has looked at.
     ///
     /// **The client's, and never the daemon's.** Seen-ness is a fact about a
@@ -911,6 +919,12 @@ impl Roster {
             .map(|w| (w.id, Work { path: w.path.clone(), branch: w.branch.clone() }))
             .collect();
         self.worktrees_listed = true;
+        self.worktrees_absent = self
+            .entries
+            .iter()
+            .filter_map(|e| e.worktree)
+            .filter(|w| !self.worktrees.contains_key(w))
+            .collect();
     }
 
     /// Whether the inventory is worth asking for.
@@ -920,7 +934,9 @@ impl Roster {
     /// unknown worktree would draw that agent with no branch for a round trip,
     /// which is the row's most interesting field missing at exactly the moment
     /// the row appears. True again whenever an agent names a worktree the last
-    /// answer did not describe.
+    /// answer did not describe — unless that answer already arrived while the
+    /// agent was naming it, in which case the daemon does not know it either
+    /// and the worktree is recorded as absent rather than asked for forever.
     #[must_use]
     pub fn wants_worktrees(&self) -> bool {
         !self.worktrees_listed
@@ -928,7 +944,7 @@ impl Roster {
                 .entries
                 .iter()
                 .filter_map(|e| e.worktree)
-                .any(|w| !self.worktrees.contains_key(&w))
+                .any(|w| !self.worktrees.contains_key(&w) && !self.worktrees_absent.contains(&w))
     }
 
     /// Where one agent's work is, as the row draws it.
@@ -986,6 +1002,16 @@ impl Roster {
                 }
             }
         }
+        // Every event that arrived before this answer was published before
+        // the daemon built it -- one ordered stream -- so a run it still does
+        // not describe is one it has nothing to say about. Recorded, so
+        // `wants_inventory` stops asking for it on every batch.
+        self.unlisted = self
+            .entries
+            .iter()
+            .filter(|e| e.session.is_none() || !e.listed)
+            .map(|e| e.run)
+            .collect();
     }
 
     /// Know about a run the attached session's snapshot names, before its
@@ -1045,10 +1071,14 @@ impl Roster {
     /// Whether any agent is still missing the facts only the inventory has.
     ///
     /// What the client asks before asking the daemon again: an agent heard of
-    /// through `RunEvent::Started` has no session until a listing says so.
+    /// through `RunEvent::Started` has no session until a listing says so. A
+    /// run the last listing already left undescribed is not waiting: see
+    /// [`Self::adopt_agents`].
     #[must_use]
     pub fn wants_inventory(&self) -> bool {
-        self.entries.iter().any(|e| e.session.is_none() || !e.listed)
+        self.entries
+            .iter()
+            .any(|e| (e.session.is_none() || !e.listed) && !self.unlisted.contains(&e.run))
     }
 
     /// Fold one event in, as of now.
@@ -2435,6 +2465,24 @@ mod tests {
         // is what makes the listing worth asking for again.
         r.adopt_agents(&[agent(4, Some(9))]);
         assert!(r.wants_worktrees());
+
+        // The daemon answered and still does not describe it: that worktree is
+        // known to be absent, not asked for on every event batch forever.
+        r.adopt_worktrees(&[wt(1, "/src/wt/fix", Some("artm/fix-1"))]);
+        assert!(!r.wants_worktrees(), "an answer that lacks it is final");
+        r.adopt_agents(&[agent(5, Some(10))]);
+        assert!(r.wants_worktrees(), "a worktree nobody has asked about yet still asks");
+    }
+
+    /// A run the inventory does not describe, after the daemon has answered,
+    /// is not asked about again on every batch.
+    #[test]
+    fn a_run_the_inventory_left_out_is_not_asked_for_forever() {
+        let mut r = Roster::new();
+        r.apply(&started(1, 7, "orphan"));
+        assert!(r.wants_inventory(), "a run heard of by event has no session yet");
+        r.adopt_agents(&[]);
+        assert!(!r.wants_inventory(), "the daemon answered without it");
     }
 
     // ---- time: damping the transition whose evidence is an absence ----

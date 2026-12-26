@@ -239,8 +239,26 @@ impl Prompt {
         // The text scrolls under a fixed field rather than the field growing:
         // with the cursor past the right-hand edge the window starts far enough
         // back to put it on the last column.
-        let start = if self.cursor >= field { self.cursor + 1 - field } else { 0 };
-        let shown: String = self.chars.iter().skip(start).take(field).collect();
+        //
+        // Measured in **columns**, like the padding below: counted in `char`s,
+        // a field of CJK text scrolled half as far as it needed to, and the
+        // cursor ran off the right of the box.
+        let cols = |c: &char| width_of(c.encode_utf8(&mut [0u8; 4]));
+        let mut start = self.cursor;
+        let mut used = 1; // the cell the cursor sits in
+        while start > 0 && used + cols(&self.chars[start - 1]) <= field {
+            start -= 1;
+            used += cols(&self.chars[start]);
+        }
+        let mut shown = String::new();
+        let mut shown_w = 0;
+        for c in self.chars.iter().skip(start) {
+            if shown_w + cols(c) > field {
+                break;
+            }
+            shown_w += cols(c);
+            shown.push(*c);
+        }
         let mut line = String::from(MARKER);
         line.push_str(&shown);
         // Padded to the box's width in **columns**. See [`crate::paint::fit`]:
@@ -564,6 +582,22 @@ mod tests {
         let _ = p.key(Key::plain(KeyCode::Home));
         let home = p.panel(AREA).expect("fits");
         assert_eq!(home.cursor.expect("cursor").col, 3, "│, then the two-column marker");
+    }
+
+    /// The field scrolls by **columns**: a CJK character is two of them, and
+    /// counting characters scrolled half as far as needed, so the cursor fell
+    /// off the right of the box.
+    #[test]
+    fn wide_text_scrolls_by_columns_and_the_cursor_stays_in_the_box() {
+        let mut p = Prompt::new("name");
+        typed(&mut p, &"日".repeat(100));
+        let panel = p.panel(AREA).expect("fits");
+        let at = panel.cursor.expect("cursor");
+        assert!(at.col <= panel.rect.w - 2, "the cursor is inside the border: {at:?}");
+        assert!(at.col >= panel.rect.w - 3, "and at the end of the field: {at:?}");
+        let row = &panel.lines[usize::from(Panel::BODY_TOP)];
+        assert_eq!(crate::paint::width_of(row), usize::from(panel.rect.w), "{row:?}");
+        assert!(row.contains("日日"), "the text nearest the cursor is shown: {row:?}");
     }
 
     /// A paste is text, not keys, and not an accept: a multi-line paste must

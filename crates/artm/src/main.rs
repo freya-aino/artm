@@ -81,7 +81,12 @@ fn main() -> ExitCode {
         Ok(Outcome::Done) => ExitCode::SUCCESS,
         Ok(Outcome::TimedOut) => ExitCode::from(artm::cli::EXIT_TIMED_OUT),
         Err(e) => {
-            let _ = write_fd(2, &format!("artm: {e}\n"));
+            // An error can quote the daemon, and the daemon can quote an
+            // agent: sanitized line by line, so artm's own multi-line errors
+            // keep their shape and nothing in them steers the terminal.
+            let text = e.to_string();
+            let safe: Vec<String> = text.split('\n').map(artm::paint::sanitize).collect();
+            let _ = write_fd(2, &format!("artm: {}\n", safe.join("\n")));
             ExitCode::from(1)
         }
     }

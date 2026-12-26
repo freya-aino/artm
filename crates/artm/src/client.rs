@@ -98,15 +98,18 @@ impl<D: Duplex> Client<D> {
             Error::protocol("settle() was called before a Hello was offered".to_owned())
         })?;
         let reply = self.conn.recv_reply()?;
-        let negotiated = artm_proto::handshake::finish(&reply, pending.codec)?;
-        if let DaemonMsg::HelloOk { client_id, .. } = reply {
+        let negotiated = artm_proto::handshake::finish(&reply, pending.codec, pending.offered)?;
+        if let DaemonMsg::HelloOk { client_id, features, .. } = reply {
             self.client_id = Some(client_id);
-        }
-        if !pending.offered.contains(negotiated.features) {
-            return Err(Error::protocol(format!(
-                "the daemon agreed to {:?}, which is more than this client offered ({:?})",
-                negotiated.features, pending.offered
-            )));
+            // `finish` already clamps to the offer; this client goes further
+            // and refuses a daemon whose arithmetic is wrong.
+            if !pending.offered.contains(features) {
+                return Err(Error::protocol(format!(
+                    "the daemon agreed to {features:?}, which is more than this client offered \
+                     ({:?})",
+                    pending.offered
+                )));
+            }
         }
         self.negotiated = Some(negotiated);
         self.pending = None;

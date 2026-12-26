@@ -336,12 +336,15 @@ because each name reads back the value it was given. Only disjointness catches
 it. If you add a bit, add it to that walk.
 
 The variant orders and the field orders are pinned by the golden bytes beside
-it, so those collisions are build failures too. **`PROTO_MINOR` has no gate**,
-and that is the one hole left: nothing in the tree records which capability
-arrived at which minor, so two branches can still claim one number and only a
-reader of both commit messages would know. Writing that mapping down — a table
-of minor to capability, asserted against the features that exist — is what it
-would take, and it has not been done.
+it, so those collisions are build failures too — including `artm-grid`'s
+delta types (`GridOp`, `Cell`, `Color`, `Attrs`, `Cursor`, `ModeFlags`), which
+ride inside `FrameDelta`. **`PROTO_MINOR` is gated too**, by
+`every_minor_names_the_features_it_introduced` in the same file: `minor_history`
+is a table of each minor to the `Features` bits it introduced, asserted to have
+exactly `PROTO_MINOR` rows in order, disjoint, and covering `Features::all()`.
+A bump without a row, a bit without a minor, or two branches claiming one
+minor all fail there. The minor itself is still assigned centrally; the table
+only makes a collision visible.
 
 **Directories are a shared space too, and this is the one that bites hardest.**
 Four agents on 2026-12-14 were each corrupted by a sibling's artifacts, in three

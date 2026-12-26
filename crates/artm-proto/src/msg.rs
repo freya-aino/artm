@@ -322,7 +322,8 @@ bitflags::bitflags! {
 /// 3. Return that bit from `required_feature` for the new variant. Those
 ///    matches are exhaustive and wildcard-free, so the compiler insists.
 /// 4. Add a golden pinning the new tag and the new bit value.
-/// 5. Bump [`PROTO_MINOR`]. Never renumber anything that already exists.
+/// 5. Bump [`PROTO_MINOR`], and add its row to `minor_history` in
+///    `tests/golden.rs`. Never renumber anything that already exists.
 ///
 /// `the_turn_protocols_reserved_bits_are_still_unallocated` fails the day one of
 /// these is taken, so whoever takes it has to read this list first.

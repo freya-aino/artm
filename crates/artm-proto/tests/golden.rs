@@ -1319,3 +1319,200 @@ fn asking_for_a_topic_still_requires_the_events_bit() {
          feature that gates it"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Grid delta wire types.
+//
+// `FrameDelta` carries `artm-grid`'s own types, and those are wire types as much
+// as anything in `msg.rs`: a reordered `GridOp` variant or `Cell` field is a
+// silent mis-decode for an older peer. Round-tripping cannot catch that, so the
+// bytes are pinned here like everything else.
+// ---------------------------------------------------------------------------
+
+fn sample_cell() -> artm_grid::Cell {
+    artm_grid::Cell {
+        text: artm_grid::CellText::from_char('a'),
+        fg: artm_grid::Color::indexed(1),
+        bg: artm_grid::Color::rgb(1, 2, 3),
+        attrs: artm_grid::Attrs::BOLD | artm_grid::Attrs::WIDE,
+        extra: 5,
+    }
+}
+
+fn sample_cursor() -> artm_grid::Cursor {
+    artm_grid::Cursor {
+        pos: artm_core::Pos::new(3, 2),
+        shape: artm_grid::CursorShape::Bar,
+        visible: false,
+    }
+}
+
+fn every_grid_op() -> Vec<artm_grid::GridOp> {
+    use artm_grid::GridOp;
+    let ops = vec![
+        GridOp::Resize(Size::new(80, 24)),
+        GridOp::ClearAll,
+        GridOp::ScrollRegion { top: 1, bot: 5, n: -2 },
+        GridOp::Row { row: 3, col: 4, runs: vec![artm_grid::Run::new(2, sample_cell())] },
+        GridOp::Cursor(sample_cursor()),
+        GridOp::Modes(artm_grid::ModeFlags::AUTOWRAP | artm_grid::ModeFlags::MOUSE_SGR),
+        GridOp::Title("t".to_owned()),
+        GridOp::Bell,
+    ];
+    for op in &ops {
+        match op {
+            GridOp::Resize(_)
+            | GridOp::ClearAll
+            | GridOp::ScrollRegion { .. }
+            | GridOp::Row { .. }
+            | GridOp::Cursor(_)
+            | GridOp::Modes(_)
+            | GridOp::Title(_)
+            | GridOp::Bell => {}
+        }
+    }
+    ops
+}
+
+fn every_cursor_shape() -> Vec<artm_grid::CursorShape> {
+    use artm_grid::CursorShape;
+    let shapes = vec![CursorShape::Block, CursorShape::Underline, CursorShape::Bar];
+    for s in &shapes {
+        match s {
+            CursorShape::Block | CursorShape::Underline | CursorShape::Bar => {}
+        }
+    }
+    shapes
+}
+
+#[test]
+fn every_grid_op_keeps_its_tag() {
+    pin_tags("GridOp", &every_grid_op());
+}
+
+#[test]
+fn every_cursor_shape_keeps_its_tag() {
+    pin_tags("CursorShape", &every_cursor_shape());
+}
+
+#[test]
+fn a_frame_delta_carrying_every_grid_op_is_pinned() {
+    pin(
+        &DaemonMsg::FrameDelta {
+            epoch: 1,
+            panes: vec![(pane(), artm_grid::GridDelta { base_seq: 7, ops: every_grid_op() })],
+            focus: pane(),
+        },
+        "06010184808080100708005018010201050303030401026101010000020102038101050402030200058101060174078480808010",
+    );
+}
+
+#[test]
+fn a_cell_is_pinned() {
+    pin(&sample_cell(), "610101000002010203810105");
+}
+
+#[test]
+fn every_color_form_is_pinned() {
+    pin(&artm_grid::Color::DEFAULT, "00000000");
+    pin(&artm_grid::Color::indexed(200), "01c80000");
+    pin(&artm_grid::Color::rgb(1, 2, 3), "02010203");
+}
+
+#[test]
+fn attrs_are_pinned() {
+    pin(&artm_grid::Attrs::all(), "ff1f");
+    pin(&artm_grid::Attrs::BOLD, "01");
+}
+
+#[test]
+fn a_cursor_is_pinned() {
+    pin(&sample_cursor(), "02030200");
+}
+
+#[test]
+fn mode_flags_are_pinned() {
+    pin(&artm_grid::ModeFlags::all(), "ff1f");
+    pin(&artm_grid::ModeFlags::SYNC_OUTPUT, "8010");
+}
+
+// ---------------------------------------------------------------------------
+// The PROTO_MINOR gate.
+//
+// A minor records *which* capability arrived, and two branches that both bump
+// to the same number lose that silently. This table writes the record down:
+// one row per minor, in order, naming the feature bits that minor introduced.
+// It is checked against the constants that exist, so
+//
+// - bumping PROTO_MINOR without adding a row fails (rows != PROTO_MINOR);
+// - adding a Features bit without naming the minor it arrived in fails (the
+//   union of the rows is no longer `Features::all()`);
+// - two branches each adding a row for "their" minor conflict here textually,
+//   or, merged blindly, fail on the order or the count;
+// - a bit claimed by two minors fails (rows must be disjoint).
+//
+// Minors 2 and 6 introduced no bit: 2 built artmd, 6 pruned vocabulary. The
+// rows were derived from the history of `PROTO_MINOR` in `msg.rs` (log -G on
+// the constant's definition), one commit per bump.
+// ---------------------------------------------------------------------------
+
+fn minor_history() -> Vec<(u16, Features)> {
+    vec![
+        (
+            1,
+            Features::TRUECOLOR
+                | Features::MOUSE_SGR
+                | Features::KITTY_KBD
+                | Features::SYNC_OUTPUT
+                | Features::EVENTS
+                | Features::PASSTHROUGH
+                | Features::SCROLLBACK
+                | Features::JSON_CODEC,
+        ),
+        (2, Features::empty()),
+        (3, Features::PROVIDER_CHECK),
+        (4, Features::SESSION_PATHS),
+        (5, Features::AGENT_STATE | Features::HARNESS_SPAWN),
+        (6, Features::empty()),
+        (7, Features::WORKTREE_ADMIN),
+        (8, Features::RUN_RESTART),
+        (9, Features::TABS),
+        (10, Features::WORKTREE_CHANGES),
+        (11, Features::REPORT_RULES),
+        (12, Features::DETACH_REASON),
+    ]
+}
+
+#[test]
+fn every_minor_names_the_features_it_introduced() {
+    let history = minor_history();
+    for (i, (minor, _)) in history.iter().enumerate() {
+        assert_eq!(
+            usize::from(*minor),
+            i + 1,
+            "minor_history must list minors 1..=PROTO_MINOR in order, one row each"
+        );
+    }
+    assert_eq!(
+        history.len(),
+        usize::from(PROTO_MINOR),
+        "PROTO_MINOR is {PROTO_MINOR} but minor_history has {} rows. A bump needs a row \
+         naming what it introduced, and the number is assigned centrally (AGENT.md, \
+         'Working in parallel'), not read off the tree.",
+        history.len()
+    );
+    let mut seen = Features::empty();
+    for (minor, bits) in &history {
+        assert!(
+            !seen.intersects(*bits),
+            "minor {minor} claims {bits:?}, part of which an earlier minor already introduced"
+        );
+        seen |= *bits;
+    }
+    assert_eq!(
+        seen,
+        Features::all(),
+        "a Features bit exists that no minor introduced: add it to the row of the minor \
+         it arrived in"
+    );
+}

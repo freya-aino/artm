@@ -39,7 +39,7 @@
 //!   reason the roster says that events were.
 //! - **Nothing here folds events a second time.** The lines are
 //!   [`crate::dash::describe`]'s — the same function `artm dash` prints
-//!   through — and the dashboard's facts are the attach loop's own [`Roster`],
+//!   through — and the dashboard's rows are the attach loop's own [`Roster`],
 //!   which is what `dash` folds into. Two views of run state that disagreed
 //!   about what a glyph means would be worse than one view.
 
@@ -221,57 +221,183 @@ impl EventLog {
     }
 }
 
-/// The dashboard's lines: run state as the event stream left it.
-///
-/// Three bands — what the status row says, the per-state counts, then one line
-/// per run in the roster's own order — and all three come out of [`Roster`],
-/// which is what [`crate::dash`] folds events into. `artm dash` prints the same
-/// facts to stdout; this is them on a screen.
-///
-/// The lagged flag leads, when it is set, because every number under it is
-/// understated and a count that may be wrong should say so before it is read
-/// rather than after.
-#[must_use]
-pub fn dashboard_lines(roster: &Roster) -> Vec<String> {
-    let mut lines = Vec::new();
-    if roster.is_lagged() {
-        lines.push("! events were dropped — the counts below are understated".to_owned());
-    }
-    if roster.is_empty() {
-        lines.push("no runs".to_owned());
-        return lines;
-    }
-    lines.push(roster.summary());
-    let counts = roster
-        .state_counts()
-        .into_iter()
-        .map(|(state, n)| format!("{}{n} {state}", state.glyph()))
-        .collect::<Vec<_>>()
-        .join(" · ");
-    if !counts.is_empty() {
-        lines.push(counts);
-    }
-    for e in roster.sorted() {
-        // Unclipped: `frame` clips to the box, and a width measured here would
-        // be a second opinion about how wide the box turned out to be.
-        let mut line = e.line(u16::MAX);
-        // The one fact this view has that the sidebar's tree does not show on
-        // the agent's own row: what is running it. `None` after the inventory
-        // has spoken is a fact rather than a gap (see `RosterEntry::harness`),
-        // so nothing is said about it.
-        if let Some(h) = e.harness() {
-            line.push_str(" · ");
-            line.push_str(h);
-        }
-        lines.push(line);
-    }
-    lines
+/// What the dashboard table is drawn from: the facts the attach loop holds.
+#[derive(Debug, Clone, Copy)]
+pub struct Table<'a> {
+    pub roster: &'a Roster,
+    pub spaces: &'a crate::spaces::Spaces,
+    /// The clock the ages are counted against; `None` draws no ages.
+    pub now_ms: Option<u64>,
+    pub appearance: artm_term::Appearance,
+    pub unicode: bool,
 }
 
-/// The dashboard as a panel centred in `area`.
-#[must_use]
-pub fn dashboard(roster: &Roster, area: Rect) -> Option<Panel> {
-    frame("dashboard · run states", &dashboard_lines(roster), area)
+/// The column names, in order. `±` is the worktree's change count.
+const COLUMNS: [&str; 7] = ["state", "agent", "project", "branch", "age", "±", "note"];
+
+/// The widest the agent, project and branch columns grow before clipping,
+/// so one long branch name cannot take the note's room from every row.
+const CAPS: [usize; 3] = [24, 16, 32];
+
+/// The narrowest a note is worth drawing at. Below this the note goes, and
+/// then the branch, then the project, before any row is clipped.
+const MIN_NOTE: usize = 12;
+
+/// Two spaces between columns.
+const SEP: &str = "  ";
+
+impl Table<'_> {
+    /// The dashboard: one row per run across every project, the ones waiting
+    /// on you first, with what the sidebar has no room for on one line.
+    ///
+    /// **A table and not a box of tallies.** The panel this replaced was an
+    /// unlabelled `◐1 ●4`, the same tally with enum names, and the rows the
+    /// sidebar already drew — nothing in it was new, so there was no reason to
+    /// open it. What the sidebar cannot do is put every run of every project
+    /// side by side with its branch, its age, its changes and its note, which
+    /// is the screen somebody running eight agents wants.
+    ///
+    /// In [`Roster::sorted`]'s order — waiting first — which is the sidebar's
+    /// claim order and the order `n` walks. Each row is a [`Picker`] row whose
+    /// choice is the run, so `<CR>` goes to it the way `<C-Space> a` does, and
+    /// typing filters on the whole line: `waiting` leaves the waiting ones,
+    /// a project's name that project's.
+    ///
+    /// `cols` is the width the rows are laid out to.
+    #[must_use]
+    pub fn rows(&self, cols: usize) -> (String, Vec<crate::picker::Row>) {
+        use crate::paint::width_of;
+        let entries = self.roster.sorted();
+        let cells: Vec<[String; 7]> = entries
+            .iter()
+            .map(|e| {
+                let status = self.roster.row_status(e);
+                let glyph =
+                    crate::status::StateGlyph::for_row_in(status, e.confidence, self.unicode);
+                let project = e
+                    .session
+                    .and_then(|s| self.spaces.entries().find(|sp| sp.session == s))
+                    .map_or_else(String::new, |sp| sp.label().to_owned());
+                let age = match (self.now_ms, e.since_ms) {
+                    (Some(now), Some(since)) => crate::tree::age(now.saturating_sub(since)),
+                    _ => String::new(),
+                };
+                let changed = self
+                    .roster
+                    .changes_for(e)
+                    .filter(crate::status::Changed::any)
+                    .map_or_else(String::new, |c| format!("±{}", c.total()));
+                [
+                    format!("{} {}", glyph.render().trim_end(), status.phrase()),
+                    e.name().to_owned(),
+                    project,
+                    self.roster.work_of(e).unwrap_or_default().to_owned(),
+                    age,
+                    changed,
+                    e.note.clone().unwrap_or_default(),
+                ]
+            })
+            .collect();
+
+        // Each column as wide as its widest cell or its name, capped.
+        let mut widths: [usize; 7] = std::array::from_fn(|c| {
+            cells.iter().map(|r| width_of(&r[c])).chain([width_of(COLUMNS[c])]).max().unwrap_or(0)
+        });
+        for (c, cap) in [1, 2, 3].into_iter().zip(CAPS) {
+            widths[c] = widths[c].min(cap);
+        }
+        // A column nobody has a value for is not drawn: no runs have a branch
+        // in a project that uses no worktrees, and a header over an empty
+        // column is a promise the rows do not keep.
+        let mut drawn: [bool; 7] =
+            std::array::from_fn(|c| c < 2 || cells.iter().any(|r| !r[c].is_empty()));
+        let used = |drawn: &[bool; 7], widths: &[usize; 7]| {
+            (0..6).filter(|c| drawn[*c]).map(|c| widths[c] + SEP.len()).sum::<usize>()
+        };
+        // Narrow screens give up the note, then the branch, then the project.
+        for drop in [6, 3, 2] {
+            if !drawn[6] || cols.saturating_sub(used(&drawn, &widths)) >= MIN_NOTE {
+                break;
+            }
+            drawn[drop] = false;
+        }
+        if drawn[6] {
+            widths[6] = cols.saturating_sub(used(&drawn, &widths));
+        }
+
+        let line = |cells: &[String; 7]| {
+            let mut out = String::new();
+            for c in (0..7).filter(|c| drawn[*c]) {
+                if !out.is_empty() {
+                    out.push_str(SEP);
+                }
+                let cell = fit_cell(&cells[c], widths[c]);
+                // The numbers are right-aligned, so their units line up.
+                if c == 4 || c == 5 {
+                    out.push_str(&" ".repeat(widths[c] - width_of(&cell)));
+                    out.push_str(&cell);
+                } else {
+                    out.push_str(&cell);
+                    out.push_str(&" ".repeat(widths[c] - width_of(&cell)));
+                }
+            }
+            out.trim_end().to_owned()
+        };
+        let header = line(&COLUMNS.map(str::to_owned));
+        let rows = entries
+            .iter()
+            .zip(&cells)
+            .map(|(e, cells)| {
+                let row = crate::picker::Row::new(line(cells), crate::picker::Choice::Agent(e.run));
+                match self.roster.row_status(e).colour(self.appearance) {
+                    Some(c) => row.tinted(widths[0], artm_grid::Color::indexed(c)),
+                    None => row,
+                }
+            })
+            .collect();
+        (header, rows)
+    }
+
+    /// The caption: how many runs, how many want you, and a warning first when
+    /// the counts may be understated.
+    #[must_use]
+    pub fn caption(&self) -> String {
+        let n = self.roster.sorted().len();
+        let mut caption = format!("dashboard · {n} run{}", if n == 1 { "" } else { "s" });
+        let waiting = self
+            .roster
+            .sorted()
+            .iter()
+            .filter(|e| self.roster.row_status(e) == crate::status::RowStatus::Awaiting)
+            .count();
+        if waiting > 0 {
+            caption.push_str(&format!(" · {waiting} waiting"));
+        }
+        if self.roster.is_lagged() {
+            caption.insert_str(0, "! events were dropped — counts understated · ");
+        }
+        caption
+    }
+
+    /// A fresh picker over the table, cursor on the first row.
+    #[must_use]
+    pub fn picker(&self, cols: usize) -> crate::picker::Picker {
+        let (header, rows) = self.rows(cols);
+        crate::picker::Picker::new(self.caption(), rows)
+            .with_header(header)
+            .spanning()
+            .saying_when_empty("no runs")
+    }
+}
+
+/// `s` in `width` columns, ending in `…` when it was cut.
+fn fit_cell(s: &str, width: usize) -> String {
+    if crate::paint::width_of(s) <= width {
+        return s.to_owned();
+    }
+    let mut out = crate::paint::fit(s, width.saturating_sub(1)).trim_end().to_owned();
+    out.push('…');
+    out
 }
 
 /// Lay `body` out as a centred box inside `area`, titled and footed.
@@ -501,27 +627,87 @@ mod tests {
         assert_eq!(log.lines().next(), Some("00:00:01 session backport closed"));
     }
 
-    /// The dashboard is the roster, which is what `dash` folds into: the same
-    /// glyph, the same qualifier on an unconfirmed state, the same counts.
+    /// The dashboard drawn over `roster` in `area`, as the attach loop draws it.
+    fn dashboard(roster: &Roster, area: Rect) -> Option<Panel> {
+        let spaces = crate::spaces::Spaces::new();
+        let table = Table {
+            roster,
+            spaces: &spaces,
+            now_ms: None,
+            appearance: artm_term::Appearance::default(),
+            unicode: true,
+        };
+        table.picker(usize::from(area.w).saturating_sub(4)).panel(area)
+    }
+
+    /// One row per run under a header naming the columns, the state in words
+    /// and not as `awaiting_input`, and the caption counting what wants you.
     #[test]
-    fn the_dashboard_draws_the_run_states_the_stream_folded() {
+    fn the_dashboard_is_a_table_of_every_run() {
+        let (_, roster) = log_of(&[
+            started(1, run(1), "fix-tests"),
+            started(2, run(2), "write-docs"),
+            waiting(3, run(2)),
+        ]);
+        let panel = dashboard(&roster, Rect::new(0, 0, 100, 20)).expect("fits");
+        let text = panel.lines.join("\n");
+        assert!(panel.lines[1].contains("dashboard · 2 runs · 1 waiting"), "{text}");
+        let header = &panel.lines[3];
+        for column in ["state", "agent"] {
+            assert!(header.contains(column), "{header:?}");
+        }
+        assert!(!text.contains("awaiting_input"), "{text}");
+        // Waiting first, whatever order the runs started in.
+        assert!(
+            panel.lines[4].contains("waiting") && panel.lines[4].contains("write-docs"),
+            "{text}"
+        );
+        assert!(panel.lines[5].contains("fix-tests"), "{text}");
+        assert!(panel.highlight.is_some_and(|h| h.y == 4), "the cursor is on the first run");
+    }
+
+    /// Typing narrows the table on the whole line, so a state's word is a
+    /// filter; `<CR>` takes the run the cursor is on.
+    #[test]
+    fn typing_a_state_filters_the_table_and_enter_takes_the_run() {
+        use artm_config::{Key, KeyCode, Mods};
+        let (_, roster) = log_of(&[
+            started(1, run(1), "fix-tests"),
+            started(2, run(2), "write-docs"),
+            waiting(3, run(2)),
+        ]);
+        let spaces = crate::spaces::Spaces::new();
+        let table = Table {
+            roster: &roster,
+            spaces: &spaces,
+            now_ms: None,
+            appearance: artm_term::Appearance::default(),
+            unicode: true,
+        };
+        let mut picker = table.picker(96);
+        for c in "start".chars() {
+            let _ = picker.key(Key { code: KeyCode::Char(c), mods: Mods::empty() });
+        }
+        assert_eq!(picker.shown().len(), 1, "only the starting run");
+        assert_eq!(
+            picker.key(Key { code: KeyCode::Enter, mods: Mods::empty() }),
+            crate::picker::Picked::Taken(crate::picker::Choice::Agent(run(1)))
+        );
+    }
+
+    /// A narrow screen gives up the note and the columns beside the name, never
+    /// the state or the name.
+    #[test]
+    fn a_narrow_table_keeps_the_state_and_the_name() {
         let (_, roster) = log_of(&[started(1, run(1), "fix-tests"), waiting(2, run(1))]);
-        let lines = dashboard_lines(&roster);
-        assert!(lines[0].contains('1'), "the summary counts the waiting run: {lines:?}");
-        assert!(
-            lines.iter().any(|l| l.contains("awaiting_input")),
-            "the per-state counts name the state: {lines:?}"
-        );
-        assert!(
-            lines.iter().any(|l| l.contains("fix-tests")),
-            "and the run has a line of its own: {lines:?}"
-        );
+        let panel = dashboard(&roster, Rect::new(0, 0, 30, 12)).expect("fits");
+        let row = &panel.lines[4];
+        assert!(row.contains("waiting") && row.contains("fix-tests"), "{row:?}");
     }
 
     /// Nothing folded yet is a fact, not an error.
     #[test]
     fn a_dashboard_with_no_runs_says_no_runs() {
-        assert_eq!(dashboard_lines(&Roster::new()), vec!["no runs".to_owned()]);
         let panel = dashboard(&Roster::new(), AREA).expect("fits");
         assert!(panel.lines.join("\n").contains("no runs"));
     }
@@ -529,11 +715,11 @@ mod tests {
     /// The rule `status.rs` exists to enforce, carried into this view too: a
     /// count that is missing events must say so before it is read.
     #[test]
-    fn a_lagged_roster_warns_above_its_own_counts() {
+    fn a_lagged_roster_warns_before_its_own_counts() {
         let mut roster = Roster::new();
         roster.apply(&event(1, Payload::SubscriberLagged { dropped: 9, resume_seq: 1 }));
-        let lines = dashboard_lines(&roster);
-        assert!(lines[0].starts_with('!'), "the warning leads: {lines:?}");
+        let panel = dashboard(&roster, Rect::new(0, 0, 120, 20)).expect("fits");
+        assert!(panel.lines[1].starts_with("│!"), "the warning leads: {:?}", panel.lines[1]);
     }
 
     /// The invariant the painter is written against: it patches a rect, and a

@@ -300,8 +300,12 @@ pub enum Overlay {
     WhichKey,
     /// Recent events, newest first; see [`crate::views::EventLog`].
     EventLog,
-    /// Run states folded from the event stream; see [`crate::views::dashboard`].
-    Dashboard,
+    /// Every run in a table, with a cursor; see [`crate::views::Table`].
+    ///
+    /// A picker underneath, refreshed from the roster every frame and before
+    /// every key, so the table is live and `<CR>` takes the run the cursor is
+    /// on now rather than the one that was there when it opened.
+    Dashboard(Picker),
     /// A line being typed, and what the finished line is for; see
     /// [`crate::prompt`].
     Prompt { prompt: Prompt, intent: Intent },
@@ -328,7 +332,10 @@ impl Overlay {
     /// anybody.
     #[must_use]
     pub const fn captures(&self) -> bool {
-        matches!(self, Self::Prompt { .. } | Self::Confirm { .. } | Self::Picker(_))
+        matches!(
+            self,
+            Self::Prompt { .. } | Self::Confirm { .. } | Self::Picker(_) | Self::Dashboard(_)
+        )
     }
 }
 
@@ -2576,9 +2583,23 @@ impl<D: Duplex> Attachment<D> {
                     false
                 }
             },
-            // Unreachable: these three do not capture, so a typed key is never
+            // Refreshed first, so the key acts on the table as drawn now.
+            Overlay::Dashboard(picker) => {
+                let table = self.table();
+                let (header, rows) = table.rows(self.dashboard_cols());
+                picker.refresh(table.caption(), rows, Some(header));
+                match picker.key(key) {
+                    Picked::Open => true,
+                    Picked::Cancelled => false,
+                    Picked::Taken(choice) => {
+                        asked = Some(Asked::Choice(choice));
+                        false
+                    }
+                }
+            }
+            // Unreachable: these two do not capture, so a typed key is never
             // routed to them. Closing is the honest answer if one ever does.
-            Overlay::WhichKey | Overlay::EventLog | Overlay::Dashboard => false,
+            Overlay::WhichKey | Overlay::EventLog => false,
         };
         if open {
             self.overlay = Some(overlay);
@@ -2818,6 +2839,24 @@ impl<D: Duplex> Attachment<D> {
             }
             Choice::Session(session) => self.attach_to(session),
         }
+    }
+
+    /// What the dashboard's table is drawn from.
+    fn table(&self) -> crate::views::Table<'_> {
+        crate::views::Table {
+            roster: &self.roster,
+            spaces: &self.spaces,
+            now_ms: Some(crate::cli::epoch_ms()),
+            appearance: self.appearance,
+            unicode: self.caps.unicode,
+        }
+    }
+
+    /// The width the dashboard's rows are laid out to: the box's inside, on
+    /// the area the panels are drawn in.
+    fn dashboard_cols(&self) -> usize {
+        Workbench::split_status(self.screen)
+            .map_or(80, |(area, _)| usize::from(area.w).saturating_sub(4))
     }
 
     /// The agents this client knows of, as a list to choose from.
@@ -3678,7 +3717,17 @@ impl<D: Duplex> Attachment<D> {
                 self.toggle_overlay(was_open, Overlay::WhichKey);
             }
             "view.event_log" => self.toggle_overlay(was_open, Overlay::EventLog),
-            "view.dashboard" => self.toggle_overlay(was_open, Overlay::Dashboard),
+            "view.dashboard" => {
+                if matches!(was_open, Some(Overlay::Dashboard(_))) {
+                    self.close_overlay();
+                } else {
+                    let picker = self.table().picker(self.dashboard_cols());
+                    self.router.set_capture(true);
+                    self.overlay = Some(Overlay::Dashboard(picker));
+                    self.pending.clear();
+                    self.clear_note();
+                }
+            }
             other => self.note(format!("{other} is not wired into the attach loop yet")),
         }
         Ok(())
@@ -5232,7 +5281,13 @@ impl<D: Duplex> Attachment<D> {
                 crate::help::Panel::place(&title, &rows, area)
             }
             Overlay::EventLog => self.events.panel(area),
-            Overlay::Dashboard => crate::views::dashboard(&self.roster, area),
+            Overlay::Dashboard(picker) => {
+                let table = self.table();
+                let (header, rows) = table.rows(self.dashboard_cols());
+                let mut live = picker.clone();
+                live.refresh(table.caption(), rows, Some(header));
+                live.panel(area)
+            }
             Overlay::Prompt { prompt, .. } => prompt.panel(area),
             Overlay::Confirm { confirm, .. } => confirm.panel(area),
             Overlay::Picker(picker) => picker.panel(area),
@@ -9400,11 +9455,11 @@ mod tests {
         let mut backend = NullBackend::new(SCREEN);
         let mut driver = Scripted::new(&[b"\x00D"]);
         let _ = a.step(&mut driver, &mut backend).expect("step");
-        assert_eq!(a.overlay(), Some(&Overlay::Dashboard));
+        assert!(matches!(a.overlay(), Some(Overlay::Dashboard(_))), "{:?}", a.overlay());
         let _ = a.step(&mut Scripted::empty(), &mut backend).expect("step");
         let screen: String = (0..SCREEN.rows).map(|r| a.painter().row_text(r)).collect();
         assert!(screen.contains("dashboard"), "{screen}");
-        assert!(screen.contains("awaiting_input"), "the state is named: {screen}");
+        assert!(screen.contains("◐ waiting"), "the state is named, in words: {screen}");
         assert!(screen.contains("fix"), "and so is the run: {screen}");
         assert!(
             !a.status_line().contains("view.dashboard"),
@@ -9419,17 +9474,26 @@ mod tests {
     fn two_overlays_are_never_open_at_once() {
         let (mut a, _p, _g) = plain_shell();
         let mut backend = NullBackend::new(SCREEN);
+        // The dashboard has the keyboard, like every list with a cursor, so
+        // it is put away with `q` rather than by pressing `D` again.
+        let kind = |o: Option<&Overlay>| match o {
+            None => "none",
+            Some(Overlay::WhichKey) => "keys",
+            Some(Overlay::EventLog) => "log",
+            Some(Overlay::Dashboard(_)) => "dashboard",
+            Some(_) => "other",
+        };
         for (keys, expect) in [
-            (&b"\x00?"[..], Some(Overlay::WhichKey)),
-            (&b"\x00e"[..], Some(Overlay::EventLog)),
-            (&b"\x00D"[..], Some(Overlay::Dashboard)),
-            (&b"\x00D"[..], None),
-            (&b"\x00e"[..], Some(Overlay::EventLog)),
-            (&b"\x00?"[..], Some(Overlay::WhichKey)),
+            (&b"\x00?"[..], "keys"),
+            (&b"\x00e"[..], "log"),
+            (&b"\x00D"[..], "dashboard"),
+            (&b"q"[..], "none"),
+            (&b"\x00e"[..], "log"),
+            (&b"\x00?"[..], "keys"),
         ] {
             let mut driver = Scripted::new(&[keys]);
             let _ = a.step(&mut driver, &mut backend).expect("step");
-            assert_eq!(a.overlay(), expect.as_ref(), "after {keys:?}");
+            assert_eq!(kind(a.overlay()), expect, "after {keys:?}");
         }
     }
 

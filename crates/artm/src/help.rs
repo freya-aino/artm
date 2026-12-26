@@ -215,6 +215,8 @@ pub enum Accent {
     Key,
     /// A group's heading: the accent colour, bold.
     Heading,
+    /// A colour of the caller's own: a run's state, in the dashboard.
+    Fg(artm_grid::Color),
 }
 
 /// One line of a column of the which-key panel.

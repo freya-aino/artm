@@ -673,12 +673,12 @@ impl Painter {
         // than reading every row to find one; headings in it and bold.
         for (local, accent) in &panel.accents {
             if let Some(area) = clip_into(rect, *local) {
-                let flip = match accent {
-                    crate::help::Accent::Key => artm_grid::Attrs::empty(),
-                    crate::help::Accent::Heading => artm_grid::Attrs::BOLD,
+                let (flip, fg) = match accent {
+                    crate::help::Accent::Key => (artm_grid::Attrs::empty(), brand.accent),
+                    crate::help::Accent::Heading => (artm_grid::Attrs::BOLD, brand.accent),
+                    crate::help::Accent::Fg(c) => (artm_grid::Attrs::empty(), *c),
                 };
-                compositor
-                    .restyle(area, artm_term::Restyle { flip, fg: Some(brand.accent), bg: None });
+                compositor.restyle(area, artm_term::Restyle { flip, fg: Some(fg), bg: None });
             }
         }
     }

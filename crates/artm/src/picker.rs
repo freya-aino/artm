@@ -46,12 +46,22 @@ pub enum Choice {
 pub struct Row {
     pub label: String,
     pub choice: Choice,
+    /// The label's first `n` columns drawn in a colour: a run's state, in the
+    /// dashboard. Never the only carrier — the words are in the label.
+    pub tint: Option<(usize, artm_grid::Color)>,
 }
 
 impl Row {
     #[must_use]
     pub fn new(label: impl Into<String>, choice: Choice) -> Self {
-        Self { label: label.into(), choice }
+        Self { label: label.into(), choice, tint: None }
+    }
+
+    /// Draw the first `cols` columns of the label in `colour`.
+    #[must_use]
+    pub const fn tinted(mut self, cols: usize, colour: artm_grid::Color) -> Self {
+        self.tint = Some((cols, colour));
+        self
     }
 }
 
@@ -84,13 +94,71 @@ pub struct Picker {
     /// `fix-parser` above `prefix` for `fx`? -- and the rows here are short
     /// names rather than file paths, which is the case fuzzy matching is for.
     filter: String,
+    /// A line drawn above the rows and never selected: a table's column
+    /// names. See [`Self::with_header`].
+    header: Option<String>,
+    /// The widest the box is drawn; [`WIDEST`] unless [`Self::spanning`].
+    widest: usize,
+    /// What the box says with no rows at all. See [`Self::saying_when_empty`].
+    empty: &'static str,
 }
 
 impl Picker {
     /// A picker over `rows`, with the cursor on the first.
     #[must_use]
     pub fn new(caption: impl Into<String>, rows: Vec<Row>) -> Self {
-        Self { caption: caption.into(), rows, cursor: 0, filter: String::new() }
+        Self {
+            caption: caption.into(),
+            rows,
+            cursor: 0,
+            filter: String::new(),
+            header: None,
+            widest: WIDEST,
+            empty: EMPTY,
+        }
+    }
+
+    /// What to say when there are no rows, in place of "nothing to choose
+    /// from": a dashboard with no runs is a fact, not a choice.
+    #[must_use]
+    pub const fn saying_when_empty(mut self, empty: &'static str) -> Self {
+        self.empty = empty;
+        self
+    }
+
+    /// Draw `header` above the rows, in the accent and bold: a table's column
+    /// names, which scroll with nothing and are never the current row.
+    #[must_use]
+    pub fn with_header(mut self, header: impl Into<String>) -> Self {
+        self.header = Some(header.into());
+        self
+    }
+
+    /// As wide as the area allows, rather than [`WIDEST`]: a table whose
+    /// columns are the point.
+    #[must_use]
+    pub const fn spanning(mut self) -> Self {
+        self.widest = usize::MAX;
+        self
+    }
+
+    /// Replace the rows and the caption with a fresher copy of the same list,
+    /// keeping the cursor on the row it was on.
+    ///
+    /// For a list that is a live view — the dashboard, whose rows are runs
+    /// changing state under it. By [`Choice`], for the reason a choice is an
+    /// id: the run the user was on may have moved up the list because it
+    /// started waiting, and the cursor must move with it rather than stay on
+    /// the place it used to be.
+    pub fn refresh(&mut self, caption: impl Into<String>, rows: Vec<Row>, header: Option<String>) {
+        let was = self.selected();
+        self.caption = caption.into();
+        self.rows = rows;
+        self.header = header;
+        match was.and_then(|c| self.shown().iter().position(|r| r.choice == c)) {
+            Some(at) => self.cursor = at,
+            None => self.clamp_cursor(),
+        }
     }
 
     /// The rows the filter admits, in the order they were given.
@@ -241,18 +309,37 @@ impl Picker {
         // layout has to agree with it about how many rows are on a page, and
         // the alternative to deriving it twice is a box that highlights a row
         // it did not draw.
-        let height = usize::from(area.h).saturating_sub(7).max(1);
+        // A header costs a row of every page.
+        let above = usize::from(self.header.is_some());
+        let height = usize::from(area.h).saturating_sub(7 + above).max(1);
         let matching = self.shown();
         let page = self.cursor / height;
         let start = page * height;
         let shown: Vec<&&Row> = matching.iter().skip(start).take(height).collect();
 
-        let width = usize::from(area.w).saturating_sub(4).clamp(1, WIDEST);
-        let body: Vec<String> = if shown.is_empty() {
-            vec![pad_to(if self.filter.is_empty() { EMPTY } else { NO_MATCH }, width)]
+        let width = usize::from(area.w).saturating_sub(4).clamp(1, self.widest);
+        let mut body: Vec<String> = self.header.iter().map(|h| pad_to(h, width)).collect();
+        if shown.is_empty() {
+            body.push(pad_to(if self.filter.is_empty() { self.empty } else { NO_MATCH }, width));
         } else {
-            shown.iter().map(|r| pad_to(&r.label, width)).collect()
-        };
+            body.extend(shown.iter().map(|r| pad_to(&r.label, width)));
+        }
+        let top = Panel::BODY_TOP + u16::try_from(above).unwrap_or(0);
+        let mut accents = Vec::new();
+        if let Some(h) = &self.header {
+            let w = crate::paint::width_of(h.trim_end()).min(width);
+            accents.push((
+                Rect::new(1, Panel::BODY_TOP, u16::try_from(w).unwrap_or(0), 1),
+                crate::help::Accent::Heading,
+            ));
+        }
+        for (i, row) in shown.iter().enumerate() {
+            if let Some((cols, colour)) = row.tint {
+                let y = top + u16::try_from(i).unwrap_or(u16::MAX);
+                let w = u16::try_from(cols.min(width)).unwrap_or(0);
+                accents.push((Rect::new(1, y, w, 1), crate::help::Accent::Fg(colour)));
+            }
+        }
 
         // The filter goes in the caption, where the user is looking, rather
         // than on a row of its own: a box that grew a row the moment you typed
@@ -285,8 +372,9 @@ impl Picker {
         };
 
         let mut panel = Panel::boxed(&caption, &body, &footer, area)?;
+        panel.accents = accents;
         if !matching.is_empty() {
-            let row = u16::try_from(self.cursor - start).unwrap_or(0) + Panel::BODY_TOP;
+            let row = u16::try_from(self.cursor - start).unwrap_or(0) + top;
             if row < panel.rect.h {
                 panel.highlight = Some(Rect::new(1, row, panel.rect.w.saturating_sub(2), 1));
             }

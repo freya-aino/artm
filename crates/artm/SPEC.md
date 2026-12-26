@@ -1784,11 +1784,22 @@ first commit, and both reported their own name on the status row until
   first, because the reason to open a log is the thing that just happened. An
   event `dash` has nothing to say about — a metrics sample, a pane title —
   adds no line.
-- **The dashboard is the roster.** Run state folded from the event stream is
-  `crate::status::Roster`, which is what `dash` folds into and what the status
-  row counts; the dashboard draws the same fold, so there is no second opinion
-  about what a glyph means or what counts as waiting. A lagged roster warns
-  *above* its own counts, because every number under it is understated.
+- **The dashboard is the roster, as a table.** Run state folded from the event
+  stream is `crate::status::Roster`, which is what `dash` folds into and what
+  the status row counts; the dashboard draws the same fold, so there is no
+  second opinion about what a glyph means or what counts as waiting. One row
+  per run across every project — state in words, agent, project, branch, time
+  in state, `±`, note — in `Roster::sorted`'s order, waiting first. A column
+  no run has a value for is not drawn, and a narrow screen gives up the note,
+  then the branch, then the project, never the state or the name. The caption
+  counts the runs and the waiting ones; a lagged roster warns *before* them,
+  because every number after it is understated.
+- **The dashboard has a cursor.** It is `crate::views::Table::picker`, the
+  picker the agent list uses, refreshed from the roster every frame and before
+  every key so it stays live: typing filters on the whole row (`waiting`,
+  a project's name), `<CR>` takes the run as `<C-Space> a` would, and `q` or
+  `<Esc>` closes it. So it **captures the keyboard** like a picker, and the
+  dismissal rule below does not apply to it.
 - **Both are overlays over the panes, not a pane of their own.** The view pane
   is mirrored: its size is the size this client sent the daemon, and the daemon
   reflowed the whole session to it. A pane that stopped showing the mirror
@@ -1804,7 +1815,8 @@ first commit, and both reported their own name on the status row until
   wrong. Opening one is an assignment, which closes whatever was there;
   pressing a view's own binding again closes it. A prompt opened over a view
   replaces it, like anything else.
-- **The dismissal rule is which-key's for every overlay that *reads*.** The
+- **The dismissal rule is which-key's for every overlay that only *reads*** —
+  the keymap and the event log. The
   next keystroke closes whichever view is up and still does its job, an action
   closes it on its way in so the binding is a toggle, and a half-typed chord
   leaves it up. One rule because there is one field — and the one place the

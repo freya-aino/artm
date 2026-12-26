@@ -699,7 +699,7 @@ and the set of kinds is closed because `artm-run`'s turn decision is:
 | the model's prose | `·` and the text, wrapped to the terminal |
 | a command it ran | `$` and the argv, then its output elided per the chat's rules, then its exit status |
 | a question | a card above the composer while it is open (below); `?` and the question in the transcript once answered, with any options it offered numbered under it |
-| an end | `✓` or `✗`, and the reason |
+| an end | a card above the composer while it is the last thing that happened (below); `✓` or `✗` and the reason in the transcript after |
 | artm's own voice | `~`, and never anything a model wrote |
 
 - **An open question is a card pinned above the composer**, edged in the
@@ -714,6 +714,17 @@ and the set of kinds is closed because `artm-run`'s turn decision is:
   twice; a question too tall for the card is cut there with `…` and kept in
   the transcript. A command waiting for approval, an endpoint to confirm, a
   list being chosen from and the `/` menu each outrank the card.
+- **An end is a card too**, the question card's twin: green with `✓ finished`
+  for a finish, red with `✗ stopped` for a stop, `· 4m00s ago` on the top
+  edge, the summary or reason inside, and on the bottom edge only the moves
+  that work from here. A finish takes a follow-up: `type to carry on · /clear
+  starts afresh · /quit ends`. A stop does not take one. A stop at
+  `run.max_turns`, `run.max_tokens` or `run.max_wall` says `the limit is the
+  agent's · /quit, then raise <key>`, because `/clear` keeps the budget. Any
+  other stop offers `/clear starts afresh · /quit ends`. Once the agent's loop
+  has gone, it is `the agent has stopped - ^D leaves`. artm's own stops are
+  found by their `artm stopped:` note. Anything said after the end takes the
+  card down. The composer's placeholder agrees with the card.
 - **A question that offered answers lists them in the card**, numbered, one
   row each, the first marked with `▸`. While the composer is empty, Up and
   Down move the mark (wrapping) and Enter sends the marked option's text as

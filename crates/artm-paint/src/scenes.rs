@@ -35,6 +35,8 @@ pub(crate) enum Scene {
     AgentAsking,
     /// The agent chat after artm stopped the run.
     AgentFailed,
+    /// The agent chat after the model said it was done.
+    AgentFinished,
     /// The agent chat with nothing in it yet.
     AgentEmpty,
     /// The agent with no credential: the vendor list, which is what the
@@ -48,11 +50,12 @@ pub(crate) enum Scene {
 
 impl Scene {
     /// Every scene, for `--all` and for the test that draws all of them.
-    pub(crate) const ALL: [Self; 8] = [
+    pub(crate) const ALL: [Self; 9] = [
         Self::Specimen,
         Self::AgentWorking,
         Self::AgentAsking,
         Self::AgentFailed,
+        Self::AgentFinished,
         Self::AgentEmpty,
         Self::AgentSetup,
         Self::AgentKey,
@@ -67,6 +70,7 @@ impl Scene {
             Self::AgentWorking => "agent-working",
             Self::AgentAsking => "agent-asking",
             Self::AgentFailed => "agent-failed",
+            Self::AgentFinished => "agent-finished",
             Self::AgentEmpty => "agent-empty",
             Self::AgentSetup => "agent-setup",
             Self::AgentKey => "agent-key",
@@ -93,6 +97,7 @@ impl Scene {
             Self::AgentWorking => agent(size, Fixture::Working, theme),
             Self::AgentAsking => agent(size, Fixture::Asking, theme),
             Self::AgentFailed => agent(size, Fixture::Failed, theme),
+            Self::AgentFinished => agent(size, Fixture::Finished, theme),
             Self::AgentEmpty => agent(size, Fixture::Empty, theme),
             Self::AgentSetup => agent(size, Fixture::Setup, theme),
             Self::AgentKey => agent(size, Fixture::Key, theme),
@@ -131,6 +136,7 @@ enum Fixture {
     Working,
     Asking,
     Failed,
+    Finished,
     Empty,
     Setup,
     Key,
@@ -283,14 +289,23 @@ fn agent(size: Size, fixture: Fixture, theme: Theme) -> Result<Screen, String> {
             ui.apply(artm_agent::driver::Update::Context { used: 311_000, window: 1_000_000 });
             ui.set_elapsed(Some(std::time::Duration::from_secs(41)));
         }
+        // Drawn after the match, below.
+        Fixture::Finished => {}
         Fixture::Failed => {
             for entry in working_transcript() {
                 ui.push(entry);
             }
-            ui.push(Entry::Stopped {
-                reason: "the turn budget for this run is spent: 40 turns".to_owned(),
-            });
+            // The end is four minutes before the picture, by the interface's
+            // own clock, as the question is in the asking scene.
+            let ended = std::time::Instant::now();
+            ui.set_clock(artm_agent::screen::Clock::new(move || ended));
             ui.apply(artm_agent::driver::Update::State(TaskState::Failed));
+            ui.push(Entry::Stopped {
+                reason: "this run has taken 40 turns, which is run.max_turns = 40.".to_owned(),
+            });
+            ui.set_clock(artm_agent::screen::Clock::new(move || {
+                ended + std::time::Duration::from_secs(4 * 60)
+            }));
             ui.apply(artm_agent::driver::Update::Tokens(artm_agent::driver::Tokens {
                 input: 2410000,
                 cached: 0,
@@ -298,6 +313,22 @@ fn agent(size: Size, fixture: Fixture, theme: Theme) -> Result<Screen, String> {
                 turns: 212,
             }));
         }
+    }
+    if let Fixture::Finished = fixture {
+        for entry in working_transcript() {
+            ui.push(entry);
+        }
+        let ended = std::time::Instant::now();
+        ui.set_clock(artm_agent::screen::Clock::new(move || ended));
+        ui.apply(artm_agent::driver::Update::State(TaskState::Finished));
+        ui.push(Entry::Done {
+            summary: "Fixed the off-by-one in Compositor::diff: the trailing run of matching \
+                      cells was subtracted twice. The artm-term suite passes, 90 of 90."
+                .to_owned(),
+        });
+        ui.set_clock(artm_agent::screen::Clock::new(move || {
+            ended + std::time::Duration::from_secs(4 * 60)
+        }));
     }
     ui.draw(&mut backend).map_err(|e| e.to_string())?;
     Ok(ui.screen().clone())

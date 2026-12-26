@@ -492,6 +492,12 @@ pub struct Ui {
     /// "waiting 41s". `None` when no question has arrived in this process,
     /// which a resumed run's question has not.
     asked_at: Option<std::time::Instant>,
+    /// When the run's end arrived, by [`Self::clock`]: the end card's "4m
+    /// ago". `None` for an end this process did not see happen.
+    ended_at: Option<std::time::Instant>,
+    /// The agent's loop has gone ([`Update::Ended`]): nothing typed reaches it
+    /// any more, so the end card offers only leaving.
+    loop_gone: bool,
     /// Which of the open question's options the card has marked: what
     /// `Enter` on an empty composer sends. Back to the first with every new
     /// question.
@@ -584,6 +590,8 @@ impl Ui {
             clock: Clock::system(),
             asked_at: None,
             choice: 0,
+            ended_at: None,
+            loop_gone: false,
             card_age: String::new(),
             nudged: false,
             auto_pending_confirmation: false,
@@ -822,6 +830,11 @@ impl Ui {
             self.asked_at = Some(self.clock.now());
             self.choice = 0;
         }
+        if matches!(entry, Entry::Done { .. } | Entry::Stopped { .. })
+            || matches!(&entry, Entry::Note { text } if text.starts_with(STOPPED_NOTE))
+        {
+            self.ended_at = Some(self.clock.now());
+        }
         self.chat.push(entry);
         // An arriving entry means there is something to read, so the vendor
         // list stops being the most useful thing on the screen.
@@ -869,7 +882,7 @@ impl Ui {
                 // reading `working` under a note that it stopped.
                 self.state = TaskState::Failed;
                 self.elapsed = None;
-                self.push(Entry::Note { text: format!("artm stopped: {reason}") });
+                self.push(Entry::Note { text: format!("{STOPPED_NOTE}{reason}") });
             }
             Update::Running(command) => self.pane.set_running(command),
             // The conversation this screen was drawing has been put aside, so
@@ -899,6 +912,7 @@ impl Ui {
             Update::Changes(changes) => self.pane.set_changes(changes),
             Update::Models { vendor, ids } => self.open_picker(vendor, ids),
             Update::Ended => {
+                self.loop_gone = true;
                 self.pending = None;
                 // Whatever it was running, it is not running it now.
                 self.pane.set_running(None);
@@ -2280,7 +2294,12 @@ impl Ui {
             let pinned = self
                 .open_question()
                 .filter(|(_, q)| self.card_shown() && self.card_holds(q))
-                .map(|(at, _)| at);
+                .map(|(at, _)| at)
+                .or_else(|| {
+                    self.ending()
+                        .filter(|(_, _, text)| self.end_shown() && self.end_holds(text))
+                        .map(|(at, _, _)| at)
+                });
             self.chat.lines_without(placed.cols, self.palette, self.glyphs, &opening, pinned)
         }
     }
@@ -3103,10 +3122,166 @@ impl Ui {
 
     /// How long the open question has waited, as the card says it.
     fn card_age(&self) -> String {
-        match (self.open_question(), self.asked_at) {
-            (Some(_), Some(at)) => duration(self.clock.now().saturating_duration_since(at)),
-            _ => String::new(),
+        let at = match (self.open_question(), self.ending()) {
+            (Some(_), _) => self.asked_at,
+            (None, Some(_)) => self.ended_at,
+            (None, None) => None,
+        };
+        at.map(|at| duration(self.clock.now().saturating_duration_since(at))).unwrap_or_default()
+    }
+
+    /// How the run ended, and where the end is in the transcript, while the
+    /// end is the last thing that happened.
+    ///
+    /// A finish is the model's [`Entry::Done`] under `Finished`; a stop is an
+    /// [`Entry::Stopped`], or artm's own `artm stopped:` note, under `Failed`
+    /// or `Killed`. Anything said after it -- a follow-up typed to a finished
+    /// run -- makes it history.
+    fn ending(&self) -> Option<(usize, bool, &str)> {
+        let finished = match self.state {
+            TaskState::Finished => true,
+            TaskState::Failed | TaskState::Killed => false,
+            _ => return None,
+        };
+        if self.setup {
+            return None;
         }
+        for (at, entry) in self.chat.entries().iter().enumerate().rev() {
+            match entry {
+                Entry::Done { summary } if finished => return Some((at, true, summary)),
+                Entry::Stopped { reason } if !finished => return Some((at, false, reason)),
+                Entry::Note { text } if !finished => {
+                    if let Some(reason) = text.strip_prefix(STOPPED_NOTE) {
+                        return Some((at, false, reason));
+                    }
+                }
+                Entry::Note { .. } => {}
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    /// Whether the end card is up: the run has ended and nothing with a
+    /// stronger claim on the rows is.
+    fn end_shown(&self) -> bool {
+        self.ending().is_some()
+            && !self.asking()
+            && self.picker.is_none()
+            && self.menu().is_empty()
+            && self.secret.is_none()
+    }
+
+    /// What can be done next, as the end card's bottom edge says it. Only
+    /// what works: a finished run takes a follow-up, a stopped one does not,
+    /// and a limit is the agent's, so clearing does not lift it.
+    fn end_keys(&self, finished: bool, reason: &str) -> String {
+        let sep = self.glyphs.separator();
+        if self.loop_gone {
+            return "the agent has stopped - ^D leaves".to_owned();
+        }
+        if finished {
+            return format!("type to carry on{sep}/clear starts afresh{sep}/quit ends");
+        }
+        let limit = ["run.max_turns", "run.max_tokens", "run.max_wall"]
+            .into_iter()
+            .find(|key| reason.contains(key));
+        match limit {
+            Some(key) => format!("the limit is the agent's{sep}/quit, then raise {key}"),
+            None => format!("/clear starts afresh{sep}/quit ends"),
+        }
+    }
+
+    /// The top and bottom edges of a card above the composer, in `colour`.
+    fn card_edges(
+        &self,
+        colour: artm_grid::Color,
+        title: &str,
+        footer: &str,
+        inner: usize,
+    ) -> (StyledLine, StyledLine) {
+        let p = self.palette;
+        let b = self.glyphs.box_parts();
+        let edge = |s: String| Span::colour(s, colour);
+        let title = clip(title, inner.saturating_sub(4), self.glyphs);
+        let used = 3 + title.chars().count();
+        let top = StyledLine::new(vec![
+            edge(format!("{}{} ", b.top_left, b.horizontal)),
+            Span::colour(title, colour).with(Attrs::BOLD),
+            edge(format!(" {}{}", b.horizontal.repeat(inner.saturating_sub(used)), b.top_right)),
+        ]);
+        let footer = clip(footer, inner.saturating_sub(4), self.glyphs);
+        let used = 3 + footer.chars().count();
+        let bottom = StyledLine::new(vec![
+            edge(format!("{}{} ", b.bottom_left, b.horizontal)),
+            p.chrome_span(footer),
+            edge(format!(" {}{}", b.horizontal.repeat(inner.saturating_sub(used)), b.bottom_right)),
+        ]);
+        (top, bottom)
+    }
+
+    /// Whether the end card has the rows to show all of `text`.
+    fn end_holds(&self, text: &str) -> bool {
+        let (header, rules) = self.chrome();
+        let top = usize::from(header) + usize::from(header && rules);
+        let room = usize::from(self.size.rows).saturating_sub(top + self.bottom_rows());
+        let text_w = usize::from(self.size.cols).saturating_sub(4).max(1);
+        let lines: usize = text.lines().map(|l| wrap(l, text_w).len()).sum();
+        lines + 2 <= room.saturating_sub(MIN_TRANSCRIPT_ROWS)
+    }
+
+    /// How the run ended, pinned above the composer with what can be done
+    /// next.
+    ///
+    /// The end used to be the transcript's last line -- accurate, and a dead
+    /// end: the composer under it went on saying "say something", which for a
+    /// stopped run does nothing. The card is the question card's twin, green
+    /// for a finish and red for a stop, and its bottom edge names the moves
+    /// that actually work from here. It goes when anything is said after it.
+    fn end_card(&self, finished: bool, text: &str, width: u16, cap: usize) -> Vec<StyledLine> {
+        let p = self.palette;
+        let b = self.glyphs.box_parts();
+        let width = usize::from(width);
+        let inner = width.saturating_sub(2);
+        let colour = if finished { p.success } else { p.failure };
+        if cap < 3 {
+            return Vec::new();
+        }
+        let mark = if finished {
+            self.glyphs.marker(&Entry::Done { summary: String::new() })
+        } else {
+            self.glyphs.marker(&Entry::Stopped { reason: String::new() })
+        };
+        let mut title = format!("{mark} {}", if finished { "finished" } else { "stopped" });
+        let age = self.card_age();
+        if !age.is_empty() {
+            title.push_str(&format!("{}{age} ago", self.glyphs.separator()));
+        }
+        let (top, bottom) = self.card_edges(colour, &title, &self.end_keys(finished, text), inner);
+        let text_w = inner.saturating_sub(2).max(1);
+        let mut body: Vec<String> = text.lines().flat_map(|l| wrap(l, text_w)).collect();
+        if body.len() + 2 > cap {
+            body.truncate(cap - 2);
+            if let Some(last) = body.last_mut() {
+                if last.chars().count() >= text_w {
+                    last.pop();
+                }
+                last.push('\u{2026}');
+            }
+        }
+        let mut out = vec![top];
+        for line in body {
+            let fill = text_w.saturating_sub(line.chars().count());
+            out.push(StyledLine::new(vec![
+                Span::colour(b.vertical.to_owned(), colour),
+                Span::plain(" "),
+                Span::plain(line).with(Attrs::BOLD),
+                Span::plain(" ".repeat(fill + 1)),
+                Span::colour(b.vertical.to_owned(), colour),
+            ]));
+        }
+        out.push(bottom);
+        out
     }
 
     /// The question, pinned above the composer until it is answered.
@@ -3137,14 +3312,6 @@ impl Ui {
         if !age.is_empty() {
             title.push_str(&format!("{}waiting {age}", self.glyphs.separator()));
         }
-        let title = clip(&title, inner.saturating_sub(4), self.glyphs);
-        let used = 3 + title.chars().count();
-        let top = StyledLine::new(vec![
-            edge(format!("{}{} ", b.top_left, b.horizontal)),
-            Span::colour(title, p.attention).with(Attrs::BOLD),
-            edge(format!(" {}{}", b.horizontal.repeat(inner.saturating_sub(used)), b.top_right)),
-        ]);
-
         let options = self.open_options();
         let sep = self.glyphs.separator();
         let keys = if self.choosing() {
@@ -3153,13 +3320,7 @@ impl Ui {
         } else {
             "answer below - Enter sends it".to_owned()
         };
-        let keys = clip(&keys, inner.saturating_sub(4), self.glyphs);
-        let used = 3 + keys.chars().count();
-        let bottom = StyledLine::new(vec![
-            edge(format!("{}{} ", b.bottom_left, b.horizontal)),
-            p.chrome_span(keys),
-            edge(format!(" {}{}", b.horizontal.repeat(inner.saturating_sub(used)), b.bottom_right)),
-        ]);
+        let (top, bottom) = self.card_edges(p.attention, &title, &keys, inner);
 
         let text_w = inner.saturating_sub(2).max(1);
         let mut body: Vec<String> = question.lines().flat_map(|l| wrap(l, text_w)).collect();
@@ -3269,9 +3430,12 @@ impl Ui {
         }
         let candidates = self.menu();
         if candidates.is_empty() {
-            return match self.open_question() {
-                Some((_, question)) => self.question_card(question, width, cap),
-                None => Vec::new(),
+            return match (self.open_question(), self.ending()) {
+                (Some((_, question)), _) => self.question_card(question, width, cap),
+                (None, Some((_, finished, text))) if self.end_shown() => {
+                    self.end_card(finished, text, width, cap)
+                }
+                _ => Vec::new(),
             };
         }
         let selected = self.selected.min(candidates.len() - 1);
@@ -3464,6 +3628,12 @@ impl Ui {
                 "choose a model to start - /model <id>, or /model list"
             } else if !self.facts.can_take_a_turn() {
                 "set a key to start a turn - /vendor lists them, /help for the rest"
+            } else if self.loop_gone {
+                "the agent has stopped - ^D leaves"
+            } else if self.state.is_terminal() {
+                "this run is over - /quit ends this agent"
+            } else if self.state == TaskState::Finished {
+                "carry on, or /help"
             } else if self.state == TaskState::AwaitingInput {
                 "answer, or /help"
             } else if self.chat.is_empty() {
@@ -4072,6 +4242,9 @@ fn key_vendor(key: &str) -> Option<&'static str> {
     .find(|(prefix, _)| key.starts_with(prefix))
     .map(|(_, id)| id)
 }
+
+/// How artm's own stop note begins, so the end card can find it.
+const STOPPED_NOTE: &str = "artm stopped: ";
 
 fn duration(d: std::time::Duration) -> String {
     let secs = d.as_secs();
@@ -6865,6 +7038,68 @@ mod tests {
     fn a_question_without_options_sends_nothing_on_an_empty_enter() {
         let mut ui = asking("May I commit?");
         assert_eq!(ui.key(Key::plain(KeyCode::Enter)), Action::Ignored);
+    }
+
+    fn ended(state: TaskState, last: Entry) -> Ui {
+        let (clock, now) = held();
+        let mut ui = Ui::with_facts(SIZE, caps(), ready_facts());
+        ui.set_clock(clock);
+        ui.push(Entry::You { text: "tidy the tests".to_owned() });
+        ui.apply(Update::State(state));
+        ui.push(last);
+        *now.lock().expect("the clock") += std::time::Duration::from_secs(240);
+        ui.tick();
+        ui
+    }
+
+    /// A finish is a green card with the summary, how long ago, and the moves
+    /// that work from here -- drawn once, not also as the transcript line.
+    #[test]
+    fn a_finish_is_a_card_that_says_what_can_be_done_next() {
+        let ui = ended(TaskState::Finished, Entry::Done { summary: "All green.".to_owned() });
+        let screen = above_composer(&ui);
+        assert!(screen.contains("\u{2713} finished"), "{screen}");
+        assert!(screen.contains("4m00s ago"), "{screen}");
+        assert!(screen.contains("type to carry on"), "{screen}");
+        assert_eq!(screen.matches("All green.").count(), 1, "{screen}");
+        assert!(composer_text(&ui).contains("carry on"), "{}", composer_text(&ui));
+    }
+
+    /// A limit is the agent's, so clearing does not lift it: the card says
+    /// to leave and raise it, and does not offer `/clear`.
+    #[test]
+    fn a_limit_stop_names_the_limit_and_not_clear() {
+        let reason = "this run has taken 40 turns, which is run.max_turns = 40.";
+        let ui = ended(TaskState::Failed, Entry::Stopped { reason: reason.to_owned() });
+        let screen = above_composer(&ui);
+        assert!(screen.contains("\u{2717} stopped"), "{screen}");
+        assert!(screen.contains("raise run.max_turns"), "{screen}");
+        assert!(!screen.contains("/clear"), "{screen}");
+        assert!(!composer_text(&ui).contains("/clear"), "{}", composer_text(&ui));
+    }
+
+    /// artm's own stop has its reason in a note, and the card finds it there;
+    /// once the loop is gone the only move left is leaving.
+    #[test]
+    fn artm_stopping_the_run_is_a_card_and_a_gone_loop_offers_only_leaving() {
+        let mut ui = ended(TaskState::Working, Entry::Said { text: "on it".to_owned() });
+        ui.apply(Update::Failed("8 commands in a row were declined".to_owned()));
+        let screen = above_composer(&ui);
+        assert!(screen.contains("stopped"), "{screen}");
+        assert!(screen.contains("8 commands in a row were declined"), "{screen}");
+        assert!(screen.contains("/clear starts afresh"), "{screen}");
+        ui.apply(Update::Ended);
+        let screen = above_composer(&ui);
+        assert!(screen.contains("^D leaves"), "{screen}");
+    }
+
+    /// A follow-up typed to a finished run makes the finish history.
+    #[test]
+    fn saying_something_after_a_finish_takes_the_card_down() {
+        let mut ui = ended(TaskState::Finished, Entry::Done { summary: "Done.".to_owned() });
+        ui.push(Entry::You { text: "now the docs".to_owned() });
+        ui.apply(Update::State(TaskState::Working));
+        assert!(!above_composer(&ui).contains("finished"), "{}", above_composer(&ui));
     }
 
     /// The answer ends the card, and the question goes back into the record.

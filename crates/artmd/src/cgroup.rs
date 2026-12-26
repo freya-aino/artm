@@ -474,7 +474,24 @@ pub trait RunCgroups: std::fmt::Debug {
 
     /// One line for the startup log: where leaves go, or why there are none.
     fn describe(&self) -> String;
+
+    /// Try again to remove leaves whose `rmdir` failed, and say how many went.
+    ///
+    /// Called on the frame tick. A leaf `cgroup.kill`ed a moment ago is
+    /// usually still `EBUSY`: the kernel tears its members down
+    /// asynchronously. Without a retry such a leaf stayed until the next
+    /// daemon's startup sweep. The default has nothing pending.
+    fn retry_pending(&mut self) -> usize {
+        0
+    }
 }
+
+/// How many ticks a leaf whose `rmdir` keeps failing is retried for.
+///
+/// About ten seconds at the frame rate. A leaf still there after that is not a
+/// teardown in progress but something holding it, and it is left to the next
+/// startup sweep rather than retried forever.
+pub const RMDIR_RETRIES: u32 = 600;
 
 /// A daemon that bounds nothing.
 ///
@@ -560,6 +577,9 @@ pub struct HostLeaves {
     controllers: Controllers,
     /// The leaves this daemon has made and not yet reclaimed.
     open: BTreeMap<RunId, PathBuf>,
+    /// Leaves that were killed and whose `rmdir` failed, with the retries
+    /// left. See [`RunCgroups::retry_pending`].
+    pending: Vec<(PathBuf, u32)>,
 }
 
 impl HostLeaves {
@@ -597,7 +617,7 @@ impl HostLeaves {
             });
         };
         let container = base.join(container_name(session));
-        Ok(Self { base, container, controllers, open: BTreeMap::new() })
+        Ok(Self { base, container, controllers, open: BTreeMap::new(), pending: Vec::new() })
     }
 
     /// For a test that has a directory and wants no `/proc`.
@@ -608,7 +628,13 @@ impl HostLeaves {
     #[must_use]
     pub fn at(container: impl Into<PathBuf>, controllers: Controllers) -> Self {
         let container = container.into();
-        Self { base: container.clone(), container, controllers, open: BTreeMap::new() }
+        Self {
+            base: container.clone(),
+            container,
+            controllers,
+            open: BTreeMap::new(),
+            pending: Vec::new(),
+        }
     }
 
     #[must_use]
@@ -714,10 +740,11 @@ impl HostLeaves {
     /// `cgroup.kill` first, always, even for a run that exited cleanly: what
     /// it catches is the detached job that outlived the run's shell, which is
     /// exactly what `--die-with-parent` does not cover. A `rmdir` that fails
-    /// is left for the sweep rather than retried in a loop — the kernel tears
-    /// a killed cgroup down asynchronously, and blocking the event loop on it
-    /// would trade a cheap leftover directory for a stalled daemon.
-    fn remove(&self, dir: &Path) {
+    /// is not retried in a loop here — the kernel tears a killed cgroup down
+    /// asynchronously, and blocking the event loop on it would trade a cheap
+    /// leftover directory for a stalled daemon — but queued, and retried once
+    /// a tick by [`RunCgroups::retry_pending`].
+    fn remove(&mut self, dir: &Path) {
         if !self.owns(dir) {
             // Never reachable through this module's own paths, which is the
             // point: the one way this code can destroy something outside a run
@@ -735,11 +762,17 @@ impl HostLeaves {
         }
         match std::fs::remove_dir(dir) {
             Ok(()) => tracing::debug!(dir = %dir.display(), "run cgroup reclaimed"),
-            Err(e) => tracing::debug!(
-                dir = %dir.display(),
-                error = %e,
-                "a run cgroup could not be removed yet; the sweep will try again"
-            ),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                tracing::debug!(
+                    dir = %dir.display(),
+                    error = %e,
+                    "a run cgroup could not be removed yet; retrying on the tick"
+                );
+                if !self.pending.iter().any(|(p, _)| p == dir) {
+                    self.pending.push((dir.to_path_buf(), RMDIR_RETRIES));
+                }
+            }
         }
     }
 }
@@ -825,6 +858,37 @@ impl RunCgroups for HostLeaves {
                 container = %self.container.display(),
                 "swept stale run cgroups"
             );
+        }
+        removed
+    }
+
+    fn retry_pending(&mut self) -> usize {
+        if self.pending.is_empty() {
+            return 0;
+        }
+        let mut removed = 0;
+        let pending = std::mem::take(&mut self.pending);
+        for (dir, left) in pending {
+            // The same guard every destructive call here goes through. The
+            // list is only ever filled from `remove`, which checked it, but
+            // the check is what this module promises, not where a path came
+            // from.
+            if !self.owns(&dir) {
+                continue;
+            }
+            match std::fs::remove_dir(&dir) {
+                Ok(()) => {
+                    removed += 1;
+                    tracing::debug!(dir = %dir.display(), "run cgroup reclaimed on a retry");
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) if left <= 1 => tracing::warn!(
+                    dir = %dir.display(),
+                    error = %e,
+                    "a run cgroup is still busy; leaving it for the next startup sweep"
+                ),
+                Err(_) => self.pending.push((dir, left - 1)),
+            }
         }
         removed
     }
@@ -1216,6 +1280,40 @@ mod tests {
         );
     }
 
+    /// A killed leaf is usually still busy when its `rmdir` runs, because the
+    /// kernel tears it down asynchronously. It used to stay until the next
+    /// daemon's startup sweep; now it is retried on the tick, and given up on
+    /// after [`RMDIR_RETRIES`].
+    #[test]
+    fn a_leaf_whose_rmdir_failed_is_retried_until_it_goes() {
+        let d = Dir::new("retry");
+        let mut leaves = HostLeaves::at(d.path(), full());
+        // On a plain file system the bound files make the directory non-empty,
+        // which fails `rmdir` the way `EBUSY` does on a cgroup still tearing
+        // down.
+        let dir = leaves.open(run(1), &Bounds::default()).expect("a leaf");
+        leaves.reclaim(run(1));
+        assert!(dir.exists(), "the first rmdir failed");
+        assert_eq!(leaves.retry_pending(), 0, "and fails again while it is busy");
+
+        // The kernel finishes its teardown.
+        for entry in std::fs::read_dir(&dir).expect("read").flatten() {
+            std::fs::remove_file(entry.path()).expect("remove");
+        }
+        assert_eq!(leaves.retry_pending(), 1, "the retry takes it");
+        assert!(!dir.exists());
+        assert_eq!(leaves.retry_pending(), 0, "and it is not tried again");
+
+        // One that never comes free is given up on rather than retried forever.
+        let stuck = leaves.open(run(2), &Bounds::default()).expect("a leaf");
+        leaves.reclaim(run(2));
+        for _ in 0..RMDIR_RETRIES {
+            leaves.retry_pending();
+        }
+        assert!(leaves.pending.is_empty(), "given up on after its retries");
+        assert!(stuck.exists(), "and left for the startup sweep");
+    }
+
     #[test]
     fn reclaiming_a_run_twice_is_not_an_error() {
         let d = Dir::new("twice");
@@ -1240,6 +1338,7 @@ mod tests {
             container: d.path().join(container_name("work")),
             controllers: full(),
             open: BTreeMap::new(),
+            pending: Vec::new(),
         };
         assert_eq!(leaves.container(), d.path().join("artm.work"));
         assert_eq!(leaves.leaf_dir(run(1)), d.path().join("artm.work/artm.run-1-1"));
@@ -1290,7 +1389,7 @@ mod tests {
         let d = Dir::new("guard");
         let stranger = d.path().join("somebody-elses.scope");
         std::fs::create_dir(&stranger).expect("a cgroup artm did not make");
-        let leaves = HostLeaves::at(d.path().join("artm.work"), full());
+        let mut leaves = HostLeaves::at(d.path().join("artm.work"), full());
         leaves.remove(&stranger);
         assert!(stranger.exists(), "not removed");
         assert!(!stranger.join("cgroup.kill").exists(), "and nothing was killed");

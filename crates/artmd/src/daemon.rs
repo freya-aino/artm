@@ -3990,6 +3990,9 @@ impl Daemon {
     /// first for the same reason `close_cgroup` reads them first — the
     /// directory is about to stop existing.
     fn reclaim_due_cgroups(&mut self, now_ms: u64) {
+        // Leaves already killed whose `rmdir` the kernel refused while it tore
+        // them down. Nothing pending is one comparison.
+        self.cgroups.retry_pending();
         if self.cgroup_reclaim.is_empty() {
             return;
         }

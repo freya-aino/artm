@@ -2335,7 +2335,7 @@ impl Daemon {
         let wants_worktree = spec.worktree || branch.is_some();
         if wants_worktree {
             let branch = branch.map_or_else(
-                || format!("artm/{}-{}", spec.name, self.runs.next_slot()),
+                || format!("artm/{}-{}", branch_stem(label, &spec.name), self.runs.next_slot()),
                 ToOwned::to_owned,
             );
             let job = match self.plan_worktree(&session_cwd, &session_name, &branch) {
@@ -4890,6 +4890,36 @@ impl Daemon {
         }
         excess
     }
+}
+
+/// The middle of an agent's branch name, `artm/<stem>-<n>`: its label, or the
+/// harness's name when it has none.
+///
+/// A label is free text, so it is reduced to lowercase ASCII letters and
+/// digits, with every other run of characters becoming one `-`. That leaves
+/// nothing `git check-ref-format` objects to (no `.`, `/`, space, `~`, `^`,
+/// `:`, `..` or `.lock`), so a label can never be the reason a spawn fails.
+/// Capped at 40 bytes, so a sentence-long label still gives a branch you can
+/// type.
+fn branch_stem(label: Option<&str>, harness: &str) -> String {
+    const MAX: usize = 40;
+    fn slug(s: &str) -> String {
+        let mut out = String::new();
+        for c in s.chars() {
+            if c.is_ascii_alphanumeric() {
+                out.push(c.to_ascii_lowercase());
+            } else if !out.is_empty() && !out.ends_with('-') {
+                out.push('-');
+            }
+        }
+        out.truncate(MAX);
+        out.trim_end_matches('-').to_owned()
+    }
+    [label.unwrap_or_default(), harness]
+        .into_iter()
+        .map(slug)
+        .find(|s| !s.is_empty())
+        .unwrap_or_else(|| "agent".to_owned())
 }
 
 #[cfg(test)]
@@ -10574,6 +10604,27 @@ pub(crate) mod tests {
         }
     }
 
+    /// An agent's branch is named for what it is doing, because the label is
+    /// the one thing a person recognises in `git branch` or a pull request.
+    /// It used to be the harness's name, so every agent's branch read
+    /// `artm/artm-agent-N`.
+    #[test]
+    fn a_branch_is_named_for_the_label_and_is_always_a_valid_ref() {
+        assert_eq!(branch_stem(Some("review-docs"), "artm-agent"), "review-docs");
+        assert_eq!(branch_stem(Some("Fix the cart total!"), "artm-agent"), "fix-the-cart-total");
+        assert_eq!(branch_stem(Some("  a..b/c.lock  "), "x"), "a-b-c-lock", "no ref-special text");
+        assert_eq!(branch_stem(Some("prüfe café"), "x"), "pr-fe-caf", "ASCII only, never empty");
+        assert_eq!(
+            branch_stem(Some("!!!"), "artm-agent"),
+            "artm-agent",
+            "nothing left: the harness"
+        );
+        assert_eq!(branch_stem(None, "artm-agent"), "artm-agent", "no label: the harness");
+        assert_eq!(branch_stem(None, "???"), "agent", "even a harness name can be unusable");
+        let long = branch_stem(Some(&"word ".repeat(40)), "x");
+        assert!(long.len() <= 40 && !long.ends_with('-'), "{long}");
+    }
+
     /// `git worktree add` used to run inside `handle`, so starting an agent
     /// froze every session until the checkout finished. Now the request
     /// returns at once with nothing started, and the spawn completes when the
@@ -10597,7 +10648,7 @@ pub(crate) mod tests {
         assert!(out.is_empty(), "nothing is owed until git answers: {out:?}");
         assert_eq!(d.runs.len(), 0, "and nothing was started");
         let (ticket, job) = jobs.borrow()[0].clone();
-        assert!(job.branch.starts_with("artm/claude-"), "{job:?}");
+        assert!(job.branch.starts_with("artm/first-"), "named for the label: {job:?}");
 
         let out =
             d.worktree_added(crate::addwt::Added { ticket, job: job.clone(), result: Ok(()) }, 30);

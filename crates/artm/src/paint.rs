@@ -167,7 +167,13 @@ fn write_clusters(row: &mut [Cell], text: &str, style: impl Fn(&mut Cell, char))
 /// A roster line is assembled from a label the model or the user chose, so this
 /// is not paranoia about artm's own strings: it is the boundary where untrusted
 /// text stops being data and starts being bytes an emulator will obey.
-fn sanitize(line: &str) -> String {
+///
+/// Public because the CLI's plain output is the same boundary: `artm agent ls`
+/// prints a label an agent chose onto the user's terminal. Every C0 and C1
+/// control goes, tab and newline included, so a field can neither carry an
+/// escape sequence nor forge a column or a line.
+#[must_use]
+pub fn sanitize(line: &str) -> String {
     line.chars().filter(|c| !c.is_control() && !is_bidi_control(*c)).collect()
 }
 

@@ -103,6 +103,9 @@ var = "ANTHROPIC_API_KEY"
 #   label = "Lumo"
 #   base_url = "https://api.lumo.example/v1"   # no trailing slash
 #   wire = "openai"                            # or "anthropic"; openai is the default
+#   stream_end = "finish"                      # openai wire only: "done" (default) waits for
+#                                              # [DONE]; "finish" also accepts a clean close
+#                                              # after a finish_reason, for servers without [DONE]
 #   api_key_env = "LUMO_API_KEY"
 #   example_model = "lumo-1-large"
 #   note = "the one with the long context"

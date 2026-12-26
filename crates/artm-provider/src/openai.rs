@@ -86,6 +86,9 @@ pub struct OpenAiConfig {
     pub connect_timeout: Duration,
     /// Send `reasoning_effort`. Off by default; see [`Self::effort`].
     pub send_effort: bool,
+    /// What ends a stream. `[DONE]` only, by default; see
+    /// [`crate::StreamEnd`].
+    pub stream_end: crate::StreamEnd,
 }
 
 impl Default for OpenAiConfig {
@@ -100,6 +103,7 @@ impl Default for OpenAiConfig {
             inactivity_timeout: Duration::from_secs(120),
             connect_timeout: Duration::from_secs(10),
             send_effort: false,
+            stream_end: crate::StreamEnd::Done,
         }
     }
 }
@@ -536,6 +540,12 @@ impl Assembler {
         self.done
     }
 
+    /// Whether any chunk has carried a `finish_reason`.
+    #[must_use]
+    pub const fn saw_finish_reason(&self) -> bool {
+        self.completion.finish_reason.is_some()
+    }
+
     /// How many chunks have been folded in.
     #[must_use]
     pub const fn events(&self) -> usize {
@@ -566,11 +576,12 @@ impl Assembler {
 pub(crate) struct CompletionReader {
     decoder: SseDecoder,
     assembler: Assembler,
+    end: crate::StreamEnd,
 }
 
 impl CompletionReader {
-    pub(crate) fn new() -> Self {
-        Self::default()
+    pub(crate) fn new(end: crate::StreamEnd) -> Self {
+        Self { end, ..Self::default() }
     }
 
     /// Fold in one chunk. `Ok(true)` once `[DONE]` has arrived.
@@ -594,8 +605,14 @@ impl CompletionReader {
     /// mid-answer as a model that chose to stop there: a half-streamed
     /// argument string is a malformed call at best, and a turn cut off between
     /// two calls is a decision the model never made.
+    ///
+    /// With [`crate::StreamEnd::FinishReason`] a clean close after a chunk
+    /// that carried a `finish_reason` is a finished stream too: the server
+    /// said why it stopped, which is what `[DONE]` would have confirmed.
     pub(crate) fn finish(self) -> std::result::Result<Completion, CallFailure> {
-        if !self.assembler.is_complete() {
+        let ended = self.assembler.is_complete()
+            || (self.end == crate::StreamEnd::FinishReason && self.assembler.saw_finish_reason());
+        if !ended {
             let events = self.assembler.events();
             return Err(self.fail(WireFailure::TruncatedStream { events }));
         }
@@ -756,7 +773,7 @@ impl OpenAiProvider {
             );
         }
 
-        let mut reader = CompletionReader::new();
+        let mut reader = CompletionReader::new(self.config.stream_end);
         let mut response = response;
         loop {
             let next = tokio::time::timeout(self.config.inactivity_timeout, response.chunk()).await;
@@ -1251,7 +1268,7 @@ mod tests {
     /// Anthropic wire, and not a model that chose to stop there.
     #[test]
     fn a_stream_that_ends_without_done_is_a_truncated_stream() {
-        let mut reader = CompletionReader::new();
+        let mut reader = CompletionReader::new(crate::StreamEnd::Done);
         let body = sse(&chunk(json!({ "content": "Running the te" })));
         assert!(!reader.feed(body.as_bytes()).expect("well-formed"));
         let f = reader.finish().expect_err("no [DONE]");
@@ -1261,17 +1278,41 @@ mod tests {
             f.failure
         );
 
-        let mut reader = CompletionReader::new();
+        let mut reader = CompletionReader::new(crate::StreamEnd::Done);
         let body = format!("{}{}", sse(&chunk(json!({ "content": "hi" }))), sse("[DONE]"));
         assert!(reader.feed(body.as_bytes()).expect("well-formed"));
         assert_eq!(reader.finish().expect("complete").text, "hi");
+    }
+
+    /// `stream_end = "finish"`: a clean close after a `finish_reason` ends
+    /// the stream, and a close before one is still a truncated stream.
+    #[test]
+    fn a_finish_reason_ends_the_stream_when_the_vendor_says_so() {
+        let finished = format!(
+            "{}{}",
+            sse(&chunk(json!({ "content": "hi" }))),
+            sse(&json!({ "id": "c", "choices": [{ "index": 0, "delta": {}, "finish_reason": "stop" }] }).to_string())
+        );
+        let mut reader = CompletionReader::new(crate::StreamEnd::FinishReason);
+        assert!(!reader.feed(finished.as_bytes()).expect("well-formed"), "still open");
+        let c = reader.finish().expect("a finish_reason is an end");
+        assert_eq!((c.text.as_str(), c.finish_reason.as_deref()), ("hi", Some("stop")));
+
+        let mut reader = CompletionReader::new(crate::StreamEnd::Done);
+        reader.feed(finished.as_bytes()).expect("well-formed");
+        assert!(reader.finish().is_err(), "the default still waits for [DONE]");
+
+        let mut reader = CompletionReader::new(crate::StreamEnd::FinishReason);
+        reader.feed(sse(&chunk(json!({ "content": "Running the te" }))).as_bytes()).expect("ok");
+        let f = reader.finish().expect_err("no finish_reason, no end");
+        assert!(matches!(*f.failure, WireFailure::TruncatedStream { .. }), "{:?}", f.failure);
     }
 
     /// The usage chunk arrived and then the connection dropped: the failure
     /// carries that usage so the ledger records it.
     #[test]
     fn a_truncated_stream_after_its_usage_chunk_reports_the_usage() {
-        let mut reader = CompletionReader::new();
+        let mut reader = CompletionReader::new(crate::StreamEnd::Done);
         let usage = json!({ "id": "c", "choices": [], "usage": { "prompt_tokens": 500, "completion_tokens": 7 } });
         reader.feed(sse(&usage.to_string()).as_bytes()).expect("well-formed");
         let f = reader.finish().expect_err("no [DONE]");

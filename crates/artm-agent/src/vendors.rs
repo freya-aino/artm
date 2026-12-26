@@ -28,6 +28,7 @@ use artm_provider::{Catalogue, Vendor};
 pub enum Field {
     BaseUrl,
     Wire,
+    End,
     Key,
     KeyFallback,
     NeedsKey,
@@ -37,7 +38,7 @@ pub enum Field {
 }
 
 impl Field {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::BaseUrl,
         Self::Wire,
         Self::Key,
@@ -46,6 +47,7 @@ impl Field {
         Self::Label,
         Self::Model,
         Self::Note,
+        Self::End,
     ];
 
     /// Every spelling this field answers to, the short one first.
@@ -54,6 +56,7 @@ impl Field {
         match self {
             Self::BaseUrl => &["url", "base_url"],
             Self::Wire => &["wire"],
+            Self::End => &["end", "stream_end"],
             Self::Key => &["key", "api_key_env"],
             Self::KeyFallback => &["key2", "api_key_env_fallback"],
             Self::NeedsKey => &["needs_key"],
@@ -151,6 +154,21 @@ pub fn apply(entry: &mut VendorEntry, assignments: &[String]) -> Result<(), Stri
                 };
                 entry.wire = wire_name(wire).to_owned();
             }
+            Field::End => {
+                entry.stream_end = match value {
+                    "" => None,
+                    v => match artm_provider::StreamEnd::parse(v) {
+                        Some(artm_provider::StreamEnd::Done) => None,
+                        Some(end) => Some(end.as_str().to_owned()),
+                        None => {
+                            return Err(format!(
+                                "end={v:?} is not one artm knows. It takes {}.",
+                                artm_provider::StreamEnd::spellings()
+                            ));
+                        }
+                    },
+                };
+            }
             Field::Key => entry.api_key_env = optional,
             Field::KeyFallback => entry.api_key_env_fallback = optional,
             Field::NeedsKey => {
@@ -202,6 +220,8 @@ pub fn entry_of(vendor: &Vendor) -> VendorEntry {
         label: (vendor.label != vendor.id).then(|| vendor.label.clone()),
         base_url: vendor.base_url.clone(),
         wire: wire_name(vendor.wire).to_owned(),
+        stream_end: (vendor.stream_end != artm_provider::StreamEnd::Done)
+            .then(|| vendor.stream_end.as_str().to_owned()),
         api_key_env,
         api_key_env_fallback,
         needs_key: (vendor.needs_key != keyed).then_some(vendor.needs_key),
@@ -314,6 +334,17 @@ mod tests {
         apply(&mut e, &s(&["key=", "label="])).expect("cleared");
         assert_eq!(e.api_key_env, None);
         assert_eq!(e.label, None);
+    }
+
+    /// `end=finish` is written down; `end=done` is the default and is not.
+    #[test]
+    fn the_stream_end_is_set_and_cleared_like_any_other_field() {
+        let mut e = lumo();
+        apply(&mut e, &s(&["end=finish_reason"])).expect("applied");
+        assert_eq!(e.stream_end.as_deref(), Some("finish"));
+        apply(&mut e, &s(&["stream_end=done"])).expect("applied");
+        assert_eq!(e.stream_end, None, "the default is not written down");
+        assert!(apply(&mut e, &s(&["end=eventually"])).expect_err("unknown").contains("finish"));
     }
 
     #[test]

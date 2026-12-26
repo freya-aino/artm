@@ -812,6 +812,11 @@ pub struct VendorEntry {
     /// Which request shape this endpoint speaks: `"openai"` (the default, and
     /// what almost every gateway speaks) or `"anthropic"`.
     pub wire: String,
+    /// What ends a stream on the openai wire: `"done"` (the default; only
+    /// `data: [DONE]`) or `"finish"` (a clean close after a chunk with a
+    /// `finish_reason` also does). For a server that never sends `[DONE]`.
+    /// The anthropic wire ignores it.
+    pub stream_end: Option<String>,
     /// The environment variable this endpoint's key is read from.
     ///
     /// **This is "name the API key".** Naming one is also what says the
@@ -846,6 +851,7 @@ impl Default for VendorEntry {
             // defaulted to the Anthropic wire would fail with a 404 on a path
             // the user never wrote.
             wire: "openai".to_owned(),
+            stream_end: None,
             api_key_env: None,
             api_key_env_fallback: None,
             needs_key: None,
@@ -920,6 +926,18 @@ impl VendorEntry {
                 "provider.vendors {:?}: wire = {:?} is not a shape artm speaks. It speaks \
                  anthropic and openai (also spelled openai-compatible).",
                 self.id, self.wire
+            ));
+        }
+        if let Some(end) = &self.stream_end
+            && !matches!(
+                end.trim().to_ascii_lowercase().as_str(),
+                "done" | "[done]" | "finish" | "finish_reason" | "finish-reason"
+            )
+        {
+            return Err(format!(
+                "provider.vendors {:?}: stream_end = {end:?} is not one artm knows. It takes \
+                 done (wait for [DONE]) and finish (a clean close after a finish_reason).",
+                self.id
             ));
         }
         if self.needs_key == Some(true) && self.api_key_env.is_none() {
@@ -2215,6 +2233,22 @@ mod tests {
         typed.needs_key = Some(true);
         assert!(typed.wants_key());
         assert!(typed.describe().contains("a saved key"), "{}", typed.describe());
+    }
+
+    /// `stream_end` takes two words, and a third is an error naming the entry.
+    #[test]
+    fn a_stream_end_is_done_or_finish() {
+        let mut provider = ProviderConfig {
+            vendors: vec![entry("x", "https://x.example/v1")],
+            ..ProviderConfig::default()
+        };
+        for ok in ["done", "finish", "Finish_Reason"] {
+            provider.vendors[0].stream_end = Some(ok.to_owned());
+            provider.validate().expect(ok);
+        }
+        provider.vendors[0].stream_end = Some("eventually".to_owned());
+        let err = provider.validate().expect_err("not a stream end");
+        assert!(err.to_string().contains("stream_end"), "{err}");
     }
 
     /// The default wire is the one every gateway speaks. An entry that defaulted

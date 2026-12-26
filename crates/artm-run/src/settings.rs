@@ -527,6 +527,16 @@ pub fn catalogue(cfg: &ProviderConfig) -> artm_core::Result<artm_provider::Catal
         // `needs_key = true` with no variable is how a key typed at `/key save`
         // is declared.
         vendor.needs_key = entry.wants_key();
+        if let Some(end) = entry.stream_end.as_deref() {
+            vendor.stream_end = artm_provider::StreamEnd::parse(end).ok_or_else(|| {
+                artm_core::Error::Config(format!(
+                    "provider.vendors {:?}: stream_end = {end:?} is not one artm knows. It \
+                     takes {}.",
+                    entry.id,
+                    artm_provider::StreamEnd::spellings()
+                ))
+            })?;
+        }
         if let Some(label) = entry.label.as_deref().map(str::trim).filter(|l| !l.is_empty()) {
             vendor.label = label.to_owned();
         }
@@ -564,6 +574,7 @@ pub fn openai_config(
             resolved.vendor.as_ref().map(|v| v.id.as_str()),
             Some("openai" | "xai" | "deepseek" | "openrouter")
         ),
+        stream_end: resolved.vendor.as_ref().map(|v| v.stream_end).unwrap_or_default(),
         ..artm_provider::OpenAiConfig::default()
     };
     out.inactivity_timeout = cfg.retry.request_timeout.to_duration();
@@ -950,6 +961,40 @@ mod tests {
         let r = resolve_provider(&cfg).expect("resolved");
         assert_eq!(r.credential, None, "no key is a resolution, not an absence of one");
         assert!(!needs_a_credential(&cfg));
+    }
+
+    /// `stream_end` reaches the OpenAI reader, and a misspelling is a
+    /// configuration error naming the entry.
+    #[test]
+    fn a_declared_stream_end_reaches_the_openai_config() {
+        let mut gw = declared("work-gw", "http://10.0.0.4:8080");
+        gw.stream_end = Some("finish".to_owned());
+        let cfg = ProviderConfig {
+            vendor: Some("work-gw".into()),
+            model: "local".into(),
+            vendors: vec![gw],
+            ..provider()
+        };
+        let r = resolve_provider(&cfg).expect("resolved");
+        assert_eq!(
+            openai_config(&cfg, &r).expect("config").stream_end,
+            artm_provider::StreamEnd::FinishReason
+        );
+
+        let plain =
+            ProviderConfig { vendor: Some("openai".into()), model: "gpt-5".into(), ..provider() };
+        let r = resolve_provider(&plain).expect("resolved");
+        assert_eq!(
+            openai_config(&plain, &r).expect("config").stream_end,
+            artm_provider::StreamEnd::Done,
+            "built-ins wait for [DONE]"
+        );
+
+        let mut bad = declared("work-gw", "http://10.0.0.4:8080");
+        bad.stream_end = Some("eventually".to_owned());
+        let err = catalogue(&ProviderConfig { vendors: vec![bad], ..provider() })
+            .expect_err("not a stream end");
+        assert!(err.to_string().contains("work-gw"), "{err}");
     }
 
     /// Declaring a built-in's id points that word at your own endpoint, rather

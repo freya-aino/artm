@@ -96,6 +96,53 @@ impl Wire {
     }
 }
 
+/// How an OpenAI-shaped stream says it is finished.
+///
+/// Part of the request format rather than a property of the wire as a whole,
+/// because the OpenAI shape is a convention many servers imitate and they do
+/// not all end it the same way. OpenAI itself sends `data: [DONE]`; some
+/// gateways and local servers send a chunk with a `finish_reason` and close
+/// the connection. The Anthropic wire has one answer, `message_stop`, and
+/// ignores this.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum StreamEnd {
+    /// Only `data: [DONE]` ends the stream. A connection that closes before
+    /// it is a truncated stream, whatever arrived first.
+    #[default]
+    Done,
+    /// `[DONE]` ends it, and so does a clean close after a chunk that carried
+    /// a `finish_reason`. A close with no `finish_reason` seen is still a
+    /// truncated stream.
+    FinishReason,
+}
+
+impl StreamEnd {
+    /// How it is written in a configuration file.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Done => "done",
+            Self::FinishReason => "finish",
+        }
+    }
+
+    /// Read one from what a user wrote.
+    #[must_use]
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "done" | "[done]" => Some(Self::Done),
+            "finish" | "finish_reason" | "finish-reason" => Some(Self::FinishReason),
+            _ => None,
+        }
+    }
+
+    /// The spellings [`Self::parse`] takes, for an error that names them.
+    #[must_use]
+    pub const fn spellings() -> &'static str {
+        "done (wait for [DONE]), finish (a clean close after a finish_reason also ends it)"
+    }
+}
+
 /// Who put a vendor in the catalogue.
 ///
 /// Carried so the interface can say "this one is yours". A list where the
@@ -127,6 +174,8 @@ pub struct Vendor {
     pub base_url: String,
     /// Which request shape to speak.
     pub wire: Wire,
+    /// How a stream on the OpenAI wire ends. See [`StreamEnd`].
+    pub stream_end: StreamEnd,
     /// The environment variables this vendor's own tooling reads, most
     /// canonical first.
     ///
@@ -175,6 +224,7 @@ impl Vendor {
             id,
             base_url: base_url.into(),
             wire,
+            stream_end: StreamEnd::Done,
             env_vars: Vec::new(),
             example_model: String::new(),
             needs_key: false,
@@ -426,6 +476,7 @@ impl Builtin {
             label: self.label.to_owned(),
             base_url: self.base_url.to_owned(),
             wire: self.wire,
+            stream_end: StreamEnd::Done,
             env_vars: self.env_vars.iter().map(|v| (*v).to_owned()).collect(),
             example_model: self.example_model.to_owned(),
             needs_key: self.needs_key,

@@ -56,4 +56,4 @@ pub use profile::{
     Bind, BindMode, DevPolicy, EnvPolicy, Environment, Mask, Network, PidPolicy, ProcPolicy,
     SandboxProfile, Supervision, TmpPolicy,
 };
-pub use rails::{PathFacts, ProfileContext, Refusal, check_profile, refusal_error};
+pub use rails::{HostShare, PathFacts, ProfileContext, Refusal, check_profile, refusal_error};

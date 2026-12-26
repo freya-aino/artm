@@ -243,12 +243,26 @@ mod tests {
         let p = SandboxProfile::for_run("/tmp/wt/proj", "/tmp/run/7", vec!["bash".into()]);
         let argv = build_argv(&p, &Environment::default());
         let tmpfs = position(&argv, "/tmp");
-        let run = position(&argv, "/tmp/run/7");
+        let run = position(&argv, "/tmp/run/7/shell");
         assert!(
             tmpfs < run,
-            "the tmpfs on /tmp must come first or the run directory bind is lost: {}",
+            "the tmpfs on /tmp must come first or the run directory binds are lost: {}",
             render_argv(&argv)
         );
+    }
+
+    /// Review finding C3 (2026-12-26): the argv binds the run directory's
+    /// `home` and `shell` read-write and never the run directory itself, so
+    /// `run.json` and `conversation.jsonl` are out of the sandbox's reach.
+    #[test]
+    fn the_run_directory_is_not_mounted_and_only_home_and_shell_are_writable() {
+        let built = build_argv(&profile(), &Environment::default());
+        let argv = strs(&built);
+        assert!(!argv.contains(&"/state/run/7"), "{}", render_argv(&built));
+        for sub in ["/state/run/7/home", "/state/run/7/shell"] {
+            let i = position(&built, sub);
+            assert_eq!(&argv[i - 1..=i + 1], ["--bind", sub, sub]);
+        }
     }
 
     #[test]

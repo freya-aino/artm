@@ -42,6 +42,7 @@ impl Scratch {
         let p = std::env::temp_dir().join(format!("artm-bwrap-{tag}-{}-{n}", std::process::id()));
         std::fs::create_dir_all(p.join("wt")).expect("scratch worktree");
         std::fs::create_dir_all(p.join("run/home")).expect("scratch run dir");
+        std::fs::create_dir_all(p.join("run/shell")).expect("scratch shell dir");
         Self(p)
     }
 
@@ -98,10 +99,7 @@ fn run_script(
     profile.on_pty = false;
     tweak(&mut profile);
 
-    let facts = [
-        PathFacts::observe(&scratch.worktree(), &scratch.worktree()),
-        PathFacts::observe(&scratch.run_dir(), &scratch.run_dir()),
-    ];
+    let facts = PathFacts::observe_binds(&profile);
     let home = std::env::var_os("HOME").map(PathBuf::from);
     let ctx = ProfileContext::new(&profile, home.as_deref()).with_facts(&facts);
 
@@ -238,10 +236,7 @@ fn a_failed_bind_comes_back_as_a_subprocess_error_carrying_bwraps_stderr() {
     // tolerate it, which is why the system roots use that spelling.
     profile.binds.push(artm_sandbox::Bind::ro(&missing));
 
-    let facts = [
-        PathFacts::observe(&s.worktree(), &s.worktree()),
-        PathFacts::observe(&s.run_dir(), &s.run_dir()),
-    ];
+    let facts = PathFacts::observe_binds(&profile);
     let home = std::env::var_os("HOME").map(PathBuf::from);
     let ctx = ProfileContext::new(&profile, home.as_deref()).with_facts(&facts);
 
@@ -271,16 +266,17 @@ fn the_selftest_proves_a_sandbox_can_actually_be_built() {
     bwrap.selftest(&bash(), &["-c", "exit 0"]).expect("a minimal sandbox must build");
 }
 
-/// Documents a real limitation rather than asserting it away: the rails cannot
-/// see what a bind's source *is*, only what the caller observed, so a profile
-/// that names a symlink the caller never observed is accepted and `bwrap`
-/// resolves it.
+/// `bwrap` follows a symlink at a read-only bind source. The rails judge such a
+/// bind by what it resolves to when the caller observed it
+/// (`PathFacts::observe_binds`), so a link to a harmless tree is allowed and
+/// followed — and a link to a secret is refused, which
+/// `observing_every_bind_catches_a_symlink_to_a_secret` pins without a sandbox.
 #[test]
 #[ignore = "spawns a real bwrap; run deliberately"]
-fn a_read_only_bind_of_a_symlink_is_followed_by_bwrap_not_refused() {
+fn a_read_only_bind_of_a_harmless_symlink_is_followed_by_bwrap() {
     let s = Scratch::new("symlink");
-    let link = s.0.join("link-to-etc");
-    std::os::unix::fs::symlink("/etc", &link).expect("symlink");
+    let link = s.0.join("link-to-usr");
+    std::os::unix::fs::symlink("/usr", &link).expect("symlink");
     let script = format!(
         "if [[ -d '{}' ]]; then printf 'followed\\n'; else printf 'absent\\n'; fi",
         link.display()
@@ -290,8 +286,35 @@ fn a_read_only_bind_of_a_symlink_is_followed_by_bwrap_not_refused() {
     });
     assert!(
         out.stdout.contains("followed"),
-        "bwrap follows the symlink; rule 7 only guards *writable* binds, and only where the \
-         caller supplied PathFacts: {out:?}"
+        "bwrap follows the symlink to a tree that is not a secret: {out:?}"
     );
-    assert!(!Path::new("/etc/artm-never-written").exists());
+    assert!(!Path::new("/usr/artm-never-written").exists());
+}
+
+/// Review finding C3 (2026-12-26), measured: `run.json` and the transcript
+/// beside it are invisible from inside and cannot be changed from there, while
+/// the shell directory and the scratch home are writable.
+///
+/// A write to the run directory's path *succeeds* inside, measured against
+/// bwrap 0.13.1: the intermediate directories bwrap makes for the two nested
+/// binds live on the sandbox's own private root, so the file lands there and
+/// dies with the sandbox. What matters is that the host's file is untouched.
+#[test]
+#[ignore = "spawns a real bwrap; run deliberately"]
+fn the_run_directory_itself_is_out_of_reach_and_only_home_and_shell_are_writable() {
+    let s = Scratch::new("rundir");
+    let facts = s.run_dir().join("run.json");
+    std::fs::write(&facts, b"{\"worktree\":\"/honest\"}\n").expect("facts");
+    let run = s.run_dir().display().to_string();
+    let script = format!(
+        "if [[ -e '{run}/run.json' ]]; then printf 'FACTS-VISIBLE\\n'; fi; \
+         printf '{{\"worktree\":\"/home\"}}\\n' > '{run}/run.json' 2>/dev/null; \
+         printf x > '{run}/shell/probe' && printf 'shell-ok\\n'; \
+         printf x > '{run}/home/probe' && printf 'home-ok\\n'"
+    );
+    let out = run_script(&s, &script, |_| {});
+    assert!(!out.stdout.contains("FACTS-"), "run.json must be out of reach: {out:?}");
+    assert!(out.stdout.contains("shell-ok") && out.stdout.contains("home-ok"), "{out:?}");
+    assert_eq!(std::fs::read_to_string(&facts).expect("facts"), "{\"worktree\":\"/honest\"}\n");
+    assert!(s.run_dir().join("shell/probe").exists());
 }

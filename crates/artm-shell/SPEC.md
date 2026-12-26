@@ -48,7 +48,13 @@ The command text itself never goes through the terminal.
 can be excluded from the turn's text by position rather than by pattern. It
 begins with a space, which `HISTCONTROL=ignorespace` keeps out of the history a
 human shares with the agent in this shell. The command is written to a temporary
-file and renamed, so bash can never source a half-written script. And `source`
+file and renamed, so bash can never source a half-written script. The directory
+is writable from inside the sandbox and the names are predictable, so every file
+artm creates there — the rc file, the turn script, the spill log — is created
+by unlinking whatever is at the name and then `openat(O_CREAT|O_EXCL|O_NOFOLLOW)`
+on a directory descriptor, and the rename is a `renameat`: a symlink an agent
+planted at `turn.8.txt` is replaced, never written through (review finding C4,
+2026-12-26; `tests/planted_symlinks.rs`). And `source`
 rather than a subshell is not a detail: `cd`, `export` and venv activation have
 to persist across turns, which is the entire premise of a long-lived shell.
 

@@ -286,7 +286,19 @@ fn run(cli: Cli) -> Result<()> {
                 artm_run::transcript_path(&run_dir).display()
             )));
         }
-        (prior.worktree.clone(), prior.branch.clone())
+        // Not trusted as written: the worktree is mounted read-write, and a
+        // run directory from before the run directory was taken out of the
+        // sandbox may hold facts the run itself rewrote (review C3).
+        let worktree = prior.checked_worktree(
+            artm_run::user_home().as_deref(),
+            artm_worktree_root(&loaded).as_deref(),
+            |wt| {
+                use artm_worktree::GitBackend as _;
+                let listed = artm_worktree::worktree::GitCli::new().list_worktrees(wt)?;
+                Ok(listed.into_iter().map(|(p, _, _)| p).collect())
+            },
+        )?;
+        (worktree, prior.branch.clone())
     } else if cli.no_worktree && cli.branch.is_none() {
         notes.push(format!("working in {} — no worktree of its own", here.display()));
         // No branch name is reported rather than guessed: this agent did not
@@ -2152,6 +2164,17 @@ fn make_worktree(
         git.add_worktree(repo, &path, branch, Some(&cfg.default_from))?;
     }
     Ok(path)
+}
+
+/// The directory every worktree artm makes lands under, when the configured
+/// template puts them there — `None` when a custom template places them
+/// elsewhere, so the resume check does not refuse what `make_worktree` made.
+fn artm_worktree_root(loaded: &artm_config::Loaded) -> Option<PathBuf> {
+    let cfg = &loaded.config.worktree;
+    let root = cfg.root.clone().unwrap_or_else(|| loaded.paths.worktree_root());
+    let probe =
+        artm_worktree::worktree::worktree_path(&cfg.path_template, &root, "name", "branch").ok()?;
+    probe.starts_with(&root).then_some(root)
 }
 
 /// The branch a nameless agent works on.

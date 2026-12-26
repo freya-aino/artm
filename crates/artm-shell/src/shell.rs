@@ -86,7 +86,9 @@ impl ShellPlan {
 
         let rc =
             render_rc(&RcParams { nonce: &nonce, artm_dir: &dir, ctl_path: &ctl_path, user_rc });
-        std::fs::write(&rc_path, rc)?;
+        // The directory is writable from inside the sandbox, so a relaunch may
+        // find a symlink planted at `rc`. Never write through it.
+        crate::spill::write_private(&rc_path, rc.as_bytes(), 0o600)?;
 
         Ok(Self { dir, ctl_path, rc_path, budget, config, nonce, cols })
     }
@@ -344,11 +346,13 @@ impl AgentShell {
         self.next_seq += 1;
 
         // The command goes to a file, never over the PTY. Written then renamed,
-        // so bash can never source a half-written script.
+        // so bash can never source a half-written script. The directory is
+        // writable from inside the sandbox and the names are predictable, so
+        // neither the create nor the rename may follow a planted symlink.
         let final_path = self.plan.dir.join(Framing::turn_script_name(seq));
         let tmp_path = self.plan.dir.join(format!("{}.tmp", Framing::turn_script_name(seq)));
-        std::fs::write(&tmp_path, command.as_bytes())?;
-        std::fs::rename(&tmp_path, &final_path)?;
+        crate::spill::write_private(&tmp_path, command.as_bytes(), 0o600)?;
+        crate::spill::rename_within(&tmp_path, &final_path)?;
 
         let log = SpillLog::create(
             self.plan.dir.join(format!("turn.{seq}.txt")),

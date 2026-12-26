@@ -101,7 +101,7 @@ pub use floor::{FloorEffect, FloorQueue, Wait};
 pub use hooks::{HookExecutor, HookOutcome, HookRecord, HookVars, Venue};
 pub use lifecycle::{
     LaunchedShell, check_teardown, open_control_fifo, plan_shell, prepare_run_dir, run_profile,
-    teardown_error,
+    teardown_error, user_home,
 };
 pub use limits::{LimitStop, Limits, Spent};
 pub use resume::{Resumed, resume};

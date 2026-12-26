@@ -29,12 +29,14 @@ prefix = "<C-Space>"
 # escape sequence. It is NOT a chord's deadline: a half-typed chord waits
 # indefinitely and ends when a key completes it, when a key cannot continue it,
 # or when <Esc> abandons it. `timeout_leader` used to sit here, was read by
-# nothing, and is gone.
-timeout = "600ms"
+# nothing, and is gone. Keep it short: an <Esc> followed by a key inside this
+# window reads as Alt+key, so at 600ms closing a panel with <Esc> and pressing a
+# command sent <M-...>. A terminal writes a sequence in one go; raise this only
+# over a link slow enough to split one.
+timeout = "50ms"
 # How long a half-typed chord waits before the panel appears on its own, showing
 # what may follow the keys you have pressed. `<C-Space> ?` asks for the same panel
-# outright. Keep this under `timeout`, or the chord expires before the panel that
-# was meant to explain it can appear.
+# outright. A chord has no deadline, so this need not be shorter than `timeout`.
 which_key_delay = "400ms"
 
 [keymap.passthrough]

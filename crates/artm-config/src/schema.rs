@@ -2170,6 +2170,13 @@ pub struct KeymapConfig {
     /// ends when a key completes it, when a key cannot continue it, or when
     /// `<Esc>` abandons it. What still needs a clock is telling a lone `<Esc>`
     /// *byte* from the front of a sequence, which is what this is.
+    ///
+    /// **50 ms, and it was 600.** Anything that arrives inside the window is
+    /// read as part of the `<Esc>`, so at 600 ms closing a panel with `<Esc>`
+    /// and pressing `D` at an ordinary typing pace sent `<M-D>`. A terminal
+    /// writes an escape sequence in one write, so the bytes after the `<Esc>`
+    /// are already there when it is read; the wait only helps over a link slow
+    /// enough to split one, and such a link can raise it.
     pub timeout: Millis,
     pub which_key_delay: Millis,
     pub count_enabled: bool,
@@ -2185,7 +2192,7 @@ impl Default for KeymapConfig {
             leader: "<C-Space>".into(),
             mode_switch: "<C-Space>".into(),
             prefix: "<C-Space>".into(),
-            timeout: Millis(600),
+            timeout: Millis(50),
             which_key_delay: Millis(400),
             count_enabled: true,
             passthrough: PassthroughConfig::default(),

@@ -1553,6 +1553,13 @@ it for that and nothing else. The consequence is worth stating plainly — an
 and the alternative is making every `<Esc>` in `vim` laggy, which
 [ADR-0007](../artm-config/SPEC.md#adr-0007--modal-not-prefix-bound) already
 refused.
+
+**The decoder's wait is 50 ms by default, and it was 600.** Whatever arrives
+inside it is read as part of the `<Esc>`, so at 600 ms closing a panel with
+`<Esc>` and then pressing `D` at an ordinary typing pace sent `<M-D>`. A
+terminal writes an escape sequence in one write, so the rest of a sequence is
+already there when its `<Esc>` is read; the wait only helps over a link slow
+enough to split one, which is what keeping the setting is for.
 `<C-Space> ?` draws the keymap. The binding is
 [artm-config's](../artm-config/src/keymap.rs), it has been in
 `DEFAULT_BINDINGS` since the first commit, and the default keymap's own comment
@@ -1676,9 +1683,9 @@ leader and stopped is asking is "what is under this key". Requirements:
   leaves the decoder holding the front of a possible escape sequence, which is
   also "pending"; a panel raised by that would appear 400 ms after every press
   of `<Esc>` and vanish when the chord timeout released it.
-- The delay must be **shorter than `keymap.timeout`**, or the chord expires
-  before the panel it was meant to explain can appear. The defaults are 400 ms
-  and 600 ms in that order.
+- The delay is **not** bounded by `keymap.timeout`. It used to have to be
+  shorter, because the chord expired at the timeout; a chord has no deadline
+  now, so the defaults are 400 ms and 50 ms and the order no longer matters.
 - It never replaces an overlay that is already up.
 
 ## What just happened: the toast

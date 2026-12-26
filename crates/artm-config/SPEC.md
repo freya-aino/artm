@@ -623,7 +623,10 @@ Requirements on the keymap itself:
   [removing `temperature`](#why-removing-temperature-did-not-bump-schema_version).
   `keymap.timeout` survives with the one job it was always doing underneath: a
   lone `<Esc>` **byte** cannot be told from the front of an escape sequence
-  without waiting, which is a fact about bytes rather than about intent.
+  without waiting, which is a fact about bytes rather than about intent. Its
+  default is **50 ms**, down from 600: a key pressed inside the window is read
+  as Alt+key, so at 600 ms `<Esc>` to close a panel followed by `D` at typing
+  speed sent `<M-D>`, while a terminal writes a whole sequence in one write.
 - **Every mode a binding can enter must have a binding that leaves it.** A mode
   other than insert swallows every key it has no binding for, and the mode
   switch is only the mode switch *in* insert mode, so a mode with no `mode.*`

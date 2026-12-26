@@ -8213,6 +8213,28 @@ mod tests {
         assert!(fresh.tick() <= Duration::from_millis(3), "{:?}", fresh.tick());
     }
 
+    /// `<Esc>` and a key pressed at typing pace are two keys, not `<M-key>`.
+    ///
+    /// Under the default `keymap.timeout` as loaded, not one set for the test:
+    /// the default is the bug. At 600 ms the decoder still held the `<Esc>`
+    /// when a `D` pressed a moment later arrived and read the pair as `<M-D>`,
+    /// so closing a panel and pressing a command sent the wrong command. The
+    /// 120 ms here is a quick typist's gap between two keys.
+    #[test]
+    fn a_lone_escape_is_released_inside_the_gap_between_two_typed_keys() {
+        let (mut a, _p, _g) = plain_shell();
+        press(&mut a, b"\x1b");
+        assert!(a.router.holds_bytes(), "a lone Esc is held while it may start a sequence");
+        std::thread::sleep(Duration::from_millis(120));
+        let mut backend = NullBackend::new(SCREEN);
+        let _ = a.step(&mut Scripted::wire_only(), &mut backend).expect("step");
+        assert!(
+            !a.router.holds_bytes(),
+            "the Esc was still held after {:?}, so the next key would have become Alt+key",
+            Duration::from_millis(120)
+        );
+    }
+
     /// `EINTR` and `EAGAIN` on the tty read are "nothing yet", not the end of
     /// input. Folded into `0`, a signal landing mid-read detached the user.
     #[test]
@@ -10563,10 +10585,8 @@ mod tests {
     fn a_half_typed_chord_raises_the_panel_on_its_own_after_the_delay() {
         let (mut a, _p, _g) = plain_shell();
         let mut backend = NullBackend::new(SCREEN);
-        // The delay as a test can observe it. The chord's own timeout stays
-        // long, because the panel has to appear *before* the chord expires or
-        // it could never appear at all — which is why the defaults are 400 ms
-        // and 600 ms in that order.
+        // The delay as a test can observe it. A chord has no deadline, so the
+        // panel needs no head start on `keymap.timeout`.
         a.chord_hint_after = Duration::ZERO;
         let mut driver = Scripted::new(&[b"\x00"]);
         let _ = a.step(&mut driver, &mut backend).expect("step");

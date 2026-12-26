@@ -211,23 +211,22 @@ The requirements, in order of what breaks if they are dropped:
 
 ## What a sidebar row says
 
-A row leads with a **coloured dot**, then a name, then what the row needs to say
-about itself. [ADR-0043](../../SPEC.md#adr-0043--a-sidebar-row-is-a-dot-a-name-and-where-the-work-is)
+A project is a **heading**: its name in bold and the branch its folder is on.
+Under it, each row leads with a **coloured dot**, then a name, then what the row
+needs to say about itself. The sidebar's frame reads `▌artm · 2 projects`. [ADR-0043](../../SPEC.md#adr-0043--a-sidebar-row-is-a-dot-a-name-and-where-the-work-is)
 is the argument; these are the rules.
 
 ```
- ◐ artm ◀                      ±16
-   ~/src/artm
-   ◐ review-docs                2m
-     approve: rm -rf build/?
-   ◆ write-specs                9m
-     artm/specs                ±12
-   ● fix-tests                 41s
-     artm/fix-1                 ±4
-   ▫ shell
+ artm                         main
+ ◐ review-docs                  2m
+   approve: rm -rf build/?
+ ◆ write-specs                  9m
+   artm/specs                  ±12
+ ● fix-tests                   41s
+   artm/fix-1                   ±4
+ ▫ shell
 
-   koki                         ▫1
-   ~/src/koki
+ koki                           ▫1
 ```
 
 **Tabs are rows too, when there is more than one.** The hierarchy is project →
@@ -235,16 +234,15 @@ tab → {agents, shells}: panes carry their window in `PaneSummary::window` and 
 agent is in a pane, so both group under the window they are in.
 
 ```
- ◐ artm ◀                      ±12
-   ~/src/artm
-     tab 1                      ▫1
-       ▫ shell
-   ◐ [tab 2]                    ▫1
-       ◐ review-docs            2m
-         approve: rm -rf build/?
-       ◆ write-specs            9m
-         artm/specs            ±12
-       ▫ shell
+ artm                         main
+   tab 1                        ▫1
+   ▫ shell
+ ◐ [tab 2]                      ▫1
+   ◐ review-docs                2m
+     approve: rm -rf build/?
+   ◆ write-specs                9m
+     artm/specs                ±12
+   ▫ shell
 ```
 
 - **A project with one window draws no tab row at all**, and the flat shape
@@ -268,8 +266,8 @@ agent is in a pane, so both group under the window they are in.
   narrow or collapsed sidebar and it costs no rows at all. They cannot **disagree**, because both
   order the windows through `status::window_order` and both read the same
   adopted snapshot — so do not "fix" one of them by deleting it.
-- **A tab borrows its dot from the agents in it**, by the same claim order a
-  project row uses. A tab hiding a waiting agent is the failure a nested
+- **A tab borrows its dot from the agents in it**, by the claim order in
+  [The panes](#the-panes). A tab hiding a waiting agent is the failure a nested
   sidebar would otherwise introduce.
 - **An agent whose pane is in no window this client holds is drawn under the
   project**, not dropped. A row that vanished because its pane had not arrived
@@ -317,10 +315,14 @@ question is not still the question once the agent is working again.
   order within the lead is settled where the width policy is: **the
   indentation yields before the glyph**, because it is recoverable from the
   rows above and a state is not.
-- **Nesting is indentation**, two columns a level, and nothing is drawn for
-  it. The `├─ │ └─` trunk this sidebar used to draw spent three columns a level
-  saying what indentation already said, and put chrome between the pane's edge
-  and the state. **A blank line separates projects**, never above the first.
+- **Nesting is indentation**, and nothing is drawn for it. A project's agents
+  and shells start under its name; a tab's start two columns in, under the
+  tab's; a row's second line starts under its own name. The `├─ │ └─` trunk
+  this sidebar used to draw spent three columns a level saying what indentation
+  already said, and put chrome between the pane's edge and the state. **A blank
+  line separates projects**, never above the first.
+- **The tokens after a name are dimmed**: an age, a branch, a count. They
+  qualify the name, and the name is what the eye should land on.
 - **The selected row is a band with an edge.** Every line of it carries `▌`
   (`>` without the block elements) in column zero, in the row's state colour,
   and its name in bold; where the terminal draws a triple and has said how
@@ -456,12 +458,13 @@ question is not still the question once the agent is working again.
 
   Without any of this, an agent that finished while you were in another project
   looks exactly like one you read ten minutes ago.
-- **A project row shows the state of what is under it**, by the claim order in
+- **A project row carries no dot and no tallies.** Every agent of every
+  project is drawn under it, so they said again what the rows beneath say, and
+  the status row totals them for the whole daemon. **Selected, its edge takes
+  the state of what is under it**, by the claim order in
   [The panes](#the-panes) — `AwaitingInput`, then `Unknown`, `Stalled`,
   `Finished`, `Failed`/`Killed`, with `Working`, `Starting` and `Idle` never
-  claiming. The same order that decides which pane claims the view, because it
-  is the same question asked of a row, and two orders would let the sidebar and
-  the view disagree about which agent matters.
+  claiming — the same order that decides which pane claims the view.
 - **Confidence qualifies the dot, and keeps a column to do it in.** `Certain`
   is the dot above; `Medium` marks it `◦`; `Low` marks it `?`. The distinction
   is the point and is never dropped to save a column: reporting a maybe as a
@@ -496,17 +499,17 @@ question is not still the question once the agent is working again.
   `path`, and the attach loop must now request the worktree inventory as a
   baseline — gated on `WORKTREE_ADMIN`, absent when a daemon withholds it, and
   a row with no branch to show draws nothing rather than a placeholder.
-- **A project row names its folder**, and so does the session: see
-  [the naming rule](#a-session-is-named-after-its-folder). The label is the
-  path's last component — the project — and the **second line is the rest of
-  the path**, shortened against `$HOME` to a `~`, because every project under
-  one checkout root shares the prefix and the prefix is never the answer. A
-  project whose path has not arrived, or whose daemon is too old to send one,
-  keeps a single line.
-
-  **A project with nothing under it draws no dot**, and the name starts in the
-  column it would have been in. There is no state to show, and `○` would be a
-  claim nobody made — the rule `Space::panes` already follows about zeros.
+- **A project row names its folder and its branch**, and so does the session:
+  see [the naming rule](#a-session-is-named-after-its-folder). The label is the
+  path's last component — the project — and at the right edge is the branch
+  that folder is on, read from git's own `HEAD` (through a worktree's `gitdir:`
+  pointer) by [`crate::gitref`] every few seconds, because a checkout in the
+  project's shell tells nobody. `@1a2b3c4` for a detached `HEAD`; nothing
+  outside a repository. The full path is `artm ls`'s to give.
+- **No `◀` marks the project you are in.** The status row names it at its right
+  edge, and the view's frame names what you are looking at.
+- **A project you are not in counts its shells**, `▫n`, because they are not
+  rows this client can list; the one you are in draws them as rows.
 
   **A shell row's `▫` lands in the same column as an agent's dot.** The
   qualifier column an agent spends on its confidence is a column a shell has no
@@ -1441,19 +1444,11 @@ states for the shell count: **drawn only when the number is known and non-zero**
 for the same reason — a count nobody has taken and a count of zero are different
 facts, and neither is a marker.
 
-An agent's `n` is everything in its worktree added up; a project's is the same
-number for every distinct worktree under it, so the marker means one thing at
-both depths. Two agents sharing a worktree are counted once, because they share
-its changes.
+An agent's `n` is everything in its worktree added up. A project heading carries
+no total: the rows under it already say it, one each.
 
-**The project row's order is states, then shells, then this**, and that is the
-order of how badly you want each when there is only room for one: an agent
-waiting is what the sidebar exists to surface, the shell count is orientation
-behind it, and a change count is the thing you went looking for rather than the
-thing that must catch your eye. So `±n` is appended last and is the first thing
-a narrowing pane gives up, after which `clip` takes the shells and then the
-states — never the name. Requirement 11 already fixed the first two places in
-that order; this takes the third rather than arguing with it.
+**A change count is the first thing a narrowing row gives up**, after the age on
+the line above it and before the branch it qualifies — never the name.
 
 **Unknown draws nothing, and that is the rule the whole feature is shaped
 around.** A worktree whose status has not been sampled draws exactly what a

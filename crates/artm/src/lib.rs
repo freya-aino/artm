@@ -62,6 +62,7 @@ pub mod cli;
 pub mod client;
 pub mod copy;
 pub mod dash;
+pub mod gitref;
 pub mod help;
 pub mod keys;
 pub mod mirror;

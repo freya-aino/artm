@@ -1202,6 +1202,9 @@ pub struct Attachment<D: Duplex> {
     /// waiting would read `4s` for as long as nothing else on screen changed.
     /// Once a second is the finest an age is drawn at.
     aged_at: Instant,
+    /// When the projects' branches were last read. See
+    /// [`crate::spaces::Spaces::refresh_branches`].
+    branches_at: Instant,
     /// When this client last asked which worktrees have changes.
     ///
     /// `None` until the first ask, which happens with the other baselines right
@@ -1290,6 +1293,7 @@ impl<D: Duplex> Attachment<D> {
             decoder_timeout: Duration::from_millis(loaded.config.keymap.timeout.0),
             pending_since: None,
             aged_at: Instant::now(),
+            branches_at: Instant::now(),
         }
     }
 
@@ -1768,6 +1772,14 @@ impl<D: Duplex> Attachment<D> {
         {
             self.aged_at = now;
             self.needs_paint = true;
+        }
+        // Every few seconds, because a checkout in a project's shell tells
+        // nobody: a few small file reads, and a repaint only if one moved.
+        if now.duration_since(self.branches_at) >= Duration::from_secs(3) {
+            self.branches_at = now;
+            if self.spaces.refresh_branches() {
+                self.needs_paint = true;
+            }
         }
     }
 
@@ -5091,6 +5103,7 @@ impl<D: Duplex> Attachment<D> {
         let panel = self.panel();
         self.painter.set_panel(panel);
         self.painter.set_view_title(self.view_title());
+        self.painter.set_sidebar_title(self.sidebar_title());
         let status = self.status_row();
         let cursor = self.cursor();
         let content = crate::paint::compose_panes(
@@ -5566,19 +5579,17 @@ impl<D: Duplex> Attachment<D> {
         out
     }
 
-    /// What the selected run is doing, for the status row.
-    ///
-    /// This is what the turn pane used to be, and it is a line rather than a
-    /// pane now because the agent pane took its column. That is the right
-    /// trade: the pane was three facts and a state in a third of the screen,
-    /// and the three facts fit on the status row, while the agent's own screen
-    /// — the thing the facts were a summary *of* — does not fit anywhere else.
-    ///
-    /// Time in state is deliberately absent. `RunEvent::StateChanged` carries
-    /// how long the *previous* state lasted and the roster zeroes the current
-    /// one, so this client has no clock on it, and a hard zero printed as a
-    /// duration would be a lie rather than a gap.
+    /// The sidebar frame's words after the wordmark: how many projects this
+    /// daemon holds, so a project scrolled off the bottom is still counted.
     #[must_use]
+    pub fn sidebar_title(&self) -> Option<String> {
+        match self.spaces.entries().count() {
+            0 => None,
+            1 => Some("1 project".to_owned()),
+            n => Some(format!("{n} projects")),
+        }
+    }
+
     /// The agent the view is showing, if it is showing one.
     fn view_run(&self) -> Option<RunId> {
         let pane = self.bench.view_pane()?;
@@ -5614,6 +5625,18 @@ impl<D: Duplex> Attachment<D> {
         Some(format!("{} {}", crate::spaces::SHELL, p.title))
     }
 
+    /// What the selected run is doing, for the status row.
+    ///
+    /// This is what the turn pane used to be, and it is a line rather than a
+    /// pane now because the agent pane took its column. That is the right
+    /// trade: the pane was three facts and a state in a third of the screen,
+    /// and the three facts fit on the status row, while the agent's own screen
+    /// — the thing the facts were a summary *of* — does not fit anywhere else.
+    ///
+    /// Time in state is on the view's title and the sidebar row, which have
+    /// the room for it; this line is the fallback for a run the view is not
+    /// showing.
+    #[must_use]
     pub fn turn_summary(&self) -> Option<String> {
         let entry = self.selected_run().and_then(|r| self.roster.get(r))?;
         let mut s =
@@ -7110,7 +7133,11 @@ mod tests {
         // The pane names itself on its frame's top edge now, so the first row
         // of its content is the first row of the tree.
         assert!(rows[0].contains("work"), "the attached project leads: {rows:?}");
-        assert!(rows[0].contains('◀'), "and is marked as the one you are in: {rows:?}");
+        assert!(
+            a.status_line().trim_end().ends_with("work"),
+            "and the status row's right edge names the one you are in: {}",
+            a.status_line()
+        );
         assert!(rows.iter().any(|r| r.contains("review")), "the other project too: {rows:?}");
     }
 

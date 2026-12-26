@@ -64,6 +64,9 @@ pub struct Space {
     pub run_states: Vec<(TaskState, u32)>,
     /// The session's working directory, once the daemon has sent it.
     pub cwd: Option<String>,
+    /// The branch that folder is on, read from its git files. `None` outside
+    /// a repository, and until the folder is known. See [`crate::gitref`].
+    pub branch: Option<String>,
     /// How many panes the session has, as of the last listing.
     ///
     /// `None` until a listing says, which is not the same as zero: a session
@@ -85,6 +88,7 @@ impl Space {
             attached: s.attached,
             run_states: s.run_states.clone(),
             cwd: None,
+            branch: None,
             panes: Some(s.panes),
         }
     }
@@ -206,6 +210,7 @@ impl Spaces {
         for path in paths {
             if let Some(space) = self.spaces.iter_mut().find(|s| s.session == path.session) {
                 space.cwd = Some(path.cwd.clone());
+                space.branch = crate::gitref::branch_of(std::path::Path::new(&path.cwd));
             }
         }
         // The answer is the daemon's whole knowledge as of now: a session
@@ -213,6 +218,25 @@ impl Spaces {
         // not asked about again.
         self.paths_absent =
             self.spaces.iter().filter(|s| s.cwd.is_none()).map(|s| s.session).collect();
+    }
+
+    /// Read every known folder's branch again, and say whether any changed.
+    ///
+    /// A checkout in a project's shell changes its branch without telling
+    /// anyone, so the loop calls this every few seconds rather than once.
+    pub fn refresh_branches(&mut self) -> bool {
+        let mut changed = false;
+        for space in &mut self.spaces {
+            let now = space
+                .cwd
+                .as_deref()
+                .and_then(|c| crate::gitref::branch_of(std::path::Path::new(c)));
+            if now != space.branch {
+                space.branch = now;
+                changed = true;
+            }
+        }
+        changed
     }
 
     /// Whether any listed space is still waiting for its folder.
@@ -325,6 +349,7 @@ impl Spaces {
                     // The event carries no path and no counts; the client asks
                     // for both. See `wants_paths` and `wants_counts`.
                     cwd: None,
+                    branch: None,
                     panes: None,
                 });
                 self.listed = true;

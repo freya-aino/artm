@@ -172,9 +172,6 @@ const EDGE: char = '▌';
 /// [`EDGE`] on a terminal that cannot draw the block elements.
 const EDGE_ASCII: char = '>';
 
-/// The marker on the project this client is attached to.
-const HERE: char = '◀';
-
 /// One level of nesting.
 ///
 /// Indentation and not a drawn trunk. `├─ │ └─` spent three columns a level on
@@ -406,13 +403,18 @@ impl Line {
             fg: artm_grid::Color::DEFAULT,
             attrs,
         };
+        // The tokens after a name qualify it — an age, a branch, a count — so
+        // they are dimmed beside it, and the name is what the eye lands on.
         match self.tone {
-            Tone::Plain => out.push(Span::plain(name + &tail)),
+            Tone::Plain => {
+                out.push(Span::plain(name));
+                out.push(styled(tail, artm_grid::Attrs::DIM));
+            }
             // The name and nothing else: an age in bold would be an age
             // claiming to be the row's identity.
             Tone::Strong => {
                 out.push(styled(name, artm_grid::Attrs::BOLD));
-                out.push(Span::plain(tail));
+                out.push(styled(tail, artm_grid::Attrs::DIM));
             }
             Tone::Quiet => out.push(styled(name + &tail, artm_grid::Attrs::DIM)),
             Tone::State(colour) => out.push(Span::fg(name + &tail, colour)),
@@ -436,23 +438,6 @@ pub(crate) fn age(ms: u64) -> String {
         60..=3599 => format!("{}m", s / 60),
         3600..=86_399 => format!("{}h", s / 3600),
         _ => format!("{}d", s / 86_400),
-    }
-}
-
-/// Shorten a path against the viewer's home directory.
-///
-/// `~` rather than the whole path, because every project under one checkout
-/// root shares the same prefix and the prefix is the part that is never the
-/// answer. The home is a parameter so this is a function of its inputs: the
-/// one call site reads the environment, and a test does not have to.
-fn tildify(path: &str, home: Option<&str>) -> String {
-    let Some(home) = home.filter(|h| !h.is_empty()) else { return path.to_owned() };
-    if path == home {
-        return "~".to_owned();
-    }
-    match path.strip_prefix(home) {
-        Some(rest) if rest.starts_with('/') => format!("~{rest}"),
-        _ => path.to_owned(),
     }
 }
 
@@ -661,7 +646,9 @@ impl AgentTree {
             });
             true
         };
-        let child = format!("{INDENT}{INDENT}");
+        // Agents and shells sit flush under their project's name, which is a
+        // heading; only a tab's children are indented, under the tab.
+        let child = INDENT;
 
         for session in self.project_order(view) {
             let Some(space) = view.spaces.entries().find(|s| s.session == session) else {
@@ -707,13 +694,13 @@ impl AgentTree {
                         return out;
                     }
                     for e in &tab_agents {
-                        let lines = self.agent_lines(view, e, &child);
+                        let lines = self.agent_lines(view, e, child);
                         if !push(Node::Agent(e.run), 2, lines, &mut out) {
                             return out;
                         }
                     }
                     for p in &tab_shells {
-                        let lines = vec![self.terminal_line(view, p, &child)];
+                        let lines = vec![self.terminal_line(view, p, child)];
                         if !push(Node::Terminal(p.id), 2, lines, &mut out) {
                             return out;
                         }
@@ -725,7 +712,7 @@ impl AgentTree {
                 // vanished because its pane had not arrived yet would be an
                 // agent the sidebar stopped reporting.
                 for e in agents.iter().filter(|e| !view.panes.iter().any(|p| p.id == e.pane)) {
-                    let lines = self.agent_lines(view, e, INDENT);
+                    let lines = self.agent_lines(view, e, "");
                     if !push(Node::Agent(e.run), 1, lines, &mut out) {
                         return out;
                     }
@@ -733,13 +720,13 @@ impl AgentTree {
                 continue;
             }
             for e in &agents {
-                let lines = self.agent_lines(view, e, INDENT);
+                let lines = self.agent_lines(view, e, "");
                 if !push(Node::Agent(e.run), 1, lines, &mut out) {
                     return out;
                 }
             }
             for p in &shells {
-                let lines = vec![self.terminal_line(view, p, INDENT)];
+                let lines = vec![self.terminal_line(view, p, "")];
                 if !push(Node::Terminal(p.id), 1, lines, &mut out) {
                     return out;
                 }
@@ -756,12 +743,13 @@ impl AgentTree {
             // The group's name starts where a project's does, under a state
             // column it deliberately leaves empty: "elsewhere" is not a thing
             // with a state.
-            let header = Line::new(self.edge(view, Node::Elsewhere), "  ", ELSEWHERE);
+            let header =
+                Line::new(self.edge(view, Node::Elsewhere), "", ELSEWHERE).toned(Tone::Strong);
             if !push(Node::Elsewhere, 0, vec![header], &mut out) {
                 return out;
             }
             for e in &orphans {
-                let lines = self.agent_lines(view, e, INDENT);
+                let lines = self.agent_lines(view, e, "");
                 if !push(Node::Agent(e.run), 1, lines, &mut out) {
                     return out;
                 }
@@ -801,8 +789,19 @@ impl AgentTree {
         sessions
     }
 
-    /// A project's row: the state of what is under it, its folder's name, and
-    /// — on a second line — where that folder is.
+    /// A project's row: its name, as a heading, and the branch its folder is
+    /// on, at the right edge, the way a prompt says it.
+    ///
+    /// **A heading and not a row with a state.** Every agent of every project
+    /// is drawn under it, so the dot and the tallies a project row used to
+    /// carry said again what the rows beneath it say — and the status row
+    /// totals them for the whole daemon. What the agent rows cannot say is
+    /// which branch the project itself is on, which is what is here instead.
+    /// The folder's full path is `artm ls`'s to give; the name is its last
+    /// component already.
+    ///
+    /// No `◀` for the project you are in: the status row names it at its
+    /// right edge, and the view's title names what you are looking at.
     fn project_lines(
         &self,
         view: &View<'_>,
@@ -810,75 +809,26 @@ impl AgentTree {
         here: bool,
     ) -> Vec<Line> {
         let node = Node::Project(space.session);
-        let edge = self.edge(view, node);
-        // Column one is **what is under this project**, by the claim order
-        // from "The panes" — the same order that decides which pane claims the
-        // view, because it is the same question asked of a row. A collapsed
-        // project hiding a waiting agent is the failure mode this prevents.
-        let status = Self::project_status(view, space.session);
-        let mark = match status {
-            Some((status, confidence)) => {
-                StateGlyph::for_row_in(status, confidence, view.unicode).render()
-            }
-            // Nothing under it, so there is no state. Two blanks rather than a
-            // dot, because `○` would be a claim nobody made — the rule
-            // `Space::panes` already follows about zeros.
-            None => "  ".to_owned(),
+        // The edge, when selected, is in the colour of the state that would
+        // claim the view from this project: the same claim order a waiting
+        // agent wins by everywhere else.
+        let edge_colour = if self.cursor == Some(node) {
+            Self::project_status(view, space.session).and_then(|(s, _)| s.colour(view.appearance))
+        } else {
+            None
         };
-        let mut name = space.label().to_owned();
-        if here {
-            // Beside the name rather than out among the tail tokens: it says
-            // *this* is the project you are in, and a marker that drifted to
-            // the right edge would be saying it about the row rather than
-            // about the name.
-            name.push(' ');
-            name.push(HERE);
+        let mut line = Line::new(self.edge(view, node), "", space.label())
+            .toned(Tone::Strong)
+            .edged(edge_colour);
+        if let Some(branch) = &space.branch {
+            line = line.then(branch.clone());
         }
-        let edge_colour = status.and_then(|(s, _)| s.colour(view.appearance));
-        let edge_colour = if self.cursor == Some(node) { edge_colour } else { None };
-        let mut first = Line::new(edge.clone(), mark, name).toned(Tone::Strong).edged(edge_colour);
-        // The borrowed state keeps the borrowed colour. A project row's dot is
-        // one of its agents' dots, so drawing it in a different colour from the
-        // row it came from would be the parent disagreeing with the child about
-        // a fact they share.
-        if let Some((status, _)) = status {
-            first = first.coloured(status, view.appearance);
-        }
-        // Only for a project you are not in. The one you are in lists its
-        // shells as rows below this line, and a count beside a list of the
-        // things it counts is the kind of duplication that goes out of step.
-        first = first.then(space.counts());
+        // A project you are not in has shells this client cannot list, so it
+        // counts them; the one you are in draws them as rows.
         if !here {
-            first = first.then(space.shells());
+            line = line.then(space.shells());
         }
-        // And last of all, the project's total, which is the same number its
-        // agents' rows carry added up rather than a count of how many of them
-        // have changes: one meaning for `±n` at every depth. Last because it is
-        // the first thing a narrowing pane should give up — the order on this
-        // row is states, then shells, then this, which is the order of how
-        // badly you want each of them when there is only room for one.
-        if let Some(total) = Self::project_changes(view, space)
-            && total > 0
-        {
-            first = first.then(format!("{CHANGED}{total}"));
-        }
-        let mut out = vec![first];
-        // The second line is where the project *is*. The label is only the
-        // last component, which is the project; this is the rest of it, and it
-        // is the one thing on a project row that cannot be guessed from
-        // anything else on the screen. A project whose path has not arrived —
-        // or whose daemon is too old to send one — keeps a single line, because
-        // a blank second line is a row of pane spent saying nothing.
-        if let Some(cwd) = space.cwd.as_deref().filter(|p| !p.is_empty()) {
-            let home = std::env::var_os("HOME").and_then(|h| h.into_string().ok());
-            out.push(
-                Line::new(format!("{edge}{INDENT}"), "", tildify(cwd, home.as_deref()))
-                    .name_first()
-                    .toned(Tone::Quiet)
-                    .edged(edge_colour),
-            );
-        }
-        out
+        vec![line]
     }
 
     /// The state a project row borrows from what is under it.
@@ -905,39 +855,6 @@ impl AgentTree {
             }
         }
         best
-    }
-
-    /// How much has changed in this project, or `None` if nothing here is
-    /// known.
-    ///
-    /// Every distinct worktree under it: the ones its agents are working in,
-    /// and the session's own if it has one. Deduplicated by worktree id,
-    /// because two agents sharing a worktree share its changes and adding them
-    /// twice would make a project look busier than it is.
-    ///
-    /// `None` when not one of them has been sampled — not zero. A project drawn
-    /// as "nothing has changed here" on the strength of no information is the
-    /// one thing this mechanism must not do, and it is the case that arises
-    /// every time a client has just attached.
-    fn project_changes(view: &View<'_>, space: &crate::spaces::Space) -> Option<u32> {
-        let mut seen: Vec<artm_core::WorktreeId> = Vec::new();
-        let mut total: Option<u32> = None;
-        let worktrees = view
-            .roster
-            .entries()
-            .filter(|e| e.session == Some(space.session))
-            .filter_map(|e| e.worktree)
-            .chain(space.worktree);
-        for w in worktrees {
-            if seen.contains(&w) {
-                continue;
-            }
-            seen.push(w);
-            if let Some(c) = view.roster.changes_of(w) {
-                total = Some(total.unwrap_or(0).saturating_add(c.total()));
-            }
-        }
-        total
     }
 
     /// An agent's row: what state it is in, what it is called, and how long
@@ -1082,7 +999,7 @@ impl AgentTree {
             // same rule a project with no agents follows.
             None => "  ".to_owned(),
         };
-        let mut line = Line::new(format!("{edge}{INDENT}"), mark, name);
+        let mut line = Line::new(edge, mark, name);
         if let Some((status, _)) = best {
             line = line.coloured(status, view.appearance);
             if self.cursor == Some(node) {
@@ -1374,7 +1291,9 @@ pub(crate) mod tests {
             .iter()
             .find(|r| r.node == Node::Project(session(1)))
             .expect("the attached project");
-        assert!(here.text.contains(HERE), "the attached project is marked: {:?}", here.text);
+        assert!(!here.continuation && here.text.contains("artm"), "{:?}", here.text);
+        let name = here.spans.iter().find(|s| s.text.contains("artm")).expect("the name");
+        assert!(name.attrs.contains(artm_grid::Attrs::BOLD), "a project is a heading: {name:?}");
         assert!(
             rows.iter().any(|r| r.node == Node::Terminal(pane(1))),
             "a pane with no agent is a terminal in the tree: {rows:?}"
@@ -1704,13 +1623,11 @@ pub(crate) mod tests {
         }
     }
 
-    /// Both facts fit on one row, and the agents come first: a project with an
-    /// agent waiting is the thing the sidebar exists to surface, and the shell
-    /// count is orientation behind it.
+    /// A project you are not in counts the shells you cannot see; its agents
+    /// are rows under it, so it counts nothing else.
     #[test]
-    fn agents_and_shells_sit_on_the_same_row_in_that_order() {
+    fn a_project_you_are_not_in_counts_its_shells_and_nothing_else() {
         let (mut spaces, roster) = populated();
-        spaces.set_states(session(2), roster.state_counts());
         let mut there = summary(2, "koki");
         there.panes = 3;
         spaces.merge(&[summary(1, "artm"), there]);
@@ -1719,9 +1636,8 @@ pub(crate) mod tests {
             .into_iter()
             .find(|l| l.contains("koki"))
             .expect("the other project");
-        let glyph = line.find('◐').or_else(|| line.find('●')).expect("a state glyph: {line:?}");
-        let shells = line.find('▫').expect("the shell count");
-        assert!(glyph < shells, "states lead, shells follow: {line:?}");
+        assert!(line.contains('▫'), "the shell count: {line:?}");
+        assert!(RowStatus::ALL.iter().all(|s| !line.contains(s.glyph())), "{line:?}");
     }
 
     // ---- the change marker ----
@@ -1768,10 +1684,10 @@ pub(crate) mod tests {
         assert!(lines.iter().all(|l| !l.contains('\u{b1}')), "{lines:?}");
     }
 
-    /// The row and its project both say it, and both say the same number: one
-    /// meaning for the marker at every depth.
+    /// Each agent says how much its worktree has changed. The project heading
+    /// does not total them: the rows under it already say it, one each.
     #[test]
-    fn a_changed_worktree_marks_the_agent_and_sums_onto_its_project() {
+    fn a_changed_worktree_marks_its_agent_and_not_the_project() {
         let mut spaces = Spaces::new();
         spaces.adopt(&[summary(1, "artm")]);
         let mut roster = Roster::new();
@@ -1785,7 +1701,7 @@ pub(crate) mod tests {
         let tree = AgentTree::new();
         let lines = tree.render(&view(&spaces, &roster, &[]), 60, 10);
         let project = &lines[0];
-        assert!(project.contains("\u{b1}6"), "the project sums its worktrees: {project:?}");
+        assert!(!project.contains('\u{b1}'), "the heading carries no total: {project:?}");
         assert!(lines.iter().any(|l| l.contains("\u{b1}4")), "the first agent: {lines:?}");
         assert!(lines.iter().any(|l| l.contains("\u{b1}2")), "the second agent: {lines:?}");
     }
@@ -1921,12 +1837,12 @@ pub(crate) mod tests {
         assert!(under.contains("artm/fix-1") && under.contains("\u{b1}4"), "{under:?}");
 
         // Narrower: the change count goes before the branch it qualifies.
-        let under = second(16).expect("a second line");
+        let under = second(14).expect("a second line");
         assert!(under.contains("artm/fix-1"), "{under:?}");
         assert!(!under.contains("\u{b1}4"), "the count yields first: {under:?}");
 
         // Narrower still: the time in state goes, and the name does not.
-        let narrow = first(11);
+        let narrow = first(9);
         assert!(!narrow.contains("42s"), "the age yields: {narrow:?}");
         assert!(narrow.contains("fix-"), "and the name stays: {narrow:?}");
 
@@ -1952,12 +1868,12 @@ pub(crate) mod tests {
         }
     }
 
-    /// A project row shows the state of what is under it, by the **claim
-    /// order** — the same order that decides which pane claims the view,
-    /// because it is the same question asked of a row. A collapsed project
-    /// hiding a waiting agent is the failure mode.
+    /// A project row is a heading and carries no dot: its agents are drawn
+    /// under it. Selected, its edge takes the state that would claim the view
+    /// from it, by the **claim order** — so a cursor resting on a project with
+    /// one quiet agent and one asking is amber, not green.
     #[test]
-    fn a_project_row_takes_the_claim_order_state_of_its_children() {
+    fn a_selected_project_is_edged_in_the_claim_order_state_of_its_children() {
         let mut spaces = Spaces::new();
         spaces.adopt(&[summary(1, "artm")]);
         let mut roster = Roster::new();
@@ -1965,42 +1881,30 @@ pub(crate) mod tests {
             started(1, 10, 10, "busy"),
             changed(2, 10, TaskState::Working, Confidence::Certain),
             started(3, 11, 11, "asking"),
+            changed(4, 11, TaskState::AwaitingInput, Confidence::Certain),
         ]);
         roster.adopt_agents(&[agent(10, 1, None), agent(11, 1, None)]);
-        let tree = AgentTree::new();
-
-        let line = |roster: &Roster| {
-            tree.rows(&view(&spaces, roster, &[]), 40, 20)
-                .into_iter()
-                .find(|r| r.node == Node::Project(session(1)) && !r.continuation)
-                .expect("the project row")
-                .text
-        };
-
-        // Both working: the project is working.
-        roster.apply(&changed(4, 11, TaskState::Working, Confidence::Certain));
-        assert!(line(&roster).contains(RowStatus::Working.glyph()), "{:?}", line(&roster));
-
-        // One of them asks. The project says so, however quiet the other is.
-        roster.apply(&changed(5, 11, TaskState::AwaitingInput, Confidence::Certain));
-        let asking = line(&roster);
-        assert!(asking.contains(RowStatus::Awaiting.glyph()), "{asking:?}");
-        assert!(!asking.contains(RowStatus::Working.glyph()), "one dot, not two: {asking:?}");
-
-        // A project with nothing under it has no state, and draws none: `○`
-        // would be a claim nobody made.
-        let empty = Roster::new();
-        let bare = line(&empty);
+        let mut tree = AgentTree::new();
+        tree.select(Node::Project(session(1)));
+        let v = view(&spaces, &roster, &[]);
+        let row = tree
+            .rows(&v, 40, 20)
+            .into_iter()
+            .find(|r| r.node == Node::Project(session(1)))
+            .expect("the project row");
         assert!(
-            RowStatus::ALL.iter().all(|s| !bare.contains(s.glyph())),
-            "a project with no agents draws no dot: {bare:?}"
+            RowStatus::ALL.iter().all(|s| !row.text.contains(s.glyph())),
+            "no dot on a heading: {:?}",
+            row.text
         );
-        assert!(bare.contains("artm"), "but it is still a row with a name: {bare:?}");
+        let edge = row.spans.iter().find(|s| s.text == EDGE.to_string()).expect("the edge");
+        let amber = RowStatus::Awaiting.colour(v.appearance).expect("a colour");
+        assert_eq!(edge.fg, artm_grid::Color::indexed(amber), "{edge:?}");
     }
 
-    /// Nesting is indentation, and nothing is drawn for it: a child starts one
-    /// [`INDENT`] in from its project, and its second line starts under its
-    /// name. No box-drawing character sits between the pane's edge and the
+    /// Nesting is indentation, and nothing is drawn for it: a project is a
+    /// heading, its children start under its name, and a child's second line
+    /// starts under the child's name. No box-drawing character sits between the pane's edge and the
     /// state, which is the column the eye goes to first.
     #[test]
     fn nesting_is_indentation_and_a_second_line_starts_under_the_name() {
@@ -2022,8 +1926,10 @@ pub(crate) mod tests {
         let text: Vec<&str> = rows.iter().map(|r| r.text.as_str()).collect();
 
         // Row 0 is the project; 1 and 2 are the first child; 3 and 4 the last.
+        // A child's glyph sits under its project's name, and its second line
+        // one step in, under its own.
         for (i, line) in text.iter().enumerate().skip(1) {
-            assert!(line.starts_with(&format!(" {INDENT}")), "line {i}: {line:?}");
+            assert!(line.starts_with(' '), "column zero is the edge's: {i}: {line:?}");
             assert!(
                 !line.chars().any(|c| ('\u{2500}'..='\u{257f}').contains(&c)),
                 "no box drawing in a row: {line:?}"
@@ -2078,44 +1984,32 @@ pub(crate) mod tests {
         );
     }
 
-    /// A project's second line is where the project *is*: the label is only
-    /// the last component, and the rest of the path is the one thing on the
-    /// row that cannot be guessed from anything else on the screen. A project
-    /// whose path has not arrived keeps a single line.
+    /// A project row is one line: its name, and the branch its folder is on
+    /// at the right edge, once the folder is known and is in a repository.
     #[test]
-    fn a_project_names_its_folder_on_a_second_line_once_the_path_has_arrived() {
+    fn a_project_names_the_branch_its_folder_is_on() {
+        let repo = std::env::temp_dir().join(format!("artm-tree-branch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&repo);
+        std::fs::create_dir_all(repo.join(".git")).expect("a scratch repo");
+        std::fs::write(repo.join(".git/HEAD"), "ref: refs/heads/main\n").expect("HEAD");
+
         let mut spaces = Spaces::new();
         spaces.adopt(&[summary(1, "whatever")]);
         let roster = Roster::new();
         let tree = AgentTree::new();
-
         let rows = tree.rows(&view(&spaces, &roster, &[]), 40, 20);
-        assert_eq!(rows.len(), 1, "no path, one line: {rows:?}");
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0].text.trim(), "whatever", "no folder yet, no branch: {rows:?}");
 
         spaces.adopt_paths(&[artm_proto::SessionPath {
             session: session(1),
-            cwd: "/home/fey/src/artm".to_owned(),
+            cwd: repo.display().to_string(),
         }]);
         let rows = tree.rows(&view(&spaces, &roster, &[]), 40, 20);
-        assert_eq!(rows.len(), 2, "{rows:?}");
-        // The attached marker rides the name, because it says *this* is the
-        // project you are in and a marker that drifted to the right edge would
-        // be saying it about the row instead.
-        assert_eq!(rows[0].text.trim(), format!("artm {HERE}"), "{:?}", rows[0].text);
-        assert!(rows[1].continuation);
-        assert!(rows[1].text.contains("src/artm"), "{:?}", rows[1].text);
-    }
-
-    /// `~` rather than the whole path, because every project under one
-    /// checkout root shares the prefix and the prefix is never the answer.
-    #[test]
-    fn a_path_under_the_home_directory_is_shortened_to_a_tilde() {
-        assert_eq!(tildify("/home/fey/src/artm", Some("/home/fey")), "~/src/artm");
-        assert_eq!(tildify("/home/fey", Some("/home/fey")), "~");
-        assert_eq!(tildify("/srv/artm", Some("/home/fey")), "/srv/artm");
-        assert_eq!(tildify("/home/feynman/x", Some("/home/fey")), "/home/feynman/x");
-        assert_eq!(tildify("/srv/artm", None), "/srv/artm");
-        assert_eq!(tildify("/srv/artm", Some("")), "/srv/artm");
+        let _ = std::fs::remove_dir_all(&repo);
+        assert_eq!(rows.len(), 1, "one line, and no path under it: {rows:?}");
+        assert!(rows[0].text.trim_end().ends_with(" main"), "{:?}", rows[0].text);
+        assert_eq!(crate::paint::width_of(&rows[0].text), 40, "at the right edge");
     }
 
     /// An agent that finished while you were looking somewhere else must not
@@ -2156,10 +2050,18 @@ pub(crate) mod tests {
     fn the_sidebar_draws_what_the_spec_sketches() {
         let mut spaces = Spaces::new();
         spaces.adopt(&[summary(1, "artm"), summary(2, "koki")]);
+        // A real folder for `artm`, on `main`, because the branch is read
+        // from git's own files; `koki`'s folder does not exist, so it has none.
+        let scratch = std::env::temp_dir().join(format!("artm-sketch-{}", std::process::id()));
+        let repo = scratch.join("artm");
+        let _ = std::fs::remove_dir_all(&scratch);
+        std::fs::create_dir_all(repo.join(".git")).expect("a scratch repo");
+        std::fs::write(repo.join(".git/HEAD"), "ref: refs/heads/main\n").expect("HEAD");
         spaces.adopt_paths(&[
-            artm_proto::SessionPath { session: session(1), cwd: "/home/u/src/artm".to_owned() },
-            artm_proto::SessionPath { session: session(2), cwd: "/home/u/src/koki".to_owned() },
+            artm_proto::SessionPath { session: session(1), cwd: repo.display().to_string() },
+            artm_proto::SessionPath { session: session(2), cwd: "/nonexistent/u/koki".to_owned() },
         ]);
+        let _ = std::fs::remove_dir_all(&scratch);
         spaces.set_current(session(1));
 
         let mut roster = Roster::new();
@@ -2326,39 +2228,17 @@ pub(crate) mod tests {
     /// environment's and a test may not have one; [`tildify`] has its own
     /// test for that half.
     const SKETCH: &str = concat!(
-        " ◐ artm ◀                      ±16\n",
-        "   /home/u/src/artm\n",
-        "   ◐ review-docs                2m\n",
-        "     approve: rm -rf build/?\n",
-        "   ◆ write-specs                9m\n",
-        "     artm/specs                ±12\n",
-        "   ● fix-tests                 41s\n",
-        "     artm/fix-1                 ±4\n",
-        "   ▫ shell\n",
+        " artm                         main\n",
+        " ◐ review-docs                  2m\n",
+        "   approve: rm -rf build/?\n",
+        " ◆ write-specs                  9m\n",
+        "   artm/specs                  ±12\n",
+        " ● fix-tests                   41s\n",
+        "   artm/fix-1                   ±4\n",
+        " ▫ shell\n",
         "\n",
-        "   koki                         ▫1\n",
-        "   /home/u/src/koki",
+        " koki                           ▫1",
     );
-
-    /// Two agents in one worktree share its changes. Adding the same count
-    /// twice would make a project look busier the more agents are pointed at
-    /// one directory.
-    #[test]
-    fn two_agents_in_one_worktree_are_not_counted_twice_on_the_project() {
-        let mut spaces = Spaces::new();
-        spaces.adopt(&[summary(1, "artm")]);
-        let mut roster = Roster::new();
-        roster.apply_all(&[started(1, 10, 10, "a"), started(2, 11, 11, "b")]);
-        roster.adopt_agents(&[
-            AgentSummary { worktree: Some(worktree(1)), ..agent(10, 1, None) },
-            AgentSummary { worktree: Some(worktree(1)), ..agent(11, 1, None) },
-        ]);
-        roster.adopt_changes(&[seen(1, 5, 0)]);
-
-        let tree = AgentTree::new();
-        let lines = tree.render(&view(&spaces, &roster, &[]), 60, 10);
-        assert!(lines[0].contains("\u{b1}5"), "one worktree, one count: {:?}", lines[0]);
-    }
 
     /// An agent with no worktree at all — the common case today — is drawn
     /// exactly as it was before any of this existed.

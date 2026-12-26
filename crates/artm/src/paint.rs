@@ -108,6 +108,9 @@ pub struct Painter {
     /// What the view's frame is titled: the agent or shell it shows. `None`
     /// keeps the plain `view`. See [`Painter::set_view_title`].
     view_title: Option<String>,
+    /// What the sidebar's frame says after the wordmark: how many projects.
+    /// See [`Painter::set_sidebar_title`].
+    sidebar_title: Option<String>,
     /// artm's own colours for this terminal: the frames, the panel's outline.
     /// See [`Painter::set_appearance`].
     brand: artm_term::Brand,
@@ -308,6 +311,7 @@ impl Painter {
             size,
             panel: None,
             view_title: None,
+            sidebar_title: None,
             brand: artm_term::Brand::default(),
         };
         painter.set_appearance(artm_term::Appearance::Unknown);
@@ -346,6 +350,15 @@ impl Painter {
     /// its content, which it does not.
     pub fn set_view_title(&mut self, title: Option<String>) {
         self.view_title = title;
+    }
+
+    /// What the sidebar's frame says after the `▌artm` wordmark.
+    ///
+    /// On the frame and not on a row of its own: the header the mock-up drew
+    /// above the projects would cost a row of the pane on every screen for a
+    /// count, and the frame's top edge has the room already.
+    pub fn set_sidebar_title(&mut self, title: Option<String>) {
+        self.sidebar_title = title;
     }
 
     /// Force a full repaint.
@@ -471,9 +484,11 @@ impl Painter {
         // goes, and artm-term is not told what `focused` means.
         for (role, rect) in bench.frames(self.size)? {
             let weight = if bench.focus() == role { Weight::Heavy } else { Weight::Light };
-            let title = match (role, &self.view_title) {
-                (PaneRole::View, Some(t)) => sanitize(t),
-                _ => role.frame_title(self.compositor.caps().unicode).to_owned(),
+            let mark = role.frame_title(self.compositor.caps().unicode);
+            let title = match (role, &self.view_title, &self.sidebar_title) {
+                (PaneRole::View, Some(t), _) => sanitize(t),
+                (PaneRole::Tree, _, Some(t)) => format!("{mark} · {}", sanitize(t)),
+                _ => mark.to_owned(),
             };
             chrome.borders.push(Frame::new(rect, weight).titled(title));
         }

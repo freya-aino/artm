@@ -28,10 +28,12 @@ pub enum Command {
     Key,
     Sandbox,
     Worktree,
+    Diff,
     Tokens,
     Transcript,
     Clear,
     Retry,
+    Continue,
     Stop,
     Quit,
 }
@@ -52,10 +54,10 @@ impl Command {
     ///
     /// The order is by what a user reaches for, not alphabetical: `/help`
     /// first because it is how the rest are found, `/keys` beside it because
-    /// it is the other half of the same question, then the four questions
-    /// about the current state, then the three that act, then the two that
+    /// it is the other half of the same question, then the five questions
+    /// about the current state, then the four that act, then the two that
     /// end things.
-    pub const ALL: [Self; 13] = [
+    pub const ALL: [Self; 15] = [
         Self::Help,
         Self::Keys,
         Self::Model,
@@ -63,10 +65,12 @@ impl Command {
         Self::Key,
         Self::Sandbox,
         Self::Worktree,
+        Self::Diff,
         Self::Tokens,
         Self::Transcript,
         Self::Clear,
         Self::Retry,
+        Self::Continue,
         Self::Stop,
         Self::Quit,
     ];
@@ -82,10 +86,12 @@ impl Command {
             Self::Key => "key",
             Self::Sandbox => "sandbox",
             Self::Worktree => "worktree",
+            Self::Diff => "diff",
             Self::Tokens => "tokens",
             Self::Transcript => "transcript",
             Self::Clear => "clear",
             Self::Retry => "retry",
+            Self::Continue => "continue",
             Self::Stop => "stop",
             Self::Quit => "quit",
         }
@@ -106,10 +112,12 @@ impl Command {
             Self::Key => "type a credential; `/key save` also writes it, 0600",
             Self::Sandbox => "the sandbox in force, and whether it is off",
             Self::Worktree => "where this agent is working, and on what branch",
+            Self::Diff => "what this agent has changed, as `git diff` shows it",
             Self::Tokens => "the tokens this conversation has used",
             Self::Transcript => "where the conversation is written down",
             Self::Clear => "start a new conversation, keeping the old transcript",
             Self::Retry => "take the last turn again",
+            Self::Continue => "give a run its turn limit stopped more turns (20), and carry on",
             Self::Stop => "end this run; the pane stays",
             Self::Quit => "end the agent",
         }
@@ -119,17 +127,17 @@ impl Command {
     ///
     /// Read by the interface to answer a command that cannot work yet with a
     /// sentence rather than with silence — and, more importantly, to *not*
-    /// refuse the nine that work perfectly well without one.
+    /// refuse the thirteen that work perfectly well without one.
     #[must_use]
     pub const fn needs_a_model(self) -> bool {
-        matches!(self, Self::Retry)
+        matches!(self, Self::Retry | Self::Continue)
     }
 
     /// What follows the command, when it takes something, spelled as `/help`
     /// prints it.
     ///
     /// The brackets are part of the string rather than added by whatever draws
-    /// it, because the three commands that take an argument do not take the
+    /// it, because the commands that take an argument do not take the
     /// same *shape* of one: `/model` takes an id or the word `list`, `/key`
     /// takes an optional word, and `/vendor` takes a word, an id and another
     /// id, each optional in its own way. A renderer that wrapped every one of them in `<>` said
@@ -156,6 +164,7 @@ impl Command {
             // their own usage lines are what `/vendor add` alone answers with.
             Self::Vendor => Some("[<vendor> | add | set | remove]"),
             Self::Key => Some("[save]"),
+            Self::Continue => Some("[<turns>]"),
             _ => None,
         }
     }
@@ -253,18 +262,18 @@ mod tests {
     }
 
     /// The whole point of opening before it can fail: almost everything works
-    /// without a credential, and exactly one thing does not.
+    /// without a credential, and only the two that call a model do not.
     #[test]
-    fn only_the_command_that_calls_a_model_needs_one() {
+    fn only_the_commands_that_call_a_model_need_one() {
         let needing: Vec<&str> =
             Command::ALL.into_iter().filter(|c| c.needs_a_model()).map(Command::name).collect();
-        assert_eq!(needing, vec!["retry"]);
+        assert_eq!(needing, vec!["retry", "continue"]);
     }
 
     #[test]
     fn completion_is_over_the_same_table() {
         let c = Command::completions("/c");
-        assert_eq!(c, vec![Command::Clear]);
+        assert_eq!(c, vec![Command::Clear, Command::Continue]);
 
         let s = Command::completions("/s");
         assert_eq!(s, vec![Command::Sandbox, Command::Stop]);

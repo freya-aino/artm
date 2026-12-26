@@ -444,6 +444,25 @@ fn file_changes_in_refuses_a_worktree_of_another_repository() {
     assert!(files.iter().any(|f| f.path == "new.txt"), "{files:?}");
 }
 
+/// artm-agent's `/diff`: staged and unstaged edits against `HEAD`, as a
+/// unified diff, pinned to the repository the same way the file list is.
+#[test]
+fn diff_shows_staged_and_unstaged_edits_against_head() {
+    let Some((_s2, other, _)) = repo("diff-other") else { return };
+    let Some((s, repo, git)) = repo("diff") else { return };
+    let wt = s.path().join("wt-diff");
+    git.add_worktree(&repo, &wt, "feat/diff", Some("main")).expect("add");
+    assert_eq!(git.diff(Some(&repo), &wt).expect("a clean diff"), "");
+
+    std::fs::write(wt.join("a.txt"), "hello\nstaged\n").unwrap();
+    git_in(&wt, &["add", "a.txt"]);
+    std::fs::write(wt.join("a.txt"), "hello\nstaged\nunstaged\n").unwrap();
+    let diff = git.diff(Some(&repo), &wt).expect("a diff");
+    assert!(diff.contains("+staged"), "{diff}");
+    assert!(diff.contains("+unstaged"), "{diff}");
+    assert!(git.diff(Some(&other), &wt).is_err(), "not this repository's worktree");
+}
+
 /// The removal rail must not read a git failure as zero: a stash list that
 /// cannot be read is an unknown, and an unknown refuses the removal.
 #[test]

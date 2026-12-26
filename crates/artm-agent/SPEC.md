@@ -321,12 +321,14 @@ what the program can do.
 | `/model` | what it is, and a picker over what the vendor in force serves: a box of its own above the composer that has the keyboard while it is open — arrows (or `j`/`k`) move, Enter takes, Esc leaves, and nothing is typed; an id changes it, and either is written down; `list [vendor]` prints what the vendors serve | no |
 | `/sandbox` | the profile in force, or that it was turned off with `--no-sandbox` | no |
 | `/worktree` | the path, the branch, and what is uncommitted in it | no |
+| `/diff` | the worktree's `git diff HEAD` as a note, staged and unstaged, cut at 300 lines with the command that shows the rest, and the untracked files it cannot show; run by the binary off the drawing path, pinned to the repository like the changes list | no |
 | `/tokens` | the tokens this conversation has used — in, cached, out, and over how many turns — as the vendor reported them. Never money: vendors report usage, not prices | no |
 | `/transcript` | where `conversation.jsonl` is, and how many turns are in it | no |
 | `/clear` | start a new conversation in the same worktree: the model remembers nothing of the old one, the old transcript file is rotated aside rather than deleted, and the screen is cleared the way `<C-l>` clears it | no |
 | `/vendor` | the same picker over the vendors artm can reach, artm's own and every `[[provider.vendors]]` entry, the ones with a key in reach first; taking one, or `/vendor <id>`, sends turns there and writes the choice down, so it is made once; a different vendor clears the model, and the model picker follows when the key is already there. `/vendor add <id> <url> [field=value ...]`, `/vendor set <id> field=value ...` and `/vendor remove <id>` change the catalogue itself | no |
 | `/key` | type a credential; `/key save` also writes it, 0600 | no |
 | `/retry` | rewind to just before the last turn and ask again; refused after `/clear` until the new conversation has had a turn, rather than rewinding into the one put aside | yes |
+| `/continue [<turns>]` | a run its turn ceiling (`run.max_turns`) stopped gets that many more turns (20 if none, at most 1000) and carries on in place: same conversation, nothing replayed, the other ceilings still counting. For this run only -- the configuration is not written, and a resumed run reads its ceiling from it again. Refused, with why, for a run stopped any other way | yes |
 | `/stop` | end this run: no further model call, the run is `Killed`, the pane and the loop stay so `/clear` can start again; `^C` pauses instead | no |
 | `/quit` | end the agent, writing the transcript | no |
 
@@ -730,13 +732,17 @@ and the set of kinds is closed because `artm-run`'s turn decision is:
   twice; a question too tall for the card is cut there with `…` and kept in
   the transcript. A command waiting for approval, an endpoint to confirm, a
   list being chosen from and the `/` menu each outrank the card.
-- **An end is a card too**, the question card's twin: green with `✓ finished`
-  for a finish, red with `✗ stopped` for a stop, `· 4m00s ago` on the top
-  edge, the summary or reason inside, and on the bottom edge only the moves
+- **An end is a card too**, the question card's twin: green for a finish and
+  red for a stop, titled with the header's own word for the state
+  (`TaskState::phrase`: `✓ done`, `✗ failed`, `✗ killed`) so the two never
+  disagree, `· 4m00s ago` on the top edge, the summary or reason inside, and on the bottom edge only the moves
   that work from here. A finish takes a follow-up: `type to carry on · /clear
   starts afresh · /quit ends`. A stop does not take one. A stop at
-  `run.max_turns`, `run.max_tokens` or `run.max_wall` says `the limit is the
-  agent's · /quit, then raise <key>`, because `/clear` keeps the budget. Any
+  `run.max_turns` offers `/continue 20 grants more turns · /diff shows the
+  changes`: more turns in place, and the worktree's changes to look at before
+  deciding, rather than leaving to edit the configuration and losing the
+  transcript. A stop at `run.max_tokens` or `run.max_wall` says `the limit is
+  the agent's · /quit, then raise <key>`, because `/clear` keeps the budget. Any
   other stop offers `/clear starts afresh · /quit ends`. Once the agent's loop
   has gone, it is `the agent has stopped - ^D leaves`. artm's own stops are
   found by their `artm stopped:` note. Anything said after the end takes the

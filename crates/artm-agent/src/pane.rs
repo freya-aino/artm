@@ -378,6 +378,41 @@ fn fit(line: &StyledLine, width: usize) -> StyledLine {
     out
 }
 
+/// How many lines of a diff `/diff` puts in the transcript.
+///
+/// A diff is for reading, and past a few screens of it the reader wants their
+/// own tools; the note then says how to get the rest.
+pub const DIFF_LINES: usize = 300;
+
+/// `/diff`'s answer: the worktree's diff against `HEAD`, cut at
+/// [`DIFF_LINES`], and the untracked files a diff against `HEAD` cannot show.
+#[must_use]
+pub fn diff_note(diff: &str, untracked: &[String], path: &std::path::Path) -> String {
+    let lines: Vec<&str> = diff.lines().collect();
+    if lines.is_empty() && untracked.is_empty() {
+        return format!("nothing uncommitted in {}", path.display());
+    }
+    let mut out = String::new();
+    if !lines.is_empty() {
+        out.push_str(&format!("git diff HEAD in {}:\n", path.display()));
+        out.push_str(&lines[..lines.len().min(DIFF_LINES)].join("\n"));
+        if lines.len() > DIFF_LINES {
+            out.push_str(&format!(
+                "\n... {} more lines - `git -C {} diff HEAD` shows all of it",
+                lines.len() - DIFF_LINES,
+                path.display()
+            ));
+        }
+    }
+    if !untracked.is_empty() {
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(&format!("untracked, so not in the diff: {}", untracked.join(", ")));
+    }
+    out
+}
+
 /// `n files`, or `1 file`.
 fn count_of(n: usize) -> String {
     if n == 1 { "1 file".to_owned() } else { format!("{n} files") }
@@ -583,6 +618,21 @@ mod tests {
         assert!(text.contains("cargo test"), "{text}");
         assert!(text.contains("more"), "and accounts for the rest: {text}");
         assert_eq!(short.len(), 9);
+    }
+
+    /// `/diff`: the diff, cut where a reader wants their own tools and saying
+    /// how to get the rest, and the untracked files a diff cannot show.
+    #[test]
+    fn the_diff_note_is_cut_and_names_what_it_cannot_show() {
+        let path = std::path::Path::new("/tmp/wt");
+        assert_eq!(diff_note("", &[], path), "nothing uncommitted in /tmp/wt");
+
+        let long: String = (0..DIFF_LINES + 5).map(|n| format!("+line {n}\n")).collect();
+        let note = diff_note(&long, &["new.rs".to_owned()], path);
+        assert!(note.starts_with("git diff HEAD in /tmp/wt:\n+line 0"), "{note}");
+        assert!(!note.contains(&format!("+line {DIFF_LINES}\n")), "cut at the limit");
+        assert!(note.contains("5 more lines - `git -C /tmp/wt diff HEAD`"), "{note}");
+        assert!(note.ends_with("untracked, so not in the diff: new.rs"), "{note}");
     }
 
     #[test]

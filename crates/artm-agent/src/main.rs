@@ -1597,6 +1597,40 @@ fn watch_changes(
 }
 
 /// The chat, until the user leaves or the agent stops.
+/// `/diff`: what the worktree has changed, as a note in the transcript.
+///
+/// Off the drawing path for [`watch_changes`]'s reason -- it is `git` walking
+/// a tree -- and anchored to the repository the same way, because the
+/// worktree is writable from inside the sandbox and the repository is not.
+async fn show_diff(
+    path: std::path::PathBuf,
+    repo: Option<std::path::PathBuf>,
+    asides: mpsc::UnboundedSender<Update>,
+) {
+    let here = path.clone();
+    let read = tokio::task::spawn_blocking(move || {
+        let git = artm_worktree::worktree::GitCli::new();
+        let diff = git.diff(repo.as_deref(), &here)?;
+        let files = match &repo {
+            Some(repo) => git.file_changes_in(repo, &here),
+            None => git.file_changes(&here),
+        }?;
+        let untracked: Vec<String> = files
+            .into_iter()
+            .filter(|f| f.kind == artm_worktree::worktree::FileKind::Untracked)
+            .map(|f| f.path)
+            .collect();
+        artm_core::Result::Ok((diff, untracked))
+    })
+    .await;
+    let text = match read {
+        Ok(Ok((diff, untracked))) => artm_agent::pane::diff_note(&diff, &untracked, &path),
+        Ok(Err(e)) => format!("no diff: {e}"),
+        Err(e) => format!("no diff: {e}"),
+    };
+    let _ = asides.send(Update::Entry(Entry::Note { text }));
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn chat<B: artm_term::RenderBackend>(
     backend: &mut B,
@@ -2239,6 +2273,14 @@ async fn chat<B: artm_term::RenderBackend>(
                                     Action::Copy(text) => {
                                         let said = copy(backend, clipboard.as_mut(), &text)?;
                                         ui.note(said);
+                                    }
+                                    Action::Diff => {
+                                        let w = &ui.facts().workspace;
+                                        tokio::spawn(show_diff(
+                                            w.path.clone(),
+                                            w.repo.clone(),
+                                            asides.clone(),
+                                        ));
                                     }
                                     Action::Quit => return Ok(last),
                                     Action::Handled | Action::Ignored => {}

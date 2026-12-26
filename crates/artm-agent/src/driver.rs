@@ -773,7 +773,6 @@ fn run_command<P: Provider, S: ShellSide>(
     talk: &mut Talk,
 ) {
     use crate::command::Command;
-    let _ = argument;
     match command {
         Command::Transcript => {
             let text = match run.transcript_fault() {
@@ -905,11 +904,54 @@ fn run_command<P: Provider, S: ShellSide>(
                 ),
             },
         },
+        // More turns for a run its turn ceiling stopped, here, rather than
+        // `/quit`, an edit to the configuration and a new agent that has lost
+        // the transcript. The loop goes round again on its own: a run back at
+        // `Working` is not one it waits on.
+        Command::Continue => {
+            let text = match parse_grant(argument) {
+                Err(why) => why,
+                Ok(more) => match run.grant_turns(more, Instant::now()) {
+                    Ok(ceiling) => {
+                        talk.paused = false;
+                        format!(
+                            "{more} more turn{} - carrying on. run.max_turns is {ceiling} for \
+                             this run; the configuration is unchanged",
+                            if more == 1 { "" } else { "s" }
+                        )
+                    }
+                    Err(why) => format!("{why}. `/clear` starts a new conversation here"),
+                },
+            };
+            say(updates, Update::Entry(Entry::Note { text }));
+        }
         // Answered in the interface; forwarded here only if the split ever
         // moves, and harmless to ignore.
         _ => {}
     }
     announce(updates, reporter, announced, run.state(), question_of(run));
+}
+
+/// How many turns `/continue` grants when it is not told.
+pub const CONTINUE_TURNS: u32 = 20;
+
+/// The most one `/continue` grants: a guard against a slipped key, not a
+/// policy -- a person who wants more can say so twice.
+const CONTINUE_MOST: u32 = 1_000;
+
+/// `/continue`'s argument: nothing for [`CONTINUE_TURNS`], or a count.
+fn parse_grant(argument: &str) -> Result<u32, String> {
+    let argument = argument.trim();
+    if argument.is_empty() {
+        return Ok(CONTINUE_TURNS);
+    }
+    match argument.parse::<u32>() {
+        Ok(n @ 1..=CONTINUE_MOST) => Ok(n),
+        _ => Err(format!(
+            "`/continue` takes a number of turns from 1 to {CONTINUE_MOST}, or nothing for \
+             {CONTINUE_TURNS}: not {argument:?}"
+        )),
+    }
 }
 
 /// What the run is waiting on, if it is waiting.
@@ -1349,6 +1391,17 @@ mod tests {
     fn scripted(
         script: Vec<Recording>,
         typed: Vec<Vec<Control>>,
+        react: impl FnMut(&Update) -> Option<Control> + 'static,
+    ) -> Seen {
+        let cfg = artm_config::Config::default();
+        scripted_with(artm_run::RunSettings::from_config(&cfg), script, typed, react)
+    }
+
+    /// [`scripted`], with the run's settings given -- its ceilings, say.
+    fn scripted_with(
+        settings: artm_run::RunSettings,
+        script: Vec<Recording>,
+        typed: Vec<Vec<Control>>,
         mut react: impl FnMut(&Update) -> Option<Control> + 'static,
     ) -> Seen {
         let rt = tokio::runtime::Builder::new_current_thread()
@@ -1357,9 +1410,7 @@ mod tests {
             .expect("a current-thread runtime");
         let local = tokio::task::LocalSet::new();
         local.block_on(&rt, async move {
-            let cfg = artm_config::Config::default();
             let shape = Shape::default();
-            let settings = artm_run::RunSettings::from_config(&cfg);
             let run = run_for(artm_core::RunId::from_parts(1, 1), settings, "fix the build", shape);
             let provider = ReplayProvider::new(Model::Opus55, script);
             let (ctl_tx, ctl_rx) = mpsc::unbounded_channel();
@@ -1403,6 +1454,61 @@ mod tests {
 
     fn note_is(u: &Update, prefix: &str) -> bool {
         matches!(u, Update::Entry(Entry::Note { text }) if text.starts_with(prefix))
+    }
+
+    /// `/continue` at a run its turn ceiling stopped grants the turns and the
+    /// loop carries on from where it stopped, in the same conversation, with
+    /// no message typed: the model is asked again and finishes.
+    #[test]
+    fn continue_grants_turns_to_a_run_out_of_them_and_it_carries_on() {
+        let mut settings = artm_run::RunSettings::from_config(&artm_config::Config::default());
+        settings.limits.max_turns = Some(1);
+        let script = vec![says_and_runs("First.", "cargo build"), finishes("built it")];
+        let mut granted = false;
+        let (updates, ran, _) = scripted_with(settings, script, Vec::new(), move |u| match u {
+            Update::State(TaskState::Failed) if !granted => {
+                granted = true;
+                Some(Control::Command(crate::command::Command::Continue, "2".to_owned()))
+            }
+            Update::Entry(Entry::Done { .. }) => Some(Control::Stop),
+            _ => None,
+        });
+        assert_eq!(ran, vec!["cargo build"]);
+        let said = entries(&updates);
+        let stopped = said.iter().position(|e| matches!(e, Entry::Stopped { .. }));
+        let done = said.iter().position(|e| matches!(e, Entry::Done { .. }));
+        assert!(stopped.is_some() && stopped < done, "stopped, then carried on: {said:#?}");
+        assert!(
+            notes(&updates).iter().any(|n| n.starts_with("2 more turns - carrying on")),
+            "{:?}",
+            notes(&updates)
+        );
+    }
+
+    /// `/continue` at a run that is not out of turns says why and grants
+    /// nothing; a count that is not one is refused before anything is asked.
+    #[test]
+    fn continue_refuses_a_run_that_is_not_out_of_turns() {
+        let script = vec![says_and_runs("First.", "cargo build"), finishes("built it")];
+        let mut sent = false;
+        let (updates, ..) = scripted(script, Vec::new(), move |u| match u {
+            Update::Entry(Entry::Done { .. }) if !sent => {
+                sent = true;
+                Some(Control::Command(crate::command::Command::Continue, String::new()))
+            }
+            u if note_is(u, "this run has not stopped") => Some(Control::Stop),
+            _ => None,
+        });
+        assert!(
+            notes(&updates).iter().any(|n| n.starts_with("this run has not stopped")),
+            "{:?}",
+            notes(&updates)
+        );
+        assert_eq!(parse_grant(""), Ok(CONTINUE_TURNS));
+        assert_eq!(parse_grant(" 7 "), Ok(7));
+        for bad in ["0", "-3", "lots", "1000001"] {
+            assert!(parse_grant(bad).is_err(), "{bad}");
+        }
     }
 
     /// Everything queued while a turn was in flight is read before the next

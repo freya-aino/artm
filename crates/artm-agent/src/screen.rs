@@ -229,6 +229,11 @@ pub enum Action {
     /// text in it is not a copy, because a terminal that honoured one would
     /// erase whatever the user copied before it.
     Copy(String),
+    /// `/diff`: show what the worktree has changed.
+    ///
+    /// Carried out by the binary because it is a `git` subprocess, and nothing
+    /// on the drawing path may wait on one; the answer arrives as a note.
+    Diff,
     /// `/model list`: ask the vendors what they serve.
     ///
     /// Carried out by the binary because answering it is a request per vendor
@@ -1807,6 +1812,7 @@ impl Ui {
                     if w.branch.is_empty() { String::new() } else { format!(" on {}", w.branch) };
                 self.answer(format!("{kind} {}{branch}", w.path.display()));
             }
+            Command::Diff => return Action::Diff,
             Command::Tokens => {
                 let text = match self.tokens {
                     Some(t) => {
@@ -1827,8 +1833,12 @@ impl Ui {
                 };
                 self.answer(text);
             }
-            Command::Transcript | Command::Clear | Command::Retry | Command::Stop => {
-                // These four act on the run, which this type does not own. The
+            Command::Transcript
+            | Command::Clear
+            | Command::Retry
+            | Command::Continue
+            | Command::Stop => {
+                // These five act on the run, which this type does not own. The
                 // loop does, so they are forwarded rather than answered, and
                 // the composer's own `/` namespace stays the single place a
                 // user looks.
@@ -3227,6 +3237,11 @@ impl Ui {
     /// What can be done next, as the end card's bottom edge says it. Only
     /// what works: a finished run takes a follow-up, a stopped one does not,
     /// and a limit is the agent's, so clearing does not lift it.
+    ///
+    /// A run out of turns is offered more of them in place, and `/diff` beside
+    /// it: the worktree has changes worth seeing before deciding. It used to
+    /// say `/quit, then raise run.max_turns` -- leave, edit the configuration
+    /// and start again, losing the transcript on the way.
     fn end_keys(&self, finished: bool, reason: &str) -> String {
         let sep = self.glyphs.separator();
         if self.loop_gone {
@@ -3235,9 +3250,13 @@ impl Ui {
         if finished {
             return format!("type to carry on{sep}/clear starts afresh{sep}/quit ends");
         }
-        let limit = ["run.max_turns", "run.max_tokens", "run.max_wall"]
-            .into_iter()
-            .find(|key| reason.contains(key));
+        if reason.contains("run.max_turns") {
+            return format!(
+                "/continue {} grants more turns{sep}/diff shows the changes",
+                crate::driver::CONTINUE_TURNS
+            );
+        }
+        let limit = ["run.max_tokens", "run.max_wall"].into_iter().find(|key| reason.contains(key));
         match limit {
             Some(key) => format!("the limit is the agent's{sep}/quit, then raise {key}"),
             None => format!("/clear starts afresh{sep}/quit ends"),
@@ -3304,7 +3323,10 @@ impl Ui {
         } else {
             self.glyphs.marker(&Entry::Stopped { reason: String::new() })
         };
-        let mut title = format!("{mark} {}", if finished { "finished" } else { "stopped" });
+        // The header's word for the same state, so the two never disagree:
+        // the header said `failed` over a card that said `stopped`. The end
+        // card is only up under these three states; see `ending`.
+        let mut title = format!("{mark} {}", self.state.phrase());
         let age = self.card_age();
         if !age.is_empty() {
             title.push_str(&format!("{}{age} ago", self.glyphs.separator()));
@@ -3692,6 +3714,10 @@ impl Ui {
                 "set a key to start a turn - /vendor lists them, /help for the rest"
             } else if self.loop_gone {
                 "the agent has stopped - ^D leaves"
+            } else if self.state.is_terminal()
+                && self.ending().is_some_and(|(_, _, why)| why.contains("run.max_turns"))
+            {
+                "out of turns - /continue grants more, /quit ends this agent"
             } else if self.state.is_terminal() {
                 "this run is over - /quit ends this agent"
             } else if self.state == TaskState::Finished {
@@ -7220,24 +7246,55 @@ mod tests {
     fn a_finish_is_a_card_that_says_what_can_be_done_next() {
         let ui = ended(TaskState::Finished, Entry::Done { summary: "All green.".to_owned() });
         let screen = above_composer(&ui);
-        assert!(screen.contains("\u{2713} finished"), "{screen}");
+        assert!(screen.contains("\u{2713} done"), "the header's word: {screen}");
         assert!(screen.contains("4m00s ago"), "{screen}");
         assert!(screen.contains("type to carry on"), "{screen}");
         assert_eq!(screen.matches("All green.").count(), 1, "{screen}");
         assert!(composer_text(&ui).contains("carry on"), "{}", composer_text(&ui));
     }
 
-    /// A limit is the agent's, so clearing does not lift it: the card says
-    /// to leave and raise it, and does not offer `/clear`.
+    /// A limit is the agent's, so clearing does not lift it and the card does
+    /// not offer `/clear`. A run out of turns is offered more in place, with
+    /// `/diff` beside it, rather than leaving to edit the configuration; and
+    /// the card says the header's word for the state, not a second one.
     #[test]
-    fn a_limit_stop_names_the_limit_and_not_clear() {
+    fn a_turn_limit_stop_offers_more_turns_in_place() {
         let reason = "this run has taken 40 turns, which is run.max_turns = 40.";
         let ui = ended(TaskState::Failed, Entry::Stopped { reason: reason.to_owned() });
         let screen = above_composer(&ui);
-        assert!(screen.contains("\u{2717} stopped"), "{screen}");
-        assert!(screen.contains("raise run.max_turns"), "{screen}");
+        assert!(screen.contains("\u{2717} failed"), "{screen}");
+        assert!(!screen.contains("stopped"), "one word, the header's: {screen}");
+        assert!(screen.contains("/continue 20 grants more turns"), "{screen}");
+        assert!(screen.contains("/diff shows the changes"), "{screen}");
+        assert!(!screen.contains("/quit, then raise"), "{screen}");
         assert!(!screen.contains("/clear"), "{screen}");
+        assert!(composer_text(&ui).contains("/continue"), "{}", composer_text(&ui));
         assert!(!composer_text(&ui).contains("/clear"), "{}", composer_text(&ui));
+
+        // The other two limits cannot be lifted by more turns.
+        let reason = "this run has spent 9 tokens, which is run.max_tokens = 9.";
+        let ui = ended(TaskState::Failed, Entry::Stopped { reason: reason.to_owned() });
+        let screen = above_composer(&ui);
+        assert!(screen.contains("raise run.max_tokens"), "{screen}");
+        assert!(!screen.contains("/continue"), "{screen}");
+    }
+
+    /// `/continue` and `/diff` are the composer's own commands: one goes to
+    /// the loop, the other to the binary, which owns the `git` it needs.
+    #[test]
+    fn continue_is_forwarded_and_diff_is_carried_out_by_the_binary() {
+        let mut ui = ui();
+        for c in "/continue 5".chars() {
+            ui.key(Key::plain(KeyCode::Char(c)));
+        }
+        assert_eq!(
+            ui.key(Key::plain(KeyCode::Enter)),
+            Action::Send(Control::Command(Command::Continue, "5".to_owned()))
+        );
+        for c in "/diff".chars() {
+            ui.key(Key::plain(KeyCode::Char(c)));
+        }
+        assert_eq!(ui.key(Key::plain(KeyCode::Enter)), Action::Diff);
     }
 
     /// artm's own stop has its reason in a note, and the card finds it there;
@@ -7247,7 +7304,7 @@ mod tests {
         let mut ui = ended(TaskState::Working, Entry::Said { text: "on it".to_owned() });
         ui.apply(Update::Failed("8 commands in a row were declined".to_owned()));
         let screen = above_composer(&ui);
-        assert!(screen.contains("stopped"), "{screen}");
+        assert!(screen.contains("\u{2717} failed"), "{screen}");
         assert!(screen.contains("8 commands in a row were declined"), "{screen}");
         assert!(screen.contains("/clear starts afresh"), "{screen}");
         ui.apply(Update::Ended);
@@ -7261,7 +7318,7 @@ mod tests {
         let mut ui = ended(TaskState::Finished, Entry::Done { summary: "Done.".to_owned() });
         ui.push(Entry::You { text: "now the docs".to_owned() });
         ui.apply(Update::State(TaskState::Working));
-        assert!(!above_composer(&ui).contains("finished"), "{}", above_composer(&ui));
+        assert!(!above_composer(&ui).contains("\u{2713} done"), "{}", above_composer(&ui));
     }
 
     /// The answer ends the card, and the question goes back into the record.

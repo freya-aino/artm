@@ -1172,6 +1172,33 @@ impl GitCli {
         }
         Ok(files)
     }
+
+    /// What `worktree` has changed since `HEAD`, as a unified diff: staged
+    /// and unstaged together, untracked files not included (they have no
+    /// `HEAD` side; [`Self::file_changes`] lists them).
+    ///
+    /// The same hardening as [`Self::file_changes`] -- no external diff, no
+    /// textconv, no colour -- and checked against `repo` when it is given.
+    /// For a person to read, beside an agent's changes list.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::file_changes`], and when git cannot diff against `HEAD` --
+    /// a repository with no commit yet.
+    pub fn diff(&self, repo: Option<&Path>, worktree: &Path) -> Result<String> {
+        let pin = self.pin(repo, worktree)?;
+        self.run_pinned(
+            &pin,
+            &[
+                "diff",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--no-color",
+                "--ignore-submodules=all",
+                "HEAD",
+            ],
+        )
+    }
 }
 
 /// Config forced on every git run against a worktree. See

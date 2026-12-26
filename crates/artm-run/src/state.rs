@@ -117,6 +117,10 @@ pub struct Run {
     summary: Option<String>,
     outcome: Option<OutcomeClass>,
     stop_reason: Option<String>,
+    /// The ceiling that stopped this run, while that is what stopped it.
+    /// What [`Self::grant_turns`] checks: only a run the turn ceiling ended
+    /// can be given more turns and carry on as it was.
+    limit: Option<LimitStop>,
 
     /// `tool_use` ids from the last assistant turn that still need answering.
     pending: Vec<String>,
@@ -160,6 +164,7 @@ impl Run {
             summary: None,
             outcome: None,
             stop_reason: None,
+            limit: None,
             pending: Vec::new(),
             transcript: None,
             transcript_fault: None,
@@ -464,6 +469,7 @@ impl Run {
         self.summary = None;
         self.outcome = None;
         self.stop_reason = None;
+        self.limit = None;
         self.pending.clear();
         self.turn_started = Some(now);
         self.enter(TaskState::Working);
@@ -743,6 +749,60 @@ impl Run {
         self.confidence = Confidence::Certain;
         self.description = format!("stopped: {}", stop.key());
         self.enter(TaskState::Failed);
+        self.limit = Some(stop);
+    }
+
+    /// Give a run the turn ceiling stopped `more` turns past those it has
+    /// taken, and take it up again where it stopped. Returns the new ceiling.
+    ///
+    /// **For this run only.** The configuration is not written: a person who
+    /// decides, looking at one run, that it deserves twenty more turns has not
+    /// decided that every run should get them. A resumed run reads its ceiling
+    /// from the configuration again, and that is deliberate for the same
+    /// reason.
+    ///
+    /// **Nothing is replayed or rewound.** The ceiling is checked before the
+    /// model call, so a run it stopped has its conversation exactly as the
+    /// next call would have sent it, and the run goes back to `Working` with
+    /// the spend it had: the other two ceilings still count from where they
+    /// were.
+    ///
+    /// # Errors
+    ///
+    /// When anything other than the turn ceiling ended the run, or it has not
+    /// ended: a run the wall or token ceiling stopped would stop again on its
+    /// first call, and one stopped by a person or by a fault is not out of
+    /// turns. The message says which.
+    pub fn grant_turns(&mut self, more: u32, now: Instant) -> std::result::Result<u32, String> {
+        match (self.state, self.limit) {
+            (TaskState::Failed, Some(LimitStop::Turns { .. })) => {}
+            (TaskState::Failed, Some(other)) => {
+                return Err(format!(
+                    "this run was stopped by {}, not by its turn ceiling, so more turns would \
+                     not carry it on",
+                    other.key()
+                ));
+            }
+            (state, _) if state.is_terminal() => {
+                return Err(
+                    "this run did not stop at its turn ceiling, so it is not out of turns".into()
+                );
+            }
+            _ => return Err("this run has not stopped, so it has turns left".into()),
+        }
+        if more == 0 {
+            return Err("zero more turns would stop it again at once".into());
+        }
+        let ceiling = self.spent(now).turns.saturating_add(more);
+        self.settings.limits.max_turns = Some(ceiling);
+        tracing::info!(run = %self.id, more, ceiling, "more turns granted");
+        self.limit = None;
+        self.stop_reason = None;
+        self.outcome = None;
+        self.description = format!("carrying on: run.max_turns = {ceiling} for this run");
+        self.confidence = Confidence::Certain;
+        self.enter(TaskState::Working);
+        Ok(ceiling)
     }
 
     /// Stop the run because artm itself is wrong — an `Err` from the provider,
@@ -751,6 +811,7 @@ impl Run {
         let reason = reason.to_string();
         tracing::error!(run = %self.id, %reason, "run failed");
         self.stop_reason = Some(reason);
+        self.limit = None;
         self.outcome = Some(OutcomeClass::Failure);
         self.enter(TaskState::Failed);
     }
@@ -760,6 +821,7 @@ impl Run {
         let reason = reason.to_string();
         tracing::info!(run = %self.id, %reason, "run killed");
         self.stop_reason = Some(reason);
+        self.limit = None;
         self.outcome = Some(OutcomeClass::UserAbort);
         self.confidence = Confidence::Certain;
         self.enter(TaskState::Killed);
@@ -1284,6 +1346,43 @@ mod tests {
         assert_eq!(r.state(), TaskState::Failed);
         assert_eq!(r.outcome(), Some(OutcomeClass::Failure));
         assert!(r.stop_reason().expect("a reason").contains("run.max_turns"));
+    }
+
+    /// `/continue`: a run the turn ceiling stopped is given more turns and
+    /// takes the next one with its conversation untouched; one stopped any
+    /// other way is refused and says why.
+    #[test]
+    fn a_run_out_of_turns_can_be_granted_more_and_carries_on() {
+        let mut settings = RunSettings::default();
+        settings.limits.max_turns = Some(1);
+        let mut r = run_with(settings);
+        assert!(r.grant_turns(5, Instant::now()).is_err(), "a run that has not stopped");
+        let mut l = Ledger::default();
+        l.record(TurnSpend::new(artm_provider::Model::Opus55, Usage::default()));
+        r.absorb_call(&Ledger::default(), &l, Instant::now());
+        let len = r.conversation_len();
+        assert!(r.begin_turn(Instant::now()).is_err(), "out of turns");
+        assert_eq!(r.state(), TaskState::Failed);
+
+        assert!(r.grant_turns(0, Instant::now()).is_err(), "zero is no grant");
+        assert_eq!(r.grant_turns(20, Instant::now()), Ok(21));
+        assert_eq!(r.state(), TaskState::Working);
+        assert!(r.stop_reason().is_none(), "{:?}", r.stop_reason());
+        assert_eq!(r.outcome(), None);
+        assert_eq!(r.conversation_len(), len, "nothing replayed or rewound");
+        assert!(r.begin_turn(Instant::now()).is_ok(), "and the next turn is taken");
+
+        // Killed by a person is not out of turns.
+        let mut killed = run();
+        killed.kill("you stopped this agent");
+        assert!(killed.grant_turns(5, Instant::now()).is_err());
+        // Nor is a run the wall ceiling stopped.
+        let mut settings = RunSettings::default();
+        settings.limits.max_wall = Some(Duration::ZERO);
+        let mut walled = run_with(settings);
+        assert!(walled.begin_turn(Instant::now()).is_err());
+        let refused = walled.grant_turns(5, Instant::now()).expect_err("not a turn ceiling");
+        assert!(refused.contains("run.max_wall"), "{refused}");
     }
 
     /// The finding: a provider rebuilt by `/key` or a vendor switch starts

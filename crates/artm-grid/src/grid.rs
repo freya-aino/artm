@@ -1,14 +1,38 @@
 //! The terminal grid: emulation state, damage accumulation, deltas and snapshots.
 
+use std::collections::HashMap;
+
 use artm_core::{Error, Pos, Region, Result, Size};
 use unicode_width::UnicodeWidthChar;
 
 use crate::cell::{Attrs, Cell, CellText, GraphemeArena};
 use crate::damage::Damage;
 use crate::delta::{Cursor, GridDelta, GridOp, ModeFlags, Snapshot, SnapshotRow};
-use crate::perform::{GridPerform, Unhandled};
+use crate::perform::{GridPerform, OscGuard, OscStep, Unhandled};
 use crate::row::Row;
 use crate::scrollback::{Limits, Scrollback};
+
+/// The longest window title kept, in UTF-8 bytes.
+///
+/// A title travels in every snapshot, so an unbounded one could push a pane's
+/// snapshot past the wire's payload cap and leave it unable to resync. Longer
+/// titles are cut at the last character boundary at or below this.
+pub const MAX_TITLE_BYTES: usize = 4096;
+
+/// Arena entries below which the grid never bothers compacting the arena.
+const ARENA_COMPACT_MIN: usize = 4096;
+
+/// Cut `t` to at most [`MAX_TITLE_BYTES`], on a character boundary.
+fn clamp_title(mut t: String) -> String {
+    if t.len() > MAX_TITLE_BYTES {
+        let mut end = MAX_TITLE_BYTES;
+        while !t.is_char_boundary(end) {
+            end -= 1;
+        }
+        t.truncate(end);
+    }
+    t
+}
 
 /// The most rows one [`Grid::snapshot_window`] may ever carry.
 ///
@@ -62,9 +86,16 @@ pub struct Grid {
     modes: ModeFlags,
     title: String,
     arena: GraphemeArena,
+    /// Arena length at which the next compaction runs; see `compact_arena`.
+    arena_compact_at: usize,
     damage: Damage,
     /// Taken out during `feed` so the performer can borrow the rest; see `feed`.
     parser: vte::Parser,
+    /// Shadow of the parser's OSC state, which bounds an OSC string's length.
+    osc_guard: OscGuard,
+    /// Set while the grid aborts an overlong OSC, so the truncated dispatch it
+    /// provokes is discarded rather than acted on.
+    pub(crate) osc_aborted: bool,
     seq: u64,
     /// Deferred wrap: a glyph was written in the last column but the cursor has
     /// not moved yet. Real terminals defer so that writing exactly to the margin
@@ -105,8 +136,11 @@ impl Grid {
             modes: ModeFlags::initial(),
             title: String::new(),
             arena: GraphemeArena::new(),
+            arena_compact_at: ARENA_COMPACT_MIN,
             damage: Damage::new(),
             parser: vte::Parser::new(),
+            osc_guard: OscGuard::default(),
+            osc_aborted: false,
             seq: 0,
             pending_wrap: false,
             unhandled: Unhandled::default(),
@@ -231,10 +265,31 @@ impl Grid {
     /// self`. It is put back before returning, so escape-sequence state survives
     /// across calls — which it must, since a sequence can straddle a read
     /// boundary.
+    ///
+    /// The bytes pass through an `OscGuard` first, because `vte` buffers an
+    /// OSC string without limit. Past
+    /// [`MAX_OSC_BYTES`](crate::perform::MAX_OSC_BYTES) the grid hands the
+    /// parser a CAN, which ends the string, discards the truncated dispatch that
+    /// provokes, and drops the rest of the string up to its terminator unparsed.
     pub fn feed(&mut self, bytes: &[u8]) {
         let mut parser = std::mem::take(&mut self.parser);
-        let mut perform = GridPerform::new(self);
-        parser.advance(&mut perform, bytes);
+        let mut rest = bytes;
+        while !rest.is_empty() {
+            match self.osc_guard.step(rest) {
+                OscStep::Feed(n) => {
+                    parser.advance(&mut GridPerform::new(self), &rest[..n]);
+                    rest = &rest[n..];
+                }
+                OscStep::Skip(n) => rest = &rest[n..],
+                OscStep::Abort(n) => {
+                    parser.advance(&mut GridPerform::new(self), &rest[..n]);
+                    self.osc_aborted = true;
+                    parser.advance(&mut GridPerform::new(self), b"\x18");
+                    self.osc_aborted = false;
+                    rest = &rest[n..];
+                }
+            }
+        }
         self.parser = parser;
     }
 
@@ -260,7 +315,9 @@ impl Grid {
         Cell { text: CellText::BLANK, bg: self.pen.bg, ..Cell::BLANK }
     }
 
+    /// Set the window title, clamped to [`MAX_TITLE_BYTES`].
     pub(crate) fn set_title(&mut self, t: String) {
+        let t = clamp_title(t);
         if self.title != t {
             self.title = t;
             self.damage.title_changed = true;
@@ -343,7 +400,7 @@ impl Grid {
 
     pub(crate) fn set_scroll_region(&mut self, top: u16, bot: u16) {
         let bot = bot.min(self.size.rows);
-        if top + 1 < bot {
+        if top.saturating_add(1) < bot {
             self.scroll_top = top;
             self.scroll_bot = bot;
         } else {
@@ -375,7 +432,7 @@ impl Grid {
         }
 
         // A double-width glyph will not fit against the right margin: wrap first.
-        if width == 2 && self.cursor.pos.col + 1 >= self.size.cols {
+        if width == 2 && self.cursor.pos.col.saturating_add(1) >= self.size.cols {
             if self.modes.contains(ModeFlags::AUTOWRAP) {
                 self.cursor.pos.col = 0;
                 self.line_feed();
@@ -397,7 +454,7 @@ impl Grid {
             row.set(col, cell);
             if width == 2 {
                 let spacer = Cell { text: CellText::SPACER, ..self.pen };
-                row.set(col + 1, spacer);
+                row.set(col.saturating_add(1), spacer);
             }
         }
 
@@ -417,6 +474,10 @@ impl Grid {
     /// Attach a zero-width character to the cell before the cursor.
     fn combine(&mut self, c: char) {
         let Some((row_idx, col)) = self.prev_cell() else { return };
+        // Before reading the base cell: compaction may renumber its index.
+        if self.arena.len() >= self.arena_compact_at {
+            self.compact_arena();
+        }
         let lookup = {
             let Some(row) = self.rows.get(row_idx as usize) else { return };
             let Some(base) = row.get(col) else { return };
@@ -427,7 +488,8 @@ impl Grid {
             None => lookup.text.as_char().map(String::from).unwrap_or_default(),
         };
         existing.push(c);
-        // If the arena is full we drop the mark rather than corrupt the cell.
+        // If the cluster is at its cap or the arena is full we drop the mark
+        // rather than corrupt the cell.
         let Some(idx) = self.arena.intern(&existing) else {
             self.unhandled.arena_full += 1;
             return;
@@ -437,6 +499,60 @@ impl Grid {
             cell.text = CellText::interned(idx);
             row.set(col, cell);
         }
+    }
+
+    /// Rebuild the grapheme arena from the indices still referenced, and remap
+    /// every cell that names one.
+    ///
+    /// The arena cannot drop an entry when its last cell goes — nothing counts
+    /// references — so entries named only by overwritten cells, evicted
+    /// scrollback, or a screen cleared by ED or RIS linger until this runs. It
+    /// walks the viewport and every retained scrollback run, so it is scheduled
+    /// to amortise: the next run waits until the arena has grown to twice what
+    /// survived, and to at least an eighth of the runs walked, which bounds both
+    /// the garbage (a fixed fraction of what the scrollback budget already
+    /// charges for) and the cost per interned cluster (constant).
+    ///
+    /// A remapped viewport cell is written through [`Row::set`], so it is
+    /// damaged and the next delta carries its new index. An index that names
+    /// no entry (a cell restored from a snapshot, say) is left as it is.
+    fn compact_arena(&mut self) {
+        let old = std::mem::take(&mut self.arena);
+        let mut fresh = GraphemeArena::new();
+        let mut remap: HashMap<u32, Option<u32>> = HashMap::new();
+        let mut fix = |cell: &mut Cell| -> bool {
+            let Some(i) = cell.text.intern_index() else { return false };
+            let new = *remap.entry(i).or_insert_with(|| old.get(i).and_then(|s| fresh.intern(s)));
+            match new {
+                Some(n) if n != i => {
+                    cell.text = CellText::interned(n);
+                    true
+                }
+                _ => false,
+            }
+        };
+        let mut walked = 0usize;
+        for row in &mut self.rows {
+            for col in 0..row.cols() {
+                let Some(mut cell) = row.get(col) else { continue };
+                walked += 1;
+                if fix(&mut cell) {
+                    row.set(col, cell);
+                }
+            }
+        }
+        walked += self.scrollback.for_each_cell_mut(|cell| {
+            fix(cell);
+        });
+        tracing::debug!(
+            before = old.len(),
+            after = fresh.len(),
+            walked,
+            "compacted grapheme arena"
+        );
+        self.arena_compact_at =
+            ARENA_COMPACT_MIN.max(fresh.len().saturating_mul(2)).max(walked / 8);
+        self.arena = fresh;
     }
 
     /// Position of the cell a combining mark should attach to.
@@ -460,10 +576,10 @@ impl Grid {
     /// Move down one line, scrolling the region if already at its bottom.
     pub(crate) fn line_feed(&mut self) {
         self.pending_wrap = false;
-        if self.cursor.pos.row + 1 >= self.scroll_bot {
+        if self.cursor.pos.row.saturating_add(1) >= self.scroll_bot {
             if self.cursor.pos.row < self.scroll_bot {
                 self.scroll_up(1);
-            } else if self.cursor.pos.row + 1 < self.size.rows {
+            } else if self.cursor.pos.row.saturating_add(1) < self.size.rows {
                 self.cursor.pos.row += 1;
             }
         } else {
@@ -501,7 +617,9 @@ impl Grid {
 
     /// Advance to the next multiple-of-8 tab stop.
     pub(crate) fn tab(&mut self) {
-        let next = (self.cursor.pos.col / 8 + 1) * 8;
+        // Saturating: on a grid 65 535 columns wide the next stop past the last
+        // multiple of eight is not representable in u16.
+        let next = (self.cursor.pos.col / 8 + 1).saturating_mul(8);
         self.move_col(next.min(self.size.cols.saturating_sub(1)));
     }
 
@@ -653,6 +771,13 @@ impl Grid {
     }
 
     /// Full reset. RIS.
+    ///
+    /// Scrollback survives, as it does in xterm (whose RIS leaves the saved
+    /// lines alone; ED 3 is what clears them). So the grapheme arena survives
+    /// too: retained scrollback rows still name entries in it, and clearing it
+    /// here used to hand those indices to whatever was interned next, so copied
+    /// history came back with the wrong characters. Entries only the cleared
+    /// screen named are reclaimed by the next compaction instead.
     pub(crate) fn reset(&mut self) {
         let blank = Cell::BLANK;
         for row in &mut self.rows {
@@ -664,7 +789,6 @@ impl Grid {
         self.scroll_top = 0;
         self.scroll_bot = self.size.rows;
         self.modes = ModeFlags::initial();
-        self.arena.clear();
         self.pending_wrap = false;
         self.damage.cleared = true;
         self.damage.modes_changed = true;
@@ -700,7 +824,9 @@ impl Grid {
         }
 
         self.size = size;
-        self.scroll_top = self.scroll_top.min(size.rows.saturating_sub(1));
+        // Both edges reset, as xterm does on a resize: keeping the old top with
+        // a bottom at the new last row makes a region nobody asked for.
+        self.scroll_top = 0;
         self.scroll_bot = size.rows;
         self.cursor.pos.col = self.cursor.pos.col.min(size.cols.saturating_sub(1));
         self.cursor.pos.row = self.cursor.pos.row.min(size.rows.saturating_sub(1));
@@ -943,7 +1069,7 @@ impl Grid {
         }
         self.cursor = snap.cursor;
         self.modes = snap.modes;
-        self.title = snap.title.clone();
+        self.title = clamp_title(snap.title.clone());
         self.seq = snap.seq;
         self.damage.cleared = true;
         Ok(())
@@ -1496,5 +1622,140 @@ mod tests {
         let snap = g.snapshot(win(20, -50, 50));
         assert_eq!(snap.region, win(20, 0, 4));
         assert_eq!(snap.rows.len(), 4);
+    }
+
+    // ---- memory bounds: grapheme arena, OSC, title ----
+
+    /// `e` and a hundred thousand combining acutes used to intern a fresh copy
+    /// of the growing cluster per mark: about 10^10 bytes. The cluster now
+    /// stops at its cap and the rest are dropped and counted.
+    #[test]
+    fn a_flood_of_combining_marks_stays_bounded_and_fast() {
+        let mut g = grid(10, 2);
+        let mut input = String::from("e");
+        input.extend(std::iter::repeat_n('\u{301}', 100_000));
+        let started = std::time::Instant::now();
+        g.feed(input.as_bytes());
+        let elapsed = started.elapsed();
+        assert!(elapsed < std::time::Duration::from_secs(10), "took {elapsed:?}");
+        let text = g.line_text(0).unwrap();
+        assert!(text.len() <= GraphemeArena::MAX_CLUSTER_BYTES, "cluster is {} bytes", text.len());
+        assert!(text.starts_with("e\u{301}"));
+        assert!(g.arena.len() <= GraphemeArena::MAX_CLUSTER_BYTES, "{} entries", g.arena.len());
+        assert!(g.memory_bytes() < 200 * 1024, "{} bytes", g.memory_bytes());
+        assert!(g.unhandled().arena_full >= 99_000, "dropped marks are counted");
+    }
+
+    #[test]
+    fn a_repeated_cluster_is_interned_once() {
+        let mut g = grid(80, 2);
+        for _ in 0..50 {
+            g.feed("e\u{301}".as_bytes());
+        }
+        assert_eq!(g.arena.len(), 1);
+        assert_eq!(g.line_text(0).unwrap(), "e\u{301}".repeat(50));
+    }
+
+    /// RIS clears the screen, not the scrollback (as in xterm), so it must not
+    /// clear the arena the scrollback's cells index into: the next cluster
+    /// interned used to take index 0 and rewrite old history.
+    #[test]
+    fn ris_keeps_the_clusters_scrollback_still_names() {
+        let mut g = grid(10, 2);
+        g.feed("e\u{301}\r\nx\r\ny".as_bytes());
+        assert_eq!(g.line_text(-1).unwrap(), "e\u{301}", "the cluster is in scrollback");
+        g.feed(b"\x1bc");
+        g.feed("a\u{308}".as_bytes());
+        assert_eq!(g.line_text(0).unwrap(), "a\u{308}");
+        assert_eq!(g.line_text(-1).unwrap(), "e\u{301}", "RIS corrupted scrollback text");
+        assert_eq!(g.scrollback().len(), 1, "RIS keeps scrollback");
+    }
+
+    /// Distinct clusters overwritten in place leave garbage entries behind;
+    /// compaction must reclaim them without disturbing a cluster that is still
+    /// named, on screen or in scrollback.
+    #[test]
+    fn compaction_reclaims_dead_clusters_and_keeps_live_ones() {
+        let mut g = grid(10, 3);
+        g.feed("o\u{308}\r\n".as_bytes());
+        g.feed(b"\r\n\r\n");
+        assert_eq!(g.line_text(-1).unwrap(), "o\u{308}");
+        // Forty thousand distinct clusters: a base letter and two marks.
+        let cluster = |i: u32| -> String {
+            let base = char::from_u32(u32::from(b'a') + i % 26).unwrap();
+            let m1 = char::from_u32(0x300 + (i / 26) % 112).unwrap();
+            let m2 = char::from_u32(0x300 + (i / (26 * 112)) % 112).unwrap();
+            format!("{base}{m1}{m2}")
+        };
+        let mut peak = 0;
+        for i in 0..40_000u32 {
+            g.feed(format!("\r{}", cluster(i)).as_bytes());
+            peak = peak.max(g.arena.len());
+        }
+        assert!(peak <= 2 * ARENA_COMPACT_MIN, "arena peaked at {peak} entries");
+        assert_eq!(g.line_text(-1).unwrap(), "o\u{308}", "scrollback cluster survived");
+        assert_eq!(g.line_text(2).unwrap(), cluster(39_999));
+    }
+
+    #[test]
+    fn a_long_title_is_clamped_on_a_char_boundary() {
+        let mut g = grid(10, 2);
+        let long = "\u{e9}".repeat(3_000);
+        g.feed(format!("\x1b]0;{long}\x07").as_bytes());
+        assert!(g.title().len() <= MAX_TITLE_BYTES);
+        assert!(g.title().len() > MAX_TITLE_BYTES - 4);
+        assert!(g.title().chars().all(|c| c == '\u{e9}'));
+    }
+
+    /// An OSC past `MAX_OSC_BYTES` is aborted: it is not acted on, its tail is
+    /// not printed as text, and the parser is usable afterwards. Fed in pieces,
+    /// as a PTY would deliver it.
+    #[test]
+    fn an_overlong_osc_is_aborted_and_its_tail_skipped() {
+        use crate::perform::MAX_OSC_BYTES;
+        for terminator in [&b"\x07"[..], b"\x1b\\"] {
+            let mut g = grid(20, 2);
+            g.feed(b"\x1b]0;");
+            let chunk = vec![b'a'; 4096];
+            for _ in 0..(4 * MAX_OSC_BYTES / chunk.len()) {
+                g.feed(&chunk);
+            }
+            assert!(matches!(g.osc_guard, OscGuard::Skipping));
+            g.feed(terminator);
+            g.feed(b"ok");
+            assert_eq!(g.title(), "", "a truncated title must not be applied");
+            assert_eq!(g.line_text(0).unwrap(), "ok", "the OSC's tail leaked as text");
+            g.feed(b"\x1b]2;short\x07");
+            assert_eq!(g.title(), "short", "OSC parsing works afterwards");
+        }
+    }
+
+    #[test]
+    fn an_osc_at_the_cap_is_still_honoured() {
+        use crate::perform::MAX_OSC_BYTES;
+        let mut g = grid(20, 2);
+        let title = "t".repeat(MAX_OSC_BYTES - 2);
+        g.feed(format!("\x1b]0;{title}\x07").as_bytes());
+        assert_eq!(g.title().len(), MAX_TITLE_BYTES, "dispatched, then clamped");
+    }
+
+    #[test]
+    fn a_tab_on_the_widest_grid_does_not_overflow() {
+        let mut g = grid(u16::MAX, 1);
+        g.feed(b"\x1b[65535G\t");
+        assert_eq!(g.cursor().pos.col, u16::MAX - 1);
+        g.feed(b"\x1b[65530G\t");
+        assert_eq!(g.cursor().pos.col, u16::MAX - 1);
+    }
+
+    #[test]
+    fn resize_resets_both_edges_of_the_scroll_region() {
+        let mut g = grid(10, 10);
+        g.feed(b"\x1b[3;8r");
+        assert_eq!(g.scroll_region(), (2, 8));
+        g.resize(Size::new(10, 5), Reflow::Truncate).unwrap();
+        assert_eq!(g.scroll_region(), (0, 5));
+        g.resize(Size::new(10, 12), Reflow::Truncate).unwrap();
+        assert_eq!(g.scroll_region(), (0, 12));
     }
 }

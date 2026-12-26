@@ -238,7 +238,7 @@ fn deliver(token: &str, socket: &Path, timeout: Duration, report: &AgentReport) 
             &artm_proto::handshake::hello(Codec::Postcard, features(), VERSION),
         )?;
         let reply: DaemonMsg = recv(&mut sock, &codec)?;
-        let negotiated = artm_proto::handshake::finish(&reply, Codec::Postcard)?;
+        let negotiated = artm_proto::handshake::finish(&reply, Codec::Postcard, features())?;
         if !negotiated.features.contains(Features::AGENT_STATE) {
             return Err(Error::Unsupported(
                 "this daemon does not understand agent state reports, so it cannot be told what \

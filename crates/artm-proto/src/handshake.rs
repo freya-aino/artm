@@ -183,11 +183,19 @@ pub fn hello_ok(n: &Negotiated, version: &str, client_id: ClientId) -> DaemonMsg
 }
 
 /// Read the daemon's reply, turning a refusal into an error.
-pub fn finish(reply: &DaemonMsg, codec: Codec) -> Result<Negotiated> {
+///
+/// `offered` is what this client put in its `Hello`. The agreed features are
+/// the daemon's answer *intersected with* that offer, and the minor is capped
+/// at this build's: a daemon that claims a capability the client never
+/// advertised — a bug, or a peer that is not the daemon it says it is — must
+/// not switch on a code path the client did not ask for.
+pub fn finish(reply: &DaemonMsg, codec: Codec, offered: Features) -> Result<Negotiated> {
     match reply {
-        DaemonMsg::HelloOk { proto_minor, features, .. } => {
-            Ok(Negotiated { features: *features, codec, proto_minor: *proto_minor })
-        }
+        DaemonMsg::HelloOk { proto_minor, features, .. } => Ok(Negotiated {
+            features: *features & offered,
+            codec,
+            proto_minor: (*proto_minor).min(PROTO_MINOR),
+        }),
         DaemonMsg::HelloErr { reason } => Err(artm_core::Error::protocol(match reason {
             HelloError::BadMagic => {
                 "the daemon did not recognise this as an artm client".to_owned()
@@ -380,7 +388,7 @@ mod tests {
     fn finish_turns_a_refusal_into_an_actionable_message() {
         let reply =
             DaemonMsg::HelloErr { reason: HelloError::MajorMismatch { daemon: 1, client: 0 } };
-        let err = finish(&reply, Codec::Postcard).unwrap_err();
+        let err = finish(&reply, Codec::Postcard, Features::all()).unwrap_err();
         let text = err.to_string();
         assert!(text.contains("protocol mismatch"), "{text}");
         assert!(text.contains("kill-server"), "the error should say what to do: {text}");
@@ -394,6 +402,22 @@ mod tests {
             proto_minor: PROTO_MINOR,
         };
         let ok = hello_ok(&n, "0.0.1", ClientId::from_parts(0, 1));
-        assert_eq!(finish(&ok, Codec::Postcard).unwrap(), n);
+        assert_eq!(finish(&ok, Codec::Postcard, Features::EVENTS).unwrap(), n);
+    }
+
+    /// A daemon that agrees to more than was offered is clamped to the offer,
+    /// and a minor newer than this build is clamped to this build's.
+    #[test]
+    fn finish_keeps_only_the_features_the_client_offered() {
+        let n = Negotiated {
+            features: Features::EVENTS | Features::PASSTHROUGH,
+            codec: Codec::Postcard,
+            proto_minor: PROTO_MINOR + 1,
+        };
+        let ok = hello_ok(&n, "0.0.1", ClientId::from_parts(0, 1));
+        let got = finish(&ok, Codec::Postcard, Features::EVENTS).unwrap();
+        assert_eq!(got.features, Features::EVENTS);
+        assert!(!got.allows(Features::PASSTHROUGH));
+        assert_eq!(got.proto_minor, PROTO_MINOR);
     }
 }

@@ -50,7 +50,8 @@
 #    deliberately does not trigger workflows for events raised by
 #    `GITHUB_TOKEN`, so `ci.yml` does not run on a pull request opened here.
 #    Every commit in it already passed `ci.yml` on its way into `main`, and
-#    `release.yml` builds the tree again before it publishes anything.
+#    `release.yml` runs `scripts/check.sh` and `scripts/test.sh` on the merge
+#    commit before it publishes anything.
 
 name: Release PR
 
@@ -72,7 +73,7 @@ jobs:
     name: Open or confirm the release PR
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           # The whole history: this needs `release/next`, and the tags that say
           # where the last release stopped.
@@ -123,7 +124,7 @@ jobs:
 
           - Everything that merges into \`main\` from now on joins this pull request automatically. There is nothing to re-run.
           - The tag name comes from \`workspace.package.version\` in \`Cargo.toml\`, which \`release.yml\` bumps on \`main\` after each release -- a patch unless a commit in the release carries a \`Release-bump: minor\` or \`Release-bump: major\` trailer, or a \`BREAKING CHANGE:\` footer. Edit it by hand to override that. The release job refuses rather than moving a tag that already exists.
-          - This pull request shows no checks on purpose: GitHub does not run workflows for events raised by \`GITHUB_TOKEN\`. Every commit in it passed \`ci.yml\` on its way into \`main\`, and the release job builds the tree again before publishing.
+          - This pull request shows no checks on purpose: GitHub does not run workflows for events raised by \`GITHUB_TOKEN\`. Every commit in it passed \`ci.yml\` on its way into \`main\`, and the release job runs \`scripts/check.sh\` and \`scripts/test.sh\` on the merge commit before publishing.
           EOF
           )
 

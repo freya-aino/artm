@@ -48,27 +48,70 @@ on:
     branches: [release/next]
   workflow_dispatch:
 
-permissions:
-  contents: write   # to create the tag and the release, and to prime `main`
-  actions: write    # to start `release-pr.yml` after priming (see below)
+# Nothing by default; each job asks for exactly what it uses. The verify job
+# runs the tree's own code (build scripts, tests) and so must not hold a token
+# that can write to the repository.
+permissions: {}
 
 concurrency:
   group: release
 
 env:
   TARGET: x86_64-unknown-linux-musl
+  CARGO_TERM_COLOR: never
 
 jobs:
+  # The same gates `ci.yml` runs, on the exact commit about to be tagged.
+  #
+  # Every commit in the release passed CI on its way into `main`, but the
+  # merge commit on `release/next` is a tree CI never saw, and the release PR
+  # shows no checks (see release-pr.yml). So nothing is published until the
+  # pre-commit bar and the full capped test suite pass here.
+  verify:
+    name: Gates and tests on the release commit
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch, 2026-12-26
+        with:
+          toolchain: stable
+          components: clippy, rustfmt
+
+      - name: scripts/check.sh
+        run: ./scripts/check.sh
+
+      - name: scripts/test.sh
+        env:
+          LOG_DIR: ${{ runner.temp }}/artm-test-logs
+          TIMEOUT: 600
+        run: ./scripts/test.sh
+
+      - name: Upload per-crate test logs
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-test-logs
+          path: ${{ runner.temp }}/artm-test-logs
+          if-no-files-found: warn
+
   publish:
     name: Tag and publish
+    needs: verify
     runs-on: ubuntu-latest
+    permissions:
+      contents: write   # to create the tag and the release, and to prime `main`
+      actions: write    # to start `release-pr.yml` and `ci.yml` after priming
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch, 2026-12-26
         with:
+          toolchain: stable
           targets: x86_64-unknown-linux-musl
 
       - name: Install the musl C toolchain
@@ -252,3 +295,7 @@ jobs:
           # is the documented exception to that rule, so ask for it by name.
           gh workflow run release-pr.yml --ref main \
             || echo "::warning::could not start release-pr.yml; it will run on the next push to main"
+          # Same reason, same exception: without this the bot's own commit on
+          # `main` is the one commit there that CI never checks.
+          gh workflow run ci.yml --ref main \
+            || echo "::warning::could not start ci.yml for the priming commit"

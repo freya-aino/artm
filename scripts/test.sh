@@ -187,17 +187,29 @@ run_capped() {
         return 1
     fi
 
+    # Every test executable of the package: the lib's unit tests AND each
+    # tests/*.rs integration binary. This used to match `target.name == crate`,
+    # which is only the lib target, so artm-term's tests/safety.rs -- the source
+    # scans that guard the terminal -- was built and never run, while the run
+    # reported a pass. `profile.test` is what marks a test harness build, and
+    # the package id (either cargo spelling) pins it to this crate.
     local bins=()
     mapfile -t bins < <(python3 -c '
 import json, sys
+crate = sys.argv[2]
+def ours(pkg):
+    # New form: "path+file:///.../crates/<crate>#<ver>" or "...#<crate>@<ver>".
+    # Old form: "<crate> <ver> (path+file:///...)".
+    return (pkg.startswith(crate + " ") or ("/" + crate + "#") in pkg
+            or ("#" + crate + "@") in pkg)
 for line in open(sys.argv[1], encoding="utf-8"):
     try:
         m = json.loads(line)
     except ValueError:
         continue
     if m.get("reason") == "compiler-artifact" and m.get("executable") \
-            and m.get("target", {}).get("name", "").replace("-", "_") \
-                == sys.argv[2].replace("-", "_"):
+            and m.get("profile", {}).get("test") \
+            and ours(m.get("package_id", "")):
         print(m["executable"])
 ' "$build_json" "$crate")
 

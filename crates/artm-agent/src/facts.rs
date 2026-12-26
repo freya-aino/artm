@@ -142,6 +142,25 @@ impl Facts {
         self.chosen.vendor && self.chosen.model && self.credential.is_ready()
     }
 
+    /// What is missing before a turn can be taken, in three words, or `None`
+    /// when nothing is.
+    ///
+    /// The note this agent hands the multiplexer while it waits on setup, and
+    /// the tail of its own header: short because both are one row, and in the
+    /// same order as [`Self::why_no_turn`].
+    #[must_use]
+    pub const fn missing(&self) -> Option<&'static str> {
+        if !self.chosen.vendor {
+            Some("needs a vendor")
+        } else if !self.chosen.model {
+            Some("needs a model")
+        } else if !self.credential.is_ready() {
+            Some("needs a key")
+        } else {
+            None
+        }
+    }
+
     /// Why no turn can be taken, as one sentence that says what to type, or
     /// `None` when one can.
     ///
@@ -208,6 +227,21 @@ mod tests {
         f.chosen.model = true;
         assert!(f.can_take_a_turn());
         assert_eq!(f.why_no_turn(), None);
+    }
+
+    /// The short form names the first thing missing, in the order a person
+    /// has to fix them, and nothing once a turn can be taken.
+    #[test]
+    fn what_is_missing_is_named_in_the_order_it_is_fixed() {
+        let mut f = Facts { chosen: Chosen::NEITHER, ..Facts::default() };
+        assert_eq!(f.missing(), Some("needs a vendor"));
+        f.chosen.vendor = true;
+        assert_eq!(f.missing(), Some("needs a model"));
+        f.chosen.model = true;
+        assert_eq!(f.missing(), Some("needs a key"));
+        f.credential = Credential::Ready { source: "x".to_owned() };
+        assert_eq!(f.missing(), None);
+        assert_eq!(f.missing().is_none(), f.can_take_a_turn());
     }
 
     #[test]

@@ -1761,7 +1761,26 @@ async fn chat<B: artm_term::RenderBackend>(
 
     let mut buf = [0u8; 4096];
     let mut ticker = tokio::time::interval(TICK);
+    // What setup was last reported as waiting on. Until a run exists nothing
+    // else tells the multiplexer about this agent, and an agent waiting on a
+    // vendor is not starting: it is waiting on the person, and artm's
+    // sidebar, `n` and waiting count should say so. Once a run has started,
+    // the driver reports, on the same reporter and so after this.
+    let mut told_setup: Option<&'static str> = None;
     loop {
+        if !ever_started {
+            let now = ui.waiting_on_setup();
+            if let Some(report) = artm_agent::report::setup(told_setup, now) {
+                told_setup = now;
+                // Said in the transcript, as the driver says a failed report.
+                let asides = asides.clone();
+                reporter.report_later(report, move |e| {
+                    let _ = asides.send(Update::Entry(Entry::Note {
+                        text: format!("could not tell artm what this agent is doing: {e}"),
+                    }));
+                });
+            }
+        }
         if ui.needs_draw() {
             ui.draw(backend)?;
         }

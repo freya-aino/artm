@@ -656,6 +656,22 @@ impl Ui {
         self.setup
     }
 
+    /// What this agent is waiting on the person to set up before it can do
+    /// anything, or `None` when it is not.
+    ///
+    /// `Some` only before any run has started (the state is still
+    /// `Starting`) and while a turn could not be taken: then the agent is not
+    /// starting at all, it is waiting on a choice. The header says so, and the
+    /// binary reports `AwaitingInput` with this as its note, so the
+    /// multiplexer's sidebar, `n` and waiting count agree with this screen
+    /// rather than counting the pane as busy. Not tied to the vendor list
+    /// being drawn: a task typed over the list puts the list away, and the
+    /// agent is still waiting on the same choice.
+    #[must_use]
+    pub const fn waiting_on_setup(&self) -> Option<&'static str> {
+        if matches!(self.state, TaskState::Starting) { self.facts.missing() } else { None }
+    }
+
     /// Whether a credential is being typed, and the composer is masked.
     #[must_use]
     pub const fn in_secret(&self) -> bool {
@@ -2871,13 +2887,19 @@ impl Ui {
     /// loses nothing but the animation.
     fn state_text(&self) -> StyledLine {
         let mut line = StyledLine::default();
-        // Nothing is starting while the setup page waits for a choice: the
-        // agent is waiting on the person, and says so rather than spinning.
-        if self.setup && self.state == TaskState::Starting {
-            let glyph = if self.glyphs.unicode() { "\u{25cb}" } else { "o" };
-            let colour = self.palette.attention;
+        // Nothing is starting while setup waits for a choice: the agent is
+        // waiting on the person, and says so in the words artm's sidebar uses
+        // for the same pane -- which is told the same thing, see
+        // `Self::waiting_on_setup`.
+        if let Some(need) = self.waiting_on_setup() {
+            let waiting = TaskState::AwaitingInput;
+            let glyph = if self.glyphs.unicode() { waiting.glyph() } else { waiting.ascii_glyph() };
+            let colour = self.palette.state_colour(waiting);
             line.push(Span::colour(format!("{glyph} "), colour).with(Attrs::BOLD));
-            line.push(Span::colour("needs setup", colour));
+            line.push(Span::colour(
+                format!("{}{}{need}", waiting.phrase(), self.glyphs.separator()),
+                colour,
+            ));
             return line;
         }
         let colour = self.palette.state_colour(self.state);
@@ -4982,16 +5004,42 @@ mod tests {
         assert_eq!(key_vendor("sk-proj-abc"), None, "sk- alone names nobody");
     }
 
-    /// The header says the agent is waiting on a choice, not spinning, and
-    /// the empty side pane gives its columns to the list.
+    /// The header says the agent is waiting on a choice, in the sidebar's
+    /// word for it, not spinning, and the empty side pane gives its columns
+    /// to the list.
     #[test]
-    fn the_setup_page_says_needs_setup_and_has_no_side_pane() {
+    fn the_setup_page_says_waiting_on_a_vendor_and_has_no_side_pane() {
         let mut ui = fresh();
         ui.resize(Size { cols: 140, rows: 40 });
         let rows = texts(&ui);
-        assert!(rows[0].contains("needs setup"), "{:?}", rows[0]);
+        assert!(rows[0].contains("\u{25d0} waiting \u{b7} needs a vendor"), "{:?}", rows[0]);
         assert!(!rows[0].contains("starting"), "{:?}", rows[0]);
         assert!(!rows.join("\n").contains("nothing has run yet"), "{rows:?}");
+        assert_eq!(ui.waiting_on_setup(), Some("needs a vendor"));
+    }
+
+    /// What the multiplexer is told follows the facts, not whether the list is
+    /// drawn: a task typed over the list puts it away and the agent is still
+    /// waiting on the same choice. Once a turn could be taken, or a run has
+    /// said where it is, it is waiting on nothing.
+    #[test]
+    fn waiting_on_setup_lasts_until_a_turn_could_be_taken() {
+        let mut ui = fresh();
+        typed(&mut ui, "fix the build");
+        let _ = ui.key(Key::plain(KeyCode::Enter));
+        assert!(!ui.in_setup());
+        assert_eq!(ui.waiting_on_setup(), Some("needs a vendor"));
+        assert!(texts(&ui)[0].contains("needs a vendor"), "{:?}", texts(&ui)[0]);
+
+        ui.facts.chosen = crate::facts::Chosen::BOTH;
+        assert_eq!(ui.waiting_on_setup(), Some("needs a key"));
+        ui.facts.credential = crate::facts::Credential::Ready { source: "test".to_owned() };
+        assert_eq!(ui.waiting_on_setup(), None);
+        assert!(texts(&ui)[0].contains("starting"), "{:?}", texts(&ui)[0]);
+
+        let mut ui = fresh();
+        ui.apply(Update::State(TaskState::Failed));
+        assert_eq!(ui.waiting_on_setup(), None, "a run that has said its state owns the header");
     }
 
     /// And the composer still works, which is what makes it a page rather than

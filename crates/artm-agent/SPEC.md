@@ -601,8 +601,14 @@ vendor list. It is chosen from like any other list:
   unless it is ready`, where there were five sentences. Inline code is drawn in
   the accent colour without its backticks, which were markdown shown to
   somebody not reading markdown.
-- **The header says `○ needs setup`**, in the attention colour, rather than a
-  spinner and `starting`: the agent is waiting on the person, not working.
+- **The header says `◐ waiting · needs a vendor`**, in the attention colour,
+  rather than a spinner and `starting`: the agent is waiting on the person, not
+  working, and `waiting` is the word artm's sidebar uses for it
+  (`TaskState::phrase`) -- the sidebar is told the same thing, see
+  [Reporting](#reporting). The tail names the first thing missing, `needs a
+  model` or `needs a key` once there is a vendor, and it lasts until a turn
+  could be taken, not only while the list is drawn: a task typed over the list
+  puts the list away and leaves the agent waiting on the same choice.
 - **The side pane stays away.** What an agent touched and is running mean
   nothing before there is an agent, and its columns were the list's.
 - **A key pasted into the composer is treated as a key.** A line of 20 or more
@@ -947,6 +953,15 @@ made the worktree. The rules, in the order they matter:
   the daemon refuses -- the first report from a pane, before its run exists --
   does not stop the state behind it. Tokens and never money: a price is a
   per-model table that changes, and nothing downstream should have to keep it.
+- **Waiting on setup is waiting.** Before any run has started, while a vendor,
+  model or key is missing, it reports `AwaitingInput` with the note `needs a
+  vendor` (or `needs a model`, `needs a key`), and `Starting` again once nothing
+  is. Without it the daemon went on counting a pane showing the vendor list as
+  `starting` -- busy, in the sidebar, the dashboard and the `◐ N waiting` chip --
+  so someone running six agents would not notice it until they looked. It
+  follows the facts rather than whether the list is drawn, which is the same
+  test the header uses, so the two cannot disagree. Once a run starts the
+  driver reports, on the same reporter and so in order after it.
 - It always reports `Confidence::Certain`, which is the whole difference between
   this harness and a shim: this one is *told* what it is doing by the model it
   drives.

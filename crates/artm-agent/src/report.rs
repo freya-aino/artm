@@ -329,6 +329,26 @@ pub fn state(state: TaskState, note: Option<String>) -> AgentReport {
     AgentReport { state, confidence: artm_core::Confidence::Certain, note, label: None }
 }
 
+/// What to tell the multiplexer when what setup is waiting on changes from
+/// `was` to `now`, or `None` when it has not changed.
+///
+/// Before a run exists nothing else reports for this agent, so the daemon
+/// would go on counting a pane that is waiting on a vendor as `starting` --
+/// busy, in the sidebar, the dashboard and the waiting count alike. So while
+/// something is missing this is `AwaitingInput`, with what is missing as the
+/// note the sidebar shows; and once nothing is, it is `Starting` again, the
+/// state an agent with no objective yet is in, until the run reports its own.
+#[must_use]
+pub fn setup(was: Option<&str>, now: Option<&str>) -> Option<AgentReport> {
+    if was == now {
+        return None;
+    }
+    Some(match now {
+        Some(need) => state(TaskState::AwaitingInput, Some(need.to_owned())),
+        None => state(TaskState::Starting, None),
+    })
+}
+
 fn send<M: serde::Serialize>(sock: &mut UnixStream, codec: &PostcardCodec, msg: &M) -> Result<()> {
     let mut payload = Vec::new();
     codec.encode(msg, &mut payload)?;
@@ -413,6 +433,22 @@ mod tests {
             assert_eq!(r.confidence, artm_core::Confidence::Certain);
             assert_eq!(r.note.as_deref(), Some("why"));
         }
+    }
+
+    /// An agent waiting on a vendor is waiting, said once, with what it is
+    /// waiting on; when the choice is made it is starting again; and nothing
+    /// is sent for a frame that changed nothing.
+    #[test]
+    fn setup_is_reported_as_waiting_with_what_is_missing() {
+        assert_eq!(setup(None, None), None, "nothing missing and nothing said");
+        let r = setup(None, Some("needs a vendor")).expect("a change");
+        assert_eq!(r.state, TaskState::AwaitingInput);
+        assert_eq!(r.note.as_deref(), Some("needs a vendor"));
+        assert_eq!(setup(Some("needs a vendor"), Some("needs a vendor")), None);
+        let r = setup(Some("needs a vendor"), Some("needs a key")).expect("a new need");
+        assert_eq!((r.state, r.note.as_deref()), (TaskState::AwaitingInput, Some("needs a key")));
+        let r = setup(Some("needs a key"), None).expect("the choice was made");
+        assert_eq!((r.state, r.note), (TaskState::Starting, None));
     }
 
     /// A reporter asks for the one feature it needs, so a reader of the

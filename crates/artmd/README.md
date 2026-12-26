@@ -136,7 +136,8 @@ argument, and what it costs, are in
 | `changes` | The `Sampler` seam: whether a worktree has anything in it, polled and bounded | Complete |
 | `remove` | The `Remover` seam: sample, rails, `pre_remove` hook, `git worktree remove` | Complete; never run against a real repository |
 | `lock` | Single-instance `flock`, stale-socket cleanup | Complete |
-| `persist` | `state.json`, written atomically | Complete |
+| `persist` | `state-<session>.json`, written atomically and durably, off the loop, only when changed | Complete |
+| `addwt` | The `Adder` seam: `git worktree add` on a blocking thread | Complete; never run against a real repository |
 | `cgroup` | One cgroup v2 leaf per run, inside one directory artm owns: the bounds, the peaks, `cgroup.kill`, the sweep | Complete for the leaf; the host probe is not published |
 
 ## The split everything here is built around
@@ -234,7 +235,10 @@ mutable state and there is no locking anywhere in this crate.
 output cannot reach a client faster than the tick in any case, so registering
 each master fd buys latency no client can observe, at the cost of the
 fd-registration dance on every pane create and close. What it costs instead is
-one `read` per live pane per tick that usually returns `EAGAIN`. The mitigation
+one `read` per live pane per tick that usually returns `EAGAIN` — and, for a
+pane with output waiting, reads until `EAGAIN` within a 1 MiB per-tick budget,
+then drains a reaped child to EOF before closing its pty (SPEC.md, the event
+loop). The mitigation
 is that the tick rate is *adaptive*: with no live pane and no attached client
 the loop sleeps 250 ms instead of 16 ms, so an idle daemon is not woken sixty
 times a second to discover there is nothing to do. What would change the answer
@@ -407,7 +411,7 @@ bug to be fixed in passing; both are decisions somebody has to take.
 
 **It exists.** `tokio::signal::unix::signal(SignalKind::hangup())` is called
 inside `serve`, and everything `main` does before it — loading configuration,
-taking the single-instance lock, reading `state.json`, restoring, sweeping stale
+taking the single-instance lock, reading the state file, restoring, sweeping stale
 run cgroups — runs with `SIGHUP` at its **default disposition, which is
 terminate**. A hangup in that window does not reload anything; it kills the
 daemon. The window is short but it is not empty: it contains a lock acquisition,
@@ -456,8 +460,9 @@ goes through `Daemon::pane_of`, which resolves through the session the client is
 attached to, because that is the **access check** as well as the lookup — a
 client holding a real id for a session it is not attached to gets `NotFound`,
 which `a_pane_id_is_unique_across_sessions_and_still_needs_the_attachment`
-pins. The daemon also persists the pane counter in `state.json`, so a restarted
-daemon cannot mint a `PaneId` that a restored run record already names.
+pins. The daemon also persists the pane and session counters in its state file, so a
+restarted daemon cannot mint a `PaneId` or `SessionId` that a restored run
+record already names.
 
 **`artm --session` does double duty.** It names the socket *and* the session to
 act on, because the original design was one daemon per session. One daemon now

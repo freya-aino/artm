@@ -4600,7 +4600,7 @@ impl Daemon {
     /// be carried on with `R` from the roster, because that resolves the
     /// directory through the record, but its transcript is still listed by
     /// `artm-agent --list-resumable` — which is what the refusal for a run with
-    /// no record already points at. And because [`Self::mint_run`] skips any id
+    /// no record already points at. And because `mint_run` skips any id
     /// whose directory exists, forgetting a record can never let its id, or its
     /// directory, be handed to a new run.
     ///
@@ -7198,10 +7198,12 @@ pub(crate) mod tests {
     /// adopted — adopting it used to make the next split panic.
     #[test]
     fn a_state_file_with_an_unpackable_counter_warns_and_the_daemon_still_works() {
-        let mut state = crate::persist::State::default();
-        state.next_pane_slot = u32::MAX;
-        state.next_session_slot = u32::MAX;
-        state.next_run_slot = u32::MAX;
+        let state = crate::persist::State {
+            next_pane_slot: u32::MAX,
+            next_session_slot: u32::MAX,
+            next_run_slot: u32::MAX,
+            ..crate::persist::State::default()
+        };
         let mut d = daemon();
         let (_, warnings) = d.restore(&state, 0);
         assert_eq!(

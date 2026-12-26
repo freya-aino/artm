@@ -181,6 +181,14 @@ implementation detail:
 - `restore_pane_slot` resumes numbering where a previous process left off and
   **never moves backwards**, for the same reason `artmd`'s run counter does: a
   state file claiming less than has already been handed out is a stale write.
+  A slot no id can be packed from (`u32::MAX`) is **refused**, and minting is
+  fallible — `new_pane_id` returns `Error::Capacity` once the space is spent —
+  rather than a panic on the next split that takes every session down with it.
+- **Session ids follow the same rule.** They used to come from a slot map,
+  which hands a freed slot back and started at `sess:0` on every daemon start,
+  so a persisted run record's session id came to denote the first session the
+  next daemon made. They now come from a never-reused counter that `artmd`
+  persists and restores through `next_session_slot` / `restore_session_slot`.
 - **Nothing on the wire changed.** A `PaneId` is the same packed `u64`
   ([artm-core](../artm-core/SPEC.md#typed-ids)) it always was, with generation 1
   and an ever-climbing slot, so `Display` is still `pane:7` and no golden byte

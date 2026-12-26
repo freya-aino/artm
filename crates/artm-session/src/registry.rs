@@ -43,7 +43,7 @@ pub const SLOT_LIMIT: u32 = u32::MAX;
 /// exist to prevent.
 fn mint_slot(next: &mut u32, what: &str) -> Result<u32> {
     let slot = *next;
-    if slot >= SLOT_LIMIT {
+    if slot == SLOT_LIMIT {
         return Err(Error::Capacity(format!("the {what} id space is exhausted")));
     }
     *next = slot + 1;
@@ -52,7 +52,7 @@ fn mint_slot(next: &mut u32, what: &str) -> Result<u32> {
 
 /// Adopt a persisted counter: never backwards, and never at [`SLOT_LIMIT`].
 fn restore_slot(next: &mut u32, slot: u32, what: &str) -> Result<()> {
-    if slot >= SLOT_LIMIT {
+    if slot == SLOT_LIMIT {
         return Err(Error::Config(format!(
             "a persisted next {what} slot of {slot} cannot be honoured: no id can be packed from it"
         )));

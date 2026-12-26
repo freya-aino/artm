@@ -317,7 +317,7 @@ pub struct Loaded {
 /// A missing file is not a warning — a first start is the normal case — but a
 /// corrupt or future-versioned one is, because silently forgetting a user's
 /// sessions is the kind of thing they should be told about. Such a file is
-/// moved aside (see [`set_aside`]) rather than left for the next save to
+/// moved aside (to `state-<session>.json.corrupt-<ms>`) rather than left for the next save to
 /// overwrite.
 ///
 /// The default session adopts the pre-session-name `state.json` when its own

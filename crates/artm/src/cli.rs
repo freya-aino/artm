@@ -678,6 +678,26 @@ pub const fn needs_tty(verb: &Verb) -> bool {
 /// is what lets every verb's wire shape be asserted in a unit test, and what
 /// will let a daemon-side test assert the same thing from the other end.
 ///
+/// Where a new session's panes start, as a folder the daemon can use as given.
+///
+/// The daemon is a different process with its own working directory, so a
+/// folder it has to resolve is resolved in the wrong place. A missing `--cwd`
+/// is the folder the client is in, which is what bare `artm` already sends;
+/// a relative one is joined to it. Only a client that cannot read its own
+/// folder (`here` is `None`) leaves the choice to the daemon.
+#[must_use]
+pub fn session_folder(
+    given: Option<&std::path::Path>,
+    here: Option<&std::path::Path>,
+) -> Option<String> {
+    let folder = match (given, here) {
+        (Some(p), Some(h)) if p.is_relative() => h.join(p),
+        (Some(p), _) => p.to_path_buf(),
+        (None, h) => h?.to_path_buf(),
+    };
+    Some(folder.display().to_string())
+}
+
 /// `None` for a local verb, and for `attach`, whose request depends on the
 /// terminal's measured capabilities rather than on arguments.
 #[must_use]
@@ -686,7 +706,7 @@ pub fn request(verb: &Verb, session: Option<artm_core::SessionId>) -> Option<Cli
         Verb::Ls(_) => Some(ClientMsg::ListSessions),
         Verb::New(a) => Some(ClientMsg::CreateSession {
             name: a.name.clone(),
-            cwd: a.cwd.as_ref().map(|p| p.display().to_string()),
+            cwd: session_folder(a.cwd.as_deref(), std::env::current_dir().ok().as_deref()),
             size: a.size,
             branch: a.branch.clone(),
             from_ref: a.from_ref.clone(),
@@ -2517,6 +2537,46 @@ mod tests {
         assert_eq!(size, Size::new(100, 30));
         assert_eq!(branch.as_deref(), Some("topic"));
         assert_eq!(from_ref.as_deref(), Some("main"));
+    }
+
+    /// `artm new` with no `--cwd` starts where you typed it. It used to send
+    /// no folder at all, and the daemon used its own: the folder it was
+    /// started from, which put every agent's worktree in that repository.
+    #[test]
+    fn new_without_cwd_starts_in_the_folder_you_typed_it_in() {
+        let cli = parse(&["new", "work"]);
+        let ClientMsg::CreateSession { cwd, .. } = request(cli.verb(), None).unwrap() else {
+            panic!("new must create a session");
+        };
+        let here = std::env::current_dir().expect("a test has a working directory");
+        assert_eq!(cwd.as_deref(), Some(here.display().to_string().as_str()));
+    }
+
+    #[test]
+    fn a_session_folder_is_resolved_against_the_client_not_the_daemon() {
+        use std::path::Path;
+        let here = Some(Path::new("/home/u/src/webshop"));
+        assert_eq!(
+            session_folder(None, here).as_deref(),
+            Some("/home/u/src/webshop"),
+            "no --cwd: the folder the client is in"
+        );
+        assert_eq!(
+            session_folder(Some(Path::new("/srv/api")), here).as_deref(),
+            Some("/srv/api"),
+            "an absolute --cwd is sent as given"
+        );
+        assert_eq!(
+            session_folder(Some(Path::new("../api")), here).as_deref(),
+            Some("/home/u/src/webshop/../api"),
+            "a relative --cwd is relative to the client: sent bare, the daemon \
+             would resolve it against its own folder"
+        );
+        assert_eq!(
+            session_folder(None, None),
+            None,
+            "a client that cannot read its own folder leaves the choice to the daemon"
+        );
     }
 
     #[test]

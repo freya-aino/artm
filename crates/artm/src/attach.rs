@@ -5333,6 +5333,38 @@ impl<D: Duplex> Attachment<D> {
     /// that would resolve are looked up the same way.
     fn panel(&self) -> Option<crate::help::Panel> {
         let (area, _) = Workbench::split_status(self.screen).ok()?;
+        let panel = self.laid_out_panel(area)?;
+        Some(self.place_against_the_view(panel, area))
+    }
+
+    /// Move a panel so its edges line up with something on the screen.
+    ///
+    /// Each panel centres itself in the area below the status row, sidebar
+    /// included, so a wide one — the key menu — began a few columns into the
+    /// sidebar and left a sliver of it showing, cut mid-word. A panel narrow
+    /// enough for the view is centred in the view, which is what it is about;
+    /// a wider one starts at the screen's left edge and covers the sidebar
+    /// whole. Only the box moves: the cursor, highlight and accents are in the
+    /// panel's own coordinates and go with it.
+    fn place_against_the_view(
+        &self,
+        mut panel: crate::help::Panel,
+        area: artm_core::Rect,
+    ) -> crate::help::Panel {
+        let view = self
+            .bench
+            .rects(self.screen)
+            .ok()
+            .and_then(|rs| rs.into_iter().find(|(r, _)| *r == PaneRole::View).map(|(_, r)| r));
+        let Some(view) = view else { return panel };
+        let w = panel.rect.w;
+        panel.rect.x = if w <= view.w { view.x + (view.w - w) / 2 } else { area.x };
+        panel
+    }
+
+    /// The open overlay's panel, centred in `area` as each one lays itself
+    /// out; [`Self::panel`] then lines it up with the view.
+    fn laid_out_panel(&self, area: artm_core::Rect) -> Option<crate::help::Panel> {
         match self.overlay.as_ref()? {
             Overlay::WhichKey => {
                 let keys = self.router.pending_keys();
@@ -9686,6 +9718,45 @@ mod tests {
                 .any(|m| matches!(m, ClientMsg::Input { .. })),
             "the keystroke that closed it still reached the pane"
         );
+    }
+
+    /// No panel leaves a sliver of the sidebar showing: each one either sits
+    /// inside the view or starts at the screen's left edge.
+    ///
+    /// The key menu, centred across sidebar and view together, began eight
+    /// columns into the sidebar and cut its rows mid-word.
+    #[test]
+    fn a_panel_covers_the_sidebar_whole_or_not_at_all() {
+        let (mut a, _p, _g) = plain_shell();
+        let (area, _) = Workbench::split_status(a.screen).expect("a screen");
+        let view = a
+            .bench
+            .rects(a.screen)
+            .expect("a layout")
+            .into_iter()
+            .find(|(r, _)| *r == PaneRole::View)
+            .map(|(_, r)| r)
+            .expect("a view");
+        assert!(view.x > area.x, "the sidebar is up, or there is nothing to test");
+        for (keys, what) in
+            [(&b"\x00?"[..], "keys"), (&b"\x00e"[..], "events"), (&b"\x00:"[..], "command")]
+        {
+            press(&mut a, keys);
+            let panel = a.panel().unwrap_or_else(|| panic!("{what}: a panel"));
+            let x = panel.rect.x;
+            assert!(
+                x == area.x || x >= view.x,
+                "{what}: starts at {x}, sidebar {}..{}",
+                area.x,
+                view.x
+            );
+            if panel.rect.w <= view.w {
+                assert!(x >= view.x, "{what}: narrow enough for the view, so in it");
+            }
+            a.overlay = None;
+            a.router.set_capture(false);
+            a.router.set_mode(Mode::Insert);
+        }
     }
 
     /// `<Esc>` is the one key that closes a view and does nothing else.

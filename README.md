@@ -164,7 +164,9 @@ sidebar's cursor when the sidebar has it — `<CR>` attaches to the project the
 cursor is in, `=` puts the layout back, `<C-d> <C-d>` detaches and `Q` kills the
 session. **`d` closes what the sidebar's cursor is on** — a project, a tab, an
 agent or a shell — and asks first if the thing is still running, naming what
-will go with it; a dead one closes without a question. `d` used to be the
+will go with it; a dead one closes without a question, and an agent that has
+already ended has its pane closed rather than being killed again, so why it
+failed is not overwritten. `d` used to be the
 detach, one keystroke and no confirmation, one letter from the `<C-Space> d`
 that opens the dashboard, which is why it is two keys now and why the letter
 went to the key that needs it. `<C-Space> h` is the same in normal mode as at a

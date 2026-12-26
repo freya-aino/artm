@@ -1062,6 +1062,23 @@ than a count, so the sentence does not claim a number the client cannot have.
 the friction that teaches people to answer yes without reading, and then the one
 that mattered goes through too.
 
+**An ended agent is closed, not killed.** For a run that has finished, failed or
+been killed, `d` closes its **pane** with `LayoutOp::Close` and says what it had
+been (`closed typecheck (it had failed)`); `RunAction::Kill` goes only to a run
+that is alive, and only after the question. Killing an ended run did nothing
+useful and overwrote why it ended: `✗ typecheck` with `exit 2: tsc found 4
+errors` under it became `⊘ typecheck` with no note, and the row stayed, because
+what keeps a row is its pane. The row goes when the snapshot without the pane
+arrives. The daemon keeps the run's record (it is what `R` and `artm agent ls`
+read), so a later `AgentList` still names it; in the attached session an ended
+run whose pane is gone is dropped again rather than drawn as a row that leads
+nowhere. The pane being the session's last escalates to the project's question,
+as a shell's does; a run in a project this client is not attached to gets a
+sentence, because a layout request can only name the attached session's
+windows. The ended run is **not** kept in the dashboard: the dashboard is the
+roster, and a closed row living on there means a roster that holds rows the
+sidebar, the counts and `n` must all skip.
+
 The question is [`Overlay::Confirm`](src/attach.rs), not an `Intent` on the
 prompt, and the argument is on `prompt::Confirm`: a prompt is a line editor with
 a buffer and a readline keymap, so riding a confirmation on it would let a user

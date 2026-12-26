@@ -2020,6 +2020,15 @@ impl<D: Duplex> Attachment<D> {
             DaemonMsg::AgentList(agents) => {
                 self.owed.listing_answered(Listing::Agents);
                 self.roster.adopt_agents(agents);
+                // The daemon keeps an ended run's record after its pane is
+                // closed, so a listing names runs this client already dropped
+                // when the pane went. In the attached session the snapshot
+                // says which panes exist, and an ended run with none is not
+                // brought back as a row that leads nowhere.
+                if let Some(session) = self.session {
+                    let ids: Vec<artm_core::PaneId> = self.panes.iter().map(|p| p.id).collect();
+                    self.roster.forget_ended_gone(session, &ids);
+                }
                 self.follow_selection();
                 self.needs_paint = true;
             }
@@ -4761,7 +4770,9 @@ impl<D: Duplex> Attachment<D> {
     ///   agent and every shell under it;
     /// - a **tab** is a window, and `LayoutOp::CloseWindow` ends it along with
     ///   every pane in it;
-    /// - an **agent** is a run, and `RunAction::Kill` ends it;
+    /// - an **agent** is a run, and `RunAction::Kill` ends it — while it is
+    ///   alive; one that has ended closes its pane instead (see
+    ///   [`Self::close_ended_agent`]);
     /// - a **shell** is a pane, and `LayoutOp::Close` closes it — the pane
     ///   under the *cursor*, which `pane.close` cannot do because that key acts
     ///   on the pane the view is showing and the two come apart the moment the
@@ -4797,6 +4808,11 @@ impl<D: Duplex> Attachment<D> {
                     return Ok(());
                 }
                 (Doom::Tab(window), self.describe_tab(window))
+            }
+            // An agent that has ended has nothing left to kill, so `d` closes
+            // what is left of it instead: its pane, and with that its row.
+            crate::tree::Node::Agent(run) if !self.agent_is_alive(run) => {
+                return self.close_ended_agent(run);
             }
             crate::tree::Node::Agent(run) => (Doom::Agent(run), self.describe_agent(run)),
             crate::tree::Node::Terminal(pane) => {
@@ -4849,6 +4865,75 @@ impl<D: Duplex> Attachment<D> {
             // Dead: close it outright.
             None => self.doom(doom),
         }
+    }
+
+    /// `d` on an agent that has finished, failed or been killed.
+    ///
+    /// **Not a kill.** This used to send `RunAction::Kill` like any other
+    /// agent, which on a run that was already over did nothing useful and one
+    /// thing harmful: the daemon recorded it as killed, so `✗ typecheck` with
+    /// `exit 2: tsc found 4 errors` under it became `⊘ typecheck` with no note,
+    /// and the row stayed. What is left of an ended run is its pane, kept so
+    /// its output can be read, and the row that leads to it — so closing it
+    /// means closing that pane. The daemon keeps the run's record, and the
+    /// roster drops the row when the snapshot without the pane arrives (see
+    /// [`crate::status::Roster::forget_gone`]).
+    ///
+    /// No question, for the reason a dead pane gets none — except where the
+    /// pane is the session's last, which ends the project and asks, exactly
+    /// as `d` on that pane's shell row does.
+    fn close_ended_agent(&mut self, run: RunId) -> Result<()> {
+        let name = self.run_name(run);
+        let entry = self.roster.get(run);
+        let had = match entry.map(|e| e.state) {
+            Some(TaskState::Failed) => "it had failed",
+            Some(TaskState::Killed) => "it had been killed",
+            _ => "it had finished",
+        };
+        let pane = entry.map(|e| e.pane);
+        let session = entry.and_then(|e| e.session);
+        if let Some(p) = pane.and_then(|pane| self.panes.iter().find(|p| p.id == pane)) {
+            let (window, pane) = (p.window, p.id);
+            if self.panes.len() == 1 {
+                let Some(session) = self.session else { return Ok(()) };
+                let project = self.project_name(session);
+                let question = format!(
+                    "{name}'s pane is {project}'s only pane, so closing it ends the project. \
+                     Kill {project}?"
+                );
+                self.open_confirm(Confirm::new(question), Doom::Project(session));
+                return Ok(());
+            }
+            if self.zoomed == Some(pane) {
+                self.zoomed = None;
+            }
+            self.note(format!("closed {name} ({had})"));
+            return self
+                .client
+                .request(&ClientMsg::SetLayout { window, op: LayoutOp::Close { pane } });
+        }
+        // A project this client is not attached to: its panes are in no
+        // snapshot here, and a layout request names a window of the attached
+        // session only.
+        if let Some(other) = session.filter(|s| Some(*s) != self.session) {
+            self.note(format!(
+                "{name} is in {}, whose panes this client cannot close; <CR> on the project \
+                 attaches to it",
+                self.project_name(other)
+            ));
+            return Ok(());
+        }
+        // Its pane is already gone, so the row is all there is to close.
+        self.roster.forget(run);
+        if self.last_run == Some(run) {
+            self.last_run = None;
+        }
+        let mut tree = std::mem::take(&mut self.tree);
+        tree.reconcile(&self.tree_view());
+        self.tree = tree;
+        self.needs_paint = true;
+        self.note(format!("closed {name} ({had})"));
+        Ok(())
     }
 
     /// Put a confirmation up and give it the keyboard.
@@ -8472,9 +8557,9 @@ mod tests {
         assert!(
             sent.iter().any(|m| matches!(
                 m,
-                ClientMsg::RunControl { run: r, action: RunAction::Kill } if *r == run
+                ClientMsg::SetLayout { op: LayoutOp::Close { pane }, .. } if *pane == pane_id(1)
             )),
-            "a finished agent closes outright: {sent:?}"
+            "a finished agent's pane closes outright: {sent:?}"
         );
     }
 
@@ -8503,10 +8588,11 @@ mod tests {
         // An agent: the run.
         let run = artm_core::RunId::from_parts(7, 1);
         let (mut a, mut peer) = attached(vec![pane(0, None), pane(1, Some(run))], &[]);
-        run_in_state(&mut a, run, pane_id(1), TaskState::Killed);
+        run_in_state(&mut a, run, pane_id(1), TaskState::Working);
         in_sidebar(&mut a, crate::tree::Node::Agent(run));
         let _ = peer.received();
         a.action("tree.close", 1).expect("the action must not fail");
+        a.overlay_key(artm_config::Key::char('y')).expect("yes");
         assert!(
             peer.received().expect("decode").iter().any(|m| matches!(
                 m,
@@ -8542,12 +8628,10 @@ mod tests {
             let _ = peer.received();
             a.action("tree.close", 1).expect("the action must not fail");
             assert_eq!(question(&a), None, "{state:?} is over; there is nothing to confirm");
-            assert!(
-                peer.received()
-                    .expect("decode")
-                    .iter()
-                    .any(|m| matches!(m, ClientMsg::RunControl { action: RunAction::Kill, .. })),
-                "and it went straight out: {state:?}"
+            assert_eq!(
+                layout_ops(&mut peer),
+                vec![(WindowId::from_parts(0, 1), LayoutOp::Close { pane: pane_id(1) })],
+                "and its pane closed straight away: {state:?}"
             );
         }
 
@@ -8558,6 +8642,65 @@ mod tests {
         a.action("tree.close", 1).expect("the action must not fail");
         assert_eq!(question(&a), None, "a pane with an exit code has nothing left to kill");
         assert!(!layout_ops(&mut peer).is_empty(), "and it closed");
+    }
+
+    /// **An ended agent is closed, not killed.** `d` on a failed run used to
+    /// send `RunAction::Kill`, which turned `✗ typecheck` and its `exit 2: tsc
+    /// found 4 errors` into `⊘ typecheck` with no note, and left the row. Now
+    /// its pane closes, the note says what it had been, and when the snapshot
+    /// without the pane arrives the row is gone -- and stays gone when the
+    /// daemon, which keeps the run's record, lists it again.
+    #[test]
+    fn d_on_a_failed_agent_closes_its_pane_and_row_and_never_kills_it() {
+        let run = artm_core::RunId::from_parts(7, 1);
+        let listed = artm_proto::AgentSummary {
+            session: SessionId::from_parts(1, 1),
+            pane: pane_id(1),
+            run,
+            label: Some("typecheck".to_owned()),
+            harness: None,
+            state: TaskState::Failed,
+            confidence: Confidence::Certain,
+            exit_code: Some(2),
+            worktree: None,
+        };
+        let (mut a, mut peer) = attached(vec![pane(0, None), pane(1, Some(run))], &[]);
+        run_in_state(&mut a, run, pane_id(1), TaskState::Failed);
+        a.roster.adopt_agents(std::slice::from_ref(&listed));
+        in_sidebar(&mut a, crate::tree::Node::Agent(run));
+        let _ = peer.received();
+
+        a.action("tree.close", 1).expect("the action must not fail");
+        assert_eq!(question(&a), None, "nothing is left to ask about");
+        let sent = peer.received().expect("decode");
+        assert!(
+            !sent.iter().any(|m| matches!(m, ClientMsg::RunControl { .. })),
+            "an ended run has nothing to kill, and a kill would overwrite why it failed: {sent:?}"
+        );
+        assert!(
+            sent.iter().any(|m| matches!(
+                m,
+                ClientMsg::SetLayout { op: LayoutOp::Close { pane }, .. } if *pane == pane_id(1)
+            )),
+            "{sent:?}"
+        );
+        assert_eq!(a.note_text(), "closed typecheck (it had failed)");
+        assert_eq!(a.roster.get(run).map(|e| e.state), Some(TaskState::Failed));
+
+        // The daemon's answer: the session without that pane.
+        let mut backend = NullBackend::new(SCREEN);
+        peer.say(&DaemonMsg::Attached {
+            session: Box::new(snapshot(vec![pane(0, None)])),
+            epoch: 2,
+        })
+        .expect("say");
+        let _ = a.step(&mut Scripted::wire_only(), &mut backend).expect("step");
+        assert!(a.roster.get(run).is_none(), "the row went with its pane");
+
+        // And the listing that still names the run does not bring it back.
+        peer.say(&DaemonMsg::AgentList(vec![listed])).expect("say");
+        let _ = a.step(&mut Scripted::wire_only(), &mut backend).expect("step");
+        assert!(a.roster.get(run).is_none(), "a closed run's record is not a row");
     }
 
     /// A live one asks, the question says what will be closed and what is in

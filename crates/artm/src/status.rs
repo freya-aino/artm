@@ -1141,6 +1141,34 @@ impl Roster {
         gone
     }
 
+    /// [`Self::forget_gone`] for runs that have ended, and only those.
+    ///
+    /// For an `AgentList`, which arrives on its own schedule: a live run's
+    /// `Started` can land before the snapshot that holds its pane, and that
+    /// row must not be dropped for being early. An ended run with no pane is
+    /// one whose pane was closed, and the daemon lists it because it keeps
+    /// the record.
+    pub fn forget_ended_gone(&mut self, session: artm_core::SessionId, panes: &[PaneId]) {
+        let gone: Vec<RunId> = self
+            .entries
+            .iter()
+            .filter(|e| e.session == Some(session) && !panes.contains(&e.pane))
+            .filter(|e| {
+                matches!(e.state, TaskState::Finished | TaskState::Failed | TaskState::Killed)
+            })
+            .map(|e| e.run)
+            .collect();
+        for run in gone {
+            self.forget(run);
+        }
+    }
+
+    /// Drop one run's row.
+    pub fn forget(&mut self, run: RunId) {
+        self.entries.retain(|e| e.run != run);
+        self.held.retain(|h| h.run != run);
+    }
+
     /// Attribute agents whose panes belong to a session the client can see.
     ///
     /// A run whose pane is in that session's own pane set **is** a run in that

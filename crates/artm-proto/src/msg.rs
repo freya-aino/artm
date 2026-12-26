@@ -120,7 +120,19 @@ pub const PROTO_MAJOR: u16 = 0;
 /// minor 12 gives. Both numbers were taken as the next free ones on the branch
 /// that added them, and are to be re-checked against the central allocation
 /// when it merges.
-pub const PROTO_MINOR: u16 = 13;
+///
+/// Bumped to 14 by [`ClientMsg::ReportAgentTokens`],
+/// [`ClientMsg::ListAgentTokens`] and [`DaemonMsg::AgentTokens`], gated on
+/// [`Features::AGENT_TOKENS`] (bit 27): how many tokens each agent has spent,
+/// as the harness counts them. Tokens and not money, deliberately -- a price
+/// is a per-model, per-vendor table that changes, and the daemon would be one
+/// more place to keep it. **A message of its own and not a field on
+/// [`AgentReport`]**, for the reason minor 11 gives; and asked for rather than
+/// pushed as a `RunEvent`, because a new variant in the event stream is a
+/// decode failure at every subscriber that predates it. A client re-asks after
+/// a state change, which every turn ends in. Taken as the next free numbers on
+/// the branch that added them, like 13.
+pub const PROTO_MINOR: u16 = 14;
 
 pub const MAGIC: [u8; 4] = *b"ARTM";
 
@@ -321,6 +333,11 @@ bitflags::bitflags! {
         /// waiting with no question, which is the row the sidebar exists to
         /// draw drawn without the one line that makes it actionable.
         const AGENT_NOTES    = 1 << 26;
+        /// The peer understands [`ClientMsg::ReportAgentTokens`],
+        /// [`ClientMsg::ListAgentTokens`] and [`DaemonMsg::AgentTokens`].
+        ///
+        /// Bit 27, the next free one; see [`PROTO_MINOR`].
+        const AGENT_TOKENS   = 1 << 27;
     }
 }
 
@@ -370,6 +387,7 @@ impl Features {
             .union(Self::REPORT_RULES)
             .union(Self::DETACH_REASON)
             .union(Self::AGENT_NOTES)
+            .union(Self::AGENT_TOKENS)
     }
 
     /// What this build of the daemon supports.
@@ -394,6 +412,7 @@ impl Features {
             .union(Self::REPORT_RULES)
             .union(Self::DETACH_REASON)
             .union(Self::AGENT_NOTES)
+            .union(Self::AGENT_TOKENS)
     }
 }
 
@@ -1013,6 +1032,41 @@ pub enum ClientMsg {
     /// [`Self::ListAgents`], by a client that has just attached: from then on
     /// the event stream carries the same facts as they happen.
     ListAgentNotes,
+
+    /// How many tokens the agent in this pane has spent so far, in total.
+    ///
+    /// Sent by a harness that counts them -- artm's own does, before each
+    /// state report, on the same connection -- and answered with
+    /// [`DaemonMsg::AgentTokens`] holding the one run it was recorded
+    /// against. Totals and not increments, so a report that is lost costs
+    /// nothing the next one does not repair.
+    ReportAgentTokens {
+        token: String,
+        tokens: TokenCount,
+    },
+    /// How many tokens every agent has reported spending.
+    ///
+    /// Answered with [`DaemonMsg::AgentTokens`]. Asked at attach, and again
+    /// after a state change, since every turn ends in one.
+    ListAgentTokens,
+}
+
+/// Tokens an agent has spent, as its harness counts them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct TokenCount {
+    /// Every prompt token, the cached ones included: what the model read.
+    pub input: u64,
+    /// How many of `input` were served from the vendor's cache.
+    pub cached: u64,
+    /// What the model wrote.
+    pub output: u64,
+}
+
+/// One agent's [`TokenCount`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunTokens {
+    pub run: artm_core::RunId,
+    pub tokens: TokenCount,
 }
 
 /// What a reporter claims to be, so that the daemon can disagree.
@@ -1246,6 +1300,11 @@ pub enum DaemonMsg {
     /// The answer to [`ClientMsg::ListAgentNotes`]: one entry per agent the
     /// daemon knows of, in no promised order.
     AgentNotes(Vec<AgentNote>),
+
+    /// The answer to [`ClientMsg::ListAgentTokens`], one entry per agent that
+    /// has reported any, and to [`ClientMsg::ReportAgentTokens`], the one run
+    /// it was recorded against.
+    AgentTokens(Vec<RunTokens>),
 }
 
 /// What an agent last said about its state, and since when.
@@ -1363,6 +1422,7 @@ impl ClientMsg {
             Self::ListWorktrees | Self::RemoveWorktree { .. } => Some(Features::WORKTREE_ADMIN),
             Self::ListWorktreeChanges => Some(Features::WORKTREE_CHANGES),
             Self::ListAgentNotes => Some(Features::AGENT_NOTES),
+            Self::ReportAgentTokens { .. } | Self::ListAgentTokens => Some(Features::AGENT_TOKENS),
             Self::CheckedAgentReport { .. } => Some(Features::REPORT_RULES),
             Self::Scroll { .. } | Self::RequestSnapshot { .. } => Some(Features::SCROLLBACK),
             // A run control is ungated — interrupting a run must work against
@@ -1425,6 +1485,7 @@ impl DaemonMsg {
             Self::WorktreeChanges(_) => Some(Features::WORKTREE_CHANGES),
             Self::DetachedBecause { .. } => Some(Features::DETACH_REASON),
             Self::AgentNotes(_) => Some(Features::AGENT_NOTES),
+            Self::AgentTokens(_) => Some(Features::AGENT_TOKENS),
             Self::HelloOk { .. }
             | Self::HelloErr { .. }
             | Self::Pong { .. }
@@ -1474,6 +1535,7 @@ impl DaemonMsg {
                 Self::AgentNotes(n) => {
                     n.iter().map(|a| 32 + a.note.as_ref().map_or(0, String::len)).sum()
                 }
+                Self::AgentTokens(t) => t.len() * 48,
                 Self::Attached { session, .. } => 128 + session.panes.len() * 128,
                 Self::Error { text, .. } => text.len(),
                 Self::PaneTitle { title, .. } => title.len(),

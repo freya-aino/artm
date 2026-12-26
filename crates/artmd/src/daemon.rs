@@ -642,6 +642,24 @@ impl Daemon {
                     )
                 }
             }
+            ClientMsg::ReportAgentTokens { token, tokens } => {
+                self.report_agent_tokens(client, token, *tokens)
+            }
+            ClientMsg::ListAgentTokens => {
+                // Refused out loud, as `ListAgents` is, for the same reason.
+                if self.allows(client, artm_proto::Features::AGENT_TOKENS) {
+                    let tokens = self.agent_tokens();
+                    self.reply(client, DaemonMsg::AgentTokens(tokens))
+                } else {
+                    self.fail(
+                        client,
+                        ErrorCode::FeatureNotNegotiated,
+                        "this connection did not negotiate AGENT_TOKENS, so the daemon cannot \
+                         answer with AgentTokens: the client would mis-decode it rather than \
+                         ignore it",
+                    )
+                }
+            }
             ClientMsg::ListWorktrees => {
                 // The same out-loud refusal as `ListAgents`, for the same
                 // reason: a `WorktreeList` the delivery filter dropped is a
@@ -2603,6 +2621,7 @@ impl Daemon {
             started_ms: now_ms,
             state_since_ms: now_ms,
             question: None,
+            tokens: None,
             summary: None,
             stop_reason: None,
             exit_code: None,
@@ -2856,6 +2875,55 @@ impl Daemon {
         out
     }
 
+    /// Record what an agent says it has spent, against the run already in
+    /// its pane.
+    ///
+    /// **Never adopts.** A state report is what makes a run; a count for a
+    /// pane with no run in it is refused, and the harness sends its state
+    /// next on the same connection, which does make one -- so the count is
+    /// late by one report, once, rather than inventing a run with no state.
+    fn report_agent_tokens(
+        &mut self,
+        client: ClientId,
+        token: &str,
+        tokens: artm_proto::TokenCount,
+    ) -> Vec<Out> {
+        if !self.allows(client, artm_proto::Features::AGENT_TOKENS) {
+            return self.fail(
+                client,
+                ErrorCode::FeatureNotNegotiated,
+                "this connection did not negotiate AGENT_TOKENS, so the daemon will not record \
+                 what it reports",
+            );
+        }
+        let run = match self.resolve_agent_pane(token) {
+            Ok((_, _, Some(run))) => run,
+            Ok((_, pane, None)) => {
+                return self.fail(
+                    client,
+                    ErrorCode::NotFound,
+                    format!(
+                        "no agent in pane {pane} has reported a state yet, so there is no run \
+                             to count these tokens against"
+                    ),
+                );
+            }
+            Err((code, text)) => return self.fail(client, code, text),
+        };
+        if let Some(r) = self.runs.get_mut(run) {
+            r.tokens = Some(tokens);
+        }
+        self.reply(client, DaemonMsg::AgentTokens(vec![artm_proto::RunTokens { run, tokens }]))
+    }
+
+    /// What every agent that has said so has spent.
+    fn agent_tokens(&self) -> Vec<artm_proto::RunTokens> {
+        self.runs
+            .iter()
+            .filter_map(|r| r.tokens.map(|tokens| artm_proto::RunTokens { run: r.id, tokens }))
+            .collect()
+    }
+
     /// Resolve `AGENT_ENV`'s value to a live pane, or say why not.
     ///
     /// **Through the named session, never by searching.** A `PaneId` comes from
@@ -2957,6 +3025,7 @@ impl Daemon {
             started_ms: now_ms,
             state_since_ms: now_ms,
             question: None,
+            tokens: None,
             summary: None,
             stop_reason: None,
             exit_code: None,
@@ -3126,6 +3195,7 @@ impl Daemon {
             started_ms: now_ms,
             state_since_ms: now_ms,
             question: None,
+            tokens: None,
             summary: None,
             stop_reason: None,
             exit_code: None,
@@ -3821,6 +3891,7 @@ impl Daemon {
             started_ms: now_ms,
             state_since_ms: now_ms,
             question: None,
+            tokens: None,
             summary: None,
             stop_reason: None,
             exit_code: None,
@@ -4846,6 +4917,7 @@ impl Daemon {
                 started_ms: r.started_ms,
                 state_since_ms: now_ms,
                 question: None,
+                tokens: None,
                 summary: r.summary.clone(),
                 stop_reason: if was_live {
                     Some("the daemon restarted and this run's process is gone".to_owned())
@@ -6446,6 +6518,57 @@ pub(crate) mod tests {
         assert_eq!((n[0].note.as_deref(), n[0].state_since_ms), (None, 9), "answered");
     }
 
+    /// What an agent says it has spent is kept against its run and listed
+    /// for any client; a count from a pane with no run yet is refused rather
+    /// than inventing one, and a later count replaces the earlier.
+    #[test]
+    fn an_agents_token_count_is_kept_for_its_run_and_listed() {
+        let mut w = Watched::new();
+        let token = artm_proto::agent_token(w.session, w.pane);
+        let count = |input| ClientMsg::ReportAgentTokens {
+            token: token.clone(),
+            tokens: artm_proto::TokenCount { input, cached: 0, output: 7 },
+        };
+        let listed = |w: &mut Watched| {
+            w.d.handle(w.c, &ClientMsg::ListAgentTokens, 20)
+                .into_iter()
+                .find_map(|o| match o.msg {
+                    DaemonMsg::AgentTokens(t) if o.to == w.c => Some(t),
+                    _ => None,
+                })
+                .expect("an AgentTokens reply")
+        };
+
+        let early = w.d.handle(w.c, &count(100), 4);
+        assert!(
+            early.iter().any(|o| matches!(o.msg, DaemonMsg::Error { .. })),
+            "no run in the pane yet, so nothing to count against: {early:?}"
+        );
+        assert!(w.d.runs.is_empty(), "and no run was made up for it");
+
+        w.d.handle(
+            w.c,
+            &ClientMsg::ReportAgentState {
+                token: token.clone(),
+                report: report(TaskState::Working, Confidence::Certain),
+            },
+            5,
+        );
+        let run = w.d.runs.by_pane(w.pane).expect("adopted").id;
+        assert!(listed(&mut w).is_empty(), "nothing said, so nothing listed");
+
+        let out = w.d.handle(w.c, &count(100), 6);
+        assert!(
+            out.iter().any(|o| matches!(&o.msg, DaemonMsg::AgentTokens(t) if t.len() == 1)),
+            "the reporter is told what was recorded: {out:?}"
+        );
+        w.d.handle(w.c, &count(250), 7);
+        let t = listed(&mut w);
+        assert_eq!(t.len(), 1);
+        assert_eq!(t[0].run, run);
+        assert_eq!(t[0].tokens.input, 250, "a total, so the later one stands");
+    }
+
     /// A report from the shell prompt itself, a shim run by hand, is not an
     /// agent holding the terminal: the pane is adopted where it is, and the
     /// client is told so its row is drawn once.
@@ -7943,6 +8066,7 @@ pub(crate) mod tests {
                 started_ms: 0,
                 state_since_ms: 0,
                 question: None,
+                tokens: None,
                 summary: None,
                 stop_reason: None,
                 exit_code: None,

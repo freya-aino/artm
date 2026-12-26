@@ -934,8 +934,19 @@ made the worktree. The rules, in the order they matter:
 - A report is a **connection, not a session** — connect, handshake, one message,
   hang up — and the reply is read, because a report that got no answer cannot be
   told from one that was dropped.
-- It negotiates `AGENT_STATE` and nothing else, so a reader of the handshake can
-  tell a harness from a client.
+- It negotiates `AGENT_STATE` and `AGENT_TOKENS` and nothing else, so a reader
+  of the handshake can tell a harness from a client.
+- **It carries what the agent has spent.** After every model call the driver
+  notes the ledger's totals -- input with the cached part counted in, cached,
+  output -- on the reporter, and each state report sends them first, as a
+  `ReportAgentTokens` on the same connection. First, so the count is recorded
+  before the state change a client re-asks on; with the state, never alone,
+  because a connection per model call is the storm a once-per-change report
+  exists to avoid. Totals, not increments, so a lost one costs nothing the next
+  does not repair. Only to a daemon that agreed to `AGENT_TOKENS`, and a count
+  the daemon refuses -- the first report from a pane, before its run exists --
+  does not stop the state behind it. Tokens and never money: a price is a
+  per-model table that changes, and nothing downstream should have to keep it.
 - It always reports `Confidence::Certain`, which is the whole difference between
   this harness and a shim: this one is *told* what it is doing by the model it
   drives.

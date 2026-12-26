@@ -82,21 +82,49 @@ struct Agent {
     label: &'static str,
     state: TaskState,
     minutes: u64,
+    /// What it has read and written, in tokens; `None` for a harness that
+    /// does not count, which the dashboard draws as an empty cell.
+    tokens: Option<(u64, u64)>,
 }
 
 /// The agents in the attached project, one in every state a person needs to
 /// tell apart at a glance, and the pane each is in.
 const HERE: [Agent; 4] = [
-    Agent { label: "fix the flaky compositor test", state: TaskState::AwaitingInput, minutes: 12 },
-    Agent { label: "port the parser to winnow", state: TaskState::Working, minutes: 34 },
-    Agent { label: "write the attach guide", state: TaskState::Finished, minutes: 51 },
-    Agent { label: "bump the lockfile", state: TaskState::Failed, minutes: 75 },
+    Agent {
+        label: "fix the flaky compositor test",
+        state: TaskState::AwaitingInput,
+        minutes: 12,
+        tokens: Some((96_400, 7_250)),
+    },
+    Agent {
+        label: "port the parser to winnow",
+        state: TaskState::Working,
+        minutes: 34,
+        tokens: Some((412_000, 31_800)),
+    },
+    Agent {
+        label: "write the attach guide",
+        state: TaskState::Finished,
+        minutes: 51,
+        tokens: Some((58_100, 12_400)),
+    },
+    Agent {
+        label: "bump the lockfile",
+        state: TaskState::Failed,
+        minutes: 75,
+        tokens: Some((8_300, 940)),
+    },
 ];
 
 /// The agents in a second project, so the sidebar has two headings.
 const THERE: [Agent; 2] = [
-    Agent { label: "tidy the landing page", state: TaskState::Working, minutes: 8 },
-    Agent { label: "check the broken links", state: TaskState::Idle, minutes: 26 },
+    Agent {
+        label: "tidy the landing page",
+        state: TaskState::Working,
+        minutes: 8,
+        tokens: Some((21_700, 3_100)),
+    },
+    Agent { label: "check the broken links", state: TaskState::Idle, minutes: 26, tokens: None },
 ];
 
 fn session(n: u32) -> SessionId {
@@ -306,6 +334,20 @@ pub(crate) fn compose(size: Size, theme: Theme, over: Over) -> std::result::Resu
     // listing then says which project each row is in.
     say(&mut peer, DaemonMsg::Events(events))?;
     say(&mut peer, DaemonMsg::AgentList(agents))?;
+    // What each counting agent has spent, as the daemon answers the client's
+    // `ListAgentTokens`.
+    let tokens = HERE
+        .iter()
+        .zip(1..)
+        .chain(THERE.iter().zip(11..))
+        .filter_map(|(agent, n)| {
+            agent.tokens.map(|(input, output)| artm_proto::RunTokens {
+                run: run_id(n),
+                tokens: artm_proto::TokenCount { input, cached: 0, output },
+            })
+        })
+        .collect();
+    say(&mut peer, DaemonMsg::AgentTokens(tokens))?;
 
     // The terminal says how dark it is first, as a real one answers the
     // client's probe; then the keys.

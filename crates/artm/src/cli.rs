@@ -1183,6 +1183,7 @@ pub fn daemon_variant(m: &DaemonMsg) -> &'static str {
         DaemonMsg::WorktreeChanges(_) => "WorktreeChanges",
         DaemonMsg::DetachedBecause { .. } => "DetachedBecause",
         DaemonMsg::AgentNotes(_) => "AgentNotes",
+        DaemonMsg::AgentTokens(_) => "AgentTokens",
     }
 }
 

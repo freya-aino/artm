@@ -1816,9 +1816,17 @@ first commit, and both reported their own name on the status row until
   the status row counts; the dashboard draws the same fold, so there is no
   second opinion about what a glyph means or what counts as waiting. One row
   per run across every project — state in words, agent, project, branch, time
-  in state, `±`, note — in `Roster::sorted`'s order, waiting first. A column
-  no run has a value for is not drawn, and a narrow screen gives up the note,
-  then the branch, then the project, never the state or the name. The caption
+  in state, `±`, tokens, note — in `Roster::sorted`'s order, waiting first. A
+  column no run has a value for is not drawn, and a narrow screen gives up the
+  note, then the branch, then the tokens, then the project, never the state or
+  the name.
+- **Tokens are what the agent says it has spent**, `96k in 7.2k out` as its own
+  footer writes it, and an empty cell — not a zero — for a harness that does
+  not count, which is every one but artm's own today. Never money: a price is
+  a per-model table that changes. The client asks `ListAgentTokens` at attach
+  and again after any state change, because a harness sends its count just
+  ahead of the state that ends a turn; the flag is cleared by asking, so a
+  change that lands while the answer is on its way is asked about once more. The caption
   counts the runs and the waiting ones; a lagged roster warns *before* them,
   because every number after it is understated.
 - **The dashboard has a cursor.** It is `crate::views::Table::picker`, the

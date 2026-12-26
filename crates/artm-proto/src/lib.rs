@@ -41,7 +41,7 @@ pub use handshake::{
 pub use msg::{
     AgentClaim, AgentNote, AgentReport, AgentSummary, ClaimedIdentity, ClientCaps, ClientMsg,
     DaemonMsg, DetachReason, ErrorCode, Features, HelloError, LayoutOp, PROTO_MAJOR, PROTO_MINOR,
-    PaneSummary, ProbeReport, ProbeVerdict, ProviderStatus, RemovalResult, RunAction, ScrollTarget,
-    SessionPath, SessionSnapshot, SessionSummary, TURN_PROTOCOL_RESERVED, WorktreeChanged,
-    WorktreeSummary,
+    PaneSummary, ProbeReport, ProbeVerdict, ProviderStatus, RemovalResult, RunAction, RunTokens,
+    ScrollTarget, SessionPath, SessionSnapshot, SessionSummary, TURN_PROTOCOL_RESERVED, TokenCount,
+    WorktreeChanged, WorktreeSummary,
 };

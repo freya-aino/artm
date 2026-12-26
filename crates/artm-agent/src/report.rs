@@ -42,7 +42,9 @@ use std::time::{Duration, Instant};
 
 use artm_core::{Error, Result, TaskState};
 use artm_proto::frame::{FrameHeader, FrameReader};
-use artm_proto::{AgentReport, ClientMsg, Codec, DaemonMsg, Features, MessageCodec, PostcardCodec};
+use artm_proto::{
+    AgentReport, ClientMsg, Codec, DaemonMsg, Features, MessageCodec, PostcardCodec, TokenCount,
+};
 
 /// How long a report waits for the daemon before giving up.
 ///
@@ -66,6 +68,9 @@ pub struct Reporter {
     /// The worker [`Self::report_later`] hands reports to, started on first
     /// use and ended when the last clone of this reporter is dropped.
     worker: Arc<Mutex<Option<mpsc::Sender<Job>>>>,
+    /// What this agent has spent so far, sent ahead of each state report.
+    /// See [`Self::set_tokens`].
+    tokens: Arc<Mutex<Option<TokenCount>>>,
 }
 
 /// One report, waiting for the worker.
@@ -95,7 +100,24 @@ impl Reporter {
     }
 
     fn new(token: Option<String>, socket: PathBuf) -> Self {
-        Self { token, socket, timeout: TIMEOUT, worker: Arc::default() }
+        Self { token, socket, timeout: TIMEOUT, worker: Arc::default(), tokens: Arc::default() }
+    }
+
+    /// Note what this agent has spent so far, in total.
+    ///
+    /// Not sent by itself: it goes ahead of the next state report, on the same
+    /// connection, so the count is current when the state change that ends a
+    /// turn is published -- which is when a client asks for it. A connection
+    /// per turn for the count alone would be the storm `announce` is careful
+    /// not to start.
+    pub fn set_tokens(&self, tokens: TokenCount) {
+        *self.tokens.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(tokens);
+    }
+
+    /// The count as it stands, read when a report is sent rather than when it
+    /// was handed over, so a queued report carries the latest.
+    fn tokens(&self) -> Option<TokenCount> {
+        *self.tokens.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Tell the multiplexer, without waiting for it.
@@ -107,8 +129,9 @@ impl Reporter {
     pub fn report_later(&self, report: AgentReport, failed: impl FnOnce(Error) + Send + 'static) {
         let Some(token) = self.token.clone() else { return };
         let (socket, timeout) = (self.socket.clone(), self.timeout);
+        let this = self.clone();
         let job: Job = Box::new(move || {
-            if let Err(e) = deliver(&token, &socket, timeout, &report) {
+            if let Err(e) = deliver(&token, &socket, timeout, &report, this.tokens()) {
                 failed(e);
             }
         });
@@ -158,7 +181,7 @@ impl Reporter {
     /// [`Self::report_later`].
     pub fn report(&self, report: &AgentReport) -> Result<bool> {
         let Some(token) = &self.token else { return Ok(false) };
-        deliver(token, &self.socket, self.timeout, report).map(|()| true)
+        deliver(token, &self.socket, self.timeout, report, self.tokens()).map(|()| true)
     }
 }
 
@@ -224,7 +247,13 @@ fn connect(path: &Path, timeout: Duration) -> Result<UnixStream> {
 }
 
 /// One report, start to finish: connect, handshake, send, read the answer.
-fn deliver(token: &str, socket: &Path, timeout: Duration, report: &AgentReport) -> Result<()> {
+fn deliver(
+    token: &str,
+    socket: &Path,
+    timeout: Duration,
+    report: &AgentReport,
+    tokens: Option<TokenCount>,
+) -> Result<()> {
     {
         let token = token.to_owned();
         let mut sock = connect(socket, timeout)?;
@@ -247,6 +276,21 @@ fn deliver(token: &str, socket: &Path, timeout: Duration, report: &AgentReport) 
             ));
         }
 
+        // The count first, so it is recorded before the state change it
+        // belongs to is published. Only to a daemon that agreed to the
+        // vocabulary, and its answer is read and let go: a count refused --
+        // the first report from a pane makes the run it would be counted
+        // against -- is no reason not to send the state.
+        if let Some(tokens) = tokens
+            && negotiated.features.contains(Features::AGENT_TOKENS)
+        {
+            send(
+                &mut sock,
+                &codec,
+                &ClientMsg::ReportAgentTokens { token: token.clone(), tokens },
+            )?;
+            let _: DaemonMsg = recv(&mut sock, &codec)?;
+        }
         send(&mut sock, &codec, &ClientMsg::ReportAgentState { token, report: report.clone() })?;
         // The daemon answers with the agent as it recorded it. Read it, because
         // a report that got no answer is one this harness cannot tell from a
@@ -270,7 +314,7 @@ fn deliver(token: &str, socket: &Path, timeout: Duration, report: &AgentReport) 
 /// It needs the agent vocabulary and nothing else, and asking for less is how a
 /// reader of the handshake can tell what a reporter is for.
 fn features() -> Features {
-    Features::AGENT_STATE
+    Features::AGENT_STATE.union(Features::AGENT_TOKENS)
 }
 
 /// The report for one state, with the harness's own name on it.
@@ -328,6 +372,7 @@ const fn variant(msg: &DaemonMsg) -> &'static str {
         DaemonMsg::Detached => "Detached",
         DaemonMsg::DetachedBecause { .. } => "DetachedBecause",
         DaemonMsg::AgentNotes(_) => "AgentNotes",
+        DaemonMsg::AgentTokens(_) => "AgentTokens",
         DaemonMsg::FrameDelta { .. } => "FrameDelta",
         DaemonMsg::Snapshot { .. } => "Snapshot",
         DaemonMsg::Passthrough { .. } => "Passthrough",
@@ -374,7 +419,7 @@ mod tests {
     /// handshake can tell a harness from a multiplexer.
     #[test]
     fn a_reporter_negotiates_the_agent_vocabulary_and_nothing_else() {
-        assert_eq!(features(), Features::AGENT_STATE);
+        assert_eq!(features(), Features::AGENT_STATE | Features::AGENT_TOKENS);
         assert!(!features().contains(Features::EVENTS), "a harness draws nothing");
         assert!(!features().contains(Features::HARNESS_SPAWN), "and starts nothing");
     }
@@ -418,6 +463,95 @@ mod tests {
             let _ = tx.send(e.to_string());
         });
         assert!(rx.recv_timeout(Duration::from_secs(10)).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A daemon on `path` that accepts one report with `daemon` features,
+    /// refuses a token count when `refuse_count`, and hands back the names of
+    /// the messages it was sent, in order.
+    fn one_report_daemon(
+        path: &Path,
+        daemon: Features,
+        refuse_count: bool,
+    ) -> std::thread::JoinHandle<Vec<&'static str>> {
+        let listener = std::os::unix::net::UnixListener::bind(path).expect("bind");
+        std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().expect("accept");
+            let codec = PostcardCodec;
+            let hello: ClientMsg = recv(&mut sock, &codec).expect("hello");
+            let n = artm_proto::handshake::accept(&hello, daemon, true, false).expect("accept");
+            let ok = artm_proto::handshake::hello_ok(
+                &n,
+                "test",
+                artm_core::ClientId::from_raw(1).expect("a non-zero id"),
+            );
+            send(&mut sock, &codec, &ok).expect("hello ok");
+            let mut seen = Vec::new();
+            while let Ok(msg) = recv::<ClientMsg>(&mut sock, &codec) {
+                let answer = match msg {
+                    ClientMsg::ReportAgentTokens { .. } => {
+                        seen.push("tokens");
+                        if refuse_count {
+                            DaemonMsg::Error {
+                                code: artm_proto::ErrorCode::NotFound,
+                                text: "no run yet".to_owned(),
+                            }
+                        } else {
+                            DaemonMsg::AgentTokens(Vec::new())
+                        }
+                    }
+                    ClientMsg::ReportAgentState { .. } => {
+                        seen.push("state");
+                        DaemonMsg::AgentList(Vec::new())
+                    }
+                    _ => {
+                        seen.push("other");
+                        break;
+                    }
+                };
+                send(&mut sock, &codec, &answer).expect("answer");
+            }
+            seen
+        })
+    }
+
+    /// The count goes ahead of the state, on the same connection, so it is
+    /// recorded before the state change a client re-asks on; a daemon that
+    /// never heard of counts is sent only the state; and a count refused --
+    /// the first report from a pane, before its run exists -- does not stop
+    /// the state that follows it.
+    #[test]
+    fn the_token_count_rides_ahead_of_the_state_and_only_where_understood() {
+        let dir = std::env::temp_dir().join(format!(
+            "artm-agent-tokens-{}-{}",
+            std::process::id(),
+            Instant::now().elapsed().as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("scratch dir");
+        let count = TokenCount { input: 96_000, cached: 80_000, output: 7_200 };
+        for (daemon, refuse, expect) in [
+            (Features::AGENT_STATE | Features::AGENT_TOKENS, false, vec!["tokens", "state"]),
+            (Features::AGENT_STATE, false, vec!["state"]),
+            (Features::AGENT_STATE | Features::AGENT_TOKENS, true, vec!["tokens", "state"]),
+        ] {
+            let path = dir.join("d.sock");
+            let _ = std::fs::remove_file(&path);
+            let server = one_report_daemon(&path, daemon, refuse);
+            let r = Reporter::new(Some("1.1".to_owned()), path.clone());
+            r.set_tokens(count);
+            assert!(r.report(&state(TaskState::Working, None)).expect("delivered"));
+            drop(r);
+            assert_eq!(server.join().expect("the daemon thread"), expect, "{daemon:?}");
+        }
+        // Nothing counted yet: no count is sent at all.
+        let path = dir.join("d.sock");
+        let _ = std::fs::remove_file(&path);
+        let server =
+            one_report_daemon(&path, Features::AGENT_STATE | Features::AGENT_TOKENS, false);
+        let r = Reporter::new(Some("1.1".to_owned()), path);
+        assert!(r.report(&state(TaskState::Working, None)).expect("delivered"));
+        drop(r);
+        assert_eq!(server.join().expect("the daemon thread"), vec!["state"]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

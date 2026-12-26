@@ -1613,6 +1613,15 @@ impl<D: Duplex> Attachment<D> {
         {
             self.client.request(&ClientMsg::ListAgentNotes)?;
         }
+        // What each agent has spent, for the dashboard: at attach, and after
+        // a state change, which is when a harness has sent a new count.
+        if self.agreed(artm_proto::Features::AGENT_TOKENS)
+            && (baseline || self.roster.wants_tokens())
+            && self.owed.ask_listing(Listing::Tokens)
+        {
+            self.roster.tokens_asked();
+            self.client.request(&ClientMsg::ListAgentTokens)?;
+        }
         // The worktree inventory, which this loop did not ask for at all until
         // now — and the row that says **where an agent's work is** cannot be
         // drawn without it. `RosterEntry::worktree` is only an id; the branch
@@ -1978,6 +1987,11 @@ impl<D: Duplex> Attachment<D> {
                 self.roster.adopt_notes(notes);
                 self.needs_paint = true;
             }
+            DaemonMsg::AgentTokens(tokens) => {
+                self.owed.listing_answered(Listing::Tokens);
+                self.roster.adopt_tokens(tokens);
+                self.needs_paint = true;
+            }
             // The inventory. A whole answer, so it replaces rather than
             // merges; no cursor movement, for the same reason an arriving
             // `WorktreeChanges` moves none.
@@ -2037,6 +2051,7 @@ impl<D: Duplex> Attachment<D> {
                     || self.spaces.wants_counts()
                     || self.roster.wants_inventory()
                     || self.roster.wants_worktrees()
+                    || self.roster.wants_tokens()
                 {
                     self.request_baselines(false)?;
                 }

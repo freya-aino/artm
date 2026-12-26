@@ -40,6 +40,8 @@ pub enum Listing {
     Worktrees,
     /// What each agent last said, and since when.
     Notes,
+    /// What each agent has spent.
+    Tokens,
 }
 
 /// Where a `CreateSession` this client means to follow has got to.

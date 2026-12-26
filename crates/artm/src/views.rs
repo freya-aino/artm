@@ -232,8 +232,12 @@ pub struct Table<'a> {
     pub unicode: bool,
 }
 
-/// The column names, in order. `±` is the worktree's change count.
-const COLUMNS: [&str; 7] = ["state", "agent", "project", "branch", "age", "±", "note"];
+/// The column names, in order. `±` is the worktree's change count, and
+/// `tokens` what the agent says it has read and written.
+const COLUMNS: [&str; 8] = ["state", "agent", "project", "branch", "age", "±", "tokens", "note"];
+
+/// Where the note is, which is the column that takes what is left.
+const NOTE: usize = 7;
 
 /// The widest the agent, project and branch columns grow before clipping,
 /// so one long branch name cannot take the note's room from every row.
@@ -268,7 +272,7 @@ impl Table<'_> {
     pub fn rows(&self, cols: usize) -> (String, Vec<crate::picker::Row>) {
         use crate::paint::width_of;
         let entries = self.roster.sorted();
-        let cells: Vec<[String; 7]> = entries
+        let cells: Vec<[String; 8]> = entries
             .iter()
             .map(|e| {
                 let status = self.roster.row_status(e);
@@ -294,13 +298,16 @@ impl Table<'_> {
                     self.roster.work_of(e).unwrap_or_default().to_owned(),
                     age,
                     changed,
+                    e.tokens.map_or_else(String::new, |t| {
+                        format!("{} in {} out", compact(t.input), compact(t.output))
+                    }),
                     e.note.clone().unwrap_or_default(),
                 ]
             })
             .collect();
 
         // Each column as wide as its widest cell or its name, capped.
-        let mut widths: [usize; 7] = std::array::from_fn(|c| {
+        let mut widths: [usize; 8] = std::array::from_fn(|c| {
             cells.iter().map(|r| width_of(&r[c])).chain([width_of(COLUMNS[c])]).max().unwrap_or(0)
         });
         for (c, cap) in [1, 2, 3].into_iter().zip(CAPS) {
@@ -309,25 +316,26 @@ impl Table<'_> {
         // A column nobody has a value for is not drawn: no runs have a branch
         // in a project that uses no worktrees, and a header over an empty
         // column is a promise the rows do not keep.
-        let mut drawn: [bool; 7] =
+        let mut drawn: [bool; 8] =
             std::array::from_fn(|c| c < 2 || cells.iter().any(|r| !r[c].is_empty()));
-        let used = |drawn: &[bool; 7], widths: &[usize; 7]| {
-            (0..6).filter(|c| drawn[*c]).map(|c| widths[c] + SEP.len()).sum::<usize>()
+        let used = |drawn: &[bool; 8], widths: &[usize; 8]| {
+            (0..NOTE).filter(|c| drawn[*c]).map(|c| widths[c] + SEP.len()).sum::<usize>()
         };
-        // Narrow screens give up the note, then the branch, then the project.
-        for drop in [6, 3, 2] {
-            if !drawn[6] || cols.saturating_sub(used(&drawn, &widths)) >= MIN_NOTE {
+        // Narrow screens give up the note, then the branch, then the tokens,
+        // then the project.
+        for drop in [NOTE, 3, 6, 2] {
+            if !drawn[NOTE] || cols.saturating_sub(used(&drawn, &widths)) >= MIN_NOTE {
                 break;
             }
             drawn[drop] = false;
         }
-        if drawn[6] {
-            widths[6] = cols.saturating_sub(used(&drawn, &widths));
+        if drawn[NOTE] {
+            widths[NOTE] = cols.saturating_sub(used(&drawn, &widths));
         }
 
-        let line = |cells: &[String; 7]| {
+        let line = |cells: &[String; 8]| {
             let mut out = String::new();
-            for c in (0..7).filter(|c| drawn[*c]) {
+            for c in (0..8).filter(|c| drawn[*c]) {
                 if !out.is_empty() {
                     out.push_str(SEP);
                 }
@@ -388,6 +396,20 @@ impl Table<'_> {
             .spanning()
             .saying_when_empty("no runs")
             .entering("goes to it")
+    }
+}
+
+/// A token count in at most four characters, the way the agent's own footer
+/// writes it: `950`, `7.2k`, `96k`, `1.3M`.
+fn compact(n: u64) -> String {
+    // Integer arithmetic, so a count never rounds up past its unit's edge
+    // into `1000k`.
+    match n {
+        0..1_000 => n.to_string(),
+        1_000..10_000 => format!("{}.{}k", n / 1_000, n % 1_000 / 100),
+        10_000..1_000_000 => format!("{}k", n / 1_000),
+        1_000_000..10_000_000 => format!("{}.{}M", n / 1_000_000, n % 1_000_000 / 100_000),
+        _ => format!("{}M", n / 1_000_000),
     }
 }
 
@@ -704,6 +726,47 @@ mod tests {
         let panel = dashboard(&roster, Rect::new(0, 0, 30, 12)).expect("fits");
         let row = &panel.lines[4];
         assert!(row.contains("waiting") && row.contains("fix-tests"), "{row:?}");
+    }
+
+    /// What an agent has spent is a column of its own, written the way the
+    /// agent's footer writes it, and empty -- not zero -- for a harness that
+    /// does not count. With nobody counting, there is no column at all.
+    #[test]
+    fn the_tokens_column_shows_what_a_counting_agent_has_spent() {
+        let (_, mut roster) =
+            log_of(&[started(1, run(1), "fix-tests"), started(2, run(2), "by-hand")]);
+        let none = dashboard(&roster, Rect::new(0, 0, 100, 20)).expect("fits");
+        assert!(!none.lines[3].contains("tokens"), "nobody counts: {:?}", none.lines[3]);
+
+        roster.adopt_tokens(&[artm_proto::RunTokens {
+            run: run(1),
+            tokens: artm_proto::TokenCount { input: 96_400, cached: 80_000, output: 7_250 },
+        }]);
+        let panel = dashboard(&roster, Rect::new(0, 0, 100, 20)).expect("fits");
+        let text = panel.lines.join("\n");
+        assert!(panel.lines[3].contains("tokens"), "{text}");
+        let counted = panel.lines.iter().find(|l| l.contains("fix-tests")).expect("{text}");
+        assert!(counted.contains("96k in 7.2k out"), "{counted:?}");
+        let by_hand = panel.lines.iter().find(|l| l.contains("by-hand")).expect("{text}");
+        assert!(!by_hand.contains(" in ") && !by_hand.contains('0'), "{by_hand:?}");
+    }
+
+    /// Four characters at most, never rounded up across a unit's edge.
+    #[test]
+    fn a_token_count_is_written_short() {
+        for (n, s) in [
+            (0, "0"),
+            (950, "950"),
+            (1_000, "1.0k"),
+            (7_250, "7.2k"),
+            (9_999, "9.9k"),
+            (96_400, "96k"),
+            (999_999, "999k"),
+            (1_300_000, "1.3M"),
+            (42_000_000, "42M"),
+        ] {
+            assert_eq!(compact(n), s, "{n}");
+        }
     }
 
     /// Nothing folded yet is a fact, not an error.

@@ -411,6 +411,13 @@ pub async fn drive<P: Provider, S: ShellSide>(
             say(updates, Update::Entry(Entry::Note { text }));
         }
         let ledger = provider.ledger();
+        // For the multiplexer too, which shows it on its dashboard: noted
+        // here and sent with the next state report, never on its own.
+        reporter.set_tokens(artm_proto::TokenCount {
+            input: ledger.usage.prompt_tokens(),
+            cached: ledger.usage.cache_read_input_tokens,
+            output: ledger.usage.output_tokens,
+        });
         say(
             updates,
             Update::Tokens(Tokens {

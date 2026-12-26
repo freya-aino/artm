@@ -65,6 +65,9 @@ pub struct RunRecord {
     /// When the run last changed state, for `duration_in_prev_ms`.
     pub state_since_ms: u64,
     pub question: Option<String>,
+    /// What the harness last said it has spent, in total. `None` for one
+    /// that has never said, which is every harness but artm's own today.
+    pub tokens: Option<artm_proto::TokenCount>,
     pub summary: Option<String>,
     /// Why artm stopped it, when it did.
     pub stop_reason: Option<String>,
@@ -333,6 +336,7 @@ mod tests {
             started_ms: 0,
             state_since_ms: 0,
             question: None,
+            tokens: None,
             summary: None,
             stop_reason: None,
             exit_code: None,

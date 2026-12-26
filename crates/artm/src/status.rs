@@ -492,6 +492,10 @@ pub struct RosterEntry {
     /// parsed. Cleared by any transition that does not carry one, because a
     /// note is about the state it was reported with.
     pub note: Option<String>,
+    /// What the agent says it has spent, as of the daemon's last answer.
+    /// `None` for a harness that does not count, which is a row with an empty
+    /// cell and not a row that spent nothing.
+    pub tokens: Option<artm_proto::TokenCount>,
     pub exit_code: Option<i32>,
     /// The worktree this agent is working in, once the inventory has said.
     ///
@@ -534,6 +538,7 @@ impl RosterEntry {
             urgency: Urgency::default(),
             since_ms: None,
             note: None,
+            tokens: None,
             exit_code: None,
             worktree: None,
             placeholder: false,
@@ -840,6 +845,9 @@ pub struct Roster {
     /// Runs the last `AgentNotes` did not describe, by the same argument. See
     /// [`Self::wants_notes`].
     unnoted: std::collections::BTreeSet<RunId>,
+    /// Whether a state has changed since the client last asked what every
+    /// agent has spent. See [`Self::wants_tokens`].
+    tokens_stale: bool,
     /// Which finished runs this viewer has looked at.
     ///
     /// **The client's, and never the daemon's.** Seen-ness is a fact about a
@@ -1157,6 +1165,32 @@ impl Roster {
         self.entries.iter().any(|e| e.since_ms.is_none() && !self.unnoted.contains(&e.run))
     }
 
+    /// Take what the daemon says each agent has spent. Runs it does not
+    /// mention keep what they had: a harness that stopped counting has not
+    /// un-spent anything.
+    pub fn adopt_tokens(&mut self, tokens: &[artm_proto::RunTokens]) {
+        for t in tokens {
+            if let Some(e) = self.entries.iter_mut().find(|e| e.run == t.run) {
+                e.tokens = Some(t.tokens);
+            }
+        }
+    }
+
+    /// Whether the counts are worth asking for again, which they are after
+    /// any state change: a harness sends its count just ahead of the state
+    /// that ends a turn, so a change is when there is a new one. Cleared by
+    /// asking, not by the answer, so a change that lands while a question is
+    /// out is asked about once more.
+    #[must_use]
+    pub const fn wants_tokens(&self) -> bool {
+        self.tokens_stale
+    }
+
+    /// The question has gone out. See [`Self::wants_tokens`].
+    pub const fn tokens_asked(&mut self) {
+        self.tokens_stale = false;
+    }
+
     /// Whether any agent is still missing the facts only the inventory has.
     ///
     /// What the client asks before asking the daemon again: an agent heard of
@@ -1338,6 +1372,7 @@ impl Roster {
                 duration_in_prev_ms,
             } => {
                 let _ = duration_in_prev_ms;
+                self.tokens_stale = true;
                 // An agreeing report for something already parked: the
                 // corroboration the damping is waiting for.
                 if let Some(h) = self.held.iter_mut().find(|h| h.run == *run && h.to == *to) {
@@ -1381,6 +1416,7 @@ impl Roster {
                 }
             }
             RunEvent::Finished { run, code, outcome, .. } => {
+                self.tokens_stale = true;
                 self.held.retain(|h| h.run != *run);
                 // A run that has finished *again* is a finish nobody has
                 // looked at, whatever was true of the last one.
@@ -2279,6 +2315,33 @@ mod tests {
         // The two that mean *this row wants you*, loudest in both tables.
         assert_eq!(RowStatus::Awaiting.ascii_glyph(), '!');
         assert_eq!(RowStatus::Working.ascii_glyph(), '*');
+    }
+
+    /// The counts are worth asking for after a state change, since a
+    /// harness sends its count just ahead of one; asking settles it, and a
+    /// change while the question is out makes it worth asking again.
+    #[test]
+    fn a_state_change_makes_the_token_counts_worth_asking_for() {
+        let mut r = Roster::new();
+        assert!(!r.wants_tokens(), "nothing has happened");
+        r.apply(&started(1, 1, "fix"));
+        assert!(!r.wants_tokens(), "a start is not the end of a turn");
+        r.apply(&changed(2, 1, TaskState::AwaitingInput, Confidence::Certain, Urgency::High));
+        assert!(r.wants_tokens());
+        r.tokens_asked();
+        assert!(!r.wants_tokens());
+        r.apply(&changed(3, 1, TaskState::Working, Confidence::Certain, Urgency::Low));
+        assert!(r.wants_tokens(), "changed again while the answer was on its way");
+        r.adopt_tokens(&[artm_proto::RunTokens {
+            run: run(1),
+            tokens: artm_proto::TokenCount { input: 5, cached: 0, output: 1 },
+        }]);
+        assert_eq!(r.entries().next().and_then(|e| e.tokens).map(|t| t.input), Some(5));
+        r.adopt_tokens(&[]);
+        assert!(
+            r.entries().next().and_then(|e| e.tokens).is_some(),
+            "an answer that leaves a run out does not un-spend it"
+        );
     }
 
     #[test]

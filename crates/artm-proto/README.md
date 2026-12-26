@@ -33,9 +33,22 @@ The protocol's rules and reasoning are in [SPEC.md](SPEC.md).
 | `tests/golden.rs` | Byte-level encoding pins | 34 |
 
 **89 tests, all passing** (was 52 before the pruning pass: 43 unit + 9 golden).
-`PROTO_MAJOR = 0`, `PROTO_MINOR = 12`.
+`PROTO_MAJOR = 0`, `PROTO_MINOR = 14`.
 
-The minor is at 12 because of `DaemonMsg::DetachedBecause`, on
+The minor is at 14 because of `ClientMsg::ReportAgentTokens`,
+`ClientMsg::ListAgentTokens` and `DaemonMsg::AgentTokens`, on
+`Features::AGENT_TOKENS` (**bit 27**): what each agent has spent, as its
+harness counts it — input (cached included), cached, output — so the
+dashboard can show it. Tokens and not money, deliberately. A message of its
+own rather than a field on `AgentReport`, for the reason minor 11 gives, and
+asked for rather than pushed as a `RunEvent`, because a new variant in the event
+stream is a decode failure at every subscriber that predates it; a client
+re-asks after a state change, which every turn ends in. Minor 13 was
+`ListAgentNotes` and `AgentNotes` on bit 26. Both 14 and bit 27 were taken as
+the next free numbers on the branch that added them and are to be re-checked
+against the central allocation when it merges.
+
+The minor was at 12 because of `DaemonMsg::DetachedBecause`, on
 `Features::DETACH_REASON` (**bit 25**): a detach that names what ended the
 attachment, now that a session can end *underneath* one — `artmd` ends a session
 when its last pane exits. `DetachReason` says either `LastPaneExited { pane,

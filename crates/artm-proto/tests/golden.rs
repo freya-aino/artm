@@ -232,6 +232,8 @@ fn every_client_msg() -> Vec<ClientMsg> {
             says: artm_proto::AgentClaim::State(agent_report()),
         },
         ClientMsg::ListAgentNotes,
+        ClientMsg::ReportAgentTokens { token: "1.1".to_owned(), tokens: token_count() },
+        ClientMsg::ListAgentTokens,
     ];
     for m in &all {
         match m {
@@ -262,7 +264,9 @@ fn every_client_msg() -> Vec<ClientMsg> {
             | ClientMsg::RemoveWorktree { .. }
             | ClientMsg::ListWorktreeChanges
             | ClientMsg::CheckedAgentReport { .. }
-            | ClientMsg::ListAgentNotes => {}
+            | ClientMsg::ListAgentNotes
+            | ClientMsg::ReportAgentTokens { .. }
+            | ClientMsg::ListAgentTokens => {}
         }
     }
     all
@@ -318,6 +322,10 @@ fn every_daemon_msg() -> Vec<DaemonMsg> {
             },
         },
         DaemonMsg::AgentNotes(vec![agent_note()]),
+        DaemonMsg::AgentTokens(vec![artm_proto::RunTokens {
+            run: artm_core::RunId::from_parts(0, 1),
+            tokens: token_count(),
+        }]),
     ];
     for m in &all {
         match m {
@@ -342,7 +350,8 @@ fn every_daemon_msg() -> Vec<DaemonMsg> {
             | DaemonMsg::WorktreeList { .. }
             | DaemonMsg::WorktreeChanges(_)
             | DaemonMsg::DetachedBecause { .. }
-            | DaemonMsg::AgentNotes(_) => {}
+            | DaemonMsg::AgentNotes(_)
+            | DaemonMsg::AgentTokens(_) => {}
         }
     }
     all
@@ -374,6 +383,10 @@ fn agent_note() -> artm_proto::AgentNote {
         state_since_ms: 1,
         note: Some("y?".to_owned()),
     }
+}
+
+fn token_count() -> artm_proto::TokenCount {
+    artm_proto::TokenCount { input: 1, cached: 2, output: 3 }
 }
 
 fn worktree_changed() -> artm_proto::WorktreeChanged {
@@ -857,6 +870,25 @@ fn agent_notes_are_pinned() {
     pin(&DaemonMsg::AgentNotes(vec![agent_note()]), "15018180808010010102793f");
 }
 
+/// What each agent has spent. Pinned whole for the same reason: tag 22 on
+/// the daemon's side, and the body is the run and the input, cached and
+/// output counts, in that order. The report that carries one the other way
+/// is tag 28, the token and then the same three counts.
+#[test]
+fn agent_tokens_are_pinned() {
+    pin(
+        &DaemonMsg::AgentTokens(vec![artm_proto::RunTokens {
+            run: artm_core::RunId::from_parts(0, 1),
+            tokens: token_count(),
+        }]),
+        "16018180808010010203",
+    );
+    pin(
+        &ClientMsg::ReportAgentTokens { token: "1.1".to_owned(), tokens: token_count() },
+        "1c03312e31010203",
+    );
+}
+
 /// The reasons a daemon ends an attachment, in their wire order.
 #[test]
 fn every_detach_reason_keeps_its_tag() {
@@ -899,13 +931,13 @@ fn a_state_change_event_is_pinned() {
 #[test]
 fn every_client_msg_variant_keeps_its_tag() {
     pin_tags("ClientMsg", &every_client_msg());
-    assert_eq!(every_client_msg().len(), 28, "ClientMsg's variant count is itself pinned");
+    assert_eq!(every_client_msg().len(), 30, "ClientMsg's variant count is itself pinned");
 }
 
 #[test]
 fn every_daemon_msg_variant_keeps_its_tag() {
     pin_tags("DaemonMsg", &every_daemon_msg());
-    assert_eq!(every_daemon_msg().len(), 22, "DaemonMsg's variant count is itself pinned");
+    assert_eq!(every_daemon_msg().len(), 23, "DaemonMsg's variant count is itself pinned");
 }
 
 /// The probe's verdict is the one field of a `ProviderStatus` a script would
@@ -1105,15 +1137,17 @@ fn feature_bits_keep_their_values() {
     // Bit 26: what each agent last said, for a client that attached after.
     // Taken as the next free bit on its branch; see `PROTO_MINOR`.
     assert_eq!(Features::AGENT_NOTES.bits(), 1 << 26);
+    // Bit 27: what each agent has spent, in tokens. Taken the same way.
+    assert_eq!(Features::AGENT_TOKENS.bits(), 1 << 27);
     assert_eq!(
         Features::all().bits(),
-        0x7ff_00ff,
-        "nineteen bits are allocated; a twentieth means a bit was taken without \
+        0xfff_00ff,
+        "twenty bits are allocated; a twenty-first means a bit was taken without \
          a golden, or taken out of the range reserved for the turn protocol"
     );
     // The set is exchanged as a transparent u32, so the width is wire too.
     pin(&Features::SCROLLBACK, "40");
-    pin(&Features::all(), "ff81fc3f");
+    pin(&Features::all(), "ff81fc7f");
     // No bit is allocated twice. `bitflags` is happy to define two names for
     // one value, and every other assertion in this test passes when it does.
     let named = [
@@ -1136,6 +1170,7 @@ fn feature_bits_keep_their_values() {
         Features::REPORT_RULES,
         Features::DETACH_REASON,
         Features::AGENT_NOTES,
+        Features::AGENT_TOKENS,
     ];
     let mut union = Features::empty();
     for f in named {
@@ -1279,10 +1314,10 @@ fn a_peer_that_did_not_negotiate_a_bit_is_never_sent_a_message_that_rides_it() {
     let bare = Negotiated { features: Features::empty(), codec: Codec::Postcard, proto_minor: 0 };
     let gated = every_daemon_msg().iter().filter(|m| !bare.allows(m.required_feature())).count();
     assert_eq!(
-        gated, 10,
+        gated, 11,
         "Events, Passthrough, Snapshot, ProviderStatus, SessionPaths, AgentList, \
-         WorktreeList, WorktreeChanges, DetachedBecause and AgentNotes are the \
-         gated daemon messages"
+         WorktreeList, WorktreeChanges, DetachedBecause, AgentNotes and AgentTokens \
+         are the gated daemon messages"
     );
     assert!(bare.allows(DaemonMsg::Detached.required_feature()));
 }
@@ -1505,6 +1540,7 @@ fn minor_history() -> Vec<(u16, Features)> {
         (11, Features::REPORT_RULES),
         (12, Features::DETACH_REASON),
         (13, Features::AGENT_NOTES),
+        (14, Features::AGENT_TOKENS),
     ]
 }
 

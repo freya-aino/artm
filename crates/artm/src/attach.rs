@@ -95,7 +95,7 @@ use crate::client::Client;
 use crate::copy::{self, Motion, Shape, Toward, Visual};
 use crate::keys::{Dispatch, InputRouter};
 use crate::mirror::Mirror;
-use crate::paint::Painter;
+use crate::paint::{Painter, StyledLine};
 use crate::pending::Listing;
 use crate::picker::{Choice, Picked, Picker};
 use crate::prompt::{Answer, Confirm, Prompt};
@@ -770,35 +770,128 @@ impl Priority {
 }
 
 /// One piece of the status row, with how badly it wants to be there.
+/// How a status segment is drawn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Look {
+    /// The terminal's own foreground.
+    #[default]
+    Plain,
+    /// Dimmed: a standing fact the screen says anyway.
+    Quiet,
+    /// Bold, in the terminal's own colours: the mode while typing goes to the
+    /// pane, which is the mode nobody needs warning about.
+    Strong,
+    /// In a colour, for a count whose glyph is a state's.
+    Tinted(artm_grid::Color),
+    /// A filled chip: reverse video in a colour, padded by a column each side.
+    ///
+    /// Reverse video and not a background, so a chip is filled on a terminal
+    /// that has sixteen colours and no triples — the colour becomes the
+    /// background and the terminal's own background becomes the text, which
+    /// is the one pairing certain to read on whatever the terminal is.
+    Chip(artm_grid::Color),
+}
+
+impl Look {
+    /// Whether this is a word rather than a count. Two counts sit a space
+    /// apart, as the sidebar's tallies do, and a chip is a space from anything
+    /// because its fill already separates it; everything else is a `·` apart.
+    const fn is_word(self) -> bool {
+        matches!(self, Self::Plain | Self::Quiet | Self::Strong)
+    }
+}
+
+/// One piece of the status row, with how badly the row wants to keep it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Segment {
     pub priority: Priority,
     pub text: String,
+    pub look: Look,
+    /// On the right of the row rather than the left: *where you are*, which
+    /// reads from the right edge the way a path does, apart from *what wants
+    /// you*, which reads from the left.
+    pub right: bool,
 }
 
 impl Segment {
     fn new(priority: Priority, text: impl Into<String>) -> Self {
-        Self { priority, text: text.into() }
+        Self { priority, text: text.into(), look: Look::Plain, right: false }
     }
 
-    /// Join what fits into `cols` display columns, dropping whole segments
+    const fn look(mut self, look: Look) -> Self {
+        self.look = look;
+        self
+    }
+
+    const fn on_right(mut self) -> Self {
+        self.right = true;
+        self
+    }
+
+    /// What this segment occupies on the row.
+    fn shown(&self) -> String {
+        match self.look {
+            Look::Chip(_) => format!(" {} ", self.text),
+            _ => self.text.clone(),
+        }
+    }
+
+    fn span(&self) -> crate::paint::Span {
+        use artm_grid::{Attrs, Color};
+        let (fg, attrs) = match self.look {
+            Look::Plain => (Color::DEFAULT, Attrs::empty()),
+            Look::Quiet => (Color::DEFAULT, Attrs::DIM),
+            Look::Strong => (Color::DEFAULT, Attrs::BOLD),
+            Look::Tinted(c) => (c, Attrs::empty()),
+            Look::Chip(c) => (c, Attrs::REVERSE | Attrs::BOLD),
+        };
+        crate::paint::Span { text: self.shown(), fg, attrs }
+    }
+
+    /// The separator between two neighbours in one zone.
+    fn between(a: &Self, b: &Self) -> &'static str {
+        let chip = |s: &Self| matches!(s.look, Look::Chip(_));
+        if chip(a) || chip(b) || (!a.look.is_word() && !b.look.is_word()) { " " } else { " · " }
+    }
+
+    /// How wide one zone is, separators included.
+    fn zone_width(zone: &[&Self]) -> usize {
+        let text: usize = zone.iter().map(|s| crate::paint::width_of(&s.shown())).sum();
+        let seps: usize =
+            zone.windows(2).map(|w| crate::paint::width_of(Self::between(w[0], w[1]))).sum();
+        text + seps
+    }
+
+    /// Join what fits into `cols` display columns, as text.
+    ///
+    /// [`Self::compose_line`] with the styling dropped, which is what a test
+    /// asserts a user would read.
+    #[must_use]
+    pub fn compose(segments: &[Self], cols: usize) -> String {
+        Self::compose_line(segments, cols).text().trim_end().to_owned()
+    }
+
+    /// Lay out what fits into `cols` display columns, dropping whole segments
     /// lowest-priority first.
     ///
     /// **Whole segments, and never a cut word.** A row clipped mid-sentence is
     /// worse than one sentence short: the user cannot tell whether the rest
     /// said something that changes its meaning, and
     /// `"the agents pane takes no typ"` reads as a bug rather than as a
-    /// refusal. What was dropped is marked with a trailing `…` so that a short
-    /// row is visibly short.
+    /// refusal. What was dropped is marked with a trailing `…` on the left
+    /// zone, so that a short row is visibly short.
     ///
     /// **A note that will not fit beside anything gets the whole row.** A user
     /// who has just pressed a key cares about nothing else that frame, and the
     /// mode indicator is two letters they can rediscover by pressing `<Esc>`.
+    ///
+    /// The right zone is pushed against the right edge, at least [`GAP`]
+    /// columns clear of the left; the left zone reads from the left edge.
     #[must_use]
-    pub fn compose(segments: &[Self], cols: usize) -> String {
-        const SEP: &str = " · ";
+    pub fn compose_line(segments: &[Self], cols: usize) -> StyledLine {
+        const GAP: usize = 2;
         if cols == 0 || segments.is_empty() {
-            return String::new();
+            return StyledLine::default();
         }
         // `None` once a segment has been dropped, so the surviving ones keep
         // their composed order without being re-sorted back into it.
@@ -808,31 +901,63 @@ impl Segment {
         let mut order: Vec<usize> = (0..segments.len()).collect();
         order.sort_by_key(|&i| segments[i].priority);
 
-        let width = |keep: &[Option<&Self>]| -> usize {
-            let live = keep.iter().flatten().count();
-            let text: usize = keep.iter().flatten().map(|s| crate::paint::width_of(&s.text)).sum();
-            text + live.saturating_sub(1) * crate::paint::width_of(SEP)
+        fn zones<'s>(keep: &[Option<&'s Segment>]) -> (Vec<&'s Segment>, Vec<&'s Segment>) {
+            keep.iter().flatten().copied().partition(|s| !s.right)
+        }
+        let width = |keep: &[Option<&Self>], marker: usize| -> usize {
+            let (left, right) = zones(keep);
+            let l = Self::zone_width(&left) + marker;
+            let r = Self::zone_width(&right);
+            if right.is_empty() {
+                l
+            } else if left.is_empty() && marker == 0 {
+                r
+            } else {
+                l + GAP + r
+            }
         };
 
         let mut dropped = 0usize;
         for &i in &order {
-            if width(&keep) <= cols || keep.iter().flatten().count() <= 1 {
+            let marker = usize::from(dropped > 0);
+            if width(&keep, marker) <= cols || keep.iter().flatten().count() <= 1 {
                 break;
             }
             keep[i] = None;
             dropped += 1;
         }
-
         let marker = if dropped > 0 { "…" } else { "" };
-        let budget = cols.saturating_sub(crate::paint::width_of(marker));
+        let (left, right) = zones(&keep);
         // Still too wide with one segment left: that one segment is a sentence
         // longer than the terminal, so it is clipped rather than dropped --
         // half a refusal beats none, and `clip` marks the cut itself.
-        let joined = keep.iter().flatten().map(|s| s.text.as_str()).collect::<Vec<_>>().join(SEP);
-        if crate::paint::width_of(&joined) > budget {
-            return crate::status::clip(&joined, u16::try_from(cols).unwrap_or(u16::MAX));
+        if width(&keep, crate::paint::width_of(marker)) > cols {
+            let only: Vec<String> = keep.iter().flatten().map(|s| s.text.clone()).collect();
+            let text =
+                crate::status::clip(&only.join(" · "), u16::try_from(cols).unwrap_or(u16::MAX));
+            return StyledLine::plain(text);
         }
-        format!("{joined}{marker}")
+
+        let mut line = StyledLine::default();
+        for (i, s) in left.iter().enumerate() {
+            if i > 0 {
+                line.push(crate::paint::Span::plain(Self::between(left[i - 1], s)));
+            }
+            line.push(s.span());
+        }
+        line.push(crate::paint::Span::plain(marker));
+        if !right.is_empty() {
+            let used = Self::zone_width(&left) + crate::paint::width_of(marker);
+            let pad = cols.saturating_sub(used + Self::zone_width(&right));
+            line.push(crate::paint::Span::plain(" ".repeat(pad)));
+            for (i, s) in right.iter().enumerate() {
+                if i > 0 {
+                    line.push(crate::paint::Span::plain(Self::between(right[i - 1], s)));
+                }
+                line.push(s.span());
+            }
+        }
+        line
     }
 }
 
@@ -4965,7 +5090,7 @@ impl<D: Duplex> Attachment<D> {
         self.note_seen();
         let panel = self.panel();
         self.painter.set_panel(panel);
-        let status = self.status_line();
+        let status = self.status_row();
         let cursor = self.cursor();
         let content = crate::paint::compose_panes(
             &self.bench,
@@ -4975,7 +5100,7 @@ impl<D: Duplex> Attachment<D> {
             self.screen,
         );
         let highlight = self.highlight();
-        self.painter.paint(backend, &self.bench, &content, &status, cursor, &highlight)?;
+        self.painter.paint_line(backend, &self.bench, &content, &status, cursor, &highlight)?;
         Ok(())
     }
 
@@ -5257,7 +5382,13 @@ impl<D: Duplex> Attachment<D> {
     /// end of the row.
     #[must_use]
     pub fn status_line(&self) -> String {
-        Segment::compose(&self.status_segments(), usize::from(self.screen.cols))
+        self.status_row().text().trim_end().to_owned()
+    }
+
+    /// The status row as it is drawn, in its colours.
+    #[must_use]
+    pub fn status_row(&self) -> StyledLine {
+        Segment::compose_line(&self.status_segments(), usize::from(self.screen.cols))
     }
 
     /// The status row as prioritised segments, before any of it is dropped.
@@ -5279,15 +5410,19 @@ impl<D: Duplex> Attachment<D> {
     /// durability -- the more a segment is a standing fact about the session,
     /// the more cheaply it can go, because the screen says it anyway.
     fn status_segments(&self) -> Vec<Segment> {
-        // A quarter of the row for the words, which is roughly what
-        // `2 waiting · 3 working` needs at 80 columns and never at 40.
-        let mut out = vec![
-            Segment::new(Priority::Mode, self.router.mode().indicator()),
-            Segment::new(
-                Priority::Roster,
-                self.roster.summary_in(usize::from(self.screen.cols) / 4),
-            ),
-        ];
+        let brand = artm_term::Brand::new(self.appearance, self.caps.truecolor);
+        // The mode, as a chip in artm's own colour whenever keys do something
+        // other than reach the pane. Insert is the mode nobody needs warning
+        // about, so it is the one drawn in the terminal's own colours; every
+        // other mode is the one where `j` does not type a `j`.
+        let mode = self.router.mode();
+        let mut out =
+            vec![Segment::new(Priority::Mode, mode.indicator()).look(if mode.passes_to_pane() {
+                Look::Strong
+            } else {
+                Look::Chip(brand.accent)
+            })];
+        out.extend(self.attention_segments());
         // **The pointer to the keyboard, which the product had nowhere.**
         // `help.rs` reads the live keymap and builds the best which-key panel in
         // this category, and nothing told the user it existed. Zellij's
@@ -5299,25 +5434,36 @@ impl<D: Duplex> Attachment<D> {
         if !self.help_seen
             && let Some(chord) = self.router.keymap().chord_for(Mode::Normal, "view.which_key")
         {
-            out.push(Segment::new(Priority::HINT, format!("{chord} keys")));
+            out.push(
+                Segment::new(Priority::HINT, format!("{chord} keys")).look(Look::Quiet).on_right(),
+            );
         }
         if !self.session_name.is_empty() {
-            out.push(Segment::new(Priority::Session, &self.session_name));
+            out.push(Segment::new(Priority::Session, &self.session_name).on_right());
         }
-        if self.session.is_some() {
-            out.push(Segment::new(Priority::Tabs, tabs(&self.window_order(), self.active_window)));
+        // Only when there is more than one: `tabs [1]` beside a project that
+        // has one window is a segment of row spent saying nothing, and the
+        // sidebar draws no tab rows for one window either.
+        if self.session.is_some() && self.window_order().len() > 1 {
+            out.push(
+                Segment::new(Priority::Tabs, tabs(&self.window_order(), self.active_window))
+                    .on_right(),
+            );
         }
         if let Some(turn) = self.turn_summary() {
             out.push(Segment::new(Priority::Turn, turn));
         }
-        out.push(Segment::new(
-            Priority::Lease,
-            format!(
-                "{}: {}",
-                self.bench.focus().title(),
-                self.bench.lease_of(self.bench.focus()).describe()
-            ),
-        ));
+        out.push(
+            Segment::new(
+                Priority::Lease,
+                format!(
+                    "{}: {}",
+                    self.bench.focus().title(),
+                    self.bench.lease_of(self.bench.focus()).describe()
+                ),
+            )
+            .look(Look::Quiet),
+        );
         if let Some(back) = self.scrolled_back() {
             // A screen showing the past must say so. Without this the only
             // difference between a scrolled pane and a hung one is that the
@@ -5333,6 +5479,83 @@ impl<D: Duplex> Attachment<D> {
         }
         if let Some((note, _)) = &self.note {
             out.push(Segment::new(Priority::Note, note));
+        }
+        out
+    }
+
+    /// The agents that want you, and the ones that are busy, as the row's
+    /// left zone after the mode.
+    ///
+    /// **Waiting is a chip in the attention colour**, `◐ 1 waiting`, and it
+    /// is there only while something is: the colour the product reserves for
+    /// "artm needs you" is spent on the status row exactly when artm does.
+    /// The other counts are the same glyphs as the sidebar's tallies, in the
+    /// same colours, and only above zero, because `0 working` is a number
+    /// nobody acts on.
+    ///
+    /// A *maybe* keeps its qualifier: `(+1?)` beside the chip, never folded
+    /// into it, for the rule that an uncertain state never renders like a
+    /// certain one.
+    fn attention_segments(&self) -> Vec<Segment> {
+        use crate::status::RowStatus;
+        let (mut certain, mut maybe) = (0usize, 0usize);
+        let mut counts: Vec<(RowStatus, usize)> = Vec::new();
+        for e in self.roster.entries() {
+            let status = self.roster.row_status(e);
+            if status == RowStatus::Awaiting {
+                if e.confidence == artm_core::Confidence::Certain {
+                    certain += 1;
+                } else {
+                    maybe += 1;
+                }
+                continue;
+            }
+            match counts.iter_mut().find(|(s, _)| *s == status) {
+                Some((_, n)) => *n += 1,
+                None => counts.push((status, 1)),
+            }
+        }
+        let colour = |s: RowStatus| {
+            s.colour(self.appearance).map_or(artm_grid::Color::DEFAULT, artm_grid::Color::indexed)
+        };
+        let mut out = Vec::new();
+        if certain > 0 {
+            let glyph = RowStatus::Awaiting.glyph();
+            out.push(
+                Segment::new(Priority::Roster, format!("{glyph} {certain} waiting"))
+                    .look(Look::Chip(colour(RowStatus::Awaiting))),
+            );
+        }
+        if maybe > 0 {
+            let words = if certain > 0 {
+                format!("(+{maybe}?)")
+            } else {
+                format!("{}? {maybe} waiting?", RowStatus::Awaiting.glyph())
+            };
+            out.push(
+                Segment::new(Priority::Roster, words)
+                    .look(Look::Tinted(colour(RowStatus::Awaiting))),
+            );
+        }
+        // In the sidebar's own order, and only the states somebody acts on: a
+        // seen finish, an idle prompt and a kill are history, not news.
+        for status in RowStatus::ALL {
+            if matches!(
+                status,
+                RowStatus::Awaiting
+                    | RowStatus::Finished
+                    | RowStatus::Idle
+                    | RowStatus::Starting
+                    | RowStatus::Killed
+            ) {
+                continue;
+            }
+            if let Some((_, n)) = counts.iter().find(|(s, _)| *s == status) {
+                out.push(
+                    Segment::new(Priority::Roster, format!("{} {n}", status.glyph()))
+                        .look(Look::Tinted(colour(status))),
+                );
+            }
         }
         out
     }
@@ -6700,7 +6923,8 @@ mod tests {
         .expect("say");
         let (_exit, _b) = drive(&mut a, &[]);
         let working = a.status_line();
-        assert!(working.contains("1 working"), "one run is going: {working:?}");
+        let going = format!("{} 1", TaskState::Working.glyph());
+        assert!(working.contains(&going), "one run is going: {working:?}");
 
         a.absorb(&DaemonMsg::Events(vec![quiesced(3, run)])).expect("absorb");
         a.settle_states();
@@ -6717,7 +6941,7 @@ mod tests {
         let due = a.roster.next_deadline().expect("a deadline");
         assert!(a.roster.settle(due), "the deadline publishes it");
         assert!(
-            a.status_line().contains("0 working"),
+            !a.status_line().contains(&going),
             "and once it lands the row says so: {:?}",
             a.status_line()
         );
@@ -7273,28 +7497,53 @@ mod tests {
         let (a, _p, _g) = plain_shell();
         let line = a.status_line();
         assert!(line.starts_with("INSERT"), "{line}");
-        assert!(line.contains("work"), "the session must be named: {line}");
-        // **In words at this width.** `◐0 ●2` is two glyphs and two numbers
-        // with no key anywhere in the product, so a row with room for the words
-        // says the words; the glyphs are the fallback. See
-        // `Roster::summary_in`.
-        assert!(line.contains("waiting"), "the counts must be there, named: {line}");
-        assert!(line.contains("working"), "{line}");
+        assert!(line.trim_end().ends_with("work"), "the session, at the right edge: {line}");
+        // Nothing is running, so nothing is counted: `0 waiting · 0 working`
+        // was two numbers nobody acts on, on every row of every quiet session.
+        assert!(!line.contains("waiting"), "a zero is not news: {line}");
+        assert!(!line.contains(TaskState::Working.glyph()), "{line}");
     }
 
-    /// A narrow row falls back to the glyphs, which are still one distinct
-    /// glyph per state rather than colour -- so nothing is lost by falling
-    /// back, only compressed.
+    /// **Waiting is a chip in the attention colour**, there only while
+    /// something is: the colour the product reserves for "artm needs you" is
+    /// spent on the status row exactly when artm does.
     #[test]
-    fn a_narrow_status_row_falls_back_to_the_glyph_counts() {
-        let (mut a, _p, _g) = plain_shell();
-        a.screen = Size::new(44, 20);
-        let line = a.status_line();
-        assert!(
-            line.contains(TaskState::AwaitingInput.glyph()),
-            "the glyph form at 44 columns: {line}"
-        );
-        assert!(!line.contains("waiting"), "and not the words: {line}");
+    fn a_waiting_agent_is_an_amber_chip_on_the_status_row() {
+        let run = artm_core::RunId::from_parts(5, 1);
+        let (mut a, mut peer, _g) = plain_shell();
+        peer.say(&DaemonMsg::Events(vec![
+            Event {
+                seq: 1,
+                ts_ms: 0,
+                payload: Payload::Run(RunEvent::Started {
+                    run,
+                    pane: pane_id(0),
+                    label: Some("fix".to_owned()),
+                    worktree: None,
+                }),
+            },
+            Event {
+                seq: 2,
+                ts_ms: 0,
+                payload: Payload::Run(RunEvent::StateChanged {
+                    run,
+                    from: TaskState::Working,
+                    to: TaskState::AwaitingInput,
+                    confidence: artm_core::Confidence::Certain,
+                    reason: artm_proto::Reason::HarnessReported { detail: None },
+                    duration_in_prev_ms: 1,
+                    urgency: artm_core::Urgency::High,
+                }),
+            },
+        ]))
+        .expect("say");
+        let (_exit, _b) = drive(&mut a, &[]);
+        let row = a.status_row();
+        let words = format!(" {} 1 waiting ", TaskState::AwaitingInput.glyph());
+        let chip = row.spans().iter().find(|s| s.text == words).expect("the chip");
+        assert!(chip.attrs.contains(artm_grid::Attrs::REVERSE), "filled: {chip:?}");
+        let amber = crate::status::RowStatus::Awaiting.colour(a.appearance).expect("a colour");
+        assert_eq!(chip.fg, artm_grid::Color::indexed(amber), "in the attention colour");
     }
 
     /// **The pointer to the keyboard the product never had.** `help.rs` reads
@@ -7536,8 +7785,8 @@ mod tests {
         let g = grid_with("$ ", Size::new(60, 39));
         let (mut a, mut peer) = attached(vec![pane_in(0, 0)], &[(pane_id(0), &g)]);
         assert!(
-            a.status_line().contains("tabs [1]"),
-            "one tab is still drawn: {}",
+            !a.status_line().contains("tabs"),
+            "one window is no tab list, as the sidebar draws no tab row for it: {}",
             a.status_line()
         );
         peer.say(&DaemonMsg::Attached { session: Box::new(two_tabs()), epoch: 2 })
@@ -10781,7 +11030,7 @@ mod tests {
     // ------------------------------------------------ the status row's budget
 
     fn seg(priority: Priority, text: &str) -> Segment {
-        Segment { priority, text: text.to_owned() }
+        Segment::new(priority, text)
     }
 
     /// **The regression this exists for.** The row was one flat `String` and
@@ -10807,6 +11056,24 @@ mod tests {
         assert!(row.contains("INSERT"), "and the mode, which decides the next key: {row:?}");
         assert!(!row.contains("[1 2 3 4]"), "the tab ring goes first: {row:?}");
         assert!(row.ends_with('…'), "and a short row says it is short: {row:?}");
+    }
+
+    /// Where you are reads from the right edge, apart from what wants you,
+    /// and when room runs out the standing facts on the right go first.
+    #[test]
+    fn the_right_zone_is_flush_right_and_yields_before_the_news() {
+        let segments = vec![
+            seg(Priority::Mode, "NORMAL").look(Look::Chip(artm_grid::Color::indexed(6))),
+            seg(Priority::Note, "sent"),
+            seg(Priority::Session, "webshop").on_right(),
+        ];
+        let row = Segment::compose_line(&segments, 40).text();
+        assert_eq!(crate::paint::width_of(&row), 40, "the whole row: {row:?}");
+        assert!(row.starts_with(" NORMAL  sent"), "a chip is padded and a space clear: {row:?}");
+        assert!(row.ends_with("webshop"), "{row:?}");
+
+        let row = Segment::compose(&segments, 16);
+        assert!(!row.contains("webshop") && row.contains("sent"), "{row:?}");
     }
 
     /// Nothing is dropped when everything fits, and nothing is marked.

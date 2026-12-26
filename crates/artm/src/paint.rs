@@ -414,6 +414,21 @@ impl Painter {
         cursor: Option<(PaneRole, Pos, CursorShape, bool)>,
         highlight: &[(PaneRole, Rect)],
     ) -> Result<Vec<RenderOp>> {
+        let status =
+            if status.is_empty() { StyledLine::default() } else { StyledLine::plain(status) };
+        self.paint_line(backend, bench, content, &status, cursor, highlight)
+    }
+
+    /// [`Self::paint`], with a status row in colour.
+    pub fn paint_line<B: RenderBackend>(
+        &mut self,
+        backend: &mut B,
+        bench: &Workbench,
+        content: &[(PaneRole, PaneContent<'_>)],
+        status: &StyledLine,
+        cursor: Option<(PaneRole, Pos, CursorShape, bool)>,
+        highlight: &[(PaneRole, Rect)],
+    ) -> Result<Vec<RenderOp>> {
         let (_, status_row) = Workbench::split_status(self.size)?;
         // Content rects, not pane rects: the outside of every pane is its
         // frame, and a pane composed into those cells would be overwritten one
@@ -431,9 +446,6 @@ impl Painter {
         }
 
         let mut chrome = Chrome::default();
-        if !status.is_empty() {
-            chrome.overlays.push((status_row, sanitize(status), plain()));
-        }
         // The frames go in as chrome rather than being patched over the panes
         // afterwards, which is what lets the compositor see all of them at once
         // and join the column two adjacent panes share. Patching them one at a
@@ -449,6 +461,13 @@ impl Painter {
             chrome.borders.push(Frame::new(rect, weight).titled(title));
         }
         self.compositor.compose(&grids, &chrome);
+        // The status row, patched in like a locally composed pane: it is one
+        // now, with spans in colour, and `cells_of` is where a span's text is
+        // sanitized on its way to the screen.
+        if !status.spans().is_empty() {
+            let row = Rect::new(0, status_row, self.size.cols, 1);
+            self.compositor.patch(row, &cells_of(row, std::slice::from_ref(status)));
+        }
 
         // The locally composed panes, straight into the frame `compose` just
         // laid out. After it because it clears; before the highlight because

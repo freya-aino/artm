@@ -365,17 +365,26 @@ pub const DEFAULT_ENV_PASS: &[&str] =
 
 /// One run's isolation, in full.
 ///
-/// Built once per run and then read-only. The two paths it is built around are
-/// the ones the run must be able to write:
+/// Built once per run and then read-only. It is built around two paths:
 ///
 /// - `worktree` — the git worktree the run works in, from `artm-worktree`.
-/// - `run_dir` — where the shell's rc file, control FIFO, turn scripts and spill
-///   logs live. `artm-shell`'s `ShellPlan::prepare` writes into it and the shell
-///   inside the sandbox writes to the FIFO, so it is writable of necessity.
+///   Bound read-write.
+/// - `run_dir` — artm's own record of the run: `run.json`, the transcript, the
+///   spend. **Not bound at all.** Only two subdirectories of it are, read-write:
+///   [`Self::scratch_home`] (`$HOME` inside) and [`Self::shell_dir`], where the
+///   shell's rc file, control FIFO, turn scripts and spill logs live —
+///   `artm-shell`'s `ShellPlan::prepare` writes into it and the shell inside the
+///   sandbox writes to the FIFO, so it is writable of necessity.
 ///
-/// Rule 2 says those two are the *only* writable places, and rule 3 says they
-/// must actually be writable. Between them, "what can this run damage?" has a
-/// two-line answer.
+/// The run directory itself stays out of reach because artm trusts what it
+/// reads back from there: a resumed run takes its worktree from `run.json` and
+/// its history from `conversation.jsonl`. A run that could rewrite either could
+/// name `$HOME` as its next worktree, or forge a user's approval into its own
+/// history (review finding C3, 2026-12-26).
+///
+/// Rule 2 says [`Self::writable_roots`] are the *only* writable places, and
+/// rule 3 says they must actually be writable. Between them, "what can this
+/// run damage?" has a three-line answer.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SandboxProfile {
     pub worktree: PathBuf,
@@ -413,8 +422,9 @@ impl SandboxProfile {
     ///
     /// Network **off**, pids **shared** (ADR-0016), `/tmp` private, environment
     /// allow-listed, `$HOME` pointed at a scratch directory inside the run
-    /// directory rather than at the user's real home. Everything else the run
-    /// can see is read-only.
+    /// directory rather than at the user's real home. The worktree, the scratch
+    /// home and the shell directory are writable; the rest of the run directory
+    /// is not mounted; everything else the run can see is read-only.
     #[must_use]
     pub fn for_run(
         worktree: impl Into<PathBuf>,
@@ -430,16 +440,22 @@ impl SandboxProfile {
             .map(|p| Bind::ro(*p).optional())
             .collect();
         binds.push(Bind::rw(worktree.clone()));
-        binds.push(Bind::rw(run_dir.clone()));
 
         // A home of its own. Tools that insist on writing to `$HOME` get a
         // directory that dies with the run; nothing in the real one is visible,
-        // so there is no credential there to leak in the first place. It needs
-        // no bind of its own — it is inside the run directory, which is already
-        // bound read-write — but the caller must create it, because `bwrap`
-        // fails the launch rather than the command when `--chdir` or a binary's
-        // `$HOME` is missing.
-        let home = run_dir.join("home");
+        // so there is no credential there to leak in the first place. The
+        // caller must create it, because `bwrap` fails the launch rather than
+        // the command when a bind source, `--chdir` or a binary's `$HOME` is
+        // missing.
+        //
+        // The run directory itself is deliberately *not* bound: `run.json` and
+        // the transcript are artm's record of the run, read back on resume, and
+        // must not be writable by the thing they describe. `bwrap` creates the
+        // intermediate directories on its own root, so the two binds below
+        // stand alone.
+        let home = Self::scratch_home(&run_dir);
+        binds.push(Bind::rw(home.clone()));
+        binds.push(Bind::rw(Self::shell_dir(&run_dir)));
 
         let mut env = EnvPolicy::default();
         for name in DEFAULT_ENV_PASS {
@@ -484,16 +500,25 @@ impl SandboxProfile {
         run_dir.join("home")
     }
 
+    /// The shell directory [`Self::for_run`] binds read-write: the rc file, the
+    /// control FIFO, turn scripts and spill logs. The caller creates it, for the
+    /// same reason as [`Self::scratch_home`].
+    #[must_use]
+    pub fn shell_dir(run_dir: &Path) -> PathBuf {
+        run_dir.join("shell")
+    }
+
     /// The working directory inside: `cwd` if set, else the worktree.
     #[must_use]
     pub fn effective_cwd(&self) -> &Path {
         self.cwd.as_deref().unwrap_or(&self.worktree)
     }
 
-    /// The two trees a run may write to.
+    /// The three trees a run may write to: the worktree, the scratch home and
+    /// the shell directory. Not the run directory itself.
     #[must_use]
-    pub fn writable_roots(&self) -> [&Path; 2] {
-        [self.worktree.as_path(), self.run_dir.as_path()]
+    pub fn writable_roots(&self) -> [PathBuf; 3] {
+        [self.worktree.clone(), Self::scratch_home(&self.run_dir), Self::shell_dir(&self.run_dir)]
     }
 
     /// Whether `path` is inside something the run may write.
@@ -552,6 +577,30 @@ mod tests {
         assert!(p.host_pids_visible());
         assert!(p.die_with_parent);
         assert!(!p.new_session, "a pty shell must keep its controlling terminal");
+    }
+
+    /// Review finding C3 (2026-12-26): `run.json` names the worktree a resume
+    /// mounts read-write, and `conversation.jsonl` is replayed as history. Only
+    /// `home/` and `shell/` may be writable; the run directory is not mounted.
+    #[test]
+    fn only_the_scratch_home_and_the_shell_dir_of_the_run_directory_are_bound() {
+        let p = profile();
+        let run = Path::new("/state/run/7");
+        let under_run: Vec<(&Path, bool)> = p
+            .binds
+            .iter()
+            .filter(|b| b.dst.starts_with(run))
+            .map(|b| (b.dst.as_path(), b.mode.is_writable()))
+            .collect();
+        assert_eq!(
+            under_run,
+            [(Path::new("/state/run/7/home"), true), (Path::new("/state/run/7/shell"), true)]
+        );
+        for host_only in ["run.json", "conversation.jsonl", "spend.json"] {
+            assert!(!p.is_writable_root(&run.join(host_only)), "{host_only} must be host-only");
+        }
+        assert!(!p.is_writable_root(run));
+        assert!(p.is_writable_root(Path::new("/state/run/7/shell/turn.1.txt")));
     }
 
     #[test]

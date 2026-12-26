@@ -38,7 +38,9 @@ model-written command and the user's credentials:
   `a_bind_above_home_is_refused_as_well`.
 - `a_writable_bind_outside_the_worktree_and_run_dir_is_refused`,
   `the_worktree_must_be_writable`,
-  `the_run_directory_must_be_writable_because_the_shell_writes_its_fifo`.
+  `the_shell_directory_must_be_writable_because_the_shell_writes_its_fifo`,
+  `binding_the_whole_run_directory_writable_is_refused`,
+  `host_tmp_and_host_dev_are_refused_unless_explicitly_opted_out`.
 - `an_api_key_cannot_be_allow_listed`,
   `inheriting_the_parent_environment_is_refused`.
 - `a_writable_bind_that_is_a_symlink_or_crosses_a_device_is_refused`,
@@ -111,9 +113,11 @@ setsid timeout 180 cargo test -p artm-sandbox --test real_bwrap -- --ignored \
   would run inside it. `artmd` no longer depends on this crate at all — it forks
   a login shell and nothing else.
 - **`artm-shell`'s `ShellPlan::prepare` does not create `$run_dir/home`.** The
-  default profile sets `HOME` to it (see `SandboxProfile::scratch_home`), and a
-  missing `$HOME` is a failed launch rather than a failed command. Whoever wires
-  the run loop must create it; this crate does no I/O and cannot.
+  default profile binds it and `$run_dir/shell` read-write (the run directory
+  itself is not mounted) and sets `HOME` to the former (see
+  `SandboxProfile::scratch_home` and `SandboxProfile::shell_dir`); a missing
+  bind source is a failed launch rather than a failed command. `artm-run`'s
+  `prepare_run_dir` creates both; this crate does no I/O and cannot.
 - **`watch_pid` is the supervision call that can still fail under this crate's
   own profile**, and the reason is a PID namespace rather than a missing
   implementation. The distinction matters because two earlier versions of this
@@ -137,9 +141,10 @@ setsid timeout 180 cargo test -p artm-sandbox --test real_bwrap -- --ignored \
 - **No uid/gid mapping**, deliberately: the command runs as the user, so it can
   signal the user's other processes. Changing that needs privileges a
   multiplexer should not have.
-- **Read-only binds are not checked for symlinks.** Rule 7 covers writable binds
-  only, and only where the caller supplied `PathFacts`. A read-only bind of a
-  symlink is followed.
+- **A read-only bind of a symlink is followed.** Rule 7 covers writable binds
+  only. Rule 4 checks a read-only bind's *resolved* path for credentials, but
+  only where the caller supplied `PathFacts` for it (`PathFacts::observe_binds`
+  does), and only as of planning time.
 - **A masked file is a `/dev/null` bind**, so it reads as an empty character
   device rather than being absent. `bwrap` has no file-mask primitive.
 - **The sandbox is not in the configuration schema.** The profile types derive

@@ -143,8 +143,11 @@ fn the_default_run_profile_argv_is_pinned() {
 /w/proj/feat
 /w/proj/feat
 --bind
-/state/run/7
-/state/run/7
+/state/run/7/home
+/state/run/7/home
+--bind
+/state/run/7/shell
+/state/run/7/shell
 --chdir
 /w/proj/feat
 --clearenv
@@ -185,7 +188,7 @@ fn no_credential_from_the_parent_environment_appears_anywhere_in_the_argv() {
 
 /// A minimal profile, so the pinned default above cannot hide an unconditional
 /// flag. Every namespace off, no `/proc`, host `/tmp`, network shared, nothing
-/// but the worktree and the run directory.
+/// but the worktree and the run's home and shell directories.
 #[test]
 fn a_minimal_profile_emits_only_what_it_asked_for() {
     let mut p = profile();
@@ -213,8 +216,11 @@ fn a_minimal_profile_emits_only_what_it_asked_for() {
 /w/proj/feat
 /w/proj/feat
 --bind
-/state/run/7
-/state/run/7
+/state/run/7/home
+/state/run/7/home
+--bind
+/state/run/7/shell
+/state/run/7/shell
 --chdir
 /w/proj/feat
 --clearenv
@@ -265,8 +271,11 @@ fn a_run_directory_under_tmp_is_bound_after_the_tmpfs_that_would_erase_it() {
 /tmp/wt/proj
 /tmp/wt/proj
 --bind
-/tmp/run/7
-/tmp/run/7
+/tmp/run/7/home
+/tmp/run/7/home
+--bind
+/tmp/run/7/shell
+/tmp/run/7/shell
 --chdir
 /tmp/wt/proj
 --clearenv
@@ -307,14 +316,17 @@ fn the_two_mask_forms_are_pinned() {
 --bind
 /w/proj/feat
 /w/proj/feat
---bind
-/state/run/7
-/state/run/7
 --tmpfs
 /opt/toolchain/scratch
 --ro-bind
 /dev/null
 /opt/toolchain/token.json
+--bind
+/state/run/7/home
+/state/run/7/home
+--bind
+/state/run/7/shell
+/state/run/7/shell
 --chdir
 /w/proj/feat
 --clearenv
@@ -359,8 +371,11 @@ fn the_pid_namespace_flag_appears_only_when_asked_for_with_in_band_supervision()
 /w/proj/feat
 /w/proj/feat
 --bind
-/state/run/7
-/state/run/7
+/state/run/7/home
+/state/run/7/home
+--bind
+/state/run/7/shell
+/state/run/7/shell
 --chdir
 /w/proj/feat
 --clearenv

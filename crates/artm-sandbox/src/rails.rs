@@ -17,7 +17,9 @@
 
 use std::path::{Component, Path, PathBuf};
 
-use crate::profile::{Bind, BindMode, PidPolicy, SandboxProfile, Supervision};
+use crate::profile::{
+    Bind, BindMode, DevPolicy, PidPolicy, SandboxProfile, Supervision, TmpPolicy,
+};
 
 /// Why a profile was refused.
 ///
@@ -49,6 +51,32 @@ pub enum Refusal {
     NoCommand,
     /// Rule 12: two mounts on one destination, where the later silently wins.
     DuplicateDestination { dst: PathBuf },
+    /// Rule 2: a host `/tmp` or `/dev` shared writable without an explicit
+    /// opt-out naming it in [`ProfileContext::host_shares`].
+    HostShared { share: HostShare },
+}
+
+/// A host tree a profile may share writable only when the caller names it.
+///
+/// [`crate::TmpPolicy::HostTmp`] and [`crate::DevPolicy::HostDev`] are writable
+/// binds that land outside every writable root, so rule 2 refuses them like any
+/// other — unless the context carries the matching opt-out. Two places have to
+/// agree (the profile asks, the caller allows), which is what makes it explicit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostShare {
+    /// The host's `/tmp`.
+    Tmp,
+    /// The host's `/dev`, device nodes and all.
+    Dev,
+}
+
+impl HostShare {
+    const fn path(self) -> &'static str {
+        match self {
+            Self::Tmp => "/tmp",
+            Self::Dev => "/dev",
+        }
+    }
 }
 
 impl std::fmt::Display for Refusal {
@@ -93,7 +121,7 @@ impl std::fmt::Display for Refusal {
             }
             Self::MaskHidesRun { mask } => write!(
                 f,
-                "rule 8: the mask on {} would hide the worktree or the run directory",
+                "rule 8: the mask on {} would hide the worktree or the run's home or shell directory",
                 mask.display()
             ),
             Self::PidNamespaceDefeatsSupervision => f.write_str(
@@ -110,6 +138,13 @@ impl std::fmt::Display for Refusal {
                 f,
                 "rule 12: {} is mounted twice; the later mount would silently win",
                 dst.display()
+            ),
+            Self::HostShared { share } => write!(
+                f,
+                "rule 2: the host's {} would be shared writable with the run, which is outside \
+                 the worktree and the run's own directories. Use the private default, or name \
+                 it as an explicit opt-out.",
+                share.path()
             ),
         }
     }
@@ -130,6 +165,10 @@ pub struct PathFacts {
     pub resolves_outside_tree: bool,
     /// It is on a different filesystem than the worktree.
     pub crosses_device: bool,
+    /// The fully resolved path, if it exists. Rule 4 checks this as well as the
+    /// path the profile names, so a read-only bind of an innocent-looking
+    /// symlink to `~/.ssh` is refused for what it *is*.
+    pub resolved: Option<PathBuf>,
 }
 
 impl PathFacts {
@@ -141,7 +180,31 @@ impl PathFacts {
             is_symlink: false,
             resolves_outside_tree: false,
             crosses_device: false,
+            resolved: None,
         }
+    }
+
+    /// Observe every bind source a profile names, read-only ones included.
+    ///
+    /// A writable bind is observed against the writable root it lands in, so
+    /// rule 7 can see it leave that tree; a read-only one against itself, since
+    /// only its resolved path (rule 4) matters. This is what a production caller
+    /// should hand [`ProfileContext::with_facts`].
+    #[must_use]
+    pub fn observe_binds(profile: &SandboxProfile) -> Vec<Self> {
+        let roots = profile.writable_roots();
+        profile
+            .binds
+            .iter()
+            .map(|b| {
+                let tree = if b.mode.is_writable() {
+                    roots.iter().find(|r| b.dst.starts_with(r)).map_or(b.src.as_path(), |r| r)
+                } else {
+                    b.src.as_path()
+                };
+                Self::observe(&b.src, tree)
+            })
+            .collect()
     }
 
     /// Observe a real path. The only function in this module that does I/O.
@@ -161,7 +224,9 @@ impl PathFacts {
                     std::fs::symlink_metadata(a).is_ok_and(|m| m.file_type().is_symlink())
                 });
         if let Ok(real) = std::fs::canonicalize(path) {
-            facts.resolves_outside_tree = !real.starts_with(tree);
+            let tree = std::fs::canonicalize(tree).unwrap_or_else(|_| tree.to_owned());
+            facts.resolves_outside_tree = !real.starts_with(&tree);
+            facts.resolved = Some(real);
         }
         if let (Ok(a), Ok(b)) = (std::fs::metadata(path), std::fs::metadata(tree)) {
             facts.crosses_device = a.dev() != b.dev();
@@ -185,16 +250,27 @@ pub struct ProfileContext<'a> {
     /// Extra paths the user or configuration declares secret, beyond
     /// [`SECRET_HOME_ENTRIES`] and [`SECRET_SYSTEM_PATHS`].
     pub extra_secrets: &'a [PathBuf],
+    /// Host trees the caller explicitly allows the profile to share writable.
+    /// Empty by default, so [`crate::TmpPolicy::HostTmp`] and
+    /// [`crate::DevPolicy::HostDev`] are refused under rule 2 unless named here.
+    pub host_shares: &'a [HostShare],
 }
 
 impl<'a> ProfileContext<'a> {
-    /// A context with no observations and `$HOME` read from the environment.
+    /// A context with no observations and the given `$HOME`.
     ///
     /// Suitable for checking a profile whose binds are all read-only system
     /// paths; a profile with a writable bind needs [`PathFacts`] for it.
     #[must_use]
     pub fn new(profile: &'a SandboxProfile, home: Option<&'a Path>) -> Self {
-        Self { profile, home, facts: &[], extra_secrets: &[] }
+        Self { profile, home, facts: &[], extra_secrets: &[], host_shares: &[] }
+    }
+
+    /// Allow the named host trees to be shared writable. See [`HostShare`].
+    #[must_use]
+    pub fn with_host_shares(mut self, shares: &'a [HostShare]) -> Self {
+        self.host_shares = shares;
+        self
     }
 
     #[must_use]
@@ -366,11 +442,24 @@ pub fn check_profile(ctx: &ProfileContext<'_>) -> Vec<Refusal> {
         check_bind(ctx, bind, &secrets, &mut refusals);
     }
 
-    // Rule 3: the two trees the run must be able to write.
-    for (what, path) in [("worktree", &p.worktree), ("run directory", &p.run_dir)] {
-        let bound_writable = p.binds.iter().any(|b| b.mode.is_writable() && b.dst == *path);
+    // Rule 2, for the two host trees a policy rather than a bind can share.
+    for (asked, share) in [
+        (p.tmp == TmpPolicy::HostTmp, HostShare::Tmp),
+        (p.dev == DevPolicy::HostDev, HostShare::Dev),
+    ] {
+        if asked && !ctx.host_shares.contains(&share) {
+            refusals.push(Refusal::HostShared { share });
+        }
+    }
+
+    // Rule 3: the three trees the run must be able to write. The run directory
+    // itself is not one of them: it holds artm's record of the run.
+    let [worktree, home, shell] = p.writable_roots();
+    for (what, path) in [("worktree", worktree), ("scratch home", home), ("shell directory", shell)]
+    {
+        let bound_writable = p.binds.iter().any(|b| b.mode.is_writable() && b.dst == path);
         if !bound_writable {
-            refusals.push(Refusal::NotWritable { what: what.to_owned(), path: path.clone() });
+            refusals.push(Refusal::NotWritable { what: what.to_owned(), path });
         }
     }
 
@@ -455,17 +544,31 @@ fn check_bind(
     }
 
     // Rule 4, at every mode. A read-only bind of `~/.ssh` leaks the key just as
-    // completely as a writable one.
-    for secret in secrets {
-        if overlaps(&bind.src, secret) {
-            refusals.push(Refusal::SecretExposed { src: bind.src.clone(), secret: secret.clone() });
+    // completely as a writable one. Checked against the path as named *and*
+    // as resolved, when the caller observed it: `bwrap` follows a symlink at
+    // a bind source, so `/opt/innocent -> ~/.ssh` binds the key.
+    let resolved = ctx
+        .facts_for(&bind.src)
+        .and_then(|f| f.resolved.as_deref())
+        .filter(|r| *r != bind.src.as_path());
+    let mut exposed: Vec<&Path> = Vec::new();
+    for src in std::iter::once(bind.src.as_path()).chain(resolved) {
+        for secret in secrets {
+            if overlaps(src, secret) && !exposed.contains(&secret.as_path()) {
+                exposed.push(secret);
+            }
+        }
+        // `$HOME` itself, or anything above it. A worktree *under* `$HOME` is
+        // ordinary and must stay allowed, which is why this is one-directional
+        // where the secret-path check above is not.
+        if let Some(home) = ctx.home.filter(|h| h.starts_with(src))
+            && !exposed.contains(&home)
+        {
+            exposed.push(home);
         }
     }
-    // `$HOME` itself, or anything above it. A worktree *under* `$HOME` is
-    // ordinary and must stay allowed, which is why this is one-directional
-    // where the secret-path check above is not.
-    if let Some(home) = ctx.home.filter(|h| h.starts_with(&bind.src)) {
-        refusals.push(Refusal::SecretExposed { src: bind.src.clone(), secret: home.to_owned() });
+    for secret in exposed {
+        refusals.push(Refusal::SecretExposed { src: bind.src.clone(), secret: secret.to_owned() });
     }
 
     if !bind.mode.is_writable() {
@@ -563,7 +666,11 @@ mod tests {
 
     /// Facts for everything the default profile binds writable.
     fn plain_facts() -> Vec<PathFacts> {
-        vec![PathFacts::plain(WT), PathFacts::plain(RUN)]
+        vec![
+            PathFacts::plain(WT),
+            PathFacts::plain(format!("{RUN}/home")),
+            PathFacts::plain(format!("{RUN}/shell")),
+        ]
     }
 
     fn check(p: &SandboxProfile, facts: &[PathFacts]) -> Vec<Refusal> {
@@ -603,14 +710,109 @@ mod tests {
     }
 
     #[test]
-    fn the_run_directory_must_be_writable_because_the_shell_writes_its_fifo() {
+    fn the_shell_directory_must_be_writable_because_the_shell_writes_its_fifo() {
         let mut p = profile();
-        p.binds.retain(|b| b.dst != Path::new(RUN));
+        p.binds.retain(|b| b.dst != Path::new(RUN).join("shell"));
         let refusals = check(&p, &plain_facts());
+        assert!(
+            refusals.iter().any(
+                |r| matches!(r, Refusal::NotWritable { what, .. } if what == "shell directory")
+            ),
+            "got {refusals:?}"
+        );
+    }
+
+    /// Review finding C3 (2026-12-26): `run.json` and the transcript live in
+    /// the run directory and are trusted on resume. Binding it writable puts
+    /// them in the agent's reach, and rule 2 refuses that.
+    #[test]
+    fn binding_the_whole_run_directory_writable_is_refused() {
+        let p = profile().with_bind(Bind::rw(RUN));
+        let mut facts = plain_facts();
+        facts.push(PathFacts::plain(RUN));
+        let refusals = check(&p, &facts);
+        assert!(
+            refusals.iter().any(
+                |r| matches!(r, Refusal::WritableEscapesRun { dst, .. } if dst == Path::new(RUN))
+            ),
+            "got {refusals:?}"
+        );
+    }
+
+    /// Rule 2 covers the host trees a policy can share, not just binds.
+    #[test]
+    fn host_tmp_and_host_dev_are_refused_unless_explicitly_opted_out() {
+        let mut p = profile();
+        p.tmp = crate::profile::TmpPolicy::HostTmp;
+        p.dev = crate::profile::DevPolicy::HostDev;
+        let refusals = check(&p, &plain_facts());
+        assert!(refusals.contains(&Refusal::HostShared { share: HostShare::Tmp }), "{refusals:?}");
+        assert!(refusals.contains(&Refusal::HostShared { share: HostShare::Dev }), "{refusals:?}");
+
+        let facts = plain_facts();
+        let only_tmp = [HostShare::Tmp];
+        let ctx = ProfileContext::new(&p, Some(Path::new(HOME)))
+            .with_facts(&facts)
+            .with_host_shares(&only_tmp);
+        assert_eq!(check_profile(&ctx), vec![Refusal::HostShared { share: HostShare::Dev }]);
+
+        let both = [HostShare::Tmp, HostShare::Dev];
+        let ctx = ProfileContext::new(&p, Some(Path::new(HOME)))
+            .with_facts(&facts)
+            .with_host_shares(&both);
+        assert!(check_profile(&ctx).is_empty());
+    }
+
+    /// A read-only bind is checked against what it resolves to, when observed:
+    /// `bwrap` follows a symlink at a bind source.
+    #[test]
+    fn a_read_only_bind_that_resolves_to_a_secret_is_refused() {
+        let p = profile().with_bind(Bind::ro("/opt/innocent"));
+        let mut facts = plain_facts();
+        facts.push(PathFacts {
+            is_symlink: true,
+            resolved: Some(PathBuf::from("/home/u/.ssh")),
+            ..PathFacts::plain("/opt/innocent")
+        });
+        let refusals = check(&p, &facts);
+        assert!(
+            refusals.iter().any(|r| matches!(r, Refusal::SecretExposed { secret, .. }
+                if secret == Path::new("/home/u/.ssh"))),
+            "got {refusals:?}"
+        );
+
+        // And one resolving to `$HOME` itself.
+        let mut facts = plain_facts();
+        facts.push(PathFacts {
+            resolved: Some(PathBuf::from(HOME)),
+            ..PathFacts::plain("/opt/innocent")
+        });
+        assert!(check(&p, &facts).iter().any(|r| matches!(r, Refusal::SecretExposed { .. })));
+    }
+
+    /// The same, observed for real: a symlink on disk to a directory standing
+    /// in for `~/.ssh`.
+    #[test]
+    fn observing_every_bind_catches_a_symlink_to_a_secret() {
+        let n = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let base = std::env::temp_dir().join(format!("artm-rails-{}-{n}", std::process::id()));
+        std::fs::create_dir_all(base.join("home/.ssh")).expect("fake home");
+        // Canonical, as a production caller passes it: the resolved bind is.
+        let base = std::fs::canonicalize(&base).expect("canonical");
+        let home = base.join("home");
+        let link = base.join("innocent");
+        std::os::unix::fs::symlink(home.join(".ssh"), &link).expect("link");
+
+        let p = profile().with_bind(Bind::ro(&link));
+        let facts = PathFacts::observe_binds(&p);
+        let refusals = check_profile(&ProfileContext::new(&p, Some(&home)).with_facts(&facts));
+        let _ = std::fs::remove_dir_all(&base);
         assert!(
             refusals
                 .iter()
-                .any(|r| matches!(r, Refusal::NotWritable { what, .. } if what == "run directory")),
+                .any(|r| matches!(r, Refusal::SecretExposed { src, .. } if *src == link)),
             "got {refusals:?}"
         );
     }
@@ -779,12 +981,13 @@ mod tests {
         let refusals = check(&profile(), &[]);
         let unobserved =
             refusals.iter().filter(|r| matches!(r, Refusal::UnsafeTraversal { .. })).count();
-        assert_eq!(unobserved, 2, "both writable binds must be observed, got {refusals:?}");
+        assert_eq!(unobserved, 3, "every writable bind must be observed, got {refusals:?}");
     }
 
     #[test]
     fn a_mask_over_the_worktree_is_refused() {
-        for mask in [Mask::Dir(PathBuf::from(WT)), Mask::File(PathBuf::from(format!("{RUN}/ctl")))]
+        for mask in
+            [Mask::Dir(PathBuf::from(WT)), Mask::File(PathBuf::from(format!("{RUN}/shell/ctl")))]
         {
             let p = profile().with_mask(mask);
             let refusals = check(&p, &plain_facts());

@@ -58,18 +58,34 @@ mechanisms buy; a different *kind* of guarantee is not.
 # 1. The profile
 
 A `SandboxProfile` is built once per run and then read only. It is built around
-the two paths a run must be able to write:
+the worktree and the run directory, and the run may write exactly three trees:
 
 - **the worktree** — the git worktree from `artm-worktree`, where the run's
   actual work happens;
-- **the run directory** — where `artm-shell`'s `ShellPlan::prepare` writes the rc
-  file and creates the control FIFO, and where turn scripts and spill logs
-  accumulate. The shell *inside* the sandbox writes to that FIFO on every turn,
-  so it is writable of necessity rather than convenience.
+- **`$run_dir/shell`** (`SandboxProfile::shell_dir`) — where `artm-shell`'s
+  `ShellPlan::prepare` writes the rc file and creates the control FIFO, and
+  where turn scripts and spill logs accumulate. The shell *inside* the sandbox
+  writes to that FIFO on every turn, so it is writable of necessity rather than
+  convenience;
+- **`$run_dir/home`** (`SandboxProfile::scratch_home`) — the run's `$HOME`.
 
-Rule 2 says those two are the only writable places; rule 3 says they must
-actually be writable. Between them, "what can this run damage?" has a two-line
-answer, and that is the property the whole profile model exists to produce.
+**The run directory itself is not mounted.** It holds artm's own record of the
+run — `run.json`, which names the worktree a resume mounts read-write, and
+`conversation.jsonl`, which a resume replays as history — and a run that could
+rewrite either could name `$HOME` as its next worktree or forge an approval into
+its own past (review finding C3, 2026-12-26). `bwrap` creates the intermediate
+directories for the two nested binds on its own private root, so a write to
+`$run_dir/run.json` from inside lands there and dies with the sandbox; the
+host's file is untouched, which
+`the_run_directory_itself_is_out_of_reach_and_only_home_and_shell_are_writable`
+measures. Because `$run_dir/shell` is still writable from inside, every file the
+host creates there is created without following a planted symlink — see
+`artm-shell`'s `spill.rs`.
+
+Rule 2 says those three are the only writable places; rule 3 says they must
+actually be writable. Between them, "what can this run damage?" has a
+three-line answer, and that is the property the whole profile model exists to
+produce.
 
 ## What the default profile binds
 
@@ -89,9 +105,10 @@ profile would contradict each other, which is a design smell with a test name:
 
 `$HOME` is not bound at all. Credentials live there, and the whole of rule 4
 exists to keep it out. Tools that insist on writing to `$HOME` get
-`$run_dir/home`, which dies with the run. The caller creates that directory;
-`SandboxProfile::scratch_home` names it, because a missing one is a failed
-*launch* rather than a failed command.
+`$run_dir/home`, which dies with the run. The caller creates that directory and
+`$run_dir/shell` (`artm-run`'s `prepare_run_dir` does both);
+`SandboxProfile::scratch_home` and `SandboxProfile::shell_dir` name them,
+because a missing bind source is a failed *launch* rather than a failed command.
 
 `/dev` is a fresh minimal devtmpfs, `/proc` is mounted, `/tmp` is a private
 tmpfs. The private `/tmp` matters more than it looks: a shared one is the
@@ -137,16 +154,26 @@ A profile may be built only when none of these apply:
    means something different in each. A *writable* bind additionally needs three
    path components, the same floor `artm-worktree` and the cache rails use.
 2. **A writable bind that escapes the run** — read-write or device, landing
-   outside the worktree and the run directory.
-3. **The worktree or the run directory not bound writable.** A run that cannot
-   write its worktree can do nothing; a run that cannot write its run directory
-   cannot report a turn's exit status.
+   outside the worktree, the scratch home and the shell directory. That
+   includes the run directory itself. It also covers the two host trees a
+   *policy* rather than a bind can share: `TmpPolicy::HostTmp` and
+   `DevPolicy::HostDev` are refused (`Refusal::HostShared`) unless the caller
+   names them in `ProfileContext::with_host_shares` — the profile asks, the
+   caller allows, and only both together are an explicit opt-out.
+3. **The worktree, the scratch home or the shell directory not bound
+   writable.** A run that cannot write its worktree can do nothing; a run that
+   cannot write its shell directory cannot report a turn's exit status.
 4. **A bind that would expose credentials**, at *any* mode. A read-only bind of
    `~/.ssh` leaks the key just as completely as a writable one. The check is
    bidirectional for the named credential paths — binding `~/.config` exposes
    `~/.config/gh` — and one-directional for `$HOME` itself, so that a worktree
    *under* `$HOME` stays perfectly ordinary while `$HOME`, `/home` and `/` do
-   not.
+   not. Every bind source is checked as named **and as resolved** when the
+   caller observed it (`PathFacts::resolved`, filled in by
+   `PathFacts::observe_binds` for every bind, read-only ones included), because
+   `bwrap` follows a symlink at a bind source: `/opt/innocent -> ~/.ssh` is
+   refused for what it is. The `$HOME` clauses only run when the caller passes
+   the real `$HOME`; `artm-run`'s `plan_shell` does, canonicalised.
 5. **The parent's whole environment.**
 6. **An allow-listed or explicitly set variable whose name says it is a
    credential.** Both arms: `env.pass` and `env.set`. There is no sanctioned way
@@ -154,8 +181,9 @@ A profile may be built only when none of these apply:
    at an arm it would refuse too.
 7. **A symlink or an unexpected device boundary**, for writable binds. An
    *unobserved* writable bind is refused too: it is precisely the one whose
-   symlink nobody checked. Read-only binds are exempt, which is a real
-   limitation and is named as one in the README.
+   symlink nobody checked. Read-only binds are exempt from this rule — a
+   read-only symlink is followed — but not from rule 4, which judges them by
+   their resolved path.
 8. **A mask over the run's own directories.**
 9. **A PID namespace artm cannot supervise through.** See ADR-0016.
 10. **`--new-session` for a shell on a pty.** It calls `setsid`, which drops the
@@ -578,11 +606,15 @@ which is `setup_failure`.
   path simply has no read access and `open` is refused, with nothing for the
   command to notice. The bind idiom stays for the case where a file must *exist*
   and be empty, which is a different requirement.
-- **Read-only binds are not checked for symlinks** (rule 7 covers writable binds
-  only), so a read-only bind of a symlink is followed by `bwrap` rather than
-  refused. Pinned as a known limitation by
-  `a_read_only_bind_of_a_symlink_is_followed_by_bwrap_not_refused` rather than
-  asserted away. **Landlock closes this by construction rather than by rail**:
+- **A read-only bind of a symlink is followed by `bwrap`** (rule 7 covers
+  writable binds only). Rule 4 now judges it by its resolved path when the
+  caller observed it, so a link to a credential is refused, but that depends on
+  the caller supplying `PathFacts` for read-only binds — `PathFacts::observe_binds`
+  does, and a caller that passes none gets only the lexical check. A link to a
+  harmless tree is followed, pinned by
+  `a_read_only_bind_of_a_harmless_symlink_is_followed_by_bwrap`, and the path
+  is resolved at planning time, so a link swapped between planning and launch
+  is not seen. **Landlock closes this by construction rather than by rail**:
   it evaluates the resolved path at access time in the kernel, so there is no
   bind whose source must be observed first. The rail stays while a Landlock
   floor is not guaranteed, because a rule that only holds on new kernels is not

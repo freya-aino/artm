@@ -544,6 +544,16 @@ its pid, as it always has.
   to resume, and the default branch is derived from a pid that is no longer
   this process's. A transcript with no facts beside it is refused with the
   reason, and says that the transcript itself is intact.
+- **…and is checked before it is mounted read-write.** `run.json` is out of
+  the sandbox's reach now (the run directory is not mounted; only its `home/`
+  and `shell/` are), but a run directory written before that, or tampered with
+  any other way, is still read here. So `RunFacts::checked_worktree`
+  canonicalises the path and refuses `/`, `$HOME`, anything above `$HOME` and
+  anything inside a credential path under it; and for a tree artm says it made,
+  it must be under the configured worktree root (when the path template puts
+  worktrees there) and git's own worktree list — kept in the main repository,
+  outside the run's reach — must name it as a *linked* worktree, never the main
+  checkout. Review finding C3, 2026-12-26.
 - **A task on the command line with `--resume` is refused.** The conversation
   already has an objective; a second one is ambiguous rather than additive.
 - **The transcript is appended to, not begun.** A second header would make the

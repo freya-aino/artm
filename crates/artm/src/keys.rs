@@ -249,6 +249,15 @@ impl InputRouter {
         !self.pending.is_empty() || self.oneshot || self.decoder.is_mid_sequence()
     }
 
+    /// Whether the decoder is holding the front of a sequence — a lone `Esc`
+    /// or half an escape sequence — which only a clock can release. Unlike
+    /// [`Self::is_pending`], a half-typed chord does not count: it waits for
+    /// a key, not for a deadline.
+    #[must_use]
+    pub fn holds_bytes(&self) -> bool {
+        self.decoder.is_mid_sequence()
+    }
+
     /// The chord so far, for a which-key popup.
     ///
     /// A one-shot chord is spelled as it was *typed* — the prefix, then the

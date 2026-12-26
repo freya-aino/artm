@@ -394,7 +394,10 @@ pub trait Driver: std::fmt::Debug {
     /// Wait for either descriptor, or for `timeout` to expire.
     fn wait(&mut self, timeout: Duration) -> Result<Wake>;
 
-    /// Read what the terminal has to say. Returns `0` on end of input.
+    /// Read what the terminal has to say. Returns `0` on end of input, and
+    /// only then: a read that was interrupted or found nothing yet (`EINTR`,
+    /// `EAGAIN`) is [`Error::WouldBlock`], which the loop ignores. Folding
+    /// those into `0` used to detach the user over a stray signal.
     fn read_input(&mut self, buf: &mut [u8]) -> Result<usize>;
 
     /// The terminal's size now, or `None` where it cannot be measured.
@@ -483,8 +486,7 @@ impl Driver for Terminal {
     fn read_input(&mut self, buf: &mut [u8]) -> Result<usize> {
         match rustix::io::read(&self.tty, buf) {
             Ok(n) => Ok(n),
-            Err(rustix::io::Errno::INTR) => Ok(0),
-            Err(rustix::io::Errno::AGAIN) => Ok(0),
+            Err(rustix::io::Errno::INTR | rustix::io::Errno::AGAIN) => Err(Error::WouldBlock),
             Err(e) => Err(Error::Io(std::io::Error::from(e))),
         }
     }
@@ -1546,15 +1548,19 @@ impl<D: Duplex> Attachment<D> {
 
     /// How long to wait.
     ///
-    /// A pending chord shortens the wait so its deadline is noticed near when
-    /// it passes; it does not *set* the wait, because the deadline is measured
-    /// against a clock rather than against whichever poll happened to expire.
+    /// Bytes the decoder is holding shorten the wait so their deadline is
+    /// noticed near when it passes; it does not *set* the wait, because the
+    /// deadline is measured against a clock rather than against whichever poll
+    /// happened to expire. A half-typed **chord** does not shorten it: a chord
+    /// has no deadline (see [`Self::flush_held_bytes`]), and keying this on
+    /// [`InputRouter::is_pending`] woke the loop every `keymap.timeout` for as
+    /// long as somebody sat with the leader pressed.
     ///
     /// [`IDLE_TICK`] is the ceiling and the [`Timer`] can only bring it in,
     /// which is what makes a damped transition land near its own deadline
     /// however busy the socket is.
     fn tick(&self) -> Duration {
-        let ceiling = if self.router.is_pending() {
+        let ceiling = if self.router.holds_bytes() {
             IDLE_TICK.min(self.decoder_timeout.max(Duration::from_millis(1)))
         } else {
             IDLE_TICK
@@ -2072,7 +2078,14 @@ impl<D: Duplex> Attachment<D> {
     /// Read the terminal once and route what it said.
     fn absorb_input<R: Driver>(&mut self, driver: &mut R) -> Result<()> {
         let mut buf = [0u8; INPUT_CHUNK];
-        let n = driver.read_input(&mut buf)?;
+        let n = match driver.read_input(&mut buf) {
+            Ok(n) => n,
+            // Nothing read, which is not the same as the end of input: a
+            // signal landed mid-read or the poll's readiness was spurious.
+            // The next wake reads again.
+            Err(e) if e.is_would_block() => return Ok(()),
+            Err(e) => return Err(e),
+        };
         if n == 0 {
             // The terminal is gone. Detaching is the honest response: the runs
             // are the daemon's and must outlive this client.
@@ -7287,6 +7300,64 @@ mod tests {
     /// first idle wake: the behaviour under test is what happens *at* the
     /// deadline, and a test that slept for the real 500 ms would be measuring
     /// the clock rather than the code.
+    /// Only bytes the decoder holds shorten the poll. A chord has no deadline,
+    /// so sitting on the leader used to wake the loop every `keymap.timeout`
+    /// for nothing.
+    #[test]
+    fn a_pending_chord_does_not_shorten_the_tick_but_a_held_byte_does() {
+        let g = grid_with("shell", Size::new(60, 39));
+        let (mut a, _peer) = attached(vec![pane(0, None)], &[(pane_id(0), &g)]);
+        a.decoder_timeout = Duration::from_secs(5);
+        press(&mut a, b"\x00");
+        assert!(a.router.is_pending(), "the leader is waiting for its next key");
+        assert!(!a.router.holds_bytes());
+        a.decoder_timeout = Duration::from_millis(3);
+        assert!(a.tick() > Duration::from_millis(3), "a chord is not on a clock: {:?}", a.tick());
+
+        let mut fresh = attached(vec![pane(0, None)], &[(pane_id(0), &g)]).0;
+        fresh.decoder_timeout = Duration::from_secs(5);
+        press(&mut fresh, b"\x1b");
+        assert!(fresh.router.holds_bytes(), "a lone Esc is held until its timeout");
+        fresh.decoder_timeout = Duration::from_millis(3);
+        assert!(fresh.tick() <= Duration::from_millis(3), "{:?}", fresh.tick());
+    }
+
+    /// `EINTR` and `EAGAIN` on the tty read are "nothing yet", not the end of
+    /// input. Folded into `0`, a signal landing mid-read detached the user.
+    #[test]
+    fn an_interrupted_read_is_not_the_end_of_input() {
+        #[derive(Debug)]
+        struct Interrupted(u32);
+        impl Driver for Interrupted {
+            fn wait(&mut self, _t: Duration) -> Result<Wake> {
+                Ok(Wake { input: true, wire: false, resized: false })
+            }
+
+            fn read_input(&mut self, _buf: &mut [u8]) -> Result<usize> {
+                self.0 += 1;
+                Err(Error::WouldBlock)
+            }
+
+            fn screen_size(&mut self) -> Option<Size> {
+                Some(SCREEN)
+            }
+        }
+
+        let g = grid_with("shell", Size::new(60, 39));
+        let (mut a, mut peer) = attached(vec![pane(0, None)], &[(pane_id(0), &g)]);
+        let _ = peer.received();
+        let mut backend = NullBackend::new(SCREEN);
+        let mut driver = Interrupted(0);
+        for _ in 0..3 {
+            assert!(a.step(&mut driver, &mut backend).expect("step").is_none(), "still attached");
+        }
+        assert!(driver.0 >= 3, "and it read each time it was woken");
+        assert!(
+            !peer.received().expect("decode").iter().any(|m| matches!(m, ClientMsg::Detach)),
+            "nothing told the daemon this client left"
+        );
+    }
+
     #[test]
     fn a_chord_nobody_finished_waits_until_escape_rather_than_a_deadline() {
         #[derive(Debug)]

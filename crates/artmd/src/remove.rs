@@ -190,7 +190,7 @@ pub fn perform(git: &dyn GitBackend, job: &Job) -> (artm_proto::RemovalResult, b
     // person naming this worktree: it relaxes the origin and age rules, which
     // exist for *automatic* pruning, and relaxes none of the safety ones.
     let worktree = Worktree { status, ..job.worktree.clone() };
-    let mut refusals = artm_worktree::check_removable(&RemovalContext {
+    let refusals = artm_worktree::check_removable(&RemovalContext {
         worktree: &worktree,
         status,
         active_sessions: job.active_sessions,
@@ -207,12 +207,6 @@ pub fn perform(git: &dyn GitBackend, job: &Job) -> (artm_proto::RemovalResult, b
         explicit: true,
         include_adopted: job.include_adopted,
     });
-    // Name the ignored files a removal would delete, where git can say.
-    if refusals.iter().any(|r| matches!(r, artm_worktree::Refusal::IgnoredFiles { .. }))
-        && let Ok(paths) = git.ignored_in(&job.repo, &job.worktree.path)
-    {
-        artm_worktree::worktree::name_ignored(&mut refusals, &paths, 8);
-    }
     if !refusals.is_empty() {
         return (
             refused(id, refusals.iter().map(std::string::ToString::to_string).collect()),

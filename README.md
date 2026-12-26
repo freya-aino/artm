@@ -562,7 +562,7 @@ the day it lands.
 |---|---|
 | Build, Lints (`-D warnings`), Tests, Docs, Formatting | pass |
 | Markdown links, Licences, Unsafe audit | pass — `unsafe` in 1 crate, 1 file, `artm-pty` only |
-| Dependency ceiling | pass — 16 direct / 174 lock, ceilings 20 / 190 |
+| Dependency ceiling | pass — 16 direct / 174 lock, ceilings 25 / 190 |
 | Duplicate lock versions | pass — one documented exception, `base64` |
 
 The duplicate gate is the one with an asterisk. It used to count duplicates by

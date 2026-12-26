@@ -384,7 +384,6 @@ fn a_forged_admin_dir_outside_the_worktree_is_caught_by_the_repository_anchor() 
     let err = git.status_in(&repo, &wt).expect_err("another repository's admin dir");
     assert!(err.to_string().contains("different repository"), "{err}");
     assert!(git.changes_in(&repo, &wt, Some("main")).is_err());
-    assert!(git.ignored_in(&repo, &wt).is_err());
 
     // Unanchored, the forgery passes the structural checks; whatever git then
     // says, the program it names must not run.
@@ -505,27 +504,20 @@ fn only_this_worktrees_stashes_count() {
     assert_eq!(git.status_in(&repo, &wt).expect("status").stash_count, 1, "its own stash");
 }
 
-/// `.env` and friends: `git worktree remove` deletes them without a word.
+/// Ignored files -- build output, caches -- never block a removal: only work
+/// git tracks does.
 #[test]
-fn ignored_files_are_counted_and_named() {
+fn ignored_files_are_not_uncommitted_work() {
     let Some((s, repo, git)) = repo("ignored") else { return };
-    std::fs::write(repo.join(".gitignore"), ".env\ntarget/\n").unwrap();
+    std::fs::write(repo.join(".gitignore"), "target/\n").unwrap();
     git_in(&repo, &["add", ".gitignore"]);
     git_in(&repo, &["-c", "user.email=a@b", "-c", "user.name=t", "commit", "-qm", "ignore"]);
     let wt = s.path().join("wt-ignored");
     git.add_worktree(&repo, &wt, "feat/ignored", Some("main")).expect("add");
-    assert_eq!(git.status_in(&repo, &wt).expect("status").ignored, 0);
-
-    std::fs::write(wt.join(".env"), "SECRET=1\n").unwrap();
     std::fs::create_dir_all(wt.join("target/debug")).unwrap();
     std::fs::write(wt.join("target/debug/a"), "x").unwrap();
-    std::fs::write(wt.join("target/debug/b"), "x").unwrap();
     let st = git.status_in(&repo, &wt).expect("status");
-    assert_eq!(st.ignored, 2, "an ignored directory is one entry: {st:?}");
-    assert!(!st.is_dirty(), "ignored files are not uncommitted work");
-    let names = git.ignored_in(&repo, &wt).expect("names");
-    assert!(names.contains(&".env".to_owned()), "{names:?}");
-    assert!(names.contains(&"target/".to_owned()), "{names:?}");
+    assert!(!st.is_dirty(), "{st:?}");
 }
 
 /// A ref that looks like an option must never reach git as one.

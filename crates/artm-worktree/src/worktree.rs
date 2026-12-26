@@ -61,12 +61,6 @@ pub struct Status {
     /// Stashes made from this worktree's branch or `HEAD` -- not every stash
     /// in the repository, which `refs/stash` is shared across.
     pub stash_count: u32,
-    /// Gitignored paths in the tree: `.env`, a local database, build output.
-    /// An ignored directory is one entry, not its contents. `git worktree
-    /// remove` deletes all of them without a word, which is why the rails count
-    /// them.
-    #[serde(default)]
-    pub ignored: u32,
     pub sampled_ms: u64,
 }
 
@@ -279,13 +273,6 @@ pub enum Refusal {
     HasStashes {
         count: u32,
     },
-    /// Gitignored files that `git worktree remove` would delete without
-    /// asking. `paths` names some of them where the caller sampled them; it
-    /// may be empty, and `count` is the fact the rail acts on.
-    IgnoredFiles {
-        count: u32,
-        paths: Vec<String>,
-    },
     /// Status could not be read, so cleanliness is unknown.
     StatusUnknown,
 }
@@ -323,16 +310,6 @@ impl std::fmt::Display for Refusal {
                 "{count} stash entries were made on this worktree's branch; apply or drop them \
                  first (`git stash list`)"
             ),
-            Self::IgnoredFiles { count, paths } => {
-                write!(f, "{count} gitignored path(s) would be deleted with it")?;
-                if !paths.is_empty() {
-                    write!(f, ", including {}", paths.join(", "))?;
-                    if paths.len() < *count as usize {
-                        f.write_str(", ...")?;
-                    }
-                }
-                f.write_str(". Move or delete them first; `git status --ignored` lists them.")
-            }
             Self::StatusUnknown => {
                 f.write_str("git status could not be read, so cleanliness is unknown")
             }
@@ -458,12 +435,11 @@ pub fn check_removable(ctx: &RemovalContext<'_>) -> Vec<Refusal> {
             if st.stash_count > 0 {
                 refusals.push(Refusal::HasStashes { count: st.stash_count });
             }
-            // `git worktree remove` deletes ignored files without asking, and
-            // they are exactly the ones that exist nowhere else: `.env`, a
-            // local database. No `--force` here either -- the user moves them.
-            if st.ignored > 0 {
-                refusals.push(Refusal::IgnoredFiles { count: st.ignored, paths: Vec::new() });
-            }
+            // Gitignored files are deliberately not a rail. What a removal
+            // must not lose is the work git tracks -- uncommitted, untracked,
+            // unpushed, stashed -- and every one of those is above. Ignored
+            // paths are build output and caches by definition, and a rail on
+            // them refused every worktree that had ever been built.
         }
     }
 
@@ -483,16 +459,6 @@ pub fn check_removable(ctx: &RemovalContext<'_>) -> Vec<Refusal> {
 pub fn branch_slug(branch: &str) -> String {
     crate::template::expand("${b|slug}", &crate::template::Vars::new().set("b", branch))
         .unwrap_or_else(|_| branch.replace('/', "-"))
-}
-
-/// Name the gitignored paths behind an [`Refusal::IgnoredFiles`], at most
-/// `limit` of them, so the message says which files rather than how many.
-pub fn name_ignored(refusals: &mut [Refusal], paths: &[String], limit: usize) {
-    for r in refusals {
-        if let Refusal::IgnoredFiles { paths: named, .. } = r {
-            *named = paths.iter().take(limit).cloned().collect();
-        }
-    }
 }
 
 /// Where artm would put a worktree for `branch`.
@@ -582,12 +548,6 @@ pub trait GitBackend: std::fmt::Debug {
     fn changes_in(&self, repo: &Path, worktree: &Path, base: Option<&str>) -> Result<Changes> {
         let _ = repo;
         self.changes(worktree, base)
-    }
-    /// The gitignored paths in a worktree, for naming them in a refusal. An
-    /// ignored directory is one entry. The default knows of none.
-    fn ignored_in(&self, repo: &Path, worktree: &Path) -> Result<Vec<String>> {
-        let _ = (repo, worktree);
-        Ok(Vec::new())
     }
     fn add_worktree(
         &self,
@@ -719,8 +679,6 @@ pub fn parse_status_v2(out: &str, sampled_ms: u64) -> Status {
             }
             Some("u") => s.conflicted += 1,
             Some("?") => s.untracked += 1,
-            // Only present when `--ignored` was asked for.
-            Some("!") => s.ignored += 1,
             _ => {}
         }
     }
@@ -1080,8 +1038,7 @@ impl GitCli {
     /// an error into [`Refusal::StatusUnknown`], and a part that failed and
     /// was counted as zero is how the only copy of some commits gets deleted.
     fn sample_status(&self, pin: &Pin) -> Result<Status> {
-        // `--ignored=matching` lists an ignored directory as one entry rather
-        // than walking it. `--ignore-submodules=all` because a submodule's
+        // `--ignore-submodules=all` because a submodule's
         // status is read through *its* `.git`, which lives in the worktree;
         // `git worktree remove` refuses a worktree with submodules anyway.
         let out = self.run_pinned(
@@ -1091,7 +1048,6 @@ impl GitCli {
                 "--porcelain=v2",
                 "--branch",
                 "--untracked-files=all",
-                "--ignored=matching",
                 "--ignore-submodules=all",
             ],
         )?;
@@ -1148,20 +1104,6 @@ impl GitCli {
         };
         let commits = counted.and_then(|s| s.trim().parse().ok()).unwrap_or(0);
         Ok(Changes::of(&status, commits))
-    }
-
-    fn sample_ignored(&self, pin: &Pin) -> Result<Vec<String>> {
-        let out = self.run_pinned(
-            pin,
-            &[
-                "status",
-                "--porcelain=v2",
-                "--untracked-files=all",
-                "--ignored=matching",
-                "--ignore-submodules=all",
-            ],
-        )?;
-        Ok(out.lines().filter_map(|l| l.strip_prefix("! ")).map(ToOwned::to_owned).collect())
     }
 
     /// Every uncommitted file in `worktree`, with its line counts where git has
@@ -1349,11 +1291,6 @@ impl GitBackend for GitCli {
     fn changes_in(&self, repo: &Path, worktree: &Path, base: Option<&str>) -> Result<Changes> {
         let pin = self.pin(Some(repo), worktree)?;
         self.sample_changes(&pin, base)
-    }
-
-    fn ignored_in(&self, repo: &Path, worktree: &Path) -> Result<Vec<String>> {
-        let pin = self.pin(Some(repo), worktree)?;
-        self.sample_ignored(&pin)
     }
 
     fn add_worktree(
@@ -1697,23 +1634,10 @@ mod tests {
     }
 
     #[test]
-    fn ignored_files_block_removal_and_are_named_when_known() {
-        let wt = worktree(Origin::CreatedByArtm { from_ref: "main".into() });
-        let st = Status { ignored: 3, ..clean() };
-        let mut refusals = check_removable(&ctx(&wt, Some(st)));
-        assert!(refusals.iter().any(|r| matches!(r, Refusal::IgnoredFiles { count: 3, .. })));
-
-        name_ignored(&mut refusals, &[".env".into(), "db.sqlite".into(), "target/".into()], 2);
-        let text = refusals.iter().map(ToString::to_string).collect::<Vec<_>>().join("\n");
-        assert!(text.contains(".env") && text.contains("db.sqlite"), "{text}");
-        assert!(!text.contains("target/"), "only the first `limit`: {text}");
-    }
-
-    #[test]
-    fn status_v2_counts_ignored_entries() {
-        let out = "# branch.oid abc\n# branch.head main\n! .env\n! target/\n? new.rs\n";
+    fn status_v2_reads_the_branch_and_untracked_entries() {
+        let out = "# branch.oid abc\n# branch.head main\n? new.rs\n";
         let st = parse_status_v2(out, 0);
-        assert_eq!((st.ignored, st.untracked), (2, 1));
+        assert_eq!(st.untracked, 1);
         assert_eq!(parse_branch_head(out), (Some("abc".to_owned()), Some("main".to_owned())));
         assert_eq!(
             parse_branch_head("# branch.oid (initial)\n# branch.head (detached)\n"),

@@ -270,6 +270,77 @@ fn tool_use_ids(content: &[Value]) -> Vec<String> {
         .collect()
 }
 
+/// A turn the provider gave up on, as a decision the run can record.
+///
+/// Shared by every provider so that the one rule in it has one definition:
+/// **`reply` is what was billed and can be replayed, or nothing.** A turn cut
+/// off at `max_tokens` was paid for in full, and discarding it means the next
+/// request pays for the same tokens again with no record of why. So when the
+/// failure left content behind, it is kept if — and only if — every block in
+/// it can go back to the API unchanged ([`replayable`]). A partial reply is
+/// never kept, because dropping a block from a turn is an edit, and an edit to
+/// a turn carrying signed thinking is a 400.
+///
+/// An empty reply is the honest value for a call that produced no content,
+/// and the run records no assistant message for it: an assistant message with
+/// no content is itself a 400.
+pub(crate) fn refused_turn(
+    refusal: Refusal,
+    model: Model,
+    latency: Duration,
+    request_id: Option<String>,
+    billed: Option<&[Value]>,
+) -> TurnDecision {
+    let description = refusal.kind.label();
+    let reply = billed.filter(|c| replayable(c)).map(<[Value]>::to_vec).unwrap_or_default();
+    let tool_use_ids = tool_use_ids(&reply);
+    let narration = narration(&reply);
+    TurnDecision {
+        decision: Decision::Refused(refusal),
+        confidence: confidence_for(&[]),
+        derivations: Vec::new(),
+        stop: if reply.is_empty() {
+            StopReason::Unknown("no response".into())
+        } else {
+            StopReason::MaxTokens
+        },
+        description,
+        narration,
+        reply,
+        tool_use_ids,
+        // Already in the ledger: the provider recorded the usage when the
+        // response arrived, before the rails saw the failure.
+        spend: TurnSpend::new(model, crate::usage::Usage::default()),
+        latency,
+        request_id,
+    }
+}
+
+/// Whether `content` can be sent back to the API exactly as it is.
+///
+/// Every block must be whole: a text block with text in it, a thinking block
+/// with its signature (a block cut off mid-thought has none, and replaying it
+/// is a 400), a `tool_use` with an id and an object input, or redacted
+/// thinking with its data. A block type this build does not know is not
+/// assumed to be whole.
+#[must_use]
+pub fn replayable(content: &[Value]) -> bool {
+    let non_empty =
+        |b: &Value, f: &str| b.get(f).and_then(Value::as_str).is_some_and(|s| !s.is_empty());
+    !content.is_empty()
+        && content.iter().all(|b| match b.get("type").and_then(Value::as_str) {
+            Some("text") => non_empty(b, "text"),
+            Some("thinking") => non_empty(b, "signature"),
+            Some("redacted_thinking") => non_empty(b, "data"),
+            Some("tool_use") => {
+                non_empty(b, "id")
+                    && non_empty(b, "name")
+                    && b.get("input").is_some_and(Value::is_object)
+            }
+            _ => false,
+        })
+}
+
 /// Every text block, joined. `None` when there is nothing but whitespace.
 fn narration(content: &[Value]) -> Option<String> {
     let text: Vec<&str> = content

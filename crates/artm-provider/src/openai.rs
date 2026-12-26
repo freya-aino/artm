@@ -58,12 +58,12 @@ use serde_json::{Value, json};
 
 use crate::anthropic::Credential;
 use crate::conv::{ASK_TOOL, BASH_TOOL, Conversation, FINISH_TOOL, Role, ToolSet};
-use crate::decision::{Decision, Refusal, StopReason, TurnDecision, confidence_for};
-use crate::interpret::{CallFacts, CommandPolicy, interpret};
+use crate::decision::{StopReason, TurnDecision};
+use crate::interpret::{CallFacts, CommandPolicy, interpret, refused_turn};
 use crate::model::{Effort, Model};
 use crate::provider::{Provider, TurnFuture, TurnPrompt};
-use crate::retry::{Attempt, RetryPolicy, WireFailure, classify};
-use crate::sse::{MessagesResponse, SseDecoder};
+use crate::retry::{Attempt, CallFailure, RetryPolicy, WireFailure, classify};
+use crate::sse::{MAX_BLOCK_INDEX, MessagesResponse, SseDecoder, index_too_large};
 use crate::usage::{Ledger, TurnSpend, Usage};
 
 /// How the backend is configured.
@@ -427,6 +427,8 @@ pub struct PartialCall {
 pub struct Assembler {
     completion: Completion,
     done: bool,
+    /// Chunks folded in, for a [`WireFailure::TruncatedStream`]'s report.
+    events: usize,
 }
 
 impl Assembler {
@@ -443,6 +445,7 @@ impl Assembler {
         if data.is_empty() {
             return Ok(());
         }
+        self.events += 1;
         if data == "[DONE]" {
             self.done = true;
             return Ok(());
@@ -496,7 +499,12 @@ impl Assembler {
         if let Some(calls) = delta.get("tool_calls").and_then(Value::as_array) {
             for call in calls {
                 let index = call.get("index").and_then(Value::as_u64).unwrap_or(0);
-                let index = usize::try_from(index).unwrap_or(0);
+                // Calls are stored densely by a server-chosen index, so an
+                // unbounded one is an unbounded allocation.
+                let index = usize::try_from(index).unwrap_or(usize::MAX);
+                if index > MAX_BLOCK_INDEX {
+                    return Err(index_too_large("tool call", index));
+                }
                 if self.completion.calls.len() <= index {
                     self.completion.calls.resize(index + 1, PartialCall::default());
                 }
@@ -521,15 +529,77 @@ impl Assembler {
         Ok(())
     }
 
+    /// Whether `[DONE]` has arrived. A stream that ends without it ended
+    /// early, whatever it carried before.
     #[must_use]
     pub const fn is_complete(&self) -> bool {
         self.done
     }
 
-    /// The assembled completion.
+    /// How many chunks have been folded in.
+    #[must_use]
+    pub const fn events(&self) -> usize {
+        self.events
+    }
+
+    /// The usage the stream has reported so far, translated; zero before the
+    /// usage chunk.
+    #[must_use]
+    pub fn usage(&self) -> Usage {
+        self.completion.usage.as_ref().map(translate_usage).unwrap_or_default()
+    }
+
+    /// The assembled completion, whether or not the stream finished. Callers
+    /// that need a finished one check [`Self::is_complete`] first.
     #[must_use]
     pub fn finish(self) -> Completion {
         self.completion
+    }
+}
+
+/// One streamed completion being read: the decoder, the assembler, and the
+/// usage a failure part-way still owes.
+///
+/// The same split as `crate::sse`'s reader: everything the socket loop
+/// decides is here, where a test reaches it without a server.
+#[derive(Debug, Default)]
+pub(crate) struct CompletionReader {
+    decoder: SseDecoder,
+    assembler: Assembler,
+}
+
+impl CompletionReader {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    /// Fold in one chunk. `Ok(true)` once `[DONE]` has arrived.
+    pub(crate) fn feed(&mut self, bytes: &[u8]) -> std::result::Result<bool, CallFailure> {
+        let events = self.decoder.feed(bytes).map_err(|f| self.fail(f))?;
+        for event in events {
+            self.assembler.push(&event.data).map_err(|f| self.fail(f))?;
+        }
+        Ok(self.assembler.is_complete())
+    }
+
+    /// `failure`, with whatever the stream had been billed for so far.
+    pub(crate) fn fail(&self, failure: WireFailure) -> CallFailure {
+        CallFailure::new(failure, self.assembler.usage())
+    }
+
+    /// The completion, or [`WireFailure::TruncatedStream`] for a stream that
+    /// ended without `[DONE]`.
+    ///
+    /// Accepting such a stream would read a connection that dropped
+    /// mid-answer as a model that chose to stop there: a half-streamed
+    /// argument string is a malformed call at best, and a turn cut off between
+    /// two calls is a decision the model never made.
+    pub(crate) fn finish(self) -> std::result::Result<Completion, CallFailure> {
+        if !self.assembler.is_complete() {
+            let events = self.assembler.events();
+            return Err(self.fail(WireFailure::TruncatedStream { events }));
+        }
+        Ok(self.assembler.finish())
     }
 }
 
@@ -597,6 +667,24 @@ pub fn into_messages_response(
     })
 }
 
+/// A finished completion as a response, or the failure with its usage kept.
+///
+/// [`into_messages_response`] fails on a call whose arguments are not JSON,
+/// and that completion was nevertheless billed: its usage chunk arrived. The
+/// failure carries that usage so the ledger records it rather than a free
+/// failed call.
+fn settle(
+    completion: Completion,
+    asked_for: Model,
+) -> std::result::Result<MessagesResponse, CallFailure> {
+    into_messages_response(&completion, asked_for).map_err(|failure| {
+        CallFailure::new(
+            failure,
+            completion.usage.as_ref().map(translate_usage).unwrap_or_default(),
+        )
+    })
+}
+
 /// A provider over any endpoint speaking the OpenAI chat-completions shape.
 #[derive(Debug)]
 pub struct OpenAiProvider {
@@ -633,7 +721,7 @@ impl OpenAiProvider {
     async fn attempt(
         &self,
         body: &Value,
-    ) -> std::result::Result<(Completion, Option<String>), WireFailure> {
+    ) -> std::result::Result<(Completion, Option<String>), CallFailure> {
         let url = format!("{}/chat/completions", self.config.base_url.trim_end_matches('/'));
         let mut req = self.client.post(&url).header("content-type", "application/json");
         if let Some(credential) = &self.credential {
@@ -663,53 +751,30 @@ impl OpenAiProvider {
 
         if !status.is_success() {
             let text = response.text().await.unwrap_or_default();
-            return Err(crate::anthropic::status_failure(status.as_u16(), retry_after, &text));
+            return Err(
+                crate::anthropic::status_failure(status.as_u16(), retry_after, &text).into()
+            );
         }
 
-        let mut decoder = SseDecoder::new();
-        let mut assembler = Assembler::new();
+        let mut reader = CompletionReader::new();
         let mut response = response;
         loop {
             let next = tokio::time::timeout(self.config.inactivity_timeout, response.chunk()).await;
             let chunk = match next {
                 Err(_) => {
-                    return Err(WireFailure::Timeout { after: self.config.inactivity_timeout });
+                    return Err(
+                        reader.fail(WireFailure::Timeout { after: self.config.inactivity_timeout })
+                    );
                 }
-                Ok(Err(e)) => return Err(WireFailure::Transport(e.to_string())),
+                Ok(Err(e)) => return Err(reader.fail(WireFailure::Transport(e.to_string()))),
                 Ok(Ok(None)) => break,
                 Ok(Ok(Some(chunk))) => chunk,
             };
-            for event in decoder.feed(&chunk) {
-                assembler.push(&event.data)?;
-            }
-            if assembler.is_complete() {
+            if reader.feed(&chunk)? {
                 break;
             }
         }
-        Ok((assembler.finish(), request_id))
-    }
-
-    /// A refused turn, for the paths where there is no response to price.
-    fn refused(
-        &self,
-        refusal: Refusal,
-        latency: Duration,
-        request_id: Option<String>,
-    ) -> TurnDecision {
-        let description = refusal.kind.label();
-        TurnDecision {
-            decision: Decision::Refused(refusal),
-            confidence: confidence_for(&[]),
-            derivations: Vec::new(),
-            stop: StopReason::Unknown("no response".into()),
-            description,
-            narration: None,
-            reply: Vec::new(),
-            tool_use_ids: Vec::new(),
-            spend: TurnSpend::new(self.config.model, Usage::default()),
-            latency,
-            request_id,
-        }
+        reader.finish().map(|c| (c, request_id))
     }
 
     async fn run_turn(&mut self, prompt: &TurnPrompt<'_>) -> Result<TurnDecision> {
@@ -718,13 +783,16 @@ impl OpenAiProvider {
         let started = Instant::now();
         let mut attempt = 1;
         let mut last_request_id = None;
+        // What the last unusable-but-billed response said, so a refusal can
+        // keep it. See `refused_turn`.
+        let mut billed_content: Option<Vec<Value>>;
 
         loop {
             let outcome = self.attempt(&body).await;
             let failure = match outcome {
                 Ok((completion, request_id)) => {
                     last_request_id.clone_from(&request_id);
-                    match into_messages_response(&completion, self.config.model) {
+                    match settle(completion, self.config.model) {
                         Ok(response) => {
                             let facts = CallFacts {
                                 latency: started.elapsed(),
@@ -751,19 +819,22 @@ impl OpenAiProvider {
                                 Err(failure) => {
                                     self.ledger
                                         .record(TurnSpend::new(self.config.model, response.usage));
+                                    billed_content = Some(response.content);
                                     failure
                                 }
                             }
                         }
-                        Err(failure) => {
-                            self.ledger.record_failure();
-                            failure
+                        Err(CallFailure { failure, billed }) => {
+                            self.ledger.record_failed_call(self.config.model, billed);
+                            billed_content = None;
+                            *failure
                         }
                     }
                 }
-                Err(failure) => {
-                    self.ledger.record_failure();
-                    failure
+                Err(CallFailure { failure, billed }) => {
+                    self.ledger.record_failed_call(self.config.model, billed);
+                    billed_content = None;
+                    *failure
                 }
             };
 
@@ -780,7 +851,13 @@ impl OpenAiProvider {
                 }
                 Attempt::GiveUp(refusal) => {
                     tracing::warn!(attempt, reason = %refusal.reason, "giving up on the turn");
-                    return Ok(self.refused(refusal, started.elapsed(), last_request_id));
+                    return Ok(refused_turn(
+                        refusal,
+                        self.config.model,
+                        started.elapsed(),
+                        last_request_id,
+                        billed_content.as_deref(),
+                    ));
                 }
                 Attempt::Fatal(what) => {
                     return Err(crate::anthropic::failure_error(failure, &what));
@@ -1164,5 +1241,71 @@ mod tests {
             &mut out,
         );
         assert!(out.is_empty(), "{out:#?}");
+    }
+
+    fn sse(data: &str) -> String {
+        format!("data: {data}\n\n")
+    }
+
+    /// A stream that ends without `[DONE]` is a truncated stream, as on the
+    /// Anthropic wire, and not a model that chose to stop there.
+    #[test]
+    fn a_stream_that_ends_without_done_is_a_truncated_stream() {
+        let mut reader = CompletionReader::new();
+        let body = sse(&chunk(json!({ "content": "Running the te" })));
+        assert!(!reader.feed(body.as_bytes()).expect("well-formed"));
+        let f = reader.finish().expect_err("no [DONE]");
+        assert!(
+            matches!(*f.failure, WireFailure::TruncatedStream { events: 1 }),
+            "{:?}",
+            f.failure
+        );
+
+        let mut reader = CompletionReader::new();
+        let body = format!("{}{}", sse(&chunk(json!({ "content": "hi" }))), sse("[DONE]"));
+        assert!(reader.feed(body.as_bytes()).expect("well-formed"));
+        assert_eq!(reader.finish().expect("complete").text, "hi");
+    }
+
+    /// The usage chunk arrived and then the connection dropped: the failure
+    /// carries that usage so the ledger records it.
+    #[test]
+    fn a_truncated_stream_after_its_usage_chunk_reports_the_usage() {
+        let mut reader = CompletionReader::new();
+        let usage = json!({ "id": "c", "choices": [], "usage": { "prompt_tokens": 500, "completion_tokens": 7 } });
+        reader.feed(sse(&usage.to_string()).as_bytes()).expect("well-formed");
+        let f = reader.finish().expect_err("no [DONE]");
+        assert_eq!(f.billed.input_tokens, 500);
+        assert_eq!(f.billed.output_tokens, 7);
+    }
+
+    /// A completion whose arguments are not JSON was still billed.
+    #[test]
+    fn malformed_arguments_keep_the_completions_usage() {
+        let completion = Completion {
+            calls: vec![PartialCall {
+                id: "call_1".into(),
+                name: "bash".into(),
+                arguments: "{\"command\": ".into(),
+            }],
+            usage: Some(json!({ "prompt_tokens": 900, "completion_tokens": 40 })),
+            ..Completion::default()
+        };
+        let f = settle(completion, Model::default()).expect_err("not JSON");
+        assert!(matches!(*f.failure, WireFailure::MalformedToolUse { .. }), "{:?}", f.failure);
+        assert_eq!(f.billed.input_tokens, 900);
+        assert_eq!(f.billed.output_tokens, 40);
+    }
+
+    /// Tool calls are stored densely by index, so a huge index is refused
+    /// rather than allocated.
+    #[test]
+    fn a_tool_call_index_past_the_cap_is_refused() {
+        let mut a = Assembler::new();
+        let e = a
+            .push(&chunk(json!({ "tool_calls": [{ "index": 4_000_000_000_u64, "id": "x" }] })))
+            .expect_err("refused");
+        assert!(e.describe().contains("index"), "{}", e.describe());
+        assert!(a.finish().calls.is_empty(), "nothing was allocated");
     }
 }

@@ -15,14 +15,31 @@
 //! own loop in exactly this shape, for the same reason.
 //!
 //! **What a control can and cannot do.** A control is honoured **between
-//! turns**: the loop drains the channel before spending another model call, and
-//! an interrupt that arrives mid-turn takes effect when that turn ends. This is
-//! a real limitation and it is not the one it looks like — a command that runs
-//! away is stopped by the turn deadline and the interrupt ladder *inside*
-//! `artm-shell`, which owns the pty and is the only thing that can; what waits
-//! is artm's own idea of "stop asking the model". The alternative is sharing the
-//! shell between the loop and the interface, and two owners of one pty is the
-//! failure `artm-shell`'s lease exists to prevent.
+//! turns**: once a turn ends, the loop reads *everything* queued while it was in
+//! flight before it spends another model call -- not one control per turn, which
+//! let a `/stop` arrive a whole paid turn late. A stop is acted on first,
+//! whatever was queued ahead of it. This is a real limitation and it is not the
+//! one it looks like — a command that runs away is stopped by the turn deadline
+//! and the interrupt ladder *inside* `artm-shell`, which owns the pty and is the
+//! only thing that can; what waits is artm's own idea of "stop asking the
+//! model". The alternative is sharing the shell between the loop and the
+//! interface, and two owners of one pty is the failure `artm-shell`'s lease
+//! exists to prevent.
+//!
+//! **`^C` pauses.** A `^C` typed while a turn is in flight takes effect when
+//! that turn ends, and what it does then is stop asking the model: the run
+//! waits, as a run waits on a question, until the person types. What they type
+//! is added to the conversation and the run carries on from there; `/stop`
+//! ends it instead. By then the shell is idle, so it is not sent a `SIGINT` --
+//! that used to interrupt nothing and then take the next turn anyway.
+//!
+//! **A message typed while the agent is working answers nothing.** It was
+//! typed before the turn's outcome was on the screen, so it cannot be an answer
+//! to a question that turn asked: it is dropped, said so in the transcript with
+//! its text, and the person sends it again if it still applies. Holding it as
+//! the answer to the next question is exactly how a stale "yes" used to answer
+//! a question nobody had read. The one exception is a message typed *after* a
+//! `/clear` in the same batch, which is the new objective `/clear` asked for.
 
 use std::time::Instant;
 
@@ -116,7 +133,10 @@ pub enum Update {
     /// the mode in force asks. See [`crate::mode`]. Answered on the gate's own
     /// channel, not the control channel, because the loop is in the middle of
     /// a turn and does not read that one until the turn is over.
-    Approve(String),
+    ///
+    /// `tripped` is set when a tripwire ([`crate::tripwire`]) is what made it
+    /// ask: the interface then takes only an explicit `y`, never `Enter`.
+    Approve { command: String, tripped: bool },
     /// Every uncommitted file in the worktree, as a sample taken outside this
     /// loop. Carried here so one channel describes the whole agent rather than
     /// two, and so the interface stays a thing that is told rather than a thing
@@ -225,7 +245,10 @@ impl<S: ShellSide> ShellSide for Watched<S> {
                     // A yes left over from a question nobody is asking any
                     // more must not answer this one.
                     while gate.approvals.try_recv().is_ok() {}
-                    let _ = updates.send(Update::Approve(command.clone()));
+                    let _ = updates.send(Update::Approve {
+                        command: command.clone(),
+                        tripped: !tripwires.is_empty(),
+                    });
                     // A closed channel is an interface that has gone, and a
                     // command nobody approved does not run.
                     if !gate.approvals.recv().await.unwrap_or(false) {
@@ -280,72 +303,56 @@ pub async fn drive<P: Provider, S: ShellSide>(
     let mut announced: Option<TaskState> = None;
     // Whether the person has been told the transcript stopped being written.
     let mut fault_told = false;
-    // `/clear` has been asked for and the next message typed is the new
-    // objective. Held here rather than in `Run` because it is a fact about the
-    // *conversation with the person*, not about the run: the run still has its
-    // identity, its budget and its shell.
-    let mut awaiting_new_task = false;
-    // Where the conversation stood before the last turn opened, so `/retry`
-    // can rewind to exactly there. `None` until a turn has been taken.
-    let mut before_last_turn: Option<usize> = None;
-    for _ in 0..MAX_STEPS {
+    let mut talk = Talk::default();
+    for step in 0..MAX_STEPS {
+        let first = step == 0;
+        // What was typed while the last turn was in flight, all of it, before
+        // anything else -- see the module doc. Not on the first pass when the
+        // run is already waiting on a person (a resumed run's question): what
+        // was typed then was typed at a question on the screen, and is its
+        // answer.
+        if (!first || !talk.waiting(&run))
+            && !drain(
+                &mut control,
+                &mut run,
+                &mut shell,
+                &provider,
+                updates,
+                reporter,
+                &mut announced,
+                &mut talk,
+                &wrap,
+            )
+        {
+            return;
+        }
         // Waiting on a person: the one state where nothing is spent and the
         // loop blocks outright. A run that has finished is here too, because
-        // `Finished` is not terminal — answering it puts it back to work.
-        while run.is_suspended() || run.state().is_terminal() || awaiting_new_task {
-            announce(updates, reporter, &mut announced, run.state(), question_of(&run));
+        // `Finished` is not terminal — answering it puts it back to work. So
+        // is a run `^C` paused.
+        while talk.waiting(&run) {
+            if talk.paused {
+                announce(
+                    updates,
+                    reporter,
+                    &mut announced,
+                    TaskState::AwaitingInput,
+                    Some(PAUSED.to_owned()),
+                );
+            } else {
+                announce(updates, reporter, &mut announced, run.state(), question_of(&run));
+            }
             match control.recv().await {
                 Some(Control::Answer(text)) => {
-                    // A cleared conversation has no objective, and the first
-                    // message typed is it -- the same idiom the agent starts
-                    // with, which is why it needs no explaining the second
-                    // time.
-                    if awaiting_new_task {
-                        say(updates, Update::Entry(Entry::You { text: text.clone() }));
-                        let conversation =
-                            Conversation::new(run.conversation().system().clone(), wrap(&text));
-                        match run.restart(conversation, provider.model(), Instant::now()) {
-                            Ok(()) => {
-                                awaiting_new_task = false;
-                                before_last_turn = None;
-                            }
-                            Err(e) => say(
-                                updates,
-                                Update::Entry(Entry::Note {
-                                    text: format!("the conversation was not replaced: {e}"),
-                                }),
-                            ),
-                        }
-                        continue;
-                    }
-                    if run.state().is_terminal() {
-                        say(
-                            updates,
-                            // The ways on, named: this note used to say
-                            // "start another agent" and never how to leave,
-                            // to a person in a pane where nothing they typed
-                            // would do anything any more.
-                            Update::Entry(Entry::Note {
-                                text: "this run is over - `/clear` starts a new conversation \
-                                       in this pane; `/quit` (or ^D on an empty line) ends this \
-                                       agent"
-                                    .to_owned(),
-                            }),
-                        );
-                        continue;
-                    }
-                    say(updates, Update::Entry(Entry::You { text: text.clone() }));
-                    if let Err(e) = run.answer(wrap(&text), Instant::now()) {
-                        say(updates, Update::Entry(Entry::Note { text: e.to_string() }));
-                    }
+                    take_answer(text, &mut run, &provider, updates, &mut talk, &wrap);
                 }
                 Some(Control::Interrupt) => {
-                    say(
-                        updates,
-                        Update::Entry(Entry::Note {
-                            text: "nothing is running to interrupt".to_owned(),
-                        }),
-                    );
+                    let text = if talk.paused {
+                        "already paused - type to carry on, or /stop to end the run"
+                    } else {
+                        "nothing is running to interrupt"
+                    };
+                    say(updates, Update::Entry(Entry::Note { text: text.to_owned() }));
                 }
                 Some(Control::Command(command, argument)) => run_command(
                     &command,
@@ -356,8 +363,7 @@ pub async fn drive<P: Provider, S: ShellSide>(
                     updates,
                     reporter,
                     &mut announced,
-                    &mut awaiting_new_task,
-                    &mut before_last_turn,
+                    &mut talk,
                 ),
                 Some(Control::Stop) | None => {
                     say(updates, Update::Ended);
@@ -366,59 +372,11 @@ pub async fn drive<P: Provider, S: ShellSide>(
             }
         }
 
-        // A control that arrived while the last turn was in flight, honoured
-        // before another model call is paid for. See the module doc.
-        match control.try_recv() {
-            Ok(Control::Stop) => {
-                let _ = shell.interrupt(artm_shell::InterruptLevel::Kill);
-                run.kill("you stopped this agent");
-                announce(updates, reporter, &mut announced, run.state(), None);
-                say(updates, Update::Ended);
-                return;
-            }
-            Ok(Control::Interrupt) => {
-                let _ = shell.interrupt(artm_shell::InterruptLevel::Int);
-                say(updates, Update::Entry(Entry::Note { text: "interrupted".to_owned() }));
-            }
-            Ok(Control::Answer(text)) => {
-                // Mid-turn typing: the run is working, so there is no question
-                // outstanding to answer. Said rather than swallowed.
-                say(
-                    updates,
-                    Update::Entry(Entry::Note {
-                        text: format!("not sent — the agent is working, not waiting: {text:?}"),
-                    }),
-                );
-            }
-            Ok(Control::Command(command, argument)) => run_command(
-                &command,
-                &argument,
-                &mut run,
-                &mut shell,
-                &provider,
-                updates,
-                reporter,
-                &mut announced,
-                &mut awaiting_new_task,
-                &mut before_last_turn,
-            ),
-            Err(mpsc::error::TryRecvError::Empty) => {}
-            Err(mpsc::error::TryRecvError::Disconnected) => {
-                say(updates, Update::Ended);
-                return;
-            }
-        }
-
-        // A `/stop` that arrived mid-turn has ended the run: back to waiting,
-        // where a run that is over waits, rather than another model call.
-        if awaiting_new_task || run.state().is_terminal() {
-            continue;
-        }
         announce(updates, reporter, &mut announced, run.state(), None);
         // Recorded before the turn opens, which is the only moment the
         // conversation is in a shape `/retry` can rewind to: it ends on a user
         // message, and nothing of this turn has been appended yet.
-        before_last_turn = Some(run.conversation_len());
+        talk.before_last_turn = Some(run.conversation_len());
         let step = match artm_run::step(&mut run, &mut provider, &mut shell, shape, Instant::now())
             .await
         {
@@ -497,6 +455,219 @@ pub async fn drive<P: Provider, S: ShellSide>(
     say(updates, Update::Ended);
 }
 
+/// What a paused run tells the multiplexer it is waiting on.
+const PAUSED: &str = "paused by ^C - type to carry on, or /stop to end the run";
+
+/// The loop's facts about the conversation with the person, as opposed to the
+/// run's facts about itself.
+#[derive(Debug, Default)]
+struct Talk {
+    /// `/clear` has been asked for and the next message typed is the new
+    /// objective. Held here rather than in `Run` because it is a fact about the
+    /// *conversation with the person*, not about the run: the run still has
+    /// its identity, its budget and its shell.
+    awaiting_new_task: bool,
+    /// Where the conversation stood before the last turn opened, so `/retry`
+    /// can rewind to exactly there. `None` until a turn has been taken, and
+    /// again after `/clear` -- a rewind point in the old conversation is not
+    /// one in the new.
+    before_last_turn: Option<usize>,
+    /// `^C` stopped the model being asked: nothing is spent until the person
+    /// types.
+    paused: bool,
+}
+
+impl Talk {
+    /// Whether the loop is waiting on a person rather than taking a turn.
+    fn waiting(&self, run: &Run) -> bool {
+        run.is_suspended() || run.state().is_terminal() || self.awaiting_new_task || self.paused
+    }
+}
+
+/// Read everything queued on the control channel and act on it, a stop first.
+///
+/// Returns `false` when the loop is over: a `Stop`, or an interface that has
+/// gone. Called once a turn has ended, so everything in the queue was sent
+/// while the turn was in flight -- which is what decides what a message means
+/// (see the module doc).
+#[allow(clippy::too_many_arguments)]
+fn drain<P: Provider, S: ShellSide>(
+    control: &mut mpsc::UnboundedReceiver<Control>,
+    run: &mut Run,
+    shell: &mut S,
+    provider: &P,
+    updates: &mpsc::UnboundedSender<Update>,
+    reporter: &Reporter,
+    announced: &mut Option<TaskState>,
+    talk: &mut Talk,
+    wrap: &dyn Fn(&str) -> String,
+) -> bool {
+    let mut queued = Vec::new();
+    let mut gone = false;
+    loop {
+        match control.try_recv() {
+            Ok(c) => queued.push(c),
+            Err(mpsc::error::TryRecvError::Empty) => break,
+            Err(mpsc::error::TryRecvError::Disconnected) => {
+                gone = true;
+                break;
+            }
+        }
+    }
+    // A stop is a stop wherever it is in the queue: what was typed ahead of
+    // it is not worth a turn the person has already said not to take.
+    if queued.contains(&Control::Stop) {
+        if !run.state().is_terminal() {
+            let _ = shell.interrupt(artm_shell::InterruptLevel::Kill);
+            run.kill("you stopped this agent");
+            announce(updates, reporter, announced, run.state(), None);
+        }
+        say(updates, Update::Ended);
+        return false;
+    }
+    if gone {
+        say(updates, Update::Ended);
+        return false;
+    }
+    // `/stop` too ends the run before anything else in the queue is read, so a
+    // message typed ahead of it is not mistaken for one the run was waiting on.
+    let stop = crate::command::Command::Stop;
+    if let Some(at) = queued.iter().position(|c| matches!(c, Control::Command(c, _) if *c == stop))
+    {
+        let first = queued.remove(at);
+        queued.insert(0, first);
+    }
+    for c in queued {
+        match c {
+            Control::Answer(text) => {
+                if talk.awaiting_new_task || run.state().is_terminal() {
+                    // Typed after a `/clear` in the same batch, it is the new
+                    // objective; at a run that is over, it is told the ways on.
+                    // Both are what the waiting loop would do with it.
+                    take_answer(text, run, provider, updates, talk, wrap);
+                } else {
+                    // Typed while the agent was working: whatever the turn
+                    // ended on, this was not written in answer to it.
+                    say(
+                        updates,
+                        Update::Entry(Entry::Note {
+                            text: format!(
+                                "not sent — the agent was working, not waiting, so this \
+                                 answers nothing; send it again if it still applies: {text:?}"
+                            ),
+                        }),
+                    );
+                }
+            }
+            Control::Interrupt => {
+                if talk.waiting(run) {
+                    // Already waiting on the person: nothing more to stop.
+                    continue;
+                }
+                talk.paused = true;
+                say(
+                    updates,
+                    Update::Entry(Entry::Note {
+                        text: "paused: the turn in flight has ended and the model will not be \
+                               asked again until you type. What you type is added to the \
+                               conversation and the agent carries on; /stop ends the run"
+                            .to_owned(),
+                    }),
+                );
+            }
+            Control::Command(command, argument) => run_command(
+                &command, &argument, run, shell, provider, updates, reporter, announced, talk,
+            ),
+            Control::Stop => unreachable!("handled above"),
+        }
+    }
+    true
+}
+
+/// What a message typed at a waiting run does.
+fn take_answer<P: Provider>(
+    text: String,
+    run: &mut Run,
+    provider: &P,
+    updates: &mpsc::UnboundedSender<Update>,
+    talk: &mut Talk,
+    wrap: &dyn Fn(&str) -> String,
+) {
+    // A cleared conversation has no objective, and the first message typed is
+    // it -- the same idiom the agent starts with, which is why it needs no
+    // explaining the second time.
+    if talk.awaiting_new_task {
+        say(updates, Update::Entry(Entry::You { text: text.clone() }));
+        let conversation = Conversation::new(run.conversation().system().clone(), wrap(&text));
+        match run.restart(conversation, provider.model(), Instant::now()) {
+            Ok(()) => {
+                talk.awaiting_new_task = false;
+                talk.before_last_turn = None;
+                talk.paused = false;
+            }
+            Err(e) => say(
+                updates,
+                Update::Entry(Entry::Note {
+                    text: format!("the conversation was not replaced: {e}"),
+                }),
+            ),
+        }
+        return;
+    }
+    if run.state().is_terminal() {
+        say(
+            updates,
+            // The ways on, named: this note used to say "start another agent"
+            // and never how to leave, to a person in a pane where nothing they
+            // typed would do anything any more.
+            Update::Entry(Entry::Note {
+                text: "this run is over - `/clear` starts a new conversation in this pane; \
+                       `/quit` (or ^D on an empty line) ends this agent"
+                    .to_owned(),
+            }),
+        );
+        return;
+    }
+    say(updates, Update::Entry(Entry::You { text: text.clone() }));
+    if talk.paused && !run.is_suspended() {
+        match carry_on(run, wrap(&text), provider.model()) {
+            Ok(()) => talk.paused = false,
+            Err(e) => say(
+                updates,
+                Update::Entry(Entry::Note { text: format!("the agent could not carry on: {e}") }),
+            ),
+        }
+        return;
+    }
+    talk.paused = false;
+    if let Err(e) = run.answer(wrap(&text), Instant::now()) {
+        say(updates, Update::Entry(Entry::Note { text: e.to_string() }));
+    }
+}
+
+/// Carry a paused run on with what the person typed.
+///
+/// A paused run is mid-conversation rather than at a question, so there is no
+/// tool call for the message to answer: it ends on the user message that
+/// carried the last turn's tool results, and a second user message after it
+/// is a 400. So the text joins *that* message -- the last one, which nothing
+/// has been sent after, so no signed block is invalidated -- and the run
+/// carries on from the conversation that makes.
+fn carry_on(run: &mut Run, text: String, model: artm_provider::Model) -> artm_core::Result<()> {
+    use artm_provider::{Message, Role};
+    let conversation = run.conversation();
+    let mut messages = conversation.messages().to_vec();
+    match messages.last_mut() {
+        Some(last) if last.role == Role::User => {
+            last.content.extend(Message::user_text(text).content);
+        }
+        _ => messages.push(Message::user_text(text)),
+    }
+    let next = Conversation::restore(conversation.system().clone(), messages)
+        .map_err(artm_core::Error::Protocol)?;
+    run.restart(next, model, Instant::now())
+}
+
 /// The transcript entries one step produced, in the order they happened.
 ///
 /// The model's prose comes before what it did, because that is the order it
@@ -558,17 +729,20 @@ fn announce(
     }
     *announced = Some(state);
     say(updates, Update::State(state));
-    if let Err(e) = reporter.report(&report_for(state, note)) {
-        // The multiplexer not hearing about this agent is not the agent's
-        // problem, and it is certainly not the user's: it is said in the
-        // transcript, once, and the run carries on.
+    // Off this thread: the loop shares it with the keyboard, and a daemon that
+    // is slow to answer must not be a chat that is slow to type into. The
+    // multiplexer not hearing about this agent is not the agent's problem, and
+    // it is certainly not the user's: it is said in the transcript, and the run
+    // carries on.
+    let updates = updates.clone();
+    reporter.report_later(report_for(state, note), move |e| {
         say(
-            updates,
+            &updates,
             Update::Entry(Entry::Note {
                 text: format!("could not tell artm what this agent is doing: {e}"),
             }),
         );
-    }
+    });
 }
 
 /// Answer one of the four commands that act on the run.
@@ -589,8 +763,7 @@ fn run_command<P: Provider, S: ShellSide>(
     updates: &mpsc::UnboundedSender<Update>,
     reporter: &Reporter,
     announced: &mut Option<TaskState>,
-    awaiting_new_task: &mut bool,
-    before_last_turn: &mut Option<usize>,
+    talk: &mut Talk,
 ) {
     use crate::command::Command;
     let _ = argument;
@@ -628,6 +801,7 @@ fn run_command<P: Provider, S: ShellSide>(
             } else {
                 let _ = shell.interrupt(artm_shell::InterruptLevel::Kill);
                 run.kill("you stopped this agent");
+                talk.paused = false;
                 say(
                     updates,
                     Update::Entry(Entry::Note {
@@ -639,7 +813,7 @@ fn run_command<P: Provider, S: ShellSide>(
             }
         }
         Command::Clear => {
-            if *awaiting_new_task {
+            if talk.awaiting_new_task {
                 say(
                     updates,
                     Update::Entry(Entry::Note {
@@ -652,7 +826,12 @@ fn run_command<P: Provider, S: ShellSide>(
                 // objective and the person has not given one. So the loop is
                 // told to wait, and the next message typed becomes the new
                 // conversation's first message.
-                *awaiting_new_task = true;
+                talk.awaiting_new_task = true;
+                talk.paused = false;
+                // The rewind point was in the conversation just put aside, and
+                // a `/retry` that reached back into it would bring the old
+                // conversation back under the new objective's name.
+                talk.before_last_turn = None;
                 // The fold first, so the note that says what happened is the
                 // first thing under it rather than the last thing above it.
                 say(updates, Update::Cleared);
@@ -668,7 +847,17 @@ fn run_command<P: Provider, S: ShellSide>(
                 );
             }
         }
-        Command::Retry => match before_last_turn.and_then(|len| {
+        // Nothing to retry until the new conversation has had a turn; said
+        // rather than reaching back into the one `/clear` put aside.
+        Command::Retry if talk.awaiting_new_task => say(
+            updates,
+            Update::Entry(Entry::Note {
+                text: "this conversation was cleared and has no turn to take again yet - type \
+                       what this agent should do"
+                    .to_owned(),
+            }),
+        ),
+        Command::Retry => match talk.before_last_turn.and_then(|len| {
             // Only a real rewind counts. If nothing was appended since the
             // turn opened there is nothing to take back, and re-asking would
             // be an ordinary turn wearing a command's name.
@@ -685,7 +874,8 @@ fn run_command<P: Provider, S: ShellSide>(
                     // The point rewound to is now the end of the conversation,
                     // so a second `/retry` before the next turn has nothing to
                     // take back rather than rewinding twice.
-                    *before_last_turn = None;
+                    talk.before_last_turn = None;
+                    talk.paused = false;
                     // Where, not only that: `/transcript` names files and
                     // this note used to name none.
                     let text = match run.put_aside_transcript() {
@@ -930,7 +1120,7 @@ mod tests {
             let mut answers = answers.into_iter();
             let mut out = Vec::new();
             while let Some(u) = up_rx.recv().await {
-                if matches!(u, Update::Approve(_)) {
+                if matches!(u, Update::Approve { .. }) {
                     let _ = approve_tx.send(yes_no.next().unwrap_or(false));
                 }
                 let reply = match &u {
@@ -973,7 +1163,7 @@ mod tests {
         let asked: Vec<&String> = updates
             .iter()
             .filter_map(|u| match u {
-                Update::Approve(c) => Some(c),
+                Update::Approve { command, .. } => Some(command),
                 _ => None,
             })
             .collect();
@@ -997,7 +1187,7 @@ mod tests {
             (0..20).map(|i| says_and_runs("Trying.", &format!("attempt {i}"))).collect();
         let (updates, ran) =
             gated(script, vec![], vec![], Some((crate::mode::Mode::Ask, vec![false; 20])));
-        let asked = updates.iter().filter(|u| matches!(u, Update::Approve(_))).count();
+        let asked = updates.iter().filter(|u| matches!(u, Update::Approve { .. })).count();
         assert_eq!(asked, DECLINE_CEILING as usize, "one model call per decline, and no more");
         assert!(ran.is_empty());
         assert!(
@@ -1110,12 +1300,258 @@ mod tests {
         })
     }
 
+    /// A shell that, while its command "runs", has the person type: each
+    /// dispatch sends the next batch of controls, which is the one way to put
+    /// a control on the channel *while a turn is in flight*.
+    #[derive(Debug)]
+    struct TypingShell {
+        inner: StubShell,
+        ctl: mpsc::UnboundedSender<Control>,
+        typed: std::collections::VecDeque<Vec<Control>>,
+    }
+
+    impl ShellSide for TypingShell {
+        fn is_ready(&self) -> bool {
+            true
+        }
+
+        fn dispatch<'a>(
+            &'a mut self,
+            req: &'a TurnRequest,
+            deadline: Option<Duration>,
+            ceiling: InterruptLevel,
+        ) -> artm_run::DispatchFuture<'a> {
+            for c in self.typed.pop_front().unwrap_or_default() {
+                let _ = self.ctl.send(c);
+            }
+            self.inner.dispatch(req, deadline, ceiling)
+        }
+
+        fn interrupt(&mut self, ceiling: InterruptLevel) -> artm_core::Result<()> {
+            self.inner.interrupt(ceiling)
+        }
+    }
+
+    /// What [`scripted`] saw: every update, what reached the shell, and every
+    /// interrupt the shell was sent.
+    type Seen = (Vec<Update>, Vec<String>, Vec<InterruptLevel>);
+
+    /// Drive a script with `typed[i]` sent while the i-th command runs, and
+    /// `react` standing in for the person: whatever it returns for an update
+    /// is sent back. The test ends when the loop does.
+    fn scripted(
+        script: Vec<Recording>,
+        typed: Vec<Vec<Control>>,
+        mut react: impl FnMut(&Update) -> Option<Control> + 'static,
+    ) -> Seen {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("a current-thread runtime");
+        let local = tokio::task::LocalSet::new();
+        local.block_on(&rt, async move {
+            let cfg = artm_config::Config::default();
+            let shape = Shape::default();
+            let settings = artm_run::RunSettings::from_config(&cfg);
+            let run = run_for(artm_core::RunId::from_parts(1, 1), settings, "fix the build", shape);
+            let provider = ReplayProvider::new(Model::Opus55, script);
+            let (ctl_tx, ctl_rx) = mpsc::unbounded_channel();
+            let inner = StubShell { output: "ok".to_owned(), ..StubShell::default() };
+            let dispatched = inner.dispatched.clone();
+            let interrupts = inner.interrupts.clone();
+            let shell = TypingShell { inner, ctl: ctl_tx.clone(), typed: typed.into() };
+            let (up_tx, mut up_rx) = mpsc::unbounded_channel();
+            let harness = Harness { run, provider, shell, shape, gate: None };
+            let task = tokio::task::spawn_local(async move {
+                harness.run(&Reporter::detached(), ctl_rx, &up_tx).await;
+            });
+            let mut out = Vec::new();
+            while let Some(u) = up_rx.recv().await {
+                if let Some(c) = react(&u) {
+                    let _ = ctl_tx.send(c);
+                }
+                let ended = matches!(u, Update::Ended);
+                out.push(u);
+                if ended {
+                    break;
+                }
+            }
+            drop(ctl_tx);
+            task.await.expect("the loop must not panic");
+            let ran = dispatched.borrow().clone();
+            let ints = interrupts.borrow().clone();
+            (out, ran, ints)
+        })
+    }
+
+    fn notes(updates: &[Update]) -> Vec<String> {
+        entries(updates)
+            .into_iter()
+            .filter_map(|e| match e {
+                Entry::Note { text } => Some(text),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn note_is(u: &Update, prefix: &str) -> bool {
+        matches!(u, Update::Entry(Entry::Note { text }) if text.starts_with(prefix))
+    }
+
+    /// Everything queued while a turn was in flight is read before the next
+    /// model call, and a stop is acted on first, whatever is ahead of it: a
+    /// `/stop` behind a typed message no longer waits a whole paid turn.
+    #[test]
+    fn a_stop_queued_behind_other_controls_is_acted_on_before_another_turn() {
+        let script = vec![
+            says_and_runs("First.", "cargo build"),
+            says_and_runs("Then.", "cargo test"),
+            finishes("done"),
+        ];
+        let typed = vec![vec![
+            Control::Answer("are you there?".to_owned()),
+            Control::Command(crate::command::Command::Transcript, String::new()),
+            Control::Command(crate::command::Command::Stop, String::new()),
+        ]];
+        let (updates, ran, _) = scripted(script, typed, |u| {
+            matches!(u, Update::State(s) if s.is_terminal()).then_some(Control::Stop)
+        });
+        assert_eq!(ran, ["cargo build"], "no turn after the /stop: {updates:#?}");
+        assert!(updates.iter().any(|u| matches!(u, Update::State(TaskState::Killed))));
+        let said = notes(&updates);
+        let stopped = said.iter().position(|n| n.starts_with("stopped."));
+        // The message typed ahead of the stop is read after it, at a run that
+        // is over, and is told so.
+        let over = said.iter().position(|n| n.starts_with("this run is over"));
+        assert!(stopped.is_some() && stopped < over, "the stop first, then the rest: {said:?}");
+
+        // `Control::Stop` (leaving) likewise, and nothing behind it is read.
+        let script = vec![says_and_runs("First.", "cargo build"), finishes("done")];
+        let typed = vec![vec![Control::Answer("one".to_owned()), Control::Stop]];
+        let (updates, ran, ints) = scripted(script, typed, |_| None);
+        assert_eq!(ran, ["cargo build"]);
+        assert!(updates.iter().any(|u| matches!(u, Update::State(TaskState::Killed))));
+        assert!(!notes(&updates).iter().any(|n| n.contains("one")), "{updates:#?}");
+        assert_eq!(ints, [InterruptLevel::Kill]);
+        assert!(matches!(updates.last(), Some(Update::Ended)));
+    }
+
+    /// A message typed while the agent was working is not the answer to the
+    /// question that turn ended on: it is dropped out loud, and the question
+    /// waits for an answer typed at it.
+    #[test]
+    fn a_message_typed_mid_turn_does_not_answer_the_next_question() {
+        let script =
+            vec![says_and_runs("Looking.", "ls"), asks("Delete the branch?"), finishes("kept it")];
+        let typed = vec![vec![Control::Answer("yes".to_owned())]];
+        let (updates, _, _) = scripted(script, typed, |u| match u {
+            Update::Entry(Entry::Asked { .. }) => Some(Control::Answer("no".to_owned())),
+            Update::Entry(Entry::Done { .. }) => Some(Control::Stop),
+            _ => None,
+        });
+        let said: Vec<String> = entries(&updates)
+            .into_iter()
+            .filter_map(|e| match e {
+                Entry::You { text } => Some(text),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(said, ["no"], "the stale yes answered nothing: {updates:#?}");
+        assert!(
+            notes(&updates).iter().any(|n| n.starts_with("not sent") && n.contains("\"yes\"")),
+            "and it was said: {updates:#?}"
+        );
+    }
+
+    /// `^C` during a turn pauses: when the turn ends, no further model call is
+    /// made, the run waits like a run with a question, the idle shell is not
+    /// sent a `SIGINT`, and what the person types carries it on.
+    #[test]
+    fn ctrl_c_mid_turn_pauses_until_the_person_types() {
+        let script = vec![
+            says_and_runs("First.", "cargo build"),
+            says_and_runs("Then.", "cargo test"),
+            finishes("done"),
+        ];
+        let typed = vec![vec![Control::Interrupt]];
+        let (updates, ran, ints) = scripted(script, typed, |u| {
+            if note_is(u, "paused") {
+                return Some(Control::Answer("carry on, but skip the docs".to_owned()));
+            }
+            matches!(u, Update::Entry(Entry::Done { .. })).then_some(Control::Stop)
+        });
+        assert_eq!(ran, ["cargo build", "cargo test"], "{updates:#?}");
+        assert!(ints.is_empty(), "an idle shell is not interrupted: {ints:?}");
+        // The pause sits between the two commands, announced as waiting.
+        let order: Vec<&str> = updates
+            .iter()
+            .filter_map(|u| match u {
+                Update::Entry(Entry::Ran { command, .. }) => Some(command.as_str()),
+                Update::State(TaskState::AwaitingInput) => Some("waiting"),
+                Update::Entry(Entry::You { .. }) => Some("you"),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(order, ["cargo build", "waiting", "you", "cargo test"], "{updates:#?}");
+
+        // And `/stop` at the pause ends it with nothing more spent.
+        let script = vec![says_and_runs("First.", "cargo build"), finishes("done")];
+        let (updates, ran, _) = scripted(script, vec![vec![Control::Interrupt]], |u| {
+            if note_is(u, "paused") {
+                return Some(Control::Command(crate::command::Command::Stop, String::new()));
+            }
+            matches!(u, Update::State(s) if s.is_terminal()).then_some(Control::Stop)
+        });
+        assert_eq!(ran, ["cargo build"]);
+        assert!(updates.iter().any(|u| matches!(u, Update::State(TaskState::Killed))));
+    }
+
+    /// The carried-on message joins the last user message rather than making
+    /// a second one in a row, which the API refuses.
+    #[test]
+    fn carrying_on_adds_the_message_to_the_last_user_turn() {
+        let cfg = artm_config::Config::default();
+        let settings = artm_run::RunSettings::from_config(&cfg);
+        let mut run = run_for(
+            artm_core::RunId::from_parts(1, 1),
+            settings,
+            "fix the build",
+            Shape::default(),
+        );
+        let before = run.conversation_len();
+        carry_on(&mut run, "and the docs".to_owned(), Model::Opus55).expect("carried on");
+        assert_eq!(run.conversation_len(), before, "joined, not appended");
+        let last = run.conversation().messages().last().expect("a message").clone();
+        let text = serde_json::to_string(&last.content).expect("json");
+        assert!(text.contains("fix the build") && text.contains("and the docs"), "{text}");
+        assert!(run.conversation().validate().is_ok());
+    }
+
+    /// `/retry` right after `/clear` is refused rather than rewinding into the
+    /// conversation `/clear` put aside.
+    #[test]
+    fn retry_after_clear_does_not_bring_the_old_conversation_back() {
+        let script = vec![says_and_runs("Building.", "cargo build"), finishes("built")];
+        let (updates, _, _) = scripted(script, vec![], |u| {
+            if matches!(u, Update::Entry(Entry::Done { .. })) {
+                return Some(Control::Command(crate::command::Command::Clear, String::new()));
+            }
+            if note_is(u, "cleared.") {
+                return Some(Control::Command(crate::command::Command::Retry, String::new()));
+            }
+            note_is(u, "this conversation was cleared").then_some(Control::Stop)
+        });
+        let notes = notes(&updates);
+        assert!(notes.iter().any(|n| n.starts_with("this conversation was cleared")), "{notes:?}");
+        assert!(!notes.iter().any(|n| n.starts_with("rewound")), "nothing was rewound: {notes:?}");
+    }
+
     /// Auto never asks.
     #[test]
     fn auto_mode_asks_nothing() {
         let script = vec![says_and_runs("Building.", "cargo build"), finishes("built")];
         let (updates, ran) = gated(script, vec![], vec![], Some((crate::mode::Mode::Auto, vec![])));
-        assert!(!updates.iter().any(|u| matches!(u, Update::Approve(_))));
+        assert!(!updates.iter().any(|u| matches!(u, Update::Approve { .. })));
         assert_eq!(ran, ["cargo build"]);
     }
 

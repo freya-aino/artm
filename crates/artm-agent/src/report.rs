@@ -26,11 +26,19 @@
 //! - **A failed report never stops the agent.** It is returned, logged by the
 //!   caller, and that is all: the model is mid-turn and the user's work does
 //!   not depend on a multiplexer being reachable.
+//! - **A report never blocks the interface.** The loop runs on the same
+//!   thread as the keyboard, so [`Reporter::report_later`] hands the
+//!   connection to a worker thread of the reporter's own, one report at a
+//!   time and in order -- a state that overtook the one before it would leave
+//!   the multiplexer showing the older one. Every step of it is bounded by
+//!   `TIMEOUT`, the connect included: a daemon wedged with a full listen
+//!   queue used to freeze the chat for as long as it stayed wedged.
 
 use std::io::{Read as _, Write as _};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::{Duration, Instant};
 
 use artm_core::{Error, Result, TaskState};
 use artm_proto::frame::{FrameHeader, FrameReader};
@@ -53,7 +61,15 @@ pub struct Reporter {
     /// makes every report a no-op.
     token: Option<String>,
     socket: PathBuf,
+    /// How long each step of a report may take. [`TIMEOUT`], but for tests.
+    timeout: Duration,
+    /// The worker [`Self::report_later`] hands reports to, started on first
+    /// use and ended when the last clone of this reporter is dropped.
+    worker: Arc<Mutex<Option<mpsc::Sender<Job>>>>,
 }
+
+/// One report, waiting for the worker.
+type Job = Box<dyn FnOnce() + Send>;
 
 impl Reporter {
     /// Read the environment the daemon exports into its panes.
@@ -69,13 +85,63 @@ impl Reporter {
             .ok()
             .map(|t| t.trim().to_owned())
             .filter(|t| !t.is_empty());
-        Self { token, socket: artm_proto::socket_path(runtime_dir, socket_name) }
+        Self::new(token, artm_proto::socket_path(runtime_dir, socket_name))
     }
 
     /// A reporter that will never report, for a standalone run.
     #[must_use]
     pub fn detached() -> Self {
-        Self { token: None, socket: PathBuf::new() }
+        Self::new(None, PathBuf::new())
+    }
+
+    fn new(token: Option<String>, socket: PathBuf) -> Self {
+        Self { token, socket, timeout: TIMEOUT, worker: Arc::default() }
+    }
+
+    /// Tell the multiplexer, without waiting for it.
+    ///
+    /// The report is sent from the reporter's own thread, after every report
+    /// handed over before it, and `failed` is called there with the error if
+    /// it does not arrive. Outside artm it is dropped at once, as
+    /// [`Self::report`] would answer it.
+    pub fn report_later(&self, report: AgentReport, failed: impl FnOnce(Error) + Send + 'static) {
+        let Some(token) = self.token.clone() else { return };
+        let (socket, timeout) = (self.socket.clone(), self.timeout);
+        let job: Job = Box::new(move || {
+            if let Err(e) = deliver(&token, &socket, timeout, &report) {
+                failed(e);
+            }
+        });
+        let mut worker = self.worker.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let job = match worker.as_ref() {
+            Some(tx) => match tx.send(job) {
+                Ok(()) => return,
+                // The thread has gone, which only a panic in a report does:
+                // start another.
+                Err(mpsc::SendError(job)) => job,
+            },
+            None => job,
+        };
+        let (tx, rx) = mpsc::channel::<Job>();
+        let spawned = std::thread::Builder::new().name("artm-report".to_owned()).spawn(move || {
+            while let Ok(job) = rx.recv() {
+                job();
+            }
+        });
+        match spawned {
+            Ok(_) => {
+                // A fresh channel to a fresh thread cannot refuse.
+                let _ = tx.send(job);
+                *worker = Some(tx);
+            }
+            // No thread, no report: said, as any other failed report is. The
+            // job is dropped unrun rather than run here, on the thread this
+            // exists to keep free.
+            Err(e) => {
+                drop(job);
+                tracing::warn!(error = %e, "could not start the report thread");
+            }
+        }
     }
 
     /// Whether there is a multiplexer to report to.
@@ -87,11 +153,83 @@ impl Reporter {
     /// Tell the multiplexer where this agent has got to.
     ///
     /// `Ok(false)` means there was nobody to tell, which is not a failure.
+    ///
+    /// Blocks for up to a few `TIMEOUT`s; on the interface's thread, use
+    /// [`Self::report_later`].
     pub fn report(&self, report: &AgentReport) -> Result<bool> {
         let Some(token) = &self.token else { return Ok(false) };
-        let mut sock = UnixStream::connect(&self.socket).map_err(Error::Io)?;
-        sock.set_read_timeout(Some(TIMEOUT)).map_err(Error::Io)?;
-        sock.set_write_timeout(Some(TIMEOUT)).map_err(Error::Io)?;
+        deliver(token, &self.socket, self.timeout, report).map(|()| true)
+    }
+}
+
+/// Connect to `path`, giving up after `timeout`.
+///
+/// `UnixStream::connect` has no timeout, and a listener whose queue is full
+/// makes it block until the daemon gets round to accepting -- which for a
+/// wedged daemon is never. So the socket is made non-blocking for the connect
+/// and put back afterwards.
+fn connect(path: &Path, timeout: Duration) -> Result<UnixStream> {
+    use rustix::event::{PollFd, PollFlags, Timespec, poll};
+    use rustix::io::Errno;
+    use rustix::net::{AddressFamily, SocketAddrUnix, SocketFlags, SocketType};
+
+    let io = |e: Errno| Error::Io(std::io::Error::from(e));
+    let timed_out = || {
+        Error::Io(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            format!("the multiplexer at {} did not take the connection", path.display()),
+        ))
+    };
+    let deadline = Instant::now() + timeout;
+    let fd = rustix::net::socket_with(
+        AddressFamily::UNIX,
+        SocketType::STREAM,
+        SocketFlags::CLOEXEC | SocketFlags::NONBLOCK,
+        None,
+    )
+    .map_err(io)?;
+    let addr = SocketAddrUnix::new(path).map_err(io)?;
+    loop {
+        match rustix::net::connect(&fd, &addr) {
+            Ok(()) => break,
+            // A full queue: a Unix socket says so rather than connecting in
+            // the background, so it is asked again until the deadline.
+            Err(Errno::AGAIN) => {
+                if Instant::now() >= deadline {
+                    return Err(timed_out());
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(Errno::INPROGRESS) => {
+                let left = deadline.saturating_duration_since(Instant::now());
+                let ts = Timespec {
+                    tv_sec: i64::try_from(left.as_secs()).unwrap_or(i64::MAX),
+                    tv_nsec: i64::from(left.subsec_nanos()),
+                };
+                let mut fds = [PollFd::new(&fd, PollFlags::OUT)];
+                match poll(&mut fds, Some(&ts)) {
+                    Ok(0) => return Err(timed_out()),
+                    Ok(_) => {}
+                    Err(e) => return Err(io(e)),
+                }
+                rustix::net::sockopt::socket_error(&fd).map_err(io)?.map_err(io)?;
+                break;
+            }
+            Err(Errno::INTR) => {}
+            Err(e) => return Err(io(e)),
+        }
+    }
+    rustix::io::ioctl_fionbio(&fd, false).map_err(io)?;
+    Ok(UnixStream::from(fd))
+}
+
+/// One report, start to finish: connect, handshake, send, read the answer.
+fn deliver(token: &str, socket: &Path, timeout: Duration, report: &AgentReport) -> Result<()> {
+    {
+        let token = token.to_owned();
+        let mut sock = connect(socket, timeout)?;
+        sock.set_read_timeout(Some(timeout)).map_err(Error::Io)?;
+        sock.set_write_timeout(Some(timeout)).map_err(Error::Io)?;
 
         let codec = PostcardCodec;
         send(
@@ -109,16 +247,12 @@ impl Reporter {
             ));
         }
 
-        send(
-            &mut sock,
-            &codec,
-            &ClientMsg::ReportAgentState { token: token.clone(), report: report.clone() },
-        )?;
+        send(&mut sock, &codec, &ClientMsg::ReportAgentState { token, report: report.clone() })?;
         // The daemon answers with the agent as it recorded it. Read it, because
         // a report that got no answer is one this harness cannot tell from a
         // report that went nowhere.
         match recv(&mut sock, &codec)? {
-            DaemonMsg::AgentList(_) => Ok(true),
+            DaemonMsg::AgentList(_) => Ok(()),
             DaemonMsg::Error { code, text } => Err(Error::Unsupported(format!(
                 "the multiplexer refused the report: {text} ({code:?})"
             ))),
@@ -242,6 +376,91 @@ mod tests {
         assert_eq!(features(), Features::AGENT_STATE);
         assert!(!features().contains(Features::EVENTS), "a harness draws nothing");
         assert!(!features().contains(Features::HARNESS_SPAWN), "and starts nothing");
+    }
+
+    /// A report handed to the worker returns at once whatever the daemon is
+    /// doing -- here, accepting the connection and then never answering -- and
+    /// the failure arrives afterwards, bounded by the timeout.
+    #[test]
+    fn a_wedged_daemon_never_holds_up_the_caller() {
+        let dir = std::env::temp_dir().join(format!(
+            "artm-agent-report-{}-{}",
+            std::process::id(),
+            Instant::now().elapsed().as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("scratch dir");
+        let path = dir.join("wedged.sock");
+        let _ = std::fs::remove_file(&path);
+        let listener = std::os::unix::net::UnixListener::bind(&path).expect("bind");
+
+        let mut r = Reporter::new(Some("token".to_owned()), path.clone());
+        r.timeout = Duration::from_millis(200);
+        let (tx, rx) = mpsc::channel();
+        let began = Instant::now();
+        for s in [TaskState::Working, TaskState::AwaitingInput] {
+            let tx = tx.clone();
+            r.report_later(state(s, None), move |e| {
+                let _ = tx.send((s, e.to_string()));
+            });
+        }
+        assert!(began.elapsed() < Duration::from_millis(150), "it did not wait for the daemon");
+        // Failed in the order they were handed over.
+        let first = rx.recv_timeout(Duration::from_secs(10)).expect("the first failure");
+        let second = rx.recv_timeout(Duration::from_secs(10)).expect("the second failure");
+        assert_eq!((first.0, second.0), (TaskState::Working, TaskState::AwaitingInput));
+        drop(listener);
+
+        // Nothing listening at all fails fast, from the worker too.
+        let _ = std::fs::remove_file(&path);
+        let (tx, rx) = mpsc::channel();
+        r.report_later(state(TaskState::Working, None), move |e| {
+            let _ = tx.send(e.to_string());
+        });
+        assert!(rx.recv_timeout(Duration::from_secs(10)).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The connect itself is bounded: a listener whose queue is full is given
+    /// up on after the timeout rather than waited for.
+    #[test]
+    fn a_full_listen_queue_times_the_connect_out() {
+        let dir = std::env::temp_dir().join(format!(
+            "artm-agent-backlog-{}-{}",
+            std::process::id(),
+            Instant::now().elapsed().as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("scratch dir");
+        let path = dir.join("full.sock");
+        let _ = std::fs::remove_file(&path);
+        // A listener with the shortest queue there is, so it fills in a few
+        // connections rather than the system's four thousand.
+        let listener = rustix::net::socket(
+            rustix::net::AddressFamily::UNIX,
+            rustix::net::SocketType::STREAM,
+            None,
+        )
+        .expect("socket");
+        let addr = rustix::net::SocketAddrUnix::new(&path).expect("address");
+        rustix::net::bind(&listener, &addr).expect("bind");
+        rustix::net::listen(&listener, 0).expect("listen");
+        // Fill the queue: connections nobody accepts, until one is refused.
+        let mut held = Vec::new();
+        let mut full = false;
+        for _ in 0..64 {
+            match connect(&path, Duration::from_millis(50)) {
+                Ok(s) => held.push(s),
+                Err(_) => {
+                    full = true;
+                    break;
+                }
+            }
+        }
+        assert!(full, "the queue never filled");
+        let began = Instant::now();
+        assert!(connect(&path, Duration::from_millis(100)).is_err());
+        assert!(began.elapsed() < Duration::from_secs(5), "{:?}", began.elapsed());
+        drop(held);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

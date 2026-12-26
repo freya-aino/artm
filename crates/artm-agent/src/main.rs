@@ -631,8 +631,33 @@ fn accept_credential(
 /// model is the previous vendor's, and a configuration layer is still naming an
 /// endpoint — and folding them into a sentence would bury whichever came
 /// second.
-/// Endpoints confirmed this session, as `(vendor id, base URL)`.
-type Confirmed = std::collections::HashSet<(String, String)>;
+/// Where a credential goes and which one: what a confirmation is a "yes" to.
+///
+/// Not only `(id, URL)`. The wire decides what the request looks like and the
+/// environment variables decide *which* key is read, so a `/vendor set` that
+/// changes `key=` on a confirmed entry sends a different secret to the same
+/// place -- and that is a new question, not one already answered.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct Destination {
+    id: String,
+    base_url: String,
+    wire: &'static str,
+    env_vars: Vec<String>,
+}
+
+impl Destination {
+    fn of(vendor: &artm_provider::Vendor) -> Self {
+        Self {
+            id: vendor.id.clone(),
+            base_url: vendor.base_url.clone(),
+            wire: vendor.wire.as_str(),
+            env_vars: vendor.env_vars.clone(),
+        }
+    }
+}
+
+/// Endpoints confirmed this session.
+type Confirmed = std::collections::HashSet<Destination>;
 
 /// Whether a credential may go to `vendor` without asking first.
 ///
@@ -644,9 +669,16 @@ type Confirmed = std::collections::HashSet<(String, String)>;
 /// with the key in the header and no further keystroke. A vendor that wants no
 /// key sends none, so it never asks.
 fn may_send_unasked(vendor: &artm_provider::Vendor, confirmed: &Confirmed) -> bool {
-    !vendor.source.is_config()
-        || !vendor.needs_key
-        || confirmed.contains(&(vendor.id.clone(), vendor.base_url.clone()))
+    !vendor.source.is_config() || !vendor.needs_key || confirmed.contains(&Destination::of(vendor))
+}
+
+/// The catalogue entry the provider configuration is pointed at, if it names
+/// one -- the vendor a turn started now would send its key to.
+fn vendor_in_force(
+    provider: &artm_config::schema::ProviderConfig,
+) -> Option<artm_provider::Vendor> {
+    let id = provider.vendor.as_deref()?;
+    artm_run::settings::catalogue(provider).ok()?.find(id).cloned()
 }
 
 /// Point this agent at `vendor` and say so -- the half of `/vendor` that runs
@@ -685,6 +717,67 @@ fn apply_switch(
         tokio::spawn(pick_model(vendor, paths.clone(), asides.clone()));
     }
     Ok(())
+}
+
+/// What an open endpoint question is holding back.
+enum Awaiting {
+    /// `/vendor <id>`: switch to it and write the choice down.
+    Switch,
+    /// A `/vendor add`, `set` or `remove` that moves the vendor in force. It
+    /// was undone on disk when it was staged, so "yes" writes it again and "no"
+    /// has nothing left to do.
+    Edit(Box<Edited>),
+    /// A task typed while the vendor in force was unconfirmed: the gate in
+    /// front of [`start`].
+    Start(String),
+}
+
+/// A staged edit the person has said yes to: write it, put it in force, and
+/// re-point the agent at the vendor it changed.
+fn commit_edit(
+    ui: &mut Ui,
+    assembly: &mut Assembly,
+    paths: &artm_config::Paths,
+    vendor_id: &mut String,
+    asides: &mpsc::UnboundedSender<Update>,
+    running: bool,
+    edited: Edited,
+) {
+    if let Err(e) = edited.commit(assembly, paths) {
+        ui.answer(format!("the vendors were not changed: {e}"));
+        return;
+    }
+    for note in &edited.notes {
+        ui.answer(note.clone());
+    }
+    ui.set_catalogue(edited.catalogue);
+    if let Some(vendor) = edited.in_force {
+        repoint(ui, assembly, paths, vendor_id, asides, running, vendor);
+    }
+}
+
+/// Point the agent at the vendor in force as an edit has just left it -- or,
+/// with a run in flight, say that the run keeps the endpoint it started with.
+fn repoint(
+    ui: &mut Ui,
+    assembly: &mut Assembly,
+    paths: &artm_config::Paths,
+    vendor_id: &mut String,
+    asides: &mpsc::UnboundedSender<Update>,
+    running: bool,
+    vendor: artm_provider::Vendor,
+) {
+    if running {
+        // As for `/vendor`: the provider belongs to the run in flight.
+        ui.answer(format!(
+            "this run keeps the endpoint it started with; {} as it now is is used from the next",
+            vendor.id
+        ));
+    } else if let Err(e) = apply_switch(ui, assembly, paths, vendor_id, asides, vendor, false) {
+        ui.answer(format!(
+            "the change was written, but this agent could not be pointed at it: {e}"
+        ));
+    }
 }
 
 struct Switched {
@@ -842,13 +935,99 @@ fn switch_vendor(
 }
 
 /// What `/vendor add`, `set` or `remove` settled, for the interface to draw.
+///
+/// Nothing in it is in force yet: [`edit_vendors`] writes the change, reads it
+/// back and returns what it became, and the caller either commits it
+/// ([`Edited::commit`]) or undoes it ([`Edited::undo`]). That split is what
+/// lets a change that would send the key somewhere new wait for a "yes" with
+/// nothing on disk and nothing in the configuration this process builds a
+/// provider from.
 struct Edited {
+    /// The change, kept so a staged edit can be written again on "yes".
+    change: artm_agent::vendors::Change,
+    /// The provider configuration with the change applied, not yet in force.
+    next: artm_config::schema::ProviderConfig,
     /// The catalogue as the configuration now builds it, read back from disk.
     catalogue: artm_provider::Catalogue,
     notes: Vec<String>,
     /// The vendor this agent is using, when it was the one changed and is
     /// still there -- as the catalogue now lists it.
     in_force: Option<artm_provider::Vendor>,
+    /// `provider.toml` as it was before the change, `None` if there was none.
+    before: Option<Vec<u8>>,
+}
+
+impl Edited {
+    /// Put `provider.toml` back as it was before the change.
+    fn undo(&self, paths: &artm_config::Paths) -> Result<()> {
+        restore(&paths.provider_file(), self.before.as_deref())
+    }
+
+    /// Write the change again -- it was undone while the question was open --
+    /// and put it in force.
+    fn commit(&self, assembly: &mut Assembly, paths: &artm_config::Paths) -> Result<()> {
+        write_change(&paths.provider_file(), &self.change)?;
+        assembly.provider = self.next.clone();
+        Ok(())
+    }
+}
+
+/// `file` back to `before` byte for byte, or taken away if there was none.
+fn restore(file: &std::path::Path, before: Option<&[u8]>) -> Result<()> {
+    match before {
+        Some(bytes) => std::fs::write(file, bytes)?,
+        None => match std::fs::remove_file(file) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(Error::Io(e)),
+            _ => {}
+        },
+    }
+    Ok(())
+}
+
+/// Apply one change to `provider.toml`, and say what was done.
+fn write_change(file: &std::path::Path, change: &artm_agent::vendors::Change) -> Result<String> {
+    use artm_agent::vendors::Change;
+    match change {
+        Change::Define(entry) => {
+            let replaced = artm_config::record_vendor(file, entry)?;
+            Ok(format!(
+                "{} {} in {}",
+                if replaced { "rewrote" } else { "added" },
+                entry.describe(),
+                file.display()
+            ))
+        }
+        Change::Forget(id) => {
+            let id = id.trim();
+            if !artm_config::forget_vendor(file, id)? {
+                return Err(Error::Config(format!(
+                    "{id} is declared in a configuration file other than {}, which artm does \
+                     not edit: remove its [[provider.vendors]] entry there",
+                    file.display()
+                )));
+            }
+            Ok(format!("removed {id} from {}", file.display()))
+        }
+    }
+}
+
+/// Whether an edit has to wait for the person before it is written: it points
+/// the vendor in force somewhere new, or at a new key, and that destination is
+/// one this session has not confirmed.
+///
+/// Whether a run is in flight does not matter. That run keeps the endpoint it
+/// started with, but `provider.toml` is what the next start reads, and the
+/// next start trusts the vendor in force in it without asking -- so writing an
+/// unconfirmed destination there is sending the key to it, one launch late.
+fn edit_needs_confirming(
+    was: Option<&artm_provider::Vendor>,
+    in_force: Option<&artm_provider::Vendor>,
+    confirmed: &Confirmed,
+) -> bool {
+    in_force.is_some_and(|vendor| {
+        was.is_none_or(|was| reaches_differently(was, vendor))
+            && !may_send_unasked(vendor, confirmed)
+    })
 }
 
 /// Change the catalogue in artm's `provider.toml`, and read back what it
@@ -869,8 +1048,13 @@ struct Edited {
 ///    as it was.
 /// 4. **Compared**, so a difference between what was asked for and what is in
 ///    force is said rather than discovered.
+///
+/// It does **not** put the result in force: `assembly` is only read. The
+/// caller commits it, or undoes the write when the change would send the key
+/// to an endpoint nobody has confirmed. The edit used to be in force before
+/// the question was asked, so answering "no" changed nothing at all.
 fn edit_vendors(
-    assembly: &mut Assembly,
+    assembly: &Assembly,
     paths: &artm_config::Paths,
     change: &artm_agent::vendors::Change,
 ) -> Result<Edited> {
@@ -885,28 +1069,7 @@ fn edit_vendors(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => return Err(Error::Io(e)),
     };
-    let mut notes = Vec::new();
-    match change {
-        Change::Define(entry) => {
-            let replaced = artm_config::record_vendor(&file, entry)?;
-            notes.push(format!(
-                "{} {} in {}",
-                if replaced { "rewrote" } else { "added" },
-                entry.describe(),
-                file.display()
-            ));
-        }
-        Change::Forget(_) => {
-            if !artm_config::forget_vendor(&file, &id)? {
-                return Err(Error::Config(format!(
-                    "{id} is declared in a configuration file other than {}, which artm does \
-                     not edit: remove its [[provider.vendors]] entry there",
-                    file.display()
-                )));
-            }
-            notes.push(format!("removed {id} from {}", file.display()));
-        }
-    }
+    let mut notes = vec![write_change(&file, change)?];
 
     let read_back = artm_config::Loader::new(paths.clone())
         .with_trust_store()
@@ -922,11 +1085,7 @@ fn edit_vendors(
         Err(e) => {
             // Put back byte for byte, or taken away if there was no file: what
             // the user had was a configuration that loaded.
-            let restored = match &before {
-                Some(bytes) => std::fs::write(&file, bytes),
-                None => std::fs::remove_file(&file),
-            };
-            return Err(Error::Config(match restored {
+            return Err(Error::Config(match restore(&file, before.as_deref()) {
                 Ok(()) => {
                     format!("the configuration would not load with that, so it was undone: {e}")
                 }
@@ -954,15 +1113,13 @@ fn edit_vendors(
         _ => {}
     }
 
-    assembly.provider = next;
-    let in_force = assembly
-        .provider
+    let in_force = next
         .vendor
         .as_deref()
         .filter(|v| v.eq_ignore_ascii_case(&id))
         .and_then(|v| catalogue.find(v))
         .cloned();
-    Ok(Edited { catalogue, notes, in_force })
+    Ok(Edited { change: change.clone(), next, catalogue, notes, in_force, before })
 }
 
 /// Whether two listings of one vendor send a turn to different places, or
@@ -1447,20 +1604,16 @@ async fn chat<B: artm_term::RenderBackend>(
     let mut ui = Ui::with_catalogue(size, caps, facts, catalogue);
     // The endpoints from the user's own `[[provider.vendors]]` that this
     // session may send a credential to. Seeded with the one in force: it was
-    // chosen in a file the user wrote, or by a switch that asked. Held here and
-    // never written down -- a stored "yes" is a grant that outlives the moment
+    // chosen in a file the user wrote, or by a switch or an edit that asked --
+    // nothing this program writes to `provider.toml` names an endpoint the
+    // person declined, because an edit that needs the question is undone on
+    // disk until it is answered "yes" (see `edit_vendors`). Held here and never
+    // written down -- a stored "yes" is a grant that outlives the moment
     // somebody read the URL, which is the trust store's problem all over again.
-    let mut confirmed: Confirmed = ui
-        .facts()
-        .vendor
-        .as_ref()
-        .map(|v| (v.id.clone(), v.base_url.clone()))
-        .into_iter()
-        .collect();
-    // The switch waiting on that question: `Some(true)` for `/vendor`, which
-    // writes the choice down and takes the next step, `Some(false)` for a
-    // `/vendor set` on the vendor in force, which only re-points.
-    let mut awaiting_switch: Option<bool> = None;
+    let mut confirmed: Confirmed =
+        ui.facts().vendor.as_ref().map(Destination::of).into_iter().collect();
+    // What is waiting on that question.
+    let mut awaiting: Option<Awaiting> = None;
     // What this loop will answer with, and what a `run.post_finish` hook will
     // be told. It is the last state the loop *saw*, never a verdict of its own:
     // `Unknown` until a run starts is the honest value for a chat nobody has
@@ -1502,7 +1655,7 @@ async fn chat<B: artm_term::RenderBackend>(
         // business: `Run::resumed` is `AwaitingInput` when it owes an answer
         // to a call interrupted mid-flight, and ready otherwise.
         if ui.facts().can_take_a_turn() {
-            agent = Some(start(&mut assembly, &reporter, "", ui.mode_handle())?);
+            agent = Some(start(&mut assembly, &reporter, "", ui.mode_handle(), &confirmed)?);
             ever_started = true;
         } else {
             let why = ui.facts().why_no_turn().unwrap_or_default();
@@ -1514,7 +1667,7 @@ async fn chat<B: artm_term::RenderBackend>(
         ui.set_task(task.clone());
         ui.push(Entry::You { text: task.clone() });
         if ui.facts().can_take_a_turn() {
-            agent = Some(start(&mut assembly, &reporter, &task, ui.mode_handle())?);
+            agent = Some(start(&mut assembly, &reporter, &task, ui.mode_handle(), &confirmed)?);
             ever_started = true;
         } else {
             // The objective is kept, and the moment a credential exists the
@@ -1670,13 +1823,34 @@ async fn chat<B: artm_term::RenderBackend>(
                                         None => {
                                             ui.set_task(text.clone());
                                             ui.push(Entry::You { text: text.clone() });
-                                            agent = Some(start(
-                                                &mut assembly,
-                                                &reporter,
-                                                &text,
-                                                ui.mode_handle(),
-                                            )?);
-                                            ever_started = true;
+                                            match vendor_in_force(&assembly.provider) {
+                                                // The last gate before a key
+                                                // leaves: every path above
+                                                // should have asked already,
+                                                // and if one did not, this is
+                                                // where it is caught.
+                                                Some(vendor)
+                                                    if !may_send_unasked(&vendor, &confirmed) =>
+                                                {
+                                                    awaiting = Some(Awaiting::Start(text));
+                                                    ui.ask_endpoint(vendor);
+                                                }
+                                                _ => match start(
+                                                    &mut assembly,
+                                                    &reporter,
+                                                    &text,
+                                                    ui.mode_handle(),
+                                                    &confirmed,
+                                                ) {
+                                                    Ok(a) => {
+                                                        agent = Some(a);
+                                                        ever_started = true;
+                                                    }
+                                                    Err(e) => ui.answer(format!(
+                                                        "no turn was taken: {e}"
+                                                    )),
+                                                },
+                                            }
                                         }
                                     },
                                     Action::Send(c) => match (&agent, c) {
@@ -1759,7 +1933,7 @@ async fn chat<B: artm_term::RenderBackend>(
                                             // Nothing is switched, so nothing
                                             // is sent, until the person has
                                             // seen where the key would go.
-                                            awaiting_switch = Some(true);
+                                            awaiting = Some(Awaiting::Switch);
                                             ui.ask_endpoint(vendor);
                                         } else if let Err(e) = apply_switch(
                                             &mut ui,
@@ -1774,93 +1948,144 @@ async fn chat<B: artm_term::RenderBackend>(
                                         }
                                     }
                                     Action::ConfirmEndpoint { vendor, yes } => {
-                                        let save = awaiting_switch.take();
+                                        let waiting = awaiting.take();
                                         if !yes {
+                                            // A staged edit is already off
+                                            // the disk; say so, so "no" is
+                                            // seen to have undone it.
+                                            let undone = if matches!(waiting, Some(Awaiting::Edit(_))) {
+                                                format!(
+                                                    " and {} is as it was",
+                                                    paths.provider_file().display()
+                                                )
+                                            } else {
+                                                String::new()
+                                            };
                                             ui.answer(format!(
-                                                "nothing was sent to {}; this agent stays on {}",
+                                                "nothing was sent to {}; this agent stays on {}{undone}",
                                                 vendor.base_url,
                                                 ui.facts().endpoint
                                             ));
                                         } else {
-                                            confirmed
-                                                .insert((vendor.id.clone(), vendor.base_url.clone()));
-                                            if agent.is_some() {
-                                                ui.answer(format!(
-                                                    "{} is confirmed for this session, but this \
-                                                     agent is already talking to {}; a vendor \
-                                                     cannot be changed mid-run",
-                                                    vendor.base_url,
-                                                    ui.facts().endpoint
-                                                ));
-                                            } else if let Some(save) = save
-                                                && let Err(e) = apply_switch(
-                                                    &mut ui,
-                                                    &mut assembly,
-                                                    &paths,
-                                                    &mut vendor_id,
-                                                    &asides,
-                                                    vendor,
-                                                    save,
-                                                )
-                                            {
-                                                ui.answer(if save {
-                                                    format!("the vendor was not changed: {e}")
-                                                } else {
-                                                    format!(
-                                                        "the change was written, but this agent \
-                                                         could not be pointed at it: {e}"
-                                                    )
-                                                });
-                                            }
-                                        }
-                                    }
-                                    Action::EditVendors(change) => {
-                                        match edit_vendors(&mut assembly, &paths, &change) {
-                                            Ok(edited) => {
-                                                let was = ui.facts().vendor.clone();
-                                                ui.set_catalogue(edited.catalogue);
-                                                for note in edited.notes {
-                                                    ui.answer(note);
+                                            confirmed.insert(Destination::of(&vendor));
+                                            match waiting {
+                                                Some(Awaiting::Switch) if agent.is_some() => {
+                                                    ui.answer(format!(
+                                                        "{} is confirmed for this session, but \
+                                                         this agent is already talking to {}; \
+                                                         a vendor cannot be changed mid-run",
+                                                        vendor.base_url,
+                                                        ui.facts().endpoint
+                                                    ));
                                                 }
-                                                if let Some(vendor) = edited.in_force
-                                                    && was.as_ref().is_none_or(|was| {
-                                                        reaches_differently(was, &vendor)
-                                                    })
-                                                {
-                                                    if agent.is_some() {
-                                                        // As for `/vendor`: the
-                                                        // provider belongs to
-                                                        // the run in flight.
-                                                        ui.answer(format!(
-                                                            "this run keeps the endpoint it \
-                                                             started with; {} as it now is \
-                                                             is used from the next",
-                                                            vendor.id
-                                                        ));
-                                                    } else if !may_send_unasked(
-                                                        &vendor, &confirmed,
-                                                    ) {
-                                                        // A `/vendor set` that
-                                                        // moves the endpoint
-                                                        // in force is a new
-                                                        // destination for the
-                                                        // key, so it asks too.
-                                                        awaiting_switch = Some(false);
-                                                        ui.ask_endpoint(vendor);
-                                                    } else if let Err(e) = apply_switch(
+                                                Some(Awaiting::Switch) => {
+                                                    if let Err(e) = apply_switch(
                                                         &mut ui,
                                                         &mut assembly,
                                                         &paths,
                                                         &mut vendor_id,
                                                         &asides,
                                                         vendor,
-                                                        false,
+                                                        true,
                                                     ) {
                                                         ui.answer(format!(
-                                                            "the change was written, but this \
-                                                             agent could not be pointed at it: \
-                                                             {e}"
+                                                            "the vendor was not changed: {e}"
                                                         ));
+                                                    }
+                                                }
+                                                Some(Awaiting::Edit(edited)) => {
+                                                    commit_edit(
+                                                        &mut ui,
+                                                        &mut assembly,
+                                                        &paths,
+                                                        &mut vendor_id,
+                                                        &asides,
+                                                        agent.is_some(),
+                                                        *edited,
+                                                    );
+                                                }
+                                                Some(Awaiting::Start(task)) => {
+                                                    match start(
+                                                        &mut assembly,
+                                                        &reporter,
+                                                        &task,
+                                                        ui.mode_handle(),
+                                                        &confirmed,
+                                                    ) {
+                                                        Ok(a) => {
+                                                            agent = Some(a);
+                                                            ever_started = true;
+                                                        }
+                                                        Err(e) => ui.answer(format!(
+                                                            "no turn was taken: {e}"
+                                                        )),
+                                                    }
+                                                }
+                                                None => {}
+                                            }
+                                        }
+                                    }
+                                    Action::EditVendors(change) => {
+                                        match edit_vendors(&assembly, &paths, &change) {
+                                            Ok(edited) => {
+                                                let was = ui.facts().vendor.clone();
+                                                if edit_needs_confirming(
+                                                    was.as_ref(),
+                                                    edited.in_force.as_ref(),
+                                                    &confirmed,
+                                                ) {
+                                                    // A change that moves the
+                                                    // key is staged: off the
+                                                    // disk and out of the
+                                                    // configuration until the
+                                                    // person has seen where it
+                                                    // would go.
+                                                    match edited.undo(&paths) {
+                                                        Ok(()) => {
+                                                            let vendor = edited
+                                                                .in_force
+                                                                .clone()
+                                                                .expect("needs confirming");
+                                                            ui.answer(format!(
+                                                                "{} would send this agent's key \
+                                                                 somewhere this session has not \
+                                                                 confirmed, so nothing is written \
+                                                                 until you answer",
+                                                                vendor.id
+                                                            ));
+                                                            awaiting = Some(Awaiting::Edit(
+                                                                Box::new(edited),
+                                                            ));
+                                                            ui.ask_endpoint(vendor);
+                                                        }
+                                                        Err(e) => ui.answer(format!(
+                                                            "that change needs confirming, and \
+                                                             {} could not be put back while it \
+                                                             waits, so this agent has not been \
+                                                             pointed at it: {e}",
+                                                            paths.provider_file().display()
+                                                        )),
+                                                    }
+                                                } else {
+                                                    for note in &edited.notes {
+                                                        ui.answer(note.clone());
+                                                    }
+                                                    let moved = edited.in_force.clone().filter(|v| {
+                                                        was.as_ref()
+                                                            .is_none_or(|was| reaches_differently(was, v))
+                                                    });
+                                                    assembly.provider = edited.next;
+                                                    ui.set_catalogue(edited.catalogue);
+                                                    if let Some(vendor) = moved {
+                                                        repoint(
+                                                            &mut ui,
+                                                            &mut assembly,
+                                                            &paths,
+                                                            &mut vendor_id,
+                                                            &asides,
+                                                            agent.is_some(),
+                                                            vendor,
+                                                        );
                                                     }
                                                 }
                                             }
@@ -2027,7 +2252,28 @@ fn start(
     reporter: &Reporter,
     task: &str,
     mode: artm_agent::mode::Shared,
+    confirmed: &Confirmed,
 ) -> Result<Agent> {
+    // The provider is built inside the task from `assembly.provider`, and the
+    // first thing it does is send the key. So this is the one place every turn
+    // passes through, and the one check that holds whatever path led here.
+    // Before `ctl` is taken, so a refusal leaves the agent able to start.
+    if let Some(vendor) = vendor_in_force(&assembly.provider)
+        && !may_send_unasked(&vendor, confirmed)
+    {
+        return Err(Error::Unsupported(format!(
+            "{} at {} has not been confirmed this session, so no key is sent there",
+            vendor.id, vendor.base_url
+        )));
+    }
+    // Also before `ctl` is taken, for the same reason.
+    if assembly.credential.is_none() && artm_run::settings::needs_a_credential(&assembly.provider) {
+        return Err(artm_core::Error::Missing(
+            "this agent has no credential, so it cannot take a turn. `/key` takes one; \
+             `/vendor` lists what artm can reach."
+                .to_owned(),
+        ));
+    }
     let ctl = assembly.ctl.take().ok_or_else(|| {
         Error::Unsupported(
             "this process has already started its agent; one artm-agent is one agent".to_owned(),
@@ -2047,13 +2293,6 @@ fn start(
     // wire. Refused here as well as there because here is where the message
     // can name what to do about it.
     let credential = assembly.credential.clone();
-    if credential.is_none() && artm_run::settings::needs_a_credential(&assembly.provider) {
-        return Err(artm_core::Error::Missing(
-            "this agent has no credential, so it cannot take a turn. `/key` takes one; \
-             `/vendor` lists what artm can reach."
-                .to_owned(),
-        ));
-    }
     let plan = assembly.plan.clone();
     let spec = assembly.spec.clone();
     let run_id = assembly.run_id;
@@ -2222,7 +2461,7 @@ fn io(e: rustix::io::Errno) -> Error {
 
 #[cfg(test)]
 mod endpoint_tests {
-    use super::{Confirmed, may_send_unasked};
+    use super::{Confirmed, Destination, edit_needs_confirming, may_send_unasked, restore};
     use artm_provider::{Vendor, Wire};
 
     /// artm's own table never asks; an entry the user added asks until this
@@ -2238,7 +2477,7 @@ mod endpoint_tests {
         let added = Vendor::config("mine", "http://203.0.113.9/v1", Wire::OpenAi)
             .with_env(["OPENAI_API_KEY".to_owned()]);
         assert!(!may_send_unasked(&added, &confirmed), "an added entry asks");
-        confirmed.insert((added.id.clone(), added.base_url.clone()));
+        confirmed.insert(Destination::of(&added));
         assert!(may_send_unasked(&added, &confirmed), "once");
 
         let moved = Vendor::config("mine", "http://198.51.100.7/v1", Wire::OpenAi)
@@ -2247,6 +2486,78 @@ mod endpoint_tests {
 
         let local = Vendor::config("ollama-here", "http://127.0.0.1:11434/v1", Wire::OpenAi);
         assert!(may_send_unasked(&local, &confirmed), "no key, nothing to send");
+    }
+
+    /// A "yes" is to one key at one place over one wire: changing `key=` on a
+    /// confirmed entry sends a different secret, and is asked about again.
+    #[test]
+    fn a_new_key_or_wire_on_a_confirmed_entry_is_a_new_question() {
+        let mut confirmed = Confirmed::new();
+        let added = Vendor::config("mine", "http://203.0.113.9/v1", Wire::OpenAi)
+            .with_env(["MY_KEY".to_owned()]);
+        confirmed.insert(Destination::of(&added));
+        assert!(may_send_unasked(&added, &confirmed));
+
+        let rekeyed = Vendor::config("mine", "http://203.0.113.9/v1", Wire::OpenAi)
+            .with_env(["OPENAI_API_KEY".to_owned()]);
+        assert!(!may_send_unasked(&rekeyed, &confirmed), "another key is another question");
+
+        let rewired = Vendor::config("mine", "http://203.0.113.9/v1", Wire::Anthropic)
+            .with_env(["MY_KEY".to_owned()]);
+        assert!(!may_send_unasked(&rewired, &confirmed), "another wire is another question");
+    }
+
+    /// An edit to the vendor in force waits for a "yes" exactly when it moves
+    /// the key somewhere unconfirmed -- including when only `key=` changed,
+    /// and including the first time a vendor in force appears.
+    #[test]
+    fn an_edit_that_moves_the_key_is_staged_until_confirmed() {
+        let mut confirmed = Confirmed::new();
+        let was = Vendor::config("mine", "http://203.0.113.9/v1", Wire::OpenAi)
+            .with_env(["MY_KEY".to_owned()]);
+        confirmed.insert(Destination::of(&was));
+
+        let moved = Vendor::config("mine", "http://198.51.100.7/v1", Wire::OpenAi)
+            .with_env(["MY_KEY".to_owned()]);
+        assert!(edit_needs_confirming(Some(&was), Some(&moved), &confirmed));
+
+        let rekeyed = Vendor::config("mine", "http://203.0.113.9/v1", Wire::OpenAi)
+            .with_env(["OTHER_KEY".to_owned()]);
+        assert!(edit_needs_confirming(Some(&was), Some(&rekeyed), &confirmed));
+
+        let relabelled = was.clone();
+        assert!(!edit_needs_confirming(Some(&was), Some(&relabelled), &confirmed), "same place");
+        assert!(!edit_needs_confirming(Some(&was), None, &confirmed), "not the vendor in force");
+        assert!(edit_needs_confirming(None, Some(&moved), &confirmed), "nothing was in force");
+
+        // Once said yes to, the same edit goes straight through.
+        confirmed.insert(Destination::of(&moved));
+        assert!(!edit_needs_confirming(Some(&was), Some(&moved), &confirmed));
+    }
+
+    /// Undoing a staged edit puts `provider.toml` back byte for byte, or takes
+    /// it away when there was none -- so a declined endpoint is never what the
+    /// next launch reads, and trusts, as the vendor in force.
+    #[test]
+    fn a_staged_edit_is_undone_byte_for_byte() {
+        let dir = std::env::temp_dir().join(format!(
+            "artm-agent-restore-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        std::fs::create_dir_all(&dir).expect("scratch dir");
+        let file = dir.join("provider.toml");
+        std::fs::write(&file, b"[provider]\nvendor = \"mine\"\n").expect("write");
+        std::fs::write(&file, b"changed").expect("write");
+        restore(&file, Some(b"[provider]\nvendor = \"mine\"\n")).expect("restore");
+        assert_eq!(std::fs::read(&file).expect("read"), b"[provider]\nvendor = \"mine\"\n");
+
+        restore(&file, None).expect("remove");
+        assert!(!file.exists());
+        restore(&file, None).expect("already gone is fine");
+        let _ = std::fs::remove_dir(&dir);
     }
 }
 

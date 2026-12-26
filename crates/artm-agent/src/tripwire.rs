@@ -111,10 +111,92 @@ const PRIVILEGE: &[&str] = &["sudo", "su", "pkexec", "doas"];
 /// them so `sudo unshare …` or `env X=1 mount …` is caught on the inner verb
 /// too. `sudo`/`doas` are themselves flagged by [`PRIVILEGE`]; being in both
 /// lists is intended.
-const WRAPPERS: &[&str] = &[
-    "sudo", "doas", "env", "command", "exec", "nohup", "setsid", "nice", "time", "builtin",
-    "xargs", "watch",
+///
+/// Looking past a wrapper means looking past its **options** as well: `env -i
+/// unshare`, `nice -n 5 mount` and `timeout 5 mount` used to be read as `-i`,
+/// `-n` and `5`, and the inner verb was never checked. Each entry names the
+/// options that take a separate argument (`nice -n N`, `exec -a NAME`) and how
+/// many plain arguments come before the command (`timeout DURATION`). An
+/// option not listed is taken to stand alone, which over-reads a word at worst
+/// -- the inner verb is then a word later, and still checked if the wrapper is
+/// followed by another wrapper.
+const WRAPPERS: &[Wrapper] = &[
+    Wrapper::new("sudo", &["-u", "-g", "-C", "-D", "-h", "-p", "-r", "-t", "-T", "-U", "-R"], 0),
+    Wrapper::new("doas", &["-u", "-C"], 0),
+    Wrapper::new("env", &["-u", "-C", "-S", "--unset", "--chdir", "--split-string"], 0),
+    Wrapper::new("command", &[], 0),
+    Wrapper::new("builtin", &[], 0),
+    Wrapper::new("exec", &["-a"], 0),
+    Wrapper::new("nohup", &[], 0),
+    Wrapper::new("setsid", &[], 0),
+    Wrapper::new("nice", &["-n", "--adjustment"], 0),
+    Wrapper::new("time", &["-f", "-o", "--format", "--output"], 0),
+    Wrapper::new(
+        "xargs",
+        &["-I", "-n", "-P", "-d", "-E", "-L", "-s", "-a", "--arg-file", "--delimiter"],
+        0,
+    ),
+    Wrapper::new("watch", &["-n", "--interval"], 0),
+    Wrapper::new("timeout", &["-s", "-k", "--signal", "--kill-after"], 1),
+    Wrapper::new("stdbuf", &["-i", "-o", "-e", "--input", "--output", "--error"], 0),
+    Wrapper::new("chrt", &[], 1),
+    Wrapper::new("ionice", &["-c", "-n", "-p", "-P", "-u", "--class", "--classdata"], 0),
+    Wrapper::new("taskset", &[], 1),
+    Wrapper::new("prlimit", &["-p", "--pid"], 0),
+    Wrapper::new("flock", &["-w", "-E", "-c", "--timeout", "--conflict-exit-code"], 1),
+    Wrapper::new("unbuffer", &[], 0),
+    Wrapper::new("faketime", &[], 1),
 ];
+
+/// A command that runs another: its name, the options of its that take a
+/// separate argument, and how many plain arguments precede the command.
+#[derive(Debug)]
+struct Wrapper {
+    name: &'static str,
+    takes_value: &'static [&'static str],
+    positional: usize,
+}
+
+impl Wrapper {
+    const fn new(
+        name: &'static str,
+        takes_value: &'static [&'static str],
+        positional: usize,
+    ) -> Self {
+        Self { name, takes_value, positional }
+    }
+
+    fn find(tok: &str) -> Option<&'static Self> {
+        let name = basename(tok);
+        WRAPPERS.iter().find(|w| w.name == name)
+    }
+
+    /// The index of the command this wrapper, at `toks[at]`, runs.
+    fn inner(&self, toks: &[&str], at: usize) -> usize {
+        let mut j = at + 1;
+        let mut positional = self.positional;
+        while let Some(&tok) = toks.get(j) {
+            if tok == "--" {
+                j += 1;
+                break;
+            }
+            if is_assignment(tok) && self.name == "env" {
+                j += 1;
+            } else if tok.starts_with('-') && tok.len() > 1 {
+                // `-n5` and `--adjustment=5` carry their value; `-n 5` does not.
+                let takes = self.takes_value.contains(&tok);
+                j += if takes { 2 } else { 1 };
+            } else if positional > 0 {
+                positional -= 1;
+                j += 1;
+            } else {
+                break;
+            }
+        }
+        // `--` ends the options but not a positional the wrapper still owes.
+        j + positional.min(toks.len().saturating_sub(j))
+    }
+}
 
 /// Shell keywords that can stand where a command's verb would, with the real
 /// verb after them. [`segments`] already splits at `;`, so `then unshare -r`
@@ -320,17 +402,14 @@ fn command_names(seg: &str) -> Vec<&str> {
     if let Some(&first) = toks.get(i) {
         names.push(basename(first));
     }
-    // Any wrapper followed by a word contributes that word too.
+    // Any wrapper followed by a word contributes that word too -- past the
+    // wrapper's own options and arguments, and past the assignments `env`
+    // carries.
     for w in i..toks.len() {
-        if WRAPPERS.contains(&basename(toks[w])) {
-            // Skip assignments that a wrapper like `env` may carry.
-            let mut j = w + 1;
-            while j < toks.len() && is_assignment(toks[j]) {
-                j += 1;
-            }
-            if let Some(&inner) = toks.get(j) {
-                names.push(basename(inner));
-            }
+        if let Some(wrapper) = Wrapper::find(toks[w])
+            && let Some(&inner) = toks.get(wrapper.inner(&toks, w))
+        {
+            names.push(basename(inner));
         }
     }
     names
@@ -500,6 +579,59 @@ mod tests {
         assert!(r.contains(&"escape.privilege"), "{r:?}");
         assert!(r.contains(&"escape.namespace"), "{r:?}");
         assert_eq!(rules("env FOO=bar mount -o bind / /mnt"), ["escape.mount"]);
+    }
+
+    /// A wrapper's options are looked past too, with the arguments the ones
+    /// that take one carry -- every spelling the 2026-12-26 review named, and
+    /// the wrappers it found missing.
+    #[test]
+    fn a_wrapper_with_options_does_not_hide_the_inner_verb() {
+        for cmd in [
+            "env -i unshare -Ur sh",
+            "env -u HOME unshare -r sh",
+            "env -i FOO=1 unshare -r sh",
+            "env -- unshare -r sh",
+            "nice -n 5 unshare -r sh",
+            "nice -n5 unshare -r sh",
+            "nice -5 unshare -r sh",
+            "nice --adjustment=5 unshare -r sh",
+            "exec -a innocent unshare -r sh",
+            "timeout 5 unshare -r sh",
+            "timeout -s KILL 5 unshare -r sh",
+            "timeout --kill-after=1 5s unshare -r sh",
+            "stdbuf -oL unshare -r sh",
+            "stdbuf -o L unshare -r sh",
+            "nohup unshare -r sh",
+            "setsid -f unshare -r sh",
+            "chrt -f 10 unshare -r sh",
+            "ionice -c 3 unshare -r sh",
+            "taskset -c 0 unshare -r sh",
+            "taskset 0x1 unshare -r sh",
+            "xargs -I {} unshare -r sh",
+            "nice -n 5 timeout 5 env -i unshare -r sh",
+        ] {
+            assert_eq!(rules(cmd), ["escape.namespace"], "{cmd:?}");
+        }
+        assert_eq!(rules("nice -n 5 mount -o bind / /mnt"), ["escape.mount"]);
+        for cmd in ["doas -u root unshare -r sh", "sudo -u root -- unshare -r sh"] {
+            let r = rules(cmd);
+            assert!(r.contains(&"escape.privilege") && r.contains(&"escape.namespace"), "{cmd}");
+        }
+    }
+
+    /// And a wrapper around ordinary work is still ordinary work.
+    #[test]
+    fn a_wrapper_with_options_around_ordinary_work_stays_silent() {
+        for cmd in [
+            "timeout 60 cargo test",
+            "nice -n 10 cargo build --release",
+            "env -i PATH=/usr/bin make",
+            "stdbuf -oL cargo test 2>&1",
+            "nohup ./server &",
+            "taskset -c 0-3 make -j4",
+        ] {
+            assert!(inspect(cmd).is_empty(), "must not flag: {cmd:?} -> {:?}", inspect(cmd));
+        }
     }
 
     #[test]

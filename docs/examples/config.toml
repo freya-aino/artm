@@ -22,6 +22,9 @@ log_level = "info"
 # font without the geometric shapes block, and "unicode" forces the other.
 glyphs = "detect"
 scrollback_lines = 100_000
+# Once you have sent an agent a message, put the view back on your shell; the
+# agent keeps working in its own row and `agent.swap` (`;`) goes back to it.
+agent_steps_aside = true
 # The status row is composed in code and reads none of `status_left`,
 # `status_center`, `status_right`, `status_position` or `status_interval` yet.
 # Setting one loads, and warns: see `schema::INERT_KEYS`. Left commented so this
@@ -80,6 +83,14 @@ session_name_template = "${branch}"
 # stays empty, never a refusal to start: the multiplexer still multiplexes.
 # shell = "fish"
 # harness = "artm-agent"
+#
+# Programs that are agents when you run them from a plain shell. When one is in
+# a shell pane's foreground, it moves into a sidebar row of its own and a fresh
+# shell (in the same directory) takes its place, so you always have a shell to
+# go back to; when the agent exits, its row goes. Every `[[harness]]`'s program
+# is added to this list. The shell the agent was started from ends with it, so
+# variables you exported there before running the agent are not carried over.
+detect_agents = ["artm-agent", "claude", "codex", "lumo", "gemini", "aider", "opencode"]
 
 # ---------------------------------------------------------------- the run loop
 

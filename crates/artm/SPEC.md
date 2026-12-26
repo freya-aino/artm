@@ -762,7 +762,10 @@ yet; the layout algebra underneath it does, which is why the view is a leaf in a
 
 ## ADR-0026 — two keys and a verb
 
-**Status: accepted. Not yet implemented.**
+**Status: accepted. The swap key is built, and so is the loop it serves: an
+agent started from a shell gets a row of its own and steps aside once it has
+its message (see [As built](#as-built-an-agent-started-from-a-shell) below).
+The spawn key is `g`, which was built before this ADR and keeps its letter.**
 
 **Decision.** Inside a project there are three things to reach and they are not
 three of a kind. Two are **places**: the project's shell, and the agent that
@@ -847,6 +850,49 @@ so reaching another project's agent is attach-then-swap. That makes the key
 which crosses projects to whatever is waiting anywhere, `<C-Space> n`, the most
 expensive keystroke in the interface rather than the cheapest, which is an
 awkward thing for the product whose whole premise is that signal.
+
+### As built: an agent started from a shell
+
+**The loop.** You are in a shell. You type `claude` (or `codex`, `lumo`,
+`artm-agent`, anything in
+[`defaults.detect_agents`](../../docs/examples/config.toml), plus every
+`[[harness]]`'s program). The agent gets its own sidebar row, with the cursor
+and the view on it, and a fresh shell takes the old one's place, so there is
+always a plain shell to go back to. You send the agent a message and the view
+goes back to the shell while the agent works. `;` (`agent.swap`) goes back to
+it. When the agent exits, its row goes.
+
+- **The daemon notices; nothing is wrapped.** `artmd` watches each shell pane's
+  foreground process group (`tcgetpgrp`, every 250 ms) and matches the leader's
+  argv against the list; see `crates/artmd/src/foreground.rs`. No shell rc is
+  edited and nothing has to be typed differently. A report through
+  `$ARTM_AGENT` from a program holding a shell's terminal takes the same path,
+  so which of the two noticed first makes no difference.
+- **The pane becomes the agent's, because a process cannot move.** The agent is
+  a child on the pane's pty, so the *pane* leaves the layout and becomes a run
+  pane, like one `artm agent spawn` made, and a new shell is started in its
+  slot, in the directory the old shell was standing in.
+- **Its exit closes the pane.** When the agent's process-group leader is gone
+  the run finishes and the pane, which now holds only the shell the agent was
+  started from, is closed. **That shell's state goes with it**: variables
+  exported and jobs started there before the agent ran are not in the new
+  shell, which inherits only the directory. A stopped agent (`^Z`) is alive and
+  keeps its pane.
+- **"Sent a message" is the agent's word where it has one.** For an agent that
+  reports its state (artm's own, or `claude` with the hooks in
+  [docs/integrations](../../docs/integrations/README.md)), the view moves when
+  it says it is `Working` within three seconds of an Enter this client typed
+  into it, so a `/command` that started nothing leaves you where you are. For
+  one that reports nothing, the Enter is all the client has, and it moves on
+  that. `ui.agent_steps_aside = false` turns the move off.
+- **The swap key.** From an agent row, `;` goes to the shell row you last used.
+  From anywhere else it goes to the agent waiting on you, else the one you last
+  looked at, else the first in this project. `.`/`,` and `n`/`N` still go
+  through the rest.
+- **The MRU is one shell and one agent, per client, not a per-project
+  history.** That is enough for a project with one shell, which is what this
+  loop produces. A per-project history is still the decision above, and is
+  still unbuilt.
 
 ## With the cursor in the sidebar, the run-scoped keys act on it
 

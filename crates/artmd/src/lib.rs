@@ -53,6 +53,7 @@ pub mod clients;
 pub mod conn;
 pub mod daemon;
 pub mod eager;
+pub mod foreground;
 pub mod frames;
 pub mod hooks;
 pub mod lanes;

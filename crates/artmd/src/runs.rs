@@ -95,6 +95,20 @@ pub struct RunRecord {
     /// and a sequence window written to disk would outlive the run it belongs
     /// to. See `SPEC.md`.
     pub reporters: BTreeMap<String, u64>,
+    /// Set for an agent the daemon noticed in a plain shell's foreground,
+    /// rather than started. See [`crate::foreground`].
+    pub detected: Option<Detected>,
+}
+
+/// An agent that was found running in a shell, and the two processes that say
+/// whether it still is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Detected {
+    /// The shell the agent was started from, which is the pane's own child.
+    pub shell_pid: i32,
+    /// The agent's process group, as the pty's foreground was when it was
+    /// noticed. Its leader is what is watched.
+    pub pgid: i32,
 }
 
 impl RunRecord {
@@ -310,6 +324,7 @@ mod tests {
             peak_memory: None,
             peak_pids: None,
             reporters: BTreeMap::new(),
+            detected: None,
         });
         id
     }

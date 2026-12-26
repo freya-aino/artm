@@ -59,6 +59,18 @@ impl Window {
         self.layout.swap(a, b)
     }
 
+    /// Give `old`'s slot to `new`, which is not in the layout yet, and the
+    /// focus with it if `old` had it. `old` leaves the layout.
+    pub fn replace_pane(&mut self, old: PaneId, new: PaneId) -> bool {
+        if !self.layout.replace(old, new) {
+            return false;
+        }
+        if self.focus == old {
+            self.focus = new;
+        }
+        true
+    }
+
     /// Move the divider beside `pane` by `delta` cells.
     ///
     /// Cells, not weight: see [`LayoutTree::resize_cells`] for the floor this

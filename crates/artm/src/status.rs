@@ -988,6 +988,45 @@ impl Roster {
         }
     }
 
+    /// Know about a run the attached session's snapshot names, before its
+    /// `RunEvent::Started` has arrived.
+    ///
+    /// The snapshot and the event travel separately, and a pane that has just
+    /// become an agent's — a shell that ran `claude` — is drawn from the
+    /// snapshot: without an entry its row would be neither a shell (it has a
+    /// run) nor an agent (the roster has not heard of it), and the cursor on it
+    /// would have nowhere to go. The event, when it comes, fills in the rest.
+    pub fn ensure(&mut self, run: RunId, pane: PaneId, session: artm_core::SessionId) {
+        if self.entries.iter().any(|e| e.run == run) {
+            return;
+        }
+        let mut e = RosterEntry::new(run, pane);
+        e.session = Some(session);
+        e.state = TaskState::Starting;
+        self.entries.push(e);
+    }
+
+    /// Forget the agents of `session` whose pane it no longer has.
+    ///
+    /// A pane outlives its agent's exit — the daemon keeps it so the output
+    /// can be read — so a pane that has *gone* is one the daemon closed: an
+    /// agent noticed in a shell, which goes when it exits, or a pane somebody
+    /// closed. A row for it would be a row whose view is nothing. Returns the
+    /// runs forgotten.
+    pub fn forget_gone(&mut self, session: artm_core::SessionId, panes: &[PaneId]) -> Vec<RunId> {
+        let gone: Vec<RunId> = self
+            .entries
+            .iter()
+            .filter(|e| e.session == Some(session) && !panes.contains(&e.pane))
+            .map(|e| e.run)
+            .collect();
+        if !gone.is_empty() {
+            self.entries.retain(|e| !gone.contains(&e.run));
+            self.held.retain(|h| !gone.contains(&h.run));
+        }
+        gone
+    }
+
     /// Attribute agents whose panes belong to a session the client can see.
     ///
     /// A run whose pane is in that session's own pane set **is** a run in that

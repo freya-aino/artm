@@ -115,6 +115,14 @@ pub const CLIENT_QUEUE_BUDGET: usize = 4 * 1024 * 1024;
 /// same number. `artm-pty`'s escalation ladder does the rest.
 pub const KILL_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
 
+/// How often the foreground watch looks at each shell pane's pty.
+///
+/// Four times a second: an agent's row appearing a quarter-second after you
+/// pressed Enter is not noticeably late, and each look is one `tcgetpgrp` per
+/// shell pane plus a `/proc` read only when something other than the shell has
+/// the terminal.
+pub const FOREGROUND_POLL_MS: u64 = 250;
+
 /// How long a reattach's winsize nudge holds the shrunken size.
 ///
 /// Long enough for a child to act on the first `SIGWINCH` before the second
@@ -306,6 +314,11 @@ pub struct Daemon {
     shutting_down: bool,
     /// When the daemon last had a session, for `daemon.idle_shutdown`.
     idle_since_ms: Option<u64>,
+    /// What the foreground watch reads other processes through. See
+    /// [`crate::foreground`].
+    procs: Box<dyn crate::foreground::Procs>,
+    /// When the foreground watch last ran, for [`FOREGROUND_POLL_MS`].
+    foreground_polled_ms: u64,
 }
 
 /// Where a [`ScrollTarget`] lands, in rows above the live bottom.
@@ -414,6 +427,10 @@ impl Daemon {
             waits: Vec::new(),
             shutting_down: false,
             idle_since_ms: Some(now_ms),
+            // Replaced by `with_procs` in `main`. The default sees nothing, so
+            // a daemon that was never given `/proc` detects no agent.
+            procs: Box::new(crate::foreground::NoProcs),
+            foreground_polled_ms: 0,
         }
     }
 
@@ -905,6 +922,14 @@ impl Daemon {
     pub fn with_cgroups(mut self, cgroups: Box<dyn crate::cgroup::RunCgroups>) -> Self {
         tracing::info!(cgroups = %cgroups.describe(), "run bounds");
         self.cgroups = cgroups;
+        self
+    }
+
+    /// Give this daemon a way to see other processes, which turns on the
+    /// foreground watch: see [`crate::foreground`].
+    #[must_use]
+    pub fn with_procs(mut self, procs: Box<dyn crate::foreground::Procs>) -> Self {
+        self.procs = procs;
         self
     }
 
@@ -2386,6 +2411,7 @@ impl Daemon {
             peak_memory: None,
             peak_pids: None,
             reporters: BTreeMap::new(),
+            detected: None,
         });
         if let Some(s) = self.reg.get_mut(session)
             && let Some(p) = s.pane_mut(pane)
@@ -2653,6 +2679,19 @@ impl Daemon {
         if let Some(run) = existing {
             return (run, Vec::new());
         }
+        // A report from a program holding a plain shell's terminal is an agent
+        // started from that shell: it moves out, exactly as the foreground
+        // watch would have moved it a moment later, so which of the two
+        // noticed first makes no difference to what the user sees.
+        if let Some((shell, fg)) = self.foreground_of(session, pane)
+            && fg != shell
+        {
+            let names = self.cfg.config.agent_programs();
+            let harness =
+                self.procs.cmdline(fg).and_then(|c| crate::foreground::agent_name(&c, &names));
+            let label = report.and_then(|r| r.label.clone());
+            return self.take_over_shell_pane(session, pane, harness, label, shell, fg, now_ms);
+        }
         let label = report.and_then(|r| r.label.clone());
         let run = self.runs.next_id();
         let worktree = self.reg.get(session).and_then(|s| s.worktree);
@@ -2675,15 +2714,225 @@ impl Daemon {
             peak_memory: None,
             peak_pids: None,
             reporters: BTreeMap::new(),
+            detected: None,
         });
         if let Some(s) = self.reg.get_mut(session)
             && let Some(p) = s.pane_mut(pane)
         {
             p.run = Some(run);
         }
-        let out =
+        let mut out =
             self.publish(Payload::Run(RunEvent::Started { run, pane, label, worktree }), now_ms);
+        // The pane's row changed kind, from a shell to an agent, and a client
+        // that was not sent the pane set again would draw it as both.
+        out.extend(self.rebuilt(session, now_ms));
         (run, out)
+    }
+
+    // ---- the foreground watch ----
+
+    /// A live shell pane's child and its pty's foreground process group.
+    fn foreground_of(&self, session: SessionId, pane: PaneId) -> Option<(i32, i32)> {
+        let p = self.reg.get(session)?.pane(pane)?;
+        if p.kind != PaneKind::Shell || p.exit.is_some() {
+            return None;
+        }
+        let h = p.pty?;
+        let shell = self.sup.pid(h)?;
+        let fg = self.sup.foreground_pgrp(h).ok().filter(|fg| *fg > 0)?;
+        Some((shell, fg))
+    }
+
+    /// Look at every shell pane's foreground: move a newly started agent out
+    /// of its shell, and close the pane of a detected one that has gone.
+    ///
+    /// See [`crate::foreground`] for why, and [`FOREGROUND_POLL_MS`] for how
+    /// often.
+    fn poll_foreground(&mut self, now_ms: u64) -> Vec<Out> {
+        if self.foreground_polled_ms != 0
+            && now_ms.saturating_sub(self.foreground_polled_ms) < FOREGROUND_POLL_MS
+        {
+            return Vec::new();
+        }
+        self.foreground_polled_ms = now_ms.max(1);
+        let names = self.cfg.config.agent_programs();
+        let panes: Vec<(SessionId, PaneId, Option<RunId>)> = self
+            .reg
+            .iter()
+            .flat_map(|(sid, s)| {
+                s.panes
+                    .values()
+                    .filter(|p| p.pty.is_some() && p.exit.is_none() && p.kind == PaneKind::Shell)
+                    .map(move |p| (sid, p.id, p.run))
+            })
+            .collect();
+        let mut out = Vec::new();
+        for (session, pane, run) in panes {
+            match run {
+                None => {
+                    if names.is_empty() {
+                        continue;
+                    }
+                    let Some((shell, fg)) = self.foreground_of(session, pane) else { continue };
+                    if fg == shell {
+                        continue;
+                    }
+                    let Some(name) = self
+                        .procs
+                        .cmdline(fg)
+                        .and_then(|c| crate::foreground::agent_name(&c, &names))
+                    else {
+                        continue;
+                    };
+                    tracing::info!(%session, %pane, agent = %name, "an agent was started in a shell");
+                    let (_, more) = self.take_over_shell_pane(
+                        session,
+                        pane,
+                        Some(name),
+                        None,
+                        shell,
+                        fg,
+                        now_ms,
+                    );
+                    out.extend(more);
+                }
+                Some(run) => {
+                    let Some(d) = self.runs.get(run).and_then(|r| r.detected) else { continue };
+                    // The leader, not the group: a stopped agent is alive and
+                    // stays, and a helper it left behind in its group is not
+                    // the agent.
+                    if !self.procs.alive(d.pgid) {
+                        out.extend(self.end_detected(session, pane, run, now_ms));
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Make the agent in a shell pane a run of its own, and give the shell's
+    /// slot to a fresh shell.
+    ///
+    /// The agent cannot be moved — it is a process on this pane's pty — so the
+    /// **pane** becomes the agent's and leaves the layout, the way a pane
+    /// [`Self::launch_harness`] made is outside it, and a new shell is started
+    /// where it was, in the directory the old shell was standing in. That is
+    /// what keeps a plain shell on screen whatever you start from it.
+    #[allow(clippy::too_many_arguments)]
+    fn take_over_shell_pane(
+        &mut self,
+        session: SessionId,
+        pane: PaneId,
+        harness: Option<String>,
+        label: Option<String>,
+        shell_pid: i32,
+        pgid: i32,
+        now_ms: u64,
+    ) -> (RunId, Vec<Out>) {
+        let run = self.runs.next_id();
+        let limits = self.limits();
+        let fresh = self.reg.new_pane_id();
+        let standing_in = self.procs.cwd(shell_pid);
+        let worktree = self.reg.get(session).and_then(|s| s.worktree);
+        let mut replacement = None;
+        if let Some(s) = self.reg.get_mut(session)
+            && let Some((window, size, cwd)) = s.pane(pane).map(|p| {
+                (p.window, p.grid.size(), standing_in.clone().unwrap_or_else(|| p.cwd.clone()))
+            })
+        {
+            s.panes.insert(Pane::new(fresh, window, PaneKind::Shell, size, cwd.clone(), limits));
+            if s.find_window_mut(window).is_some_and(|w| w.replace_pane(pane, fresh)) {
+                if s.zoomed == Some(pane) {
+                    s.zoomed = Some(fresh);
+                }
+                replacement = Some((size, cwd));
+            } else {
+                // Not in its window's layout, which a plain shell pane always
+                // is: there is no slot to fill, so there is no shell to add.
+                s.panes.remove(fresh);
+            }
+            if let Some(p) = s.pane_mut(pane) {
+                p.run = Some(run);
+            }
+        }
+        self.runs.insert(RunRecord {
+            id: run,
+            session,
+            pane,
+            label: label.clone(),
+            harness,
+            run_dir: None,
+            worktree,
+            state: TaskState::Starting,
+            started_ms: now_ms,
+            state_since_ms: now_ms,
+            question: None,
+            summary: None,
+            stop_reason: None,
+            exit_code: None,
+            outcome: None,
+            peak_memory: None,
+            peak_pids: None,
+            reporters: BTreeMap::new(),
+            detected: Some(crate::runs::Detected { shell_pid, pgid }),
+        });
+        let mut out = Vec::new();
+        if let Some((size, cwd)) = replacement {
+            if let Err(e) = self.spawn_shell(session, fresh, size, &cwd) {
+                tracing::error!(error = %e, "the shell that replaces an agent's did not start");
+            }
+            out.extend(self.publish(Payload::PaneCreated { pane: fresh, session }, now_ms));
+        }
+        out.extend(
+            self.publish(Payload::Run(RunEvent::Started { run, pane, label, worktree }), now_ms),
+        );
+        self.epoch = self.epoch.saturating_add(1);
+        if let Some(area) = self.area_of(session) {
+            out.extend(self.apply_size(session, Size::new(area.w, area.h), now_ms));
+        }
+        out.extend(self.rebuilt(session, now_ms));
+        (run, out)
+    }
+
+    /// A detected agent has exited: finish its run and close its pane.
+    ///
+    /// The pane goes, not just the run: its child is the shell the agent was
+    /// started from, and the fresh shell [`Self::take_over_shell_pane`] made is
+    /// the one the user has been using since. Leaving the old one would be a
+    /// second shell nobody asked for. The record goes too, so that an
+    /// inventory does not list an agent whose pane is gone.
+    fn end_detected(
+        &mut self,
+        session: SessionId,
+        pane: PaneId,
+        run: RunId,
+        now_ms: u64,
+    ) -> Vec<Out> {
+        tracing::info!(%session, %pane, %run, "a detected agent exited, so its pane closes");
+        let mut out = self.conclude_run(
+            run,
+            TaskState::Finished,
+            "the agent exited",
+            None,
+            OutcomeClass::Success,
+            now_ms,
+        );
+        let handle = self.reg.get_mut(session).and_then(|s| {
+            if s.zoomed == Some(pane) {
+                s.zoomed = None;
+            }
+            s.panes.remove(pane).and_then(|p| p.pty)
+        });
+        if let Some(h) = handle
+            && let Err(e) = self.sup.kill_tree(h, KILL_GRACE)
+        {
+            tracing::warn!(error = %e, "the shell an agent left behind could not be ended");
+        }
+        self.runs.remove(run);
+        out.extend(self.publish(Payload::PaneExited { pane, code: None, signal: None }, now_ms));
+        self.epoch = self.epoch.saturating_add(1);
+        out.extend(self.rebuilt(session, now_ms));
+        out
     }
 
     /// Record a report that carries the three rules, or refuse it.
@@ -3300,6 +3549,7 @@ impl Daemon {
             peak_memory: None,
             peak_pids: None,
             reporters: BTreeMap::new(),
+            detected: None,
         });
         tracing::info!(%run, previous = %pending.previous, harness = %spec.name, "a run was restarted");
         let mut out = self.publish(
@@ -3585,7 +3835,8 @@ impl Daemon {
         self.reclaim_due_cgroups(now_ms);
         self.restore_nudged_winsizes(now_ms);
         self.poll_worktrees(now_ms);
-        let mut out = self.apply_pending_sizes(now_ms);
+        let mut out = self.poll_foreground(now_ms);
+        out.extend(self.apply_pending_sizes(now_ms));
         out.extend(self.drain_ptys(now_ms));
         out.extend(self.frame(now_ms));
         out.extend(self.flush_events(now_ms));
@@ -4282,6 +4533,7 @@ impl Daemon {
                 peak_memory: None,
                 peak_pids: None,
                 reporters: BTreeMap::new(),
+                detected: None,
             });
             if was_live {
                 out.extend(self.publish(Payload::Run(RunEvent::Orphaned { run: r.id }), now_ms));
@@ -5475,6 +5727,272 @@ pub(crate) mod tests {
             }),
             0,
         );
+    }
+
+    // ---- the foreground watch ----
+
+    /// A supervisor whose foreground groups a test can set, by shell pid.
+    #[derive(Debug)]
+    struct ForegroundSpy {
+        inner: MockSupervisor,
+        fg: std::rc::Rc<std::cell::RefCell<BTreeMap<i32, i32>>>,
+    }
+
+    impl PtySupervisor for ForegroundSpy {
+        fn spawn(&mut self, cfg: &PtyConfig) -> Result<artm_pty::PtyHandle> {
+            self.inner.spawn(cfg)
+        }
+        fn read(&mut self, h: artm_pty::PtyHandle, buf: &mut [u8]) -> Result<usize> {
+            self.inner.read(h, buf)
+        }
+        fn write(&mut self, h: artm_pty::PtyHandle, buf: &[u8]) -> Result<usize> {
+            self.inner.write(h, buf)
+        }
+        fn resize(&mut self, h: artm_pty::PtyHandle, size: Size) -> Result<()> {
+            self.inner.resize(h, size)
+        }
+        fn master_fd(&self, h: artm_pty::PtyHandle) -> Option<std::os::fd::BorrowedFd<'_>> {
+            self.inner.master_fd(h)
+        }
+        fn exit_fd(&self, h: artm_pty::PtyHandle) -> Option<std::os::fd::BorrowedFd<'_>> {
+            self.inner.exit_fd(h)
+        }
+        fn reap(&mut self, h: artm_pty::PtyHandle) -> Result<Option<artm_pty::ExitStatus>> {
+            self.inner.reap(h)
+        }
+        fn signal(&mut self, h: artm_pty::PtyHandle, sig: Signal) -> Result<()> {
+            self.inner.signal(h, sig)
+        }
+        fn kill_tree(&mut self, h: artm_pty::PtyHandle, grace: std::time::Duration) -> Result<()> {
+            self.inner.kill_tree(h, grace)
+        }
+        fn pid(&self, h: artm_pty::PtyHandle) -> Option<i32> {
+            self.inner.pid(h)
+        }
+        fn close(&mut self, h: artm_pty::PtyHandle) -> Result<()> {
+            self.inner.close(h)
+        }
+        fn foreground_pgrp(&self, h: artm_pty::PtyHandle) -> Result<i32> {
+            let set = self.inner.pid(h).and_then(|pid| self.fg.borrow().get(&pid).copied());
+            set.map_or_else(|| self.inner.foreground_pgrp(h), Ok)
+        }
+        fn len(&self) -> usize {
+            self.inner.len()
+        }
+    }
+
+    #[derive(Debug, Default)]
+    struct ProcsState {
+        cmdlines: BTreeMap<i32, Vec<u8>>,
+        dead: std::collections::BTreeSet<i32>,
+        cwd: Option<std::path::PathBuf>,
+    }
+
+    #[derive(Debug, Clone, Default)]
+    struct FakeProcs(std::sync::Arc<std::sync::Mutex<ProcsState>>);
+
+    impl FakeProcs {
+        fn run(&self, pid: i32, argv: &[&str]) {
+            let line = argv.iter().flat_map(|w| w.bytes().chain([0])).collect();
+            self.0.lock().unwrap().cmdlines.insert(pid, line);
+        }
+        fn exit(&self, pid: i32) {
+            self.0.lock().unwrap().dead.insert(pid);
+        }
+    }
+
+    impl crate::foreground::Procs for FakeProcs {
+        fn cmdline(&self, pid: i32) -> Option<Vec<u8>> {
+            self.0.lock().unwrap().cmdlines.get(&pid).cloned()
+        }
+        fn cwd(&self, _pid: i32) -> Option<std::path::PathBuf> {
+            self.0.lock().unwrap().cwd.clone()
+        }
+        fn alive(&self, pid: i32) -> bool {
+            !self.0.lock().unwrap().dead.contains(&pid)
+        }
+    }
+
+    struct Watched {
+        d: Daemon,
+        fg: std::rc::Rc<std::cell::RefCell<BTreeMap<i32, i32>>>,
+        procs: FakeProcs,
+        c: ClientId,
+        session: SessionId,
+        pane: PaneId,
+        shell: i32,
+    }
+
+    impl Watched {
+        fn new() -> Self {
+            let mut inner = MockSupervisor::new();
+            for _ in 0..8 {
+                inner.push_script(Script::stream([b"$ ".to_vec()]));
+            }
+            let fg = std::rc::Rc::new(std::cell::RefCell::new(BTreeMap::new()));
+            let procs = FakeProcs::default();
+            let mut d = Daemon::new(
+                config(),
+                Box::new(ForegroundSpy { inner, fg: fg.clone() }),
+                Box::new(RefusingProber),
+                0,
+            )
+            .with_procs(Box::new(procs.clone()));
+            let c = join(&mut d);
+            let session = create(&mut d, c, "work");
+            d.handle(
+                c,
+                &ClientMsg::Attach { session: Some(session), caps: caps(), passthrough: false },
+                0,
+            );
+            let pane = first_pane(&d, session);
+            let handle = d.reg.get(session).and_then(|s| s.pane(pane)).and_then(|p| p.pty);
+            let shell = handle.and_then(|h| d.sup.pid(h)).expect("a shell pane has a pid");
+            Self { d, fg, procs, c, session, pane, shell }
+        }
+
+        /// The shell starts `argv` in the foreground, as process group `pgid`.
+        fn start(&self, pgid: i32, argv: &[&str]) {
+            self.procs.run(pgid, argv);
+            self.fg.borrow_mut().insert(self.shell, pgid);
+        }
+
+        /// The foreground's process exits and the shell has the terminal back.
+        fn stop(&self, pgid: i32) {
+            self.procs.exit(pgid);
+            self.fg.borrow_mut().remove(&self.shell);
+        }
+
+        fn layout(&self) -> Vec<PaneId> {
+            self.d.reg.get(self.session).and_then(|s| s.window()).map(|w| w.layout.panes()).unwrap()
+        }
+    }
+
+    /// `claude` typed at a shell prompt: the agent gets a row of its own and
+    /// a fresh shell takes its place, so a plain shell is still on screen.
+    #[test]
+    fn an_agent_started_in_a_shell_moves_out_and_a_fresh_shell_takes_its_slot() {
+        let mut w = Watched::new();
+        w.procs.0.lock().unwrap().cwd = Some("/tmp/deeper".into());
+        watch_runs(&mut w.d, w.c);
+        // What `claude` installed by npm looks like: a `#!/usr/bin/env node`
+        // script, so the interpreter is argv[0] and the name is argv[1].
+        w.start(4242, &["node", "/usr/local/bin/claude"]);
+        let out = w.d.tick(1_000);
+
+        let run = w.d.runs.by_pane(w.pane).expect("the shell's pane is the agent's now");
+        assert_eq!(run.harness.as_deref(), Some("claude"));
+        assert_eq!(run.detected, Some(crate::runs::Detected { shell_pid: w.shell, pgid: 4242 }));
+        assert!(
+            matches!(run_events(&out).first(), Some(RunEvent::Started { pane, .. }) if *pane == w.pane)
+        );
+
+        let layout = w.layout();
+        assert!(!layout.contains(&w.pane), "the agent's pane left the layout: {layout:?}");
+        assert_eq!(layout.len(), 1, "and exactly one pane took its slot: {layout:?}");
+        let s = w.d.reg.get(w.session).unwrap();
+        let fresh = s.pane(layout[0]).expect("the new shell is a pane of the session");
+        assert!(fresh.run.is_none() && fresh.pty.is_some(), "a plain, live shell");
+        assert_eq!(fresh.cwd, std::path::Path::new("/tmp/deeper"), "where the old shell stood");
+        assert_eq!(s.focus(), Some(layout[0]), "the window's focus is on a pane it holds");
+        assert!(
+            out.iter().any(|o| o.to == w.c && matches!(o.msg, DaemonMsg::Attached { .. })),
+            "the attached client is sent the pane set again, or it would draw the pane twice"
+        );
+
+        // Watching again changes nothing: the agent's pane is a run now.
+        w.d.tick(2_000);
+        assert_eq!(w.d.runs.len(), 1);
+        assert_eq!(w.layout(), layout);
+    }
+
+    #[test]
+    fn a_program_that_is_not_an_agent_is_left_in_its_shell() {
+        let mut w = Watched::new();
+        w.start(4242, &["vim", "claude.md"]);
+        w.d.tick(1_000);
+        assert!(w.d.runs.is_empty());
+        assert_eq!(w.layout(), vec![w.pane]);
+    }
+
+    /// Quitting the agent closes its row; the shell that replaced it stays.
+    #[test]
+    fn a_detected_agent_that_exits_takes_its_pane_and_its_record_with_it() {
+        let mut w = Watched::new();
+        watch_runs(&mut w.d, w.c);
+        w.start(4242, &["codex"]);
+        w.d.tick(1_000);
+        let run = w.d.runs.by_pane(w.pane).map(|r| r.id).expect("detected");
+        let shell_now = w.layout();
+
+        w.stop(4242);
+        let out = w.d.tick(2_000);
+        assert!(
+            run_events(&out)
+                .iter()
+                .any(|e| matches!(e, RunEvent::Finished { run: r, .. } if *r == run)),
+            "the run finishes, so anybody waiting on it is told"
+        );
+        assert!(w.d.runs.get(run).is_none(), "an agent whose pane is gone is not listed");
+        let s = w.d.reg.get(w.session).unwrap();
+        assert!(s.pane(w.pane).is_none(), "the pane the agent ran in is closed");
+        assert_eq!(w.layout(), shell_now, "and the replacement shell is untouched");
+    }
+
+    /// `^Z` gives the shell the terminal back with the agent still alive.
+    #[test]
+    fn a_suspended_agent_keeps_its_pane() {
+        let mut w = Watched::new();
+        w.start(4242, &["claude"]);
+        w.d.tick(1_000);
+        w.fg.borrow_mut().remove(&w.shell);
+        w.d.tick(2_000);
+        assert!(w.d.runs.by_pane(w.pane).is_some(), "a stopped agent is not an exited one");
+        assert!(w.d.reg.get(w.session).unwrap().pane(w.pane).is_some());
+    }
+
+    /// `artm-agent` reporting before the watch has looked lands in the same
+    /// place the watch would have put it.
+    #[test]
+    fn a_report_from_the_foreground_takes_the_same_path_as_the_watch() {
+        let mut w = Watched::new();
+        w.start(4242, &["artm-agent"]);
+        let token = artm_proto::agent_token(w.session, w.pane);
+        w.d.handle(
+            w.c,
+            &ClientMsg::ReportAgentState {
+                token,
+                report: report(TaskState::Working, Confidence::Certain),
+            },
+            5,
+        );
+        let run = w.d.runs.by_pane(w.pane).expect("adopted");
+        assert_eq!(run.harness.as_deref(), Some("artm-agent"));
+        assert!(run.detected.is_some(), "so its exit closes its pane");
+        assert!(!w.layout().contains(&w.pane), "and a fresh shell has its slot");
+        w.stop(4242);
+        w.d.tick(1_000);
+        assert!(w.d.runs.is_empty());
+    }
+
+    /// A report from the shell prompt itself, a shim run by hand, is not an
+    /// agent holding the terminal: the pane is adopted where it is, and the
+    /// client is told so its row is drawn once.
+    #[test]
+    fn a_report_from_the_prompt_adopts_the_pane_in_place_and_says_so() {
+        let mut w = Watched::new();
+        let token = artm_proto::agent_token(w.session, w.pane);
+        let out = w.d.handle(
+            w.c,
+            &ClientMsg::ReportAgentState {
+                token,
+                report: report(TaskState::Working, Confidence::Certain),
+            },
+            5,
+        );
+        assert!(w.d.runs.by_pane(w.pane).is_some_and(|r| r.detected.is_none()));
+        assert_eq!(w.layout(), vec![w.pane]);
+        assert!(out.iter().any(|o| o.to == w.c && matches!(o.msg, DaemonMsg::Attached { .. })));
     }
 
     /// The whole of what this daemon gains: an agent it never launched becomes

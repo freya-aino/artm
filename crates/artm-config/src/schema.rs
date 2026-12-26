@@ -196,6 +196,25 @@ impl Config {
         self.harness.iter().find(|h| h.name == wanted)
     }
 
+    /// Every program name a shell pane's foreground is matched against:
+    /// `defaults.detect_agents`, then each `[[harness]]`'s program, by
+    /// basename, without duplicates.
+    #[must_use]
+    pub fn agent_programs(&self) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        let harnesses = self.harness.iter().filter_map(|h| h.command.first()).map(|c| {
+            std::path::Path::new(c)
+                .file_name()
+                .map_or_else(|| c.clone(), |n| n.to_string_lossy().into_owned())
+        });
+        for name in self.defaults.detect_agents.iter().cloned().chain(harnesses) {
+            if !name.is_empty() && !out.contains(&name) {
+                out.push(name);
+            }
+        }
+        out
+    }
+
     /// The name `defaults.harness` asked for and did not get, if any.
     ///
     /// Only reports an *explicit* name. An absent key falling back to a harness
@@ -374,6 +393,15 @@ pub struct UiConfig {
     pub glyphs: GlyphSet,
     /// Milliseconds between frames. Floored at 8 ms by the daemon.
     pub frame_interval: Millis,
+    /// Whether the view goes back to your shell once you have sent an agent a
+    /// message.
+    ///
+    /// ADR-0026's loop: you start an agent, tell it what to do, and it gets on
+    /// with it in its own row while you get your shell back. "Sent" is the
+    /// agent saying it started working, for one that reports its state (artm's
+    /// own, or `claude` with the hooks in `docs/integrations`), and an Enter
+    /// typed into it for one that reports nothing. `agent.swap` goes back.
+    pub agent_steps_aside: bool,
 }
 
 impl Default for UiConfig {
@@ -394,6 +422,7 @@ impl Default for UiConfig {
             true_color: true,
             glyphs: GlyphSet::Detect,
             frame_interval: Millis(16),
+            agent_steps_aside: true,
         }
     }
 }
@@ -490,9 +519,30 @@ pub struct Defaults {
     /// project open, cloning a repository would be enough to make the one you
     /// keep for dangerous work start by itself.
     pub harness: Option<String>,
+    /// Programs that are agents when a plain shell runs them in the foreground.
+    ///
+    /// The daemon watches each shell pane's foreground process group, and when
+    /// it is one of these the agent moves out into a pane of its own — a
+    /// sidebar row — and a fresh shell takes its place, so that running
+    /// `claude` never costs you the shell you ran it from. When the agent
+    /// exits, its row goes. Matched against the basename of the first three
+    /// words of the process's argv, with `.js`/`.mjs`/`.cjs` dropped, which is
+    /// what finds an npm-installed CLI whose argv starts with `node`.
+    ///
+    /// Every `[[harness]]`'s program is added to this list; see
+    /// [`Config::agent_programs`]. An empty list turns detection off, unless a
+    /// harness is configured.
+    ///
+    /// Not in [`crate::trust::EXEC_KEYS`]: a name here runs nothing. It decides
+    /// which pane a program you started yourself is drawn in.
+    pub detect_agents: Vec<String>,
     pub layout: Option<String>,
     pub session_name_template: String,
 }
+
+/// The programs [`Defaults::detect_agents`] names when nothing configures it.
+pub const DEFAULT_DETECT_AGENTS: &[&str] =
+    &["artm-agent", "claude", "codex", "lumo", "gemini", "aider", "opencode"];
 
 /// The harness a project's agent pane opens with when nothing names one.
 ///
@@ -501,7 +551,13 @@ pub const DEFAULT_HARNESS_NAME: &str = "artm-agent";
 
 impl Default for Defaults {
     fn default() -> Self {
-        Self { shell: None, harness: None, layout: None, session_name_template: "${branch}".into() }
+        Self {
+            shell: None,
+            harness: None,
+            detect_agents: DEFAULT_DETECT_AGENTS.iter().map(|s| (*s).to_owned()).collect(),
+            layout: None,
+            session_name_template: "${branch}".into(),
+        }
     }
 }
 
@@ -2809,5 +2865,28 @@ idle_release = "2m"
             );
         }
         assert!(p.respect_pane_reserve);
+    }
+
+    #[test]
+    fn agent_programs_adds_every_harness_once_by_basename() {
+        let mut c = Config::default();
+        c.harness.push(HarnessSpec {
+            name: "mine".into(),
+            command: vec!["/opt/bin/my-agent".into(), "--flag".into()],
+            ..HarnessSpec::default()
+        });
+        c.harness.push(HarnessSpec {
+            name: "claude-here".into(),
+            command: vec!["claude".into()],
+            ..HarnessSpec::default()
+        });
+        let names = c.agent_programs();
+        assert!(names.contains(&"claude".to_owned()));
+        assert!(names.contains(&"lumo".to_owned()));
+        assert!(names.contains(&"my-agent".to_owned()), "{names:?}");
+        assert_eq!(names.iter().filter(|n| *n == "claude").count(), 1, "{names:?}");
+
+        c.defaults.detect_agents.clear();
+        assert_eq!(c.agent_programs(), vec!["my-agent".to_owned(), "claude".to_owned()]);
     }
 }

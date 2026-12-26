@@ -547,6 +547,16 @@ impl LayoutTree {
         true
     }
 
+    /// Put `new` where `old` is, keeping the slot's weight. `new` must not
+    /// already be in the tree: a pane in two places is not a layout.
+    pub fn replace(&mut self, old: PaneId, new: PaneId) -> bool {
+        if old == new || !self.contains(old) || self.contains(new) {
+            return false;
+        }
+        self.replace_leaf(old, new);
+        true
+    }
+
     /// Swap the identities of two leaves.
     fn replace_leaf(&mut self, a: PaneId, b: PaneId) {
         match self {
@@ -916,6 +926,19 @@ mod tests {
         assert_ne!(t.rects(area())[0].0, left_before);
         assert!(!t.swap(pane(1), pane(1)), "swapping a pane with itself is a no-op");
         assert!(!t.swap(pane(1), pane(99)));
+    }
+
+    #[test]
+    fn replace_gives_a_new_pane_the_old_ones_slot() {
+        let mut t = LayoutTree::leaf(pane(1));
+        t.split(pane(1), Axis::Cols, pane(2));
+        let before = t.rect_of(area(), pane(1)).unwrap();
+        assert!(t.replace(pane(1), pane(3)));
+        assert!(!t.contains(pane(1)), "the old pane has left the layout");
+        assert_eq!(t.rect_of(area(), pane(3)).unwrap(), before);
+        assert!(!t.replace(pane(3), pane(2)), "a pane already in the tree cannot be put twice");
+        assert!(!t.replace(pane(99), pane(4)), "nothing to replace");
+        assert_tiles(&t, area());
     }
 
     #[test]

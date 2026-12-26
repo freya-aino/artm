@@ -25,6 +25,10 @@ What that sentence does *not* include is in [What has never run](#what-has-never
 A run's state has one source: a **harness** reporting through
 `ReportAgentState` — which also adopts the pane it came from as an agent, so
 something nobody asked artm to start is still something artm can tell you about.
+An agent started from a plain shell is noticed without a report, too: the daemon
+watches each shell pane's foreground process, moves a program named in
+`defaults.detect_agents` into a pane of its own with a fresh shell in its old
+slot, and closes that pane when the agent exits ([src/foreground.rs](src/foreground.rs)).
 This daemon's own turn loop was the other source, and it is gone: the loop is
 [artm-agent](../artm-agent/README.md)'s, one process per agent. Every reported transition goes
 through `RunTable::change_state` like any other, so the clock, the urgency, the

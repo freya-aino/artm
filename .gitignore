@@ -38,3 +38,6 @@ flamegraph.svg
 # docs/examples/ -- which now exists, so this comment has stopped being a
 # forward reference; a developer's own `.artm/` overlay is theirs alone.
 /.artm/
+.lumo
+code-review-*
+__pycache__

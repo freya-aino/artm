@@ -1218,6 +1218,13 @@ pub const DEFAULT_BINDINGS: &[(&str, &str, &str, When, &str)] = &[
     ("normal", ",", "agent.prev_pane", When::EVERYWHERE, "show the previous agent's screen"),
     (
         "normal",
+        ";",
+        "agent.swap",
+        When::EVERYWHERE,
+        "swap between your shell and your agents, waiting ones first",
+    ),
+    (
+        "normal",
         "}",
         "agent.next_changed",
         When::EVERYWHERE,

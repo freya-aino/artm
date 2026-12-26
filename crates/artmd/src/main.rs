@@ -154,7 +154,8 @@ fn run(args: &Args) -> Result<()> {
     let mut daemon = Daemon::new((*shared).clone(), supervisor, prober, now)
         .with_remover(Box::new(artmd::RealRemover::new(deferred_tx, removed_tx)))
         .with_sampler(Box::new(artmd::RealSampler::new(sample_tx)))
-        .with_cgroups(cgroups);
+        .with_cgroups(cgroups)
+        .with_procs(Box::new(artmd::foreground::ProcFs));
 
     let (state, warnings) = persist::load(&state_dir);
     for w in warnings {

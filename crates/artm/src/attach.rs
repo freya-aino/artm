@@ -206,6 +206,12 @@ pub const LOOP_READ_TIMEOUT: Duration = Duration::from_millis(250);
 /// up to [`IDLE_TICK`] later.
 pub const NOTE_TTL: Duration = Duration::from_secs(5);
 
+/// How long after an Enter an agent's `Working` still counts as the answer to
+/// it, for `ui.agent_steps_aside`. Long enough for a harness that reports
+/// through a hook process; short enough that an agent picking work up on its
+/// own a minute later does not take the view off you.
+pub const STEP_ASIDE_WITHIN: Duration = Duration::from_secs(3);
+
 /// How much terminal input is read at a time.
 ///
 /// A read size and not a cap: a larger paste simply takes more reads, and the
@@ -892,6 +898,19 @@ pub struct Attachment<D: Duplex> {
     /// the product is for. A cursor the user moved does not: a second agent
     /// reporting must not drag the screen out from under somebody mid-answer.
     cursor_chosen: bool,
+    /// The shell row the cursor last rested on, which is where an agent you
+    /// have just sent a message to steps aside to and where `agent.swap` goes
+    /// from an agent. See ADR-0026.
+    last_shell: Option<artm_core::PaneId>,
+    /// A message this client typed into an agent that reports its own state,
+    /// and when: the agent saying it is working within [`STEP_ASIDE_WITHIN`]
+    /// is what makes the view step back to the shell.
+    submitted: Option<(RunId, Instant)>,
+    /// Agents that have reported a state, so whose `Working` can be waited
+    /// for. One that never has is stepped away from on the Enter itself.
+    reported: std::collections::BTreeSet<RunId>,
+    /// `ui.agent_steps_aside`.
+    steps_aside: bool,
     /// The last run a control acted on, for a control typed with the cursor
     /// somewhere else.
     ///
@@ -1090,6 +1109,10 @@ impl<D: Duplex> Attachment<D> {
             zoomed: None,
             follow_new_pane: false,
             cursor_chosen: false,
+            last_shell: None,
+            submitted: None,
+            reported: std::collections::BTreeSet::new(),
+            steps_aside: loaded.config.ui.agent_steps_aside,
             last_run: None,
             pending: String::new(),
             overlay: None,
@@ -1747,6 +1770,18 @@ impl<D: Duplex> Attachment<D> {
                 // produced: fold a batch first and every line in it would
                 // report the state the last one left.
                 for ev in events {
+                    if let Payload::Run(RunEvent::StateChanged { run, to, .. }) = &ev.payload {
+                        self.reported.insert(*run);
+                        let asked = self
+                            .submitted
+                            .is_some_and(|(r, at)| r == *run && at.elapsed() <= STEP_ASIDE_WITHIN);
+                        if asked
+                            && *to == TaskState::Working
+                            && self.tree.selected_agent() == Some(*run)
+                        {
+                            self.step_aside(*run);
+                        }
+                    }
                     self.roster.apply(ev);
                     self.events.absorb(ev, &self.roster);
                     // After the fold, so the notification reports the state the
@@ -1862,10 +1897,30 @@ impl<D: Duplex> Attachment<D> {
         } else {
             Vec::new()
         };
+        // A shell row the cursor is on that has just become an agent's — its
+        // shell ran `claude` — keeps the cursor: the user is looking at the
+        // agent they started, and it is a different kind of row now.
+        let became_agent = match self.tree.cursor() {
+            Some(crate::tree::Node::Terminal(p)) => {
+                snap.panes.iter().find(|q| q.id == p).and_then(|q| q.run.map(|r| (r, p)))
+            }
+            _ => None,
+        };
+        let was_on_agent = self.tree.selected_agent();
         self.session = Some(snap.summary.id);
         self.session_name = snap.summary.name.clone();
         self.spaces.set_current(snap.summary.id);
         self.panes = snap.panes.clone();
+        for q in &snap.panes {
+            if let Some(run) = q.run {
+                self.roster.ensure(run, q.id, snap.summary.id);
+            }
+        }
+        let ids: Vec<artm_core::PaneId> = snap.panes.iter().map(|q| q.id).collect();
+        let forgotten = self.roster.forget_gone(snap.summary.id, &ids);
+        if let Some((run, _)) = became_agent {
+            self.tree.select_agent(run);
+        }
         match closed.as_slice() {
             [] => {}
             [pane] => self.note(format!("pane {pane} closed with its shell")),
@@ -1886,6 +1941,12 @@ impl<D: Duplex> Attachment<D> {
         if std::mem::take(&mut self.follow_new_pane) {
             self.select_pane(snap.focus);
             self.bench.focus_role(PaneRole::View);
+        } else if self.tree.cursor().is_none()
+            && was_on_agent.is_some_and(|run| forgotten.contains(&run))
+        {
+            // The agent you were looking at has exited and its row has gone:
+            // back to the shell, rather than an empty view.
+            self.step_to_shell(snap.focus);
         } else if moved {
             // The tab changed, so the cursor goes to the new window's focused
             // pane whatever it was on before. The same follow as a split's, for
@@ -1963,6 +2024,9 @@ impl<D: Duplex> Attachment<D> {
         }
         if let Some(run) = self.tree.selected_agent() {
             self.last_run = Some(run);
+        }
+        if let Some(crate::tree::Node::Terminal(pane)) = self.tree.cursor() {
+            self.last_shell = Some(pane);
         }
         let bound = self.tree.selected_pane(&self.tree_view());
         match bound {
@@ -2947,7 +3011,99 @@ impl<D: Duplex> Attachment<D> {
             self.needs_paint = true;
             return Ok(());
         }
-        self.client.request(&ClientMsg::Input { pane, bytes })
+        let submits = bytes.last() == Some(&b'\r');
+        self.client.request(&ClientMsg::Input { pane, bytes })?;
+        if submits {
+            self.submitted_to_view();
+        }
+        Ok(())
+    }
+
+    /// An Enter went to the view. If it is an agent's, that may be a message
+    /// sent, and a message sent is when the agent steps aside.
+    ///
+    /// An agent that reports its state is believed: the view moves when it
+    /// says it is working, and not on a `/command` that started nothing. One
+    /// that reports nothing — a `claude` with no hooks — gives the client
+    /// nothing better than the key, so the key is what moves it.
+    fn submitted_to_view(&mut self) {
+        if !self.steps_aside {
+            return;
+        }
+        let Some(run) = self.tree.selected_agent() else { return };
+        let reports = self.reported.contains(&run)
+            || self.roster.get(run).and_then(|e| e.harness()) == Some("artm-agent");
+        if reports {
+            self.submitted = Some((run, Instant::now()));
+        } else {
+            self.step_aside(run);
+        }
+    }
+
+    /// Put the view back on the shell, because `run` has its message.
+    fn step_aside(&mut self, run: RunId) {
+        self.submitted = None;
+        let Some(focus) = self.session_focus else { return };
+        if self.step_to_shell(focus) {
+            let key = self
+                .router
+                .keymap()
+                .chord_for(Mode::Normal, "agent.swap")
+                .map_or_else(|| "agent.swap".to_owned(), |c| c.to_string());
+            self.note(format!("{run} is on it; {key} goes back"));
+        }
+    }
+
+    /// Put the cursor on the shell row last used, or failing that on
+    /// `fallback` if it is a shell, or on any shell of this session. Returns
+    /// whether there was one.
+    fn step_to_shell(&mut self, fallback: artm_core::PaneId) -> bool {
+        let is_shell = |panes: &[artm_proto::PaneSummary], p: artm_core::PaneId| {
+            panes.iter().any(|q| q.id == p && q.run.is_none() && q.exited.is_none())
+        };
+        let target = self
+            .last_shell
+            .filter(|p| is_shell(&self.panes, *p))
+            .or_else(|| Some(fallback).filter(|p| is_shell(&self.panes, *p)))
+            .or_else(|| {
+                self.panes.iter().find(|q| q.run.is_none() && q.exited.is_none()).map(|q| q.id)
+            });
+        let Some(pane) = target else { return false };
+        self.cursor_chosen = true;
+        self.tree.select(crate::tree::Node::Terminal(pane));
+        self.follow_selection();
+        self.bench.focus_role(PaneRole::View);
+        self.needs_paint = true;
+        true
+    }
+
+    /// `agent.swap`: from an agent to your shell, and from anywhere else to
+    /// the agent that most wants you — one waiting on you, else the one you
+    /// last looked at, else the first in this project.
+    fn swap_place(&mut self) {
+        if self.tree.selected_agent().is_some() {
+            let Some(focus) = self.session_focus else { return };
+            if !self.step_to_shell(focus) {
+                self.note("this project has no shell to go back to".to_owned());
+            }
+            return;
+        }
+        let session = self.session;
+        let here = |e: &crate::status::RosterEntry| session.is_some() && e.session == session;
+        let target = self
+            .roster
+            .next_awaiting(None)
+            .or_else(|| self.last_run.filter(|r| self.roster.get(*r).is_some_and(here)))
+            .or_else(|| self.roster.entries().find(|e| here(e)).map(|e| e.run));
+        match target {
+            Some(run) => {
+                self.cursor_chosen = true;
+                self.tree.select_agent(run);
+                self.follow_selection();
+                self.bench.focus_role(PaneRole::View);
+            }
+            None => self.note("no agent to go to; run one from your shell, or press g".to_owned()),
+        }
     }
 
     /// One keymap action.
@@ -3092,6 +3248,7 @@ impl<D: Duplex> Attachment<D> {
             // which pane has focus to move it.
             "agent.next_pane" => self.move_cursor(i32::try_from(count.max(1)).unwrap_or(1)),
             "agent.prev_pane" => self.move_cursor(-i32::try_from(count.max(1)).unwrap_or(1)),
+            "agent.swap" => self.swap_place(),
             "agent.picker" => self.open_picker(self.agent_picker()),
             "session.picker" => self.open_picker(self.session_picker()),
             // The two pickers whose rows this client does not hold, and the
@@ -6034,6 +6191,146 @@ mod tests {
             "a run that said it is waiting has left the pane free to answer in"
         );
         assert!(a.workbench().lease().could_claim(), "so typing may take it");
+    }
+
+    // ------------------------------------------- an agent started in a shell
+
+    /// Step the loop without letting it detach: the wire, each key in turn,
+    /// and the wire again. `drive` runs a script out, and an exhausted script
+    /// is a terminal that went away.
+    fn step_keys(a: &mut Attachment<Loopback>, keys: &[&[u8]]) {
+        let mut backend = NullBackend::new(SCREEN);
+        let mut wire = Scripted::wire_only();
+        assert_eq!(a.step(&mut wire, &mut backend).expect("a pass"), None);
+        for key in keys {
+            let mut one = Scripted::new(&[key]);
+            assert_eq!(a.step(&mut one, &mut backend).expect("a pass"), None);
+        }
+        assert_eq!(a.step(&mut wire, &mut backend).expect("a pass"), None);
+    }
+
+    /// A shell in a project the sidebar draws, with the cursor on it.
+    fn shell_in_a_project() -> (Attachment<Loopback>, Peer) {
+        let (mut a, peer, _g) = plain_shell();
+        a.set_spaces(&[SessionSummary { name: "work".to_owned(), ..snapshot(Vec::new()).summary }]);
+        step_keys(&mut a, &[]);
+        assert_eq!(a.tree().cursor(), Some(crate::tree::Node::Terminal(pane_id(0))));
+        (a, peer)
+    }
+
+    /// The snapshot a daemon sends once the shell in pane 0 has run an agent:
+    /// pane 0 is the agent's, and pane 1 is the fresh shell holding its slot.
+    fn moved_out(run: artm_core::RunId) -> DaemonMsg {
+        let mut snap = snapshot(vec![pane(1, None), pane(0, Some(run))]);
+        snap.focus = pane_id(1);
+        DaemonMsg::Attached { session: Box::new(snap), epoch: 2 }
+    }
+
+    fn state(seq: u64, run: artm_core::RunId, from: TaskState, to: TaskState) -> Event {
+        Event {
+            seq,
+            ts_ms: 0,
+            payload: Payload::Run(RunEvent::StateChanged {
+                run,
+                from,
+                to,
+                confidence: Confidence::Certain,
+                urgency: Urgency::Normal,
+                reason: Reason::HarnessReported { detail: None },
+                duration_in_prev_ms: 10,
+            }),
+        }
+    }
+
+    /// `claude` at the prompt: the cursor goes with it to its new row, rather
+    /// than being dropped because the shell row it was on has changed kind.
+    #[test]
+    fn the_cursor_follows_a_shell_that_became_an_agent() {
+        let run = artm_core::RunId::from_parts(3, 1);
+        let (mut a, mut peer) = shell_in_a_project();
+        peer.say(&moved_out(run)).expect("say");
+        step_keys(&mut a, &[]);
+        assert_eq!(a.tree().selected_agent(), Some(run));
+        assert_eq!(a.workbench().view_pane(), Some(pane_id(0)), "the view is on the agent");
+    }
+
+    /// The message sent is when the agent steps aside, for one that reports
+    /// nothing: the Enter is all the client has.
+    #[test]
+    fn an_enter_to_an_agent_that_reports_nothing_puts_the_view_back_on_the_shell() {
+        let run = artm_core::RunId::from_parts(3, 1);
+        let (mut a, mut peer) = shell_in_a_project();
+        peer.say(&moved_out(run)).expect("say");
+        step_keys(&mut a, &[b"fix the tests\r"]);
+        let sent = peer.received().expect("decode");
+        assert!(
+            sent.iter().any(|m| matches!(m, ClientMsg::Input { pane, .. } if *pane == pane_id(0))),
+            "the message reached the agent first: {sent:?}"
+        );
+        assert_eq!(a.tree().selected_agent(), None);
+        assert_eq!(a.workbench().view_pane(), Some(pane_id(1)), "and the view is on the shell");
+    }
+
+    /// One that reports is believed: an Enter that started nothing (a
+    /// `/command`) leaves you there, and its `Working` is what moves you.
+    #[test]
+    fn an_agent_that_reports_steps_aside_when_it_says_it_is_working() {
+        let run = artm_core::RunId::from_parts(3, 1);
+        let (mut a, mut peer) = shell_in_a_project();
+        peer.say(&moved_out(run)).expect("say");
+        peer.say(&DaemonMsg::Events(vec![state(
+            1,
+            run,
+            TaskState::Starting,
+            TaskState::AwaitingInput,
+        )]))
+        .expect("say");
+        step_keys(&mut a, &[b"/model\r"]);
+        assert_eq!(a.tree().selected_agent(), Some(run), "nothing said it started working");
+
+        step_keys(&mut a, &[b"fix the tests\r"]);
+        assert_eq!(a.tree().selected_agent(), Some(run), "not until it says so");
+        peer.say(&DaemonMsg::Events(vec![state(
+            2,
+            run,
+            TaskState::AwaitingInput,
+            TaskState::Working,
+        )]))
+        .expect("say");
+        step_keys(&mut a, &[]);
+        assert_eq!(a.workbench().view_pane(), Some(pane_id(1)), "now it is on the shell");
+    }
+
+    #[test]
+    fn swap_goes_from_the_shell_to_the_agent_and_back() {
+        let run = artm_core::RunId::from_parts(3, 1);
+        let (mut a, mut peer) = shell_in_a_project();
+        peer.say(&moved_out(run)).expect("say");
+        step_keys(&mut a, &[b"go\r"]);
+        assert_eq!(a.workbench().view_pane(), Some(pane_id(1)));
+
+        step_keys(&mut a, &[b"\x00", b";"]);
+        assert_eq!(a.tree().selected_agent(), Some(run), "to the agent");
+        step_keys(&mut a, &[b"\x00", b";"]);
+        assert_eq!(a.workbench().view_pane(), Some(pane_id(1)), "and back to the shell");
+    }
+
+    /// The agent exited and the daemon closed its pane: its row goes, and
+    /// the view is on the shell rather than on nothing.
+    #[test]
+    fn an_agent_whose_pane_closed_leaves_the_sidebar_and_the_view_goes_to_the_shell() {
+        let run = artm_core::RunId::from_parts(3, 1);
+        let (mut a, mut peer) = shell_in_a_project();
+        peer.say(&moved_out(run)).expect("say");
+        step_keys(&mut a, &[]);
+        assert_eq!(a.tree().selected_agent(), Some(run));
+
+        let mut after = snapshot(vec![pane(1, None)]);
+        after.focus = pane_id(1);
+        peer.say(&DaemonMsg::Attached { session: Box::new(after), epoch: 3 }).expect("say");
+        step_keys(&mut a, &[]);
+        assert!(a.roster().get(run).is_none(), "the row is gone");
+        assert_eq!(a.workbench().view_pane(), Some(pane_id(1)));
     }
 
     // ------------------------------------------------- `}` and `{`

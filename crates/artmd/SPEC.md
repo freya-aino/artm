@@ -560,6 +560,18 @@ below are now the only rules. What this daemon owes that decision:
   id is minted from `RunTable::next_id` like any other, because run ids are
   persisted and never reused, and the record is restored by `persist.rs` with
   its harness name, if it has one.
+- **Except that a shell pane is not turned into an agent in place.** When the
+  reporter is a program holding a plain shell's terminal (its foreground group
+  is not the shell), the agent moves out: the pane becomes the run's and leaves
+  the layout, and a fresh shell takes its slot. The foreground watch does the
+  same thing without a report, for any program in `defaults.detect_agents`, and
+  closes the pane again when the agent's group leader is gone; see
+  `src/foreground.rs` and
+  [artm's SPEC](../artm/SPEC.md#as-built-an-agent-started-from-a-shell). A
+  report from the shell prompt itself (a shim run by hand) still adopts the
+  pane where it is, and every adoption sends attached clients the pane set
+  again, which it did not do before 2026-12-21 — so the pane was drawn both as
+  a shell and as "run N" until something else rebuilt the layout.
 - **The token is resolved, never searched.** `AGENT_ENV` carries a session and a
   pane together, and the pane is looked up *through its session*. That used to
   be because a `PaneId` came from a per-session slot map and a search would

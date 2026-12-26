@@ -48,6 +48,13 @@ last reported.
 A harness that speaks artm's vocabulary itself sets `report = "native"` and
 needs no shim. artm's own `artm-agent` is that case.
 
+You do not need the shim for the agent to *show up*. Running `claude`, `codex`
+or `lumo` from a plain shell is noticed by the daemon, which moves it into a row
+of its own and gives you a fresh shell (`defaults.detect_agents` lists the
+names). What the shim adds is the state: without it the row cannot say whether
+the agent is working or waiting on you, and the view steps back to your shell
+on any Enter rather than on the agent starting work.
+
 | Harness | Shim |
 |---|---|
 | Claude Code | [claude/](claude/) |

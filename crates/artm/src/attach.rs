@@ -852,7 +852,17 @@ impl Segment {
             Look::Quiet => (Color::DEFAULT, Attrs::DIM),
             Look::Strong => (Color::DEFAULT, Attrs::BOLD),
             Look::Tinted(c) => (c, Attrs::empty()),
-            Look::Chip(c) => (c, Attrs::REVERSE | Attrs::BOLD),
+            // Reverse video, so the chip's text is the terminal's own
+            // background on the chip's colour. **Bold only where bold cannot
+            // change that colour.** Terminals that draw bold as bright move
+            // indices 0-7 to 8-15 *before* reversing, so a bold chip in
+            // colour 3 (amber, as the light palette picks it) became a pale
+            // bright-yellow field behind white text: the "1 waiting" chip,
+            // the one thing that must read from across the room, did not.
+            Look::Chip(c) => {
+                let brightens = c.as_indexed().is_some_and(|i| i < 8);
+                (c, if brightens { Attrs::REVERSE } else { Attrs::REVERSE | Attrs::BOLD })
+            }
         };
         crate::paint::Span { text: self.shown(), fg, attrs }
     }
@@ -7797,6 +7807,15 @@ mod tests {
         assert!(chip.attrs.contains(artm_grid::Attrs::REVERSE), "filled: {chip:?}");
         let amber = crate::status::RowStatus::Awaiting.colour(a.appearance).expect("a colour");
         assert_eq!(chip.fg, artm_grid::Color::indexed(amber), "in the attention colour");
+
+        // On a light terminal the amber is colour 3, and a bold 3 is drawn as
+        // bright 11 by every terminal that brightens bold: a pale field behind
+        // the white text reverse video gives it. So no bold there.
+        a.appearance = artm_term::Appearance::Light;
+        let row = a.status_row();
+        let chip = row.spans().iter().find(|s| s.text == words).expect("the chip");
+        assert!(chip.attrs.contains(artm_grid::Attrs::REVERSE), "still filled: {chip:?}");
+        assert!(!chip.attrs.contains(artm_grid::Attrs::BOLD), "and not brightened: {chip:?}");
     }
 
     /// **The pointer to the keyboard the product never had.** `help.rs` reads

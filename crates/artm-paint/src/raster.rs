@@ -72,18 +72,24 @@ fn paint_cell(
 ) {
     let mut fg = theme.resolve(cell.fg, true);
     let mut bg = theme.resolve(cell.bg, false);
-    if cell.attrs.contains(Attrs::REVERSE) {
-        std::mem::swap(&mut fg, &mut bg);
-    }
     if cell.attrs.contains(Attrs::BOLD) {
         // Bold is drawn as a brighter hue rather than a heavier stroke: there
         // is no bold weight in a 5x7 bitmap, and brightening is what most
         // terminals do with the low eight indices anyway.
+        //
+        // **Before** reverse video, as those terminals do it: the foreground
+        // colour is brightened and then the two are swapped, so a bold
+        // reversed cell has a bright *background*. This used to brighten
+        // after the swap — a colour that was by then the text — and drew a
+        // chip no terminal would.
         if let Some(i) = cell.fg.as_indexed()
             && i < 8
         {
             fg = theme.indexed(i + 8);
         }
+    }
+    if cell.attrs.contains(Attrs::REVERSE) {
+        std::mem::swap(&mut fg, &mut bg);
     }
     if cell.attrs.contains(Attrs::DIM) {
         fg = blend(fg, bg, 0.45);
@@ -254,6 +260,26 @@ mod tests {
         let margin = CELL_W * 2;
         assert_eq!(img.width, 2 * CELL_W * 2 + margin * 2);
         assert_eq!(img.height, 2 * CELL_H * 2 + margin * 2);
+    }
+
+    /// Bold brightens the foreground **before** reverse video swaps it, the
+    /// way terminals that draw bold as bright do it, so a bold reversed cell
+    /// has the bright colour as its background and the plain background as
+    /// its text. Brightening after the swap drew artm's light-theme chip as
+    /// amber text on amber, which no terminal shows.
+    #[test]
+    fn bold_brightens_the_colour_before_reverse_video_swaps_it() {
+        let bold = Cell {
+            fg: artm_grid::Color::indexed(3),
+            attrs: Attrs::REVERSE | Attrs::BOLD,
+            ..Cell::BLANK
+        };
+        let mut s = Screen::new(Size::new(1, 1));
+        s.write_str(0, 0, " ", bold);
+        let img = to_png(&s, Theme::Light, 1);
+        let i = ((CELL_W as usize) * (img.width as usize) + CELL_W as usize) * 3;
+        let px = (img.pixels[i], img.pixels[i + 1], img.pixels[i + 2]);
+        assert_eq!(px, Theme::Light.indexed(11), "the field is the brightened colour");
     }
 
     /// A reverse-video cell is how a selection is drawn, and it must come out as

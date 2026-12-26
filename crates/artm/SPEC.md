@@ -598,6 +598,18 @@ consequence of the rule above but as a rule of its own, asserted separately:
 evidence, because a human is waiting. Never damp *needs you*; always damp
 *probably done*. That asymmetry is the whole mechanism.
 
+### The status row's chips
+
+The mode (`NORMAL`) and the attention count (`◐ 1 waiting`) are **chips**:
+reverse video, so the text is the terminal's own background on the chip's
+colour. They are bold only when the colour is outside indices 0-7. Terminals
+that draw bold as bright move 0-7 to 8-15 *before* reversing, so a bold chip in
+colour 3, which is the amber a light palette picks, became a pale bright-yellow
+field behind white text, about 1.2:1. Without bold it is 4.6:1 in artm-paint's
+light palette, and the dark palette's colour 11 keeps its bold. artm-paint
+brightens before it reverses too, so its light renders show what a terminal
+would.
+
 ### Recompute, never replay
 
 **The status row and every sidebar row are recomputed from live state on each

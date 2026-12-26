@@ -842,8 +842,12 @@ yet; the layout algebra underneath it does, which is why the view is a leaf in a
 > day the daemon does.
 
 > **The turn pane is gone too**, and earlier. What it drew — the selected run's
-> name, its state with its confidence, its urgency and its exit code — is on the
-> status row, which is where four facts belong.
+> name, its state with its confidence, its urgency and its exit code — went to
+> the status row first, and is now on the view's frame title and the sidebar
+> row, which say the same facts about what the cursor is actually on. The
+> status row's copy was dropped: it fell back to the last run the cursor had
+> passed, so with the cursor on a shell it said `price-format finished`, which
+> read as a description of the shell. Toasts say what happened.
 
 ## ADR-0026 — two keys and a verb
 

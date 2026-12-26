@@ -745,9 +745,15 @@ pub enum Doom {
 /// front and [`Segment::compose`] can drop from there.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Priority {
-    /// The selected run and its state. Re-derivable: it is the row the cursor
-    /// is on, which the sidebar is already showing.
-    Turn,
+    /// The onboarding hint, which is the one segment that is furniture until
+    /// it has done its job and then is not wanted at all. Below everything.
+    ///
+    /// The selected run's name and state used to sit here too. It is gone:
+    /// with the cursor on a shell it named the last run the cursor had passed,
+    /// which reads as a description of what you are looking at. The view's
+    /// title and the sidebar row say what is selected, and toasts say what
+    /// happened.
+    Hint,
     /// The session's name, which the sidebar shows as a project row.
     Session,
     /// The tab ring. A fact about the session that is true all the time.
@@ -770,12 +776,6 @@ pub enum Priority {
     /// `Painter::set_toast`), so nothing on the live row has this priority;
     /// it stays the highest for a caller that does put a sentence there.
     Note,
-}
-
-impl Priority {
-    /// The onboarding hint, which is the one segment that is furniture until
-    /// it has done its job and then is not wanted at all. Below everything.
-    const HINT: Self = Self::Turn;
 }
 
 /// One piece of the status row, with how badly it wants to be there.
@@ -1164,7 +1164,7 @@ pub struct Attachment<D: Duplex> {
     notified_at: Option<Instant>,
     /// Whether the which-key panel has been opened in this attachment.
     ///
-    /// What turns [`Priority::HINT`] off. One attachment and not one install:
+    /// What turns [`Priority::Hint`] off. One attachment and not one install:
     /// a user who has just learned the keyboard does not need telling again
     /// this session, and one who attaches next week may well have forgotten.
     help_seen: bool,
@@ -5736,7 +5736,7 @@ impl<D: Duplex> Attachment<D> {
                 chord.0.remove(0);
             }
             out.push(
-                Segment::new(Priority::HINT, format!("{chord} keys")).look(Look::Quiet).on_right(),
+                Segment::new(Priority::Hint, format!("{chord} keys")).look(Look::Quiet).on_right(),
             );
         }
         if !self.session_name.is_empty() {
@@ -5750,14 +5750,6 @@ impl<D: Duplex> Attachment<D> {
                 Segment::new(Priority::Tabs, tabs(&self.window_order(), self.active_window))
                     .on_right(),
             );
-        }
-        // Not while the view's title is saying it already: the view shows the
-        // selected run, its frame names it and its state, and the same words
-        // twice on one screen is a row of status spent on nothing.
-        if let Some(turn) = self.turn_summary()
-            && self.view_run() != self.selected_run()
-        {
-            out.push(Segment::new(Priority::Turn, turn));
         }
         // **Only when typing would be refused.** The segment used to say the
         // lease in every state -- `view: waiting on you` beside a view titled
@@ -5885,12 +5877,6 @@ impl<D: Duplex> Attachment<D> {
         }
     }
 
-    /// The agent the view is showing, if it is showing one.
-    fn view_run(&self) -> Option<RunId> {
-        let pane = self.bench.view_pane()?;
-        self.roster.entries().find(|e| e.pane == pane).map(|e| e.run)
-    }
-
     /// The view's frame title: what it shows, and in what state.
     ///
     /// `◐ fix-cart-total · waiting 41s` for an agent, `▫ shell` for a pane
@@ -5941,30 +5927,6 @@ impl<D: Duplex> Attachment<D> {
             let _ = write!(s, " · exit {code}");
         }
         s
-    }
-
-    /// What the selected run is doing, for the status row.
-    ///
-    /// This is what the turn pane used to be, and it is a line rather than a
-    /// pane now because the agent pane took its column. That is the right
-    /// trade: the pane was three facts and a state in a third of the screen,
-    /// and the three facts fit on the status row, while the agent's own screen
-    /// — the thing the facts were a summary *of* — does not fit anywhere else.
-    ///
-    /// Time in state is on the view's title and the sidebar row, which have
-    /// the room for it; this line is the fallback for a run the view is not
-    /// showing.
-    #[must_use]
-    pub fn turn_summary(&self) -> Option<String> {
-        let entry = self.selected_run().and_then(|r| self.roster.get(r))?;
-        let mut s = format!("{} {}", entry.name(), StateGlyph::say(entry.state, entry.confidence));
-        if entry.urgency == artm_core::Urgency::High {
-            s.push_str(" · urgent");
-        }
-        if let Some(code) = entry.exit_code {
-            let _ = std::fmt::Write::write_fmt(&mut s, format_args!(" · exit {code}"));
-        }
-        Some(s)
     }
 }
 
@@ -6936,8 +6898,6 @@ mod tests {
             "and the view must follow the cursor"
         );
         assert_eq!(a.workbench().focus(), PaneRole::View, "with focus in the pane that asked");
-        let turn = a.turn_summary().expect("a selected run has a summary");
-        assert!(turn.contains("fix"), "{turn:?}");
         // On the view's own frame, in words, and not repeated on the status
         // row beneath it.
         let title = a.view_title().expect("the view shows the run");
@@ -6953,6 +6913,56 @@ mod tests {
             "a run that said it is waiting has left the pane free to answer in"
         );
         assert!(a.workbench().lease().could_claim(), "so typing may take it");
+    }
+
+    /// The status row used to carry the selected run's name and state as a
+    /// fallback for a run the view was not showing, and "selected" fell back
+    /// to the last run the cursor had passed. So with the cursor on a shell
+    /// the row said `price-format finished`, which reads as a description of
+    /// the shell. The view's title says what is selected now; the row says
+    /// nothing about a run the cursor has left.
+    #[test]
+    fn the_status_row_does_not_name_a_run_the_cursor_has_left() {
+        let run = artm_core::RunId::from_parts(7, 1);
+        let g = grid_with("$ ", Size::new(60, 39));
+        let (mut a, mut peer) =
+            attached(vec![pane(0, None), pane(1, Some(run))], &[(pane_id(0), &g)]);
+        peer.say(&DaemonMsg::Events(vec![
+            Event {
+                seq: 1,
+                ts_ms: 0,
+                payload: Payload::Run(RunEvent::Started {
+                    run,
+                    pane: pane_id(1),
+                    label: Some("price-format".to_owned()),
+                    worktree: None,
+                }),
+            },
+            Event {
+                seq: 2,
+                ts_ms: 0,
+                payload: Payload::Run(RunEvent::StateChanged {
+                    run,
+                    from: TaskState::Working,
+                    to: TaskState::Finished,
+                    confidence: Confidence::Certain,
+                    urgency: Urgency::Normal,
+                    reason: Reason::HarnessReported { detail: None },
+                    duration_in_prev_ms: 10,
+                }),
+            },
+        ]))
+        .expect("say");
+        let mut backend = NullBackend::new(SCREEN);
+        let _ = a.step(&mut Scripted::wire_only(), &mut backend).expect("step");
+
+        a.tree.select_agent(run);
+        a.follow_selection();
+        a.tree.select(crate::tree::Node::Terminal(pane_id(0)));
+        a.follow_selection();
+        assert_eq!(a.workbench().view_pane(), Some(pane_id(0)), "the view is the shell");
+        let status = a.status_line();
+        assert!(!status.contains("price-format"), "the row names a run it left: {status}");
     }
 
     // ------------------------------------------- an agent started in a shell
@@ -11776,7 +11786,7 @@ mod tests {
             seg(Priority::Roster, "◐2 ●3"),
             seg(Priority::Session, "my-long-project-name"),
             seg(Priority::Tabs, "[1 2 3 4]"),
-            seg(Priority::Turn, "fix-parser awaiting_input"),
+            seg(Priority::Hint, "<C-Space> ? keys"),
             seg(Priority::Lease, "view: typing goes here"),
             seg(Priority::Note, "pane 4 exited (1)"),
         ];
@@ -11871,7 +11881,7 @@ mod tests {
             Priority::Note,
             Priority::Tabs,
             Priority::Mode,
-            Priority::Turn,
+            Priority::Hint,
             Priority::Lagged,
             Priority::Session,
             Priority::Pending,
@@ -11883,7 +11893,7 @@ mod tests {
         assert_eq!(
             all,
             vec![
-                Priority::Turn,
+                Priority::Hint,
                 Priority::Session,
                 Priority::Tabs,
                 Priority::Lease,

@@ -194,12 +194,13 @@ pub struct Panel {
     /// cursor is a box you cannot tell is listening — so the panel says where
     /// it goes and [`crate::paint`] puts it there.
     pub cursor: Option<Pos>,
-    /// One region of the box to draw in reverse video, in the panel's own
-    /// coordinates: a picker's current row.
+    /// One region of the box to draw as the selected row, in the panel's own
+    /// coordinates: a picker's current row. Drawn as the sidebar draws its
+    /// selection, a band with an edge; see `Painter::draw_panel`.
     ///
     /// Carried by the panel rather than decided by the painter for the same
     /// reason the lines are: the model knows which row is current and the
-    /// painter knows how to invert cells, and a second opinion about which row
+    /// painter knows how to mark cells, and a second opinion about which row
     /// that is would be a second thing to keep in step.
     pub highlight: Option<Rect>,
     /// Regions to draw in artm's accent, in the panel's own coordinates: the

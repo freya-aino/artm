@@ -415,7 +415,7 @@ const NO_MATCH: &str = "nothing matches";
 /// Clip or pad `s` to exactly `width` display **columns**.
 ///
 /// Padded so that the highlight covers the whole row rather than the word on
-/// it: a reverse-video label with plain space beside it reads as a different
+/// it: a banded label with plain space beside it reads as a different
 /// row for every length of label. In columns rather than `char`s because that
 /// is the bug this padding exists to avoid, one layer down -- a label with a
 /// combining mark in it counted two `char`s for one column and came up a column

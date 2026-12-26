@@ -2982,13 +2982,17 @@ impl<D: Duplex> Attachment<D> {
             .sorted()
             .iter()
             .map(|s| {
-                let here = if Some(s.session) == self.session { "▸ " } else { "  " };
+                // Said in words at the end, not with a `▸` in front: a
+                // pointer in a list reads as the cursor, and the current row
+                // already has the band and the edge.
+                let mut label = s.label().to_owned();
                 let counts = s.counts();
-                let label = if counts.is_empty() {
-                    format!("{here}{}", s.label())
-                } else {
-                    format!("{here}{} · {counts}", s.label())
-                };
+                if !counts.is_empty() {
+                    label = format!("{label} · {counts}");
+                }
+                if Some(s.session) == self.session {
+                    label.push_str(" · here");
+                }
                 crate::picker::Row::new(label, Choice::Session(s.session))
             })
             .collect();
@@ -11157,6 +11161,10 @@ mod tests {
         let rows = a.picker_rows().expect("a picker is open");
         assert_eq!(rows.len(), 2, "{rows:?}");
         assert!(rows[0].contains("work"), "the attached session is first: {rows:?}");
+        // Said in words, not with a `▸` that reads as a second cursor.
+        assert!(rows.iter().all(|r| !r.contains('\u{25b8}')), "{rows:?}");
+        assert!(rows[0].trim_end().ends_with("\u{b7} here"), "{rows:?}");
+        assert!(!rows[1].contains("here"), "{rows:?}");
         press(&mut a, b"j");
         press(&mut a, b"\r");
         let sent = peer.received().expect("decode");

@@ -134,6 +134,14 @@ fn sidebar_frame_title(mark: &str, count: &str, width: u16) -> String {
     }
 }
 
+/// The edge a panel's current row is marked with, over the box's left side:
+/// the sidebar's own selection edge, so a selection looks the same in every
+/// list.
+const PANEL_EDGE: char = '▌';
+
+/// [`PANEL_EDGE`] where the terminal cannot draw it.
+const PANEL_EDGE_ASCII: char = '>';
+
 /// The style the status overlay uses.
 fn plain() -> Cell {
     Cell::BLANK
@@ -790,14 +798,35 @@ impl Painter {
         }
         compositor.patch(rect, &cells);
         // After the patch, because `patch` writes whole cells and would undo a
-        // restyle applied before it. A picker's current row is the one thing in
-        // a panel that is not spelled with characters: a marker column would
-        // cost a column of every row to say what reverse video says about the
-        // whole row at once.
+        // restyle applied before it.
+        //
+        // **A picker's current row is drawn the way the sidebar's is**: a band
+        // behind it, bold, and a coloured edge where the box's left side runs
+        // past it. It was a whole row in reverse video, the loudest thing on
+        // the screen, out-shouting the amber that means something waits on
+        // you, and a third look for "selected" beside the sidebar's. The edge
+        // takes the border's cell rather than a column of every row. Where the
+        // brand has no band it is never guessed, as in the sidebar: the edge
+        // and the weight mark the row alone.
         if let Some(local) = panel.highlight
             && let Some(area) = clip_into(rect, local)
         {
-            compositor.restyle(area, artm_term::Restyle::reverse());
+            let band =
+                artm_term::Restyle { flip: artm_grid::Attrs::BOLD, fg: None, bg: brand.band };
+            compositor.restyle(area, band);
+            if area.x > rect.x {
+                let unicode = compositor.caps().unicode;
+                let edge = Cell {
+                    text: artm_grid::CellText::from_char(if unicode {
+                        PANEL_EDGE
+                    } else {
+                        PANEL_EDGE_ASCII
+                    }),
+                    fg: brand.accent,
+                    ..Cell::BLANK
+                };
+                compositor.patch(Rect::new(rect.x, area.y, 1, 1), &[edge]);
+            }
         }
         // Keys in the accent, so the eye runs down a column of them rather
         // than reading every row to find one; headings in it and bold.
@@ -1998,12 +2027,11 @@ mod tests {
         let row = panel.rect.y + hl.y;
         let cell =
             painter.screen().get(panel.rect.x + hl.x, row).expect("a cell on the current row");
-        assert!(
-            cell.attrs.contains(artm_grid::Attrs::REVERSE),
-            "the current row is marked: {cell:?}"
-        );
+        assert!(cell.attrs.contains(artm_grid::Attrs::BOLD), "the current row is marked: {cell:?}");
+        let edge = painter.screen().get(panel.rect.x, row).expect("the box's side");
+        assert_eq!(edge.text.as_char(), Some(PANEL_EDGE), "and edged: {edge:?}");
         let below = painter.screen().get(panel.rect.x + hl.x, row + 1).expect("the row under it");
-        assert!(!below.attrs.contains(artm_grid::Attrs::REVERSE), "and only that row: {below:?}");
+        assert!(!below.attrs.contains(artm_grid::Attrs::BOLD), "and only that row: {below:?}");
         // The panel's own right-hand edge, not the last character of the row:
         // the row now ends in the view pane's frame, which is heavy when the
         // view has focus and would answer for the box.
@@ -2507,6 +2535,48 @@ mod tests {
             let top = painter.row_text(tree.y);
             assert!(top.contains(&format!(" {mark} ")), "{top:?}");
             assert!(!top.contains("agents"), "{top:?}");
+        }
+    }
+
+    /// A picker's current row looks like the sidebar's: the brand's band
+    /// behind the whole row, an accent edge over the box's left side, and no
+    /// reverse video, on dark terminals and light ones alike.
+    #[test]
+    fn a_pickers_current_row_is_a_band_with_an_edge_not_reverse_video() {
+        for (appearance, band) in [
+            (Appearance::Dark, artm_term::brand::BAND_ON_DARK),
+            (Appearance::Light, artm_term::brand::BAND_ON_LIGHT),
+        ] {
+            let brand = artm_term::Brand::new(appearance, true);
+            let bench = Workbench::new();
+            let mut painter = Painter::new(SCREEN, caps());
+            painter.set_appearance(appearance);
+            let mut backend = NullBackend::with_caps(SCREEN, caps());
+            let (area, _) = Workbench::split_status(SCREEN).unwrap();
+            let picker = crate::picker::Picker::new(
+                "agents",
+                vec![
+                    crate::picker::Row::new("one", crate::picker::Choice::Agent(run())),
+                    crate::picker::Row::new("two", crate::picker::Choice::Agent(run())),
+                ],
+            );
+            let panel = picker.panel(area).expect("a picker");
+            let hl = panel.highlight.expect("a row is current");
+            painter.set_panel(Some(panel.clone()));
+            painter.paint(&mut backend, &bench, &[], "", None, &[]).unwrap();
+            let row = panel.rect.y + hl.y;
+            let at = |x: u16, y: u16| painter.screen().get(x, y).expect("on screen");
+            for x in panel.rect.x + hl.x..panel.rect.x + hl.x + hl.w {
+                let cell = at(x, row);
+                assert_eq!(cell.bg, band, "{appearance:?} the band at column {x}");
+                assert!(!cell.attrs.contains(artm_grid::Attrs::REVERSE), "{cell:?}");
+            }
+            let edge = at(panel.rect.x, row);
+            assert_eq!(edge.text.as_char(), Some(PANEL_EDGE), "{edge:?}");
+            assert_eq!(edge.fg, brand.accent, "{edge:?}");
+            let side = at(panel.rect.x, row + 1);
+            assert_eq!(side.text.as_char(), Some('\u{2502}'), "the side elsewhere: {side:?}");
+            assert_eq!(at(panel.rect.x + 1, row + 1).bg, artm_grid::Color::DEFAULT);
         }
     }
 

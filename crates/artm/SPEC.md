@@ -1822,6 +1822,14 @@ claims.
   opaque numbers — and a worktree it could list and could do nothing with, the
   only message taking a `WorktreeId` being a removal. Those two keep the
   sidebar, and say which it is and why.
+- **The current row looks like the sidebar's selected row**, in every list —
+  the pickers and the dashboard alike: the brand's band across the row's
+  width where there is one, the row in bold, and an accent `▌` (`>` without
+  the block elements) over the box's left side on that row. It was the row in
+  reverse video, which was the loudest thing on the screen and out-shouted
+  the amber that means something waits on you. Nothing in a row points at it:
+  the projects picker says which project you are in with a trailing `· here`,
+  not a leading `▸` that reads as a second cursor.
 
 ### What the keys mean
 

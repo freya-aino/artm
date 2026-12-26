@@ -1070,6 +1070,13 @@ pub struct Attachment<D: Duplex> {
     /// fired a half-typed chord would make `<Tab>` unusable on any machine whose
     /// user types slower than [`IDLE_TICK`].
     pending_since: Option<Instant>,
+    /// When the sidebar was last repainted to move its ages on.
+    ///
+    /// An age is a function of the clock, and nothing else in the loop
+    /// repaints because time passed: without this, an agent that sat quietly
+    /// waiting would read `4s` for as long as nothing else on screen changed.
+    /// Once a second is the finest an age is drawn at.
+    aged_at: Instant,
     /// When this client last asked which worktrees have changes.
     ///
     /// `None` until the first ask, which happens with the other baselines right
@@ -1157,6 +1164,7 @@ impl<D: Duplex> Attachment<D> {
             exit: None,
             decoder_timeout: Duration::from_millis(loaded.config.keymap.timeout.0),
             pending_since: None,
+            aged_at: Instant::now(),
         }
     }
 
@@ -1339,6 +1347,7 @@ impl<D: Duplex> Attachment<D> {
             appearance: self.appearance,
             keys: self.router.keymap(),
             unicode: self.caps.unicode,
+            now_ms: Some(crate::cli::epoch_ms()),
         }
     }
 
@@ -1454,6 +1463,17 @@ impl<D: Duplex> Attachment<D> {
             && self.owed.ask_listing(Listing::Agents)
         {
             self.client.request(&ClientMsg::ListAgents)?;
+        }
+        // Beside the agent listing and for the same rows: a run this client
+        // learned of from a listing has a state but no note and no age, and
+        // an agent that asked its question before you attached would be drawn
+        // waiting with nothing to say what for. After `ListAgents`, so the
+        // rows it fills in exist by the time it lands.
+        if self.agreed(artm_proto::Features::AGENT_NOTES)
+            && (baseline || self.roster.wants_notes())
+            && self.owed.ask_listing(Listing::Notes)
+        {
+            self.client.request(&ClientMsg::ListAgentNotes)?;
         }
         // The worktree inventory, which this loop did not ask for at all until
         // now — and the row that says **where an agent's work is** cannot be
@@ -1614,6 +1634,16 @@ impl<D: Duplex> Attachment<D> {
         // it: this is the one place the loop decides when it next wants waking,
         // and a note that had asked earlier would have its request dropped here.
         self.expire_note(now);
+        // The idle tick wakes this loop ten times a second anyway, so moving
+        // the ages on is a repaint at most once a second, and only while a
+        // row has an age to draw. The painter's diff sends only the cells
+        // whose text changed.
+        if now.duration_since(self.aged_at) >= Duration::from_secs(1)
+            && self.roster.entries().any(|e| e.since_ms.is_some())
+        {
+            self.aged_at = now;
+            self.needs_paint = true;
+        }
     }
 
     /// Release a byte the decoder is holding, and **never** a chord.
@@ -1795,6 +1825,11 @@ impl<D: Duplex> Attachment<D> {
                 self.owed.listing_answered(Listing::Agents);
                 self.roster.adopt_agents(agents);
                 self.follow_selection();
+                self.needs_paint = true;
+            }
+            DaemonMsg::AgentNotes(notes) => {
+                self.owed.listing_answered(Listing::Notes);
+                self.roster.adopt_notes(notes);
                 self.needs_paint = true;
             }
             // The inventory. A whole answer, so it replaces rather than

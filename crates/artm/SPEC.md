@@ -216,13 +216,13 @@ about itself. [ADR-0043](../../SPEC.md#adr-0043--a-sidebar-row-is-a-dot-a-name-a
 is the argument; these are the rules.
 
 ```
- ◐ artm ◀                      ±16
+ ◐ artm ◀                      ±19
    ~/src/artm
- ├─◐ !review-docs       artm-agent
- │    artm/docs
- ├─◆  write-specs           claude
+ ├─◐ !review-docs            2m ±3
+ │    approve: rm -rf build/?
+ ├─◆  write-specs               9m
  │    artm/specs               ±12
- ├─●  fix-tests             claude
+ ├─●  fix-tests                41s
  │    artm/fix-1                ±4
  └─▫  shell
    koki                         ▫1
@@ -234,14 +234,14 @@ tab → {agents, shells}: panes carry their window in `PaneSummary::window` and 
 agent is in a pane, so both group under the window they are in.
 
 ```
- ◐ artm ◀                      ±16
+ ◐ artm ◀                      ±15
    ~/src/artm
  ├─   tab 1                     ▫1
  │ └─▫  shell
  └─◐  [tab 2]                   ▫1
-   ├─◐ !review-docs     artm-agent
-   │    artm/docs
-   ├─◆  write-specs         claude
+   ├─◐ !review-docs          2m ±3
+   │    approve: rm -rf build/?
+   ├─◆  write-specs             9m
    │    artm/specs             ±12
    └─▫  shell
 ```
@@ -281,6 +281,27 @@ width: a branch on the same line competes with the name and wins or loses by
 accident, and the name is what the row is identified by. A row with no worktree
 and no counts stays one line, because a blank second line is a row of pane
 spent saying nothing.
+
+An agent row's **first line** is the glyph, the name and **how long it has been
+in that state** (`41s`, `9m`, `3h`, `2d`), counted from the daemon's timestamp
+on the event that set the state and drawn only when one is known. The age is the
+first token to yield. The harness's name is **not** on the row: it is
+configuration, `artm agent ls` has it, and on every row it pushed the age and the
+work off the line.
+
+The **second line** says the one thing you would want to know before switching,
+in this order:
+
+1. **The agent's own note, when its state wants you** — waiting, failed or
+   stalled — drawn in the state's colour. `approve: rm -rf build/?` is the whole
+   reason to switch, and a sidebar that only said *waiting* made you switch to
+   find out. The change count moves up to the first line rather than being lost.
+2. Otherwise **the branch and its change count**, dimmed.
+3. Otherwise a note given with a calmer state, dimmed.
+
+A note is the harness's `--note` (`Reason::HarnessReported::detail`), shown and
+never parsed, and it lasts exactly as long as the state it was reported with: a
+question is not still the question once the agent is working again.
 
 - **Column one is the state and nothing else.** A glyph two columns into a line,
   in the same colour as the text beside it, is a glyph the eye has to look for;

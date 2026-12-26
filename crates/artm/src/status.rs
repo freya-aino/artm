@@ -459,8 +459,19 @@ pub struct RosterEntry {
     pub state: TaskState,
     pub confidence: Confidence,
     pub urgency: Urgency,
-    /// Milliseconds in the current state, from the event that set it.
-    pub in_state_ms: u64,
+    /// When the current state began, in milliseconds since the Unix epoch,
+    /// from the daemon's timestamp on the event that set it.
+    ///
+    /// `None` when no event has said: a row made from the attach snapshot or
+    /// from the agent listing, neither of which carries the time. The sidebar
+    /// then draws no age rather than one counted from when the client happened
+    /// to hear about the run.
+    pub since_ms: Option<u64>,
+    /// What the agent said about its current state: the question it is
+    /// waiting on, what it just did. The harness's own words, shown and never
+    /// parsed. Cleared by any transition that does not carry one, because a
+    /// note is about the state it was reported with.
+    pub note: Option<String>,
     pub exit_code: Option<i32>,
     /// The worktree this agent is working in, once the inventory has said.
     ///
@@ -501,7 +512,8 @@ impl RosterEntry {
             state: TaskState::default(),
             confidence: Confidence::default(),
             urgency: Urgency::default(),
-            in_state_ms: 0,
+            since_ms: None,
+            note: None,
             exit_code: None,
             worktree: None,
             placeholder: false,
@@ -757,6 +769,10 @@ struct Held {
     since: std::time::Instant,
     /// How many further reports have agreed with it since.
     agreed: u8,
+    /// The daemon's timestamp on the report that was parked, so a published
+    /// transition's age counts from when it happened, not from when the
+    /// damping let it through.
+    ts_ms: u64,
 }
 
 /// Every run the client knows about, built from the event stream.
@@ -801,6 +817,9 @@ pub struct Roster {
     /// Runs the last `AgentList` did not describe, by the same argument. See
     /// [`Self::wants_inventory`].
     unlisted: std::collections::BTreeSet<RunId>,
+    /// Runs the last `AgentNotes` did not describe, by the same argument. See
+    /// [`Self::wants_notes`].
+    unnoted: std::collections::BTreeSet<RunId>,
     /// Which finished runs this viewer has looked at.
     ///
     /// **The client's, and never the daemon's.** Seen-ness is a fact about a
@@ -1092,6 +1111,32 @@ impl Roster {
         }
     }
 
+    /// Fill in what an agent last said, and since when, for rows no event has
+    /// described yet.
+    ///
+    /// **Only those rows.** A row an event has set is fresher than any
+    /// listing, which is the rule [`Self::adopt_agents`] follows for state:
+    /// the event stream and this answer are one ordered stream, but a client
+    /// that reconnects can hold an event the listing it asked for predates.
+    pub fn adopt_notes(&mut self, notes: &[artm_proto::AgentNote]) {
+        for e in self.entries.iter_mut().filter(|e| e.since_ms.is_none()) {
+            if let Some(n) = notes.iter().find(|n| n.run == e.run) {
+                e.since_ms = Some(n.state_since_ms);
+                e.note = n.note.clone().filter(|s| !s.trim().is_empty());
+            }
+        }
+        self.unnoted =
+            self.entries.iter().filter(|e| e.since_ms.is_none()).map(|e| e.run).collect();
+    }
+
+    /// Whether any agent's row is still missing its age, which only an event
+    /// or `AgentNotes` can give it. A run the last answer did not describe is
+    /// not asked about again.
+    #[must_use]
+    pub fn wants_notes(&self) -> bool {
+        self.entries.iter().any(|e| e.since_ms.is_none() && !self.unnoted.contains(&e.run))
+    }
+
     /// Whether any agent is still missing the facts only the inventory has.
     ///
     /// What the client asks before asking the daemon again: an agent heard of
@@ -1145,7 +1190,7 @@ impl Roster {
     pub fn apply_at(&mut self, ev: &Event, now: std::time::Instant) {
         self.last_seq = self.last_seq.max(ev.seq);
         match &ev.payload {
-            Payload::Run(run_event) => self.apply_run(run_event, now),
+            Payload::Run(run_event) => self.apply_run(run_event, ev.ts_ms, now),
             Payload::SubscriberLagged { .. } => self.lagged = true,
             Payload::PaneExited { pane, code, .. } => {
                 for e in self.entries.iter_mut().filter(|e| e.pane == *pane) {
@@ -1233,11 +1278,13 @@ impl Roster {
             e.state = h.to;
             e.confidence = h.confidence;
             e.urgency = h.urgency;
-            e.in_state_ms = 0;
+            e.since_ms = Some(h.ts_ms);
+            e.note = None;
+            e.placeholder = false;
         }
     }
 
-    fn apply_run(&mut self, ev: &RunEvent, now: std::time::Instant) {
+    fn apply_run(&mut self, ev: &RunEvent, ts_ms: u64, now: std::time::Instant) {
         // A run that said anything other than "still idle" has overtaken
         // whatever was parked for it: one pending thing per run, newest
         // replacing older, and nothing replayed from a queue.
@@ -1255,6 +1302,7 @@ impl Roster {
                 // observed rather than read off a screen.
                 entry.state = TaskState::Starting;
                 entry.confidence = Confidence::Certain;
+                entry.since_ms = Some(ts_ms);
                 match self.entries.iter_mut().find(|e| e.run == *run) {
                     Some(slot) => *slot = entry,
                     None => self.entries.push(entry),
@@ -1294,6 +1342,7 @@ impl Roster {
                         urgency: *urgency,
                         since: now,
                         agreed: 0,
+                        ts_ms,
                     });
                     return;
                 }
@@ -1301,7 +1350,13 @@ impl Roster {
                     e.state = *to;
                     e.confidence = *confidence;
                     e.urgency = *urgency;
-                    e.in_state_ms = 0;
+                    e.since_ms = Some(ts_ms);
+                    e.note = match reason {
+                        artm_proto::Reason::HarnessReported { detail } => {
+                            detail.clone().filter(|d| !d.trim().is_empty())
+                        }
+                        _ => None,
+                    };
                     e.placeholder = false;
                 }
             }
@@ -1321,6 +1376,8 @@ impl Roster {
                     e.exit_code = *code;
                     e.urgency =
                         if e.state == TaskState::Failed { Urgency::High } else { Urgency::Normal };
+                    e.since_ms = Some(ts_ms);
+                    e.note = None;
                     e.placeholder = false;
                 }
             }
@@ -2717,6 +2774,94 @@ mod tests {
             "the listing's state replaces the placeholder"
         );
         assert_eq!(e.confidence, Confidence::Certain, "and so does its confidence");
+    }
+
+    /// **A note belongs to the state it was reported with.** The question an
+    /// agent asked is not still its question once it is working again, and a
+    /// sidebar that kept it would be telling you to answer something already
+    /// answered.
+    #[test]
+    fn a_note_lasts_as_long_as_the_state_it_came_with() {
+        let mut r = Roster::new();
+        let asked = Reason::HarnessReported { detail: Some("approve: rm -rf build/?".to_owned()) };
+        r.apply_all(&[
+            started(1, 1, "fix-cart"),
+            reported(
+                2,
+                1,
+                TaskState::Working,
+                TaskState::AwaitingInput,
+                Confidence::Certain,
+                Urgency::High,
+                asked,
+            ),
+        ]);
+        let e = r.get(run(1)).expect("the run");
+        assert_eq!(e.note.as_deref(), Some("approve: rm -rf build/?"));
+        assert_eq!(e.since_ms, Some(20), "the daemon's clock, from the event");
+
+        r.apply_all(&[changed(3, 1, TaskState::Working, Confidence::Certain, Urgency::Low)]);
+        let e = r.get(run(1)).expect("the run");
+        assert_eq!(e.note, None, "answered, so no longer asked");
+        assert_eq!(e.since_ms, Some(30));
+
+        // A blank note is no note: a second line of spaces is a row of pane
+        // spent saying nothing.
+        let blank = Reason::HarnessReported { detail: Some("  ".to_owned()) };
+        r.apply_all(&[reported(
+            4,
+            1,
+            TaskState::Working,
+            TaskState::AwaitingInput,
+            Confidence::Certain,
+            Urgency::High,
+            blank,
+        )]);
+        assert_eq!(r.get(run(1)).expect("the run").note, None);
+    }
+
+    /// An agent that asked before you attached still says what it asked: the
+    /// listing fills in what no event did, and walks back nothing one did.
+    #[test]
+    fn a_late_attach_reads_the_question_and_keeps_what_events_said() {
+        let mut r = Roster::new();
+        r.adopt_agents(&[artm_proto::AgentSummary {
+            session: artm_core::SessionId::from_parts(0, 1),
+            pane: pane(1),
+            run: run(1),
+            label: Some("fix-cart".to_owned()),
+            harness: None,
+            state: TaskState::AwaitingInput,
+            confidence: Confidence::Certain,
+            exit_code: None,
+            worktree: None,
+        }]);
+        r.apply_all(&[started(2, 2, "coupons")]);
+        assert!(r.wants_notes(), "a listed row has no age yet");
+        r.adopt_notes(&[
+            artm_proto::AgentNote { run: run(1), state_since_ms: 5, note: Some("approve?".into()) },
+            artm_proto::AgentNote { run: run(2), state_since_ms: 1, note: Some("stale".into()) },
+        ]);
+        let one = r.get(run(1)).expect("listed");
+        assert_eq!((one.since_ms, one.note.as_deref()), (Some(5), Some("approve?")));
+        let two = r.get(run(2)).expect("started");
+        assert_eq!((two.since_ms, two.note.as_deref()), (Some(20), None), "the event is fresher");
+        assert!(!r.wants_notes());
+    }
+
+    /// A damped transition is aged from when it happened, not from when the
+    /// damping let it through: the state was true from the start.
+    #[test]
+    fn a_damped_transition_is_aged_from_when_it_was_reported() {
+        let t0 = std::time::Instant::now();
+        let mut r = Roster::new();
+        r.apply_at(&started(1, 1, "fix-cart"), t0);
+        r.apply_at(&changed(2, 1, TaskState::Working, Confidence::Certain, Urgency::Low), t0);
+        r.apply_at(&went_quiet(3, 1), t0);
+        assert!(r.settle(t0 + DAMP_DEADLINE));
+        let e = r.get(run(1)).expect("the run");
+        assert_eq!(e.state, TaskState::Idle);
+        assert_eq!(e.since_ms, Some(30));
     }
 
     /// A row that *has* folded an event keeps that event's state: the stream is

@@ -141,6 +141,10 @@ pub struct View<'a> {
     /// to draw none of it must change every row at once rather than whichever
     /// call site remembered. See `artm_term::TermCaps::unicode`.
     pub unicode: bool,
+    /// The client's clock, in milliseconds since the Unix epoch, for how long
+    /// an agent has been in its state. `None` draws no ages: a test that is
+    /// not about time stays independent of the clock it runs at.
+    pub now_ms: Option<u64>,
 }
 
 /// The sidebar's cursor, and the lines it draws.
@@ -227,6 +231,23 @@ struct Line {
     /// borrow as the roster the status came from. A painter that resolved it
     /// would need the status table, and the table is `crate::status`'s.
     colour: Option<u8>,
+    /// How the text after the mark is drawn.
+    tone: Tone,
+}
+
+/// How a line's text, as distinct from its mark, is drawn.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum Tone {
+    /// The terminal's own foreground: a row's name.
+    #[default]
+    Plain,
+    /// Dimmed: a second line that qualifies the row above it, such as the
+    /// branch it is on.
+    Quiet,
+    /// In a state's colour: what an agent that wants you says it wants. The
+    /// glyph above still carries the state, so this adds no carrier; it is
+    /// the same hue on the words that explain it.
+    State(u8),
 }
 
 impl Line {
@@ -238,7 +259,14 @@ impl Line {
             tail: Vec::new(),
             floor: NAME_FLOOR,
             colour: None,
+            tone: Tone::Plain,
         }
+    }
+
+    /// Draw the text after the mark in this tone.
+    const fn toned(mut self, tone: Tone) -> Self {
+        self.tone = tone;
+        self
     }
 
     /// Draw the mark in a status's colour.
@@ -285,12 +313,14 @@ impl Line {
     /// the tests that assert on row *text* would stop covering the thing that
     /// reaches the screen.
     ///
-    /// **Only the mark is coloured.** The trunk is chrome, the name came from a
-    /// label, and the tail tokens qualify the name — none of them is the state,
-    /// and a row whose name took the state's colour would be telling the eye
-    /// that the name is the signal. The mark is the whole state column: the
-    /// glyph, its confidence qualifier and the urgency marker, which are three
-    /// facts about the same thing.
+    /// **The mark carries the state's colour, and a name never does.** The
+    /// trunk is chrome, the name came from a label, and the tail tokens qualify
+    /// the name — none of them is the state, and a row whose name took the
+    /// state's colour would be telling the eye that the name is the signal.
+    /// The mark is the whole state column: the glyph, its confidence qualifier
+    /// and the urgency marker, which are three facts about the same thing. The
+    /// one other text that may take the colour is an agent's own note on a
+    /// second line, when the state is one that wants you: see [`Tone::State`].
     fn spans(&self, width: u16) -> Vec<Span> {
         let w = usize::from(width);
         // Every width in this function is display columns: a label is chosen
@@ -348,12 +378,32 @@ impl Line {
                 rest.push_str(t);
             }
         }
-        out.push(Span::plain(rest));
+        out.push(match self.tone {
+            Tone::Plain => Span::plain(rest),
+            Tone::Quiet => {
+                Span { text: rest, fg: artm_grid::Color::DEFAULT, attrs: artm_grid::Attrs::DIM }
+            }
+            Tone::State(colour) => Span::fg(rest, colour),
+        });
         // A span of nothing is a span the painter would walk for no glyphs: a
         // continuation line has an empty mark, and every line at a width that
         // leaves no room for a name has an empty rest.
         out.retain(|s| !s.text.is_empty());
         out
+    }
+}
+
+/// How long something has been the way it is, in the fewest columns that
+/// still read: `41s`, `2m`, `3h`, `2d`. Whole units, rounded down, because a
+/// sidebar that said `1.5m` would be spending a column on precision nobody
+/// acts on.
+fn age(ms: u64) -> String {
+    let s = ms / 1000;
+    match s {
+        0..=59 => format!("{s}s"),
+        60..=3599 => format!("{}m", s / 60),
+        3600..=86_399 => format!("{}h", s / 3600),
+        _ => format!("{}d", s / 86_400),
     }
 }
 
@@ -830,23 +880,31 @@ impl AgentTree {
         total
     }
 
-    /// An agent's row: the state and the name, then where the work is.
+    /// An agent's row: what state it is in, what it is called, and how long
+    /// it has been like that; then, on a second line, the one thing you would
+    /// want to know before switching to it.
     ///
-    /// The glyph and its qualifier lead, because they are the thing that must
-    /// survive a narrow pane; the harness's name goes last, because it is the
-    /// thing you can afford to lose.
+    /// **The first line is the row's identity.** The glyph and its qualifier
+    /// lead, because they are what must survive a narrow pane; the name
+    /// follows; the time in state goes last, because it is the first thing a
+    /// narrowing pane can afford to lose. The harness's name is not here: it
+    /// is a fact about configuration, `artm agent ls` has it, and spent on
+    /// every row it pushed the time and the work off the line.
     ///
-    /// **Two lines when there is work to name, one when there is not.** The
-    /// branch competes with the name for width on one line and wins or loses by
-    /// accident, and the name is what the row is identified by — which is why
-    /// the reference defaults its rows to exactly this shape. A row whose agent
-    /// is in the session's own folder has no branch, so it stays one line.
+    /// **The second line says what the row needs you to know**, in this order:
+    ///
+    /// 1. The agent's own note, when its state wants you (waiting, failed,
+    ///    stalled), in the state's colour: "approve: rm -rf build/?" is the
+    ///    whole reason to switch, and a person should not have to.
+    /// 2. Otherwise where its work is, dimmed: the branch and the change count.
+    /// 3. Otherwise a note it gave about a calmer state, dimmed.
+    ///
+    /// And nothing at all when there is nothing to say: a blank second line is
+    /// a row of pane spent saying nothing.
+    ///
     /// `lead` is the trunk of whatever this row is *inside*: empty when an
     /// agent hangs straight off its project, and the tab's own continuation
-    /// when the project has tabs drawn. One parameter rather than a depth,
-    /// because what the columns have to show is whether the parent's trunk runs
-    /// on past this child — a number would have to be turned back into that
-    /// here anyway.
+    /// when the project has tabs drawn.
     fn agent_lines(
         &self,
         view: &View<'_>,
@@ -854,6 +912,7 @@ impl AgentTree {
         lead: &str,
         last: bool,
     ) -> Vec<Line> {
+        use crate::status::RowStatus;
         let cursor = self.marker(Node::Agent(e.run));
         let trunk = format!("{lead}{}", if last { TRUNK_END } else { TRUNK_MID });
         let status = view.roster.row_status(e);
@@ -862,8 +921,8 @@ impl AgentTree {
         let mut first =
             Line::new(format!("{cursor}{trunk}"), format!("{}{urgent}", glyph.render()), e.name())
                 .coloured(status, view.appearance);
-        if let Some(h) = e.harness() {
-            first = first.then(h);
+        if let (Some(now), Some(since)) = (view.now_ms, e.since_ms) {
+            first = first.then(age(now.saturating_sub(since)));
         }
         // Nothing at all for an agent with no worktree, and nothing for one
         // whose worktree has not been sampled: the absence of a marker is how
@@ -873,27 +932,40 @@ impl AgentTree {
             .changes_for(e)
             .filter(crate::status::Changed::any)
             .map(|c| format!("{CHANGED}{}", c.total()));
-        // The branch when the agent is in a worktree, the path's last component
-        // when it is not. A row with no branch to show draws nothing rather
-        // than a placeholder — including against a daemon that withheld
-        // `WORKTREE_ADMIN`, where the inventory never arrives at all.
-        let Some(work) = view.roster.work_of(e) else {
-            // The change count is a fact about the agent's work whether or not
-            // the inventory has described where that work is, so it stays on
-            // the first line rather than taking a second line of its own.
-            return vec![match changed {
-                Some(c) => first.then(c),
-                None => first,
-            }];
-        };
+        let work = view.roster.work_of(e);
+        let note = e.note.as_deref();
+        let wants_you =
+            matches!(status, RowStatus::Awaiting | RowStatus::Failed | RowStatus::Stalled);
         // Indented to the name's own column, under a trunk that runs unbroken
         // past the child it belongs to.
         let cont = if last { TRUNK_OFF } else { TRUNK_ON };
-        let mut second = Line::new(format!(" {lead}{cont}   "), "", work).name_first();
-        if let Some(c) = changed {
-            second = second.then(c);
+        let second = |text: &str| Line::new(format!(" {lead}{cont}   "), "", text).name_first();
+        let second = match (note, work) {
+            (Some(note), _) if wants_you => {
+                let tone = status.colour(view.appearance).map_or(Tone::Plain, Tone::State);
+                Some(second(note).toned(tone))
+            }
+            (_, Some(work)) => {
+                let mut line = second(work).toned(Tone::Quiet);
+                if let Some(c) = changed.clone() {
+                    line = line.then(c);
+                }
+                Some(line)
+            }
+            (Some(note), None) => Some(second(note).toned(Tone::Quiet)),
+            (None, None) => None,
+        };
+        // The change count is a fact about the agent's work whether or not
+        // the inventory has described where that work is. When no second line
+        // carries the branch beside it, it stays on the first.
+        let branch_drawn = second.is_some() && work.is_some() && !(wants_you && note.is_some());
+        if !branch_drawn && let Some(c) = changed {
+            first = first.then(c);
         }
-        vec![first, second]
+        match second {
+            Some(second) => vec![first, second],
+            None => vec![first],
+        }
     }
 
     /// A tab's row: how many panes and agents are in it, and whether it is the
@@ -1105,6 +1177,7 @@ pub(crate) mod tests {
             appearance: Appearance::Dark,
             keys: default_keys(),
             unicode: true,
+            now_ms: None,
         }
     }
 
@@ -1414,6 +1487,7 @@ pub(crate) mod tests {
             appearance: Appearance::Dark,
             keys: default_keys(),
             unicode: true,
+            now_ms: None,
         };
         let rows = AgentTree::new().rows(&v, 20, 10);
         assert_eq!(rows.len(), 1);
@@ -1664,7 +1738,11 @@ pub(crate) mod tests {
         assert_eq!(branched.len(), 2, "a worktree is worth a second line: {rows:?}");
         assert!(!branched[0].continuation);
         assert!(branched[0].text.contains("fix-tests"), "{:?}", branched[0].text);
-        assert!(branched[0].text.contains("claude"), "the harness: {:?}", branched[0].text);
+        assert!(
+            !branched[0].text.contains("claude"),
+            "the harness is configuration, not something a row says: {:?}",
+            branched[0].text
+        );
         assert!(branched[1].continuation, "the second line is not a row of its own");
         assert!(branched[1].text.contains("artm/fix-1"), "{:?}", branched[1].text);
         assert!(
@@ -1729,7 +1807,9 @@ pub(crate) mod tests {
         roster.adopt_changes(&[seen(1, 4, 0)]);
 
         let tree = AgentTree::new();
-        let v = view(&spaces, &roster, &[]);
+        // Every event in these tests is stamped at the epoch, so this is an
+        // agent that has been working for 42 seconds.
+        let v = View { now_ms: Some(42_000), ..view(&spaces, &roster, &[]) };
         let first = |w: u16| {
             tree.rows(&v, w, 20)
                 .into_iter()
@@ -1746,7 +1826,7 @@ pub(crate) mod tests {
 
         // Wide: everything is there.
         let wide = first(44);
-        assert!(wide.contains("fix-tests") && wide.contains("claude"), "{wide:?}");
+        assert!(wide.contains("fix-tests") && wide.contains("42s"), "{wide:?}");
         let under = second(44).expect("a second line");
         assert!(under.contains("artm/fix-1") && under.contains("\u{b1}4"), "{under:?}");
 
@@ -1755,9 +1835,9 @@ pub(crate) mod tests {
         assert!(under.contains("artm/fix-1"), "{under:?}");
         assert!(!under.contains("\u{b1}4"), "the count yields first: {under:?}");
 
-        // Narrower still: the harness goes, and the name does not.
-        let narrow = first(14);
-        assert!(!narrow.contains("claude"), "the harness yields: {narrow:?}");
+        // Narrower still: the time in state goes, and the name does not.
+        let narrow = first(11);
+        assert!(!narrow.contains("42s"), "the age yields: {narrow:?}");
         assert!(narrow.contains("fix-"), "and the name stays: {narrow:?}");
 
         // At every width from a single column up, the glyph survives and the
@@ -2033,6 +2113,119 @@ pub(crate) mod tests {
         assert_eq!(lines.join("\n"), SKETCH, "\n{}", lines.join("\n"));
     }
 
+    /// A state change that carries what the agent said about it.
+    fn reported(seq: u64, ts_ms: u64, n: u32, to: TaskState, note: &str) -> Event {
+        Event {
+            seq,
+            ts_ms,
+            payload: Payload::Run(RunEvent::StateChanged {
+                run: run(n),
+                from: TaskState::Working,
+                to,
+                confidence: Confidence::Certain,
+                reason: artm_proto::Reason::HarnessReported { detail: Some(note.to_owned()) },
+                duration_in_prev_ms: 0,
+                urgency: if to == TaskState::AwaitingInput { Urgency::High } else { Urgency::Low },
+            }),
+        }
+    }
+
+    /// One agent in a worktree with changes, in whatever state `events` leave
+    /// it, drawn at a time `now_ms` after the epoch.
+    fn worktree_agent(events: &[Event], now_ms: Option<u64>) -> (Vec<Row>, Vec<Row>) {
+        let mut spaces = Spaces::new();
+        spaces.adopt(&[summary(1, "artm")]);
+        let mut roster = Roster::new();
+        roster.apply_all(events);
+        roster.adopt_agents(&[AgentSummary {
+            worktree: Some(worktree(1)),
+            ..agent(10, 1, Some("claude"))
+        }]);
+        roster.adopt_worktrees(&[inventory(1, "/src/wt/cart", Some("artm/fix-cart-0"))]);
+        roster.adopt_changes(&[seen(1, 4, 0)]);
+        let v = View { now_ms, ..view(&spaces, &roster, &[]) };
+        let rows: Vec<Row> = AgentTree::new()
+            .rows(&v, 40, 20)
+            .into_iter()
+            .filter(|r| r.node == Node::Agent(run(10)))
+            .collect();
+        let (second, first) = rows.into_iter().partition(|r| r.continuation);
+        (first, second)
+    }
+
+    /// **An agent that wants you says what it wants, under its name.** The
+    /// question is the whole reason to switch to it, and a sidebar that only
+    /// said *waiting* made you switch to find out. It takes the place of the
+    /// branch, and the change count moves up beside the name rather than
+    /// being dropped: it is still a fact about the work.
+    #[test]
+    fn a_waiting_agent_shows_its_question_where_the_branch_was() {
+        let (first, second) = worktree_agent(
+            &[
+                started(1, 10, 10, "fix-cart"),
+                reported(2, 0, 10, TaskState::AwaitingInput, "approve: rm -rf build/?"),
+            ],
+            None,
+        );
+        assert_eq!(second.len(), 1, "{second:?}");
+        assert!(second[0].text.contains("approve: rm -rf build/?"), "{:?}", second[0].text);
+        assert!(!second[0].text.contains("artm/fix-cart-0"), "{:?}", second[0].text);
+        assert!(first[0].text.contains("\u{b1}4"), "the count moves up: {:?}", first[0].text);
+        // In the attention colour, which the glyph above already carries.
+        let note = second[0].spans.last().expect("the note's span");
+        let glyph = &first[0].spans[1];
+        assert!(glyph.text.starts_with(RowStatus::Awaiting.glyph()), "{glyph:?}");
+        assert_eq!(note.fg, glyph.fg, "{note:?}");
+        assert_ne!(note.fg, artm_grid::Color::DEFAULT, "{note:?}");
+    }
+
+    /// A working agent's note is not what you need to know about it; where its
+    /// work is, is. The branch keeps the second line, dimmed, with its count.
+    #[test]
+    fn a_working_agent_keeps_its_branch_and_dims_it() {
+        let (first, second) = worktree_agent(
+            &[
+                started(1, 10, 10, "fix-cart"),
+                reported(2, 0, 10, TaskState::Working, "reading src/cart.rs"),
+            ],
+            None,
+        );
+        assert!(!first[0].text.contains("\u{b1}4"), "{:?}", first[0].text);
+        let under = &second[0];
+        assert!(
+            under.text.contains("artm/fix-cart-0") && under.text.contains("\u{b1}4"),
+            "{under:?}"
+        );
+        assert!(!under.text.contains("reading"), "{under:?}");
+        let span = under.spans.last().expect("a span");
+        assert!(span.attrs.contains(artm_grid::Attrs::DIM), "{span:?}");
+    }
+
+    /// **The age counts from when the state began, by the daemon's clock**,
+    /// not from when this client heard of it, and it is drawn only when that
+    /// is known: a row from a snapshot says nothing rather than `0s`.
+    #[test]
+    fn a_row_says_how_long_its_agent_has_been_in_its_state() {
+        let events = [
+            started(1, 10, 10, "fix-cart"),
+            reported(2, 1_000, 10, TaskState::AwaitingInput, "which file?"),
+        ];
+        let (first, _) = worktree_agent(&events, Some(1_000 + 3 * 60_000 + 5_000));
+        assert!(first[0].text.contains(" 3m "), "{:?}", first[0].text);
+        let (first, _) = worktree_agent(&events, None);
+        assert!(!first[0].text.contains("0s"), "{:?}", first[0].text);
+    }
+
+    #[test]
+    fn an_age_is_whole_units_in_a_few_columns() {
+        assert_eq!(age(0), "0s");
+        assert_eq!(age(59_999), "59s");
+        assert_eq!(age(60_000), "1m");
+        assert_eq!(age(3_599_999), "59m");
+        assert_eq!(age(3_600_000), "1h");
+        assert_eq!(age(86_400_000 * 3), "3d");
+    }
+
     /// The sketch in [artm's SPEC](../SPEC.md#what-a-sidebar-row-says), to
     /// the column.
     ///
@@ -2042,11 +2235,11 @@ pub(crate) mod tests {
     const SKETCH: &str = concat!(
         " ◐ artm ◀                      ±16\n",
         "   /home/u/src/artm\n",
-        " ├─◐ !review-docs       artm-agent\n",
+        " ├─◐ !review-docs\n",
         " │    artm/docs\n",
-        " ├─◆  write-specs           claude\n",
+        " ├─◆  write-specs\n",
         " │    artm/specs               ±12\n",
-        " ├─●  fix-tests             claude\n",
+        " ├─●  fix-tests\n",
         " │    artm/fix-1                ±4\n",
         " └─▫  shell\n",
         "   koki                         ▫1\n",

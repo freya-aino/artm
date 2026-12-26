@@ -327,6 +327,7 @@ const fn variant(msg: &DaemonMsg) -> &'static str {
         DaemonMsg::Attached { .. } => "Attached",
         DaemonMsg::Detached => "Detached",
         DaemonMsg::DetachedBecause { .. } => "DetachedBecause",
+        DaemonMsg::AgentNotes(_) => "AgentNotes",
         DaemonMsg::FrameDelta { .. } => "FrameDelta",
         DaemonMsg::Snapshot { .. } => "Snapshot",
         DaemonMsg::Passthrough { .. } => "Passthrough",

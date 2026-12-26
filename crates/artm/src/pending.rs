@@ -38,6 +38,8 @@ pub enum Listing {
     Paths,
     Agents,
     Worktrees,
+    /// What each agent last said, and since when.
+    Notes,
 }
 
 /// Where a `CreateSession` this client means to follow has got to.

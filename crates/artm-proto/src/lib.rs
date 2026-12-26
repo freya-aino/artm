@@ -39,8 +39,9 @@ pub use handshake::{
     parse_agent_token, socket_dir, socket_path,
 };
 pub use msg::{
-    AgentClaim, AgentReport, AgentSummary, ClaimedIdentity, ClientCaps, ClientMsg, DaemonMsg,
-    DetachReason, ErrorCode, Features, HelloError, LayoutOp, PROTO_MAJOR, PROTO_MINOR, PaneSummary,
-    ProbeReport, ProbeVerdict, ProviderStatus, RemovalResult, RunAction, ScrollTarget, SessionPath,
-    SessionSnapshot, SessionSummary, TURN_PROTOCOL_RESERVED, WorktreeChanged, WorktreeSummary,
+    AgentClaim, AgentNote, AgentReport, AgentSummary, ClaimedIdentity, ClientCaps, ClientMsg,
+    DaemonMsg, DetachReason, ErrorCode, Features, HelloError, LayoutOp, PROTO_MAJOR, PROTO_MINOR,
+    PaneSummary, ProbeReport, ProbeVerdict, ProviderStatus, RemovalResult, RunAction, ScrollTarget,
+    SessionPath, SessionSnapshot, SessionSummary, TURN_PROTOCOL_RESERVED, WorktreeChanged,
+    WorktreeSummary,
 };

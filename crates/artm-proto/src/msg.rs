@@ -112,7 +112,15 @@ pub const PROTO_MAJOR: u16 = 0;
 ///
 /// Both 12 and bit 25 were **handed out before this branch existed**, which is
 /// now the second allocation made that way; see [`Features::REPORT_RULES`].
-pub const PROTO_MINOR: u16 = 12;
+///
+/// Bumped to 13 by [`ClientMsg::ListAgentNotes`] and [`DaemonMsg::AgentNotes`],
+/// gated on [`Features::AGENT_NOTES`] (bit 26): what each agent last said about
+/// its state, and since when, for a client that attached after it was said.
+/// **A message pair and not two fields on [`AgentSummary`]**, for the reason
+/// minor 12 gives. Both numbers were taken as the next free ones on the branch
+/// that added them, and are to be re-checked against the central allocation
+/// when it merges.
+pub const PROTO_MINOR: u16 = 13;
 
 pub const MAGIC: [u8; 4] = *b"ARTM";
 
@@ -300,6 +308,19 @@ bitflags::bitflags! {
         /// informative-free one*: a peer without the bit still learns that it
         /// is detached and still exits cleanly, it simply does not learn why.
         const DETACH_REASON  = 1 << 25;
+        /// The peer understands [`ClientMsg::ListAgentNotes`] and
+        /// [`DaemonMsg::AgentNotes`].
+        ///
+        /// Bit 26, the next free one; see [`PROTO_MINOR`] for the caveat on
+        /// how it was allocated.
+        ///
+        /// An event already carries both facts — a `StateChanged`'s timestamp
+        /// and its `HarnessReported` detail — so a client attached when the
+        /// agent spoke has them. This is for the client that was not: without
+        /// it, an agent that asked its question before you attached shows as
+        /// waiting with no question, which is the row the sidebar exists to
+        /// draw drawn without the one line that makes it actionable.
+        const AGENT_NOTES    = 1 << 26;
     }
 }
 
@@ -348,6 +369,7 @@ impl Features {
             .union(Self::WORKTREE_CHANGES)
             .union(Self::REPORT_RULES)
             .union(Self::DETACH_REASON)
+            .union(Self::AGENT_NOTES)
     }
 
     /// What this build of the daemon supports.
@@ -371,6 +393,7 @@ impl Features {
             .union(Self::WORKTREE_CHANGES)
             .union(Self::REPORT_RULES)
             .union(Self::DETACH_REASON)
+            .union(Self::AGENT_NOTES)
     }
 }
 
@@ -983,6 +1006,13 @@ pub enum ClientMsg {
         /// A state, or a release.
         says: AgentClaim,
     },
+
+    /// What every agent last said about its state, and since when.
+    ///
+    /// Answered with [`DaemonMsg::AgentNotes`]. Asked once, beside
+    /// [`Self::ListAgents`], by a client that has just attached: from then on
+    /// the event stream carries the same facts as they happen.
+    ListAgentNotes,
 }
 
 /// What a reporter claims to be, so that the daemon can disagree.
@@ -1212,6 +1242,23 @@ pub enum DaemonMsg {
     DetachedBecause {
         reason: DetachReason,
     },
+
+    /// The answer to [`ClientMsg::ListAgentNotes`]: one entry per agent the
+    /// daemon knows of, in no promised order.
+    AgentNotes(Vec<AgentNote>),
+}
+
+/// What an agent last said about its state, and since when.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentNote {
+    pub run: artm_core::RunId,
+    /// When the agent entered the state it is in, in milliseconds since the
+    /// Unix epoch by the daemon's clock: the same clock as [`crate::Event`]'s
+    /// `ts_ms`, so a client can mix the two.
+    pub state_since_ms: u64,
+    /// The harness's note on that state, for display and never for parsing.
+    /// `None` when the report that set it gave none.
+    pub note: Option<String>,
 }
 
 /// Why the daemon ended an attachment.
@@ -1315,6 +1362,7 @@ impl ClientMsg {
             Self::SpawnHarness { .. } => Some(Features::HARNESS_SPAWN),
             Self::ListWorktrees | Self::RemoveWorktree { .. } => Some(Features::WORKTREE_ADMIN),
             Self::ListWorktreeChanges => Some(Features::WORKTREE_CHANGES),
+            Self::ListAgentNotes => Some(Features::AGENT_NOTES),
             Self::CheckedAgentReport { .. } => Some(Features::REPORT_RULES),
             Self::Scroll { .. } | Self::RequestSnapshot { .. } => Some(Features::SCROLLBACK),
             // A run control is ungated — interrupting a run must work against
@@ -1376,6 +1424,7 @@ impl DaemonMsg {
             Self::WorktreeList { .. } => Some(Features::WORKTREE_ADMIN),
             Self::WorktreeChanges(_) => Some(Features::WORKTREE_CHANGES),
             Self::DetachedBecause { .. } => Some(Features::DETACH_REASON),
+            Self::AgentNotes(_) => Some(Features::AGENT_NOTES),
             Self::HelloOk { .. }
             | Self::HelloErr { .. }
             | Self::Pong { .. }
@@ -1422,6 +1471,9 @@ impl DaemonMsg {
                 Self::AgentList(a) => a.len() * 128,
                 Self::WorktreeList { worktrees, .. } => worktrees.len() * 192,
                 Self::WorktreeChanges(c) => c.len() * 64,
+                Self::AgentNotes(n) => {
+                    n.iter().map(|a| 32 + a.note.as_ref().map_or(0, String::len)).sum()
+                }
                 Self::Attached { session, .. } => 128 + session.panes.len() * 128,
                 Self::Error { text, .. } => text.len(),
                 Self::PaneTitle { title, .. } => title.len(),

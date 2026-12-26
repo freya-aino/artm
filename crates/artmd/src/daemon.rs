@@ -627,6 +627,21 @@ impl Daemon {
                     )
                 }
             }
+            ClientMsg::ListAgentNotes => {
+                // Refused out loud, as `ListAgents` is, for the same reason.
+                if self.allows(client, artm_proto::Features::AGENT_NOTES) {
+                    let notes = self.agent_notes();
+                    self.reply(client, DaemonMsg::AgentNotes(notes))
+                } else {
+                    self.fail(
+                        client,
+                        ErrorCode::FeatureNotNegotiated,
+                        "this connection did not negotiate AGENT_NOTES, so the daemon cannot \
+                         answer with AgentNotes: the client would mis-decode it rather than \
+                         ignore it",
+                    )
+                }
+            }
             ClientMsg::ListWorktrees => {
                 // The same out-loud refusal as `ListAgents`, for the same
                 // reason: a `WorktreeList` the delivery filter dropped is a
@@ -2417,7 +2432,7 @@ impl Daemon {
         // The worktree exists; record it before anything else can fail, so
         // `artm worktree rm` can name what git made even if the spawn below
         // is refused.
-        self.record_worktree(&job, now_ms);
+        let worktree = self.record_worktree(&job, now_ms);
         let Some(s) = self.reg.get(session) else {
             return self.fail(
                 client,
@@ -2451,7 +2466,10 @@ impl Daemon {
             label: label.as_deref(),
             cwd: &job.path,
             size,
-            worktree: None,
+            // The run is in the worktree just made for it, and saying so is
+            // what lets a client draw the branch under the agent's name and
+            // what makes `artm worktree rm` see the worktree as in use.
+            worktree: Some(worktree),
             run_dir: None,
             now_ms,
         })
@@ -2702,7 +2720,11 @@ impl Daemon {
     /// Recorded, because a worktree artm made and cannot name is a worktree
     /// artm cannot remove: `artm worktree rm` takes an id, and this is where
     /// the id comes from.
-    fn record_worktree(&mut self, job: &crate::addwt::AddJob, now_ms: u64) {
+    fn record_worktree(
+        &mut self,
+        job: &crate::addwt::AddJob,
+        now_ms: u64,
+    ) -> artm_core::WorktreeId {
         let id = self.worktrees.next_id();
         self.worktrees.insert(crate::worktrees::WorktreeRecord::new(
             artm_worktree::Worktree {
@@ -2726,6 +2748,7 @@ impl Daemon {
             },
             job.repo.clone(),
         ));
+        id
     }
 
     /// Interrupt or kill an agent that is a child in a pane.
@@ -3408,6 +3431,20 @@ impl Daemon {
     /// request is refused with a sentence instead.
     fn allows(&self, client: ClientId, feature: artm_proto::Features) -> bool {
         self.clients.get(client).is_some_and(|c| c.negotiated.allows(feature))
+    }
+
+    /// What every agent last said about its state, and since when: the two
+    /// facts a `StateChanged` carries that `AgentSummary` cannot, for a client
+    /// that attached after the event went by.
+    fn agent_notes(&self) -> Vec<artm_proto::AgentNote> {
+        self.runs
+            .iter()
+            .map(|r| artm_proto::AgentNote {
+                run: r.id,
+                state_since_ms: r.state_since_ms,
+                note: r.question.clone().filter(|q| !q.trim().is_empty()),
+            })
+            .collect()
     }
 
     /// Every agent this daemon knows of, in every session.
@@ -6372,6 +6409,41 @@ pub(crate) mod tests {
         w.stop(4242);
         w.d.tick(1_000);
         assert!(w.d.runs.is_empty());
+    }
+
+    /// What an agent asked, and since when, survives for a client that was
+    /// not attached when it asked — and lasts exactly as long as the state it
+    /// came with.
+    #[test]
+    fn a_client_that_attaches_late_can_still_read_the_question() {
+        let mut w = Watched::new();
+        let token = artm_proto::agent_token(w.session, w.pane);
+        let say = |state, note: Option<&str>| ClientMsg::ReportAgentState {
+            token: token.clone(),
+            report: artm_proto::AgentReport {
+                note: note.map(ToOwned::to_owned),
+                ..report(state, Confidence::Certain)
+            },
+        };
+        let notes = |w: &mut Watched, now| {
+            let out = w.d.handle(w.c, &ClientMsg::ListAgentNotes, now);
+            out.into_iter()
+                .find_map(|o| match o.msg {
+                    DaemonMsg::AgentNotes(n) if o.to == w.c => Some(n),
+                    _ => None,
+                })
+                .expect("an AgentNotes reply")
+        };
+        w.d.handle(w.c, &say(TaskState::Working, None), 5);
+        w.d.handle(w.c, &say(TaskState::AwaitingInput, Some("approve: rm -rf build/?")), 7);
+        let n = notes(&mut w, 8);
+        assert_eq!(n.len(), 1, "{n:?}");
+        assert_eq!(n[0].note.as_deref(), Some("approve: rm -rf build/?"));
+        assert_eq!(n[0].state_since_ms, 7, "since the state began, not since it was asked for");
+
+        w.d.handle(w.c, &say(TaskState::Working, None), 9);
+        let n = notes(&mut w, 10);
+        assert_eq!((n[0].note.as_deref(), n[0].state_since_ms), (None, 9), "answered");
     }
 
     /// A report from the shell prompt itself, a shim run by hand, is not an
@@ -10655,7 +10727,13 @@ pub(crate) mod tests {
         assert!(!only(&out, c).iter().any(|m| matches!(m, DaemonMsg::Error { .. })), "{out:?}");
         let run = d.runs.iter().next().expect("the spawn finished");
         assert_eq!(run.label.as_deref(), Some("first"));
-        assert_eq!(d.worktree_listing().len(), 1, "and the worktree is recorded");
+        let listing = d.worktree_listing();
+        assert_eq!(listing.len(), 1, "and the worktree is recorded");
+        assert_eq!(
+            run.worktree,
+            Some(listing[0].id),
+            "and the run is in it, which is how a client names its branch"
+        );
 
         // A failed add is a refusal, with git's sentence in it.
         d.handle(c, &msg("second"), 40);

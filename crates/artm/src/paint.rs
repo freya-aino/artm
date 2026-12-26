@@ -854,6 +854,7 @@ mod tests {
             appearance: Appearance::Unknown,
             keys: crate::tree::tests::default_keys(),
             unicode: caps().unicode,
+            now_ms: None,
         };
         compose_panes(bench, mirror, &AgentTree::new(), &view, screen)
     }
@@ -1102,6 +1103,7 @@ mod tests {
             appearance: Appearance::Unknown,
             keys: crate::tree::tests::default_keys(),
             unicode: caps().unicode,
+            now_ms: None,
         };
         let panes = compose_panes(&bench, &empty, &AgentTree::new(), &view, SCREEN);
         painter.paint(&mut backend, &bench, &panes, "", None, &[]).unwrap();
@@ -1394,6 +1396,7 @@ mod tests {
             appearance: Appearance::Unknown,
             keys: crate::tree::tests::default_keys(),
             unicode: caps().unicode,
+            now_ms: None,
         };
 
         let mut tree = AgentTree::new();
@@ -1782,6 +1785,7 @@ mod tests {
             appearance,
             keys: crate::tree::tests::default_keys(),
             unicode: caps().unicode,
+            now_ms: None,
         };
         let panes = compose_panes(&bench, &empty, &AgentTree::new(), &view, SCREEN);
         painter.paint(&mut backend, &bench, &panes, "", None, &[]).unwrap();

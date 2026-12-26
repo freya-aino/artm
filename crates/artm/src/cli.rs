@@ -1182,6 +1182,7 @@ pub fn daemon_variant(m: &DaemonMsg) -> &'static str {
         DaemonMsg::WorktreeList { .. } => "WorktreeList",
         DaemonMsg::WorktreeChanges(_) => "WorktreeChanges",
         DaemonMsg::DetachedBecause { .. } => "DetachedBecause",
+        DaemonMsg::AgentNotes(_) => "AgentNotes",
     }
 }
 
@@ -1506,7 +1507,7 @@ fn report_of(state: artm_core::TaskState, note: &NoteArgs) -> artm_proto::AgentR
 /// A clock that went backwards costs this reporter its next few reports and
 /// nothing else — the daemon drops them and says what it has — which is the
 /// right trade against the alternative, which is no ordering at all.
-fn epoch_ms() -> u64 {
+pub(crate) fn epoch_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))

@@ -231,6 +231,7 @@ fn every_client_msg() -> Vec<ClientMsg> {
             identity: artm_proto::ClaimedIdentity::default(),
             says: artm_proto::AgentClaim::State(agent_report()),
         },
+        ClientMsg::ListAgentNotes,
     ];
     for m in &all {
         match m {
@@ -260,7 +261,8 @@ fn every_client_msg() -> Vec<ClientMsg> {
             | ClientMsg::ListWorktrees
             | ClientMsg::RemoveWorktree { .. }
             | ClientMsg::ListWorktreeChanges
-            | ClientMsg::CheckedAgentReport { .. } => {}
+            | ClientMsg::CheckedAgentReport { .. }
+            | ClientMsg::ListAgentNotes => {}
         }
     }
     all
@@ -315,6 +317,7 @@ fn every_daemon_msg() -> Vec<DaemonMsg> {
                 signal: None,
             },
         },
+        DaemonMsg::AgentNotes(vec![agent_note()]),
     ];
     for m in &all {
         match m {
@@ -338,7 +341,8 @@ fn every_daemon_msg() -> Vec<DaemonMsg> {
             | DaemonMsg::AgentList(_)
             | DaemonMsg::WorktreeList { .. }
             | DaemonMsg::WorktreeChanges(_)
-            | DaemonMsg::DetachedBecause { .. } => {}
+            | DaemonMsg::DetachedBecause { .. }
+            | DaemonMsg::AgentNotes(_) => {}
         }
     }
     all
@@ -361,6 +365,14 @@ fn worktree_summary() -> artm_proto::WorktreeSummary {
         branch: Some("artm/fix-1".to_owned()),
         created_by_artm: true,
         in_use_by: 1,
+    }
+}
+
+fn agent_note() -> artm_proto::AgentNote {
+    artm_proto::AgentNote {
+        run: artm_core::RunId::from_parts(0, 1),
+        state_since_ms: 1,
+        note: Some("y?".to_owned()),
     }
 }
 
@@ -837,6 +849,14 @@ fn a_detach_with_a_reason_is_pinned() {
     );
 }
 
+/// What each agent last said. Pinned whole because it is appended: tag 21 is
+/// the contract that an older peer never sees it, and the body is the run, the
+/// time and the note, in that order.
+#[test]
+fn agent_notes_are_pinned() {
+    pin(&DaemonMsg::AgentNotes(vec![agent_note()]), "15018180808010010102793f");
+}
+
 /// The reasons a daemon ends an attachment, in their wire order.
 #[test]
 fn every_detach_reason_keeps_its_tag() {
@@ -879,13 +899,13 @@ fn a_state_change_event_is_pinned() {
 #[test]
 fn every_client_msg_variant_keeps_its_tag() {
     pin_tags("ClientMsg", &every_client_msg());
-    assert_eq!(every_client_msg().len(), 27, "ClientMsg's variant count is itself pinned");
+    assert_eq!(every_client_msg().len(), 28, "ClientMsg's variant count is itself pinned");
 }
 
 #[test]
 fn every_daemon_msg_variant_keeps_its_tag() {
     pin_tags("DaemonMsg", &every_daemon_msg());
-    assert_eq!(every_daemon_msg().len(), 21, "DaemonMsg's variant count is itself pinned");
+    assert_eq!(every_daemon_msg().len(), 22, "DaemonMsg's variant count is itself pinned");
 }
 
 /// The probe's verdict is the one field of a `ProviderStatus` a script would
@@ -1082,15 +1102,18 @@ fn feature_bits_keep_their_values() {
     // Bit 25: a detach that says why it happened. Handed out centrally too,
     // and the second bit in this list that was never read off a moving base.
     assert_eq!(Features::DETACH_REASON.bits(), 1 << 25);
+    // Bit 26: what each agent last said, for a client that attached after.
+    // Taken as the next free bit on its branch; see `PROTO_MINOR`.
+    assert_eq!(Features::AGENT_NOTES.bits(), 1 << 26);
     assert_eq!(
         Features::all().bits(),
-        0x3ff_00ff,
-        "eighteen bits are allocated; a nineteenth means a bit was taken without \
+        0x7ff_00ff,
+        "nineteen bits are allocated; a twentieth means a bit was taken without \
          a golden, or taken out of the range reserved for the turn protocol"
     );
     // The set is exchanged as a transparent u32, so the width is wire too.
     pin(&Features::SCROLLBACK, "40");
-    pin(&Features::all(), "ff81fc1f");
+    pin(&Features::all(), "ff81fc3f");
     // No bit is allocated twice. `bitflags` is happy to define two names for
     // one value, and every other assertion in this test passes when it does.
     let named = [
@@ -1112,6 +1135,7 @@ fn feature_bits_keep_their_values() {
         Features::WORKTREE_CHANGES,
         Features::REPORT_RULES,
         Features::DETACH_REASON,
+        Features::AGENT_NOTES,
     ];
     let mut union = Features::empty();
     for f in named {
@@ -1255,10 +1279,10 @@ fn a_peer_that_did_not_negotiate_a_bit_is_never_sent_a_message_that_rides_it() {
     let bare = Negotiated { features: Features::empty(), codec: Codec::Postcard, proto_minor: 0 };
     let gated = every_daemon_msg().iter().filter(|m| !bare.allows(m.required_feature())).count();
     assert_eq!(
-        gated, 9,
+        gated, 10,
         "Events, Passthrough, Snapshot, ProviderStatus, SessionPaths, AgentList, \
-         WorktreeList, WorktreeChanges and DetachedBecause are the gated daemon \
-         messages"
+         WorktreeList, WorktreeChanges, DetachedBecause and AgentNotes are the \
+         gated daemon messages"
     );
     assert!(bare.allows(DaemonMsg::Detached.required_feature()));
 }
@@ -1480,6 +1504,7 @@ fn minor_history() -> Vec<(u16, Features)> {
         (10, Features::WORKTREE_CHANGES),
         (11, Features::REPORT_RULES),
         (12, Features::DETACH_REASON),
+        (13, Features::AGENT_NOTES),
     ]
 }
 

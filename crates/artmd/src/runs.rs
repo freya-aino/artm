@@ -280,6 +280,14 @@ impl RunTable {
         let spent = now_ms.saturating_sub(record.state_since_ms);
         record.state = to;
         record.state_since_ms = now_ms;
+        // A note is about the state it came with. A transition the daemon
+        // observed itself — an exit, a kill — carries none, and a question left
+        // standing past it would be one a client shows as still being asked.
+        // The same rule `artm`'s roster applies to the event this returns.
+        record.question = match &reason {
+            Reason::HarnessReported { detail } => detail.clone().filter(|d| !d.trim().is_empty()),
+            _ => None,
+        };
         Some(artm_proto::RunEvent::StateChanged {
             run,
             from,

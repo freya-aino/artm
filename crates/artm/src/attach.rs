@@ -1828,6 +1828,7 @@ impl<D: Duplex> Attachment<D> {
             return Ok(());
         }
         self.router.set_focus(self.bench.focus().focus());
+        self.router.set_dismissable(self.reading_panel_up());
         for d in self.router.flush_timeout() {
             self.dispatch(d)?;
         }
@@ -2370,6 +2371,9 @@ impl<D: Duplex> Attachment<D> {
         // — `h`, `l`, a click, `<C-Space> n`, an attach — and impossible to
         // forget from one of them.
         self.router.set_focus(self.bench.focus().focus());
+        // The same reasoning, for the panel that only reads: the router has
+        // to know it is up before it sees the `<Esc>` that closes it.
+        self.router.set_dismissable(self.reading_panel_up());
         for d in self.router.feed(&buf[..n]) {
             self.dispatch(d)?;
         }
@@ -2410,6 +2414,12 @@ impl<D: Duplex> Attachment<D> {
         self.painter.set_appearance(now);
         self.painter.invalidate();
         self.needs_paint = true;
+    }
+
+    /// Whether a panel that only reads is on the screen: one up, and not one
+    /// that takes the keyboard.
+    fn reading_panel_up(&self) -> bool {
+        self.overlay.as_ref().is_some_and(|o| !o.captures())
     }
 
     /// One routed input event.
@@ -2538,6 +2548,10 @@ impl<D: Duplex> Attachment<D> {
             // The terminal gained or lost focus. Nothing on screen depends on
             // it yet, and reporting it would be a status line that flickers.
             Dispatch::Focus(_) => {}
+            // The panel it closed was closed above, with every other key that
+            // dismisses one; this `<Esc>` was spent on that and does nothing
+            // else. See `InputRouter::set_dismissable`.
+            Dispatch::Dismissed => {}
         }
         Ok(())
     }
@@ -9581,6 +9595,46 @@ mod tests {
                 .iter()
                 .any(|m| matches!(m, ClientMsg::Input { .. })),
             "the keystroke that closed it still reached the pane"
+        );
+    }
+
+    /// `<Esc>` is the one key that closes a view and does nothing else.
+    ///
+    /// The review that found this pressed `e`, `<Esc>`, `T` over an agent
+    /// asking `[y/N]`: the `<Esc>` also left normal mode, and the `T` went into
+    /// the agent. A `y` there would have been an answer.
+    #[test]
+    fn escape_closes_a_view_without_leaving_normal_mode() {
+        let (mut a, mut peer, _run) = with_agent();
+        a.decoder_timeout = Duration::ZERO;
+        press(&mut a, b"\x00\x00");
+        assert_eq!(a.router.mode(), Mode::Normal);
+        press(&mut a, b"e");
+        assert_eq!(a.overlay(), Some(&Overlay::EventLog));
+        press(&mut a, b"\x1b");
+        assert_eq!(a.overlay(), None, "the view is closed");
+        assert_eq!(a.router.mode(), Mode::Normal, "and that is all the <Esc> did");
+        let _ = peer.received().expect("drain");
+        press(&mut a, b"y");
+        assert!(
+            !peer.received().expect("decode").iter().any(|m| matches!(m, ClientMsg::Input { .. })),
+            "the key after it is a command, not an answer to the agent"
+        );
+    }
+
+    /// From insert mode the `<Esc>` would have gone to the pane itself.
+    #[test]
+    fn escape_that_closes_a_view_from_insert_mode_reaches_no_pane() {
+        let (mut a, mut peer, _g) = plain_shell();
+        a.decoder_timeout = Duration::ZERO;
+        press(&mut a, b"\x00e");
+        assert_eq!(a.overlay(), Some(&Overlay::EventLog));
+        let _ = peer.received().expect("drain what attaching sent");
+        press(&mut a, b"\x1b");
+        assert_eq!(a.overlay(), None);
+        assert!(
+            !peer.received().expect("decode").iter().any(|m| matches!(m, ClientMsg::Input { .. })),
+            "the <Esc> was spent on the view"
         );
     }
 

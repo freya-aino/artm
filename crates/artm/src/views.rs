@@ -441,9 +441,9 @@ pub fn frame(title: &str, body: &[String], area: Rect) -> Option<Panel> {
     let body_h = usize::from(area.h).saturating_sub(2).saturating_sub(CHROME_ROWS).max(1);
     let hidden = body.len().saturating_sub(body_h);
     let footer = if hidden == 0 {
-        "any key closes".to_owned()
+        "<Esc> closes · other keys close it and act".to_owned()
     } else {
-        format!("{hidden} more · any key closes")
+        format!("{hidden} more · <Esc> closes")
     };
     Panel::boxed(title, body, &footer, area)
 }
@@ -847,7 +847,7 @@ mod tests {
         assert_eq!(shown + hidden, log.len(), "every line is either drawn or counted");
 
         let roomy = log.panel(Rect::new(0, 0, 100, 60)).expect("fits");
-        assert!(roomy.lines[roomy.lines.len() - 2].contains("any key closes"), "{roomy:?}");
+        assert!(roomy.lines[roomy.lines.len() - 2].contains("<Esc> closes"), "{roomy:?}");
     }
 
     /// The box is the one `paint` knows how to dim, which it decides by looking

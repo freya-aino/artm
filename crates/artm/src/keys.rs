@@ -102,6 +102,13 @@ pub enum Dispatch {
     Paste(Vec<u8>),
     /// The terminal gained or lost focus.
     Focus(bool),
+    /// `<Esc>` closed a read-only panel and did nothing else.
+    ///
+    /// Only while [`InputRouter::set_dismissable`] says such a panel is up.
+    /// Without it that `<Esc>` went on to do what it does underneath — leave
+    /// normal mode, or reach the pane — so the *next* key, meant as a command,
+    /// was typed into whatever the view showed: an agent's `[y/N]` included.
+    Dismissed,
 }
 
 /// Decodes input and routes it to a pane or an action.
@@ -152,6 +159,9 @@ pub struct InputRouter {
     /// An overlay has the keyboard: every key is handed back as
     /// [`Dispatch::Typed`]. See [`InputRouter::set_capture`].
     capture: bool,
+    /// A panel that only *reads* is up: the next `<Esc>` closes it and is
+    /// spent. See [`InputRouter::set_dismissable`].
+    dismissable: bool,
     /// Where the focus is, which is what a binding's `when` clause is
     /// evaluated against. See [`InputRouter::set_focus`].
     focus: Focus,
@@ -189,6 +199,7 @@ impl InputRouter {
             count_enabled,
             app_cursor_keys: false,
             capture: false,
+            dismissable: false,
             // The workbench opens with the view focused, so that is what a
             // fresh router believes. A client that told it otherwise would be
             // one whose first keystroke resolved against the wrong pane.
@@ -361,6 +372,23 @@ impl InputRouter {
         self.count_overflowed = false;
         self.literal_armed = false;
         self.oneshot = false;
+    }
+
+    /// Say whether a panel that only reads — the key menu, the event log —
+    /// is on the screen.
+    ///
+    /// Those panels do not take the keyboard: the key that dismisses them
+    /// still does its job, which is what keeps `<C-Space> ?` free to close.
+    /// `<Esc>` is the exception. It is the key everyone presses to close a
+    /// box, and passing it on meant normal mode's `<Esc>` *also* left normal
+    /// mode, so the next letter went to the pane. While this is set a plain
+    /// `<Esc>`, with no chord or count half-typed, becomes
+    /// [`Dispatch::Dismissed`] and nothing more.
+    ///
+    /// Cleared by the first key that resolves to anything, because that key
+    /// closed the panel: a later `<Esc>` in the same read is the user's own.
+    pub fn set_dismissable(&mut self, on: bool) {
+        self.dismissable = on;
     }
 
     /// Whether an overlay currently has the keyboard.
@@ -649,6 +677,28 @@ impl InputRouter {
     }
 
     fn key(&mut self, key: Key) -> KeyOutcome {
+        if self.dismissable
+            && !self.capture
+            && !self.literal_armed
+            && !self.oneshot
+            && self.pending.is_empty()
+            && key == Key::plain(KeyCode::Esc)
+        {
+            self.dismissable = false;
+            self.count = None;
+            self.count_overflowed = false;
+            return KeyOutcome::Consumed(Some(Dispatch::Dismissed));
+        }
+        let outcome = self.resolve(key);
+        // A chord still being typed is somebody reading the panel, which
+        // stays up; anything else closed it.
+        if !matches!(outcome, KeyOutcome::Consumed(Some(Dispatch::Pending(_)))) {
+            self.dismissable = false;
+        }
+        outcome
+    }
+
+    fn resolve(&mut self, key: Key) -> KeyOutcome {
         // First, ahead of the passthrough list and of every mode: an overlay
         // with the keyboard has it completely. See [`Self::set_capture`].
         if self.capture {
@@ -1708,6 +1758,56 @@ mod tests {
             "`<Esc>` is the way out"
         );
         assert_eq!(r.mode(), Mode::Insert);
+    }
+
+    /// `<Esc>` over a panel that only reads closes it and stops there.
+    ///
+    /// It used to go on and leave normal mode, so the key after it was typed
+    /// into the pane behind the panel.
+    #[test]
+    fn escape_over_a_reading_panel_closes_it_and_leaves_the_mode_alone() {
+        let mut r = normal();
+        r.set_dismissable(true);
+        assert_eq!(r.feed(b"\x1b"), vec![], "held while the decoder waits");
+        assert_eq!(r.flush_timeout(), vec![Dispatch::Dismissed]);
+        assert_eq!(r.mode(), Mode::Normal, "the panel was closed, not the mode");
+        // Spent: the next `<Esc>` is the user's own again.
+        r.feed(b"\x1b");
+        assert_eq!(r.flush_timeout(), vec![Dispatch::ModeChanged(Mode::Insert)]);
+    }
+
+    /// In insert mode the same `<Esc>` would have reached the pane.
+    #[test]
+    fn escape_over_a_reading_panel_does_not_reach_the_pane() {
+        let mut r = router();
+        r.set_dismissable(true);
+        r.feed(b"\x1b");
+        assert_eq!(r.flush_timeout(), vec![Dispatch::Dismissed]);
+        r.feed(b"\x1b");
+        assert_eq!(r.flush_timeout(), vec![Dispatch::ToPane(b"\x1b".to_vec())], "then it does");
+    }
+
+    /// Any other key closed the panel by resolving, so an `<Esc>` after it is
+    /// not spent on a panel that is already gone.
+    #[test]
+    fn a_key_that_closed_the_panel_returns_escape_to_the_user() {
+        let mut r = normal();
+        r.set_dismissable(true);
+        assert!(!r.feed(b"j").contains(&Dispatch::Dismissed));
+        r.feed(b"\x1b");
+        assert_eq!(r.flush_timeout(), vec![Dispatch::ModeChanged(Mode::Insert)]);
+    }
+
+    /// A half-typed chord is abandoned by `<Esc>` as it always was; the panel
+    /// explaining it is not what that `<Esc>` was for.
+    #[test]
+    fn escape_still_abandons_a_chord_with_a_reading_panel_up() {
+        let mut r = normal();
+        r.set_dismissable(true);
+        assert!(matches!(r.feed(b"\x00").as_slice(), [Dispatch::Pending(_)]));
+        r.feed(b"\x1b");
+        assert!(matches!(r.flush_timeout().as_slice(), [Dispatch::Cancelled(_)]));
+        assert_eq!(r.mode(), Mode::Normal);
     }
 
     /// Visual mode goes back to copy mode, the way vim does, and `q` leaves

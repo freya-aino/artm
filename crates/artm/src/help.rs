@@ -425,7 +425,7 @@ impl Panel {
         let hidden = rows.len() - shown;
 
         let footer = if hidden == 0 {
-            "any key closes · `artm keys list` prints every binding".to_owned()
+            "<Esc> closes · `artm keys list` prints every binding".to_owned()
         } else {
             format!("{hidden} more · `artm keys list` prints every binding")
         };
@@ -788,7 +788,7 @@ mod tests {
         let roomy =
             Panel::for_mode(&km, Mode::Normal, Rect::new(0, 0, 220, 60), Focus::View).unwrap();
         assert!(
-            roomy.lines[roomy.lines.len() - 2].contains("any key closes"),
+            roomy.lines[roomy.lines.len() - 2].contains("<Esc> closes"),
             "with room for every row there is nothing to count"
         );
     }

@@ -1858,6 +1858,14 @@ first commit, and both reported their own name on the status row until
   field is asked which kind it holds is `Overlay::captures`, because a prompt
   and a picker must take the keystroke instead of being dismissed by it. See
   [below](#asking-for-a-line-and-choosing-from-a-list).
+- **Except `<Esc>`, which only closes.** It is the key everyone presses to
+  close a box, and passing it on made normal mode's `<Esc>` leave normal mode as
+  well, so the next letter — meant as a command — was typed into the pane, an
+  agent's `[y/N]` included. While a reading view is up a plain `<Esc>` (no
+  chord or count half-typed) closes it and is spent there:
+  `InputRouter::set_dismissable` tells the router before it reads, and the
+  router answers `Dispatch::Dismissed`. The footers say so:
+  `<Esc> closes · other keys close it and act`.
 - **No panel is cached.** Each is laid out from live state every frame — the
   keymap and the mode, the ring, the roster — so a log does not stop at the
   event it was opened on and a panel does not go on describing the mode you

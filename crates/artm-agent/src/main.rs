@@ -1739,7 +1739,7 @@ async fn chat<B: artm_term::RenderBackend>(
             });
         }
     } else {
-        ui.note("type what this agent is for");
+        ui.invite_task();
     }
 
     // The pane's file list, sampled outside this loop. Started before the

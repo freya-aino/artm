@@ -209,10 +209,12 @@ fn agent(size: Size, fixture: Fixture, theme: Theme) -> Result<Screen, String> {
     match fixture {
         Fixture::Empty => {
             ui.set_task("");
-            ui.note("type what this agent is for");
+            ui.invite_task();
         }
         Fixture::Setup => {
             ui.set_task("");
+            // What the binary says to a new agent with no task, setup or not.
+            ui.invite_task();
         }
         Fixture::Resumed => {
             // Exactly what `--resume` puts on the screen: artm's own notes

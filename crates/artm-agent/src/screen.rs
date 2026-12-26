@@ -694,6 +694,23 @@ impl Ui {
         self.dirty = true;
     }
 
+    /// Ask for the task, on the status row: what a new agent with no task
+    /// says first.
+    ///
+    /// Held back while no vendor is chosen. Under the vendor list a line
+    /// typed is a vendor id or a pasted key, never a task, so the invitation
+    /// there asked for the one thing that could not yet be given. It shows
+    /// once a vendor is, unless something else has been said since.
+    pub fn invite_task(&mut self) {
+        self.note(TASK_INVITATION);
+    }
+
+    /// The status row's aside, as drawn: [`Self::note`], less an invitation
+    /// to type a task that cannot be taken yet. See [`Self::invite_task`].
+    fn shown_note(&self) -> &str {
+        if self.note == TASK_INVITATION && !self.facts.chosen.vendor { "" } else { &self.note }
+    }
+
     /// What this agent was asked to do, for the header.
     pub fn set_task(&mut self, task: impl Into<String>) {
         self.task = task.into();
@@ -3880,7 +3897,8 @@ impl Ui {
         // Yield from the right until it fits. The separator is counted with
         // the token it precedes, so dropping a token drops its separator too.
         let sep = self.glyphs.separator();
-        let note_len = if self.note.is_empty() { 0 } else { self.note.chars().count() + 3 };
+        let note = self.shown_note();
+        let note_len = if note.is_empty() { 0 } else { note.chars().count() + 3 };
         while tokens.len() > 1 {
             let used: usize =
                 tokens.iter().map(StyledLine::len).sum::<usize>() + sep.len() * (tokens.len() - 1);
@@ -3899,14 +3917,14 @@ impl Ui {
                 line.push(span.clone());
             }
         }
-        if !self.note.is_empty() {
+        if !note.is_empty() {
             let room = width.saturating_sub(line.len() + 3);
             if room > 3 {
                 line.push(p.chrome_span(sep));
                 // artm's last word is an aside, and an aside is the definition
                 // of disposable text. It used to wear the accent, which made the
                 // brand hue the loudest thing on a row it is not the subject of.
-                line.push(Span::dim(clip(&self.note, room, self.glyphs)));
+                line.push(Span::dim(clip(note, room, self.glyphs)));
             }
         }
         line
@@ -4333,6 +4351,10 @@ fn key_vendor(key: &str) -> Option<&'static str> {
 
 /// How artm's own stop note begins, so the end card can find it.
 const STOPPED_NOTE: &str = "artm stopped: ";
+
+/// What a new agent with no task says on its status row. See
+/// [`Ui::invite_task`].
+const TASK_INVITATION: &str = "type what this agent is for";
 
 fn duration(d: std::time::Duration) -> String {
     let secs = d.as_secs();
@@ -5035,6 +5057,26 @@ mod tests {
         assert!(!looks_like_key("sk-12"), "too short");
         assert_eq!(key_vendor("gsk_abc"), Some("groq"));
         assert_eq!(key_vendor("sk-proj-abc"), None, "sk- alone names nobody");
+    }
+
+    /// Under the vendor list a line typed is a vendor or a key, never a task,
+    /// so the status row does not ask for one until a vendor is chosen.
+    #[test]
+    fn the_task_is_not_asked_for_until_there_is_a_vendor() {
+        let mut ui = fresh();
+        ui.invite_task();
+        let rows = texts(&ui);
+        let status = rows.last().expect("a status row");
+        assert!(status.contains("no vendor"), "{status:?}");
+        assert!(!rows.join("\n").contains("what this agent is for"), "{rows:#?}");
+
+        ui.facts.chosen = crate::facts::Chosen::BOTH;
+        ui.dirty = true;
+        let rows = texts(&ui);
+        assert!(
+            rows.last().is_some_and(|s| s.contains("type what this agent is for")),
+            "{rows:#?}"
+        );
     }
 
     /// The header says the agent is waiting on a choice, in the sidebar's

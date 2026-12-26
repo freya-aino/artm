@@ -759,7 +759,10 @@ and the set of kinds is closed because `artm-run`'s turn decision is:
   restart: they are read back from the stored `ask_user` call.
 - **The status row always says the model, the worktree and the sandbox**, and
   during a turn what the turn is doing and for how long. A user who cannot see
-  which model is answering cannot audit the bill.
+  which model is answering cannot audit the bill. A new agent with no task
+  ends it with `type what this agent is for`, **but not before a vendor is
+  chosen**: under the vendor list a typed line is a vendor id or a pasted key,
+  never a task, so asking for one there asked for what could not be given.
 - **A wide terminal gets a pane beside the transcript**, with the two standing
   facts a transcript carries badly: *what has this agent touched* and *what is
   it running this second*. The rules on it are in the next section. Below 140

@@ -786,7 +786,7 @@ fn a_question_never_touches_the_shell() {
     let before = h.sup.written(h.handle).unwrap_or_default().len();
 
     let req = TurnRequest {
-        intent: TurnIntent::Question { text: "which database?".into() },
+        intent: TurnIntent::Question { text: "which database?".into(), options: Vec::new() },
         description: "asking".into(),
         budget: Budget::default(),
     };

@@ -111,6 +111,9 @@ pub struct Run {
 
     description: String,
     question: Option<String>,
+    /// The answers [`Self::question`] offered, in the model's order. Empty
+    /// whenever there is no question, and for a question that offered none.
+    options: Vec<String>,
     summary: Option<String>,
     outcome: Option<OutcomeClass>,
     stop_reason: Option<String>,
@@ -153,6 +156,7 @@ impl Run {
             turns: 0,
             description: String::new(),
             question: None,
+            options: Vec::new(),
             summary: None,
             outcome: None,
             stop_reason: None,
@@ -332,6 +336,13 @@ impl Run {
         self.question.as_deref()
     }
 
+    /// The answers the open question offered to choose from; empty when it
+    /// offered none, or when there is no question.
+    #[must_use]
+    pub fn options(&self) -> &[String] {
+        &self.options
+    }
+
     /// What the model said it did, once it called `finish`.
     #[must_use]
     pub fn summary(&self) -> Option<&str> {
@@ -449,6 +460,7 @@ impl Run {
         }
         self.conversation = conversation;
         self.question = None;
+        self.options.clear();
         self.summary = None;
         self.outcome = None;
         self.stop_reason = None;
@@ -520,6 +532,7 @@ impl Run {
         self.turn_started = Some(now);
         self.description = decision.description.clone();
         self.question = None;
+        self.options.clear();
         self.summary = None;
 
         // Recomputed rather than copied. `Certain` is a claim about the whole
@@ -532,8 +545,9 @@ impl Run {
 
         match &decision.decision {
             Decision::Act(TurnIntent::Command { .. }) => {}
-            Decision::Act(TurnIntent::Question { text }) => {
+            Decision::Act(TurnIntent::Question { text, options }) => {
                 self.question = Some(text.clone());
+                self.options.clone_from(options);
             }
             Decision::Act(TurnIntent::Done { summary }) => {
                 self.summary = Some(summary.clone());
@@ -685,6 +699,7 @@ impl Run {
         }
         self.persist_last();
         self.question = None;
+        self.options.clear();
         self.summary = None;
         self.outcome = None;
         self.stop_reason = None;
@@ -898,7 +913,10 @@ mod tests {
         assert_eq!(before, 1);
         r.record_decision(
             &decision(
-                Decision::Act(TurnIntent::Question { text: "which one?".into() }),
+                Decision::Act(TurnIntent::Question {
+                    text: "which one?".into(),
+                    options: Vec::new(),
+                }),
                 Vec::new(),
                 &["t1"],
             ),
@@ -979,7 +997,10 @@ mod tests {
 
     fn question(ids: &[&str]) -> TurnDecision {
         decision(
-            Decision::Act(TurnIntent::Question { text: "rebase or merge?".into() }),
+            Decision::Act(TurnIntent::Question {
+                text: "rebase or merge?".into(),
+                options: Vec::new(),
+            }),
             Vec::new(),
             ids,
         )

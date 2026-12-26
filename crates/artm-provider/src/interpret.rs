@@ -161,7 +161,7 @@ fn decide(
         return Ok(match narration {
             Some(text) => {
                 derivations.push(Derivation::TextOnlyTurnReadAsQuestion);
-                Decision::Act(TurnIntent::Question { text: text.clone() })
+                Decision::Act(TurnIntent::Question { text: text.clone(), options: Vec::new() })
             }
             None => Decision::Refused(Refusal::transient(
                 RefusalKind::NoDecision,
@@ -191,7 +191,7 @@ fn decide(
         BASH_TOOL => bash(&input, policy),
         ASK_TOOL => {
             let question = required_string(&input, "question", ASK_TOOL)?;
-            Ok(Decision::Act(TurnIntent::Question { text: question }))
+            Ok(Decision::Act(TurnIntent::Question { text: question, options: ask_options(&input) }))
         }
         FINISH_TOOL => {
             let summary = match string_field(&input, "summary") {
@@ -242,6 +242,40 @@ fn bash(input: &Value, policy: CommandPolicy) -> std::result::Result<Decision, W
         });
     }
     Ok(Decision::Act(TurnIntent::Command { command, async_after: policy.async_after }))
+}
+
+/// The most answers an `ask_user` call may offer; the rest are dropped.
+///
+/// Nine, because the card numbers them and one digit is what a list of
+/// choices can be scanned at; a model offering more has written a menu, and
+/// the person is better served typing. Enforced here because strict mode takes
+/// no array constraints, so the schema cannot say it.
+pub const ASK_OPTIONS_MAX: usize = 9;
+
+/// The answers an `ask_user` call offered, cleaned: trimmed, blank and
+/// repeated ones dropped, at most [`ASK_OPTIONS_MAX`].
+///
+/// Public so a transcript read back after a restart cleans the stored call
+/// the same way the live turn did; two cleanings would drift.
+///
+/// **Lenient, unlike the question.** An options field that is missing, `null`
+/// or the wrong shape is a question with nothing to choose from, which is a
+/// question that still works: refusing the turn over a convenience would throw
+/// away a decision the model made correctly.
+#[must_use]
+pub fn ask_options(input: &Value) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for item in input.get("options").and_then(Value::as_array).into_iter().flatten() {
+        let Some(text) = item.as_str().map(str::trim) else { continue };
+        if text.is_empty() || out.iter().any(|o| o == text) {
+            continue;
+        }
+        out.push(text.to_owned());
+        if out.len() == ASK_OPTIONS_MAX {
+            break;
+        }
+    }
+    out
 }
 
 fn string_field(input: &Value, field: &str) -> Option<String> {
@@ -377,7 +411,7 @@ fn describe(
             derivations.push(Derivation::DescriptionDerived);
             line(command)
         }
-        Decision::Act(TurnIntent::Question { text }) => line(text),
+        Decision::Act(TurnIntent::Question { text, .. }) => line(text),
         Decision::Act(TurnIntent::Done { summary }) => line(summary),
         Decision::Refused(r) => r.kind.label(),
     }
@@ -447,6 +481,59 @@ mod tests {
         assert!(d.derivations.is_empty(), "nothing was derived");
         assert_eq!(d.description, "Rebase onto main, or merge?");
         assert!(!d.decision.needs_shell(), "a question never touches the shell");
+    }
+
+    fn asked_with(input: Value) -> Vec<String> {
+        let r = response(vec![tool(ASK_TOOL, input)], StopReason::ToolUse);
+        match run(&r).expect("a question is a decision").decision {
+            Decision::Act(TurnIntent::Question { options, .. }) => options,
+            other => panic!("not a question: {other:?}"),
+        }
+    }
+
+    /// The answers a question offers come through in the model's order.
+    #[test]
+    fn a_question_carries_the_answers_it_offered() {
+        let options = asked_with(json!({
+            "question": "Rebase onto main, or merge?",
+            "options": ["Rebase", "Merge"]
+        }));
+        assert_eq!(options, ["Rebase", "Merge"]);
+    }
+
+    /// `null`, absent or the wrong shape is a question with nothing to
+    /// choose from, never a refused turn: the options are a convenience.
+    #[test]
+    fn missing_or_malformed_options_are_no_options_and_still_a_question() {
+        assert!(asked_with(json!({"question": "q?", "options": null})).is_empty());
+        assert!(asked_with(json!({"question": "q?"})).is_empty());
+        assert!(asked_with(json!({"question": "q?", "options": "Rebase"})).is_empty());
+        assert_eq!(asked_with(json!({"question": "q?", "options": [1, "Merge"]})), ["Merge"]);
+    }
+
+    /// Blank and repeated answers go, and no more than the card can number.
+    #[test]
+    fn options_are_trimmed_deduplicated_and_capped() {
+        let many: Vec<String> = (1..=12).map(|n| format!("choice {n}")).collect();
+        let options = asked_with(json!({"question": "q?", "options": many}));
+        assert_eq!(options.len(), ASK_OPTIONS_MAX);
+        assert_eq!(options[0], "choice 1");
+        let options = asked_with(json!({"question": "q?", "options": ["  Yes ", "", "Yes", "No"]}));
+        assert_eq!(options, ["Yes", "No"]);
+    }
+
+    /// Both vendors are offered the same field, required and nullable, which
+    /// is what both strict modes accept.
+    #[test]
+    fn both_vendors_offer_options_as_a_required_nullable_list() {
+        let anthropic = ToolSet::full().render();
+        let ask = anthropic.iter().find(|t| t["name"] == ASK_TOOL).expect("ask_user");
+        let openai = crate::openai::translate_tools(ToolSet::full());
+        let ask_oai = openai.iter().find(|t| t["function"]["name"] == ASK_TOOL).expect("ask_user");
+        for schema in [&ask["input_schema"], &ask_oai["function"]["parameters"]] {
+            assert_eq!(schema["required"], json!(["question", "options"]), "{schema}");
+            assert_eq!(schema["properties"]["options"]["anyOf"][1], json!({"type": "null"}));
+        }
     }
 
     #[test]

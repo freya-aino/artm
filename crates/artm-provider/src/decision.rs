@@ -413,7 +413,10 @@ mod tests {
     fn each_decision_projects_to_exactly_one_task_state() {
         let cmd =
             Decision::Act(TurnIntent::Command { command: "cargo test".into(), async_after: None });
-        let q = Decision::Act(TurnIntent::Question { text: "which crate?".into() });
+        let q = Decision::Act(TurnIntent::Question {
+            text: "which crate?".into(),
+            options: Vec::new(),
+        });
         let done = Decision::Act(TurnIntent::Done { summary: "green".into() });
         let no = Decision::Refused(Refusal::permanent(RefusalKind::NoDecision, "said nothing"));
 
@@ -427,7 +430,10 @@ mod tests {
     #[test]
     fn a_question_from_a_structured_field_is_certain() {
         let d = decision(
-            Decision::Act(TurnIntent::Question { text: "rebase or merge?".into() }),
+            Decision::Act(TurnIntent::Question {
+                text: "rebase or merge?".into(),
+                options: Vec::new(),
+            }),
             Vec::new(),
         );
         assert_eq!(d.task_state(), TaskState::AwaitingInput);
@@ -438,7 +444,10 @@ mod tests {
     #[test]
     fn a_derived_decision_is_never_certain_and_names_what_was_derived() {
         let d = decision(
-            Decision::Act(TurnIntent::Question { text: "shall I continue?".into() }),
+            Decision::Act(TurnIntent::Question {
+                text: "shall I continue?".into(),
+                options: Vec::new(),
+            }),
             vec![Derivation::TextOnlyTurnReadAsQuestion],
         );
         assert_eq!(d.confidence, Confidence::Medium);
@@ -470,7 +479,10 @@ mod tests {
             Decision::Act(TurnIntent::Command { command: "ls".into(), async_after: None })
                 .needs_shell()
         );
-        assert!(!Decision::Act(TurnIntent::Question { text: "?".into() }).needs_shell());
+        assert!(
+            !Decision::Act(TurnIntent::Question { text: "?".into(), options: Vec::new() })
+                .needs_shell()
+        );
         assert!(!Decision::Act(TurnIntent::Done { summary: "".into() }).needs_shell());
         assert!(
             !Decision::Refused(Refusal::transient(RefusalKind::Transport { attempts: 3 }, "529"))
@@ -494,7 +506,10 @@ mod tests {
             TurnIntent::Command { command: "cargo test".into(), async_after: None }
         );
 
-        let q = decision(Decision::Act(TurnIntent::Question { text: "?".into() }), Vec::new());
+        let q = decision(
+            Decision::Act(TurnIntent::Question { text: "?".into(), options: Vec::new() }),
+            Vec::new(),
+        );
         assert!(q.into_request(budget).is_none());
         let done = decision(Decision::Act(TurnIntent::Done { summary: "x".into() }), Vec::new());
         assert!(done.into_request(budget).is_none());

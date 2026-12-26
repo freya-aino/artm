@@ -51,6 +51,18 @@ Three tools, in a fixed order, on every turn of every run.
 - **`ask_user`** and **`finish`** are artm's, both `strict: true` with
   `additionalProperties: false` and a non-empty `required`.
 
+**`ask_user` may offer answers.** Its `options` field is a list of short
+answers the person can pick from, or `null` for an open question. It is
+**required and nullable rather than optional**, because OpenAI's strict mode
+requires every property and one schema for both vendors is one schema to
+reason about. Strict mode takes no array constraints, so the schema cannot say
+how many; `interpret` does: options are trimmed, blank and repeated ones
+dropped, and at most `ASK_OPTIONS_MAX` (9) kept. A missing or malformed field
+is a question with no options, never a refused turn. `ask_options` is public
+so a transcript read back after a restart cleans the stored call the same way.
+The options never close the question: a person may always answer in their own
+words.
+
 **`ask_user` is a tool rather than a convention, and that is the whole design.**
 The alternative — telling the model to write `QUESTION:` at the start of a line
 — puts artm straight back into matching text, with the added indignity that the

@@ -39,7 +39,10 @@ pub enum Entry {
     /// A command, and what the model was shown afterwards.
     Ran { command: String, outcome: String, failed: bool },
     /// The model called `ask_user`. The run is waiting on a person.
-    Asked { question: String },
+    ///
+    /// `options` are the answers it offered to choose from, in its order, and
+    /// empty when it offered none.
+    Asked { question: String, options: Vec<String> },
     /// The model called `finish`. Not terminal: an answer puts the run back to
     /// work.
     Done { summary: String },
@@ -172,6 +175,7 @@ fn tool_entry(
                 .and_then(Value::as_str)
                 .unwrap_or("(the question was not recorded)")
                 .to_owned(),
+            options: input.map(artm_provider::ask_options).unwrap_or_default(),
         }),
         "finish" => Some(Entry::Done {
             summary: input
@@ -393,8 +397,22 @@ fn render(entry: &Entry, width: u16, palette: Palette, glyphs: Glyphs) -> Vec<St
         Entry::Note { text } => marked(marker, text, width, colour, text_colour, Attrs::DIM),
         // A question is the state the whole product exists to surface, so it is
         // the one entry drawn in a weight of its own as well as a colour.
-        Entry::Asked { question: text } => {
-            marked(marker, text, width, colour, text_colour, Attrs::BOLD)
+        // The answers it offered follow, numbered as the card numbers them, so
+        // a transcript read later shows what was on offer as well as what was
+        // asked. Dim: they are context for the question, not the question.
+        Entry::Asked { question: text, options } => {
+            let mut lines = marked(marker, text, width, colour, text_colour, Attrs::BOLD);
+            let body = usize::from(width).saturating_sub(5).max(1);
+            for (n, option) in options.iter().enumerate() {
+                for (j, line) in wrap(&sanitize(option), body).into_iter().enumerate() {
+                    let lead = if j == 0 { format!("  {}. ", n + 1) } else { "     ".to_owned() };
+                    lines.push(StyledLine::new(vec![
+                        Span::colour(lead, colour),
+                        Span::plain(line).with(Attrs::DIM),
+                    ]));
+                }
+            }
+            lines
         }
         // A finish is the other end of the same question, and takes a weight
         // with its colour for the same reason: these are the two rows somebody
@@ -636,7 +654,7 @@ mod tests {
             outcome: "[exit 0 after 12s]\ntest result: ok. 1355 passed".to_owned(),
             failed: false,
         });
-        c.push(Entry::Asked { question: "May I commit it?".to_owned() });
+        c.push(Entry::Asked { question: "May I commit it?".to_owned(), options: Vec::new() });
         c
     }
 
@@ -678,7 +696,7 @@ mod tests {
         c.push(artm_provider::Message::tool_result("t1", "ok. 1355 passed", false));
         c.push_assistant(vec![serde_json::json!({
             "type": "tool_use", "id": "t2", "name": "ask_user",
-            "input": {"question": "May I commit?"}
+            "input": {"question": "May I commit?", "options": [" Commit ", "", "Not yet"]}
         })]);
 
         let entries = replay(&c);
@@ -695,7 +713,8 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
-        assert!(matches!(&entries[3], Entry::Asked { question } if question == "May I commit?"));
+        assert!(matches!(&entries[3], Entry::Asked { question, options }
+                if question == "May I commit?" && options == &["Commit", "Not yet"]));
     }
 
     /// A failed command keeps saying so: `is_error` is what the model was
@@ -923,6 +942,24 @@ mod tests {
         }
     }
 
+    /// The record keeps what was on offer: the options follow the question,
+    /// numbered as the card numbered them, and fit the width like any line.
+    #[test]
+    fn a_question_lists_its_options_under_it() {
+        let mut c = Chat::new();
+        c.push(Entry::Asked {
+            question: "Rebase or merge?".to_owned(),
+            options: vec!["Rebase onto main".to_owned(), "Merge".to_owned()],
+        });
+        let lines = rendered(&c, 40);
+        let at = lines.iter().position(|l| l.contains("Rebase or merge?")).expect("question");
+        assert_eq!(lines[at + 1].trim_end(), "  1. Rebase onto main");
+        assert_eq!(lines[at + 2].trim_end(), "  2. Merge");
+        for line in rendered(&c, 12) {
+            assert!(line.chars().count() <= 12, "{line:?}");
+        }
+    }
+
     /// Wrapped text lines up under its marker rather than back at the margin,
     /// so a long message reads as one message.
     #[test]
@@ -939,7 +976,7 @@ mod tests {
 
     #[test]
     fn a_question_and_a_stop_are_the_entries_that_want_attention() {
-        assert!(Entry::Asked { question: "q".into() }.wants_attention());
+        assert!(Entry::Asked { question: "q".into(), options: Vec::new() }.wants_attention());
         assert!(Entry::Stopped { reason: "r".into() }.wants_attention());
         assert!(!Entry::Said { text: "s".into() }.wants_attention());
         assert!(!Entry::Done { summary: "d".into() }.wants_attention());

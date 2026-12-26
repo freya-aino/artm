@@ -263,6 +263,11 @@ fn agent(size: Size, fixture: Fixture, theme: Theme) -> Result<Screen, String> {
                 question: "`cargo test -p artm-term` is the suite AGENT.md says to run capped. \
                            Shall I run it through scripts/test.sh instead?"
                     .to_owned(),
+                options: vec![
+                    "Yes, through scripts/test.sh".to_owned(),
+                    "Run it directly, uncapped".to_owned(),
+                    "Skip the tests for now".to_owned(),
+                ],
             });
             ui.set_clock(artm_agent::screen::Clock::new(move || {
                 asked + std::time::Duration::from_secs(41)

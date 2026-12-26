@@ -488,6 +488,10 @@ pub struct Ui {
     /// "waiting 41s". `None` when no question has arrived in this process,
     /// which a resumed run's question has not.
     asked_at: Option<std::time::Instant>,
+    /// Which of the open question's options the card has marked: what
+    /// `Enter` on an empty composer sends. Back to the first with every new
+    /// question.
+    choice: usize,
     /// The card's age as last drawn, so a tick repaints only when it moves.
     /// See [`Self::tick`].
     card_age: String,
@@ -574,6 +578,7 @@ impl Ui {
             deaf_until: None,
             clock: Clock::system(),
             asked_at: None,
+            choice: 0,
             card_age: String::new(),
             nudged: false,
             auto_pending_confirmation: false,
@@ -810,6 +815,7 @@ impl Ui {
         self.marked = None;
         if matches!(entry, Entry::Asked { .. }) {
             self.asked_at = Some(self.clock.now());
+            self.choice = 0;
         }
         self.chat.push(entry);
         // An arriving entry means there is something to read, so the vendor
@@ -1273,6 +1279,18 @@ impl Ui {
         Action::Handled
     }
 
+    /// Move the card's mark one option, wrapping at either end like the
+    /// command menu.
+    fn move_choice(&mut self, down: bool) -> Action {
+        let len = self.open_options().len();
+        if len == 0 {
+            return Action::Ignored;
+        }
+        let at = self.choice.min(len - 1);
+        self.choice = if down { (at + 1) % len } else { (at + len - 1) % len };
+        Action::Handled
+    }
+
     /// Put the picked command in the composer, ready to run.
     fn take_selection(&mut self) -> Option<Command> {
         let picked = self.menu_pick()?;
@@ -1283,6 +1301,22 @@ impl Ui {
 
     fn key_inner(&mut self, key: Key, ctrl: bool) -> Action {
         match (key.code, ctrl) {
+            // An empty composer under a question that offered answers sends
+            // the marked one. Straight out as an answer, never through
+            // `submit`: an option is the model's text, and one that happened
+            // to start with `/` is still an answer, not a command.
+            (KeyCode::Enter, _) if self.choosing() => {
+                let picked =
+                    self.open_options()[self.choice.min(self.open_options().len() - 1)].clone();
+                self.scroll = 0;
+                self.picker = None;
+                Action::Send(Control::Answer(picked))
+            }
+            // The arrows choose while there is nothing typed; once there is,
+            // the answer is the typed one and the arrows go back to the
+            // transcript. PageUp and PageDown scroll either way.
+            (KeyCode::Up, _) if self.choosing() => self.move_choice(false),
+            (KeyCode::Down, _) if self.choosing() => self.move_choice(true),
             // A menu row is what `Enter` takes, the same row `<Tab>` would:
             // typing `/he` and pressing Enter means `/help`, not "there is no
             // /he". A name typed in full is left exactly as typed, so `Enter`
@@ -2919,11 +2953,27 @@ impl Ui {
         for (at, entry) in entries.iter().enumerate().rev() {
             match entry {
                 Entry::Note { .. } => {}
-                Entry::Asked { question } => return Some((at, question.as_str())),
+                Entry::Asked { question, .. } => return Some((at, question.as_str())),
                 _ => return None,
             }
         }
         None
+    }
+
+    /// The answers the open question offered; empty when it offered none or
+    /// there is no open question.
+    fn open_options(&self) -> &[String] {
+        match self.open_question().map(|(at, _)| &self.chat.entries()[at]) {
+            Some(Entry::Asked { options, .. }) => options,
+            _ => &[],
+        }
+    }
+
+    /// Whether the keys choose among the card's options: the card is up, it
+    /// has options, and nothing has been typed that would be the answer
+    /// instead.
+    fn choosing(&self) -> bool {
+        self.composer.is_empty() && !self.open_options().is_empty() && self.card_shown()
     }
 
     /// Whether the question card is on the screen: a question is open and
@@ -2951,7 +3001,7 @@ impl Ui {
         let room = usize::from(self.size.rows).saturating_sub(top + self.bottom_rows());
         let text_w = usize::from(self.size.cols).saturating_sub(4).max(1);
         let lines: usize = question.lines().map(|l| wrap(l, text_w).len()).sum();
-        lines + 2 <= room
+        lines + self.open_options().len() + 2 <= room
     }
 
     /// How long the open question has waited, as the card says it.
@@ -2985,7 +3035,7 @@ impl Ui {
         let age = self.card_age();
         let mut title = format!(
             "{} the agent is asking",
-            self.glyphs.marker(&Entry::Asked { question: String::new() })
+            self.glyphs.marker(&Entry::Asked { question: String::new(), options: Vec::new() })
         );
         if !age.is_empty() {
             title.push_str(&format!("{}waiting {age}", self.glyphs.separator()));
@@ -2998,7 +3048,15 @@ impl Ui {
             edge(format!(" {}{}", b.horizontal.repeat(inner.saturating_sub(used)), b.top_right)),
         ]);
 
-        let keys = clip("answer below - Enter sends it", inner.saturating_sub(4), self.glyphs);
+        let options = self.open_options();
+        let sep = self.glyphs.separator();
+        let keys = if self.choosing() {
+            let arrows = if self.glyphs.unicode() { "\u{2191}\u{2193}" } else { "Up/Down" };
+            format!("{arrows} choose{sep}Enter sends{sep}or type")
+        } else {
+            "answer below - Enter sends it".to_owned()
+        };
+        let keys = clip(&keys, inner.saturating_sub(4), self.glyphs);
         let used = 3 + keys.chars().count();
         let bottom = StyledLine::new(vec![
             edge(format!("{}{} ", b.bottom_left, b.horizontal)),
@@ -3019,8 +3077,12 @@ impl Ui {
                 Span::colour(clip(&line, width, self.glyphs), p.attention).with(Attrs::BOLD),
             ])];
         }
-        if body.len() + 2 > cap {
-            body.truncate(cap - 2);
+        // The options before the question's tail: cut short, a question
+        // still reads as one, and the answers are what the keys act on. At
+        // least one line of the question stays.
+        let shown = options.len().min(cap - 3);
+        if body.len() + shown + 2 > cap {
+            body.truncate(cap - 2 - shown);
             // The last line shown says there is more; PageUp does not help
             // here, so the reader is told rather than left to guess.
             if let Some(last) = body.last_mut() {
@@ -3037,6 +3099,33 @@ impl Ui {
                 edge(b.vertical.to_owned()),
                 Span::plain(" "),
                 Span::plain(line).with(Attrs::BOLD),
+                Span::plain(" ".repeat(fill + 1)),
+                edge(b.vertical.to_owned()),
+            ]));
+        }
+        // Numbered as the transcript numbers them, one row each. The mark is
+        // drawn only while the arrows choose: with an answer typed, the marked
+        // option is not what Enter would send, and a mark would say it was.
+        let marking = self.choosing();
+        let choice = self.choice.min(options.len().saturating_sub(1));
+        for (n, option) in options.iter().take(shown).enumerate() {
+            let marked = marking && n == choice;
+            let lead = format!("{}. ", n + 1);
+            let room = text_w.saturating_sub(2 + lead.chars().count());
+            let text =
+                clip(&option.split_whitespace().collect::<Vec<_>>().join(" "), room, self.glyphs);
+            let fill = room.saturating_sub(text.chars().count());
+            let (mark, weight) = if marked {
+                (Span::colour(self.glyphs.select(), p.attention).with(Attrs::BOLD), Attrs::BOLD)
+            } else {
+                (Span::plain("  "), Attrs::empty())
+            };
+            out.push(StyledLine::new(vec![
+                edge(b.vertical.to_owned()),
+                Span::plain(" "),
+                mark,
+                Span::colour(lead, p.attention),
+                Span::plain(text).with(weight),
                 Span::plain(" ".repeat(fill + 1)),
                 edge(b.vertical.to_owned()),
             ]));
@@ -4886,7 +4975,7 @@ mod tests {
         assert!(composer_text(&fresh).contains("what this agent is for"));
 
         fresh.apply(Update::State(TaskState::AwaitingInput));
-        fresh.push(Entry::Asked { question: "May I commit?".to_owned() });
+        fresh.push(Entry::Asked { question: "May I commit?".to_owned(), options: Vec::new() });
         assert!(
             composer_text(&fresh).contains("answer"),
             "a run waiting on an answer must not ask for an objective: {:?}",
@@ -6448,6 +6537,10 @@ mod tests {
     // ---- the question card ----
 
     fn asking(question: &str) -> Ui {
+        asking_with(question, &[])
+    }
+
+    fn asking_with(question: &str, options: &[&str]) -> Ui {
         let (clock, now) = held();
         let mut ui = Ui::with_facts(SIZE, caps(), ready_facts());
         ui.set_clock(clock);
@@ -6458,7 +6551,10 @@ mod tests {
             failed: false,
         });
         ui.apply(Update::State(TaskState::AwaitingInput));
-        ui.push(Entry::Asked { question: question.to_owned() });
+        ui.push(Entry::Asked {
+            question: question.to_owned(),
+            options: options.iter().map(|&o| o.to_owned()).collect(),
+        });
         *now.lock().expect("the clock") += std::time::Duration::from_secs(41);
         ui.tick();
         ui
@@ -6485,6 +6581,63 @@ mod tests {
         assert!(rows[card + 1].contains("May I delete build/"), "{rows:?}");
         assert!(rows[card + 2].starts_with('\u{2570}'), "{:?}", rows[card + 2]);
         assert!(composer_text(&ui).contains("answer"), "{}", composer_text(&ui));
+    }
+
+    /// A question that offered answers lists them in the card, numbered, with
+    /// the first marked and the keys to choose named on the edge.
+    #[test]
+    fn the_card_lists_the_answers_offered_with_the_first_marked() {
+        let ui = asking_with("Rebase or merge?", &["Rebase onto main", "Merge"]);
+        let rows = texts(&ui);
+        let card = rows.iter().position(|r| r.contains("the agent is asking")).expect("card");
+        assert!(rows[card + 1].contains("Rebase or merge?"), "{rows:?}");
+        assert!(rows[card + 2].contains("\u{25b8} 1. Rebase onto main"), "{:?}", rows[card + 2]);
+        assert!(rows[card + 3].contains("  2. Merge"), "{:?}", rows[card + 3]);
+        assert!(!rows[card + 3].contains('\u{25b8}'), "one mark: {:?}", rows[card + 3]);
+        assert!(rows[card + 4].contains("choose"), "{:?}", rows[card + 4]);
+        assert!(rows[card + 4].contains("or type"), "{:?}", rows[card + 4]);
+    }
+
+    /// Down then Enter on an empty composer answers with the second option,
+    /// as the option's own text.
+    #[test]
+    fn arrows_choose_and_enter_sends_the_chosen_answer() {
+        let mut ui = asking_with("Rebase or merge?", &["Rebase", "/merge"]);
+        assert_eq!(ui.key(Key::plain(KeyCode::Down)), Action::Handled);
+        let rows = texts(&ui);
+        assert!(rows.iter().any(|r| r.contains("\u{25b8} 2. /merge")), "{rows:?}");
+        // An option starting with a slash is still an answer, not a command.
+        assert_eq!(
+            ui.key(Key::plain(KeyCode::Enter)),
+            Action::Send(Control::Answer("/merge".to_owned()))
+        );
+        // Wrapping: Up from the first is the last.
+        let mut ui = asking_with("q?", &["a", "b", "c"]);
+        assert_eq!(ui.key(Key::plain(KeyCode::Up)), Action::Handled);
+        assert_eq!(ui.key(Key::plain(KeyCode::Enter)), Action::Send(Control::Answer("c".into())));
+    }
+
+    /// Typing makes the typed line the answer: the mark goes, Enter sends
+    /// what was typed, and the arrows are the transcript's again.
+    #[test]
+    fn typing_answers_in_your_own_words_instead() {
+        let mut ui = asking_with("Rebase or merge?", &["Rebase", "Merge"]);
+        typed(&mut ui, "neither");
+        let screen = above_composer(&ui);
+        assert!(!screen.contains('\u{25b8}'), "no mark while typing: {screen}");
+        assert!(screen.contains("1. Rebase"), "the options stay listed: {screen}");
+        assert!(screen.contains("answer below - Enter sends it"), "{screen}");
+        assert_eq!(
+            ui.key(Key::plain(KeyCode::Enter)),
+            Action::Send(Control::Answer("neither".to_owned()))
+        );
+    }
+
+    /// With no options, Enter on an empty composer is what it always was.
+    #[test]
+    fn a_question_without_options_sends_nothing_on_an_empty_enter() {
+        let mut ui = asking("May I commit?");
+        assert_eq!(ui.key(Key::plain(KeyCode::Enter)), Action::Ignored);
     }
 
     /// The answer ends the card, and the question goes back into the record.
@@ -6541,7 +6694,7 @@ mod tests {
         let mut ui = Ui::with_facts(SIZE, caps(), ready_facts());
         ui.set_clock(clock);
         ui.apply(Update::State(TaskState::AwaitingInput));
-        ui.push(Entry::Asked { question: "ok?".to_owned() });
+        ui.push(Entry::Asked { question: "ok?".to_owned(), options: Vec::new() });
         let mut backend = artm_term::NullBackend::new(SIZE);
         ui.tick();
         let _ = ui.draw(&mut backend).expect("draw");

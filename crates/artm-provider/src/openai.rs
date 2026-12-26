@@ -166,9 +166,18 @@ pub fn translate_tools(tools: ToolSet) -> Vec<Value> {
                 "question": {
                     "type": "string",
                     "description": "The question, in full. The human may not have been watching."
+                },
+                // The Anthropic schema's twin; see `conv.rs` for why it is
+                // required and nullable.
+                "options": {
+                    "anyOf": [
+                        { "type": "array", "items": { "type": "string" } },
+                        { "type": "null" }
+                    ],
+                    "description": "Answers the human can pick from, when the question has a few likely ones: short, distinct, in the order to show them. At most 9. null when the answer is open-ended. The human can always answer in their own words instead."
                 }
             },
-            "required": ["question"],
+            "required": ["question", "options"],
             "additionalProperties": false
         }),
     ));

@@ -673,7 +673,7 @@ and the set of kinds is closed because `artm-run`'s turn decision is:
 | what the person said | `»` and the text, the one thing not elided |
 | the model's prose | `·` and the text, wrapped to the terminal |
 | a command it ran | `$` and the argv, then its output elided per the chat's rules, then its exit status |
-| a question | a card above the composer while it is open (below); `?` and the question in the transcript once answered |
+| a question | a card above the composer while it is open (below); `?` and the question in the transcript once answered, with any options it offered numbered under it |
 | an end | `✓` or `✗`, and the reason |
 | artm's own voice | `~`, and never anything a model wrote |
 
@@ -689,6 +689,16 @@ and the set of kinds is closed because `artm-run`'s turn decision is:
   twice; a question too tall for the card is cut there with `…` and kept in
   the transcript. A command waiting for approval, an endpoint to confirm, a
   list being chosen from and the `/` menu each outrank the card.
+- **A question that offered answers lists them in the card**, numbered, one
+  row each, the first marked with `▸`. While the composer is empty, Up and
+  Down move the mark (wrapping) and Enter sends the marked option's text as
+  the answer, straight out rather than through command parsing, so an option
+  that starts with `/` is still an answer. The bottom edge then reads
+  `↑↓ choose · Enter sends · or type`. Typing anything makes the typed line the
+  answer: the mark goes, the edge goes back to `answer below - Enter sends it`,
+  and the arrows scroll the transcript again. When the card is short of rows
+  the question's tail is cut before the options are. Options survive a
+  restart: they are read back from the stored `ask_user` call.
 - **The status row always says the model, the worktree and the sandbox**, and
   during a turn what the turn is doing and for how long. A user who cannot see
   which model is answering cannot audit the bill.

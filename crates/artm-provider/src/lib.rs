@@ -81,7 +81,7 @@ pub use conv::{Conversation, Message, OutputBrief, Role, SystemPrompt, ToolSet};
 pub use decision::{
     Decision, Derivation, Refusal, RefusalKind, StopReason, TurnDecision, confidence_for,
 };
-pub use interpret::{CallFacts, CommandPolicy, interpret};
+pub use interpret::{ASK_OPTIONS_MAX, CallFacts, CommandPolicy, ask_options, interpret};
 pub use model::{Effort, Model};
 pub use models::{Listing, VendorModels};
 pub use openai::{OpenAiConfig, OpenAiProvider};

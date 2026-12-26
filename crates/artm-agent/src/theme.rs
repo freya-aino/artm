@@ -437,7 +437,7 @@ mod tests {
             Entry::You { text: String::new() },
             Entry::Said { text: String::new() },
             Entry::Ran { command: String::new(), outcome: String::new(), failed: false },
-            Entry::Asked { question: String::new() },
+            Entry::Asked { question: String::new(), options: Vec::new() },
             Entry::Done { summary: String::new() },
             Entry::Stopped { reason: String::new() },
             Entry::Note { text: String::new() },
@@ -558,7 +558,10 @@ mod tests {
         let p = Palette::default();
         assert!(p.entry_colour(&Entry::Said { text: String::new() }).is_default());
         assert!(p.entry_text(&Entry::Said { text: String::new() }).is_default());
-        assert!(!p.entry_colour(&Entry::Asked { question: String::new() }).is_default());
+        assert!(
+            !p.entry_colour(&Entry::Asked { question: String::new(), options: Vec::new() })
+                .is_default()
+        );
     }
 
     /// Only the three states a user has to act on get a colour.

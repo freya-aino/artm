@@ -703,8 +703,8 @@ pub fn entries_for(step: &Step) -> Vec<Entry> {
     }
     match step {
         Step::Continued { .. } => {}
-        Step::Suspended { question, .. } => {
-            out.push(Entry::Asked { question: question.clone() });
+        Step::Suspended { question, options, .. } => {
+            out.push(Entry::Asked { question: question.clone(), options: options.clone() });
         }
         Step::Finished { summary, .. } => out.push(Entry::Done { summary: summary.clone() }),
         Step::Stopped { reason, .. } => out.push(Entry::Stopped { reason: reason.clone() }),
@@ -1678,7 +1678,7 @@ mod tests {
         let updates = transcript(vec![asks("May I force-push?")], vec![], vec![]);
         let entries = entries(&updates);
         assert!(
-            matches!(entries.last(), Some(Entry::Asked { question }) if question.contains("force-push")),
+            matches!(entries.last(), Some(Entry::Asked { question, .. }) if question.contains("force-push")),
             "{entries:?}"
         );
         // The control channel was dropped, so the loop ended rather than
@@ -1768,20 +1768,27 @@ mod tests {
         let text = "Green. Shall I commit this?";
         let step = Step::Suspended {
             question: text.to_owned(),
+            options: Vec::new(),
             report: TurnReport { said: Some(format!("{text}\n")), ..TurnReport::default() },
         };
         match entries_for(&step).as_slice() {
-            [Entry::Asked { question }] => assert_eq!(question, text),
+            [Entry::Asked { question, .. }] => assert_eq!(question, text),
             other => panic!("{other:?}"),
         }
         // Prose that says something the question does not is kept.
         let step = Step::Suspended {
             question: "Commit it?".to_owned(),
+            options: vec!["Commit".to_owned(), "Not yet".to_owned()],
             report: TurnReport {
                 said: Some("Both links fixed.".to_owned()),
                 ..TurnReport::default()
             },
         };
         assert_eq!(entries_for(&step).len(), 2, "{:?}", entries_for(&step));
+        // And the answers it offered reach the entry the screen draws.
+        assert!(matches!(
+            entries_for(&step).last(),
+            Some(Entry::Asked { options, .. }) if options == &["Commit", "Not yet"]
+        ));
     }
 }

@@ -124,7 +124,9 @@ pub enum Step {
     Continued { state: TaskState, report: TurnReport },
     /// The model called `ask_user`. The run is `AwaitingInput` and the shell is
     /// free.
-    Suspended { question: String, report: TurnReport },
+    ///
+    /// `options` are the answers it offered to choose from, empty for none.
+    Suspended { question: String, options: Vec<String>, report: TurnReport },
     /// The model called `finish`. The run is `Finished`, which is not terminal.
     Finished { summary: String, report: TurnReport },
     /// artm stopped the run: a refusal, a ceiling, or a shell that cannot be
@@ -194,7 +196,11 @@ pub async fn step(
     // are empty: no turn was taken, and a report is about a turn.
     if run.is_suspended() {
         return Ok(match run.question() {
-            Some(q) => Step::Suspended { question: q.to_owned(), report: TurnReport::default() },
+            Some(q) => Step::Suspended {
+                question: q.to_owned(),
+                options: run.options().to_vec(),
+                report: TurnReport::default(),
+            },
             None => Step::Finished {
                 summary: run.summary().unwrap_or_default().to_owned(),
                 report: TurnReport::default(),
@@ -265,11 +271,11 @@ pub async fn step(
             Ok(Step::Continued { state: run.state(), report })
         }
         None => match &decision.decision {
-            Decision::Act(artm_shell::TurnIntent::Question { text }) => {
+            Decision::Act(artm_shell::TurnIntent::Question { text, options }) => {
                 // The shell is left alone: a question never touches the PTY,
                 // and the outstanding `ask_user` call is answered by the human,
                 // through `Run::answer`.
-                Ok(Step::Suspended { question: text.clone(), report })
+                Ok(Step::Suspended { question: text.clone(), options: options.clone(), report })
             }
             Decision::Act(artm_shell::TurnIntent::Done { summary }) => {
                 Ok(Step::Finished { summary: summary.clone(), report })
@@ -575,8 +581,9 @@ mod tests {
                 .expect("a scripted turn");
 
         match &step {
-            Step::Suspended { question, report } => {
+            Step::Suspended { question, options, report } => {
                 assert_eq!(question, "May I force-push?");
+                assert!(options.is_empty(), "it offered no answers");
                 assert_eq!(report.command, None, "nothing was dispatched");
                 assert_eq!(report.outcome, None);
             }
@@ -584,6 +591,31 @@ mod tests {
         }
         assert_eq!(run.state(), TaskState::AwaitingInput);
         assert!(shell.dispatched.is_empty(), "a question never touches the shell");
+    }
+
+    /// The answers a question offered reach the step, and stay with the run
+    /// while it waits: asking again where it is gives them again.
+    #[test]
+    fn a_question_carries_its_options_into_the_step_and_the_run() {
+        let mut run = run_with("fix the build");
+        let offered = body(json!([{
+            "type": "tool_use", "id": "toolu_2", "name": "ask_user",
+            "input": { "question": "Rebase or merge?", "options": ["Rebase", "Merge"] }
+        }]));
+        let mut provider = ReplayProvider::new(Model::Opus55, vec![offered]);
+        let mut shell = StubShell::new("");
+        let first =
+            block_on(step(&mut run, &mut provider, &mut shell, Shape::default(), Instant::now()))
+                .expect("a scripted turn");
+        assert!(
+            matches!(&first, Step::Suspended { options, .. } if options == &["Rebase", "Merge"]),
+            "{first:?}"
+        );
+        assert_eq!(run.options(), ["Rebase", "Merge"]);
+        let again =
+            block_on(step(&mut run, &mut provider, &mut shell, Shape::default(), Instant::now()))
+                .expect("already suspended");
+        assert!(matches!(&again, Step::Suspended { options, .. } if options.len() == 2));
     }
 
     /// The step a run is already in describes the run, not a turn, so its

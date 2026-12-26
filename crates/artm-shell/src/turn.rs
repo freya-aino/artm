@@ -36,7 +36,12 @@ pub enum TurnIntent {
         async_after: Option<Duration>,
     },
     /// Ask the human something and wait. Never reaches the shell.
-    Question { text: String },
+    ///
+    /// `options` are answers the model offered to choose from, in its order,
+    /// and empty when it offered none. A person may still answer in their own
+    /// words: the options are a convenience for the common answer, never a
+    /// closed list.
+    Question { text: String, options: Vec<String> },
     /// The run is over. Never reaches the shell.
     Done { summary: String },
 }
@@ -219,7 +224,9 @@ mod tests {
     #[test]
     fn only_a_command_needs_the_shell() {
         assert!(TurnIntent::Command { command: "ls".into(), async_after: None }.needs_shell());
-        assert!(!TurnIntent::Question { text: "which db?".into() }.needs_shell());
+        assert!(
+            !TurnIntent::Question { text: "which db?".into(), options: Vec::new() }.needs_shell()
+        );
         assert!(!TurnIntent::Done { summary: "done".into() }.needs_shell());
     }
 

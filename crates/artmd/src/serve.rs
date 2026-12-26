@@ -196,6 +196,9 @@ pub async fn serve(
     saver.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut current_interval = frame;
     let mut state_writer = Saver::default();
+    // Finished `git worktree add`s, from an adder that runs them off this
+    // thread. `None` for one that answers inline, which never needs reading.
+    let mut worktree_adds = daemon.take_worktree_completions();
 
     let started = daemon.started(now_ms());
     dispatch(&mut daemon, &mut handles, started);
@@ -258,6 +261,15 @@ pub async fn serve(
             // repaint every sidebar in the process.
             Some(sample) = samples.recv() => {
                 daemon.worktree_sampled(sample, now_ms());
+            }
+
+            // A worktree an agent was waiting for. The spawn it was made for
+            // finishes now, and so does the asking client's answer; the
+            // `worktree.post_create` hook it queues runs like any other.
+            Some(added) = next_add(&mut worktree_adds) => {
+                let out = daemon.worktree_added(added, now_ms());
+                dispatch(&mut daemon, &mut handles, out);
+                run_hooks(daemon.take_hooks(), &hook_specs);
             }
 
             Some(reply) = deferred.recv() => {
@@ -389,6 +401,16 @@ pub async fn serve(
     drop(handles);
     tracing::info!("artmd is stopping");
     Ok(())
+}
+
+/// The next finished worktree add, or never, for an adder with no channel.
+async fn next_add(
+    rx: &mut Option<mpsc::UnboundedReceiver<crate::addwt::Added>>,
+) -> Option<crate::addwt::Added> {
+    match rx {
+        Some(rx) => rx.recv().await,
+        None => std::future::pending().await,
+    }
 }
 
 /// How long the loop waits for the connection tasks to flush what it queued.

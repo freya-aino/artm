@@ -174,6 +174,20 @@ pub const JOURNAL_CAPACITY: usize = 4096;
 /// anyway: `cgroup: None` at a call site now says *this pane is not a run*
 /// rather than being the seventh `None` in a row.
 /// What [`Daemon::launch_harness`] needs, named rather than positional.
+/// A harness spawn whose worktree is being made off the loop.
+///
+/// Everything [`Daemon::worktree_added`] needs to finish the request, copied
+/// when it arrived. The harness is held by name and looked up again on
+/// completion, so a reload in between starts what the configuration says then
+/// or refuses by name.
+#[derive(Debug, Clone)]
+struct PendingAdd {
+    client: ClientId,
+    session: SessionId,
+    harness: String,
+    label: Option<String>,
+}
+
 struct Launch<'a> {
     client: ClientId,
     session: SessionId,
@@ -309,6 +323,12 @@ pub struct Daemon {
     /// it is the one thing in here that reaches for another program, and a test
     /// must be able to drive both answers without a repository.
     git: Box<dyn artm_worktree::GitBackend>,
+    /// Who runs `git worktree add`: on a blocking thread in production, inline
+    /// through [`Self::git`] in tests. See [`crate::addwt`].
+    adder: Box<dyn crate::addwt::Adder>,
+    /// Harness spawns waiting on their worktree, by ticket.
+    pending_adds: BTreeMap<u64, PendingAdd>,
+    next_ticket: u64,
     /// Incremented whenever the daemon's view of a session is rebuilt, so a
     /// delta computed against the old layout is discarded rather than applied
     /// to the new one.
@@ -440,6 +460,9 @@ impl Daemon {
             coalesced: 0,
             pending_restarts: Vec::new(),
             git,
+            adder: Box::new(crate::addwt::InlineAdder),
+            pending_adds: BTreeMap::new(),
+            next_ticket: 0,
             epoch: 1,
             areas: BTreeMap::new(),
             pending_size: BTreeMap::new(),
@@ -919,6 +942,26 @@ impl Daemon {
     pub fn with_remover(mut self, remover: Box<dyn crate::remove::Remover>) -> Self {
         self.remover = remover;
         self
+    }
+
+    /// Give this daemon a way to make worktrees off the loop thread.
+    ///
+    /// The default makes them inline through the injected git backend, which
+    /// is what a test with a scripted `git` wants and what production must not
+    /// do: `git worktree add` on a large repository is seconds of every
+    /// session in the daemon standing still.
+    #[must_use]
+    pub fn with_adder(mut self, adder: Box<dyn crate::addwt::Adder>) -> Self {
+        self.adder = adder;
+        self
+    }
+
+    /// The channel finished worktree adds arrive on, for `serve` to read.
+    /// `None` for an adder that answers inline.
+    pub fn take_worktree_completions(
+        &mut self,
+    ) -> Option<tokio::sync::mpsc::UnboundedReceiver<crate::addwt::Added>> {
+        self.adder.completions()
     }
 
     /// Give this daemon a way to sample what is in its worktrees.
@@ -2265,50 +2308,125 @@ impl Daemon {
         // The worktree first: it is the part that can fail for reasons outside
         // artm, and a pane created before it would have to be unwound.
         let wants_worktree = spec.worktree || branch.is_some();
-        let cwd = if wants_worktree {
+        if wants_worktree {
             let branch = branch.map_or_else(
                 || format!("artm/{}-{}", spec.name, self.runs.next_slot()),
                 ToOwned::to_owned,
             );
-            match self.make_worktree(&session_cwd, &session_name, &branch, now_ms) {
-                Ok(path) => {
-                    // The worktree exists; the hook that wants to touch it runs
-                    // off this thread, so the pane is spawned without waiting
-                    // for it. A hook that must finish *before* the agent starts
-                    // is `run.pre_start`, which the agent's own process runs
-                    // inside the run's sandbox — that ordering is available and
-                    // this one is not, which is a distinction worth keeping
-                    // rather than papering over by blocking here.
-                    self.queue_hook("worktree.post_create", session, &path, Some(&branch));
-                    path
-                }
-                Err(e) => {
-                    return self.fail(
-                        client,
-                        ErrorCode::Refused,
-                        format!(
-                            "harness {harness:?} wants a worktree of its own and this session \
-                             cannot have one: {e}. Set `worktree = false` on the harness to run \
-                             it in {} instead.",
-                            session_cwd.display()
-                        ),
-                    );
-                }
-            }
-        } else {
-            session_cwd.clone()
-        };
+            let job = match self.plan_worktree(&session_cwd, &session_name, &branch) {
+                Ok(job) => job,
+                Err(e) => return self.refuse_worktree(client, harness, &session_cwd, &e),
+            };
+            // Handed off rather than run here: `git worktree add` checks out a
+            // whole tree, and this thread serves every session. An adder that
+            // answers at once (the tests' inline one) is finished right away;
+            // the real one answers later through `serve`, and the client's
+            // reply goes out then.
+            let ticket = self.next_ticket;
+            self.next_ticket = self.next_ticket.wrapping_add(1);
+            self.pending_adds.insert(
+                ticket,
+                PendingAdd {
+                    client,
+                    session,
+                    harness: harness.to_owned(),
+                    label: label.map(ToOwned::to_owned),
+                },
+            );
+            return match self.adder.add(ticket, job, &*self.git) {
+                Some(done) => self.worktree_added(done, now_ms),
+                None => Vec::new(),
+            };
+        }
 
-        let worktree =
-            if wants_worktree { None } else { self.reg.get(session).and_then(|s| s.worktree) };
+        let worktree = self.reg.get(session).and_then(|s| s.worktree);
         self.launch_harness(Launch {
             client,
             session,
             spec: &spec,
             label,
-            cwd: &cwd,
+            cwd: &session_cwd,
             size,
             worktree,
+            run_dir: None,
+            now_ms,
+        })
+    }
+
+    /// The refusal for a harness that wants a worktree and cannot have one.
+    fn refuse_worktree(
+        &mut self,
+        client: ClientId,
+        harness: &str,
+        session_cwd: &std::path::Path,
+        e: &dyn std::fmt::Display,
+    ) -> Vec<Out> {
+        self.fail(
+            client,
+            ErrorCode::Refused,
+            format!(
+                "harness {harness:?} wants a worktree of its own and this session cannot have \
+                 one: {e}. Set `worktree = false` on the harness to run it in {} instead.",
+                session_cwd.display()
+            ),
+        )
+    }
+
+    /// A worktree add finished: record it and start the harness, or tell the
+    /// client why not.
+    ///
+    /// Called inline for an adder that answers at once, and by `serve` for one
+    /// that answered later. Everything about the session is read again here
+    /// rather than trusted from the request, because seconds may have passed:
+    /// the session may be gone, resized, or reloaded without the harness.
+    pub fn worktree_added(&mut self, done: crate::addwt::Added, now_ms: u64) -> Vec<Out> {
+        let Some(pending) = self.pending_adds.remove(&done.ticket) else {
+            tracing::warn!(ticket = done.ticket, "a worktree add finished for nothing pending");
+            return Vec::new();
+        };
+        let PendingAdd { client, session, harness, label } = pending;
+        let crate::addwt::Added { job, result, .. } = done;
+        if let Err(e) = result {
+            return self.refuse_worktree(client, &harness, &job.repo, &e);
+        }
+        // The worktree exists; record it before anything else can fail, so
+        // `artm worktree rm` can name what git made even if the spawn below
+        // is refused.
+        self.record_worktree(&job, now_ms);
+        let Some(s) = self.reg.get(session) else {
+            return self.fail(
+                client,
+                ErrorCode::NotFound,
+                format!(
+                    "session {session} ended while its worktree was being made; the worktree is \
+                     at {} and `artm worktree ls` lists it",
+                    job.path.display()
+                ),
+            );
+        };
+        let size = s.panes.values().next().map_or(Size::new(80, 24), |p| p.grid.size());
+        let Some(spec) = self.cfg.config.harness.iter().find(|h| h.name == harness).cloned() else {
+            return self.fail(
+                client,
+                ErrorCode::NotFound,
+                format!("no harness named {harness:?} any more; the configuration was reloaded"),
+            );
+        };
+        // The hook that wants to touch the worktree runs off this thread, so
+        // the pane is spawned without waiting for it. A hook that must finish
+        // *before* the agent starts is `run.pre_start`, which the agent's own
+        // process runs inside the run's sandbox — that ordering is available
+        // and this one is not, which is a distinction worth keeping rather than
+        // papering over by blocking here.
+        self.queue_hook("worktree.post_create", session, &job.path, Some(&job.branch));
+        self.launch_harness(Launch {
+            client,
+            session,
+            spec: &spec,
+            label: label.as_deref(),
+            cwd: &job.path,
+            size,
+            worktree: None,
             run_dir: None,
             now_ms,
         })
@@ -2527,18 +2645,16 @@ impl Daemon {
         floor
     }
 
-    /// Make a worktree for an agent to work in, or say why not.
+    /// Work out the worktree an agent would get, without making it.
     ///
-    /// The git backend is injected for the same reason the launcher is: this is
-    /// the one operation in the daemon that reaches for another program, and a
-    /// test must be able to drive the refusal path without a repository.
-    fn make_worktree(
-        &mut self,
+    /// The pure half of making one: the path from the configured template.
+    /// The `git` half runs through [`crate::addwt`], off this thread.
+    fn plan_worktree(
+        &self,
         repo: &std::path::Path,
         workspace_name: &str,
         branch: &str,
-        now_ms: u64,
-    ) -> Result<std::path::PathBuf> {
+    ) -> Result<crate::addwt::AddJob> {
         let cfg = &self.cfg.config.worktree;
         let root = cfg.root.clone().unwrap_or_else(|| self.cfg.paths.worktree_root());
         let path = artm_worktree::worktree::worktree_path(
@@ -2547,23 +2663,27 @@ impl Daemon {
             workspace_name,
             branch,
         )?;
-        // `list_worktrees` is the cheapest question that fails for every reason
-        // a worktree cannot be made here: not a repository, no git, a git too
-        // old. Asking it first means the refusal names the cause instead of
-        // being whatever `worktree add` said.
-        self.git.list_worktrees(repo)?;
-        self.git.add_worktree(repo, &path, branch, Some(&cfg.default_from))?;
-        // Recorded, because a worktree artm made and cannot name is a worktree
-        // artm cannot remove: `artm worktree rm` takes an id, and this is where
-        // the id comes from. `WorktreeId` on the wire carried `None` for every
-        // session and every agent until this line existed.
+        Ok(crate::addwt::AddJob {
+            repo: repo.to_path_buf(),
+            path,
+            branch: branch.to_owned(),
+            from: cfg.default_from.clone(),
+        })
+    }
+
+    /// Record a worktree `git` has just made.
+    ///
+    /// Recorded, because a worktree artm made and cannot name is a worktree
+    /// artm cannot remove: `artm worktree rm` takes an id, and this is where
+    /// the id comes from.
+    fn record_worktree(&mut self, job: &crate::addwt::AddJob, now_ms: u64) {
         let id = self.worktrees.next_id();
         self.worktrees.insert(crate::worktrees::WorktreeRecord::new(
             artm_worktree::Worktree {
                 id,
                 workspace: WorkspaceId::from_parts(0, 1),
-                path: path.clone(),
-                branch: Some(branch.to_owned()),
+                path: job.path.clone(),
+                branch: Some(job.branch.clone()),
                 // Not asked for. The head sha would be one more `git` call at
                 // the moment a user is waiting for an agent to appear, and
                 // nothing in the removal rails reads it. Empty says "not
@@ -2571,16 +2691,15 @@ impl Daemon {
                 // `branch: None` would mean.
                 head: String::new(),
                 origin: artm_worktree::worktree::Origin::CreatedByArtm {
-                    from_ref: cfg.default_from.clone(),
+                    from_ref: job.from.clone(),
                 },
                 locked: false,
                 created_ms: now_ms,
                 last_seen_ms: now_ms,
                 status: None,
             },
-            repo.to_path_buf(),
+            job.repo.clone(),
         ));
-        Ok(path)
     }
 
     /// Interrupt or kill an agent that is a child in a pane.
@@ -9903,5 +10022,74 @@ pub(crate) mod tests {
         assert_eq!(d.areas.get(&session), Some(&bound), "a resize is clamped");
         assert!(size(&d).cols <= MAX_COLS && size(&d).rows <= MAX_ROWS, "{:?}", size(&d));
         assert_eq!(clamp_client_size(Size::new(200, 50)), Size::new(200, 50), "a real one is not");
+    }
+
+    // ---- worktree adds off the loop ----
+
+    /// An adder that takes the job and answers later, like the real one.
+    #[derive(Debug, Default)]
+    struct DeferringAdder {
+        jobs: std::rc::Rc<std::cell::RefCell<Vec<(u64, crate::addwt::AddJob)>>>,
+    }
+
+    impl crate::addwt::Adder for DeferringAdder {
+        fn add(
+            &mut self,
+            ticket: u64,
+            job: crate::addwt::AddJob,
+            _git: &dyn artm_worktree::GitBackend,
+        ) -> Option<crate::addwt::Added> {
+            self.jobs.borrow_mut().push((ticket, job));
+            None
+        }
+    }
+
+    /// `git worktree add` used to run inside `handle`, so starting an agent
+    /// froze every session until the checkout finished. Now the request
+    /// returns at once with nothing started, and the spawn completes when the
+    /// add does.
+    #[test]
+    fn a_harness_worktree_is_made_off_the_loop_and_the_spawn_finishes_when_it_lands() {
+        let adder = DeferringAdder::default();
+        let jobs = std::rc::Rc::clone(&adder.jobs);
+        let mut d = daemon_with_harness(harness_spec("claude", true), ScriptedGit::default())
+            .with_adder(Box::new(adder));
+        let c = join(&mut d);
+        let session = create(&mut d, c, "work");
+        let msg = |label: &str| ClientMsg::SpawnHarness {
+            session,
+            harness: "claude".to_owned(),
+            label: Some(label.to_owned()),
+            branch: None,
+        };
+
+        let out = d.handle(c, &msg("first"), 20);
+        assert!(out.is_empty(), "nothing is owed until git answers: {out:?}");
+        assert_eq!(d.runs.len(), 0, "and nothing was started");
+        let (ticket, job) = jobs.borrow()[0].clone();
+        assert!(job.branch.starts_with("artm/claude-"), "{job:?}");
+
+        let out =
+            d.worktree_added(crate::addwt::Added { ticket, job: job.clone(), result: Ok(()) }, 30);
+        assert!(!only(&out, c).iter().any(|m| matches!(m, DaemonMsg::Error { .. })), "{out:?}");
+        let run = d.runs.iter().next().expect("the spawn finished");
+        assert_eq!(run.label.as_deref(), Some("first"));
+        assert_eq!(d.worktree_listing().len(), 1, "and the worktree is recorded");
+
+        // A failed add is a refusal, with git's sentence in it.
+        d.handle(c, &msg("second"), 40);
+        let (ticket, job) = jobs.borrow()[1].clone();
+        let out = d.worktree_added(
+            crate::addwt::Added { ticket, job, result: Err("not a git repository".to_owned()) },
+            50,
+        );
+        assert!(
+            only(&out, c).iter().any(|m| matches!(
+                m,
+                DaemonMsg::Error { code: ErrorCode::Refused, text } if text.contains("not a git repository")
+            )),
+            "{out:?}"
+        );
+        assert_eq!(d.runs.len(), 1, "and nothing more was started");
     }
 }

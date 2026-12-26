@@ -156,6 +156,9 @@ fn run(args: &Args) -> Result<()> {
     let mut daemon = Daemon::new((*shared).clone(), supervisor, prober, now)
         .with_remover(Box::new(artmd::RealRemover::new(deferred_tx, removed_tx)))
         .with_sampler(Box::new(artmd::RealSampler::new(sample_tx)))
+        // `git worktree add` off the loop thread: a checkout of a large
+        // repository is seconds every other session would otherwise stand still.
+        .with_adder(Box::new(artmd::RealAdder::new()))
         .with_cgroups(cgroups);
 
     let loaded_state = persist::load(&state_dir, &args.session, now);

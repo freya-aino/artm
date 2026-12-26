@@ -33,7 +33,7 @@ pub struct Unhandled {
 ///
 /// `vte` with its `std` feature buffers an OSC payload in a `Vec` with no cap,
 /// so `printf '\e]0;'; yes` used to grow the daemon until something killed it.
-/// The grid therefore tracks OSC length itself ([`OscGuard`]) and, past this
+/// The grid therefore tracks OSC length itself (`OscGuard`) and, past this
 /// many bytes, aborts the sequence and discards the rest of it unparsed. Sixteen
 /// KiB is four times the longest title kept ([`crate::grid::MAX_TITLE_BYTES`])
 /// and comfortably longer than any OSC 8 hyperlink; OSC 52 clipboard payloads

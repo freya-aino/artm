@@ -266,7 +266,7 @@ impl Grid {
     /// across calls — which it must, since a sequence can straddle a read
     /// boundary.
     ///
-    /// The bytes pass through an [`OscGuard`] first, because `vte` buffers an
+    /// The bytes pass through an `OscGuard` first, because `vte` buffers an
     /// OSC string without limit. Past
     /// [`MAX_OSC_BYTES`](crate::perform::MAX_OSC_BYTES) the grid hands the
     /// parser a CAN, which ends the string, discards the truncated dispatch that

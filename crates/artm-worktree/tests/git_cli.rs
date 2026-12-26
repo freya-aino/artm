@@ -430,6 +430,21 @@ fn a_worktree_pinned_to_the_wrong_repository_is_refused() {
     git.status_in(&repo, &repo).expect("the primary worktree");
 }
 
+/// The pane's file list is pinned the same way when its caller knows the
+/// repository: artm-agent records it beside the run and passes it here.
+#[test]
+fn file_changes_in_refuses_a_worktree_of_another_repository() {
+    let Some((_s2, other, _)) = repo("files-in-other") else { return };
+    let Some((s, repo, git)) = repo("files-in") else { return };
+    let wt = s.path().join("wt-files-in");
+    git.add_worktree(&repo, &wt, "feat/files-in", Some("main")).expect("add");
+    std::fs::write(wt.join("new.txt"), "x\n").expect("write");
+    let err = git.file_changes_in(&other, &wt).expect_err("not this repository's worktree");
+    assert!(err.to_string().contains("different repository"), "{err}");
+    let files = git.file_changes_in(&repo, &wt).expect("its own repository is fine");
+    assert!(files.iter().any(|f| f.path == "new.txt"), "{files:?}");
+}
+
 /// The removal rail must not read a git failure as zero: a stash list that
 /// cannot be read is an unknown, and an unknown refuses the removal.
 #[test]

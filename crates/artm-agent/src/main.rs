@@ -294,7 +294,12 @@ fn run(cli: Cli) -> Result<()> {
             artm_worktree_root(&loaded).as_deref(),
             |wt| {
                 use artm_worktree::GitBackend as _;
-                let listed = artm_worktree::worktree::GitCli::new().list_worktrees(wt)?;
+                // Asked of the repository the worktree was made in, when the
+                // facts name one: git run *in* the worktree would read a
+                // `.git` the sandbox could have planted. Facts from before the
+                // repository was recorded fall back to asking the worktree.
+                let ask = prior.repo.as_deref().unwrap_or(wt);
+                let listed = artm_worktree::worktree::GitCli::new().list_worktrees(ask)?;
                 Ok(listed.into_iter().map(|(p, _, _)| p).collect())
             },
         )?;
@@ -402,6 +407,18 @@ fn run(cli: Cli) -> Result<()> {
         notes.push(format!("{ran} run.pre_start hook(s) ran"));
     }
 
+    // The repository this run's worktree was made in, which every later host
+    // git call against the worktree is checked against. A fresh worktree was
+    // made from `here`; a resumed one carries what its facts recorded (nothing,
+    // for facts written before this was). A run started in place has none: the
+    // sandbox can write `here` itself, so there is nothing outside its reach
+    // to anchor to.
+    let repo: Option<PathBuf> = match &prior {
+        Some(p) => p.repo.clone(),
+        None if worktree != here => Some(here.clone()),
+        None => None,
+    };
+
     // Written beside the transcript, so a later process can tell which tree
     // this run's commands were in. Written for a resumed run too: the facts
     // are the same ones, and rewriting them is how a run directory stays
@@ -410,8 +427,9 @@ fn run(cli: Cli) -> Result<()> {
     // A failure here costs recoverability and not the run, which is the same
     // trade the transcript makes: it is said in the chat and the agent carries
     // on.
-    if let Err(e) =
-        artm_run::RunFacts::new(worktree.clone(), branch.clone(), worktree != here).write(&run_dir)
+    if let Err(e) = artm_run::RunFacts::new(worktree.clone(), branch.clone(), worktree != here)
+        .with_repo(repo.clone())
+        .write(&run_dir)
     {
         notes.push(format!(
             "this run's worktree is not written down, so it cannot be carried on later: {e}"
@@ -508,6 +526,7 @@ fn run(cli: Cli) -> Result<()> {
             path: worktree.clone(),
             branch: branch.clone(),
             is_worktree: worktree != here,
+            repo: repo.clone(),
         },
         chosen,
     };
@@ -1526,6 +1545,7 @@ fn one_vendor(vendor: &artm_provider::Vendor, listing: &artm_provider::Listing) 
 /// said before rather than claiming the tree went clean.
 fn watch_changes(
     path: std::path::PathBuf,
+    repo: Option<std::path::PathBuf>,
 ) -> (mpsc::UnboundedReceiver<Update>, mpsc::UnboundedSender<()>) {
     let (tx, rx) = mpsc::unbounded_channel();
     let (nudge, mut nudged) = mpsc::unbounded_channel();
@@ -1533,8 +1553,15 @@ fn watch_changes(
         let mut failures = 0u8;
         loop {
             let here = path.clone();
+            let anchor = repo.clone();
             let sampled = tokio::task::spawn_blocking(move || {
-                artm_worktree::worktree::GitCli::new().file_changes(&here)
+                let git = artm_worktree::worktree::GitCli::new();
+                // Anchored to the repository when there is one: the worktree
+                // is writable from inside the sandbox, the repository is not.
+                match &anchor {
+                    Some(repo) => git.file_changes_in(repo, &here),
+                    None => git.file_changes(&here),
+                }
             })
             .await;
             match sampled {
@@ -1684,7 +1711,8 @@ async fn chat<B: artm_term::RenderBackend>(
 
     // The pane's file list, sampled outside this loop. Started before the
     // first draw so the pane is populated by the time anybody looks at it.
-    let (mut changes, nudge) = watch_changes(ui.facts().workspace.path.clone());
+    let (mut changes, nudge) =
+        watch_changes(ui.facts().workspace.path.clone(), ui.facts().workspace.repo.clone());
     // What a command answers with when answering it means waiting on something.
     // `/model list` is the only one so far: it asks every vendor what it
     // serves, which is a request each, and its answers arrive as ordinary notes

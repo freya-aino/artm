@@ -1185,7 +1185,23 @@ impl GitCli {
     /// error: the files are still worth listing without their line counts, and
     /// a repository with no commit yet has no `HEAD` to diff against.
     pub fn file_changes(&self, worktree: &Path) -> Result<Vec<FileChange>> {
-        let pin = self.pin(None, worktree)?;
+        self.file_changes_pinned(None, worktree)
+    }
+
+    /// [`Self::file_changes`], with the worktree's `.git` checked against the
+    /// repository it was made in. What a caller that knows the repository uses:
+    /// see [`GitBackend::status_in`] for why the anchor matters.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::file_changes`], and when the worktree does not belong to
+    /// `repo`.
+    pub fn file_changes_in(&self, repo: &Path, worktree: &Path) -> Result<Vec<FileChange>> {
+        self.file_changes_pinned(Some(repo), worktree)
+    }
+
+    fn file_changes_pinned(&self, repo: Option<&Path>, worktree: &Path) -> Result<Vec<FileChange>> {
+        let pin = self.pin(repo, worktree)?;
         let out = self.run_pinned(
             &pin,
             &["status", "--porcelain=v2", "--untracked-files=normal", "--ignore-submodules=all"],

@@ -3745,6 +3745,7 @@ mod tests {
                 path: "/tmp/wt".into(),
                 branch: "artm/fix".into(),
                 is_worktree: true,
+                repo: None,
             },
             ..Facts::default()
         }

@@ -157,6 +157,7 @@ fn agent(size: Size, fixture: Fixture, theme: Theme) -> Result<Screen, String> {
                 path: "/home/you/.local/share/artm/wt/artm-fix-build".into(),
                 branch: "artm/fix-build".to_owned(),
                 is_worktree: true,
+                repo: None,
             },
             ..Facts::default()
         }

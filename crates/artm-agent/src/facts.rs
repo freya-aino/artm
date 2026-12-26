@@ -86,6 +86,9 @@ pub struct Workspace {
     pub branch: String,
     /// False when `--no-worktree` was given or a worktree could not be made.
     pub is_worktree: bool,
+    /// The repository the worktree was made in: the anchor host git calls
+    /// against [`Self::path`] are checked against. `None` for a run in place.
+    pub repo: Option<std::path::PathBuf>,
 }
 
 /// Everything the status row and the setup view draw.
@@ -125,6 +128,7 @@ impl Default for Facts {
                 path: std::path::PathBuf::from("."),
                 branch: String::new(),
                 is_worktree: false,
+                repo: None,
             },
             chosen: Chosen::BOTH,
         }

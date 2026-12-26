@@ -63,12 +63,27 @@ pub struct RunFacts {
     /// Resuming must not delete or re-create a tree it did not make, and this
     /// is how it knows which it is looking at.
     pub is_worktree: bool,
+    /// The repository `git worktree add` was run in, when
+    /// [`Self::is_worktree`]. The anchor for every later host git call against
+    /// the worktree: the worktree itself is writable from inside the sandbox
+    /// and the repository is not, so a `.git` planted in the worktree is
+    /// checked against this rather than believed. Absent in facts written
+    /// before it existed, and for a run started in place.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo: Option<PathBuf>,
 }
 
 impl RunFacts {
     #[must_use]
     pub fn new(worktree: PathBuf, branch: String, is_worktree: bool) -> Self {
-        Self { version: FACTS_VERSION, worktree, branch, is_worktree }
+        Self { version: FACTS_VERSION, worktree, branch, is_worktree, repo: None }
+    }
+
+    /// The same facts, naming the repository the worktree was made in.
+    #[must_use]
+    pub fn with_repo(mut self, repo: Option<PathBuf>) -> Self {
+        self.repo = repo;
+        self
     }
 
     /// Write them, replacing whatever was there.
@@ -329,6 +344,25 @@ mod tests {
         let facts = RunFacts::new("/tmp/wt".into(), "artm/fix".into(), true);
         facts.write(&dir).expect("written");
         assert_eq!(RunFacts::read(&dir).expect("read"), Some(facts));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The repository anchor round-trips, and facts written before it existed
+    /// still read, as having none.
+    #[test]
+    fn the_repository_anchor_round_trips_and_is_optional() {
+        let dir = scratch("anchor");
+        let facts = RunFacts::new("/tmp/wt".into(), "artm/fix".into(), true)
+            .with_repo(Some("/tmp/repo".into()));
+        facts.write(&dir).expect("written");
+        assert_eq!(RunFacts::read(&dir).expect("read"), Some(facts));
+        std::fs::write(
+            facts_path(&dir),
+            r#"{"version":1,"worktree":"/tmp/wt","branch":"b","is_worktree":true}"#,
+        )
+        .expect("old facts");
+        let old = RunFacts::read(&dir).expect("old facts read").expect("present");
+        assert_eq!(old.repo, None);
         std::fs::remove_dir_all(&dir).ok();
     }
 

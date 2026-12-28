@@ -62,7 +62,10 @@
         doCheck = false;
 
         postInstall = ''
-          for b in artm artmd; do
+          # artm-agent too: started by artmd it inherits the daemon's wrapped
+          # PATH, but run by hand (`artm-agent --task ...`) its bash tool
+          # would find no bash on NixOS.
+          for b in artm artmd artm-agent; do
             wrapProgram $out/bin/$b \
               --prefix PATH : ${lib.makeBinPath (runtimeDeps pkgs)}
           done

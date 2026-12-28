@@ -1916,6 +1916,13 @@ claims.
   without a box saying so.
 - **Editing is by character, not by byte.** A label is whatever a user types
   and routinely is not ASCII.
+- **One editor, everywhere text is typed.** The prompt, a free row of the
+  options form and (for its delete keys) the picker's filter all edit through
+  [`line::Line`](src/line.rs), so a key does the same thing in each. It answers
+  to the keys of a GUI text field as well as readline's: `<C-BS>`/`<M-BS>` and
+  `<C-Del>`/`<M-d>` delete a word, `<C-Left>`/`<C-Right>` and `<M-b>`/`<M-f>`
+  move by one, `<C-u>`/`<C-k>`/`<C-w>` kill, `<C-y>` yanks the last kill back,
+  and `<C-z>` undoes. The table is on the module.
 - **The field does not grow as the line does.** The box is centred, so a width
   that followed the text would walk the prompt sideways across the screen on
   every keystroke; the text scrolls under a fixed field instead.

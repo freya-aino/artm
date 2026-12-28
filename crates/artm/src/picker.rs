@@ -260,6 +260,19 @@ impl Picker {
     /// key is swallowed — the box has the keyboard, and a key that fell
     /// through would reach the pane behind it.
     pub fn key(&mut self, key: Key) -> Picked {
+        // A word off the filter: `<C-BS>`, `<M-BS>` and `<C-w>`, as in every
+        // other field the client has. Before the `Alt` check, which would
+        // swallow `<M-BS>`.
+        let word_back = matches!(key.code, KeyCode::Backspace)
+            && key.mods.intersects(Mods::CTRL | Mods::ALT)
+            || key == Key::ctrl('w');
+        if word_back {
+            let chars: Vec<char> = self.filter.chars().collect();
+            let to = crate::line::word_back(&chars, chars.len());
+            self.filter = chars[..to].iter().collect();
+            self.clamp_cursor();
+            return Picked::Open;
+        }
         if key.mods.contains(Mods::ALT) {
             return Picked::Open;
         }
@@ -478,6 +491,18 @@ mod tests {
 
     /// Once something has been typed the footer stops offering the filter
     /// and says what `<Esc>` will do to it; a picker can name its own `<CR>`.
+    #[test]
+    fn ctrl_backspace_takes_a_word_off_the_filter() {
+        let mut p = Picker::new("pick", Vec::new());
+        for c in "claude-deep".chars() {
+            let _ = p.key(Key::char(c));
+        }
+        let _ = p.key(Key::new(KeyCode::Backspace, Mods::CTRL));
+        assert_eq!(p.filter(), "claude-");
+        let _ = p.key(Key::new(KeyCode::Backspace, Mods::ALT));
+        assert_eq!(p.filter(), "");
+    }
+
     #[test]
     fn the_footer_says_what_each_key_does_now() {
         let mut p = picker(3).entering("goes to it");

@@ -67,6 +67,7 @@ pub mod form;
 pub mod gitref;
 pub mod help;
 pub mod keys;
+pub mod line;
 pub mod mirror;
 pub mod out;
 pub mod paint;

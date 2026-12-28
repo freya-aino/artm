@@ -49,6 +49,7 @@ use artm_config::{Key, KeyCode, Mods};
 use artm_core::{Pos, Rect};
 
 use crate::help::Panel;
+use crate::line::Line;
 use crate::paint::width_of;
 
 /// The widest the editable field is drawn, before the screen narrows it.
@@ -81,10 +82,7 @@ pub struct Prompt {
     caption: String,
     /// The line under the field, which names the keys that end the prompt.
     hint: String,
-    chars: Vec<char>,
-    /// Where the next character goes, counted in characters: `0` is before the
-    /// first and `chars.len()` is after the last.
-    cursor: usize,
+    line: Line,
 }
 
 impl Prompt {
@@ -94,8 +92,7 @@ impl Prompt {
         Self {
             caption: caption.into(),
             hint: "<CR> confirms · <Esc> cancels".to_owned(),
-            chars: Vec::new(),
-            cursor: 0,
+            line: Line::default(),
         }
     }
 
@@ -106,8 +103,7 @@ impl Prompt {
     /// the common case — adding a word — a retype.
     #[must_use]
     pub fn with_text(mut self, text: &str) -> Self {
-        self.chars = text.chars().collect();
-        self.cursor = self.chars.len();
+        self.line = Line::new(text);
         self
     }
 
@@ -121,13 +117,13 @@ impl Prompt {
     /// The line as typed.
     #[must_use]
     pub fn text(&self) -> String {
-        self.chars.iter().collect()
+        self.line.text()
     }
 
     /// Where the cursor is, in characters.
     #[must_use]
     pub const fn cursor(&self) -> usize {
-        self.cursor
+        self.line.cursor()
     }
 
     #[must_use]
@@ -144,10 +140,7 @@ impl Prompt {
     /// multi-line paste would otherwise fire the action on whichever line
     /// happened to arrive first.
     pub fn paste(&mut self, text: &str) {
-        for c in text.chars().filter(|c| !c.is_control()) {
-            self.chars.insert(self.cursor, c);
-            self.cursor += 1;
-        }
+        self.line.paste(text);
     }
 
     /// One keystroke.
@@ -157,73 +150,22 @@ impl Prompt {
     /// typing into artm, so a key artm has no use for must not fall through to
     /// the pane behind the box.
     pub fn key(&mut self, key: Key) -> Outcome {
-        // Nothing here is bound to Alt, and `<M-x>` inserting an `x` would be a
-        // keystroke the user did not type.
-        if key.mods.contains(Mods::ALT) {
-            return Outcome::Open;
-        }
         let ctrl = key.mods.contains(Mods::CTRL);
         match (key.code, ctrl) {
-            (KeyCode::Enter, false) => return Outcome::Accepted(self.text().trim().to_owned()),
+            (KeyCode::Enter, false) if !key.mods.contains(Mods::ALT) => {
+                return Outcome::Accepted(self.text().trim().to_owned());
+            }
             // Answered here rather than through the keymap, so no configuration
             // can take the way out away. See the module doc.
             (KeyCode::Esc, _) | (KeyCode::Char('c' | 'g'), true) => return Outcome::Cancelled,
-            (KeyCode::Backspace, false) => {
-                if self.cursor > 0 {
-                    self.cursor -= 1;
-                    self.chars.remove(self.cursor);
-                }
+            // Everything that edits the line, [`crate::line`]'s table. What it
+            // does not answer to is swallowed: `<M-x>` inserting an `x` would be
+            // a keystroke the user did not type.
+            _ => {
+                self.line.key(key);
             }
-            (KeyCode::Delete, false) => {
-                if self.cursor < self.chars.len() {
-                    self.chars.remove(self.cursor);
-                }
-            }
-            (KeyCode::Left, false) | (KeyCode::Char('b'), true) => {
-                self.cursor = self.cursor.saturating_sub(1);
-            }
-            (KeyCode::Right, false) | (KeyCode::Char('f'), true) => {
-                self.cursor = (self.cursor + 1).min(self.chars.len());
-            }
-            (KeyCode::Home, false) | (KeyCode::Char('a'), true) => self.cursor = 0,
-            (KeyCode::End, false) | (KeyCode::Char('e'), true) => self.cursor = self.chars.len(),
-            // The readline keys, because this is a readline-shaped field and a
-            // user who knows `<C-u>` will try it before they try holding
-            // backspace down.
-            (KeyCode::Char('u'), true) => {
-                self.chars.drain(..self.cursor);
-                self.cursor = 0;
-            }
-            (KeyCode::Char('k'), true) => {
-                self.chars.truncate(self.cursor);
-            }
-            (KeyCode::Char('w'), true) => self.kill_word(),
-            (KeyCode::Space, false) => self.insert(' '),
-            (KeyCode::Char(c), false) => self.insert(c),
-            _ => {}
         }
         Outcome::Open
-    }
-
-    fn insert(&mut self, c: char) {
-        self.chars.insert(self.cursor, c);
-        self.cursor += 1;
-    }
-
-    /// Delete back to the start of the word the cursor is after.
-    ///
-    /// The whitespace immediately behind the cursor goes with the word, so
-    /// `<C-w>` after `fix the bug ` deletes `bug ` rather than one space.
-    fn kill_word(&mut self) {
-        let mut at = self.cursor;
-        while at > 0 && self.chars[at - 1].is_whitespace() {
-            at -= 1;
-        }
-        while at > 0 && !self.chars[at - 1].is_whitespace() {
-            at -= 1;
-        }
-        self.chars.drain(at..self.cursor);
-        self.cursor = at;
     }
 
     /// Lay the prompt out as a box centred in `area`.
@@ -244,15 +186,16 @@ impl Prompt {
         // a field of CJK text scrolled half as far as it needed to, and the
         // cursor ran off the right of the box.
         let cols = |c: &char| width_of(c.encode_utf8(&mut [0u8; 4]));
-        let mut start = self.cursor;
+        let (chars, cursor) = (self.line.chars(), self.line.cursor());
+        let mut start = cursor;
         let mut used = 1; // the cell the cursor sits in
-        while start > 0 && used + cols(&self.chars[start - 1]) <= field {
+        while start > 0 && used + cols(&chars[start - 1]) <= field {
             start -= 1;
-            used += cols(&self.chars[start]);
+            used += cols(&chars[start]);
         }
         let mut shown = String::new();
         let mut shown_w = 0;
-        for c in self.chars.iter().skip(start) {
+        for c in chars.iter().skip(start) {
             if shown_w + cols(c) > field {
                 break;
             }
@@ -273,7 +216,7 @@ impl Prompt {
         // The *columns* the shown prefix occupies, not how many `char`s it is:
         // a cursor placed by codepoint count sits one column left of itself for
         // every wide character before it.
-        let before: String = self.chars.iter().skip(start).take(self.cursor - start).collect();
+        let before: String = chars.iter().skip(start).take(cursor - start).collect();
         let col = 1 + width_of(MARKER) + width_of(&before);
         panel.cursor = Some(Pos::new(
             u16::try_from(col).unwrap_or(u16::MAX).min(panel.rect.w.saturating_sub(1)),
@@ -527,6 +470,18 @@ mod tests {
         let _ = p.key(Key::ctrl('f'));
         let _ = p.key(Key::ctrl('k'));
         assert_eq!(p.text(), "a", "<C-k> kills to the end of the line");
+    }
+
+    /// What alacritty sends for `<C-BS>` (`^H`) and `<C-Del>` (`CSI 3;5~`)
+    /// reach the prompt as these keys, and must edit rather than be swallowed.
+    #[test]
+    fn ctrl_backspace_and_ctrl_delete_edit_by_word() {
+        let mut p = Prompt::new("task").with_text("fix the parser");
+        let _ = p.key(Key::new(KeyCode::Backspace, Mods::CTRL));
+        assert_eq!(p.text(), "fix the ");
+        let _ = p.key(Key::plain(KeyCode::Home));
+        assert_eq!(p.key(Key::new(KeyCode::Delete, Mods::CTRL)), Outcome::Open);
+        assert_eq!(p.text(), " the ");
     }
 
     #[test]

@@ -15,7 +15,8 @@
 //!   default. Typing does nothing on such a row; a value outside the choices
 //!   is one the daemon would refuse, and the form should not be able to make
 //!   one.
-//! - **A row without choices is a line**, edited the way the prompt's is.
+//! - **A row without choices is a line**, edited with [`crate::line`]'s keys,
+//!   as the prompt's is.
 //!   Empty means unset.
 //!
 //! `<Esc>` and `<C-c>` abandon the whole spawn, answered here rather than
@@ -25,6 +26,7 @@ use artm_config::{Key, KeyCode, Mods};
 use artm_core::{Pos, Rect};
 
 use crate::help::Panel;
+use crate::line::Line;
 use crate::paint::width_of;
 
 /// What an unset row shows.
@@ -37,11 +39,9 @@ pub struct Field {
     /// The values `<Left>`/`<Right>` cycle through, `""` (unset) among them
     /// when the option has no default. Empty for a free row.
     cycle: Vec<String>,
-    /// The value, as characters: the line for a free row, the current
-    /// element of `cycle` for the other kind.
-    chars: Vec<char>,
-    /// Where the next character goes, for a free row.
-    cursor: usize,
+    /// The value: the line for a free row, the current element of `cycle`
+    /// for the other kind.
+    line: Line,
 }
 
 impl Field {
@@ -58,8 +58,7 @@ impl Field {
             }
             cycle.extend(choices.iter().cloned());
         }
-        let chars: Vec<char> = value.unwrap_or_default().chars().collect();
-        Self { name: name.to_owned(), cycle, cursor: chars.len(), chars }
+        Self { name: name.to_owned(), cycle, line: Line::new(value.unwrap_or_default()) }
     }
 
     fn is_free(&self) -> bool {
@@ -67,7 +66,7 @@ impl Field {
     }
 
     fn value(&self) -> String {
-        self.chars.iter().collect()
+        self.line.text()
     }
 
     /// Step through the choices, wrapping: a short list read round and round.
@@ -79,8 +78,7 @@ impl Field {
         let now = self.value();
         let at = self.cycle.iter().position(|c| *c == now).unwrap_or(0);
         let next = (at.cast_signed() + delta).rem_euclid(n.cast_signed()).cast_unsigned();
-        self.chars = self.cycle[next].chars().collect();
-        self.cursor = self.chars.len();
+        self.line = Line::new(&self.cycle[next]);
     }
 }
 
@@ -131,14 +129,13 @@ impl Form {
     /// rows; `<Left>`/`<Right>` cycle a row with choices and move the cursor
     /// in a free one. Every other key is swallowed, as in the prompt.
     pub fn key(&mut self, key: Key) -> Filled {
-        if key.mods.contains(Mods::ALT) {
-            return Filled::Open;
-        }
         let ctrl = key.mods.contains(Mods::CTRL);
         let shift = key.mods.contains(Mods::SHIFT);
         let rows = self.fields.len();
         match (key.code, ctrl) {
-            (KeyCode::Enter, false) => return Filled::Accepted(self.values()),
+            (KeyCode::Enter, false) if !key.mods.contains(Mods::ALT) => {
+                return Filled::Accepted(self.values());
+            }
             (KeyCode::Esc, _) | (KeyCode::Char('c' | 'g'), true) => return Filled::Cancelled,
             (KeyCode::Tab, false) if shift => self.at = (self.at + rows - 1) % rows.max(1),
             (KeyCode::Up, false) | (KeyCode::Char('p'), true) => {
@@ -150,8 +147,9 @@ impl Form {
             _ => {
                 let Some(field) = self.fields.get_mut(self.at) else { return Filled::Open };
                 if field.is_free() {
-                    edit(field, key.code, ctrl);
-                } else {
+                    // [`crate::line`]'s keys, the same as the task line's.
+                    field.line.key(key);
+                } else if !key.mods.contains(Mods::ALT) {
                     match (key.code, ctrl) {
                         (KeyCode::Left, false) => field.cycle_by(-1),
                         (KeyCode::Right | KeyCode::Space, false) => field.cycle_by(1),
@@ -198,7 +196,8 @@ impl Form {
             if row < panel.rect.h {
                 panel.highlight = Some(Rect::new(1, row, panel.rect.w.saturating_sub(2), 1));
                 if field.is_free() {
-                    let before: String = field.chars.iter().take(field.cursor).collect();
+                    let before: String =
+                        field.line.chars().iter().take(field.line.cursor()).collect();
                     let col = 1 + name_w + 2 + width_of(&before);
                     panel.cursor = Some(Pos::new(
                         u16::try_from(col).unwrap_or(u16::MAX).min(panel.rect.w.saturating_sub(1)),
@@ -208,45 +207,6 @@ impl Form {
             }
         }
         Some(panel)
-    }
-}
-
-/// The line-editing half of a free row: the prompt's keys, minus the ones
-/// that end it.
-fn edit(f: &mut Field, code: KeyCode, ctrl: bool) {
-    match (code, ctrl) {
-        (KeyCode::Backspace, false) => {
-            if f.cursor > 0 {
-                f.cursor -= 1;
-                f.chars.remove(f.cursor);
-            }
-        }
-        (KeyCode::Delete, false) => {
-            if f.cursor < f.chars.len() {
-                f.chars.remove(f.cursor);
-            }
-        }
-        (KeyCode::Left, false) | (KeyCode::Char('b'), true) => {
-            f.cursor = f.cursor.saturating_sub(1)
-        }
-        (KeyCode::Right, false) | (KeyCode::Char('f'), true) => {
-            f.cursor = (f.cursor + 1).min(f.chars.len());
-        }
-        (KeyCode::Home, false) | (KeyCode::Char('a'), true) => f.cursor = 0,
-        (KeyCode::End, false) | (KeyCode::Char('e'), true) => f.cursor = f.chars.len(),
-        (KeyCode::Char('u'), true) => {
-            f.chars.drain(..f.cursor);
-            f.cursor = 0;
-        }
-        (KeyCode::Space, false) => {
-            f.chars.insert(f.cursor, ' ');
-            f.cursor += 1;
-        }
-        (KeyCode::Char(c), false) if !c.is_control() => {
-            f.chars.insert(f.cursor, c);
-            f.cursor += 1;
-        }
-        _ => {}
     }
 }
 

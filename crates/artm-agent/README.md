@@ -81,6 +81,23 @@ makes it, because it is the thing that knows which repository the project is
 and can refuse before anything is spawned, and the harness is started in it.
 Run by hand, the harness makes its own, since nobody else will.
 
+**Which model it calls** comes from `provider.toml`'s `[provider]` table, and
+three flags beat it for one run without writing anything down:
+
+| Flag | Overrides | Notes |
+|---|---|---|
+| `--vendor <name>` | `provider.vendor` | an id from artm's catalogue or a `[[provider.vendors]]` entry; an unknown one exits before the terminal is claimed, listing the known ones |
+| `--model <id>` | `provider.model` | open: any id the vendor serves |
+| `--effort <level>` | `provider.effort` | `low`, `medium`, `high`, `xhigh` or `max` |
+
+The precedence is flag, then configuration, then the built-in default, per key.
+A `--vendor` other than the configured one clears the configuration's
+`base_url` and `credential`, as `/vendor` does, and a model the file wrote for
+the old vendor stops counting as chosen. A flag counts as a choice: with
+`--vendor` the vendor list does not open, and with `--vendor`, `--model` and a
+key on the machine a `--task` starts at once. A vendor with no key opens on the
+key, as it would without the flag.
+
 This agent also runs the **hooks** for the points it owns: `run.pre_start` and
 `run.post_finish` inside the run's own sandbox, through the same profile its
 bash gets, and `worktree.post_create` on the host when it made the worktree

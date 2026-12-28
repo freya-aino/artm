@@ -858,6 +858,30 @@ it shows one agent, because it *is* one agent, and the thing that shows many is
   person settles that. The task is held, shown as the objective, and started
   the moment a turn can be taken, through the same endpoint gate a typed first
   message goes through. It is started once.
+- **`--vendor`, `--model` and `--effort` choose the provider for one run.**
+  The multiplexer passes per-run options to every harness as flags, and these
+  are this one's. Each beats one key of `[provider]` — `vendor`, `model`,
+  `effort` — and nothing is written to `provider.toml`. Precedence is **flag >
+  configuration > built-in default**, per key, applied before the provider is
+  resolved (`artm_agent::flags::apply`). A `--vendor` the catalogue (artm's
+  table plus `[[provider.vendors]]`) does not list is the command line being
+  wrong about what this agent is, so it exits in the shell naming the known
+  ids, on the configuration side of
+  [ADR-0045](../../SPEC.md#adr-0045--artm-agent-opens-before-it-can-fail)'s
+  line. A `--vendor` other than the configured one is applied as `/vendor`
+  applies one: the wire follows it, and the configuration's `base_url` and
+  `credential` are cleared, because each beats a vendor and was written for the
+  other one. The vendor the configuration already names changes nothing. The
+  model id is open
+  ([ADR-0048](../../SPEC.md#adr-0048--a-model-id-is-open-and-a-vendor-is-a-base-url)).
+  `--effort` maps to the same request field `provider.effort` does.
+- **A flag is a choice.** `--vendor` marks the vendor chosen, so the vendor
+  list does not open; `--model` marks the model chosen. A model `provider.toml`
+  wrote for a vendor other than `--vendor`'s is not a choice for this one. With
+  both settled and a credential on the machine, a `--task` starts at once —
+  still through the endpoint gate a typed first message goes through. A vendor
+  with no credential opens on the key, as the missing-credential path always
+  does.
 - **The conversation is written down before the first turn.** This process
   creates `conversation.jsonl` in the run directory and hands it to the `Run`,
   which appends every message as it is pushed

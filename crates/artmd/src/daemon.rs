@@ -4462,6 +4462,9 @@ impl Daemon {
             Payload::PaneExited { pane, code: Some(status.shell_code()), signal: None },
             now_ms,
         ));
+        // Before the restart, which fills this pane with a new run: the run
+        // being concluded is the one whose agent just left it.
+        out.extend(self.conclude_exited_run(session, pane, status, now_ms));
         // Last, and after the exit has been told to everybody: a restart is a
         // new agent in a pane that has genuinely just lost one, and a client
         // that was not told about the death would be shown a replacement for
@@ -4475,6 +4478,57 @@ impl Daemon {
         // before it would end a pane that is about to be refilled.
         out.extend(self.end_if_spent(session, pane, status, now_ms));
         out
+    }
+
+    /// The agent in a run's pane has exited by itself: end its run.
+    ///
+    /// Without this, an agent that quits (`/exit`, `^D`, a crash) left its run
+    /// in whatever state it last reported, usually `awaiting_input`. The pane
+    /// is kept so its last output can still be read, but the run never reached
+    /// the inbox, and the view sat on a screen that no longer answered.
+    ///
+    /// A run artm already ended (`Kill`, a restart) is `is_over` by now and is
+    /// left alone. So is a detected agent, which [`Self::end_detected`] ends:
+    /// its pane's child is the shell it was started from, not the agent.
+    fn conclude_exited_run(
+        &mut self,
+        session: SessionId,
+        pane: PaneId,
+        status: artm_pty::ExitStatus,
+        now_ms: u64,
+    ) -> Vec<Out> {
+        let Some(run) = self.reg.get(session).and_then(|s| s.pane(pane)).and_then(|p| p.run) else {
+            return Vec::new();
+        };
+        let Some(record) = self.runs.get(run) else { return Vec::new() };
+        if record.pane != pane || record.is_over() || record.detected.is_some() {
+            return Vec::new();
+        }
+        let code = status.shell_code();
+        if record.state == TaskState::Finished && code == 0 {
+            // It already said it was done; the clean exit only confirms it.
+            if let Some(r) = self.runs.get_mut(run) {
+                r.exit_code = Some(0);
+                r.outcome.get_or_insert(OutcomeClass::Success);
+            }
+            return Vec::new();
+        }
+        let (state, outcome, reason) = match (status.code, status.signal) {
+            (Some(0), _) | (None, None) => {
+                (TaskState::Finished, OutcomeClass::Success, "the agent exited")
+            }
+            (Some(130), _) => {
+                (TaskState::Killed, OutcomeClass::UserAbort, "the agent was interrupted")
+            }
+            (Some(_), _) => {
+                (TaskState::Failed, OutcomeClass::Failure, "the agent exited with an error")
+            }
+            (None, Some(_)) => {
+                (TaskState::Failed, OutcomeClass::Crash, "the agent died on a signal")
+            }
+        };
+        tracing::info!(%session, %pane, %run, code, "a run's agent exited, so the run ends");
+        self.conclude_run(run, state, reason, Some(code), outcome, now_ms)
     }
 
     /// Close a plain shell's pane once its shell has exited.
@@ -11247,6 +11301,54 @@ pub(crate) mod tests {
         assert!(p.exit.is_some(), "the child was reaped");
         assert!(p.pty.is_none(), "and its pty closed");
         assert!(shows(&d, pane, "error: THE-END"), "with its last output read first");
+    }
+
+    fn daemon_with_exiting_claude(code: i32) -> Daemon {
+        let mut sup = MockSupervisor::new();
+        sup.push_script(alive());
+        sup.push_script(Script::say("bye").exiting(code));
+        let mut cfg = config();
+        cfg.config.harness = vec![harness_spec("claude", false)];
+        Daemon::new(cfg, Box::new(sup), Box::new(RefusingProber), 0)
+    }
+
+    /// An agent that quits by itself ends its run, and keeps its pane.
+    ///
+    /// The bug this pins: `/exit` in a spawned claude left the run
+    /// `awaiting_input` for ever. It never reached the inbox, and its pane
+    /// showed a screen that no longer answered.
+    #[test]
+    fn an_agent_that_exits_cleanly_finishes_its_run_and_keeps_its_pane() {
+        let mut d = daemon_with_exiting_claude(0);
+        let c = join(&mut d);
+        let session = create(&mut d, c, "work");
+        spawn_claude(&mut d, c, session);
+        let run = d.runs.iter().next().expect("a run").id;
+        d.runs.get_mut(run).unwrap().state = TaskState::AwaitingInput;
+
+        d.tick(30);
+
+        let r = d.runs.get(run).expect("the run is kept");
+        assert_eq!(r.state, TaskState::Finished, "the run must end when its agent does");
+        assert_eq!(r.exit_code, Some(0));
+        assert_eq!(r.outcome, Some(OutcomeClass::Success));
+        assert!(d.reg.find_pane(r.pane).is_some(), "the pane stays, holding the last output");
+    }
+
+    #[test]
+    fn an_agent_that_exits_with_an_error_fails_its_run() {
+        let mut d = daemon_with_exiting_claude(2);
+        let c = join(&mut d);
+        let session = create(&mut d, c, "work");
+        spawn_claude(&mut d, c, session);
+        let run = d.runs.iter().next().expect("a run").id;
+
+        d.tick(30);
+
+        let r = d.runs.get(run).unwrap();
+        assert_eq!(r.state, TaskState::Failed);
+        assert_eq!(r.exit_code, Some(2));
+        assert_eq!(r.outcome, Some(OutcomeClass::Failure));
     }
 
     // ---- client sizes ----

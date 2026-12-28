@@ -52,6 +52,11 @@
 
         nativeBuildInputs = [ pkgs.makeWrapper ];
 
+        # The three programs a user runs, and not artm-paint: a development
+        # tool for rendering screens to pictures, which its own manifest says
+        # nobody installs. Naming the packages also keeps it out of the build.
+        cargoBuildFlags = [ "-p" "artm" "-p" "artmd" "-p" "artm-agent" ];
+
         # `cargo test` is NOT run here, and this is the one line in this file
         # worth reading twice. This project's tests put terminals into raw
         # mode, fork children with `pre_exec` and spawn shells; running them

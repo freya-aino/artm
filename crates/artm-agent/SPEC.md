@@ -846,6 +846,18 @@ it shows one agent, because it *is* one agent, and the thing that shows many is
   ioctl for device" is true and useless.
 - **The first message is the task** when the command line gave none: a run needs
   an objective, and this is how a chat that opens empty acquires one.
+- **`--task <text>` is the command line giving one**, as a single argument —
+  the form a `[[harness]]`'s `task_args` hands over (`["--task", "{task}"]` is
+  this program's default there), so a task that begins with `-` is still the
+  task. It starts the run exactly as a first message typed would. The older
+  form, the task as trailing words, still works, and the two cannot both be
+  given.
+- **A task from the command line waits for setup rather than being lost.**
+  An agent spawned into the background with a task may open on the vendor list
+  — no vendor chosen, no model, no key — and a turn cannot be taken until the
+  person settles that. The task is held, shown as the objective, and started
+  the moment a turn can be taken, through the same endpoint gate a typed first
+  message goes through. It is started once.
 - **The conversation is written down before the first turn.** This process
   creates `conversation.jsonl` in the run directory and hands it to the `Run`,
   which appends every message as it is pushed

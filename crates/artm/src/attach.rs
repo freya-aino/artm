@@ -692,6 +692,9 @@ pub enum Intent {
     /// Start the configured harness on a branch of its own
     /// (`agent.spawn_in_new_worktree`).
     SpawnOnBranch,
+    /// What a harness that was just picked is for (`agent.spawn`): the line
+    /// is its task, and an empty one starts it with none.
+    SpawnTask { harness: String, branch: Option<String> },
     /// A command line (`:`).
     Command,
     /// A pattern to look for in a pane's history, and which way to walk
@@ -996,6 +999,14 @@ pub struct Attachment<D: Duplex> {
     /// only the names: the client never needs an argv, and a client that
     /// carried one could be tempted to send it.
     harnesses: Vec<String>,
+    /// The harnesses among [`Self::harnesses`] that cannot be handed a task,
+    /// because they have no `task_args`. The picker marks them, and picking
+    /// one starts it with no task rather than asking for one it cannot take.
+    taskless: Vec<String>,
+    /// The harness `g` last started, which the picker opens on next time.
+    last_harness: Option<String>,
+    /// The branch `G` asked for, held while the harness picker is up.
+    spawn_branch: Option<String>,
     bench: Workbench,
     router: InputRouter,
     painter: Painter,
@@ -1257,6 +1268,15 @@ impl<D: Duplex> Attachment<D> {
             spaces: Spaces::new(),
             tree: AgentTree::new(),
             harnesses: loaded.config.harness.iter().map(|h| h.name.clone()).collect(),
+            taskless: loaded
+                .config
+                .harness
+                .iter()
+                .filter(|h| !h.takes_task())
+                .map(|h| h.name.clone())
+                .collect(),
+            last_harness: None,
+            spawn_branch: None,
             bench: Workbench::new(),
             router: InputRouter::from_config(loaded),
             painter: Painter::new(screen, caps),
@@ -2782,8 +2802,13 @@ impl<D: Duplex> Attachment<D> {
                     self.note("a worktree needs a branch name".to_owned());
                     return Ok(());
                 }
-                self.spawn_harness(None, Some(text.to_owned()))?;
+                self.begin_spawn(Some(text.to_owned()));
                 Ok(())
+            }
+            Intent::SpawnTask { harness, branch } => {
+                let task = text.trim();
+                self.send_spawn(harness.clone(), branch.clone(), (!task.is_empty()).then_some(task))
+                    .map(|_| ())
             }
             Intent::Command => self.command(text),
             Intent::Search(toward) => self.submit_search(text, *toward),
@@ -2940,6 +2965,14 @@ impl<D: Duplex> Attachment<D> {
                 Ok(())
             }
             Choice::Session(session) => self.attach_to(session),
+            Choice::Harness(i) => {
+                let branch = self.spawn_branch.take();
+                match self.harnesses.get(i).cloned() {
+                    Some(name) => self.ask_task(name, branch),
+                    None => self.note("that harness is no longer configured".to_owned()),
+                }
+                Ok(())
+            }
         }
     }
 
@@ -3683,9 +3716,7 @@ impl<D: Duplex> Attachment<D> {
             // `pane.focus_up` has always meant one thing in the sidebar and
             // another in the view.
             "tree.enter" => self.enter_selected()?,
-            "agent.spawn" => {
-                self.spawn_harness(None, None)?;
-            }
+            "agent.spawn" => self.begin_spawn(None),
             "agent.spawn_in_new_worktree" => self.open_prompt(
                 Prompt::new("branch for a new agent's worktree"),
                 Intent::SpawnOnBranch,
@@ -4727,27 +4758,118 @@ impl<D: Duplex> Attachment<D> {
         self.client.request(&ClientMsg::Attach { session: Some(session), caps, passthrough: false })
     }
 
-    /// Ask the daemon to start a harness in this session.
+    /// Ask the daemon to start a harness in this session, with no task and
+    /// no questions: what the agent half of a split (`S`, `V`) does.
     ///
-    /// The name comes from the configuration this client loaded, which is the
-    /// same file the daemon read: with exactly one harness configured there is
-    /// nothing to ask, and with several, naming one needs a picker over the
-    /// *harness list*, which is a different list from any of the four the
-    /// keymap asks for. `artm agent spawn <name>` is the way in meanwhile, and
-    /// the note says so rather than leaving the key dead.
-    ///
-    /// `branch` is `agent.spawn_in_new_worktree`'s half: the prompt supplies
-    /// it and the daemon allocates the pane, so there is nothing for the client
-    /// to lay out. The new pane is deliberately not focused — that is what
-    /// [`ClientMsg::SpawnHarness`] means by "into the background" — and the
-    /// agent becomes visible through the event stream this client is already
-    /// subscribed to.
+    /// The name is the one given, else the one `g` last started, else the
+    /// only one configured. With several and none chosen yet, the note says
+    /// that `g` picks one rather than guessing.
     ///
     /// `Ok(true)` when the request went out, which is what
     /// [`Self::split_agent`] needs to know before adding its footnote to the
     /// note: appending "in a pane of its own" to a refusal would describe a
     /// pane nobody made.
     fn spawn_harness(&mut self, harness: Option<String>, branch: Option<String>) -> Result<bool> {
+        let name = match harness.or_else(|| self.last_harness.clone()) {
+            Some(name) => name,
+            None if self.harnesses.len() == 1 => self.harnesses[0].clone(),
+            None if self.harnesses.is_empty() => {
+                self.note(NO_HARNESS.to_owned());
+                return Ok(false);
+            }
+            None => {
+                self.note(format!(
+                    "this configuration has {} harnesses ({}); `g` picks one",
+                    self.harnesses.len(),
+                    self.harnesses.join(", ")
+                ));
+                return Ok(false);
+            }
+        };
+        self.send_spawn(name, branch, None)
+    }
+
+    /// `g`, and `G` once its branch is typed: choose a harness, then say what
+    /// it is for.
+    ///
+    /// The picker is skipped when there is only one harness to pick, and it
+    /// opens on the one picked last. Nothing is sent until the task line is
+    /// finished, and `<Esc>` at either step sends nothing at all.
+    fn begin_spawn(&mut self, branch: Option<String>) {
+        if self.session.is_none() {
+            self.note("this client is not attached to a session".to_owned());
+            return;
+        }
+        match self.harnesses.len() {
+            0 => self.note(NO_HARNESS.to_owned()),
+            1 => {
+                let name = self.harnesses[0].clone();
+                self.ask_task(name, branch);
+            }
+            _ => {
+                let rows = self
+                    .harnesses
+                    .iter()
+                    .enumerate()
+                    .map(|(i, name)| {
+                        let label = if self.taskless.contains(name) {
+                            format!("{name} · can't take a task")
+                        } else {
+                            name.clone()
+                        };
+                        crate::picker::Row::new(label, Choice::Harness(i))
+                    })
+                    .collect();
+                let caption = match &branch {
+                    Some(b) => format!("start an agent on {b}"),
+                    None => "start an agent".to_owned(),
+                };
+                let mut picker = Picker::new(caption, rows).entering("asks for its task");
+                if let Some(i) = self
+                    .last_harness
+                    .as_ref()
+                    .and_then(|last| self.harnesses.iter().position(|h| h == last))
+                {
+                    picker = picker.starting_at(Choice::Harness(i));
+                }
+                self.spawn_branch = branch;
+                self.open_picker(picker);
+            }
+        }
+    }
+
+    /// The task line for a harness that has been chosen -- or, for one that
+    /// cannot take a task, the spawn itself: asking for a task it would have
+    /// to be refused is a question with no good answer.
+    fn ask_task(&mut self, harness: String, branch: Option<String>) {
+        if self.taskless.contains(&harness) {
+            if let Err(e) = self.send_spawn(harness, branch, None) {
+                self.note(format!("the agent was not started: {e}"));
+            }
+            return;
+        }
+        let caption = format!("task for {harness}");
+        self.open_prompt(
+            Prompt::new(caption).with_hint(
+                "<CR> starts it in the background · empty starts it with no task · <Esc> abandons",
+            ),
+            Intent::SpawnTask { harness, branch },
+        );
+    }
+
+    /// Ask the daemon for one harness, with or without a task, and say so.
+    ///
+    /// The view and the sidebar's cursor stay where they are: the agent
+    /// arrives through the event stream as a new row, and the toast is what
+    /// says it went into the background. The new pane is not focused either,
+    /// which is what [`ClientMsg::SpawnHarness`] means by "into the
+    /// background".
+    fn send_spawn(
+        &mut self,
+        harness: String,
+        branch: Option<String>,
+        task: Option<&str>,
+    ) -> Result<bool> {
         let Some(session) = self.session else {
             self.note("this client is not attached to a session".to_owned());
             return Ok(false);
@@ -4756,32 +4878,39 @@ impl<D: Duplex> Attachment<D> {
             self.note("this daemon does not serve harness spawning".to_owned());
             return Ok(false);
         }
-        let name = match harness.or_else(|| self.harnesses.first().cloned()) {
-            Some(name) if self.harnesses.len() <= 1 => name,
-            Some(_) => {
-                self.note(format!(
-                    "this configuration has {} harnesses ({}); `artm agent spawn <name>` picks \
-                     one until there is a picker here",
-                    self.harnesses.len(),
-                    self.harnesses.join(", ")
-                ));
-                return Ok(false);
-            }
-            None => {
-                self.note("no harness is configured; see `[[harness]]` in artm-config's SPEC");
-                return Ok(false);
-            }
-        };
+        if task.is_some() && !self.agreed(artm_proto::Features::SPAWN_TASK) {
+            // Refused rather than started without it, and never typed into
+            // the pane: that would be keystrokes into a program nobody has
+            // seen start.
+            self.note(format!(
+                "this daemon cannot hand {harness} a task; start it with an empty task line and \
+                 tell it in its pane"
+            ));
+            return Ok(false);
+        }
+        let label = task.and_then(artm_config::label_from_task).unwrap_or_else(|| harness.clone());
         self.note(match &branch {
-            Some(b) => format!("starting {name} on {b}"),
-            None => format!("starting {name}"),
+            Some(b) => format!("started {label} on {b} (background)"),
+            None => format!("started {label} (background)"),
         });
-        self.client.request(&ClientMsg::SpawnHarness {
-            session,
-            harness: name,
-            label: None,
-            branch,
-        })?;
+        self.last_harness = Some(harness.clone());
+        match task {
+            Some(task) => self.client.request(&ClientMsg::SpawnHarnessTask {
+                session,
+                harness,
+                label: None,
+                branch,
+                task: task.to_owned(),
+            })?,
+            None => {
+                self.client.request(&ClientMsg::SpawnHarness {
+                    session,
+                    harness,
+                    label: None,
+                    branch,
+                })?;
+            }
+        }
         Ok(true)
     }
 
@@ -6000,6 +6129,9 @@ const COMMAND_HINT: &str = ":detach :new :label :kill-session :keys · <Esc> aba
 /// protocol change, which is not this crate's to make.
 const BROADCAST_REFUSAL: &str = "agent.broadcast is refused: the protocol has no broadcast, and a client-side one would \
      reach only this session's agents and type into whatever the rest are running";
+
+/// What `g` says with no `[[harness]]` to start.
+const NO_HARNESS: &str = "no harness is configured; see `[[harness]]` in artm-config's SPEC";
 
 /// What to say about a mode this client has nothing behind.
 ///
@@ -7866,30 +7998,149 @@ mod tests {
         );
     }
 
-    /// `agent.spawn` was a bound key with nothing behind it. With one harness
-    /// configured there is nothing to ask, so it starts it.
+    /// `g` with one harness skips the picker and asks what the agent is for;
+    /// the line becomes the task, and nothing about where the user is looking
+    /// moves: not the sidebar's cursor, not the focus, not the view.
     #[test]
-    fn spawning_an_agent_asks_the_daemon_for_the_configured_harness() {
-        let g = grid_with("$ ", Size::new(48, 39));
-        let (mut a, mut peer) = attached(vec![pane(0, None)], &[(pane_id(0), &g)]);
+    fn spawning_an_agent_asks_for_a_task_and_starts_it_in_the_background() {
+        let (mut a, mut peer, _g) = plain_shell();
         a.harnesses = vec!["claude".to_owned()];
         let _ = peer.received();
+        let (cursor, focus, view) = (a.tree.cursor(), a.bench.focus(), a.mirror.focus());
 
         a.action("agent.spawn", 1).expect("the action must not fail");
+        assert_eq!(a.picker_rows(), None, "one harness, nothing to pick");
+        assert_eq!(a.prompt_text().as_deref(), Some(""), "the task line is up");
+        assert!(peer.received().expect("decode").is_empty(), "nothing is sent yet");
+
+        press(&mut a, b"fix the flaky parser test\r");
         let sent = peer.received().expect("decode");
         assert!(
             sent.iter().any(|m| matches!(
                 m,
-                ClientMsg::SpawnHarness { harness, .. } if harness == "claude"
+                ClientMsg::SpawnHarnessTask { harness, task, label: None, branch: None, .. }
+                    if harness == "claude" && task == "fix the flaky parser test"
             )),
             "{sent:?}"
         );
+        assert!(
+            !sent.iter().any(|m| matches!(
+                m,
+                ClientMsg::Input { .. } | ClientMsg::Attach { .. } | ClientMsg::SetLayout { .. }
+            )),
+            "never typed into a pane, and nothing moves: {sent:?}"
+        );
+        assert_eq!(a.note_text(), "started fix the flaky parser test (background)");
+        assert_eq!((a.tree.cursor(), a.bench.focus(), a.mirror.focus()), (cursor, focus, view));
+    }
 
-        // With several, naming one is the user's to do, and the note says how.
-        a.harnesses = vec!["claude".to_owned(), "codex".to_owned()];
+    /// An empty task line is today's spawn: the harness with no task, on the
+    /// message every daemon since minor 5 understands.
+    #[test]
+    fn an_empty_task_line_starts_the_agent_with_no_task() {
+        let (mut a, mut peer, _g) = plain_shell();
+        a.harnesses = vec!["claude".to_owned()];
+        let _ = peer.received();
         a.action("agent.spawn", 1).expect("the action must not fail");
-        assert!(a.note_text().contains("artm agent spawn"), "{}", a.note_text());
-        assert!(a.note_text().contains("codex"), "the choices must be named: {}", a.note_text());
+        press(&mut a, b"\r");
+        let sent = peer.received().expect("decode");
+        assert!(
+            sent.iter().any(
+                |m| matches!(m, ClientMsg::SpawnHarness { harness, .. } if harness == "claude")
+            ),
+            "{sent:?}"
+        );
+        assert_eq!(a.note_text(), "started claude (background)");
+    }
+
+    /// With several harnesses `g` is a picker first. A harness that cannot
+    /// take a task says so in its row, and taking it starts it at once rather
+    /// than asking for a task it would be refused.
+    #[test]
+    fn several_harnesses_are_a_picker_that_marks_the_one_without_a_task() {
+        let (mut a, mut peer, _g) = plain_shell();
+        a.harnesses = vec!["claude".to_owned(), "aider".to_owned(), "codex".to_owned()];
+        a.taskless = vec!["aider".to_owned()];
+        let _ = peer.received();
+
+        a.action("agent.spawn", 1).expect("the action must not fail");
+        assert_eq!(
+            a.picker_rows(),
+            Some(vec![
+                "claude".to_owned(),
+                "aider · can't take a task".to_owned(),
+                "codex".to_owned()
+            ])
+        );
+        press(&mut a, b"j\r");
+        assert_eq!(a.prompt_text(), None, "no task line for a harness that cannot take one");
+        let sent = peer.received().expect("decode");
+        assert!(
+            sent.iter().any(
+                |m| matches!(m, ClientMsg::SpawnHarness { harness, .. } if harness == "aider")
+            ),
+            "{sent:?}"
+        );
+        assert!(!sent.iter().any(|m| matches!(m, ClientMsg::Input { .. })), "{sent:?}");
+    }
+
+    /// The picker opens on the harness picked last, so starting a second
+    /// agent of the same kind is `g`, `<CR>`, the task.
+    #[test]
+    fn the_picker_remembers_the_last_harness() {
+        let (mut a, mut peer, _g) = plain_shell();
+        a.harnesses = vec!["claude".to_owned(), "codex".to_owned()];
+        let _ = peer.received();
+        a.action("agent.spawn", 1).expect("the action must not fail");
+        press(&mut a, b"j\r");
+        assert!(a.prompt_text().is_some(), "codex takes a task");
+        press(&mut a, b"one\r");
+        a.action("agent.spawn", 1).expect("the action must not fail");
+        press(&mut a, b"\r");
+        press(&mut a, b"two\r");
+        let sent = peer.received().expect("decode");
+        let tasks: Vec<(&str, &str)> = sent
+            .iter()
+            .filter_map(|m| match m {
+                ClientMsg::SpawnHarnessTask { harness, task, .. } => {
+                    Some((harness.as_str(), task.as_str()))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(tasks, vec![("codex", "one"), ("codex", "two")]);
+    }
+
+    /// `<Esc>` on the picker sends nothing; neither does `<Esc>` on the task
+    /// line.
+    #[test]
+    fn escape_at_either_step_starts_nothing() {
+        let (mut a, mut peer, _g) = plain_shell();
+        a.harnesses = vec!["claude".to_owned(), "codex".to_owned()];
+        a.decoder_timeout = Duration::ZERO;
+        let _ = peer.received();
+        a.action("agent.spawn", 1).expect("the action must not fail");
+        press(&mut a, b"\x1b");
+        assert_eq!(a.picker_rows(), None);
+        a.action("agent.spawn", 1).expect("the action must not fail");
+        press(&mut a, b"\r");
+        press(&mut a, b"half a thought");
+        press(&mut a, b"\x1b");
+        assert_eq!(a.prompt_text(), None);
+        assert_eq!(peer.received().expect("decode"), Vec::new(), "nothing of any kind");
+    }
+
+    /// With no harness configured there is nothing to pick, and the note says
+    /// where they come from.
+    #[test]
+    fn no_harness_is_a_note_rather_than_an_empty_picker() {
+        let (mut a, mut peer, _g) = plain_shell();
+        a.harnesses = Vec::new();
+        let _ = peer.received();
+        a.action("agent.spawn", 1).expect("the action must not fail");
+        assert_eq!(a.picker_rows(), None);
+        assert!(a.note_text().contains("[[harness]]"), "{}", a.note_text());
+        assert!(peer.received().expect("decode").is_empty());
     }
 
     /// The case that used to be refused, asserted as the thing it now does.
@@ -11137,12 +11388,18 @@ mod tests {
         a.harnesses = vec!["claude".to_owned()];
         press(&mut a, b"\x00G");
         press(&mut a, b"fix/lexer\r");
+        assert!(a.prompt_text().is_some(), "then the task line, as for `g`");
+        press(&mut a, b"tidy the lexer\r");
         let sent = peer.received().expect("decode");
         assert!(
-            sent.iter().any(|m| matches!(m, ClientMsg::SpawnHarness { harness, branch, .. }
-                if harness == "claude" && branch.as_deref() == Some("fix/lexer"))),
+            sent.iter().any(
+                |m| matches!(m, ClientMsg::SpawnHarnessTask { harness, branch, task, .. }
+                if harness == "claude" && branch.as_deref() == Some("fix/lexer")
+                    && task == "tidy the lexer")
+            ),
             "{sent:?}"
         );
+        assert_eq!(a.note_text(), "started tidy the lexer on fix/lexer (background)");
     }
 
     /// An empty branch is refused here rather than sent: the daemon would

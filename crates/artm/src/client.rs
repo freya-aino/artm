@@ -254,6 +254,7 @@ fn variant_name(msg: &ClientMsg) -> &'static str {
         ClientMsg::ReportAgentState { .. } => "ReportAgentState",
         ClientMsg::ListAgents => "ListAgents",
         ClientMsg::SpawnHarness { .. } => "SpawnHarness",
+        ClientMsg::SpawnHarnessTask { .. } => "SpawnHarnessTask",
         ClientMsg::ListWorktrees => "ListWorktrees",
         ClientMsg::ListWorktreeChanges => "ListWorktreeChanges",
         ClientMsg::RemoveWorktree { .. } => "RemoveWorktree",

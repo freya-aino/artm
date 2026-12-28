@@ -77,6 +77,18 @@ struct Cli {
     /// Where to write logs. Never the terminal: the chat is on it.
     #[arg(long)]
     log: Option<PathBuf>,
+    /// The vendor this run's turns go to, by the id `provider.vendor` takes.
+    /// Beats `provider.toml` for this run and writes nothing down.
+    #[arg(long, value_name = "NAME")]
+    vendor: Option<String>,
+    /// The model id this run asks. Open: any id the vendor serves. Beats
+    /// `provider.toml` for this run and writes nothing down.
+    #[arg(long, value_name = "ID")]
+    model: Option<String>,
+    /// How hard the model is told to think: low, medium, high, xhigh or max.
+    /// Beats `provider.effort` for this run.
+    #[arg(long, value_name = "LEVEL", value_parser = artm_agent::flags::parse_effort)]
+    effort: Option<artm_config::EffortLevel>,
     /// Carry on a run that was interrupted, by its run directory's name.
     ///
     /// With no value, the most recently written transcript on this machine.
@@ -146,8 +158,25 @@ fn run(cli: Cli) -> Result<()> {
     }
 
     // ---- everything fallible, before the terminal is anybody's ----
-    let loaded =
+    let mut loaded =
         artm_config::Loader::new(artm_config::Paths::from_env()).with_trust_store()?.load()?;
+    // The command line's provider choices, over `provider.toml`, before
+    // anything reads either. A vendor artm does not know is the command line
+    // being wrong about what this agent is, so it fails here, in the shell,
+    // as a configuration artm cannot read does (ADR-0045).
+    let overrides = artm_agent::flags::Overrides {
+        vendor: cli.vendor.clone(),
+        model: cli.model.clone(),
+        effort: cli.effort,
+    };
+    // What the configuration wrote, before a `--vendor` clears it: the
+    // warning it feeds is about the *next* start, which reads the file.
+    let configured_base_url = loaded.config.provider.base_url.clone();
+    let flagged = {
+        let catalogue = artm_run::settings::catalogue(&loaded.config.provider)?;
+        artm_agent::flags::apply(&mut loaded.config.provider, &overrides, &catalogue)
+            .map_err(Error::Config)?
+    };
     let settings = RunSettings::from_config(&loaded.config);
 
     // ADR-0045, and the whole reason this block looks the way it does.
@@ -510,12 +539,7 @@ fn run(cli: Cli) -> Result<()> {
     // asked of one.
     let written =
         |key: &str| loaded.origin_of(key).is_some_and(|o| o.layer != artm_config::Layer::Defaults);
-    let chosen = artm_agent::facts::Chosen {
-        vendor: ["provider.vendor", "provider.kind", "provider.base_url"]
-            .iter()
-            .any(|k| written(k)),
-        model: written("provider.model") || resumed_model.is_some(),
-    };
+    let chosen = artm_agent::flags::chosen(flagged, written, resumed_model.is_some());
     let facts = artm_agent::Facts {
         // A resumed run shows the model its conversation was written against,
         // because that is what served the turns already in it. Which model the
@@ -563,7 +587,7 @@ fn run(cli: Cli) -> Result<()> {
                 Assembly {
                     resumed,
                     settings,
-                    configured_base_url: loaded.config.provider.base_url.clone(),
+                    configured_base_url,
                     provider: loaded.config.provider.clone(),
                     credential,
                     plan: launched.plan,
@@ -2613,6 +2637,31 @@ mod endpoint_tests {
         assert!(Cli::try_parse_from(["artm-agent", "--task", "a", "b"]).is_err(), "one or other");
         let words = Cli::try_parse_from(["artm-agent", "fix", "it"]).expect("parses");
         assert_eq!((words.task_flag, words.task.join(" ")), (None, "fix it".to_owned()));
+    }
+
+    /// `--vendor`, `--model` and `--effort` parse as the multiplexer hands
+    /// them over; an effort that is not a level is refused by the parser.
+    #[test]
+    fn the_provider_flags_parse() {
+        let cli = Cli::try_parse_from([
+            "artm-agent",
+            "--vendor",
+            "groq",
+            "--model",
+            "some/open-id",
+            "--effort",
+            "xhigh",
+            "--task",
+            "fix it",
+        ])
+        .expect("parses");
+        assert_eq!(cli.vendor.as_deref(), Some("groq"));
+        assert_eq!(cli.model.as_deref(), Some("some/open-id"));
+        assert_eq!(cli.effort, Some(artm_config::EffortLevel::XHigh));
+        assert_eq!(cli.task_flag.as_deref(), Some("fix it"));
+        assert!(Cli::try_parse_from(["artm-agent", "--effort", "extreme"]).is_err());
+        let bare = Cli::try_parse_from(["artm-agent"]).expect("parses");
+        assert_eq!((bare.vendor, bare.model, bare.effort), (None, None, None));
     }
 
     /// A task from the command line waits for setup, starts the moment a turn

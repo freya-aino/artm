@@ -32,6 +32,8 @@
 //! - [`chat`] — the transcript: entries, elision, wrapping. Pure.
 //! - [`composer`] — the line you type into. Pure, and the one place that does
 //!   arithmetic on byte offsets.
+//! - [`flags`] — `--vendor`, `--model` and `--effort` laid over
+//!   `provider.toml`. Pure.
 //! - [`report`] — telling a multiplexer what this agent is doing, when there is
 //!   one to tell.
 //! - [`driver`] — the loop: a task that owns the run, the provider and the
@@ -56,6 +58,7 @@ pub mod command;
 pub mod composer;
 pub mod driver;
 pub mod facts;
+pub mod flags;
 pub mod mode;
 pub mod pane;
 pub mod report;

@@ -294,6 +294,33 @@ fn a_path_that_is_not_a_repository_is_an_error_rather_than_no_changes() {
     );
 }
 
+#[test]
+fn a_base_with_no_remote_is_refused_by_name_and_head_works() {
+    let Some((s, repo, git)) = repo("no-remote") else { return };
+    let wt = s.path().join("wt-origin");
+    let e = git.add_worktree(&repo, &wt, "feat/o", Some("origin/HEAD")).unwrap_err().to_string();
+    assert!(e.contains("origin/HEAD") && e.contains("default_from"), "{e}");
+    assert!(!wt.exists(), "nothing is made on a refusal");
+
+    let wt = s.path().join("wt-head");
+    git.add_worktree(&repo, &wt, "feat/h", Some("HEAD")).expect("HEAD is the default base");
+    assert!(wt.join("a.txt").is_file());
+}
+
+#[test]
+fn a_repository_with_no_commits_says_so() {
+    let Some(git) = GitCli::new().version().ok().map(|_| GitCli::new()) else { return };
+    let s = Scratch::new("unborn");
+    let repo = s.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    git_in(&repo, &["init", "-q", "-b", "main", "."]);
+    let e = git
+        .add_worktree(&repo, &s.path().join("wt"), "feat/x", Some("HEAD"))
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("no commits yet"), "{e}");
+}
+
 // ------------------------------------------------- the sandbox-writable tree
 //
 // A worktree is bound read-write into the agent's sandbox. Everything below

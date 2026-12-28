@@ -2390,7 +2390,7 @@ impl Daemon {
                 if known.is_empty() {
                     format!(
                         "no harness named {harness:?}; this daemon has none configured. artm's \
-                         own agent is one entry in ~/.config/artm/harness.toml:\n\n\
+                         own agent is one entry in ~/.config/artm/config.toml:\n\n\
                          {FIRST_HARNESS}\n\
                          then `artm agent spawn artm-agent`. docs/examples/harness.toml has more."
                     )

@@ -156,7 +156,7 @@ report_interlude = true
 
 [worktree]
 path_template = "${worktree_root}/${workspace_name}/${branch_slug}"
-default_from = "origin/HEAD"
+default_from = "HEAD"
 prune_older_than = "14d"
 prune_requires_confirm = true
 delete_branch_on_remove = false

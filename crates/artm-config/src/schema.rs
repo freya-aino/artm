@@ -1739,7 +1739,7 @@ impl Default for WorktreeConfig {
         Self {
             root: None,
             path_template: "${worktree_root}/${workspace_name}/${branch_slug}".into(),
-            default_from: "origin/HEAD".into(),
+            default_from: "HEAD".into(),
             auto_fetch_before_create: true,
             status_interval: Millis(15_000),
             prune_older_than: Millis(7 * 86_400_000),

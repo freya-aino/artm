@@ -1021,6 +1021,16 @@ impl GitCli {
     }
 
     /// Whether `refs/heads/<branch>` already exists.
+    /// Whether `rev` names a commit in `repo`.
+    fn commit_exists(&self, repo: &Path, rev: &str) -> Result<bool> {
+        let r = format!("{rev}^{{commit}}");
+        match self.run(Some(repo), &["rev-parse", "--verify", "--quiet", "--end-of-options", &r]) {
+            Ok(_) => Ok(true),
+            Err(Error::Subprocess { ref stderr, .. }) if stderr.is_empty() => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
     fn branch_exists(&self, repo: &Path, branch: &str) -> Result<bool> {
         let r = format!("refs/heads/{branch}");
         match self.run(Some(repo), &["rev-parse", "--verify", "--quiet", &r]) {
@@ -1343,6 +1353,12 @@ impl GitBackend for GitCli {
         } else {
             args.extend(["-b", branch, "--end-of-options", &p]);
             if let Some(base) = from {
+                // Checked first, because git's own answer -- `invalid
+                // reference: origin/HEAD` -- names neither the repository nor
+                // the way out, and the two common causes have different ones.
+                if !self.commit_exists(repo, base)? {
+                    return Err(Error::refused(no_base(repo, base)));
+                }
                 args.push(base);
             }
         }
@@ -1359,6 +1375,25 @@ impl GitBackend for GitCli {
 
     fn prune(&self, repo: &Path) -> Result<()> {
         self.run(Some(repo), &["worktree", "prune"]).map(|_| ())
+    }
+}
+
+/// Why a new worktree has nothing to start from, and what to do about it.
+///
+/// `HEAD` failing means the repository has no commits; anything else is a
+/// ref that is not there, and `origin/...` is by far the likeliest, in a
+/// repository with no remote.
+fn no_base(repo: &Path, base: &str) -> String {
+    let repo = repo.display();
+    if base == "HEAD" {
+        format!("{repo} has no commits yet, so a worktree would have nothing in it; commit first")
+    } else if base.starts_with("origin/") {
+        format!(
+            "{base} names no commit in {repo} (it has no `origin` remote, or one never \
+             fetched); set `worktree.default_from = \"HEAD\"` to branch from your own commit"
+        )
+    } else {
+        format!("{base} names no commit in {repo}; check `worktree.default_from`")
     }
 }
 

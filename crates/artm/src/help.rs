@@ -852,7 +852,7 @@ mod tests {
         let group = |k: &str| rows.iter().find(|e| e.keys == k).expect(k).group;
         assert_eq!(group("h"), Group::Move);
         assert_eq!(group("n"), Group::Agents);
-        assert_eq!(group("H"), Group::Panes);
+        assert_eq!(group("t"), Group::Panes);
         assert_eq!(group("P"), Group::Project);
         assert_eq!(group("?"), Group::Modes);
         assert!(rows.windows(2).all(|w| w[0].group <= w[1].group), "sorted by group");

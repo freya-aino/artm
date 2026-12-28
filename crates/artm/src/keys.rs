@@ -1158,10 +1158,7 @@ mod tests {
         assert_eq!(r.feed(b"x"), vec![Dispatch::Action { action: "run.kill".into(), count: 1 }]);
         // And a key with no leader binding still reaches the bare one.
         let _ = r.feed(b"\x00");
-        assert_eq!(
-            r.feed(b"z"),
-            vec![Dispatch::Action { action: "pane.zoom_toggle".into(), count: 1 }]
-        );
+        assert_eq!(r.feed(b"t"), vec![Dispatch::Action { action: "tab.new".into(), count: 1 }]);
     }
 
     /// Two taps is the sticky switch, and no timeout decides it.

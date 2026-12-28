@@ -58,14 +58,17 @@
 //!   rather than a pane; [`crate::prompt`] explains why capture is allowed to
 //!   override even the passthrough list.
 //! - **The session's layout is the daemon's, and a window is never guessed.**
-//!   `s`, `v`, `x`, `o` and `z` are [`ClientMsg::SetLayout`] and nothing else:
-//!   the client holds no layout tree for the session, so it names a window out
-//!   of the last `Attached` (`Attachment::layout_target`) and lets the
-//!   daemon's reply be the truth. Two things do not fit that shape and say so
-//!   instead of pretending: the daemon refuses [`LayoutOp::Swap`], and the pane
-//!   a split makes is only named in the *next* snapshot — which is why a split
-//!   sets a flag and the snapshot moves the cursor, and why `S`/`V` cannot
-//!   start a harness in the pane they would have made.
+//!   Tabs, `d` on a shell and `<C-w>` in the view are [`ClientMsg::SetLayout`]
+//!   and nothing else: the client holds no layout tree for the session, so it
+//!   names a window out of the last `Attached` (`Attachment::layout_target`)
+//!   and lets the daemon's reply be the truth. The split, close, zoom and swap
+//!   keys went on 2026-12-28: this client draws one view, so they changed a
+//!   layout nobody could see.
+//! - **artm never moves the view by itself.** The cursor is placed once when
+//!   a client attaches (`Attachment::place`) and then only the user moves it;
+//!   `n` and `N` walk the inbox ([`crate::status::Roster::inbox`]) across
+//!   every project, attaching to another one when that is where the next item
+//!   is.
 //! - **A scrolled pane is the view's state, and leaving copy mode ends it.**
 //!   The rows above a pane's viewport come from the daemon on request and live
 //!   in [`crate::mirror`]; this loop decides *when* to ask. `<C-u>`, `<C-d>`,
@@ -218,6 +221,9 @@ pub const STEP_ASIDE_WITHIN: Duration = Duration::from_secs(3);
 /// A read size and not a cap: a larger paste simply takes more reads, and the
 /// router is fed each chunk in order.
 const INPUT_CHUNK: usize = 4096;
+
+/// How many places `N` can walk back through. See `Attachment::jump_awaiting`.
+const TRAIL_MAX: usize = 64;
 
 /// Why the loop stopped.
 ///
@@ -1038,13 +1044,31 @@ pub struct Attachment<D: Duplex> {
     /// an empty view would be artm refusing to show you the thing you attached
     /// to.
     session_focus: Option<artm_core::PaneId>,
-    /// Whether the sidebar's cursor is where the *user* put it.
+    /// Whether the attach's first placement of the cursor is still open.
     ///
-    /// A cursor artm chose — the session's focused pane on attach — yields to
-    /// an agent that starts waiting, because surfacing that is the one thing
-    /// the product is for. A cursor the user moved does not: a second agent
-    /// reporting must not drag the screen out from under somebody mid-answer.
-    cursor_chosen: bool,
+    /// **artm never moves the view by itself** (the user's decision of
+    /// 2026-12-28, recorded in "The panes"). What it does once is *place* the
+    /// cursor when a client starts: on the oldest inbox item in the attached
+    /// project, or failing that on the session's own focused pane. The agent
+    /// listing that says which agents are waiting arrives a round trip after
+    /// the attach, so the placement stays open until that answer has landed
+    /// and closes for good then — or at once, the moment the user moves the
+    /// cursor themselves. After that a newly waiting agent shows in the
+    /// sidebar and the inbox count, and the view stays where it is.
+    placing: bool,
+    /// Whether the next `Attached` should place the cursor on the oldest inbox
+    /// item in the project it describes: set when this client attaches to
+    /// another project, which is the same initial placement for the project
+    /// being opened.
+    place_next: bool,
+    /// Where `n` and `N` have taken the cursor from, newest last: what `N`
+    /// walks back along. See [`Self::jump_awaiting`].
+    trail: Vec<RunId>,
+    /// Whether the terminal this client draws on has the focus, as the
+    /// terminal last reported it (`CSI ? 1004 h`). Assumed until told
+    /// otherwise, because a terminal that does not report focus is one
+    /// somebody is looking at. Looking at a run only counts while this holds.
+    focused: bool,
     /// The shell row the cursor last rested on, which is where an agent you
     /// have just sent a message to steps aside to and where `agent.swap` goes
     /// from an agent. See ADR-0026.
@@ -1065,27 +1089,16 @@ pub struct Attachment<D: Duplex> {
     /// This is the fallback `run.interrupt` uses when the cursor has moved to a
     /// project and the user plainly means "the agent I was just looking at".
     last_run: Option<RunId>,
-    /// Which pane this client believes the session has zoomed.
+    /// An agent in another project that `n` or `N` went to, to put the
+    /// cursor on once that project's `Attached` has been adopted.
     ///
-    /// A *belief* and not a fact, and the field exists because the wire has no
-    /// way to make it one: `pane.zoom_toggle` is a toggle, [`LayoutOp::Zoom`]
-    /// carries `on`, and no message from the daemon says whether a session is
-    /// zoomed — not `SessionSnapshot`, not `SessionSummary`. So the toggle is
-    /// taken against what this client last asked for. It is cleared whenever
-    /// this client splits or closes a pane, because `Session::split` and
-    /// `close_pane` clear the daemon's zoom too; what it cannot track is a
-    /// *second* client zooming, which leaves this one a toggle out of step
-    /// until it is pressed twice.
-    zoomed: Option<artm_core::PaneId>,
-    /// Whether the next `Attached` should move the cursor onto its focus.
-    ///
-    /// The sequencing problem a split has: the pane it creates is named in the
-    /// *reply*, several messages later, so a client that wanted to show it had
-    /// either to remember that it asked or to leave the user splitting panes
-    /// they never see. `Session::split` focuses the pane it made, so the next
-    /// snapshot's `focus` **is** the new pane, and one bool is enough to adopt
-    /// it. It is deliberately not a pane id: there is none to hold yet.
-    follow_new_pane: bool,
+    /// The sequencing problem a cross-project jump has: the agent's pane can
+    /// only be mirrored once this client is attached to its session, which is
+    /// a reply several messages later, so the client remembers where it was
+    /// going — the way a split used to remember its new pane — and the
+    /// adoption of that session's snapshot lands the cursor and the view on
+    /// it.
+    land_on: Option<(SessionId, RunId)>,
     /// The chord in progress, shown so a half-typed binding is visible.
     pending: String,
     /// Which overlay is open, if any.
@@ -1266,9 +1279,11 @@ impl<D: Duplex> Attachment<D> {
             panes: Vec::new(),
             active_window: None,
             session_focus: None,
-            zoomed: None,
-            follow_new_pane: false,
-            cursor_chosen: false,
+            land_on: None,
+            placing: true,
+            place_next: false,
+            trail: Vec::new(),
+            focused: true,
             last_shell: None,
             submitted: None,
             reported: std::collections::BTreeSet::new(),
@@ -1439,25 +1454,6 @@ impl<D: Duplex> Attachment<D> {
         self.note.as_ref().map_or("", |(text, _)| text.as_str())
     }
 
-    /// Add to what the row is already saying, keeping the original clock.
-    ///
-    /// For the one caller with a second sentence about the *same* event —
-    /// [`Self::split_agent`], whose footnote is about the spawn it has just
-    /// reported. Restarting the clock would give a two-part message a longer
-    /// life than a one-part one for no reason the user could see.
-    fn amend_note(&mut self, text: &str) {
-        match &mut self.note {
-            Some((note, _)) => {
-                note.push_str(text);
-                self.needs_paint = true;
-            }
-            // Nothing to amend means the spawn said nothing, which cannot
-            // happen today — `spawn_harness` returning `true` has always set a
-            // note first. Saying the footnote alone beats dropping it.
-            None => self.note(text.trim_start_matches([' ', '—']).trim()),
-        }
-    }
-
     /// Take the row's message down.
     fn clear_note(&mut self) {
         if self.note.take().is_some() {
@@ -1604,6 +1600,11 @@ impl<D: Duplex> Attachment<D> {
             ..artm_proto::Subscription::default()
         })?;
         self.request_baselines(true)?;
+        // A daemon with no agent listing has nothing more to say about what is
+        // waiting than it already has.
+        if !self.agreed(artm_proto::Features::AGENT_STATE) {
+            self.placing = false;
+        }
         Ok(())
     }
 
@@ -2029,12 +2030,25 @@ impl<D: Duplex> Attachment<D> {
                     let ids: Vec<artm_core::PaneId> = self.panes.iter().map(|p| p.id).collect();
                     self.roster.forget_ended_gone(session, &ids);
                 }
+                self.place();
                 self.follow_selection();
+                // Without `AgentNotes` this listing is the last word on what
+                // is waiting, so the first placement has had it.
+                if !self.agreed(artm_proto::Features::AGENT_NOTES) {
+                    self.placing = false;
+                }
                 self.needs_paint = true;
             }
             DaemonMsg::AgentNotes(notes) => {
                 self.owed.listing_answered(Listing::Notes);
                 self.roster.adopt_notes(notes);
+                // The notes are what order the inbox for runs that were
+                // already waiting, so the placement is made now and closed.
+                if self.placing {
+                    self.place();
+                    self.follow_selection();
+                    self.placing = false;
+                }
                 self.needs_paint = true;
             }
             DaemonMsg::AgentTokens(tokens) => {
@@ -2228,14 +2242,25 @@ impl<D: Duplex> Attachment<D> {
         let mut tree = std::mem::take(&mut self.tree);
         tree.reconcile(&self.tree_view());
         self.tree = tree;
-        // A split this client asked for: the daemon focuses the pane it made,
-        // so this snapshot's focus is that pane and the cursor follows it.
-        // Marked as the user's choice, because it is — they pressed `s` — and
-        // an agent that starts waiting a second later must not take the screen
-        // off the pane they just made.
-        if std::mem::take(&mut self.follow_new_pane) {
-            self.select_pane(snap.focus);
+        let session = snap.summary.id;
+        let landing = self.land_on.filter(|(s, _)| *s == session).map(|(_, run)| run);
+        if landing.is_some() {
+            self.land_on = None;
+        }
+        let place = std::mem::take(&mut self.place_next);
+        let first_waiting = self.roster.inbox_in(session).first().copied();
+        // `n` or `N` went to an agent in this project before it was the
+        // attached one: now its pane can be mirrored, so that is where the
+        // cursor and the view go.
+        if let Some(run) = landing {
+            self.placing = false;
+            self.tree.select_agent(run);
             self.bench.focus_role(PaneRole::View);
+        } else if place && let Some(run) = first_waiting {
+            // Attaching to a project opens on the oldest thing in it that
+            // needs you. A placement, once, as the project is opened — not a
+            // claim: nothing after this moves the cursor but the user.
+            self.tree.select_agent(run);
         } else if self.tree.cursor().is_none()
             && was_on_agent.is_some_and(|run| forgotten.contains(&run))
         {
@@ -2244,8 +2269,7 @@ impl<D: Duplex> Attachment<D> {
             self.step_to_shell(snap.focus);
         } else if moved {
             // The tab changed, so the cursor goes to the new window's focused
-            // pane whatever it was on before. The same follow as a split's, for
-            // a reason of its own, and it is not a preference: the sidebar's
+            // pane whatever it was on before. It is not a preference: the sidebar's
             // cursor decides what the view shows, the daemon sizes only the
             // active window's panes, and a cursor left on a pane in the window
             // we have just left would leave the client drawing a grid at a
@@ -2261,17 +2285,11 @@ impl<D: Duplex> Attachment<D> {
             // project list has not arrived yet.
             self.select_pane(snap.focus);
         }
+        self.place();
         self.follow_selection();
         self.needs_paint = true;
     }
 
-    /// Point the view at whatever the sidebar's cursor is on.
-    ///
-    /// And, when the cursor is on nothing, put it on whatever is waiting —
-    /// because an attach that opened on an empty view while an agent sat
-    /// waiting would have failed at the one thing this product is for. Once
-    /// there *is* a cursor it is the user's: a second agent reporting does not
-    /// move the pane they are reading.
     /// Say which project an agent is in when the client can see that it is
     /// this one.
     ///
@@ -2290,23 +2308,28 @@ impl<D: Duplex> Attachment<D> {
     ///
     /// A pane holding an agent is an `Agent` row and a plain one a `Terminal`
     /// row, and selecting the wrong kind would leave the cursor on a row that
-    /// is not drawn. The cursor counts as chosen afterwards: artm moved it to
-    /// follow a window change, and a waiting agent dragging it straight off
-    /// again would undo the move the user just made.
+    /// is not drawn. The first placement closes afterwards, because the cursor has
+    /// been put somewhere on purpose.
     fn select_pane(&mut self, pane: artm_core::PaneId) {
-        self.cursor_chosen = true;
+        self.placing = false;
         match self.roster.entries().find(|e| e.pane == pane).map(|e| e.run) {
             Some(run) => self.tree.select_agent(run),
             None => self.tree.select(crate::tree::Node::Terminal(pane)),
         }
     }
 
-    fn follow_selection(&mut self) {
-        if !self.cursor_chosen {
-            // Whatever is waiting, first — and failing that, the pane the
-            // session itself has focused, so an attach shows you the thing you
-            // attached to rather than an empty column.
-            if let Some(run) = self.roster.next_awaiting(None) {
+    /// The attach's first placement of the cursor, while it is open.
+    ///
+    /// The oldest thing in this project that needs you, first — and failing
+    /// that, the pane the session itself has focused, so an attach shows you
+    /// the thing you attached to rather than an empty column. Called where
+    /// the facts it needs arrive (the snapshot, the agent listing, the notes)
+    /// and **never from the event stream**: an agent that starts waiting is
+    /// an event, and an event must not move the cursor. See
+    /// [`Self::placing`].
+    fn place(&mut self) {
+        if self.placing {
+            if let Some(run) = self.session.and_then(|s| self.roster.inbox_in(s).first().copied()) {
                 self.tree.select_agent(run);
             } else if self.tree.cursor().is_none()
                 && let Some(pane) = self.session_focus
@@ -2317,6 +2340,13 @@ impl<D: Duplex> Attachment<D> {
                 }
             }
         }
+    }
+
+    /// Point the view at whatever the sidebar's cursor is on.
+    ///
+    /// Never moves the cursor itself: see [`Self::place`] for the one time
+    /// artm does.
+    fn follow_selection(&mut self) {
         if let Some(run) = self.tree.selected_agent() {
             self.last_run = Some(run);
         }
@@ -2595,9 +2625,13 @@ impl<D: Duplex> Attachment<D> {
                 self.needs_paint = true;
             }
             Dispatch::Mouse(m) => self.mouse(m),
-            // The terminal gained or lost focus. Nothing on screen depends on
-            // it yet, and reporting it would be a status line that flickers.
-            Dispatch::Focus(_) => {}
+            // The terminal gained or lost focus. Nothing is drawn for it, but
+            // a run on screen in a terminal nobody is looking at has not been
+            // looked at: see `note_seen`.
+            Dispatch::Focus(focused) => {
+                self.focused = focused;
+                self.needs_paint = true;
+            }
             // The panel it closed was closed above, with every other key that
             // dismisses one; this `<Esc>` was spent on that and does nothing
             // else. See `InputRouter::set_dismissable`.
@@ -2913,7 +2947,7 @@ impl<D: Duplex> Attachment<D> {
             // cursor, one answer, and focus goes to the view because what you
             // came to do is answer it.
             Choice::Agent(run) => {
-                self.cursor_chosen = true;
+                self.placing = false;
                 self.tree.select_agent(run);
                 self.follow_selection();
                 self.bench.focus_role(PaneRole::View);
@@ -3442,7 +3476,7 @@ impl<D: Duplex> Attachment<D> {
                 self.panes.iter().find(|q| q.run.is_none() && q.exited.is_none()).map(|q| q.id)
             });
         let Some(pane) = target else { return false };
-        self.cursor_chosen = true;
+        self.placing = false;
         self.tree.select(crate::tree::Node::Terminal(pane));
         self.follow_selection();
         self.bench.focus_role(PaneRole::View);
@@ -3463,14 +3497,13 @@ impl<D: Duplex> Attachment<D> {
         }
         let session = self.session;
         let here = |e: &crate::status::RosterEntry| session.is_some() && e.session == session;
-        let target = self
-            .roster
-            .next_awaiting(None)
+        let target = session
+            .and_then(|s| self.roster.inbox_in(s).first().copied())
             .or_else(|| self.last_run.filter(|r| self.roster.get(*r).is_some_and(here)))
             .or_else(|| self.roster.entries().find(|e| here(e)).map(|e| e.run));
         match target {
             Some(run) => {
-                self.cursor_chosen = true;
+                self.placing = false;
                 self.tree.select_agent(run);
                 self.follow_selection();
                 self.bench.focus_role(PaneRole::View);
@@ -3572,18 +3605,14 @@ impl<D: Duplex> Attachment<D> {
                     }
                 }
             }
-            // The session's own layout, which is the daemon's and not this
-            // client's: see [`Self::layout_target`].
-            "pane.split_rows" => self.split(Dir::Down)?,
-            "pane.split_cols" => self.split(Dir::Right)?,
-            "pane.split_rows_agent" | "pane.split_cols_agent" => self.split_agent()?,
-            "pane.close" => self.close_pane()?,
-            "pane.close_others" => self.close_others()?,
-            "pane.zoom_toggle" => self.zoom_toggle()?,
-            "pane.swap_left" | "pane.swap_right" | "pane.swap_up" | "pane.swap_down" => {
-                if let Some(dir) = focus_dir(&action.replace("swap", "focus")) {
-                    self.swap(dir)?;
-                }
+            // The layout keys went on 2026-12-28: this client draws one view,
+            // so a split made a pane nobody could see. The loader already
+            // drops a user's binding to one of these and warns about it; this
+            // arm is for a `sequence` that still names one.
+            removed if artm_config::keymap::REMOVED_ACTIONS.contains(&removed) => {
+                self.note(format!(
+                    "{removed} was removed: artm draws one view, so there is no layout to change"
+                ));
             }
             // The *cursor*, for the same reason `pane.focus_*` moves this
             // client's focus rather than the session's: see `move_cursor`.
@@ -3593,7 +3622,7 @@ impl<D: Duplex> Attachment<D> {
             // **the active window is the session's**, so the daemon applies
             // them and every attached client is told in the same `Attached`.
             //
-            // The same stance as the splits above, and it is the expensive
+            // The same stance as every layout request, and it is the expensive
             // half of the decision. Two clients on one session share a tab, so
             // one of them pressing `<Tab>` moves the other's screen — where a
             // **scroll** position, decided the other way in root ADR-0041, is
@@ -3613,8 +3642,8 @@ impl<D: Duplex> Attachment<D> {
                 let delta = if action.ends_with("prev") { -step } else { step };
                 self.window_op(LayoutOp::CycleWindow { delta })?;
             }
-            "agent.focus_next_awaiting" => self.jump_awaiting(false),
-            "agent.focus_prev_awaiting" => self.jump_awaiting(true),
+            "agent.focus_next_awaiting" => self.jump_awaiting(false)?,
+            "agent.focus_prev_awaiting" => self.jump_awaiting(true)?,
             "agent.next_changed" => self.jump_changed(false),
             "agent.prev_changed" => self.jump_changed(true),
             // The cursor, explicitly, for a user who would rather not change
@@ -4252,28 +4281,81 @@ impl<D: Duplex> Attachment<D> {
         self.client.request(&ClientMsg::SetLayout { window, op })
     }
 
-    /// Put the cursor on the next agent that wants you, and focus the view.
+    /// `n` and `N`: through the inbox, and back.
     ///
-    /// The product's central gesture, and what it moves now is the *cursor*:
-    /// one selection, one answer, so the sidebar and the view cannot disagree
-    /// about which agent you are looking at. Focus goes to the view because
-    /// what you came to do is answer it.
-    fn jump_awaiting(&mut self, backwards: bool) {
+    /// The product's central gesture. `n` goes to the oldest thing in the
+    /// inbox — or, from an item still in it, to the one after — across every
+    /// project ([`crate::status::Roster::inbox`] says what the order is and
+    /// why). `N` goes back to where the last `n` came from, which may be a
+    /// finish that has left the inbox since you looked at it; with nowhere to
+    /// go back to it goes to the newest item, the far end of the queue.
+    ///
+    /// What it moves is the *cursor* — one selection, one answer — and focus
+    /// goes to the view because what you came to do is answer it.
+    fn jump_awaiting(&mut self, backwards: bool) -> Result<()> {
         let from = self.tree.selected_agent();
         let next = if backwards {
-            self.roster.prev_awaiting(from)
-        } else {
-            self.roster.next_awaiting(from)
-        };
-        match next {
-            Some(run) => {
-                self.cursor_chosen = true;
-                self.tree.select_agent(run);
-                self.follow_selection();
-                self.bench.focus_role(PaneRole::View);
+            let mut back = None;
+            while let Some(run) = self.trail.pop() {
+                if self.roster.get(run).is_some() && Some(run) != from {
+                    back = Some(run);
+                    break;
+                }
             }
-            None => self.note("nothing is waiting on you".to_owned()),
+            back.or_else(|| self.roster.inbox().last().copied())
+        } else {
+            self.roster.inbox_next(from)
+        };
+        let Some(run) = next else {
+            self.note(if backwards {
+                "n has not taken you anywhere to come back from, and nothing is waiting on you"
+                    .to_owned()
+            } else {
+                "nothing is waiting on you".to_owned()
+            });
+            return Ok(());
+        };
+        if Some(run) == from {
+            self.note("this is the only thing waiting on you".to_owned());
+            return Ok(());
         }
+        if !backwards && let Some(from) = from {
+            self.trail.push(from);
+            // A bound, not a feature: nobody walks back a hundred steps.
+            if self.trail.len() > TRAIL_MAX {
+                self.trail.remove(0);
+            }
+        }
+        self.go_to_run(run)
+    }
+
+    /// Put the cursor and the view on `run`, attaching to its project first
+    /// when that is not this one.
+    ///
+    /// **The one gesture that crosses projects on its own**, and it does
+    /// because the user asked for exactly that: an inbox across every project
+    /// whose next item is a keypress away, wherever it is. Only panes of the
+    /// attached session can be mirrored, so an agent elsewhere means an
+    /// `Attach` — which re-sends a size to that session, the cost requirement
+    /// 4 of "The panes" names — and the cursor lands on the agent when the
+    /// reply is adopted ([`Self::land_on`]). Until then the view says which
+    /// agent it is on, as it does for any agent in another project.
+    fn go_to_run(&mut self, run: RunId) -> Result<()> {
+        self.placing = false;
+        self.tree.select_agent(run);
+        let elsewhere = self
+            .roster
+            .get(run)
+            .and_then(|e| e.session)
+            .filter(|s| self.session.is_some_and(|here| here != *s));
+        if let Some(session) = elsewhere {
+            self.land_on = Some((session, run));
+            self.note(format!("to {} in {}", self.run_name(run), self.project_name(session)));
+            self.send_attach(session)?;
+        }
+        self.follow_selection();
+        self.bench.focus_role(PaneRole::View);
+        Ok(())
     }
 
     /// Put the cursor on the next agent that has changed something.
@@ -4296,7 +4378,7 @@ impl<D: Duplex> Attachment<D> {
             if backwards { self.roster.prev_changed(from) } else { self.roster.next_changed(from) };
         match next {
             Some(run) => {
-                self.cursor_chosen = true;
+                self.placing = false;
                 self.tree.select_agent(run);
                 self.follow_selection();
                 self.bench.focus_role(PaneRole::View);
@@ -4321,7 +4403,7 @@ impl<D: Duplex> Attachment<D> {
 
     /// Move the sidebar's cursor, and point the view at what it lands on.
     fn move_cursor(&mut self, delta: i32) {
-        self.cursor_chosen = true;
+        self.placing = false;
         // Taken out first so the view can borrow the rest of `self`: the one
         // constructor, [`Self::tree_view`], rather than a copy of it here.
         let mut tree = std::mem::take(&mut self.tree);
@@ -4373,59 +4455,6 @@ impl<D: Duplex> Attachment<D> {
         }
     }
 
-    /// Split the pane the view is on, and follow the pane that comes back.
-    ///
-    /// `s` divides rows and `v` divides columns, which is the vim spelling and
-    /// the opposite of the word a direction would suggest: the daemon takes an
-    /// edge and turns it into an axis, so "split into rows" is a pane below
-    /// ([`Dir::Down`]) and "split into columns" is a pane to the right.
-    ///
-    /// **A pane whose shell has exited is split like any other**, and that is
-    /// the case this was wanted for. A session whose only shell exited had no
-    /// key at all that produced another one: the daemon still holds the dead
-    /// pane in its layout, so a split off it applies, and `spawn_shell` starts
-    /// a shell in the pane it made. The way out of a dead session is `s`.
-    fn split(&mut self, dir: Dir) -> Result<()> {
-        let Some((window, pane)) = self.layout_target() else { return Ok(()) };
-        // `Session::split` clears the session's zoom, so this client's belief
-        // about it goes the same way: a `z` left over from before the split
-        // would be one press out of step for the rest of the attachment.
-        self.zoomed = None;
-        self.follow_new_pane = true;
-        self.note(format!("splitting pane {pane}"));
-        self.client.request(&ClientMsg::SetLayout { window, op: LayoutOp::Split { pane, dir } })
-    }
-
-    /// `H`/`J`/`K`/`L`: exchange the focused pane with its neighbour.
-    ///
-    /// The daemon takes two pane ids and no direction
-    /// ([`LayoutOp::Swap`]), so the neighbour is resolved here, out of the
-    /// rects the last `Attached` carried — the same geometry the screen was
-    /// drawn from, so the pane that moves is the one the user is pointing at.
-    /// A direction with nothing beside it sends nothing: `b == a` is a refusal
-    /// at the far end, and a request certain to be refused is worse than a
-    /// sentence saying there is nothing there.
-    ///
-    /// Focus stays on the pane rather than on the position, which is
-    /// `Window::swap_panes`'s decision and the one vim makes: after `L` you are
-    /// still in the pane you were in, and it is now on the right.
-    fn swap(&mut self, dir: Dir) -> Result<()> {
-        let Some((window, pane)) = self.layout_target() else { return Ok(()) };
-        let rects: Vec<(artm_core::PaneId, artm_core::Rect)> =
-            self.panes.iter().filter(|p| p.window == window).map(|p| (p.id, p.rect)).collect();
-        match artm_session::layout::neighbor_in(&rects, pane, dir) {
-            Some(other) => {
-                let (a, b) = (pane, other);
-                self.note(format!("swapping {a} with {b}"));
-                self.client.request(&ClientMsg::SetLayout { window, op: LayoutOp::Swap { a, b } })
-            }
-            None => {
-                self.note(format!("there is no pane to the {} of this one", dir_name(dir)));
-                Ok(())
-            }
-        }
-    }
-
     /// `<C-w>` plus a direction, when the focus is in the view: move a divider
     /// inside the session.
     ///
@@ -4447,148 +4476,6 @@ impl<D: Duplex> Attachment<D> {
         };
         self.client
             .request(&ClientMsg::SetLayout { window, op: LayoutOp::Resize { pane, dir, delta } })
-    }
-
-    /// `S` and `V`: the agent half of a split, which is the half that exists.
-    ///
-    /// The action means *split, then start a harness in the new pane*, and the
-    /// second half cannot be addressed to a pane at all.
-    /// [`ClientMsg::SpawnHarness`] names a **session**, and the daemon
-    /// allocates a pane for the harness itself — there is no message, and no
-    /// `LayoutOp`, that starts a program in a pane that already exists. So
-    /// performing the split first would leave an empty shell beside the agent
-    /// and a layout the user did not ask for, which is worse than not
-    /// splitting.
-    ///
-    /// What is served is therefore the harness, in the pane the daemon makes
-    /// for it, with the status row saying which half did not happen. The
-    /// missing piece is a `pane` on `SpawnHarness` (or a `LayoutOp::Spawn`),
-    /// and until the protocol has one these two chords are `agent.spawn` with
-    /// a footnote.
-    fn split_agent(&mut self) -> Result<()> {
-        if self.spawn_harness(None, None)? {
-            self.amend_note(
-                " — in a pane of its own rather than beside this one: nothing on the wire starts \
-                 a harness in an existing pane",
-            );
-        }
-        Ok(())
-    }
-
-    /// Close the pane the view is on.
-    ///
-    /// The session's last pane is refused here rather than at the daemon, for
-    /// the reason `forward_to_pane` refuses a dead pane: `close_pane` answers
-    /// "`Close { .. }` did not apply to this layout", which is true and names
-    /// neither the reason nor the key that does what was meant. The check is
-    /// deliberately the unambiguous one — a session with exactly one pane —
-    /// and every other refusal is still the daemon's, because only it knows
-    /// how many windows there are to move a last pane out of.
-    fn close_pane(&mut self) -> Result<()> {
-        let Some((window, pane)) = self.layout_target() else { return Ok(()) };
-        if self.panes.len() == 1 {
-            self.note(format!(
-                "pane {pane} is this session's only one, and a session with no panes is not a \
-                 thing the daemon will make; Q kills the session, and d on its row asks first"
-            ));
-            return Ok(());
-        }
-        // **The same question `d` on this pane's row asks.** `x` and `d` end
-        // the same thing, so a child that is worth asking about through one key
-        // is worth asking about through the other; `o` next door already spares
-        // panes with runs in them, so the policy was understood and merely
-        // applied unevenly. A pane whose child has exited still closes outright
-        // -- `describe_pane` returns `None` for it -- because a confirmation on
-        // something already dead is the friction that teaches people to answer
-        // yes without reading.
-        if let Some(question) = self.describe_pane(pane) {
-            self.open_confirm(Confirm::new(question), Doom::Pane { window, pane });
-            return Ok(());
-        }
-        self.zoomed = None;
-        self.note(format!("closing pane {pane}"));
-        self.client.request(&ClientMsg::SetLayout { window, op: LayoutOp::Close { pane } })
-    }
-
-    /// `o`: close the other panes of this window, one `Close` each.
-    ///
-    /// **A sequence rather than an operation**, because there is no
-    /// `LayoutOp::CloseOthers` and inventing one would be protocol work for a
-    /// keystroke. What the sequence costs is written down rather than
-    /// discovered: it is not atomic, the daemon applies and rebuilds per op —
-    /// so this is one `Attached` and one snapshot set per pane closed — and a
-    /// refusal part way through leaves the panes before it closed. For the
-    /// handful of panes a window holds that is affordable; for a window of
-    /// forty it would not be.
-    ///
-    /// **A pane with a run in it is left alone**, which is the one piece of
-    /// policy here. Closing a pane kills its child and `o` is one keystroke
-    /// next to `x` on the home row, so an `o` that killed three agents mid-turn
-    /// would be unrecoverable in a way that losing three idle shells is not.
-    /// The row says how many were spared and names the key that does end one,
-    /// because a key that quietly did less than it said would be the worse
-    /// failure.
-    ///
-    /// There **is** a confirmation in this client now ([`Confirm`], which `d`
-    /// in the sidebar puts in front of anything still running), and it does not
-    /// change this: a question listing three agents would still be one question
-    /// standing in for three decisions, and the user would be answering it
-    /// about panes they are not looking at. `d` asks about one thing at a time
-    /// because the cursor is on one thing at a time.
-    fn close_others(&mut self) -> Result<()> {
-        let Some((window, keep)) = self.layout_target() else { return Ok(()) };
-        let others = || self.panes.iter().filter(|p| p.window == window && p.id != keep);
-        let doomed: Vec<artm_core::PaneId> =
-            others().filter(|p| p.run.is_none()).map(|p| p.id).collect();
-        let spared = others().filter(|p| p.run.is_some()).count();
-        if doomed.is_empty() {
-            self.note(if spared == 0 {
-                format!("pane {keep} is the only pane in this window")
-            } else {
-                format!(
-                    "the other {spared} pane(s) in this window have agents in them and were left \
-                     alone; <C-Space> X kills a run"
-                )
-            });
-            return Ok(());
-        }
-        self.zoomed = None;
-        for pane in &doomed {
-            self.client
-                .request(&ClientMsg::SetLayout { window, op: LayoutOp::Close { pane: *pane } })?;
-        }
-        self.note(match spared {
-            0 => format!("closing {} pane(s)", doomed.len()),
-            n => format!(
-                "closing {} pane(s); {n} with agents in them were left alone (<C-Space> X kills a \
-                 run)",
-                doomed.len()
-            ),
-        });
-        Ok(())
-    }
-
-    /// `z`: zoom the view's pane, or un-zoom it.
-    ///
-    /// The toggle is taken against [`Self::zoomed`], which is a belief for want
-    /// of anything on the wire that carries the fact.
-    ///
-    /// What it changes is the **daemon's** geometry and not this client's: the
-    /// client draws one mirrored pane whatever the session's layout is, so the
-    /// visible effect here is the zoomed pane's grid growing to the session's
-    /// whole area — which is exactly what makes the pane worth reading in
-    /// another client, or in this one after the sidebar's own split lands. The
-    /// note says so rather than letting a key look like it did nothing.
-    fn zoom_toggle(&mut self) -> Result<()> {
-        let Some((window, pane)) = self.layout_target() else { return Ok(()) };
-        let on = self.zoomed != Some(pane);
-        self.zoomed = if on { Some(pane) } else { None };
-        self.note(if on {
-            format!("pane {pane} fills the session; this client shows one pane either way")
-        } else {
-            format!("pane {pane} is no longer zoomed")
-        });
-        self.client.request(&ClientMsg::SetLayout { window, op: LayoutOp::Zoom { pane, on } })
     }
 
     /// Attach to the project the cursor is in.
@@ -4690,6 +4577,7 @@ impl<D: Duplex> Attachment<D> {
             self.bench.focus_role(PaneRole::View);
             return Ok(());
         }
+        self.place_next = true;
         self.send_attach(session)
     }
 
@@ -4778,9 +4666,7 @@ impl<D: Duplex> Attachment<D> {
     ///   alive; one that has ended closes its pane instead (see
     ///   [`Self::close_ended_agent`]);
     /// - a **shell** is a pane, and `LayoutOp::Close` closes it — the pane
-    ///   under the *cursor*, which `pane.close` cannot do because that key acts
-    ///   on the pane the view is showing and the two come apart the moment the
-    ///   cursor moves without the view following.
+    ///   under the *cursor*.
     ///
     /// Nothing is sent from here when the thing is **alive**: see
     /// [`Self::liveness`] for what that means per kind, and [`Doom`] for what
@@ -4908,9 +4794,6 @@ impl<D: Duplex> Attachment<D> {
                 self.open_confirm(Confirm::new(question), Doom::Project(session));
                 return Ok(());
             }
-            if self.zoomed == Some(pane) {
-                self.zoomed = None;
-            }
             self.note(format!("closed {name} ({had})"));
             return self
                 .client
@@ -4987,7 +4870,7 @@ impl<D: Duplex> Attachment<D> {
                     // the attachment survives it.
                     self.note(
                         "this daemon does not serve tabs, so it has no window to \
-                                 close; `x` closes a pane"
+                                 close; `d` on a shell closes its pane"
                             .to_owned(),
                     );
                     return Ok(());
@@ -5002,17 +4885,16 @@ impl<D: Duplex> Attachment<D> {
             }
             Doom::Pane { window, pane } => {
                 if self.panes.len() == 1 {
-                    // The same refusal `close_pane` makes, and for the same
-                    // reason: the daemon would answer "`Close` did not apply to
-                    // this layout", which names neither the reason nor the key
-                    // that does what was meant.
+                    // Refused here rather than at the daemon, because it
+                    // would answer "`Close` did not apply to this layout",
+                    // which names neither the reason nor the key that does
+                    // what was meant.
                     self.note(format!(
                         "pane {pane} is this session's only one, and a session with no panes is \
                          not a thing the daemon will make; Q kills the session"
                     ));
                     return Ok(());
                 }
-                self.zoomed = None;
                 self.note(format!("closing pane {pane}"));
                 self.client.request(&ClientMsg::SetLayout { window, op: LayoutOp::Close { pane } })
             }
@@ -5368,27 +5250,18 @@ impl<D: Duplex> Attachment<D> {
     /// would have to be followed by a second frame drawing `✓`, and the row
     /// would flicker with no state behind the change.
     ///
-    /// **The whole window's panes clear together**, which is the reference's
-    /// behaviour and worth copying exactly: looking at a window is looking at
-    /// what is in it, and four agents in one window that each needed their own
-    /// visit would make the mark noise rather than signal.
+    /// **One run, and only while the terminal has the focus.** The whole
+    /// window's panes used to clear together, which was right while a window
+    /// could show several; the client draws one view now, so a neighbour in the
+    /// same window has not been looked at. And a view on a screen nobody is
+    /// in front of has not been looked at either: looking is what takes a
+    /// finish out of the inbox, so it must not happen in the dark.
     fn note_seen(&mut self) {
+        if !self.focused {
+            return;
+        }
         let Some(run) = self.tree.selected_agent() else { return };
         self.roster.mark_seen(run);
-        // The window is the attached session's, which is the only pane set
-        // this client has. An agent in another project is marked on its own:
-        // nothing here knows what window it is in, and inventing one would be
-        // a guess about somebody else's session.
-        if let Some(window) = self
-            .roster
-            .get(run)
-            .and_then(|e| self.panes.iter().find(|p| p.id == e.pane))
-            .map(|p| p.window)
-        {
-            let panes = std::mem::take(&mut self.panes);
-            self.roster.mark_window_seen(&panes, window);
-            self.panes = panes;
-        }
     }
 
     /// Open `what`, unless it was what was already open.
@@ -5825,6 +5698,13 @@ impl<D: Duplex> Attachment<D> {
             s.colour(self.appearance).map_or(artm_grid::Color::DEFAULT, artm_grid::Color::indexed)
         };
         let mut out = Vec::new();
+        // **The inbox first**: everything that needs you, across every
+        // project, which is the queue `n` walks. The counts after it say what
+        // kind of thing is in it; this says how much there is.
+        let inbox = self.roster.inbox().len();
+        if inbox > 0 {
+            out.push(Segment::new(Priority::Roster, format!("inbox {inbox}")).look(Look::Strong));
+        }
         if certain > 0 {
             let glyph = RowStatus::Awaiting.glyph();
             out.push(
@@ -7716,91 +7596,232 @@ mod tests {
         );
     }
 
-    /// Bound without being asked, once, so the pane is not empty while a run
-    /// sits waiting — and then left alone, so it does not move under the user.
+    /// **artm never moves the view by itself** — the user's decision of
+    /// 2026-12-28. An agent that starts waiting is counted on the status row
+    /// and marked in the sidebar, and the screen you are reading stays put.
     #[test]
-    fn the_agent_pane_adopts_the_first_waiting_run_and_then_stays_put() {
+    fn a_newly_waiting_agent_does_not_move_the_cursor() {
         let first = artm_core::RunId::from_parts(1, 1);
         let second = artm_core::RunId::from_parts(2, 1);
-        let (mut a, mut peer) =
-            attached(vec![pane(0, None), pane(1, Some(first)), pane(2, Some(second))], &[]);
-        let waiting = |seq: u64, run: artm_core::RunId, pane: PaneId| {
-            vec![
-                Event {
-                    seq,
-                    ts_ms: 0,
-                    payload: Payload::Run(RunEvent::Started {
-                        run,
-                        pane,
-                        label: None,
-                        worktree: None,
-                    }),
-                },
-                Event {
-                    seq: seq + 1,
-                    ts_ms: 0,
-                    payload: Payload::Run(RunEvent::StateChanged {
-                        run,
-                        from: TaskState::Working,
-                        to: TaskState::AwaitingInput,
-                        confidence: Confidence::Certain,
-                        urgency: Urgency::Normal,
-                        reason: Reason::ModelAsked,
-                        duration_in_prev_ms: 1,
-                    }),
-                },
-            ]
-        };
-        peer.say(&DaemonMsg::Events(waiting(1, first, pane_id(1)))).expect("say");
-        let (_exit, _b) = drive(&mut a, &[]);
-        assert_eq!(
-            a.workbench().view_pane(),
-            Some(pane_id(1)),
-            "an unbound agent pane adopts whatever is waiting"
-        );
-
-        peer.say(&DaemonMsg::Events(waiting(3, second, pane_id(2)))).expect("say");
-        let (_exit, _b) = drive(&mut a, &[]);
-        assert_eq!(
-            a.workbench().view_pane(),
-            Some(pane_id(1)),
-            "a second waiting run must not move the pane the user is reading"
-        );
-    }
-
-    /// A cursor artm chose yields to an agent that needs you; a cursor the
-    /// user moved does not. That asymmetry is the whole of how the sidebar
-    /// behaves while you are using it.
-    #[test]
-    fn the_default_cursor_yields_to_a_waiting_agent_and_a_chosen_one_does_not() {
-        let run = artm_core::RunId::from_parts(7, 1);
         let g = grid_with("$ ", Size::new(48, 39));
-        let (mut a, mut peer) =
-            attached(vec![pane(0, None), pane(1, Some(run))], &[(pane_id(0), &g)]);
-        // Attached with nothing waiting: the cursor sits on the session's own
-        // focused pane, which is what you attached to see.
+        let (mut a, mut peer) = attached(
+            vec![pane(0, None), pane(1, Some(first)), pane(2, Some(second))],
+            &[(pane_id(0), &g)],
+        );
+        assert_eq!(a.tree().cursor(), Some(crate::tree::Node::Terminal(pane_id(0))));
+        peer.say(&DaemonMsg::Events(waiting_events(1, first, pane_id(1)))).expect("say");
+        pump_keys(&mut a, &[]);
         assert_eq!(
             a.tree().cursor(),
             Some(crate::tree::Node::Terminal(pane_id(0))),
-            "an attach opens on the session's focused pane"
+            "an agent that starts waiting does not take the cursor"
         );
+        assert_eq!(a.workbench().view_pane(), Some(pane_id(0)));
+        peer.say(&DaemonMsg::Events(waiting_events(3, second, pane_id(2)))).expect("say");
+        pump_keys(&mut a, &[]);
+        assert_eq!(a.workbench().view_pane(), Some(pane_id(0)), "nor does a second one");
+        assert!(a.status_line().contains("inbox 2"), "but both are counted: {}", a.status_line());
+    }
 
-        peer.say(&DaemonMsg::Events(waiting_events(1, run, pane_id(1)))).expect("say");
-        let (_exit, _b) = drive(&mut a, &[]);
+    /// An attach is *placed* once: on the oldest thing in the project that
+    /// needs you, as soon as the listing that says what is waiting arrives —
+    /// and never again after that.
+    #[test]
+    fn an_attach_opens_on_the_oldest_waiting_agent_and_then_stays_put() {
+        let old = artm_core::RunId::from_parts(7, 1);
+        let new = artm_core::RunId::from_parts(8, 1);
+        let late = artm_core::RunId::from_parts(9, 1);
+        let g = grid_with("$ ", Size::new(48, 39));
+        let (mut a, mut peer) = attached(
+            vec![pane(0, None), pane(1, Some(new)), pane(2, Some(old)), pane(3, Some(late))],
+            &[(pane_id(0), &g)],
+        );
         assert_eq!(
-            a.tree().selected_agent(),
-            Some(run),
-            "an agent that starts waiting takes a cursor artm chose"
+            a.tree().cursor(),
+            Some(crate::tree::Node::Terminal(pane_id(0))),
+            "before anything says what is waiting, an attach opens on the session's focus"
+        );
+        let listed = |run: RunId, pane: PaneId| artm_proto::AgentSummary {
+            session: SessionId::from_parts(1, 1),
+            pane,
+            run,
+            label: None,
+            harness: None,
+            state: TaskState::AwaitingInput,
+            confidence: Confidence::Certain,
+            exit_code: None,
+            worktree: None,
+        };
+        peer.say(&DaemonMsg::AgentList(vec![listed(new, pane_id(1)), listed(old, pane_id(2))]))
+            .expect("say");
+        peer.say(&DaemonMsg::AgentNotes(vec![
+            artm_proto::AgentNote { run: new, state_since_ms: 2_000, note: None },
+            artm_proto::AgentNote { run: old, state_since_ms: 1_000, note: None },
+        ]))
+        .expect("say");
+        pump_keys(&mut a, &[]);
+        assert_eq!(a.tree().selected_agent(), Some(old), "the one that has waited longest");
+
+        peer.say(&DaemonMsg::Events(waiting_events(5, late, pane_id(3)))).expect("say");
+        pump_keys(&mut a, &[]);
+        assert_eq!(a.tree().selected_agent(), Some(old), "the placement is over");
+    }
+
+    /// Step the loop through `keys`, one read each, and then once more for
+    /// the wire — without running it to the end of its input, which is a
+    /// detach.
+    fn pump_keys(a: &mut Attachment<Loopback>, keys: &[&[u8]]) {
+        let mut backend = NullBackend::new(SCREEN);
+        let mut driver = Scripted::new(keys);
+        for _ in 0..keys.len() {
+            let _ = a.step(&mut driver, &mut backend).expect("step");
+        }
+        let _ = a.step(&mut Scripted::wire_only(), &mut backend).expect("step");
+    }
+
+    /// One run entering a state at `ts_ms`, as the daemon would say it.
+    fn state_at(seq: u64, ts_ms: u64, run: RunId, to: TaskState) -> Event {
+        Event {
+            seq,
+            ts_ms,
+            payload: Payload::Run(RunEvent::StateChanged {
+                run,
+                from: TaskState::Working,
+                to,
+                confidence: Confidence::Certain,
+                urgency: Urgency::Normal,
+                reason: Reason::ModelAsked,
+                duration_in_prev_ms: 1,
+            }),
+        }
+    }
+
+    fn started_at(seq: u64, run: RunId, pane: PaneId) -> Event {
+        Event {
+            seq,
+            ts_ms: 0,
+            payload: Payload::Run(RunEvent::Started { run, pane, label: None, worktree: None }),
+        }
+    }
+
+    /// `n` walks the inbox oldest first, whatever kind of thing each item is;
+    /// a finish leaves once it has been looked at, a question stays; and `N`
+    /// goes back to where the last `n` came from.
+    #[test]
+    fn n_walks_the_inbox_oldest_first_and_capital_n_goes_back() {
+        let (asks, stalls, fails) =
+            (RunId::from_parts(1, 1), RunId::from_parts(2, 1), RunId::from_parts(3, 1));
+        let g = grid_with("$ ", Size::new(48, 39));
+        let (mut a, mut peer) = attached(
+            vec![pane(0, None), pane(1, Some(asks)), pane(2, Some(stalls)), pane(3, Some(fails))],
+            &[(pane_id(0), &g)],
+        );
+        peer.say(&DaemonMsg::Events(vec![
+            started_at(1, asks, pane_id(1)),
+            started_at(2, stalls, pane_id(2)),
+            started_at(3, fails, pane_id(3)),
+            state_at(4, 300, asks, TaskState::AwaitingInput),
+            state_at(5, 100, fails, TaskState::Failed),
+            state_at(6, 200, stalls, TaskState::Stalled),
+        ]))
+        .expect("say");
+        pump_keys(&mut a, &[]);
+        assert_eq!(a.roster.inbox(), vec![fails, stalls, asks], "by when each entered");
+        assert!(a.status_line().contains("inbox 3"), "{}", a.status_line());
+
+        let n = |a: &mut Attachment<Loopback>, key: &[u8]| {
+            pump_keys(a, &[b"\x00", key]);
+            a.tree().selected_agent()
+        };
+        assert_eq!(n(&mut a, b"n"), Some(fails), "the oldest first, though it is no question");
+        // Looked at, so it has left the inbox: the next `n` is the oldest left.
+        assert_eq!(a.roster.inbox(), vec![stalls, asks]);
+        assert_eq!(n(&mut a, b"n"), Some(stalls));
+        assert_eq!(n(&mut a, b"n"), Some(asks));
+        assert_eq!(a.roster.inbox(), vec![asks], "a question stays until it is answered");
+        assert_eq!(n(&mut a, b"N"), Some(stalls), "N goes back, even to what has left");
+        assert_eq!(n(&mut a, b"N"), Some(fails));
+    }
+
+    /// The next thing in the inbox may be in another project, and `n` goes
+    /// there: it attaches to that project and lands on the agent once the
+    /// project's layout has arrived.
+    #[test]
+    fn n_attaches_to_the_project_the_next_inbox_item_is_in_and_lands_on_it() {
+        let elsewhere = SessionId::from_parts(2, 1);
+        let run = RunId::from_parts(9, 1);
+        let (mut a, mut peer, _g) = plain_shell();
+        a.set_spaces(&[
+            SessionSummary { name: "work".to_owned(), ..snapshot(Vec::new()).summary },
+            SessionSummary {
+                id: elsewhere,
+                name: "other".to_owned(),
+                ..snapshot(Vec::new()).summary
+            },
+        ]);
+        peer.say(&DaemonMsg::Events(waiting_events(1, run, pane_id(5)))).expect("say");
+        peer.say(&DaemonMsg::AgentList(vec![artm_proto::AgentSummary {
+            session: elsewhere,
+            pane: pane_id(5),
+            run,
+            label: None,
+            harness: None,
+            state: TaskState::AwaitingInput,
+            confidence: Confidence::Certain,
+            exit_code: None,
+            worktree: None,
+        }]))
+        .expect("say");
+        pump_keys(&mut a, &[]);
+        assert_eq!(
+            a.tree().cursor(),
+            Some(crate::tree::Node::Terminal(pane_id(0))),
+            "nothing moved by itself"
+        );
+        let _ = peer.received();
+
+        a.action("agent.focus_next_awaiting", 1).expect("n must not fail");
+        let sent = peer.received().expect("decode");
+        assert!(
+            sent.iter().any(|m| matches!(
+                m,
+                ClientMsg::Attach { session: Some(s), .. } if *s == elsewhere
+            )),
+            "n attaches to the project the agent is in: {sent:?}"
         );
 
-        // Now the user moves it deliberately, and a second agent must not
-        // drag the screen out from under them.
-        let second = artm_core::RunId::from_parts(8, 1);
-        a.move_cursor(-99);
-        let chosen = a.tree().cursor();
-        peer.say(&DaemonMsg::Events(waiting_events(3, second, pane_id(1)))).expect("say");
-        let (_exit, _b) = drive(&mut a, &[]);
-        assert_eq!(a.tree().cursor(), chosen, "a chosen cursor stays where it was put");
+        let mut snap = snapshot(vec![pane(4, None), pane(5, Some(run))]);
+        snap.summary.id = elsewhere;
+        snap.summary.name = "other".to_owned();
+        snap.focus = pane_id(4);
+        peer.say(&DaemonMsg::Attached { session: Box::new(snap), epoch: 2 }).expect("say");
+        pump_keys(&mut a, &[]);
+        assert_eq!(a.tree().selected_agent(), Some(run), "the cursor lands on the agent");
+        assert_eq!(a.workbench().view_pane(), Some(pane_id(5)), "and the view mirrors it");
+        assert_eq!(a.workbench().focus(), PaneRole::View);
+    }
+
+    /// Looking is what takes a finish out of the inbox, so a view on a
+    /// terminal that has lost the focus is not looking.
+    #[test]
+    fn a_finish_on_screen_in_an_unfocused_terminal_stays_in_the_inbox() {
+        let run = RunId::from_parts(7, 1);
+        let g = grid_with("$ ", Size::new(48, 39));
+        let (mut a, mut peer) =
+            attached(vec![pane(0, None), pane(1, Some(run))], &[(pane_id(0), &g)]);
+        a.tree.select_agent(run);
+        a.follow_selection();
+        // Focus out, then the agent fails while it is on screen.
+        pump_keys(&mut a, &[b"\x1b[O"]);
+        peer.say(&DaemonMsg::Events(vec![
+            started_at(1, run, pane_id(1)),
+            state_at(2, 100, run, TaskState::Failed),
+        ]))
+        .expect("say");
+        pump_keys(&mut a, &[]);
+        assert_eq!(a.roster.inbox(), vec![run], "nobody was looking");
+        pump_keys(&mut a, &[b"\x1b[I"]);
+        assert!(a.roster.inbox().is_empty(), "and once somebody is, it has been seen");
     }
 
     /// Moving the cursor across projects is free; going there is a key you
@@ -8639,7 +8660,7 @@ mod tests {
         );
 
         // A shell: the pane under the *cursor*, which need not be the one the
-        // view is on — which is the whole difference from `x`.
+        // view is on.
         let (mut a, mut peer) = attached(vec![pane(0, None), pane(1, None)], &[]);
         a.panes[1].exited = Some(0);
         in_sidebar(&mut a, crate::tree::Node::Terminal(pane_id(1)));
@@ -9535,47 +9556,6 @@ mod tests {
         );
     }
 
-    /// `<C-Space> n` and `<C-Space> N` must be inverses.
-    #[test]
-    fn stepping_backwards_through_what_is_waiting_undoes_stepping_forwards() {
-        let mut roster = Roster::new();
-        let runs: Vec<artm_core::RunId> =
-            (1..=3).map(|n| artm_core::RunId::from_parts(n, 1)).collect();
-        for (i, run) in runs.iter().enumerate() {
-            roster.apply(&Event {
-                seq: u64::try_from(i).unwrap_or(0),
-                ts_ms: 0,
-                payload: Payload::Run(RunEvent::Started {
-                    run: *run,
-                    pane: pane_id(u32::try_from(i).unwrap_or(0)),
-                    label: None,
-                    worktree: None,
-                }),
-            });
-            roster.apply(&Event {
-                seq: 10 + u64::try_from(i).unwrap_or(0),
-                ts_ms: 0,
-                payload: Payload::Run(RunEvent::StateChanged {
-                    run: *run,
-                    from: TaskState::Working,
-                    to: TaskState::AwaitingInput,
-                    confidence: Confidence::Certain,
-                    urgency: Urgency::Normal,
-                    reason: Reason::ModelAsked,
-                    duration_in_prev_ms: 0,
-                }),
-            });
-        }
-        let first = roster.next_awaiting(None).expect("one of them is waiting");
-        let second = roster.next_awaiting(Some(first)).expect("and another");
-        assert_eq!(roster.prev_awaiting(Some(second)), Some(first), "the two must be inverses");
-        assert_eq!(
-            roster.prev_awaiting(None),
-            Some(*runs.last().expect("three runs")),
-            "a first step backwards lands on the far end rather than where forwards would"
-        );
-    }
-
     // ------------------------------------------------ what another project says
 
     /// A session that turns up while attached arrives as an event, which
@@ -10405,69 +10385,36 @@ mod tests {
 
     // -------------------------------------------- the session's own layout
 
-    /// A split has to name a window, and the only authoritative answer is the
-    /// one the snapshot carried. If `adopt` stops keeping `active_window` this
-    /// goes back to being a guess, and the daemon answers a guess with
-    /// `no window …` rather than with a pane.
+    /// The layout keys went on 2026-12-28: the client draws one view, so a
+    /// split made a pane nobody could see. Every one of them is unbound now,
+    /// and pressing it sends the daemon nothing at all.
     #[test]
-    fn a_split_asks_the_daemon_for_one_and_names_the_window() {
-        let (mut a, mut peer, _g) = plain_shell();
+    fn the_removed_layout_keys_send_nothing() {
+        let g = grid_with("$ ", Size::new(60, 39));
+        let (mut a, mut peer) = attached(vec![pane(0, None), pane(1, None)], &[(pane_id(0), &g)]);
+        a.harnesses = vec!["claude".to_owned()];
         let _ = peer.received();
-        // Two taps of `<C-Space>` are the sticky switch to normal mode, where
-        // `s` is `pane.split_rows`; one tap would open a leader chord instead.
-        let (_exit, _b) = drive(&mut a, &[b"\x00\x00", b"s"]);
-        let sent = peer.received().expect("decode");
-        let op = sent
-            .iter()
-            .find_map(|m| match m {
-                ClientMsg::SetLayout { window, op } => Some((*window, *op)),
-                _ => None,
-            })
-            .expect("a split must reach the daemon");
-        assert_eq!(op.0, WindowId::from_parts(0, 1), "the window the snapshot named");
-        assert_eq!(op.1, LayoutOp::Split { pane: pane_id(0), dir: Dir::Down });
-    }
-
-    /// `s` and `v` are the vim spellings and name an *axis*, which is the
-    /// opposite of the direction word: "split into columns" is a pane to the
-    /// right. Swap the two and every `v` puts the pane where `s` should have.
-    #[test]
-    fn splitting_columns_asks_for_a_pane_to_the_right_rather_than_below() {
-        let (mut a, mut peer, _g) = plain_shell();
-        let _ = peer.received();
-        let (_exit, _b) = drive(&mut a, &[b"\x00\x00", b"v"]);
-        let sent = peer.received().expect("decode");
+        for key in [b"s", b"v", b"S", b"V", b"x", b"o", b"z", b"H", b"J", b"K", b"L", b"r"] {
+            pump_keys(&mut a, &[b"\x00", key]);
+            let sent = peer.received().expect("decode");
+            assert!(
+                !sent.iter().any(|m| matches!(
+                    m,
+                    ClientMsg::SetLayout { .. } | ClientMsg::SpawnHarness { .. }
+                )),
+                "{} sent {sent:?}",
+                String::from_utf8_lossy(key)
+            );
+            assert_eq!(a.router.mode(), Mode::Insert, "and entered no mode");
+        }
+        // The loop is live and reading keys: one that is still bound works.
+        pump_keys(&mut a, &[b"\x00", b"t"]);
         assert!(
-            sent.iter().any(|m| matches!(
-                m,
-                ClientMsg::SetLayout { op: LayoutOp::Split { dir: Dir::Right, .. }, .. }
-            )),
-            "v divides columns: {sent:?}"
-        );
-    }
-
-    /// The sequencing a split has no way around: the pane it made is named in
-    /// the *next* snapshot. Without this the user splits a pane and the screen
-    /// goes on showing the one they split, which looks like a key that failed.
-    #[test]
-    fn a_split_shows_the_pane_the_daemon_made_once_the_snapshot_names_it() {
-        let (mut a, mut peer, _g) = plain_shell();
-        let _ = peer.received();
-        let mut backend = NullBackend::new(SCREEN);
-        let mut driver = Scripted::new(&[b"\x00\x00", b"s"]);
-        let _ = a.step(&mut driver, &mut backend).expect("step");
-        let _ = a.step(&mut driver, &mut backend).expect("step");
-        assert_eq!(a.workbench().view_pane(), Some(pane_id(0)), "still the pane that was split");
-
-        let mut snap = snapshot(vec![pane(0, None), pane(1, None)]);
-        snap.focus = pane_id(1);
-        peer.say(&DaemonMsg::Attached { session: Box::new(snap), epoch: 2 }).expect("say");
-        let mut wire = Scripted::wire_only();
-        let _ = a.step(&mut wire, &mut backend).expect("step");
-        assert_eq!(
-            a.workbench().view_pane(),
-            Some(pane_id(1)),
-            "the pane the split made is the one to look at"
+            peer.received()
+                .expect("decode")
+                .iter()
+                .any(|m| matches!(m, ClientMsg::SetLayout { op: LayoutOp::NewWindow, .. })),
+            "t still asks for a tab"
         );
     }
 
@@ -10496,110 +10443,6 @@ mod tests {
             a.note_text().contains(&format!("pane {} closed with its shell", pane_id(1))),
             "{}",
             a.note_text()
-        );
-    }
-
-    /// The motivating case. A session whose only shell exited had no key at
-    /// all that produced another one: typing is refused, and every layout
-    /// action reported itself. `s` is the way out, and it works because the
-    /// daemon's layout still holds the dead pane.
-    #[test]
-    fn a_split_is_the_way_out_of_a_session_whose_only_shell_exited() {
-        let g = grid_with("the shell was here", Size::new(60, 39));
-        let (mut a, mut peer) = attached(vec![pane(0, None)], &[(pane_id(0), &g)]);
-        peer.say(&DaemonMsg::PaneExit { pane: pane_id(0), code: Some(0), signal: None })
-            .expect("the daemon reports a pane that exited");
-        let _ = peer.received();
-        let (_exit, _b) = drive(&mut a, &[b"\x00\x00", b"s"]);
-        let sent = peer.received().expect("decode");
-        assert!(
-            sent.iter().any(|m| matches!(
-                m,
-                ClientMsg::SetLayout { op: LayoutOp::Split { pane, .. }, .. }
-                    if *pane == pane_id(0)
-            )),
-            "a dead pane is still a pane the daemon can split: {sent:?}"
-        );
-    }
-
-    /// `close_pane` refuses the last pane of the last window with "`Close { ..
-    /// }` did not apply to this layout", which names neither the reason nor the
-    /// key that does what was meant. The client knows the same fact.
-    #[test]
-    fn closing_a_sessions_only_pane_is_refused_here_and_names_the_key_that_kills_it() {
-        let (mut a, mut peer, _g) = plain_shell();
-        let _ = peer.received();
-        let (_exit, _b) = drive(&mut a, &[b"\x00\x00", b"x"]);
-        let sent = peer.received().expect("decode");
-        assert!(
-            !sent.iter().any(|m| matches!(m, ClientMsg::SetLayout { .. })),
-            "nothing is sent for a close the daemon is certain to refuse: {sent:?}"
-        );
-        // `note_text` and not `status_line`: the row is composed to the
-        // terminal's width now (see `Segment::compose`), and this refusal is a
-        // longer sentence than the fixture's terminal is wide. What is under
-        // test is what artm *said*, which is the note.
-        let status = a.note_text();
-        assert!(status.contains("only one"), "the reason must be named: {status}");
-        assert!(status.contains("Q kills the session"), "and the way out: {status}");
-    }
-
-    /// With more than one pane the close is the daemon's to apply, and it is
-    /// the pane the user is looking at that goes -- once the question `x` now
-    /// asks has been answered.
-    #[test]
-    fn closing_a_pane_of_several_names_the_one_in_the_view() {
-        let g = grid_with("shell", Size::new(60, 39));
-        let (mut a, mut peer) = attached(vec![pane(0, None), pane(1, None)], &[(pane_id(0), &g)]);
-        let _ = peer.received();
-        let (_exit, _b) = drive(&mut a, &[b"\x00\x00", b"x", b"y"]);
-        let sent = peer.received().expect("decode");
-        assert!(
-            sent.iter().any(|m| matches!(
-                m,
-                ClientMsg::SetLayout { op: LayoutOp::Close { pane }, .. } if *pane == pane_id(0)
-            )),
-            "the pane in view is the one closed: {sent:?}"
-        );
-    }
-
-    /// `x` asks the same question `d` on the same row asks.
-    ///
-    /// Two keys that end one thing must not disagree about whether ending it is
-    /// worth a question. `o` next door already spares panes with runs in them,
-    /// so this is that policy applied evenly rather than a new one.
-    #[test]
-    fn x_asks_before_it_kills_a_live_child() {
-        let g = grid_with("shell", Size::new(60, 39));
-        let (mut a, mut peer) = attached(vec![pane(0, None), pane(1, None)], &[(pane_id(0), &g)]);
-        let _ = peer.received();
-
-        let mut backend = NullBackend::new(SCREEN);
-        let mut driver = Scripted::new(&[b"\x00\x00", b"x"]);
-        for _ in 0..2 {
-            let _ = a.step(&mut driver, &mut backend).expect("step");
-        }
-        let q = question(&a).expect("a live child is asked about before it is killed");
-        assert!(q.contains("close shell"), "and the question names what goes: {q:?}");
-        assert!(
-            peer.received()
-                .expect("decode")
-                .iter()
-                .all(|m| !matches!(m, ClientMsg::SetLayout { .. })),
-            "nothing is sent while the question is up"
-        );
-
-        // And `n` leaves the pane alone, which is the half that makes asking
-        // worth anything.
-        let mut driver = Scripted::new(&[b"n"]);
-        let _ = a.step(&mut driver, &mut backend).expect("step");
-        assert!(question(&a).is_none(), "the question is answered");
-        assert!(
-            peer.received()
-                .expect("decode")
-                .iter()
-                .all(|m| !matches!(m, ClientMsg::SetLayout { .. })),
-            "no is an answer"
         );
     }
 
@@ -10644,74 +10487,6 @@ mod tests {
         );
     }
 
-    /// `o` is a sequence because there is no `LayoutOp::CloseOthers`, and it
-    /// spares a pane with a run in it because one keystroke next to `x` must
-    /// not kill three agents with no prompt in front of it.
-    #[test]
-    fn close_others_is_one_close_per_pane_and_leaves_the_agents_alone() {
-        let run = artm_core::RunId::from_parts(3, 1);
-        let g = grid_with("shell", Size::new(60, 39));
-        let (mut a, mut peer) = attached(
-            vec![pane(0, None), pane(1, None), pane(2, Some(run)), pane(3, None)],
-            &[(pane_id(0), &g)],
-        );
-        let _ = peer.received();
-        let (_exit, _b) = drive(&mut a, &[b"\x00\x00", b"o"]);
-        let sent = peer.received().expect("decode");
-        let closed: Vec<PaneId> = sent
-            .iter()
-            .filter_map(|m| match m {
-                ClientMsg::SetLayout { op: LayoutOp::Close { pane }, .. } => Some(*pane),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(closed, vec![pane_id(1), pane_id(3)], "the agent's pane and the view's stay");
-        let status = a.note_text().to_owned();
-        assert!(status.contains("left alone"), "the row must say what it spared: {status}");
-    }
-
-    /// Nothing on the wire says whether a session is zoomed, so the toggle is
-    /// taken against what this client last asked for. If that belief stops
-    /// being kept, `z` sends `on: true` for ever and never un-zooms.
-    #[test]
-    fn zoom_toggles_against_what_this_client_last_asked_for() {
-        let (mut a, mut peer, _g) = plain_shell();
-        let _ = peer.received();
-        let (_exit, _b) = drive(&mut a, &[b"\x00\x00", b"z", b"z"]);
-        let sent = peer.received().expect("decode");
-        let zooms: Vec<bool> = sent
-            .iter()
-            .filter_map(|m| match m {
-                ClientMsg::SetLayout { op: LayoutOp::Zoom { on, .. }, .. } => Some(*on),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(zooms, vec![true, false], "on, then off: {sent:?}");
-    }
-
-    /// `S` cannot do what it says: `SpawnHarness` names a session and the
-    /// daemon allocates the pane. It does the half that exists and says which
-    /// half did not happen — a split performed first would leave an empty
-    /// shell beside the agent.
-    #[test]
-    fn the_agent_split_starts_a_harness_and_says_which_half_is_missing() {
-        let (mut a, mut peer, _g) = plain_shell();
-        a.harnesses = vec!["claude".to_owned()];
-        let _ = peer.received();
-        let (_exit, _b) = drive(&mut a, &[b"\x00\x00", b"S"]);
-        let sent = peer.received().expect("decode");
-        assert!(
-            sent.iter().any(|m| matches!(m, ClientMsg::SpawnHarness { .. })),
-            "the agent half is served: {sent:?}"
-        );
-        assert!(
-            !sent.iter().any(|m| matches!(m, ClientMsg::SetLayout { .. })),
-            "and the split half is not performed blind: {sent:?}"
-        );
-        let status = a.note_text().to_owned();
-        assert!(status.contains("pane of its own"), "the row must say so: {status}");
-    }
-
     /// `w` and `W` move the sidebar's cursor, for the same reason
     /// `pane.focus_*` moves this client's focus: the client draws one pane at a
     /// time and the cursor is what chooses it. A `LayoutOp::Focus` here would
@@ -10729,57 +10504,6 @@ mod tests {
             "the session's own focus is not this client's to move: {sent:?}"
         );
         assert_ne!(a.workbench().view_pane(), before, "but the cursor moved");
-    }
-
-    /// `L` exchanges the focused pane with the one on its right, and the
-    /// client resolves *which* that is: the daemon's `Swap` names two panes
-    /// and no direction. The rule is artm-session's own, called on the rects
-    /// the snapshot carried, so the pane that moves is the one on the screen.
-    #[test]
-    fn a_swap_names_the_neighbour_the_screen_shows() {
-        let left = artm_proto::PaneSummary { rect: Rect::new(0, 0, 30, 39), ..pane(0, None) };
-        let right = artm_proto::PaneSummary {
-            id: pane_id(1),
-            rect: Rect::new(30, 0, 30, 39),
-            ..pane(1, None)
-        };
-        let g = grid_with("two panes", Size::new(30, 39));
-        let (mut a, mut peer) = attached(vec![left, right], &[(pane_id(0), &g)]);
-        let _ = peer.received();
-
-        let (_exit, _b) = drive(&mut a, &[b"\x00\x00", b"L"]);
-        let op = peer
-            .received()
-            .expect("decode")
-            .iter()
-            .find_map(|m| match m {
-                ClientMsg::SetLayout { op: LayoutOp::Swap { a, b }, .. } => Some((*a, *b)),
-                _ => None,
-            })
-            .expect("a swap must reach the daemon");
-        assert_eq!(op, (pane_id(0), pane_id(1)), "the focused pane and the one beside it");
-    }
-
-    /// And a direction with nothing beside it sends nothing rather than a
-    /// request the daemon is certain to refuse.
-    #[test]
-    fn a_swap_with_no_neighbour_says_so_and_sends_nothing() {
-        let (mut a, mut peer, _g) = plain_shell();
-        let _ = peer.received();
-        let (_exit, _b) = drive(&mut a, &[b"\x00\x00", b"L"]);
-        assert!(
-            !peer
-                .received()
-                .expect("decode")
-                .iter()
-                .any(|m| matches!(m, ClientMsg::SetLayout { .. })),
-            "one pane has no neighbour to swap with"
-        );
-        assert!(
-            a.note_text().to_owned().contains("no pane to the right"),
-            "{}",
-            a.note_text().to_owned()
-        );
     }
 
     /// `<C-w> +` means *taller* — vim's spelling, which the keymap copies —
@@ -10873,7 +10597,10 @@ mod tests {
         peer.say(&DaemonMsg::Events(waiting_events(1, run, pane_id(1)))).expect("say");
         let mut backend = NullBackend::new(SCREEN);
         let _ = a.step(&mut Scripted::wire_only(), &mut backend).expect("step");
-        assert_eq!(a.selected_run(), Some(run), "the agent that is waiting takes the cursor");
+        // Put there by hand: a waiting agent never takes the cursor.
+        a.tree.select_agent(run);
+        a.follow_selection();
+        assert_eq!(a.selected_run(), Some(run));
         let _ = peer.received().expect("drain the attach");
         (a, peer, run)
     }

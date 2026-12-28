@@ -265,6 +265,7 @@ impl Loader {
             ));
         }
 
+        warnings.extend(crate::keymap::removed_bindings(&config.keymap));
         let keymap = Keymap::resolve(&config.keymap)?;
         tracing::debug!(
             schema_version = config.schema_version,

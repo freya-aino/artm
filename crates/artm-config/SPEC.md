@@ -350,6 +350,7 @@ The gated set:
 | `trust` | the gate itself |
 | `defaults.shell` | the program a plain pane spawns |
 | `defaults.harness` | which of the user's approved harnesses an agent pane starts |
+| `preset` | which values an approved harness's options are started with |
 
 `provider` and `sandbox` are gated as **whole tables**, not leaf by leaf. A key
 added to either later is then dangerous by default, and a gate that must be
@@ -377,6 +378,23 @@ the user already approved, but selecting *which* approved argv runs is still
 choosing what runs, and
 [ADR-0026](../artm/SPEC.md#adr-0026--two-keys-and-a-verb)'s eager spawn makes
 the selection happen without anybody acting on it.
+
+**`preset` was gated when it was added, on 2026-12-28, and it was a closer
+call.** A `[[preset]]` only *selects*: each value lands in an `args` template
+the user wrote on an approved harness, it must be one of that option's
+`choices` when there are any, and it cannot add a flag. That is the reasoning
+`defaults.harness` was gated on, one level down — choosing among approved
+things is still choosing what runs — and two facts make it bite. The values
+are the dangerous part: the shared vocabulary includes `permissions` and
+`sandbox`, so the choice a preset makes can be `bypassPermissions` or
+`danger-full-access`, and an option with no `choices` takes any value, which
+for a flag like Claude Code's `--settings` is a file of hooks. And presets
+merge by name, so a project layer could redefine the user's own `deep` under
+the row their muscle memory picks. Nothing spawns until somebody picks the
+row, which is why this was close; but a gate that lets a repository change
+what an action the user takes by habit means is the gate failing quietly. A
+project that wants presets is trusted with `--allow-exec`, as one that wants
+harnesses is.
 
 | `worktree.root`, `worktree.path_template` | where worktrees are created, and where automatic pruning deletes them |
 
@@ -544,6 +562,46 @@ Requirements:
   whole words, at most 32 characters (`label_from_task`) — which also names the
   worktree's branch. `task_args` is under `[[harness]]` and so behind the same
   exec gate as `command`.
+- **`options` are the parameters chosen per run** (2026-12-28): the model, the
+  effort, the permission mode — configured here once for every agent CLI, so
+  the spawn form offers them the same way whatever the program. Each is
+  `options.<name> = { args, choices, default }`:
+
+  | Field | |
+  |---|---|
+  | `args` | an argv template with `{value}` replaced by the value **inside** the element, as exactly one argument and never split — `["--model", "{value}"]`, or `["-c", "model_reasoning_effort={value}"]`. Must contain `{value}`: one that does not would drop the value, and is **fatal at load**, naming the harness and the option. |
+  | `choices` | the values it takes; absent (or empty) means any value, typed. |
+  | `default` | what a run gets when nothing is chosen; absent leaves the flag off, so the program's own default applies. A default outside `choices` is fatal at load. |
+
+  The argv is `command`, then each option's `args` **in the order of the
+  options' names** (a `BTreeMap`, so the formatting of a file cannot change
+  the command), then `task_args`. The daemon applies the defaults itself and
+  lays a spawn's values over them (`HarnessSpec::argv_with`), so an older
+  client and `artm agent spawn` with no `--opt` still get them. An option a
+  harness does not declare, a value outside `choices`, or an empty value is
+  refused with `ErrorCode::Refused` before a worktree, a pane or a run
+  exists. The run records the resolved values, and a restart or a resume
+  starts with the same ones.
+
+  Option names are free-form strings and a **shared vocabulary across
+  harnesses** is recommended — `model`, `effort`, `permissions`, `sandbox`,
+  `vendor` — because the form shows one field per name and a reader comparing
+  two CLIs should see the same fields. `docs/examples/harness.toml` spells
+  them for `claude`, `codex` and `artm-agent`. `options` sit inside
+  `[[harness]]`, so they inherit its exec gate: the trust gate strips the
+  whole table, nested keys and all.
+- **`[[preset]]` names option values for one harness**: `name`, `harness`, and
+  `options = { model = "opus", effort = "high" }`, nothing else. The spawn
+  picker lists presets after the harnesses, each row showing the values it
+  would start with, and `artm agent spawn` takes a preset's name wherever it
+  takes a harness's. A preset is **resolved on the client** — defaults, then
+  the preset's values, then anything chosen for the run — and the daemon is
+  sent the harness and the values, never the preset's name. Validated at load,
+  each failure naming the preset: the harness must exist, each option must be
+  one it declares, each value must be in that option's `choices` when it has
+  any, and the name may not be a harness's, because the two are picked from
+  one list and named on one command line. `preset` is in `EXEC_KEYS`; see the
+  trust gate above for why a key that only selects values is gated.
 - `[[harness]]` is in `EXEC_KEYS`. A harness entry is a command, so a repository
   that could add one could run code by being cloned. A trusted-without-exec
   project config has its harnesses stripped and is told so, exactly as its hooks

@@ -973,6 +973,29 @@ already the harness default), not a prompt.
 > you do something else. The paragraph below about where the cursor lands
 > describes the old verb; the cursor no longer lands on the new agent, because
 > moving it there would be the opposite of "in the background".
+>
+> **Amended again 2026-12-28, by the user's decision: per-run options, and a
+> short form behind `<Tab>`.** Different agent CLIs are configured in one place
+> — each `[[harness]]` declares `options` (model, effort, permissions, …) and
+> `[[preset]]` names chosen values for one harness (see
+> [Harnesses](../artm-config/SPEC.md#harnesses)). The picker now lists the
+> harnesses and then the presets, each row showing the values it would start
+> with, compactly: `claude-deep  high · opus`. `<CR>` on a row is the fast path
+> and is unchanged: the task line, then the spawn, with those values. **`<Tab>`
+> on a row opens a form** of one row per option of that harness, prefilled
+> from the preset or the defaults: a row with `choices` cycles with `←`/`→`
+> (through "unset" too when the option has no default), a free row is edited
+> like the prompt; `↑`/`↓` move between rows; `<CR>` goes on to the task line
+> with the values as they stand; `<Esc>` abandons the whole spawn and sends
+> nothing. It is a form after all, but a short one you ask for, over values
+> that are otherwise already chosen, and it collects no field that is passed
+> on to anything but the harness's own command line. The picker is skipped
+> only when there is one harness, no preset and no option to change; it opens
+> on the row — harness or preset — picked last. A preset is resolved on the
+> client into its harness and values, and `ClientMsg::SpawnWith` carries the
+> whole resolved set (`artm-proto`'s SPEC); against a daemon without
+> `SPAWN_OPTIONS`, a spawn whose values are the harness's defaults goes on the
+> older messages and any other is refused in a note rather than dropped.
 
 **Where the cursor lands after a spawn, and why that is safe.** On the new
 agent — which makes it *a cursor artm chose*, so requirement 3 still applies and
@@ -2070,7 +2093,7 @@ workspace, so they are specified rather than optional:
 | `artm config dump [--origin]` | Print the merged configuration; `--origin` names the file and line behind every value |
 | `artm dash` | Monitoring view: run states only, no cell content |
 | `artm agent ls` | Every agent this daemon knows of, in every session |
-| `artm agent spawn <harness> [--branch] [--label] [--task]` | Start a configured harness in a pane of its own, in the background; `--task` hands it what it is for through its `task_args` |
+| `artm agent spawn <harness-or-preset> [--branch] [--label] [--task] [--opt name=value]...` | Start a configured harness, or a preset of one, in a pane of its own, in the background; `--task` hands it what it is for through its `task_args`, and each `--opt` sets one of its options for this run, over the preset's values and the defaults |
 | `artm agent restart <run>` (alias `resume`) | `R` from the command line: restart in place, or carry a run the daemon lost on in a new pane |
 | `artm agent report <state> [--note] [--derived] [--source] [--seq] [--harness] [--pid]` | What a harness says about itself, run **from inside its own pane** |
 | `artm agent waiting\|working\|done` | The three of those a harness actually needs |

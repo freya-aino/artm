@@ -132,7 +132,18 @@ pub const PROTO_MAJOR: u16 = 0;
 /// decode failure at every subscriber that predates it. A client re-asks after
 /// a state change, which every turn ends in. Taken as the next free numbers on
 /// the branch that added them, like 13.
-pub const PROTO_MINOR: u16 = 14;
+///
+/// Bumped to 15 by [`ClientMsg::SpawnHarnessTask`], gated on
+/// [`Features::SPAWN_TASK`] (bit 28): start a harness **and say what it is
+/// for**. A message of its own and not a `task` field on
+/// [`ClientMsg::SpawnHarness`], which was what was asked for and is the same
+/// refusal minor 11 records: `SpawnHarness`'s four fields are positional, a
+/// peer advertising [`Features::HARNESS_SPAWN`] promised to decode exactly
+/// those four, and a fifth would be read by it as the start of the next
+/// message. Bit 28 was handed out centrally; the minor was taken as the next
+/// free one on the branch that added it and is to be re-checked when it
+/// merges.
+pub const PROTO_MINOR: u16 = 15;
 
 pub const MAGIC: [u8; 4] = *b"ARTM";
 
@@ -338,6 +349,16 @@ bitflags::bitflags! {
         ///
         /// Bit 27, the next free one; see [`PROTO_MINOR`].
         const AGENT_TOKENS   = 1 << 27;
+        /// The peer understands [`ClientMsg::SpawnHarnessTask`]: a harness
+        /// started with a task to do.
+        ///
+        /// **Bit 28, handed out centrally.** Its own bit and not a ride on
+        /// [`Self::HARNESS_SPAWN`] because what it gates is a tag that a
+        /// daemon advertising `HARNESS_SPAWN` since minor 5 cannot decode.
+        /// A client without it can still start a harness; it cannot hand
+        /// the harness a task, and says so rather than typing the task into
+        /// the agent's pane.
+        const SPAWN_TASK     = 1 << 28;
     }
 }
 
@@ -388,6 +409,7 @@ impl Features {
             .union(Self::DETACH_REASON)
             .union(Self::AGENT_NOTES)
             .union(Self::AGENT_TOKENS)
+            .union(Self::SPAWN_TASK)
     }
 
     /// What this build of the daemon supports.
@@ -413,6 +435,7 @@ impl Features {
             .union(Self::DETACH_REASON)
             .union(Self::AGENT_NOTES)
             .union(Self::AGENT_TOKENS)
+            .union(Self::SPAWN_TASK)
     }
 }
 
@@ -1049,6 +1072,33 @@ pub enum ClientMsg {
     /// Answered with [`DaemonMsg::AgentTokens`]. Asked at attach, and again
     /// after a state change, since every turn ends in one.
     ListAgentTokens,
+
+    /// [`Self::SpawnHarness`], with a task for the agent to start on.
+    ///
+    /// The task is **text, not an argv**: the daemon puts it into the
+    /// harness's own `task_args` template from its own configuration, as one
+    /// argument, with no shell anywhere — so a task cannot add a flag, and
+    /// the configuration still decides what runs. A harness with no
+    /// `task_args` cannot take a task, and the daemon refuses rather than
+    /// typing the text into the pane, where it would be keystrokes into a
+    /// program nobody has seen start.
+    ///
+    /// With no `label`, the run is labelled from the task's first few words.
+    /// The new pane is not focused, exactly as for `SpawnHarness`.
+    ///
+    /// A message of its own rather than a field on `SpawnHarness`; see
+    /// [`PROTO_MINOR`]'s note on minor 15.
+    SpawnHarnessTask {
+        session: SessionId,
+        /// A `[[harness]]` entry's `name`.
+        harness: String,
+        label: Option<String>,
+        /// As [`Self::SpawnHarness`]'s.
+        branch: Option<String>,
+        /// What the agent is for. Never empty: a spawn with no task is
+        /// `SpawnHarness`, which every peer since minor 5 understands.
+        task: String,
+    },
 }
 
 /// Tokens an agent has spent, as its harness counts them.
@@ -1419,6 +1469,7 @@ impl ClientMsg {
             Self::ListSessionPaths => Some(Features::SESSION_PATHS),
             Self::ReportAgentState { .. } | Self::ListAgents => Some(Features::AGENT_STATE),
             Self::SpawnHarness { .. } => Some(Features::HARNESS_SPAWN),
+            Self::SpawnHarnessTask { .. } => Some(Features::SPAWN_TASK),
             Self::ListWorktrees | Self::RemoveWorktree { .. } => Some(Features::WORKTREE_ADMIN),
             Self::ListWorktreeChanges => Some(Features::WORKTREE_CHANGES),
             Self::ListAgentNotes => Some(Features::AGENT_NOTES),

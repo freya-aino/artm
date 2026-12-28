@@ -254,6 +254,29 @@ with `Reason::HarnessReported`. A harness the daemon did not start is adopted as
 agent on its first report. `ClientMsg::SpawnHarness`, on `Features::HARNESS_SPAWN`,
 starts a harness named in the daemon's own `[[harness]]` configuration.
 
+**A spawn with a task** (2026-12-28) is `ClientMsg::SpawnHarnessTask`, tag 30, on
+`Features::SPAWN_TASK` (**bit 28**, handed out centrally) at `PROTO_MINOR` 15. It is
+`SpawnHarness`'s four fields with a `task: String` after them. A new variant and not
+a `task` field on `SpawnHarness` — which is what was first asked for — for the reason
+`WorktreeChanges`, `CheckedAgentReport` and `DetachedBecause` already record: postcard
+fields are positional and untagged, a peer advertising `HARNESS_SPAWN` since minor 5
+promised to decode exactly four, and a fifth would be read as the start of the next
+message. A client sends `SpawnHarness` for a spawn with no task, so starting an agent
+keeps working against a daemon from before the bit; a task without the bit is refused
+on the client rather than dropped or typed into the pane.
+
+The task is **text, not an argv**. The daemon substitutes it into the harness's own
+`task_args` from its own configuration, as one argument, with no shell — so the
+"named, not described" rule above still holds: the client chooses which configured
+program runs and says what it is for, and cannot add a flag. A harness with no
+`task_args` is refused the task with `ErrorCode::Refused` before anything is made. A
+task of nothing but whitespace is treated as no task. With no `label`, the run is
+labelled from the task's first words (whole words, at most 32 characters), and that
+label names the worktree's branch. The new pane is not focused, as for `SpawnHarness`.
+A restart (`RunAction::Restart`) re-runs the harness's `command` **without** the task:
+the run it replaces has already been given its objective, and an agent that keeps a
+transcript resumes from that.
+
 **What this is not.** [ADR-0030](../../SPEC.md#adr-0030--artm-is-the-harness-not-a-driver-of-harnesses)
 killed driving somebody else's agent CLI, and the thing it actually killed was
 **inference**: 874 lines of regular expressions over the tail of a rendered screen,

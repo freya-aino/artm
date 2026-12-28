@@ -194,6 +194,20 @@ struct PendingAdd {
     session: SessionId,
     harness: String,
     label: Option<String>,
+    /// Carried across the add so the harness starts on it once the worktree
+    /// exists.
+    task: Option<String>,
+}
+
+/// What a `SpawnHarness` or a `SpawnHarnessTask` asked for, past the client.
+#[derive(Clone, Copy)]
+struct SpawnAsk<'a> {
+    session: SessionId,
+    harness: &'a str,
+    label: Option<&'a str>,
+    branch: Option<&'a str>,
+    /// `None` for a plain `SpawnHarness`, and for a task with no words in it.
+    task: Option<&'a str>,
 }
 
 struct Launch<'a> {
@@ -201,6 +215,9 @@ struct Launch<'a> {
     session: SessionId,
     spec: &'a artm_config::schema::HarnessSpec,
     label: Option<&'a str>,
+    /// Substituted into the harness's `task_args`; see
+    /// [`artm_config::HarnessSpec::argv_with_task`].
+    task: Option<&'a str>,
     cwd: &'a std::path::Path,
     size: Size,
     worktree: Option<artm_core::WorktreeId>,
@@ -226,7 +243,8 @@ const FIRST_HARNESS: &str = "[[harness]]\n\
                              name = \"artm-agent\"\n\
                              command = [\"artm-agent\", \"--no-worktree\"]\n\
                              report = \"native\"\n\
-                             worktree = true\n";
+                             worktree = true\n\
+                             task_args = [\"--task\", \"{task}\"]\n";
 
 /// A restart that is waiting for the old child to die.
 ///
@@ -697,12 +715,39 @@ impl Daemon {
             }
             ClientMsg::SpawnHarness { session, harness, label, branch } => self.spawn_harness(
                 client,
-                *session,
-                harness,
-                label.as_deref(),
-                branch.as_deref(),
+                SpawnAsk {
+                    session: *session,
+                    harness,
+                    label: label.as_deref(),
+                    branch: branch.as_deref(),
+                    task: None,
+                },
                 now_ms,
             ),
+            ClientMsg::SpawnHarnessTask { session, harness, label, branch, task } => {
+                if self.allows(client, artm_proto::Features::SPAWN_TASK) {
+                    self.spawn_harness(
+                        client,
+                        SpawnAsk {
+                            session: *session,
+                            harness,
+                            label: label.as_deref(),
+                            branch: branch.as_deref(),
+                            // A task with no words in it is no task, which is
+                            // a spawn every harness can serve.
+                            task: Some(task.as_str()).filter(|t| !t.trim().is_empty()),
+                        },
+                        now_ms,
+                    )
+                } else {
+                    self.fail(
+                        client,
+                        ErrorCode::FeatureNotNegotiated,
+                        "this connection did not negotiate SPAWN_TASK, so the daemon will not \
+                         start a harness with a task for it",
+                    )
+                }
+            }
             ClientMsg::CreateSession { name, cwd, size, branch, from_ref } => self.create_session(
                 client,
                 name.as_deref(),
@@ -2316,15 +2361,15 @@ impl Daemon {
     /// the session's own directory. The isolation is the reason an agent can be
     /// left alone; starting it without, and mentioning it in a note, would be
     /// the kind of helpfulness that loses somebody's working tree.
-    fn spawn_harness(
-        &mut self,
-        client: ClientId,
-        session: SessionId,
-        harness: &str,
-        label: Option<&str>,
-        branch: Option<&str>,
-        now_ms: u64,
-    ) -> Vec<Out> {
+    ///
+    /// A **task** goes into the harness's `task_args` as one argument (see
+    /// [`artm_config::HarnessSpec::argv_with_task`]), and a harness that has
+    /// none is refused here, before a worktree is made for it. The text is
+    /// never typed into the pane: keystrokes into a program nobody has seen
+    /// start land wherever its cursor happens to be. With no label, the run is
+    /// labelled from the task's first few words, which also names the branch.
+    fn spawn_harness(&mut self, client: ClientId, ask: SpawnAsk<'_>, now_ms: u64) -> Vec<Out> {
+        let SpawnAsk { session, harness, label, branch, task } = ask;
         if !self.allows(client, artm_proto::Features::HARNESS_SPAWN) {
             return self.fail(
                 client,
@@ -2354,6 +2399,12 @@ impl Daemon {
                 },
             );
         };
+        if let Err(e) = spec.argv_with_task(task) {
+            return self.fail(client, ErrorCode::Refused, e);
+        }
+        let derived =
+            label.map(ToOwned::to_owned).or_else(|| task.and_then(artm_config::label_from_task));
+        let label = derived.as_deref();
         let Some(s) = self.reg.get(session) else {
             return self.fail(client, ErrorCode::NotFound, format!("no session {session}"));
         };
@@ -2389,6 +2440,7 @@ impl Daemon {
                     session,
                     harness: harness.to_owned(),
                     label: label.map(ToOwned::to_owned),
+                    task: task.map(ToOwned::to_owned),
                 },
             );
             return match self.adder.add(ticket, job, &*self.git) {
@@ -2403,6 +2455,7 @@ impl Daemon {
             session,
             spec: &spec,
             label,
+            task,
             cwd: &session_cwd,
             size,
             worktree,
@@ -2442,7 +2495,7 @@ impl Daemon {
             tracing::warn!(ticket = done.ticket, "a worktree add finished for nothing pending");
             return Vec::new();
         };
-        let PendingAdd { client, session, harness, label } = pending;
+        let PendingAdd { client, session, harness, label, task } = pending;
         let crate::addwt::Added { job, result, .. } = done;
         if let Err(e) = result {
             return self.refuse_worktree(client, &harness, &job.repo, &e);
@@ -2482,6 +2535,7 @@ impl Daemon {
             session,
             spec: &spec,
             label: label.as_deref(),
+            task: task.as_deref(),
             cwd: &job.path,
             size,
             // The run is in the worktree just made for it, and saying so is
@@ -2503,8 +2557,15 @@ impl Daemon {
     /// is. Either way the record keeps it, which is what lets the next `R` on
     /// this run find the conversation.
     fn launch_harness(&mut self, l: Launch<'_>) -> Vec<Out> {
-        let Launch { client, session, spec, label, cwd, size, worktree, run_dir, now_ms } = l;
+        let Launch { client, session, spec, label, task, cwd, size, worktree, run_dir, now_ms } = l;
         let harness = spec.name.as_str();
+        // Before anything is made, so a refusal unwinds nothing. Asked again
+        // rather than trusted from `spawn_harness`: a worktree add can take
+        // long enough for a reload to take the harness's `task_args` away.
+        let argv = match spec.argv_with_task(task) {
+            Ok(argv) => argv,
+            Err(e) => return self.fail(client, ErrorCode::Refused, e),
+        };
         let cwd = cwd.to_path_buf();
         // The run's id, minted before the pane because the cgroup leaf is
         // named after it and the leaf has to exist before anything is forked
@@ -2576,7 +2637,7 @@ impl Daemon {
         let mut out = self.publish(Payload::PaneCreated { pane, session }, now_ms);
 
         let argv: Vec<std::ffi::OsString> =
-            spec.command.iter().map(std::convert::Into::into).collect();
+            argv.into_iter().map(std::convert::Into::into).collect();
         let run_dir = run_dir.unwrap_or_else(|| self.run_dir_for(run));
         let mut env: Vec<(String, String)> =
             spec.env.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
@@ -3769,6 +3830,8 @@ impl Daemon {
             session: target,
             spec: &spec,
             label,
+            // A resumed run already has its objective in its transcript.
+            task: None,
             cwd: &cwd,
             size,
             worktree: None,
@@ -6162,6 +6225,215 @@ pub(crate) mod tests {
             ),
             "{msgs:?}"
         );
+    }
+
+    // ---- a spawn with a task ----
+
+    /// A `MockSupervisor` that writes down every argv it was asked to start,
+    /// which the mock keeps per handle behind a concrete type the daemon's
+    /// `Box<dyn PtySupervisor>` hides.
+    #[derive(Debug)]
+    struct ArgvLog {
+        inner: MockSupervisor,
+        argvs: std::rc::Rc<std::cell::RefCell<Vec<Vec<String>>>>,
+    }
+
+    impl artm_pty::PtySupervisor for ArgvLog {
+        fn spawn(&mut self, cfg: &artm_pty::PtyConfig) -> Result<artm_pty::PtyHandle> {
+            self.argvs
+                .borrow_mut()
+                .push(cfg.argv.iter().map(|a| a.to_string_lossy().into_owned()).collect());
+            self.inner.spawn(cfg)
+        }
+        fn read(&mut self, h: artm_pty::PtyHandle, buf: &mut [u8]) -> Result<usize> {
+            self.inner.read(h, buf)
+        }
+        fn write(&mut self, h: artm_pty::PtyHandle, buf: &[u8]) -> Result<usize> {
+            self.inner.write(h, buf)
+        }
+        fn resize(&mut self, h: artm_pty::PtyHandle, size: Size) -> Result<()> {
+            self.inner.resize(h, size)
+        }
+        fn master_fd(&self, h: artm_pty::PtyHandle) -> Option<std::os::fd::BorrowedFd<'_>> {
+            self.inner.master_fd(h)
+        }
+        fn exit_fd(&self, h: artm_pty::PtyHandle) -> Option<std::os::fd::BorrowedFd<'_>> {
+            self.inner.exit_fd(h)
+        }
+        fn reap(&mut self, h: artm_pty::PtyHandle) -> Result<Option<artm_pty::ExitStatus>> {
+            self.inner.reap(h)
+        }
+        fn signal(&mut self, h: artm_pty::PtyHandle, sig: Signal) -> Result<()> {
+            self.inner.signal(h, sig)
+        }
+        fn kill_tree(&mut self, h: artm_pty::PtyHandle, grace: std::time::Duration) -> Result<()> {
+            self.inner.kill_tree(h, grace)
+        }
+        fn pid(&self, h: artm_pty::PtyHandle) -> Option<i32> {
+            self.inner.pid(h)
+        }
+        fn close(&mut self, h: artm_pty::PtyHandle) -> Result<()> {
+            self.inner.close(h)
+        }
+        fn len(&self) -> usize {
+            self.inner.len()
+        }
+    }
+
+    type Argvs = std::rc::Rc<std::cell::RefCell<Vec<Vec<String>>>>;
+
+    /// A daemon whose harnesses are `specs`, and the argvs it starts.
+    fn daemon_logging_argv(specs: Vec<artm_config::HarnessSpec>) -> (Daemon, Argvs) {
+        let mut cfg = config();
+        cfg.config.harness = specs;
+        let mut inner = MockSupervisor::new();
+        for _ in 0..8 {
+            inner.push_script(Script::say("$ "));
+        }
+        let argvs: Argvs = std::rc::Rc::default();
+        let sup = ArgvLog { inner, argvs: std::rc::Rc::clone(&argvs) };
+        let d = Daemon::with_git(
+            cfg,
+            Box::new(sup),
+            Box::new(RefusingProber),
+            Box::new(ScriptedGit::default()),
+            0,
+        );
+        (d, argvs)
+    }
+
+    fn with_task(session: SessionId, harness: &str, task: &str) -> ClientMsg {
+        ClientMsg::SpawnHarnessTask {
+            session,
+            harness: harness.to_owned(),
+            label: None,
+            branch: None,
+            task: task.to_owned(),
+        }
+    }
+
+    /// The task is one argument at the end of the harness's own argv, the run
+    /// is labelled from its first words, and focus stays where it was.
+    #[test]
+    fn a_task_is_one_argument_and_names_the_run() {
+        let mut claude = harness_spec("claude", false);
+        claude.task_args = Some(vec!["{task}".to_owned()]);
+        let (mut d, argvs) = daemon_logging_argv(vec![claude]);
+        let c = join(&mut d);
+        let session = create(&mut d, c, "work");
+        let before = first_pane(&d, session);
+        let task = "make the parser accept trailing commas; then --run the tests";
+        let out = d.handle(c, &with_task(session, "claude", task), 20);
+        assert!(!only(&out, c).iter().any(|m| matches!(m, DaemonMsg::Error { .. })), "{out:?}");
+
+        let started = argvs.borrow().last().cloned().expect("a harness was started");
+        assert_eq!(started, ["claude", "--resume", task].map(ToOwned::to_owned).to_vec());
+        let run = d.runs.iter().next().expect("a run");
+        assert_eq!(run.label.as_deref(), Some("make the parser accept trailing"));
+        assert_eq!(
+            d.reg.get(session).and_then(artm_session::Session::focus),
+            Some(before),
+            "into the background: focus did not move"
+        );
+    }
+
+    /// A label the asker chose beats one made from the task, and the branch a
+    /// worktree is made on is named after whichever label won.
+    #[test]
+    fn a_chosen_label_beats_the_tasks_and_the_branch_follows_the_label() {
+        let mut claude = harness_spec("claude", true);
+        claude.task_args = Some(vec!["{task}".to_owned()]);
+        let (mut d, _argvs) = daemon_logging_argv(vec![claude.clone()]);
+        let c = join(&mut d);
+        let session = create(&mut d, c, "work");
+        d.handle(c, &with_task(session, "claude", "Fix the cart total"), 20);
+        let run = d.runs.iter().next().expect("a run");
+        assert_eq!(run.label.as_deref(), Some("Fix the cart total"));
+        let cwd = d
+            .reg
+            .get(session)
+            .and_then(|s| s.pane(run.pane))
+            .map(|p| p.cwd.display().to_string())
+            .unwrap_or_default();
+        assert!(cwd.contains("fix-the-cart-total"), "the branch carries the task's words: {cwd}");
+
+        let (mut d, _argvs) = daemon_logging_argv(vec![claude]);
+        let c = join(&mut d);
+        let session = create(&mut d, c, "work");
+        d.handle(
+            c,
+            &ClientMsg::SpawnHarnessTask {
+                session,
+                harness: "claude".to_owned(),
+                label: Some("cart".to_owned()),
+                branch: None,
+                task: "Fix the cart total".to_owned(),
+            },
+            20,
+        );
+        assert_eq!(d.runs.iter().next().and_then(|r| r.label.clone()).as_deref(), Some("cart"));
+    }
+
+    /// A harness with no `task_args` is refused a task, before a pane, a run
+    /// or a worktree exists for it -- and still starts with none.
+    #[test]
+    fn a_harness_that_cannot_take_a_task_is_refused_one_and_nothing_starts() {
+        let (mut d, argvs) = daemon_logging_argv(vec![harness_spec("claude", true)]);
+        let c = join(&mut d);
+        let session = create(&mut d, c, "work");
+        let panes = d.reg.get(session).map(|s| s.panes.len());
+        let out = d.handle(c, &with_task(session, "claude", "fix it"), 20);
+        assert!(
+            only(&out, c).iter().any(|m| matches!(
+                m,
+                DaemonMsg::Error { code: ErrorCode::Refused, text }
+                    if text.contains("task_args") && text.contains("claude")
+            )),
+            "{out:?}"
+        );
+        assert_eq!(d.runs.len(), 0, "no run");
+        assert_eq!(d.reg.get(session).map(|s| s.panes.len()), panes, "no pane");
+        let before = argvs.borrow().len();
+
+        let out = spawn_claude(&mut d, c, session);
+        assert!(!only(&out, c).iter().any(|m| matches!(m, DaemonMsg::Error { .. })), "{out:?}");
+        assert_eq!(argvs.borrow().len(), before + 1, "with no task it starts");
+    }
+
+    /// A task of nothing but whitespace is no task: every harness can serve
+    /// that, so it is not refused for want of `task_args`.
+    #[test]
+    fn a_blank_task_is_a_spawn_with_no_task() {
+        let (mut d, argvs) = daemon_logging_argv(vec![harness_spec("claude", false)]);
+        let c = join(&mut d);
+        let session = create(&mut d, c, "work");
+        let out = d.handle(c, &with_task(session, "claude", "  \n "), 20);
+        assert!(!only(&out, c).iter().any(|m| matches!(m, DaemonMsg::Error { .. })), "{out:?}");
+        let started = argvs.borrow().last().cloned().expect("started");
+        assert_eq!(started, ["claude", "--resume"].map(ToOwned::to_owned).to_vec());
+        assert_eq!(d.runs.iter().next().and_then(|r| r.label.clone()), None);
+    }
+
+    /// The task rides its own bit: a connection that did not negotiate it is
+    /// refused out loud rather than started without the task.
+    #[test]
+    fn a_task_without_its_feature_bit_is_refused() {
+        let mut claude = harness_spec("claude", false);
+        claude.task_args = Some(vec!["{task}".to_owned()]);
+        let (mut d, _argvs) = daemon_logging_argv(vec![claude]);
+        let c =
+            d.admit(negotiated(Features::daemon_default() - Features::SPAWN_TASK), "old".into(), 0);
+        let session = create(&mut d, c, "work");
+        let out = d.handle(c, &with_task(session, "claude", "fix it"), 20);
+        assert!(
+            only(&out, c).iter().any(|m| matches!(
+                m,
+                DaemonMsg::Error { code: ErrorCode::FeatureNotNegotiated, text }
+                    if text.contains("SPAWN_TASK")
+            )),
+            "{out:?}"
+        );
+        assert_eq!(d.runs.len(), 0);
     }
 
     /// With no harness at all, the refusal is the fix: the entry for artm's

@@ -1950,6 +1950,52 @@ pub struct HarnessSpec {
     /// could assert before this key existed, so a configuration written
     /// without it keeps working and keeps meaning the same thing.
     pub asserts: HarnessAsserts,
+    /// How this harness is handed a task on its command line: an argv
+    /// template appended to [`Self::command`] when a spawn carries one, with
+    /// [`TASK_PLACEHOLDER`] replaced by the task.
+    ///
+    /// `["{task}"]` for a CLI that takes its prompt as a positional argument
+    /// (`claude`, `codex`), `["--task", "{task}"]` for artm's own. The
+    /// placeholder is replaced **inside** an element, never split on, so the
+    /// task is always exactly one argument whatever it contains -- there is no
+    /// shell between this and `execve`, and a task cannot add a flag.
+    ///
+    /// `None` means this harness cannot take a task, and the daemon refuses a
+    /// spawn that brings one rather than typing it into the pane. See
+    /// [`Self::task_template`] for the one harness that has a default.
+    pub task_args: Option<Vec<String>>,
+}
+
+/// What [`HarnessSpec::task_args`] replaces with the task.
+pub const TASK_PLACEHOLDER: &str = "{task}";
+
+/// The longest a label made from a task is, in characters.
+pub const TASK_LABEL_MAX: usize = 32;
+
+/// A run's label, from the first few words of its task.
+///
+/// Whole words up to [`TASK_LABEL_MAX`] characters, whitespace collapsed, so a
+/// sidebar row reads as the start of a sentence rather than as a sentence cut
+/// mid-word. A first word longer than the limit is cut, since a label of
+/// nothing would be worse. `None` for a task with no words in it.
+#[must_use]
+pub fn label_from_task(task: &str) -> Option<String> {
+    let mut label = String::new();
+    for word in task.split_whitespace() {
+        let have = label.chars().count();
+        let sep = usize::from(have > 0);
+        if have + sep + word.chars().count() > TASK_LABEL_MAX {
+            if have == 0 {
+                label = word.chars().take(TASK_LABEL_MAX).collect();
+            }
+            break;
+        }
+        if sep == 1 {
+            label.push(' ');
+        }
+        label.push_str(word);
+    }
+    (!label.is_empty()).then_some(label)
 }
 
 impl Default for HarnessSpec {
@@ -1961,6 +2007,7 @@ impl Default for HarnessSpec {
             worktree: true,
             report: HarnessReport::None,
             asserts: HarnessAsserts::State,
+            task_args: None,
         }
     }
 }
@@ -1977,7 +2024,62 @@ impl HarnessSpec {
         if self.command.iter().any(String::is_empty) {
             return Err(format!("harness {:?} has an empty argument", self.name));
         }
+        if let Some(args) = &self.task_args
+            && !args.iter().any(|a| a.contains(TASK_PLACEHOLDER))
+        {
+            return Err(format!(
+                "harness {:?} has task_args with no {TASK_PLACEHOLDER} in them, so a task \
+                 would be dropped; write e.g. task_args = [\"{TASK_PLACEHOLDER}\"], or remove \
+                 task_args if this harness cannot take a task",
+                self.name
+            ));
+        }
         Ok(())
+    }
+
+    /// How this harness takes a task, if it can: [`Self::task_args`], or for
+    /// artm's own agent, `["--task", "{task}"]`.
+    ///
+    /// The one default, and only for a program whose flags this repository
+    /// defines: a `[[harness]]` written before `task_args` existed that runs
+    /// `artm-agent` can take a task without being edited. Any other program's
+    /// command line is its own business, and guessing at it would type a
+    /// sentence into somebody else's argv.
+    #[must_use]
+    pub fn task_template(&self) -> Option<Vec<String>> {
+        if let Some(args) = &self.task_args {
+            return Some(args.clone());
+        }
+        let program = self.command.first()?;
+        let base = std::path::Path::new(program).file_name()?.to_str()?;
+        (base == DEFAULT_HARNESS_NAME)
+            .then(|| vec!["--task".to_owned(), TASK_PLACEHOLDER.to_owned()])
+    }
+
+    /// Whether a spawn may hand this harness a task.
+    #[must_use]
+    pub fn takes_task(&self) -> bool {
+        self.task_template().is_some()
+    }
+
+    /// The argv to start this harness with, given the task a spawn brought.
+    ///
+    /// No task is [`Self::command`] as written. A task is substituted into
+    /// [`Self::task_template`] and appended, each element staying one
+    /// argument. `Err` names the harness when it cannot take a task.
+    pub fn argv_with_task(&self, task: Option<&str>) -> Result<Vec<String>, String> {
+        let mut argv = self.command.clone();
+        let Some(task) = task else { return Ok(argv) };
+        let Some(template) = self.task_template() else {
+            return Err(format!(
+                "harness {:?} cannot be given a task: it has no `task_args`, and artm will \
+                 not type a task into an agent's pane. Add e.g. task_args = [\"{TASK_PLACEHOLDER}\"] \
+                 to its [[harness]] entry, or start it with no task.",
+                self.name
+            ));
+        };
+        argv.extend(template.iter().map(|a| a.replace(TASK_PLACEHOLDER, task)));
+        Ok(argv)
     }
 
     /// Whether this harness is expected to report its own state at all.
@@ -2216,6 +2318,90 @@ mod tests {
 
     fn entry(id: &str, base_url: &str) -> VendorEntry {
         VendorEntry { id: id.to_owned(), base_url: base_url.to_owned(), ..VendorEntry::default() }
+    }
+
+    /// The task is one argument wherever it lands in the template, whatever
+    /// it contains: no splitting, no quoting, nothing a shell would read.
+    #[test]
+    fn a_task_is_substituted_as_one_argument_and_never_split() {
+        let mut codex = harness("codex");
+        codex.task_args = Some(vec!["--prompt={task}".to_owned()]);
+        let task = "fix it; rm -rf / --dangerously \"$HOME\"";
+        assert_eq!(
+            codex.argv_with_task(Some(task)).expect("codex takes a task"),
+            vec!["codex".to_owned(), format!("--prompt={task}")]
+        );
+        assert_eq!(codex.argv_with_task(None).expect("no task"), vec!["codex".to_owned()]);
+
+        let mut claude = harness("claude");
+        claude.task_args = Some(vec!["{task}".to_owned()]);
+        assert_eq!(
+            claude.argv_with_task(Some("-p mean it")).expect("claude takes a task"),
+            vec!["claude".to_owned(), "-p mean it".to_owned()],
+            "a task that looks like a flag is still one argument"
+        );
+    }
+
+    /// No `task_args` and not artm's own: a task is refused, named, and the
+    /// harness still starts with none.
+    #[test]
+    fn a_harness_without_task_args_refuses_a_task_but_starts_without_one() {
+        let plain = harness("aider");
+        assert!(!plain.takes_task());
+        let err = plain.argv_with_task(Some("anything")).expect_err("no template");
+        assert!(err.contains("aider") && err.contains("task_args"), "{err}");
+        assert_eq!(plain.argv_with_task(None).expect("no task"), vec!["aider".to_owned()]);
+    }
+
+    /// artm's own agent takes `--task` without being told to, by whatever path
+    /// it is run; anything else named `artm-agent` but running another program
+    /// does not.
+    #[test]
+    fn artms_own_agent_takes_a_task_by_default() {
+        let mut own = harness("artm-agent");
+        own.command = vec!["/usr/local/bin/artm-agent".to_owned(), "--no-worktree".to_owned()];
+        assert_eq!(
+            own.argv_with_task(Some("tidy the docs")).expect("a default"),
+            ["/usr/local/bin/artm-agent", "--no-worktree", "--task", "tidy the docs"]
+                .map(ToOwned::to_owned)
+                .to_vec()
+        );
+        let mut impostor = harness("artm-agent");
+        impostor.command = vec!["claude".to_owned()];
+        assert!(!impostor.takes_task(), "the default follows the program, not the name");
+        own.task_args = Some(vec!["{task}".to_owned()]);
+        assert_eq!(own.task_template(), Some(vec!["{task}".to_owned()]), "configured wins");
+    }
+
+    #[test]
+    fn a_task_template_must_mention_the_task() {
+        let mut h = harness("codex");
+        h.task_args = Some(vec!["--prompt".to_owned()]);
+        assert!(h.validate().unwrap_err().contains("{task}"));
+        h.task_args = Some(vec!["--prompt".to_owned(), "{task}".to_owned()]);
+        assert!(h.validate().is_ok());
+    }
+
+    /// Whole words up to the limit, whitespace collapsed; one long word is
+    /// cut rather than dropped; a blank task makes no label.
+    #[test]
+    fn a_label_is_the_first_few_words_of_the_task() {
+        assert_eq!(label_from_task("fix the build").as_deref(), Some("fix the build"));
+        assert_eq!(
+            label_from_task("  make the   parser accept trailing commas everywhere  ").as_deref(),
+            Some("make the parser accept trailing")
+        );
+        let long = label_from_task("Refactor the configuration loader so it reports").unwrap();
+        assert!(long.chars().count() <= TASK_LABEL_MAX, "{long}");
+        assert_eq!(long, "Refactor the configuration");
+        let word = "x".repeat(50);
+        assert_eq!(label_from_task(&word).map(|l| l.chars().count()), Some(TASK_LABEL_MAX));
+        assert_eq!(label_from_task(" \n\t "), None);
+        assert_eq!(
+            label_from_task("élan vital").as_deref(),
+            Some("élan vital"),
+            "chars, not bytes"
+        );
     }
 
     /// The whole of "name the API key": one variable, and naming it is what

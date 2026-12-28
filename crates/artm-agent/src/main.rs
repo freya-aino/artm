@@ -50,6 +50,11 @@ const TICK: Duration = Duration::from_millis(100);
 struct Cli {
     /// What the agent is for. With none, the first message you type is it.
     task: Vec<String>,
+    /// What the agent is for, as one argument: the form a `[[harness]]`'s
+    /// `task_args` hands over, so a task that begins with `-` is still the
+    /// task. Starts the run as if it were the first message typed.
+    #[arg(long = "task", value_name = "TEXT", allow_hyphen_values = true, conflicts_with = "task")]
+    task_flag: Option<String>,
     /// Work in a worktree on this branch, made for the purpose.
     #[arg(long)]
     branch: Option<String>,
@@ -440,7 +445,7 @@ fn run(cli: Cli) -> Result<()> {
         notes.push("inside artm: this agent will report what it is doing".to_owned());
     }
 
-    let task = cli.task.join(" ");
+    let task = cli.task_flag.clone().unwrap_or_else(|| cli.task.join(" "));
     let task = (!task.trim().is_empty()).then_some(task);
 
     // Read the run back, if this is a resume. Here rather than in `start`
@@ -1701,6 +1706,9 @@ async fn chat<B: artm_term::RenderBackend>(
     let mut turn_started: Option<std::time::Instant> = None;
     let mut agent: Option<Agent> = None;
     let mut ever_started = false;
+    // A task given on the command line before a turn could be taken: held
+    // until setup is done, then started as if it had just been typed.
+    let mut queued: Option<String> = None;
 
     // A run needs an objective, so the loop starts when there is one: either
     // the command line gave it or the first message typed is it.
@@ -1730,13 +1738,20 @@ async fn chat<B: artm_term::RenderBackend>(
             agent = Some(start(&mut assembly, &reporter, &task, ui.mode_handle(), &confirmed)?);
             ever_started = true;
         } else {
-            // The objective is kept, and the moment a credential exists the
-            // run can start from it. Refusing the task outright would throw
-            // away the one thing the user had already said.
+            // The objective is kept, and the moment a vendor, a model and a
+            // credential exist the run starts from it: see `queued` in the
+            // loop below. Refusing the task outright would throw away the one
+            // thing the user had already said -- and an agent spawned with a
+            // task from the multiplexer is exactly one nobody is watching
+            // while it waits for setup.
             let why = ui.facts().why_no_turn().unwrap_or_default();
             ui.push(Entry::Note {
-                text: format!("this agent has its objective and no turn has been taken: {why}"),
+                text: format!(
+                    "this agent has its objective and no turn has been taken: {why}. It starts \
+                     on it once that is settled."
+                ),
             });
+            queued = Some(task);
         }
     } else {
         ui.invite_task();
@@ -1802,6 +1817,30 @@ async fn chat<B: artm_term::RenderBackend>(
     // the driver reports, on the same reporter and so after this.
     let mut told_setup: Option<&'static str> = None;
     loop {
+        // The held task, the moment a turn can be taken: after a vendor is
+        // chosen, a model picked or a key given, whichever came last. Through
+        // the same gate a typed first message goes through, so a vendor the
+        // person added is still asked about before its key is sent.
+        if let Some(task) = take_queued(
+            &mut queued,
+            agent.is_none() && !ever_started && awaiting.is_none(),
+            ui.facts().can_take_a_turn(),
+        ) {
+            ui.push(Entry::Note { text: "starting on the task it was given".to_owned() });
+            match vendor_in_force(&assembly.provider) {
+                Some(vendor) if !may_send_unasked(&vendor, &confirmed) => {
+                    awaiting = Some(Awaiting::Start(task));
+                    ui.ask_endpoint(vendor);
+                }
+                _ => match start(&mut assembly, &reporter, &task, ui.mode_handle(), &confirmed) {
+                    Ok(a) => {
+                        agent = Some(a);
+                        ever_started = true;
+                    }
+                    Err(e) => ui.answer(format!("no turn was taken: {e}")),
+                },
+            }
+        }
         if !ever_started {
             let now = ui.waiting_on_setup();
             if let Some(report) = artm_agent::report::setup(told_setup, now) {
@@ -2335,6 +2374,13 @@ async fn chat<B: artm_term::RenderBackend>(
 /// is why the only thing that can go wrong in the task is the fork itself — and
 /// that arrives in the chat as artm admitting it, rather than as a process that
 /// vanished.
+/// The task held back from the command line, once it can be started: when
+/// nothing has started yet and nothing is being asked (`idle`), and a turn can
+/// be taken (`ready`). Taken at most once.
+fn take_queued(queued: &mut Option<String>, idle: bool, ready: bool) -> Option<String> {
+    if idle && ready { queued.take() } else { None }
+}
+
 fn start(
     assembly: &mut Assembly,
     reporter: &Reporter,
@@ -2549,8 +2595,36 @@ fn io(e: rustix::io::Errno) -> Error {
 
 #[cfg(test)]
 mod endpoint_tests {
-    use super::{Confirmed, Destination, edit_needs_confirming, may_send_unasked, restore};
+    use super::{
+        Cli, Confirmed, Destination, edit_needs_confirming, may_send_unasked, restore, take_queued,
+    };
     use artm_provider::{Vendor, Wire};
+    use clap::Parser as _;
+
+    /// `--task` is one argument whatever it holds, which is the form a
+    /// `[[harness]]`'s `task_args` hands over; it cannot be given twice over
+    /// by also writing the task as words.
+    #[test]
+    fn a_task_flag_is_one_argument_even_when_it_looks_like_a_flag() {
+        let cli = Cli::try_parse_from(["artm-agent", "--no-worktree", "--task", "--fix the build"])
+            .expect("parses");
+        assert_eq!(cli.task_flag.as_deref(), Some("--fix the build"));
+        assert!(cli.no_worktree);
+        assert!(Cli::try_parse_from(["artm-agent", "--task", "a", "b"]).is_err(), "one or other");
+        let words = Cli::try_parse_from(["artm-agent", "fix", "it"]).expect("parses");
+        assert_eq!((words.task_flag, words.task.join(" ")), (None, "fix it".to_owned()));
+    }
+
+    /// A task from the command line waits for setup, starts the moment a turn
+    /// can be taken, and starts once.
+    #[test]
+    fn a_held_task_starts_once_setup_is_done_and_only_once() {
+        let mut queued = Some("fix it".to_owned());
+        assert_eq!(take_queued(&mut queued, true, false), None, "no vendor yet");
+        assert_eq!(take_queued(&mut queued, false, true), None, "something is being asked");
+        assert_eq!(take_queued(&mut queued, true, true).as_deref(), Some("fix it"));
+        assert_eq!(take_queued(&mut queued, true, true), None, "once");
+    }
 
     /// artm's own table never asks; an entry the user added asks until this
     /// session has confirmed that entry *at that URL*; an entry that wants no

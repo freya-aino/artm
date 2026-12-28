@@ -21,6 +21,15 @@
 #   none    nothing reports. The agent is listed and its pane is watchable, and
 #           its state stays unknown, because artm does not read a screen to
 #           guess what an agent is doing (ADR-0036).
+#
+# `task_args` is how a harness is handed a task when you start it with one --
+# `g` in the multiplexer, or `artm agent spawn <name> --task "..."`. It is an
+# argv template appended to `command`, and `{task}` in it is replaced by the
+# task as ONE argument, whatever the task contains: no shell, no quoting, and a
+# task cannot add a flag. A harness without `task_args` cannot take a task --
+# artm refuses rather than typing the task into the agent's pane -- and it
+# still starts with no task. `artm-agent` needs none: it takes
+# `--task "{task}"` by default.
 
 # artm's own harness: one model, one context, one thread, a chat of its own.
 #
@@ -35,6 +44,8 @@
 name = "artm-agent"
 command = ["artm-agent", "--no-worktree"]
 report = "native"
+# The default for artm's own agent, written out:
+task_args = ["--task", "{task}"]
 # A worktree per agent is the default, and this is the reason it is: an agent
 # editing the tree you are working in is the failure this product exists to
 # avoid.
@@ -46,6 +57,16 @@ name = "claude"
 command = ["claude"]
 report = "shim"
 worktree = true
+# Claude Code takes its first prompt as a positional argument.
+task_args = ["{task}"]
+
+# OpenAI's Codex CLI, the same way.
+[[harness]]
+name = "codex"
+command = ["codex"]
+report = "none"
+worktree = true
+task_args = ["{task}"]
 
 # The same CLI, pointed at the session's own directory and reporting nothing:
 # listed, watchable, and honestly unknown.

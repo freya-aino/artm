@@ -520,6 +520,30 @@ Requirements:
   meant to be a thing you do without thinking. It is **one** field: a `cwd`
   naming a worktree and a flag asking for one would be two ways to say one
   thing, with a precedence a reader has to guess.
+- `task_args` is how a harness is **handed a task**: an argv template appended
+  to `command` when a spawn brings one (`g` in the multiplexer,
+  `artm agent spawn --task`), with `{task}` replaced by the task. `["{task}"]`
+  suits a CLI that takes its prompt as a positional argument (`claude`,
+  `codex`); `["--task", "{task}"]` is artm's own. The placeholder is replaced
+  *inside* an element and never split on, so the task is always exactly one
+  argument and there is no shell to quote for. A template with no `{task}` in
+  it would drop the task, and is **fatal at load**, named.
+
+  **No `task_args` means the harness cannot take a task**, and the daemon
+  refuses a spawn that brings one, before a worktree or a pane is made, rather
+  than typing the text into the pane — keystrokes into a program nobody has
+  seen start land wherever its cursor happens to be. The client's picker marks
+  such a harness `can't take a task`, and it still starts with none. The one
+  default is for artm's own agent: a harness whose `command[0]` is
+  `artm-agent` (by file name) takes `["--task", "{task}"]` unless it says
+  otherwise, because that program's flags are this repository's and a
+  configuration written before the key existed should not need editing. No
+  other program's command line is guessed at.
+
+  With no label given, the daemon labels the run from the task's first words —
+  whole words, at most 32 characters (`label_from_task`) — which also names the
+  worktree's branch. `task_args` is under `[[harness]]` and so behind the same
+  exec gate as `command`.
 - `[[harness]]` is in `EXEC_KEYS`. A harness entry is a command, so a repository
   that could add one could run code by being cloned. A trusted-without-exec
   project config has its harnesses stripped and is told so, exactly as its hooks

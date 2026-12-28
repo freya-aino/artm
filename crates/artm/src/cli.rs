@@ -466,6 +466,14 @@ pub struct SpawnArgs {
     /// own default is.
     #[arg(long)]
     pub branch: Option<String>,
+    /// What the agent is for: handed to the harness on its command line
+    /// through its `task_args`, as one argument. With no `--label`, the run is
+    /// named after the task's first few words.
+    ///
+    /// A harness without `task_args` is refused a task rather than having it
+    /// typed into its pane.
+    #[arg(long, allow_hyphen_values = true)]
+    pub task: Option<String>,
 }
 
 #[derive(Debug, Subcommand)]
@@ -728,12 +736,25 @@ pub fn request(verb: &Verb, session: Option<artm_core::SessionId>) -> Option<Cli
         Verb::Agent(AgentVerb::Restart(a)) => {
             Some(ClientMsg::RunControl { run: a.run, action: artm_proto::RunAction::Restart })
         }
-        Verb::Agent(AgentVerb::Spawn(a)) => session.map(|s| ClientMsg::SpawnHarness {
-            session: s,
-            harness: a.harness.clone(),
-            label: a.label.clone(),
-            branch: a.branch.clone(),
-        }),
+        // A task rides a message of its own, so that a spawn without one
+        // still works against a daemon from before `SPAWN_TASK`.
+        Verb::Agent(AgentVerb::Spawn(a)) => {
+            session.map(|s| match a.task.as_deref().filter(|t| !t.trim().is_empty()) {
+                Some(task) => ClientMsg::SpawnHarnessTask {
+                    session: s,
+                    harness: a.harness.clone(),
+                    label: a.label.clone(),
+                    branch: a.branch.clone(),
+                    task: task.to_owned(),
+                },
+                None => ClientMsg::SpawnHarness {
+                    session: s,
+                    harness: a.harness.clone(),
+                    label: a.label.clone(),
+                    branch: a.branch.clone(),
+                },
+            })
+        }
         // The report's own request is built where the token is read, because
         // the token comes from the environment rather than from the arguments
         // and this function is a pure function of the arguments.
@@ -2212,6 +2233,29 @@ mod tests {
             !needs_session(&verb(&["agent", "waiting"])),
             "a report must work with no session named at all"
         );
+    }
+
+    /// `--task` is a message of its own, so a spawn without one still reaches
+    /// a daemon from before the task existed; a task that looks like a flag
+    /// is still the task.
+    #[test]
+    fn a_spawn_with_a_task_carries_it_whole() {
+        let msg = request(
+            &verb(&["agent", "spawn", "codex", "--task", "-v fix the build"]),
+            Some(session_id()),
+        )
+        .expect("a spawn is a request");
+        match msg {
+            ClientMsg::SpawnHarnessTask { harness, label, task, .. } => {
+                assert_eq!(harness, "codex");
+                assert_eq!(label, None, "the daemon names it from the task");
+                assert_eq!(task, "-v fix the build");
+            }
+            other => panic!("{other:?}"),
+        }
+        let blank =
+            request(&verb(&["agent", "spawn", "codex", "--task", "  "]), Some(session_id()));
+        assert!(matches!(blank, Some(ClientMsg::SpawnHarness { .. })), "{blank:?}");
     }
 
     /// The id round-trips through what `ls` printed, which is the only way a

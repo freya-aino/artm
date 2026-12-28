@@ -1,4 +1,5 @@
-# An example harness layer: `~/.config/artm/harness.toml`.
+# An example harness layer. artm reads no `harness.toml`: put these entries in
+# `~/.config/artm/config.toml` (or a project's `.artm/config.toml`).
 #
 # A harness is an agent program artm can start in a pane, keep in the
 # background, and list beside every other agent. `artm agent spawn <name>` takes

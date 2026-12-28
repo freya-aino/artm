@@ -55,8 +55,8 @@ desc = "focus the next run waiting on you"
 
 [[keymap.bind]]
 mode = ["normal"]
-keys = "<C-w> |"
-action = "pane.split_vertical"
+keys = "<C-w> ="
+action = "pane.equalize"
 
 # Only live where it makes sense. `when` takes a closed list of keys — `focus`
 # is the only one — and an unknown key fails the load, because a binding whose

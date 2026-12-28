@@ -276,6 +276,9 @@ pub enum Mode {
     Visual,
     VisualLine,
     VisualBlock,
+    /// Nothing enters this mode by default any more: `mode.pane_resize` is in
+    /// [`REMOVED_ACTIONS`]. The name still parses so that a configuration
+    /// with a `pane-resize` table loads rather than failing on it.
     PaneResize,
     Command,
     Search,
@@ -503,6 +506,48 @@ impl When {
     }
 }
 
+/// Actions artm used to serve and no longer does.
+///
+/// The session-layout keys went on 2026-12-28 (the user's decision recorded in
+/// `crates/artm/SPEC.md` § "The panes"): the client draws one view, so a split
+/// only ever made a pane nobody could see, and a zoom, a swap or a close-others
+/// acted on a layout the screen did not show. A configuration that still binds
+/// one of these is **warned about and loads**, rather than failing: the key
+/// was the user's, it now does nothing, and refusing to start over it would
+/// cost them their whole session for a line they will delete in a second.
+/// [`Keymap::resolve`] leaves such a binding out of the map, so the key is
+/// unbound rather than bound to something that answers "unknown action".
+pub const REMOVED_ACTIONS: &[&str] = &[
+    "pane.split_rows",
+    "pane.split_cols",
+    "pane.split_rows_agent",
+    "pane.split_cols_agent",
+    "pane.close",
+    "pane.close_others",
+    "pane.zoom_toggle",
+    "pane.swap_left",
+    "pane.swap_right",
+    "pane.swap_up",
+    "pane.swap_down",
+    "mode.pane_resize",
+];
+
+/// One warning per `[[keymap.bind]]` that names a [`REMOVED_ACTIONS`] entry.
+#[must_use]
+pub fn removed_bindings(cfg: &crate::schema::KeymapConfig) -> Vec<String> {
+    cfg.bind
+        .iter()
+        .filter(|b| REMOVED_ACTIONS.contains(&b.action.as_str()))
+        .map(|b| {
+            format!(
+                "keymap: {:?} is bound to {}, an action removed on 2026-12-28 (artm draws one \
+                 view, so there is no layout to split, zoom or swap); the binding is ignored",
+                b.keys, b.action
+            )
+        })
+        .collect()
+}
+
 /// Check an action name is in a known namespace.
 pub fn validate_action(action: &str) -> Result<()> {
     if BARE_ACTIONS.contains(&action) {
@@ -592,7 +637,6 @@ impl Group {
             "view.transcript" => Self::Agents,
             "copy.yank" | "copy.yank_line" | "copy.open_under_cursor" => Self::Copy,
             "mode.visual" | "mode.visual_line" | "mode.visual_block" => Self::Copy,
-            "mode.pane_resize" => Self::Panes,
             "view.which_key" => Self::Modes,
             _ => match action.split_once('.').map_or(action, |(ns, _)| ns) {
                 // copy mode's motions: what is left of `copy.*` after the
@@ -763,6 +807,11 @@ impl Keymap {
 
         for bind in &cfg.bind {
             validate_action(&bind.action)?;
+            // Warned about by the loader (`removed_bindings`), and left out of
+            // the map so the key is unbound rather than bound to nothing.
+            if REMOVED_ACTIONS.contains(&bind.action.as_str()) {
+                continue;
+            }
             // Validated here, beside the action, and for the same reason: a
             // condition artm cannot evaluate is a binding that never fires,
             // which is worse than one that fires on the wrong key because
@@ -1038,7 +1087,6 @@ pub const DEFAULT_BINDINGS: &[(&str, &str, &str, When, &str)] = &[
     ("normal", "<Esc>", "mode.insert", When::EVERYWHERE, "type into the pane again"),
     ("normal", "[", "mode.copy", When::EVERYWHERE, "read back what has scrolled past"),
     ("normal", ":", "mode.command", When::EVERYWHERE, "type an artm command"),
-    ("normal", "r", "mode.pane_resize", When::EVERYWHERE, "resize panes with the arrow keys"),
     ("copy", "q", "mode.insert", When::EVERYWHERE, "type into the pane again"),
     ("copy", "<Esc>", "mode.insert", When::EVERYWHERE, "type into the pane again"),
     ("copy", "v", "mode.visual", When::EVERYWHERE, "start a selection you extend by moving"),
@@ -1053,9 +1101,6 @@ pub const DEFAULT_BINDINGS: &[(&str, &str, &str, When, &str)] = &[
     // by it. `is_escapable` is the test that keeps this true for modes nobody
     // has invented yet.
     ("command", "<Esc>", "mode.insert", When::EVERYWHERE, "type into the pane again"),
-    ("pane-resize", "<Esc>", "mode.insert", When::EVERYWHERE, "type into the pane again"),
-    ("pane-resize", "q", "mode.insert", When::EVERYWHERE, "type into the pane again"),
-    ("pane-resize", "<CR>", "mode.insert", When::EVERYWHERE, "type into the pane again"),
     ("visual", "<Esc>", "mode.copy", When::EVERYWHERE, "read back what has scrolled past"),
     ("visual", "q", "mode.insert", When::EVERYWHERE, "type into the pane again"),
     ("visual-line", "<Esc>", "mode.copy", When::EVERYWHERE, "read back what has scrolled past"),
@@ -1067,48 +1112,13 @@ pub const DEFAULT_BINDINGS: &[(&str, &str, &str, When, &str)] = &[
     ("normal", "j", "pane.focus_down", When::EVERYWHERE, "move to the pane below"),
     ("normal", "k", "pane.focus_up", When::EVERYWHERE, "move to the pane above"),
     ("normal", "l", "pane.focus_right", When::EVERYWHERE, "move to the pane on the right"),
-    ("normal", "H", "pane.swap_left", When::EVERYWHERE, "swap this pane with the one on its left"),
-    ("normal", "J", "pane.swap_down", When::EVERYWHERE, "swap this pane with the one below"),
-    ("normal", "K", "pane.swap_up", When::EVERYWHERE, "swap this pane with the one above"),
-    (
-        "normal",
-        "L",
-        "pane.swap_right",
-        When::EVERYWHERE,
-        "swap this pane with the one on its right",
-    ),
     ("normal", "<C-w> h", "pane.focus_left", When::EVERYWHERE, "move to the pane on the left"),
     ("normal", "<C-w> j", "pane.focus_down", When::EVERYWHERE, "move to the pane below"),
     ("normal", "<C-w> k", "pane.focus_up", When::EVERYWHERE, "move to the pane above"),
     ("normal", "<C-w> l", "pane.focus_right", When::EVERYWHERE, "move to the pane on the right"),
     ("normal", "w", "pane.next", When::EVERYWHERE, "move the cursor to the next pane"),
     ("normal", "W", "pane.prev", When::EVERYWHERE, "move the cursor to the previous pane"),
-    ("normal", "s", "pane.split_rows", When::EVERYWHERE, "split this pane left and right"),
-    ("normal", "v", "pane.split_cols", When::EVERYWHERE, "split this pane top and bottom"),
-    (
-        "normal",
-        "S",
-        "pane.split_rows_agent",
-        When::EVERYWHERE,
-        "split left and right, with an agent in the new pane",
-    ),
-    (
-        "normal",
-        "V",
-        "pane.split_cols_agent",
-        When::EVERYWHERE,
-        "split top and bottom, with an agent in the new pane",
-    ),
-    (
-        "normal",
-        "z",
-        "pane.zoom_toggle",
-        When::EVERYWHERE,
-        "make this pane the whole tab, or put it back",
-    ),
-    ("normal", "x", "pane.close", When::EVERYWHERE, "close this pane"),
-    ("normal", "o", "pane.close_others", When::EVERYWHERE, "close every other pane in this tab"),
-    ("normal", "=", "pane.equalize", When::EVERYWHERE, "give every pane the same size"),
+    ("normal", "=", "pane.equalize", When::EVERYWHERE, "give the sidebar its usual width back"),
     ("normal", "<C-w> >", "pane.resize_right", When::EVERYWHERE, "make this pane wider"),
     ("normal", "<C-w> <lt>", "pane.resize_left", When::EVERYWHERE, "make this pane narrower"),
     ("normal", "<C-w> +", "pane.resize_up", When::EVERYWHERE, "make this pane shorter"),
@@ -1871,16 +1881,68 @@ mod tests {
         cfg.bind.push(crate::schema::BindSpec {
             mode: vec!["normal".into()],
             keys: "s".into(),
-            action: "pane.split_cols".into(),
+            action: "agent.spawn".into(),
             ..Default::default()
         });
         cfg.unbind
-            .push(crate::schema::UnbindSpec { mode: vec!["normal".into()], keys: "o".into() });
+            .push(crate::schema::UnbindSpec { mode: vec!["normal".into()], keys: "a".into() });
         let map = Keymap::resolve(&cfg).unwrap();
         let l = map.leader;
         let s = Chord::parse("s", Some(&l)).unwrap();
-        assert_eq!(map.get(Mode::Normal, &s).unwrap().action, "pane.split_cols");
-        assert!(map.get(Mode::Normal, &Chord::parse("o", Some(&l)).unwrap()).is_none());
+        assert_eq!(map.get(Mode::Normal, &s).unwrap().action, "agent.spawn");
+        assert!(map.get(Mode::Normal, &Chord::parse("a", Some(&l)).unwrap()).is_none());
+    }
+
+    /// The layout keys went on 2026-12-28, and none of their letters is bound
+    /// by default any more — while the keys around them still are.
+    #[test]
+    fn the_layout_keys_are_unbound_and_their_neighbours_are_not() {
+        let map = Keymap::resolve(&KeymapConfig::default()).unwrap();
+        let l = map.leader;
+        let at = |k: &str| map.get(Mode::Normal, &Chord::parse(k, Some(&l)).unwrap());
+        for k in ["s", "v", "S", "V", "x", "o", "z", "H", "J", "K", "L", "r"] {
+            assert!(at(k).is_none(), "{k} is still bound to {:?}", at(k).map(|b| &b.action));
+        }
+        for (_, keys, action, _, _) in DEFAULT_BINDINGS {
+            assert!(!REMOVED_ACTIONS.contains(action), "{keys} still names {action}");
+        }
+        for (k, action) in [
+            ("n", "agent.focus_next_awaiting"),
+            ("N", "agent.focus_prev_awaiting"),
+            (".", "agent.next_pane"),
+            (",", "agent.prev_pane"),
+            (";", "agent.swap"),
+            ("g", "agent.spawn"),
+            ("G", "agent.spawn_in_new_worktree"),
+            ("d", "tree.close"),
+            ("<CR>", "tree.enter"),
+            ("<C-w> >", "pane.resize_right"),
+        ] {
+            assert_eq!(at(k).map(|b| b.action.as_str()), Some(action), "{k}");
+        }
+        assert!(
+            !map.reachable_modes().contains(&Mode::PaneResize),
+            "nothing enters the resize mode any more"
+        );
+    }
+
+    /// A configuration that binds a removed action loads, says so, and leaves
+    /// the key unbound.
+    #[test]
+    fn a_binding_to_a_removed_action_is_warned_about_and_dropped() {
+        let mut cfg = KeymapConfig::default();
+        cfg.bind.push(crate::schema::BindSpec {
+            mode: vec!["normal".into()],
+            keys: "x".into(),
+            action: "pane.close".into(),
+            ..Default::default()
+        });
+        let map = Keymap::resolve(&cfg).expect("a removed action must not fail the load");
+        let l = map.leader;
+        assert!(map.get(Mode::Normal, &Chord::parse("x", Some(&l)).unwrap()).is_none());
+        let warned = removed_bindings(&cfg);
+        assert_eq!(warned.len(), 1);
+        assert!(warned[0].contains("pane.close") && warned[0].contains("removed"), "{warned:?}");
     }
 
     #[test]

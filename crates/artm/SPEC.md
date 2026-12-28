@@ -98,50 +98,105 @@ daemon owns**:
 | agents | Every project, the agents in each with what they are doing, and the attached project's terminals | sidebar |
 | view | Whatever the sidebar's cursor is on, mirrored from the daemon's grid | the rest |
 
+> **Amended 2026-12-28, by the user's decision.** The goal is hundreds of
+> background agents that **resurface on a keypress, in a clear order**, when
+> they need you — and never by themselves. So this section no longer has a
+> claim order: nothing takes the view. What replaced it is an **inbox**,
+> first in, first out, across every project, and `n` walks it. Requirements 1
+> to 4 below are restated for that; the old text of 1 and 3 (a priority table
+> of which waiting state *claims the view*, and "a cursor artm chose yields")
+> is gone, and so are the layout keys of 13 and of
+> [the session's layout](#the-sessions-layout). This overrides
+> [ADR-0026](#adr-0026--two-keys-and-a-verb) and
+> [ADR-0037](#adr-0037--one-sidebar-tree-and-the-centre-is-not-a-shell) where
+> they disagree.
+
 The requirements, in order of what breaks if they are dropped:
 
-1. **The pane holding the agent that is waiting on you is the big one.** The
-   root SPEC calls `AwaitingInput` the state the whole product exists to
-   surface, and a summary of it in a narrow column is that signal rendered as
-   an afterthought. Whatever the cursor is on is shown at terminal width.
+1. **What needs you is in an inbox, oldest first.** An agent enters the inbox
+   when it starts needing you — it asked (`AwaitingInput`), it finished, it
+   failed or was killed (a turn limit is a failure; an agent the daemon lost
+   reads `Unknown` and counts too), or it went quiet (`Stalled`) — and the
+   inbox is ordered **strictly by when each entered**, oldest first, across
+   every project. Not by state, not by urgency, not by project: with hundreds
+   of agents the one that has waited longest is the one to go to next, and an
+   order that let a louder, newer agent jump the queue would starve the quiet
+   one at the back. `Roster::inbox` is the order.
 
-   **Which states claim it, in priority order**, because with an agent per
-   project there will be more than one claimant and last-write-wins would make
-   the screen a function of arrival order:
+   - **Entering is not the last state change.** An agent that stalled and
+     then asked has needed you since it stalled, so a move between two states
+     that both want you keeps its place; only leaving the inbox forgets it.
+     The time comes from the daemon's clock — the event's `ts_ms` when this
+     client saw the run enter, or `AgentNote::state_since_ms` for a run that
+     was already waiting when the client attached. That second case is the one
+     place the two can differ (a run that went `Stalled → AwaitingInput`
+     before you attached is timed from its question), and no wire field was
+     added for it: `AgentNotes` already carries the time on the daemon's
+     clock, and the difference is one item's place in a queue for the length
+     of one attach.
+   - **A question stays until it is answered.** `AwaitingInput` leaves the
+     inbox when its state changes, whoever has looked at it. Everything else
+     — finished, failed, killed, stalled, unknown — leaves once **this
+     client** has looked at it: the view showed that agent while the terminal
+     had the focus (`CSI ? 1004`, assumed for a terminal that never reports).
+     Looking is the existing seen-ness, which is per client and never sent to
+     the daemon; a state change is something nobody has seen, so a question
+     you looked at and that then failed is back in front of you. Seen-ness
+     lives in the client's memory, so a client that starts fresh finds every
+     ending it has not looked at in its inbox — which is the honest answer to
+     "what has happened that I have not seen".
+   - **A maybe never goes ahead of a certainty.** A question artm read off a
+     screen at low confidence queues, first in first out, behind every item
+     artm is sure of. `n` never skips a definite question to show you a guess.
+   - **The status row counts it**, `inbox 3`, beside the waiting chip and the
+     other tallies, and the sidebar's dots and project counts still mark every
+     waiting agent wherever it is.
 
-   | Priority | State | Why it claims |
-   |---|---|---|
-   | 1 | `AwaitingInput` | the model asked. The state the product exists for |
-   | 2 | `Unknown` | the shell's framing broke and artm lost the thread. Not a quiet state — `TaskState::default` is `Unknown` *"not a guess"*, and the one case it survives for should be rare enough that seeing it is worth investigating |
-   | 3 | `Stalled` | went quiet without asking, which arguably needs you more than a question does |
-   | 4 | `Finished` | done and **answerable** — not terminal; answering puts it back to work |
-   | 5 | `Failed`, `Killed` | terminal. They claim for visibility and the composer has nothing to do there, so the pane's affordance differs from the four above and must say so rather than offering a line to type into that goes nowhere |
+2. **One cursor, one answer; `n` walks the inbox.** The sidebar's cursor
+   decides what the view shows, so the two cannot disagree about which agent
+   you are looking at. `<C-Space> n` moves the cursor to the oldest inbox item
+   — or, from an item still in it, to the one after, wrapping — and focuses
+   the view. `<C-Space> N` goes back to where the last `n` came from, even to
+   a finish that has left the inbox since; with nowhere to go back to, it goes
+   to the newest item.
 
-   `Working`, `Starting` and `Idle` never claim. A claim is always subject to
-   requirement 3: artm's own cursor yields, a cursor the user moved does not.
-2. **One cursor, one answer.** The sidebar's cursor decides what the view
-   shows, so the two cannot disagree about which agent you are looking at.
-   `<C-Space> n` moves the cursor to the next agent that wants you and focuses
-   the view.
+   **`n` crosses projects.** When the next item is in a session other than
+   the attached one, `n` attaches to it and the cursor lands on the agent
+   when that session's `Attached` arrives (`Attachment::land_on`, the way a
+   split used to remember the pane it asked for). It is the one gesture that
+   re-sends a size to another session on its own — requirement 4's cost — and
+   it does because it is the product's central keystroke and the user asked
+   for exactly that.
 
-   **An agent in another project still gets the view.** Its screen is not
-   this client's to draw — the daemon serves a pane only to a client attached
-   to its session — but the frame is titled like any run, with the project
-   after the name (`✗ typecheck · infra · failed 2m`), and under the sentence
-   naming `<CR>` the view says what the roster carries: the agent's note, its
-   branch and its token spend, each only when known. That is the moment you
-   are deciding whether to switch, and a frame titled `view` over one
-   sentence was an empty screen at exactly that moment. A preview of the
-   pane's last lines would need the daemon to answer `RequestSnapshot` for a
-   pane outside the attached session, which it refuses today.
-3. **A cursor artm chose yields; a cursor the user moved does not.** An attach
-   opens on whatever is waiting, or failing that on the session's own focused
-   pane. Once the user has moved it, a second agent reporting must not drag the
-   screen out from under them mid-answer.
+   **An agent in another project still gets the view** when the cursor is
+   moved there by hand. Its screen is not this client's to draw — the daemon
+   serves a pane only to a client attached to its session — but the frame is
+   titled like any run, with the project after the name (`✗ typecheck · infra
+   · failed 2m`), and under the sentence naming `<CR>` the view says what the
+   roster carries: the agent's note, its branch and its token spend, each only
+   when known. A preview of the pane's last lines would need the daemon to
+   answer `RequestSnapshot` for a pane outside the attached session, which it
+   refuses today.
+3. **artm never moves the view by itself.** An agent that starts waiting is a
+   dot in the sidebar and a count on the status row; it does not take the
+   cursor, whoever put the cursor where it is. What artm does once is
+   **place** it: attaching opens on the oldest inbox item in that project, or
+   failing that on the session's own focused pane. At start-up the listing
+   that says which agents are waiting lands a round trip after the attach, so
+   the placement stays open until `AgentNotes` (or `AgentList` from a daemon
+   without notes) has been adopted, and closes the moment the user moves the
+   cursor; it is made where those facts arrive and never from the event
+   stream. Attaching to another project with `<CR>` or the picker puts the
+   cursor on the oldest inbox item in it, if there is one, once, as the
+   project opens; otherwise the cursor stays where it was put. The agent stepping aside
+   after you send it a message ([ADR-0026](#as-built-an-agent-started-from-a-shell))
+   stays: that is the user acting, not artm.
 4. **Moving the cursor across projects is free; going there is a keystroke.**
    Only panes of the attached session can be mirrored — the daemon resolves a
    `PaneId` through the attachment and sends frames for nothing else — so the
    view says which key attaches rather than reattaching as the cursor passes.
+   `n` and `N` are that keystroke when the inbox points elsewhere
+   (requirement 2).
    Attaching re-sends a size the daemon applies to the whole session, so a
    cursor that did it implicitly would reflow every other client's geometry on
    the way past.
@@ -225,7 +280,8 @@ The requirements, in order of what breaks if they are dropped:
     it would throw away every folder name the pane is drawing.
 12. **A divider belongs to whoever owns the thing it divides.** `<C-w>` plus a
     direction moves the sidebar's own boundary when the focus is in the
-    sidebar — that boundary is this client's and no other client can see it —
+    sidebar — the one resize that is still worth a key now the layout keys are
+    gone — — that boundary is this client's and no other client can see it —
     and a divider *inside the session* when the focus is in the view, because
     that is the one the user is looking at. The session's belongs to the
     daemon and to every client attached to it, so the client sends
@@ -235,14 +291,9 @@ The requirements, in order of what breaks if they are dropped:
     rule is that a pane grows when the direction and the sign agree, so
     "taller" leaves this client as `Down` with a positive delta; the key names
     the change the user wants, not the edge that moves.
-13. **`H`/`J`/`K`/`L` resolve their own neighbour.** `LayoutOp::Swap` names two
-    panes and no direction, and the client has no layout tree — only the rects
-    its last `Attached` carried. It calls `artm_session::layout::neighbor_in`
-    on those, which is the *same* geometric rule `LayoutTree::neighbor` uses,
-    so the pane that moves is the one on the screen. A direction with nothing
-    beside it sends nothing and says so: a request certain to be refused is
-    worse than a sentence. Focus follows the pane rather than the position,
-    which is what vim does and what `Window::swap_panes` decided.
+13. **Removed 2026-12-28: `H`/`J`/`K`/`L`.** They swapped the view's pane with
+    a neighbour in the session's layout, and the client draws one view, so the
+    neighbour was never on screen. See [the session's layout](#the-sessions-layout).
 14. **Whether a keystroke can reach an agent is a fact, never a guess** — and
     the fact is now short, because every agent is a child process in a pane's
     pty. A live pane takes typing; a pane whose child has exited, or one this
@@ -313,8 +364,8 @@ agent is in a pane, so both group under the window they are in.
   narrow or collapsed sidebar and it costs no rows at all. They cannot **disagree**, because both
   order the windows through `status::window_order` and both read the same
   adopted snapshot — so do not "fix" one of them by deleting it.
-- **A tab borrows its dot from the agents in it**, by the claim order in
-  [The panes](#the-panes). A tab hiding a waiting agent is the failure a nested
+- **A tab borrows its dot from the agents in it**, by the attention order
+  (`RowStatus::attention_rank`). A tab hiding a waiting agent is the failure a nested
   sidebar would otherwise introduce.
 - **An agent whose pane is in no window this client holds is drawn under the
   project**, not dropped. A row that vanished because its pane had not arrived
@@ -521,10 +572,11 @@ question is not still the question once the agent is working again.
 - **A project row carries no dot and no tallies.** Every agent of every
   project is drawn under it, so they said again what the rows beneath say, and
   the status row totals them for the whole daemon. **Selected, its edge takes
-  the state of what is under it**, by the claim order in
-  [The panes](#the-panes) — `AwaitingInput`, then `Unknown`, `Stalled`,
+  the state of what is under it**, by the attention order
+  (`RowStatus::attention_rank`) — `AwaitingInput`, then `Unknown`, `Stalled`,
   `Finished`, `Failed`/`Killed`, with `Working`, `Starting` and `Idle` never
-  claiming — the same order that decides which pane claims the view.
+  asking. It used to also decide which pane claimed the view; since
+  2026-12-28 nothing does (see [The panes](#the-panes)).
 - **Confidence qualifies the dot, and keeps a column to do it in.** `Certain`
   is the dot above; `Medium` marks it `◦`; `Low` marks it `?`. The distinction
   is the point and is never dropped to save a column: reporting a maybe as a
@@ -715,12 +767,25 @@ thing and one of them is useless. So:
 
 ## The session's layout
 
+> **Amended 2026-12-28, by the user's decision.** The split, close, zoom and
+> swap keys are removed — `s` `v` `S` `V` `x` `o` `z` `H` `J` `K` `L` and `r`
+> (`pane.split_*`, `pane.close`, `pane.close_others`, `pane.zoom_toggle`,
+> `pane.swap_*`, `mode.pane_resize`). The client draws **one** view, so a
+> split made a pane nobody could see, a zoom changed a geometry nothing here
+> draws, and a swap moved a neighbour that was never on screen. A
+> configuration that still binds one of them loads, says
+> `… an action removed on 2026-12-28 …` among the warnings, and leaves the key
+> unbound (`artm_config::keymap::REMOVED_ACTIONS`); the `pane-resize` mode
+> still parses so a table naming it is not an error. What used to be the way
+> out of a session whose only shell exited — `s` off the dead pane — is now
+> `t`, which opens a tab with a fresh shell, or `Q`.
+
 The two panes above are the **client's** workbench. The panes they draw from
 are the **session's**, and that layout belongs to the daemon: there is no
 layout tree for a session anywhere in this crate, and every change to one is a
-`ClientMsg::SetLayout { window, op }` whose reply is the truth. The keymap has
-bound twelve chords to it since the first commit (`s` `v` `S` `V` `x` `o` `z`
-`H` `J` `K` `L` `w` `W`), and the requirements are what they now do:
+`ClientMsg::SetLayout { window, op }` whose reply is the truth. What is left of
+it in the keymap is tabs (`t`, `<Tab>`, `<S-Tab>`), `d` on a shell or a tab
+row, `<C-w>` plus a direction in the view, and `w`/`W`:
 
 1. **A layout change names a window, and the window is never guessed.** It is
    `SessionSnapshot::active_window`, kept out of the last `Attached` — the
@@ -730,83 +795,26 @@ bound twelve chords to it since the first commit (`s` `v` `S` `V` `x` `o` `z`
    own focused pane is the fallback for a cursor parked on a project, and the
    active window's first pane is the fallback under that. A candidate survives
    only if the client's own pane set agrees it is in the active window.
-2. **`s` and `v` split, and `s` works in a session whose only shell exited.**
-   That case is why this section exists: a user whose shell died could not type
-   (the pane has no child), could not split, and had no key at all that
-   produced another shell — the only way on was to kill the session from another
-   terminal. The daemon's layout still holds a dead pane, so a split off it
-   applies and `spawn_shell` starts a shell in the pane it makes. `s` divides
-   rows (a pane below, `Dir::Down`) and `v` divides columns (a pane to the
-   right), which is the vim spelling and the opposite of what the direction word
-   suggests.
-3. **A split shows the pane it made, one snapshot later.** The new pane's id
-   exists only in the daemon until the next `Attached`, and `Session::split`
-   focuses it — so the client remembers that it asked and the next snapshot's
-   focus moves the sidebar's cursor. The cursor then counts as the *user's*
-   (requirement 3 of [the panes](#the-panes)): they pressed `s`, and an agent
-   that starts waiting a second later must not take the screen off the pane they
-   just made.
-4. **`x` closes the pane in view, and refuses the session's only one by name.**
-   The daemon's own refusal — "`Close { .. }` did not apply to this layout" —
-   names neither the reason nor the way out, so the unambiguous case (a session
-   with exactly one pane) is answered here, naming `Q`. Every other refusal is
-   still the daemon's, because only it knows how many windows there are to move
-   a last pane out of.
-5. **`o` is a sequence of `Close` ops, and it spares a pane with a run in it.**
-   There is no `LayoutOp::CloseOthers` and inventing one would be protocol work
-   for a keystroke, so `o` sends one `Close` per pane. What that costs is
-   written down rather than discovered: it is not atomic, the daemon applies and
-   rebuilds per op (one `Attached` and one snapshot set per pane closed), and a
-   refusal part way through leaves the panes before it closed. Panes with a run
-   in them are **left alone**, because closing a pane kills its child, `o` sits
-   next to `x` on the home row, and this client has no confirmation prompt to
-   put in front of it; the status row says how many were spared and names
-   `<C-Space> X`.
-6. **`z` is a toggle against what this client last asked for.** No message
-   carries a session's zoom — not `SessionSnapshot`, not `SessionSummary` — and
-   `LayoutOp::Zoom` carries `on`, so the toggle is taken against a belief. It is
-   cleared whenever this client splits or closes a pane, because the daemon
-   clears its own zoom there too. What it cannot track is a second client
-   zooming, which leaves this one a press out of step. Zoom changes the
-   *daemon's* geometry; this client draws one mirrored pane either way, and the
-   status row says so rather than letting the key look dead.
-7. **`w` and `W` move the sidebar's cursor, not the session's focus.** The same
+2. **`w` and `W` move the sidebar's cursor, not the session's focus.** The same
    choice `pane.focus_*` makes, for the same reason: this client draws one pane
    at a time and the cursor is what chooses it, so a `LayoutOp::Focus` here
    would move a focus nothing on this screen follows. One cursor, one answer
    (requirement 2 of [the panes](#the-panes)) — and the pane a layout op applies
    to is the cursor's, so the two cannot disagree.
-8. **`H`/`J`/`K`/`L` say what is missing rather than asking for it.**
-   `artmd::Daemon::set_layout` refuses `LayoutOp::Swap`, `Resize` and
-   `Equalize` outright: artm-session exposes no way to exchange two panes in a
-   layout tree. The client would also have to name the second pane, which means
-   neighbour-finding arithmetic over the snapshot's rects — written for a
-   request certain to be refused. So the row names the operation instead, and
-   the day artm-session grows it this is a two-line change.
-9. **`S` and `V` do the half of "split, then start an agent in it" that
-   exists.** `ClientMsg::SpawnHarness` names a *session* and the daemon
-   allocates the pane itself; nothing on the wire starts a program in a pane
-   that already exists. Splitting first would leave an empty shell beside the
-   agent and a layout nobody asked for, so these two chords are `agent.spawn`
-   with a footnote on the status row. The missing piece is a `pane` field on
-   `SpawnHarness`, or a `LayoutOp` that spawns. Unlike `g` they ask nothing:
-   they start the harness `g` last started, or the only one configured, with
-   no task.
-10. **`r` enters `mode.pane_resize` and that mode stays empty on purpose.** The
-    `pane.resize_*` actions this client serves move the *sidebar's* boundary —
-    the daemon refuses `LayoutOp::Resize` — and that boundary has one degree of
-    freedom, which `<C-w>` plus a direction already covers from normal mode. A
-    whole mode is worth its keys when there are several panes and two axes to
-    move between them; for one divider it would be a second way to do one thing,
-    and a sticky one. The mode is not silent about it: entering it says what it
-    is and names the key that undoes it, like every other mode this client has
-    nothing behind. When `LayoutOp::Resize` is served, this mode is where it
-    goes.
 
 ## ADR-0037 — one sidebar tree, and the centre is not a shell
 
 **Status: accepted.** Supersedes the four-pane layout this section used to
 describe.
+
+> **Amended 2026-12-28, by the user's decision.** The cost booked below — you
+> cannot see two things at once — is now the design rather than a gap: the
+> split keys, which made panes in the session's layout that this one-view
+> client never drew, are removed (see
+> [the session's layout](#the-sessions-layout)). And the view no longer
+> follows whatever is waiting: it shows what the cursor is on, the cursor
+> moves only when you move it, and `n` walks a first-in-first-out inbox
+> across every project (see [the panes](#the-panes)).
 
 **Decision.** The client draws a sidebar and a view. The sidebar is one tree of
 projects, the agents in them and the attached project's terminals; the view
@@ -883,6 +891,16 @@ yet; the layout algebra underneath it does, which is why the view is a leaf in a
 agent started from a shell gets a row of its own and steps aside once it has
 its message (see [As built](#as-built-an-agent-started-from-a-shell) below).
 The spawn key is `g`, which was built before this ADR and keeps its letter.**
+
+> **Amended 2026-12-28, by the user's decision.** Two passages below no
+> longer hold. "A later claim may move it" after a spawn: nothing claims the
+> view any more — artm never moves it by itself (see
+> [the panes](#the-panes)). And "the one thing it does not fix": `<C-Space> n`
+> now attaches to the project its next inbox item is in and lands on the
+> agent, so reaching another project's waiting agent is one keystroke rather
+> than attach-then-swap. The agent stepping aside after you send it a message
+> stays, because that is the user acting. The swap key goes from a shell to
+> the oldest inbox item **in this project**.
 
 **Decision.** Inside a project there are three things to reach and they are not
 three of a kind. Two are **places**: the project's shell, and the agent that
@@ -1521,9 +1539,9 @@ is the session's.**
   `t` did anything. A window's *name* is not on the wire at all — nothing but
   the active window's id and a window per pane is — so a number is the honest
   label until a message carries more.
-- **The cursor follows the active window.** Requirement 3 above says a cursor
-  the user moved is theirs; this is one of the two places artm moves it anyway
-  — the other is the pane a split just made — and it is not a preference. The sidebar's cursor decides what the view shows and the daemon
+- **The cursor follows the active window.** Requirement 3 above says artm
+  never moves the cursor by itself; this is the one place it does, and it is
+  not a preference. The sidebar's cursor decides what the view shows and the daemon
   sizes only the active window's panes, so a cursor left in the window you just
   left would have the client drawing a grid at a geometry the daemon is no
   longer maintaining — the two would disagree about what is on the screen. It
@@ -1673,8 +1691,9 @@ discoverable via which-key". `src/help.rs` is that panel. Requirements:
 - **Grouped by what a key is for**, under a heading each, in the order of
   `artm_config::Group`: *Move*, *Agents*, *Panes*, *Project*, *Search*,
   *Copy*, *Modes*. Sorted by key code, `h` "move left" sat between `G` "agent
-  on a branch" and `H` "swap left", and the `<C-w>` family was split across the
-  list. Inside a group the rows are by key.
+  on a branch" and the keys after it, and the `<C-w>` family was split across
+  the list. *Panes* holds what is left of the layout keys since 2026-12-28:
+  tabs, `=` and the `<C-w>` resizes. Inside a group the rows are by key.
 - **A binding's group comes from its action** (`Group::of`), never from a list
   per binding, so a user's own `[[bind]]` lands in the right group with nothing
   to configure. The namespace decides, except that a key which moves where you
@@ -1699,10 +1718,14 @@ keymap:
 | `K` | — | — | kill it | — |
 | `l` | — | — | label it | — |
 | `p` | — | — | send it a prompt | — |
-| `x` | — | — | close the pane | close the pane |
 | `Q` | kill the session | — | — | — |
 | `t` | new tab in it | new tab in it | — | — |
 | `j` / `k` | move the cursor | move the cursor | move the cursor | move the cursor |
+| `n` / `N` | the inbox: oldest next / back, in any project | same | same | same |
+
+`s` `v` `S` `V` `x` `o` `z` `H` `J` `K` `L` and `r` are not in the default
+keymap since 2026-12-28 (see [the session's layout](#the-sessions-layout)); the
+panel draws the keymap, so they are gone from it with nothing to keep in step.
 
 A dash is a key that is **not bound on that row**, and an unbound key in the
 sidebar says so on the status row rather than falling through to a global

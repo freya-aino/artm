@@ -286,20 +286,20 @@ impl RowStatus {
         }
     }
 
-    /// Where this status sits in the claim order from
-    /// [The panes](../../SPEC.md#the-panes), or `None` for a status that never
-    /// claims.
+    /// How loudly this status asks for you, or `None` for one that does not.
     ///
-    /// The *same* order that decides which pane claims the view, because a
-    /// project row asking "what is under me that matters" is the same question
-    /// asked of a row: two orders would let the sidebar and the view disagree
-    /// about which agent matters. `Working`, `Starting` and `Idle` never claim.
+    /// **Only the sidebar's question now.** This used to be the order in which
+    /// a waiting agent *claimed the view*; on 2026-12-28 the user decided artm
+    /// never moves the view by itself (see
+    /// [The panes](../../SPEC.md#the-panes)), and what is next for you is the
+    /// inbox's first-in-first-out order, not this one. What is left is a
+    /// project row asking "what is under me that matters", which wants the
+    /// worst child rather than the oldest. `Working`, `Starting` and `Idle`
+    /// never ask.
     ///
-    /// [`Self::Unseen`] takes the slot immediately above a seen `Finished`,
-    /// which is the only placement that leaves every other claim where "The
-    /// panes" put it.
+    /// [`Self::Unseen`] takes the slot immediately above a seen `Finished`.
     #[must_use]
-    pub const fn claim(self) -> Option<u8> {
+    pub const fn attention_rank(self) -> Option<u8> {
         match self {
             Self::Awaiting => Some(0),
             Self::Unknown => Some(1),
@@ -311,7 +311,7 @@ impl RowStatus {
         }
     }
 
-    /// The fallback order among the statuses that never claim.
+    /// The fallback order among the statuses that never ask for you.
     ///
     /// A project whose agents are all working still has a state to show, and
     /// `Working` is more of an answer than `Idle` is.
@@ -325,13 +325,14 @@ impl RowStatus {
 
     /// The state a parent row borrows from its children.
     ///
-    /// The worst of them by the claim order, falling back to the liveliest of
-    /// the ones that never claim. `None` for a parent with nothing under it —
+    /// The worst of them by [`Self::attention_rank`], falling back to the
+    /// liveliest of the ones that never ask. `None` for a parent with nothing
+    /// under it —
     /// which draws no glyph at all, because a project with no agents has no
     /// state and `Idle` would be a claim nobody made.
     #[must_use]
     pub fn worst(children: impl IntoIterator<Item = Self>) -> Option<Self> {
-        children.into_iter().min_by_key(|s| (s.claim().unwrap_or(u8::MAX), s.quiet_rank()))
+        children.into_iter().min_by_key(|s| (s.attention_rank().unwrap_or(u8::MAX), s.quiet_rank()))
     }
 }
 
@@ -873,8 +874,51 @@ pub struct Roster {
     /// stored on the entry because a run that finishes *again* is unseen
     /// again, and the clearing in [`Self::apply_run`] is one line that way.
     seen: std::collections::BTreeSet<RunId>,
+    /// When each run entered the inbox, for the runs that have.
+    ///
+    /// **Entering the inbox is not the same as the last state change.** An
+    /// agent that went `Stalled` and then asked a question has needed you
+    /// since it stalled, so a move between two states that both want you
+    /// keeps the time it first did; only leaving the inbox — a state that
+    /// does not want you, or a finish this viewer has looked at — forgets it.
+    /// See [`Self::inbox`].
+    entered: std::collections::BTreeMap<RunId, Entered>,
+    /// A counter for [`Entered::order`].
+    entered_count: u64,
     /// Transitions parked by the damping rule. One per run, newest first.
     held: Vec<Held>,
+}
+
+/// When one run entered the inbox.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Entered {
+    /// The daemon's clock, in milliseconds since the Unix epoch: the event's
+    /// `ts_ms` when this client saw the run enter, or `AgentNote::state_since_ms`
+    /// for a run that was already in a state wanting you when the client
+    /// attached. `None` until one of them has said.
+    at_ms: Option<u64>,
+    /// The order this client noticed it in: the tie-break between two runs
+    /// with the same time, or with none.
+    order: u64,
+}
+
+/// Whether a run in `state` is one the inbox holds.
+///
+/// Everything that needs the user to come and look: a question, a turn that
+/// went quiet, and every way a run can end — finished, failed (a turn limit is
+/// a failure), killed — plus `Unknown`, which is what an agent the daemon
+/// lost reads as. `Starting`, `Working` and `Idle` are not news.
+#[must_use]
+pub const fn wants_you(state: TaskState) -> bool {
+    matches!(
+        state,
+        TaskState::AwaitingInput
+            | TaskState::Stalled
+            | TaskState::Finished
+            | TaskState::Failed
+            | TaskState::Killed
+            | TaskState::Unknown
+    )
 }
 
 /// One worktree, as the row needs it.
@@ -958,31 +1002,11 @@ impl Roster {
     /// Idempotent, and called from the frame rather than from a gesture: the
     /// sidebar's cursor *is* what the view shows, so a run the cursor is
     /// resting on is a run being looked at, and anything finer would be a
-    /// second answer to "which agent are you looking at".
+    /// second answer to "which agent are you looking at". Looking is also what
+    /// takes a finished, failed, killed or stalled run out of the inbox; a
+    /// question stays until it is answered. See [`Self::inbox`].
     pub fn mark_seen(&mut self, run: RunId) {
         self.seen.insert(run);
-    }
-
-    /// Clear the unseen mark across a whole window's panes.
-    ///
-    /// **Looking at a window is looking at what is in it**, which is the
-    /// clearing behaviour worth copying exactly from the reference: a user who
-    /// has the window open has seen the four agents in it, and four rows that
-    /// each need their own visit would make the mark noise rather than signal.
-    /// `panes` is the attached session's pane set, which is the only place a
-    /// client learns which window a pane is in.
-    pub fn mark_window_seen(
-        &mut self,
-        panes: &[artm_proto::PaneSummary],
-        window: artm_core::WindowId,
-    ) {
-        let in_window: Vec<PaneId> =
-            panes.iter().filter(|p| p.window == window).map(|p| p.id).collect();
-        let runs: Vec<RunId> =
-            self.entries.iter().filter(|e| in_window.contains(&e.pane)).map(|e| e.run).collect();
-        for run in runs {
-            self.seen.insert(run);
-        }
     }
 
     /// Adopt a `WorktreeList`.
@@ -1052,6 +1076,7 @@ impl Roster {
     /// the client asked.
     pub fn adopt_agents(&mut self, agents: &[artm_proto::AgentSummary]) {
         for a in agents {
+            let before = self.before(a.run);
             match self.entries.iter_mut().find(|e| e.run == a.run) {
                 Some(e) => {
                     e.session = Some(a.session);
@@ -1088,6 +1113,8 @@ impl Roster {
                     self.entries.push(e);
                 }
             }
+            // A listing carries no time; `AgentNotes` fills it in.
+            self.restated(a.run, before, None);
         }
         // Every event that arrived before this answer was published before
         // the daemon built it -- one ordered stream -- so a run it still does
@@ -1137,6 +1164,7 @@ impl Roster {
         if !gone.is_empty() {
             self.entries.retain(|e| !gone.contains(&e.run));
             self.held.retain(|h| !gone.contains(&h.run));
+            self.entered.retain(|r, _| !gone.contains(r));
         }
         gone
     }
@@ -1167,6 +1195,7 @@ impl Roster {
     pub fn forget(&mut self, run: RunId) {
         self.entries.retain(|e| e.run != run);
         self.held.retain(|h| h.run != run);
+        self.entered.remove(&run);
     }
 
     /// Attribute agents whose panes belong to a session the client can see.
@@ -1196,6 +1225,16 @@ impl Roster {
             if let Some(n) = notes.iter().find(|n| n.run == e.run) {
                 e.since_ms = Some(n.state_since_ms);
                 e.note = n.note.clone().filter(|s| !s.trim().is_empty());
+            }
+        }
+        // A run that was already wanting you when this client attached
+        // entered the inbox when it entered that state, as far as anything
+        // can say: the daemon's time for it, not the moment a listing landed.
+        for n in notes {
+            if let Some(entered) = self.entered.get_mut(&n.run)
+                && entered.at_ms.is_none()
+            {
+                entered.at_ms = Some(n.state_since_ms);
             }
         }
         self.unnoted =
@@ -1373,6 +1412,7 @@ impl Roster {
 
     /// Apply a held transition to its entry.
     fn publish(&mut self, h: Held) {
+        let before = self.before(h.run);
         if let Some(e) = self.entries.iter_mut().find(|e| e.run == h.run) {
             e.state = h.to;
             e.confidence = h.confidence;
@@ -1381,9 +1421,135 @@ impl Roster {
             e.note = None;
             e.placeholder = false;
         }
+        self.restated(h.run, before, Some(h.ts_ms));
+    }
+
+    /// What [`Self::restated`] needs to know about a run before it changes:
+    /// its state, and whether it is in the inbox.
+    fn before(&self, run: RunId) -> Option<(TaskState, bool)> {
+        self.get(run).map(|e| (e.state, self.in_inbox(e)))
+    }
+
+    /// Keep the inbox in step with a run whose state may just have changed.
+    ///
+    /// The rules, in full:
+    ///
+    /// - A state that does not [want you](wants_you) takes the run out.
+    /// - A run not in the inbox that reaches a state wanting you enters it,
+    ///   as of `at_ms`.
+    /// - A run already in the inbox that moves to another state wanting you
+    ///   keeps its place: it has needed you since it first did.
+    /// - Any change of state is something this viewer has not seen, so the
+    ///   seen mark goes with it. A question you looked at and that then failed
+    ///   is a failure you have not looked at.
+    fn restated(&mut self, run: RunId, before: Option<(TaskState, bool)>, at_ms: Option<u64>) {
+        let Some(e) = self.get(run) else {
+            self.entered.remove(&run);
+            return;
+        };
+        let (state, placeholder) = (e.state, e.placeholder);
+        if before.is_some_and(|(was, _)| was != state) {
+            self.seen.remove(&run);
+        }
+        if placeholder || !wants_you(state) {
+            self.entered.remove(&run);
+            return;
+        }
+        let was_in = before.is_some_and(|(_, was_in)| was_in);
+        if !was_in || !self.entered.contains_key(&run) {
+            self.entered_count += 1;
+            self.entered.insert(run, Entered { at_ms, order: self.entered_count });
+        }
+    }
+
+    /// Whether a run is in the inbox.
+    ///
+    /// It entered and has not left: its state still wants you, and it is
+    /// either a question — which stays until it is answered, whoever has
+    /// looked at it — or something this viewer has not looked at yet.
+    #[must_use]
+    pub fn in_inbox(&self, e: &RosterEntry) -> bool {
+        self.entered.contains_key(&e.run)
+            && !e.placeholder
+            && wants_you(e.state)
+            && (e.state == TaskState::AwaitingInput || !self.is_seen(e.run))
+    }
+
+    /// The inbox: every run that needs you, oldest first, across every
+    /// project.
+    ///
+    /// **First in, first out, by when each run started needing you** — not
+    /// by state, not by project and not by urgency. With hundreds of agents
+    /// running in the background, the one that has waited longest is the one
+    /// to go to next, and an order that let a newer, louder agent jump the
+    /// queue would starve the quiet one at the back.
+    ///
+    /// One exception, kept from the roster's old order because it is the rule
+    /// the whole status module rests on: **a maybe never goes ahead of a
+    /// certainty.** A question artm read off the screen at low confidence
+    /// queues, first-in-first-out, behind every item artm is sure of, so `n`
+    /// never skips a definite question to show you a guess.
+    ///
+    /// A run whose entry time nobody has said yet — learned from a listing,
+    /// against a daemon too old to send `AgentNotes` — sorts as the oldest: it
+    /// was already waiting when this client arrived.
+    #[must_use]
+    pub fn inbox(&self) -> Vec<RunId> {
+        let mut items: Vec<(u8, u64, u64, RunId)> = self
+            .entries
+            .iter()
+            .filter(|e| self.in_inbox(e))
+            .filter_map(|e| {
+                let entered = self.entered.get(&e.run)?;
+                let tier = u8::from(e.confidence != Confidence::Certain);
+                Some((tier, entered.at_ms.unwrap_or(0), entered.order, e.run))
+            })
+            .collect();
+        items.sort_unstable();
+        items.into_iter().map(|(.., run)| run).collect()
+    }
+
+    /// The inbox, for one project.
+    #[must_use]
+    pub fn inbox_in(&self, session: artm_core::SessionId) -> Vec<RunId> {
+        self.inbox()
+            .into_iter()
+            .filter(|r| self.get(*r).is_some_and(|e| e.session == Some(session)))
+            .collect()
+    }
+
+    /// Where `agent.focus_next_awaiting` goes from `from`.
+    ///
+    /// The item after `from` in the inbox when `from` is in it, wrapping;
+    /// otherwise the oldest. So `n` from anywhere goes to whatever has waited
+    /// longest, and `n` again from an unanswered question walks on rather
+    /// than standing still — while a finish you have just looked at has left
+    /// the inbox, so the next `n` is the oldest of what remains.
+    #[must_use]
+    pub fn inbox_next(&self, from: Option<RunId>) -> Option<RunId> {
+        let inbox = self.inbox();
+        match from.and_then(|r| inbox.iter().position(|x| *x == r)) {
+            Some(i) => inbox.get((i + 1) % inbox.len()).copied(),
+            None => inbox.first().copied(),
+        }
     }
 
     fn apply_run(&mut self, ev: &RunEvent, ts_ms: u64, now: std::time::Instant) {
+        let run = match ev {
+            RunEvent::Started { run, .. }
+            | RunEvent::StateChanged { run, .. }
+            | RunEvent::Finished { run, .. }
+            | RunEvent::Orphaned { run } => Some(*run),
+            RunEvent::Metrics { .. } => None,
+        };
+        let before = run.and_then(|r| self.before(r));
+        self.fold_run(ev, ts_ms, now);
+        if let Some(run) = run {
+            self.restated(run, before, Some(ts_ms));
+        }
+    }
+
+    fn fold_run(&mut self, ev: &RunEvent, ts_ms: u64, now: std::time::Instant) {
         // A run that said anything other than "still idle" has overtaken
         // whatever was parked for it: one pending thing per run, newest
         // replacing older, and nothing replayed from a queue.
@@ -1618,31 +1784,6 @@ impl Roster {
         RowStatus::ALL.iter().map(|s| (s.glyph(), s.phrase())).collect()
     }
 
-    /// The run `agent.focus_prev_awaiting` should jump to.
-    ///
-    /// The same ordering as [`Self::next_awaiting`], walked the other way, so
-    /// `<C-Space> n` and `<C-Space> N` are inverses of each other rather than two
-    /// traversals that disagree at the ends of the list.
-    #[must_use]
-    pub fn prev_awaiting(&self, before: Option<RunId>) -> Option<RunId> {
-        let ordered: Vec<RunId> = self
-            .sorted()
-            .into_iter()
-            .filter(|e| e.state.needs_attention())
-            .map(|e| e.run)
-            .collect();
-        if ordered.is_empty() {
-            return None;
-        }
-        match before.and_then(|r| ordered.iter().position(|x| *x == r)) {
-            Some(i) => Some(ordered[(i + ordered.len() - 1) % ordered.len()]),
-            // Nothing selected yet: the last one, so that a first `<C-Space> N`
-            // lands on the far end of the list rather than on the same entry a
-            // first `<C-Space> n` would.
-            None => ordered.last().copied(),
-        }
-    }
-
     /// Adopt a `WorktreeChanges` reply.
     ///
     /// Replaces the map wholesale, like `SessionPaths` does and for the same
@@ -1712,7 +1853,7 @@ impl Roster {
 
     /// The run `}` should jump to: the next agent that has done something.
     ///
-    /// The same shape as [`Self::next_awaiting`] down to the wrap, because it
+    /// The same shape as [`Self::inbox_next`] down to the wrap, because it
     /// is the same gesture pointed at a different question and two keys that
     /// moved a cursor differently would be two things to learn. What it is
     /// *not* is a filter on state: an agent that has finished and left a diff
@@ -1743,27 +1884,6 @@ impl Roster {
             .filter(|e| self.changes_for(e).is_some_and(|c| c.any()))
             .map(|e| e.run)
             .collect()
-    }
-
-    /// The run the "go to what is waiting for me" binding should jump to.
-    ///
-    /// Certain first. Jumping the user to a maybe when a definite one exists is
-    /// the single most annoying thing this feature could do.
-    #[must_use]
-    pub fn next_awaiting(&self, after: Option<RunId>) -> Option<RunId> {
-        let ordered: Vec<RunId> = self
-            .sorted()
-            .into_iter()
-            .filter(|e| e.state.needs_attention())
-            .map(|e| e.run)
-            .collect();
-        if ordered.is_empty() {
-            return None;
-        }
-        match after.and_then(|r| ordered.iter().position(|x| *x == r)) {
-            Some(i) => Some(ordered[(i + 1) % ordered.len()]),
-            None => Some(ordered[0]),
-        }
     }
 }
 
@@ -2018,17 +2138,134 @@ mod tests {
     }
 
     #[test]
-    fn the_jump_to_what_is_waiting_prefers_a_certain_run_then_cycles() {
+    fn the_inbox_puts_a_certain_run_ahead_of_a_maybe_then_cycles() {
         let mut r = Roster::new();
         r.apply(&started(1, 1, "a"));
         r.apply(&started(2, 2, "b"));
-        assert_eq!(r.next_awaiting(None), None, "nothing is waiting yet");
+        assert_eq!(r.inbox_next(None), None, "nothing is waiting yet");
 
         r.apply(&changed(3, 1, TaskState::AwaitingInput, Confidence::Low, Urgency::High));
         r.apply(&changed(4, 2, TaskState::AwaitingInput, Confidence::Certain, Urgency::Low));
-        assert_eq!(r.next_awaiting(None), Some(run(2)), "the certain one is jumped to first");
-        assert_eq!(r.next_awaiting(Some(run(2))), Some(run(1)));
-        assert_eq!(r.next_awaiting(Some(run(1))), Some(run(2)), "the cycle wraps");
+        assert_eq!(r.inbox(), vec![run(2), run(1)], "the maybe queues behind the certainty");
+        assert_eq!(r.inbox_next(None), Some(run(2)));
+        assert_eq!(r.inbox_next(Some(run(2))), Some(run(1)));
+        assert_eq!(r.inbox_next(Some(run(1))), Some(run(2)), "the cycle wraps");
+    }
+
+    // ---- the inbox ----
+
+    fn finished(seq: u64, n: u32, outcome: OutcomeClass) -> Event {
+        ev(
+            seq,
+            Payload::Run(RunEvent::Finished {
+                run: run(n),
+                code: Some(0),
+                signal: None,
+                outcome,
+                duration_ms: 1,
+                worktree_dirty: false,
+            }),
+        )
+    }
+
+    /// First in, first out, by when each run started needing you — not by
+    /// state, urgency or run id. A failure that happened before a question
+    /// was asked is ahead of it, however loud the question is.
+    #[test]
+    fn the_inbox_is_first_in_first_out_across_states() {
+        let mut r = Roster::new();
+        for i in 1..=4u32 {
+            r.apply(&started(u64::from(i), i, &format!("r{i}")));
+        }
+        r.apply(&changed(10, 3, TaskState::Stalled, Confidence::Certain, Urgency::Normal));
+        r.apply(&finished(11, 1, OutcomeClass::Success));
+        r.apply(&changed(12, 4, TaskState::AwaitingInput, Confidence::Certain, Urgency::High));
+        r.apply(&finished(13, 2, OutcomeClass::Failure));
+        assert_eq!(r.inbox(), vec![run(3), run(1), run(4), run(2)]);
+        assert_eq!(r.inbox_next(None), Some(run(3)), "n goes to the oldest");
+    }
+
+    /// Entering the inbox is not the last state change: a run that stalled
+    /// and then asked has needed you since it stalled.
+    #[test]
+    fn a_move_between_two_states_that_want_you_keeps_its_place() {
+        let mut r = Roster::new();
+        r.apply(&started(1, 1, "a"));
+        r.apply(&started(2, 2, "b"));
+        r.apply(&changed(10, 1, TaskState::Stalled, Confidence::Certain, Urgency::Normal));
+        r.apply(&changed(11, 2, TaskState::AwaitingInput, Confidence::Certain, Urgency::High));
+        r.apply(&changed(12, 1, TaskState::AwaitingInput, Confidence::Certain, Urgency::High));
+        assert_eq!(r.inbox(), vec![run(1), run(2)], "a still entered first");
+
+        // Answered, and asking again: that is a new entry, at the back.
+        r.apply(&changed(13, 1, TaskState::Working, Confidence::Certain, Urgency::Normal));
+        assert_eq!(r.inbox(), vec![run(2)], "an answered question leaves");
+        r.apply(&changed(14, 1, TaskState::AwaitingInput, Confidence::Certain, Urgency::High));
+        assert_eq!(r.inbox(), vec![run(2), run(1)]);
+    }
+
+    /// A question stays until it is answered; everything else leaves once it
+    /// has been looked at.
+    #[test]
+    fn looking_takes_an_ending_out_of_the_inbox_and_leaves_a_question_in() {
+        let mut r = Roster::new();
+        for i in 1..=5u32 {
+            r.apply(&started(u64::from(i), i, &format!("r{i}")));
+        }
+        r.apply(&changed(10, 1, TaskState::AwaitingInput, Confidence::Certain, Urgency::High));
+        r.apply(&finished(11, 2, OutcomeClass::Success));
+        r.apply(&finished(12, 3, OutcomeClass::Failure));
+        r.apply(&finished(13, 4, OutcomeClass::UserAbort));
+        r.apply(&changed(14, 5, TaskState::Stalled, Confidence::Certain, Urgency::Normal));
+        assert_eq!(r.inbox().len(), 5);
+        for i in 1..=5u32 {
+            r.mark_seen(run(i));
+        }
+        assert_eq!(r.inbox(), vec![run(1)], "only the question is left");
+        r.apply(&changed(20, 1, TaskState::Working, Confidence::Certain, Urgency::Normal));
+        assert!(r.inbox().is_empty(), "and answering it is what takes it out");
+    }
+
+    /// A question you looked at and that then failed is a failure you have not
+    /// looked at — and it keeps the place it had.
+    #[test]
+    fn a_new_state_is_unseen_even_if_the_old_one_was_looked_at() {
+        let mut r = Roster::new();
+        r.apply(&started(1, 1, "a"));
+        r.apply(&started(2, 2, "b"));
+        r.apply(&changed(10, 1, TaskState::AwaitingInput, Confidence::Certain, Urgency::High));
+        r.apply(&changed(11, 2, TaskState::AwaitingInput, Confidence::Certain, Urgency::High));
+        r.mark_seen(run(1));
+        r.apply(&finished(12, 1, OutcomeClass::Failure));
+        assert_eq!(r.inbox(), vec![run(1), run(2)]);
+        assert!(!r.is_seen(run(1)));
+    }
+
+    /// A run that was already waiting when the client attached entered the
+    /// inbox when the daemon says it entered that state, not when the listing
+    /// landed.
+    #[test]
+    fn a_listed_run_takes_its_entry_time_from_the_notes() {
+        let summary = |n: u32, state: TaskState| artm_proto::AgentSummary {
+            run: run(n),
+            session: artm_core::SessionId::from_parts(1, 1),
+            pane: pane(n),
+            harness: None,
+            label: Some(format!("r{n}")),
+            state,
+            confidence: Confidence::Certain,
+            exit_code: None,
+            worktree: None,
+        };
+        let mut r = Roster::new();
+        r.adopt_agents(&[summary(1, TaskState::AwaitingInput), summary(2, TaskState::Finished)]);
+        r.apply(&started(3, 3, "fresh"));
+        r.apply(&changed(500, 3, TaskState::AwaitingInput, Confidence::Certain, Urgency::High));
+        r.adopt_notes(&[
+            artm_proto::AgentNote { run: run(1), state_since_ms: 900, note: None },
+            artm_proto::AgentNote { run: run(2), state_since_ms: 100, note: None },
+        ]);
+        assert_eq!(r.inbox(), vec![run(2), run(1), run(3)]);
     }
 
     // ---- folding events ----
@@ -2527,11 +2764,9 @@ mod tests {
         assert_eq!(RowStatus::Starting.colour(Appearance::Light), None);
     }
 
-    /// A project row asks the same question the view's pane claim asks, and
-    /// must get the same answer: two orders would let the sidebar and the view
-    /// disagree about which agent matters.
+    /// A project row shows the loudest thing under it.
     #[test]
-    fn a_parent_borrows_the_worst_of_its_children_by_the_claim_order() {
+    fn a_parent_borrows_the_worst_of_its_children_by_the_attention_rank() {
         assert_eq!(
             RowStatus::worst([RowStatus::Working, RowStatus::Awaiting, RowStatus::Idle]),
             Some(RowStatus::Awaiting)
@@ -2547,7 +2782,7 @@ mod tests {
             RowStatus::worst([RowStatus::Finished, RowStatus::Unseen]),
             Some(RowStatus::Unseen)
         );
-        // Nothing here claims, so the liveliest wins rather than the first.
+        // Nothing here asks, so the liveliest wins rather than the first.
         assert_eq!(
             RowStatus::worst([RowStatus::Idle, RowStatus::Working, RowStatus::Starting]),
             Some(RowStatus::Working)
@@ -2594,34 +2829,6 @@ mod tests {
             r.sorted().iter().map(|e| e.name()).collect::<Vec<_>>(),
             vec!["working", "done"]
         );
-    }
-
-    /// Looking at a window is looking at what is in it. Four agents in one
-    /// window that each needed their own visit would make the mark noise
-    /// rather than signal.
-    #[test]
-    fn looking_at_a_window_clears_every_pane_in_it_together() {
-        let window = artm_core::WindowId::from_parts(7, 1);
-        let other = artm_core::WindowId::from_parts(8, 1);
-        let summary = |n: u32, w: artm_core::WindowId| artm_proto::PaneSummary {
-            id: pane(n),
-            window: w,
-            title: String::new(),
-            size: artm_core::Size::new(1, 1),
-            rect: artm_core::Rect::new(0, 0, 1, 1),
-            run: Some(run(n)),
-            state: None,
-            exited: None,
-        };
-        let mut r = Roster::new();
-        for n in 1..=3u32 {
-            r.apply(&started(u64::from(n), n, &format!("a{n}")));
-        }
-        let panes = [summary(1, window), summary(2, window), summary(3, other)];
-        r.mark_window_seen(&panes, window);
-        assert!(r.is_seen(run(1)));
-        assert!(r.is_seen(run(2)), "its neighbour in the same window cleared with it");
-        assert!(!r.is_seen(run(3)), "and a pane in another window did not");
     }
 
     /// A finish nobody has read must come back as unread when the run finishes

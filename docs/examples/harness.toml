@@ -71,6 +71,7 @@ task_args = ["--task", "{task}"]
 # Any vendor and model artm-agent knows; free values, so no `choices`.
 options.vendor = { args = ["--vendor", "{value}"] }
 options.model = { args = ["--model", "{value}"] }
+options.effort = { args = ["--effort", "{value}"], choices = ["low", "medium", "high", "xhigh", "max"] }
 # A worktree per agent is the default, and this is the reason it is: an agent
 # editing the tree you are working in is the failure this product exists to
 # avoid.

@@ -52,6 +52,11 @@
 
         nativeBuildInputs = [ pkgs.makeWrapper ];
 
+        # The three programs a user runs, and not artm-paint: a development
+        # tool for rendering screens to pictures, which its own manifest says
+        # nobody installs. Naming the packages also keeps it out of the build.
+        cargoBuildFlags = [ "-p" "artm" "-p" "artmd" "-p" "artm-agent" ];
+
         # `cargo test` is NOT run here, and this is the one line in this file
         # worth reading twice. This project's tests put terminals into raw
         # mode, fork children with `pre_exec` and spawn shells; running them
@@ -62,7 +67,10 @@
         doCheck = false;
 
         postInstall = ''
-          for b in artm artmd; do
+          # artm-agent too: started by artmd it inherits the daemon's wrapped
+          # PATH, but run by hand (`artm-agent --task ...`) its bash tool
+          # would find no bash on NixOS.
+          for b in artm artmd artm-agent; do
             wrapProgram $out/bin/$b \
               --prefix PATH : ${lib.makeBinPath (runtimeDeps pkgs)}
           done

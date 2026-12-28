@@ -195,13 +195,24 @@ terminates; with a wide glyph at the edge it does not.\n\
 
 /// A folder with a `.git` saying it is on `branch`, so the project heading
 /// names a branch the way it does for a real repository. Under the system's
-/// temporary directory, and rewritten each time: the scene is a picture of
-/// the client, and the client reads the branch from disk.
+/// temporary directory, and rewritten when it is not already right: the scene
+/// is a picture of the client, and the client reads the branch from disk.
 fn project_dir(name: &str, branch: &str) -> String {
     let dir = std::env::temp_dir().join("artm-paint-projects").join(name);
     let git = dir.join(".git");
     let _ = std::fs::create_dir_all(&git);
-    let _ = std::fs::write(git.join("HEAD"), format!("ref: refs/heads/{branch}\n"));
+    // Atomically, by rename: every scene shares this folder, tests compose
+    // scenes in parallel, and a plain `fs::write` truncates first -- so a
+    // client reading `HEAD` in that moment saw an empty file and drew no
+    // branch, which failed CI one run in many.
+    let head = format!("ref: refs/heads/{branch}\n");
+    if std::fs::read_to_string(git.join("HEAD")).ok().as_deref() != Some(head.as_str()) {
+        let tmp =
+            git.join(format!("HEAD.{}.{:?}", std::process::id(), std::thread::current().id()));
+        if std::fs::write(&tmp, &head).is_ok() {
+            let _ = std::fs::rename(&tmp, git.join("HEAD"));
+        }
+    }
     dir.display().to_string()
 }
 

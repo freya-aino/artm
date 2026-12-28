@@ -35,12 +35,13 @@ and a run whose sandbox cannot be built fails rather than quietly reaching your
 machine. The two ways to run unsandboxed are both deliberate and both say so —
 `--no-sandbox` on the command line, or `sandbox.profile = "none"` in config.
 
-**A release tarball** — two statically linked binaries, no toolchain, no glibc
-floor:
+**A release tarball** from the
+[latest release](https://github.com/freya-aino/artm/releases/latest) — three
+statically linked binaries, no toolchain, no glibc floor:
 
 ```sh
-tar xzf artm-v0.1.2-x86_64-linux-musl.tar.gz
-install -Dm755 artm-*/artm artm-*/artmd -t ~/.local/bin
+tar xzf artm-v*-x86_64-linux-musl.tar.gz
+install -Dm755 artm-*/artm artm-*/artmd artm-*/artm-agent -t ~/.local/bin
 ```
 
 **With Nix**, which also puts `bash`, `git` and `bwrap` where artm looks for
@@ -54,7 +55,7 @@ nix profile install github:freya-aino/artm    # or keep it
 **From source**, needing Rust 1.99 or newer:
 
 ```sh
-cargo install --git https://github.com/freya-aino/artm artm artmd
+cargo install --git https://github.com/freya-aino/artm artm artmd artm-agent
 ```
 
 ## Trying it
@@ -583,7 +584,7 @@ its reason.
 
 ## Releases
 
-A release train, in four steps and one bot commit:
+A release train, in four steps and no bot commits to any branch:
 
 ```text
 feature PR  ->  main  ->  [standing PR]  ->  release/next  ->  tag + tarball
@@ -593,10 +594,10 @@ Work lands on `main`. One pull request from `main` into `release/next` stays
 open and accumulates everything merged after it — automatically, because its
 head *is* `main`, so there is no state for
 [`release-pr.yml`](.github/workflows/release-pr.yml) to keep. Merging it moves
-`release/next`, and [`release.yml`](.github/workflows/release.yml) reads the
-version out of `Cargo.toml`, refuses to move a tag that already exists, builds
-a static musl binary, checks that it really is static, and publishes the tag
-with a tarball and a checksum.
+`release/next`, and [`release.yml`](.github/workflows/release.yml) works out the
+version, refuses to move a tag that already exists, builds a static musl
+binary, checks that it really is static, and publishes the tag as the latest
+release, with a tarball and a checksum.
 
 It needs one repository setting that the workflow cannot grant itself:
 *Settings → Actions → General → Workflow permissions → "Allow GitHub Actions to
@@ -604,25 +605,26 @@ create and approve pull requests"*. That toggle is a repository-level veto over
 the token's own `pull-requests: write`, so without it the job fails with
 `GitHub Actions is not permitted to create or approve pull requests`.
 
-**Versions bump themselves.** Once a release is out, `release.yml` writes the
-next version to `main` and sets the README's tarball name to the release that
-just shipped — so `Cargo.toml` names what is coming and this page names what
-exists. That is the train's only write to the tree, and it appends: `main` is
-never rewritten, and the tag lands on `release/next`.
+**Versions bump themselves, without writing to a branch.**
+[`scripts/next-version.sh`](scripts/next-version.sh) takes the last `v*` tag and
+bumps it; the standing pull request's title and the tag both come from it, so
+the title is always the version a merge would cut. The branches are protected
+against the actions bot, so the version is never committed to `main`: when the
+tagged version differs from `Cargo.toml`, `release.yml` makes one commit on top
+of the merge that sets it, and only the tag points at that commit. The tagged
+source and the binaries' `--version` therefore agree, and `main` is never
+written by automation.
 
 The bump is a **patch** unless a commit in the release says otherwise. Prose
 commit subjects leave nothing for a conventional-commit parser to read, so the
 signal is a trailer — `Release-bump: minor`, `Release-bump: major`, or a
 `BREAKING CHANGE:` footer on any commit in the release. Before 1.0 a breaking
-change moves the minor. Nothing automated ever decides to ship 1.0.0;
-`Cargo.toml` is still the source of truth for the tag, so editing it by hand
-beats anything derived. If the bump cannot be pushed — a protected `main`, say
-— the next release pull request is titled `Release blocked — bump the version`
-rather than one that would fail on merge.
+change moves the minor. Nothing automated ever decides to ship 1.0.0: setting
+`workspace.package.version` in `Cargo.toml` above the last tag overrides
+anything derived.
 
 So the only human act in a release is merging the standing pull request, which
-is the decision of *when* to release rather than *what to call it*. Releases
-stay marked pre-release until [gap 1](#what-is-missing) closes.
+is the decision of *when* to release rather than *what to call it*.
 
 Upgrading needs `artm kill-server`: the running daemon is still the old binary,
 and sessions outliving clients is the reason it exists. A client and daemon

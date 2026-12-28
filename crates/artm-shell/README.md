@@ -8,10 +8,12 @@ both halves of its runtime story.** The synchronous core — framing, decoding,
 capture, budget, control-channel parsing, the lease, the interrupt ladder, job
 tracking — is implemented and tested, including against a real bash on a real
 PTY. The async driver behind `features = ["tokio"]` is implemented and tested
-over a pipe-backed supervisor. It has a consumer now — `artmd`'s `launch.rs`
-puts a bash from this crate on a PTY inside a sandbox and drives it from
-`artm-run`'s turn loop — but no turn has been dispatched in anger, because that
-path needs a model call and nothing has made one outside a test. The design and the
+over a pipe-backed supervisor. It has a consumer now — `artm-agent` puts a bash
+from this crate on a pty inside a sandbox and drives it from `artm-run`'s turn
+loop, one process per agent — but no turn has been dispatched in anger, because
+that path needs a model call and nothing has made one outside a test. The
+consumer used to be the daemon; `artmd` no longer depends on this crate, and
+forks a login shell and nothing else. The design and the
 decisions behind it are in [SPEC.md](SPEC.md).
 
 ## What is here
@@ -33,8 +35,8 @@ decisions behind it are in [SPEC.md](SPEC.md).
 | `tests/safety.rs` | Terminal-safety invariants over this crate's own source | 7 |
 | `tests/real_bash.rs` | A real bash on a real PTY, `#[ignore]`d | 8 |
 
-**133 tests pass with default features, 141 with `tokio`**, plus the 8 ignored
-real-bash tests, which pass when run through `ci/real-bash.sh`. `shell` carries
+**167 tests pass with `tokio`** (measured 2026-12-26, through
+`scripts/test.sh`), plus 9 ignored, 8 of them the real-bash tests, which pass when run through `ci/real-bash.sh`. `shell` carries
 no unit tests of its own on purpose: it is a state machine over the other
 modules, and testing it in terms of invented events rather than terminal bytes
 would not catch the thing that breaks — a sequence classified wrongly.
@@ -284,7 +286,16 @@ preference to a test that defines the gap out of existence.
 - **A job with no `pidfd` is polled via `/proc`**, which carries a pid-reuse
   hazard: a recycled pid makes a finished job look live until the lifetime
   policy ends it. That is the safe direction to fail in, and it is still a
-  defect.
+  defect. The poll only ever reads a status: a job is **signalled** solely
+  through the `pidfd` confirmed when it detached (`PtySupervisor::watch_job`
+  checks the leader's group and parent, then that the pidfd is still alive), and
+  only while that pidfd says its leader lives. A job that cannot be signalled
+  that way ends as `JobOutcome::Abandoned`, never as a kill artm did not make.
+- **Under an isolated PID namespace jobs are not tracked by pid at all.**
+  `ShellConfig::host_pids` is false by default and `artm-run` sets it from
+  `SandboxProfile::host_pids_visible`; while it is false no job is watched,
+  polled or signalled, and the lifetime policy abandons a job rather than
+  killing it.
 - **Unbounded in one place: `AgentShell::jobs` grows.** Finished jobs are kept
   for the roster and never evicted. Over a long run that is a slow leak of a few
   hundred bytes per detached job.

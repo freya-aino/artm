@@ -2,26 +2,34 @@
 
 Model providers behind one trait, and the structured turn decision they return.
 
-**Current state: the decision is complete, the loop that uses it is not — but
-one request can now be made on purpose.** `probe` asks
+**Current state: the decision is complete, the loop that uses it exists, and no
+turn has ever left the machine.** This line said "the loop that uses it is not"
+complete; `artm-run` carries a turn loop with 90 tests and `artm-agent` drives
+it, so what is actually missing is narrower and sharper — **a credential**.
+One request can be made on purpose, though: `probe` asks
 `/v1/messages/count_tokens` whether a credential, an endpoint and a model id
 work, which is the question `artm provider check --probe` puts to a daemon. It
 is free, unmetered and unstreamed, so it is the one call this crate can make
 without spending anything, and it is five verdicts rather than a boolean
 because the four failures send a user to four different places.
 Everything that decides something — the request body, the SSE state machine, the
-response interpretation, the retry rails, the cost ledger — is implemented and
+response interpretation, the retry rails, the token ledger — is implemented and
 tested with no network anywhere. One backend exists (Anthropic, over `reqwest`),
-plus a replay harness that drives the same code from a recorded fixture. Nothing
-calls any of it, because `artm-run` is still empty. The design and the decision
-records are in [SPEC.md](SPEC.md).
+plus a replay harness that drives the same code from a recorded fixture, and a
+transcript format so a conversation outlives the process holding it
+([ADR-0040](../../SPEC.md#adr-0040--a-run-is-recoverable-and-the-transcript-is-what-makes-it-so)),
+which `artm-run` now writes through on every turn of a real run.
+This paragraph used to end "nothing calls any of it, because `artm-run` is still
+empty"; `artm-run` carries 90 tests and a turn loop, so what is true now is
+narrower — **no call has left this machine**, because there is no credential on
+it. The design and the decision records are in [SPEC.md](SPEC.md).
 
 ## What is here
 
 | Module | Contents | Tests |
 |---|---|---|
-| `model` | `Model`, `Effort`, `Pricing`, `Price` — ids, rates and the 400s | 11 |
-| `cost` | `Cost`, `Usage`, `TurnSpend`, `Ledger` — integer nanodollars | 9 |
+| `model` | `Model`, `Effort` — ids, limits and the 400s | 9 |
+| `usage` | `Usage`, `TurnSpend`, `Ledger` — tokens, as the vendor reported them | 5 |
 | `decision` | `Decision`, `TurnDecision`, `Refusal`, `Derivation`, `StopReason` | 12 |
 | `conv` | `Conversation`, `Message`, `SystemPrompt`, `ToolSet`, `OutputBrief` | 16 |
 | `interpret` | `interpret` — the pure function that replaced the classifier | 20 |
@@ -31,10 +39,11 @@ records are in [SPEC.md](SPEC.md).
 | `provider` | `Provider`, `TurnPrompt`, `TurnFuture` | 1 |
 | `probe` | `probe_body`, `classify`, `ProbeOutcome` — one free request that proves a configuration | 10 |
 | `replay` | `ReplayProvider`, `Recording` | 9 |
+| `transcript` | `Header`, `Writer`, `read`, `Restored`, `TranscriptError` — the on-disk conversation | 10 |
 | `tests/replay.rs` | A five-turn recorded run, end to end | 11 |
 | `tests/live_api.rs` | The real API — **ignored** | 2 ignored |
 
-151 tests, all passing. 2 ignored, both deliberately.
+161 tests, all passing. 2 ignored, both deliberately.
 
 ## The shape the run loop builds against
 
@@ -120,11 +129,9 @@ miss: `the_assistant_turn_is_replayed_unchanged_so_thinking_signatures_survive`,
 `a_delta_for_a_block_that_never_started_is_ignored_rather_than_fatal`,
 `a_recorded_json_body_and_its_stream_assemble_to_the_same_response`.
 
-**Cost arithmetic, worked by hand** so a wrong total shows up as wrong rather
-than plausible: `a_turn_is_priced_from_the_reported_usage_alone`,
-`the_prompt_size_is_the_sum_and_not_the_input_token_field`,
-`crossing_haikus_long_context_threshold_reprices_the_whole_request`,
-`a_run_that_changes_model_is_billed_at_each_turns_own_rates`,
+**Token arithmetic, worked by hand** so a wrong total shows up as wrong rather
+than plausible: `the_prompt_size_is_the_sum_and_not_the_input_token_field`,
+`a_run_that_changes_model_sums_each_turns_usage`,
 `the_ledger_reports_what_the_fixture_said_it_spent_and_not_an_estimate`.
 
 **And that a credential never reaches a log**:
@@ -149,12 +156,17 @@ thinking block bound to one account's conversation.
 
 ## Known gaps
 
-- **Nothing calls this crate.** `artm-run` is an empty main, so no loop
-  assembles tool results from `TurnOutcome`, applies a budget, or decides when a
-  run is over. Every integration test here plays that part by hand, which means
-  the loop's own mistakes are untested because the loop does not exist.
-- **No run-level spend or turn budget.** `Ledger` reports and nothing refuses. A
-  run can cost whatever it costs.
+- **No model call has been made outside a test.** The loop that calls this
+  crate exists — `artm-run`'s `turn::drive`, driven by `artm-agent`, one process
+  per agent — and it assembles tool results from a `TurnOutcome`, applies a
+  budget and decides when a run is over. What has never happened is that loop
+  reaching the real API: the one request this workspace makes on purpose is the
+  free `count_tokens` probe behind `artm provider check`.
+- **A run-level budget exists elsewhere.** `Ledger` reports and refuses
+  nothing, which is this crate's decision; the refusing is
+  [`artm-run`'s](../artm-run/SPEC.md#adr-0028--a-ceiling-stops-a-run-as-failed-and-names-the-key-to-raise),
+  against `run.max_turns`, `run.max_wall` and `run.max_tokens`, checked before
+  the call rather than after it.
 - **`bash` restart is refused, not implemented.** `{"restart": true}` comes back
   as `RefusalKind::UnsupportedToolInput` with a reason the model can act on. It
   needs a `TurnIntent::RestartShell` in artm-shell, which is a change in someone

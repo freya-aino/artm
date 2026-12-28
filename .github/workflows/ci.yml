@@ -9,14 +9,27 @@
 # Two conventions that are deliberate and should survive edits
 # ---------------------------------------------------------------------------
 #
-# 1. NO THIRD-PARTY ACTIONS beyond checkout and the toolchain. This project's
-#    dependency discipline extends to its supply chain: "it would be one more
-#    crate" is an argument against a feature here, and the same reasoning applies
-#    to an action nobody read, pinned to a tag its author can move. Every gate
-#    below is either a cargo invocation or a script in `scripts/`. That costs a
-#    few lines of YAML and buys two things: the gate can be read in full, and a
-#    contributor can run the identical check locally before pushing. A gate you
-#    cannot reproduce locally gets ignored.
+# 1. FOUR ACTIONS, EACH PINNED TO A COMMIT, AND NONE OF THEM IS A GATE. This
+#    project's dependency discipline extends to its supply chain: "it would be
+#    one more crate" is an argument against a feature here, and the same
+#    reasoning applies to an action nobody read, pinned to a tag its author can
+#    move. The actions used are plumbing only -- actions/checkout,
+#    actions/upload-artifact, dtolnay/rust-toolchain and Swatinem/rust-cache
+#    (a build cache; deleting it changes how long CI takes, never what it
+#    says) -- and every one is pinned to a full commit SHA with the version in
+#    a comment, so a moved tag cannot change what runs. This header used to
+#    say "no third-party actions beyond checkout and the toolchain" while
+#    rust-cache sat in five jobs. To move a pin, resolve the new tag with
+#    `git ls-remote https://github.com/OWNER/REPO refs/tags/TAG` (an annotated
+#    tag's commit is the `^{}` line) and update the SHA and the comment
+#    together. rust-toolchain is pinned to a commit on its `stable` branch, so
+#    it takes `toolchain: stable` explicitly: the action otherwise reads the
+#    toolchain from the ref, which is now a SHA.
+#
+#    Every GATE below is either a cargo invocation or a script in `scripts/`.
+#    That costs a few lines of YAML and buys two things: the gate can be read in
+#    full, and a contributor can run the identical check locally before
+#    pushing. A gate you cannot reproduce locally gets ignored.
 #
 # 2. SOME GATES LAND RED, ON PURPOSE. Lints, Docs, Duplicate lock versions,
 #    Markdown links and Formatting all failed on the tree this file landed on.
@@ -60,6 +73,16 @@
 #   Markdown links           PASS  all 229 resolve; was 19 dangling into the deleted
 #                                  crates/artm-agent/
 #   Licences                 PASS  both texts present, all 15 manifests agree
+#   Component docs           PASS  added later than the rest, on the day it
+#                                  first went green: all 16 crates carry both
+#                                  documents. It was three crates short when
+#                                  this file landed, which is why it is not in
+#                                  the baseline above
+#
+# Every FAIL above has since gone green, and the figures are a record of what
+# the tree looked like when the gates arrived rather than a claim about today.
+# The one to read with suspicion is the test count: it was 802 then and is
+# around 1,400 now, and `scripts/test.sh` prints the real number.
 #
 # ---------------------------------------------------------------------------
 # A note on why the test job looks so unusual
@@ -90,6 +113,11 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+# Read-only. No gate writes anything back to the repository, so the token is
+# given nothing it could write with -- whatever the repository's default is.
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: never
   # A backtrace on a test failure is the difference between "a test failed" and
@@ -114,9 +142,11 @@ jobs:
     name: Build (check --all-targets)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2.9.3
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch, 2026-12-26
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: cargo check --workspace --all-targets
         run: cargo check --workspace --all-targets --locked
       # The plain form too, reported separately. The distinction matters: a tree
@@ -140,11 +170,12 @@ jobs:
     name: Lints (clippy, warnings denied)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch, 2026-12-26
         with:
+          toolchain: stable
           components: clippy
-      - uses: Swatinem/rust-cache@v2.9.3
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: cargo clippy --workspace --all-targets
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
@@ -168,9 +199,10 @@ jobs:
     name: Formatting (cargo fmt --check)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch, 2026-12-26
         with:
+          toolchain: stable
           components: rustfmt
       # Note: `cargo fmt` takes no `--color` flag -- it rejects it outright --
       # which is why this one invocation does not carry the project's usual
@@ -194,9 +226,11 @@ jobs:
     name: Tests (per-crate, redirected)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2.9.3
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch, 2026-12-26
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: scripts/test.sh
         env:
           LOG_DIR: ${{ runner.temp }}/artm-test-logs
@@ -204,7 +238,7 @@ jobs:
         run: ./scripts/test.sh
       - name: Upload per-crate test logs
         if: always()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: test-logs
           path: ${{ runner.temp }}/artm-test-logs
@@ -292,9 +326,11 @@ jobs:
   #   name: Tests (artm-shell, real bash on a pty)
   #   runs-on: ubuntu-latest
   #   steps:
-  #     - uses: actions/checkout@v7
-  #     - uses: dtolnay/rust-toolchain@stable
-  #     - uses: Swatinem/rust-cache@v2.9.3
+  #     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+  #     - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch, 2026-12-26
+  #       with:
+  #         toolchain: stable
+  #     - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
   #     - name: artm-shell real-bash tests
   #       # <<< REPLACE THIS LINE with the invocation from the artm-shell agent.
   #       # It must: redirect both streams to a log, detach stdin, be
@@ -302,7 +338,7 @@ jobs:
   #       run: 'false  # placeholder: no safe invocation agreed yet'
   #     - name: Upload log
   #       if: always()
-  #       uses: actions/upload-artifact@v7
+  #       uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
   #       with:
   #         name: real-bash-log
   #         path: ${{ runner.temp }}/real-bash.log
@@ -320,9 +356,11 @@ jobs:
     name: Docs (rustdoc, no unresolved links)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2.9.3
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch, 2026-12-26
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: cargo doc --workspace --no-deps
         env:
           RUSTDOCFLAGS: -D warnings
@@ -341,10 +379,10 @@ jobs:
   # are missing AND that a duplicate appeared is strictly better than learning
   # the first and having to push again to discover the second.
   hygiene:
-    name: Hygiene (deps, duplicates, unsafe, licences, links)
+    name: Hygiene (deps, duplicates, unsafe, licences, links, docs)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       # The dependency ceiling. Replaces -- not restores -- the much tighter
       # ceiling and the zero-C ban that governed the pre-pivot tree; both were
@@ -367,8 +405,7 @@ jobs:
       # contain it: artm-pty's `pre_exec` closure. The zero-C invariant is dead;
       # this one is not, and it has just got stricter rather than looser --
       # artm-term handed its relaxation back when its panic hook stopped holding
-      # a raw descriptor. SPEC.md still says "exactly two" of each and is out of
-      # date. See the header of scripts/check-unsafe.sh.
+      # a raw descriptor. See the header of scripts/check-unsafe.sh.
       - name: Unsafe audit
         if: always()
         run: ./scripts/check-unsafe.sh
@@ -380,9 +417,21 @@ jobs:
         run: ./scripts/check-licences.sh
 
       # Every relative Markdown link and anchor across the spec set resolves.
-      # Red today: 19 links still point into crates/artm-agent/, which the pivot
-      # deleted. python3 is preinstalled on ubuntu-latest and the script uses
-      # nothing but the standard library, so this needs no setup step.
+      # Green since artm-provider and artm-run grew the SPECs the last broken
+      # links pointed at. python3 is preinstalled on ubuntu-latest and the
+      # script uses nothing but the standard library, so this needs no setup
+      # step.
       - name: Markdown link integrity
         if: always()
         run: python3 scripts/check-md-links.py
+
+      # Every crate carries a SPEC.md (what must hold) and a README.md (what
+      # exists). The convention was stated in the root SPEC for a long time
+      # while three crates did not follow it, and nothing noticed -- because
+      # nothing could: a missing SPEC is invisible to the compiler, to clippy,
+      # to rustdoc and to every test. It is green as of the commit that added
+      # it, which is the point: a gate that arrives red teaches people to ignore
+      # a red gate.
+      - name: Component documentation
+        if: always()
+        run: ./scripts/check-docs.sh

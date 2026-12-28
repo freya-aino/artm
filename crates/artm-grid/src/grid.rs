@@ -1,14 +1,47 @@
 //! The terminal grid: emulation state, damage accumulation, deltas and snapshots.
 
+use std::collections::HashMap;
+
 use artm_core::{Error, Pos, Region, Result, Size};
 use unicode_width::UnicodeWidthChar;
 
 use crate::cell::{Attrs, Cell, CellText, GraphemeArena};
 use crate::damage::Damage;
 use crate::delta::{Cursor, GridDelta, GridOp, ModeFlags, Snapshot, SnapshotRow};
-use crate::perform::{GridPerform, Unhandled};
+use crate::perform::{GridPerform, OscGuard, OscStep, Unhandled};
 use crate::row::Row;
 use crate::scrollback::{Limits, Scrollback};
+
+/// The longest window title kept, in UTF-8 bytes.
+///
+/// A title travels in every snapshot, so an unbounded one could push a pane's
+/// snapshot past the wire's payload cap and leave it unable to resync. Longer
+/// titles are cut at the last character boundary at or below this.
+pub const MAX_TITLE_BYTES: usize = 4096;
+
+/// Arena entries below which the grid never bothers compacting the arena.
+const ARENA_COMPACT_MIN: usize = 4096;
+
+/// Cut `t` to at most [`MAX_TITLE_BYTES`], on a character boundary.
+fn clamp_title(mut t: String) -> String {
+    if t.len() > MAX_TITLE_BYTES {
+        let mut end = MAX_TITLE_BYTES;
+        while !t.is_char_boundary(end) {
+            end -= 1;
+        }
+        t.truncate(end);
+    }
+    t
+}
+
+/// The most rows one [`Grid::snapshot_window`] may ever carry.
+///
+/// This crate's own bound rather than a caller's, so no request can turn a
+/// page-up into a copy of the history: fifty thousand retained lines are fifty
+/// thousand lines whoever asks. It is set well above any plausible pane height
+/// so that a viewport-sized window — which is what a scroll asks for — is never
+/// truncated by it; a caller that wants less passes a smaller `max_rows`.
+pub const MAX_WINDOW_ROWS: u16 = 1024;
 
 /// What to do with content when the grid gets narrower.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -53,9 +86,16 @@ pub struct Grid {
     modes: ModeFlags,
     title: String,
     arena: GraphemeArena,
+    /// Arena length at which the next compaction runs; see `compact_arena`.
+    arena_compact_at: usize,
     damage: Damage,
     /// Taken out during `feed` so the performer can borrow the rest; see `feed`.
     parser: vte::Parser,
+    /// Shadow of the parser's OSC state, which bounds an OSC string's length.
+    osc_guard: OscGuard,
+    /// Set while the grid aborts an overlong OSC, so the truncated dispatch it
+    /// provokes is discarded rather than acted on.
+    pub(crate) osc_aborted: bool,
     seq: u64,
     /// Deferred wrap: a glyph was written in the last column but the cursor has
     /// not moved yet. Real terminals defer so that writing exactly to the margin
@@ -96,8 +136,11 @@ impl Grid {
             modes: ModeFlags::initial(),
             title: String::new(),
             arena: GraphemeArena::new(),
+            arena_compact_at: ARENA_COMPACT_MIN,
             damage: Damage::new(),
             parser: vte::Parser::new(),
+            osc_guard: OscGuard::default(),
+            osc_aborted: false,
             seq: 0,
             pending_wrap: false,
             unhandled: Unhandled::default(),
@@ -222,10 +265,31 @@ impl Grid {
     /// self`. It is put back before returning, so escape-sequence state survives
     /// across calls — which it must, since a sequence can straddle a read
     /// boundary.
+    ///
+    /// The bytes pass through an `OscGuard` first, because `vte` buffers an
+    /// OSC string without limit. Past
+    /// [`MAX_OSC_BYTES`](crate::perform::MAX_OSC_BYTES) the grid hands the
+    /// parser a CAN, which ends the string, discards the truncated dispatch that
+    /// provokes, and drops the rest of the string up to its terminator unparsed.
     pub fn feed(&mut self, bytes: &[u8]) {
         let mut parser = std::mem::take(&mut self.parser);
-        let mut perform = GridPerform::new(self);
-        parser.advance(&mut perform, bytes);
+        let mut rest = bytes;
+        while !rest.is_empty() {
+            match self.osc_guard.step(rest) {
+                OscStep::Feed(n) => {
+                    parser.advance(&mut GridPerform::new(self), &rest[..n]);
+                    rest = &rest[n..];
+                }
+                OscStep::Skip(n) => rest = &rest[n..],
+                OscStep::Abort(n) => {
+                    parser.advance(&mut GridPerform::new(self), &rest[..n]);
+                    self.osc_aborted = true;
+                    parser.advance(&mut GridPerform::new(self), b"\x18");
+                    self.osc_aborted = false;
+                    rest = &rest[n..];
+                }
+            }
+        }
         self.parser = parser;
     }
 
@@ -251,7 +315,9 @@ impl Grid {
         Cell { text: CellText::BLANK, bg: self.pen.bg, ..Cell::BLANK }
     }
 
+    /// Set the window title, clamped to [`MAX_TITLE_BYTES`].
     pub(crate) fn set_title(&mut self, t: String) {
+        let t = clamp_title(t);
         if self.title != t {
             self.title = t;
             self.damage.title_changed = true;
@@ -334,7 +400,7 @@ impl Grid {
 
     pub(crate) fn set_scroll_region(&mut self, top: u16, bot: u16) {
         let bot = bot.min(self.size.rows);
-        if top + 1 < bot {
+        if top.saturating_add(1) < bot {
             self.scroll_top = top;
             self.scroll_bot = bot;
         } else {
@@ -366,7 +432,7 @@ impl Grid {
         }
 
         // A double-width glyph will not fit against the right margin: wrap first.
-        if width == 2 && self.cursor.pos.col + 1 >= self.size.cols {
+        if width == 2 && self.cursor.pos.col.saturating_add(1) >= self.size.cols {
             if self.modes.contains(ModeFlags::AUTOWRAP) {
                 self.cursor.pos.col = 0;
                 self.line_feed();
@@ -388,7 +454,7 @@ impl Grid {
             row.set(col, cell);
             if width == 2 {
                 let spacer = Cell { text: CellText::SPACER, ..self.pen };
-                row.set(col + 1, spacer);
+                row.set(col.saturating_add(1), spacer);
             }
         }
 
@@ -408,6 +474,10 @@ impl Grid {
     /// Attach a zero-width character to the cell before the cursor.
     fn combine(&mut self, c: char) {
         let Some((row_idx, col)) = self.prev_cell() else { return };
+        // Before reading the base cell: compaction may renumber its index.
+        if self.arena.len() >= self.arena_compact_at {
+            self.compact_arena();
+        }
         let lookup = {
             let Some(row) = self.rows.get(row_idx as usize) else { return };
             let Some(base) = row.get(col) else { return };
@@ -418,7 +488,8 @@ impl Grid {
             None => lookup.text.as_char().map(String::from).unwrap_or_default(),
         };
         existing.push(c);
-        // If the arena is full we drop the mark rather than corrupt the cell.
+        // If the cluster is at its cap or the arena is full we drop the mark
+        // rather than corrupt the cell.
         let Some(idx) = self.arena.intern(&existing) else {
             self.unhandled.arena_full += 1;
             return;
@@ -428,6 +499,60 @@ impl Grid {
             cell.text = CellText::interned(idx);
             row.set(col, cell);
         }
+    }
+
+    /// Rebuild the grapheme arena from the indices still referenced, and remap
+    /// every cell that names one.
+    ///
+    /// The arena cannot drop an entry when its last cell goes — nothing counts
+    /// references — so entries named only by overwritten cells, evicted
+    /// scrollback, or a screen cleared by ED or RIS linger until this runs. It
+    /// walks the viewport and every retained scrollback run, so it is scheduled
+    /// to amortise: the next run waits until the arena has grown to twice what
+    /// survived, and to at least an eighth of the runs walked, which bounds both
+    /// the garbage (a fixed fraction of what the scrollback budget already
+    /// charges for) and the cost per interned cluster (constant).
+    ///
+    /// A remapped viewport cell is written through [`Row::set`], so it is
+    /// damaged and the next delta carries its new index. An index that names
+    /// no entry (a cell restored from a snapshot, say) is left as it is.
+    fn compact_arena(&mut self) {
+        let old = std::mem::take(&mut self.arena);
+        let mut fresh = GraphemeArena::new();
+        let mut remap: HashMap<u32, Option<u32>> = HashMap::new();
+        let mut fix = |cell: &mut Cell| -> bool {
+            let Some(i) = cell.text.intern_index() else { return false };
+            let new = *remap.entry(i).or_insert_with(|| old.get(i).and_then(|s| fresh.intern(s)));
+            match new {
+                Some(n) if n != i => {
+                    cell.text = CellText::interned(n);
+                    true
+                }
+                _ => false,
+            }
+        };
+        let mut walked = 0usize;
+        for row in &mut self.rows {
+            for col in 0..row.cols() {
+                let Some(mut cell) = row.get(col) else { continue };
+                walked += 1;
+                if fix(&mut cell) {
+                    row.set(col, cell);
+                }
+            }
+        }
+        walked += self.scrollback.for_each_cell_mut(|cell| {
+            fix(cell);
+        });
+        tracing::debug!(
+            before = old.len(),
+            after = fresh.len(),
+            walked,
+            "compacted grapheme arena"
+        );
+        self.arena_compact_at =
+            ARENA_COMPACT_MIN.max(fresh.len().saturating_mul(2)).max(walked / 8);
+        self.arena = fresh;
     }
 
     /// Position of the cell a combining mark should attach to.
@@ -451,10 +576,10 @@ impl Grid {
     /// Move down one line, scrolling the region if already at its bottom.
     pub(crate) fn line_feed(&mut self) {
         self.pending_wrap = false;
-        if self.cursor.pos.row + 1 >= self.scroll_bot {
+        if self.cursor.pos.row.saturating_add(1) >= self.scroll_bot {
             if self.cursor.pos.row < self.scroll_bot {
                 self.scroll_up(1);
-            } else if self.cursor.pos.row + 1 < self.size.rows {
+            } else if self.cursor.pos.row.saturating_add(1) < self.size.rows {
                 self.cursor.pos.row += 1;
             }
         } else {
@@ -492,7 +617,9 @@ impl Grid {
 
     /// Advance to the next multiple-of-8 tab stop.
     pub(crate) fn tab(&mut self) {
-        let next = (self.cursor.pos.col / 8 + 1) * 8;
+        // Saturating: on a grid 65 535 columns wide the next stop past the last
+        // multiple of eight is not representable in u16.
+        let next = (self.cursor.pos.col / 8 + 1).saturating_mul(8);
         self.move_col(next.min(self.size.cols.saturating_sub(1)));
     }
 
@@ -644,6 +771,13 @@ impl Grid {
     }
 
     /// Full reset. RIS.
+    ///
+    /// Scrollback survives, as it does in xterm (whose RIS leaves the saved
+    /// lines alone; ED 3 is what clears them). So the grapheme arena survives
+    /// too: retained scrollback rows still name entries in it, and clearing it
+    /// here used to hand those indices to whatever was interned next, so copied
+    /// history came back with the wrong characters. Entries only the cleared
+    /// screen named are reclaimed by the next compaction instead.
     pub(crate) fn reset(&mut self) {
         let blank = Cell::BLANK;
         for row in &mut self.rows {
@@ -655,7 +789,6 @@ impl Grid {
         self.scroll_top = 0;
         self.scroll_bot = self.size.rows;
         self.modes = ModeFlags::initial();
-        self.arena.clear();
         self.pending_wrap = false;
         self.damage.cleared = true;
         self.damage.modes_changed = true;
@@ -691,7 +824,9 @@ impl Grid {
         }
 
         self.size = size;
-        self.scroll_top = self.scroll_top.min(size.rows.saturating_sub(1));
+        // Both edges reset, as xterm does on a resize: keeping the old top with
+        // a bottom at the new last row makes a region nobody asked for.
+        self.scroll_top = 0;
         self.scroll_bot = size.rows;
         self.cursor.pos.col = self.cursor.pos.col.min(size.cols.saturating_sub(1));
         self.cursor.pos.row = self.cursor.pos.row.min(size.rows.saturating_sub(1));
@@ -820,6 +955,10 @@ impl Grid {
     ///
     /// Clamped to the viewport: scrollback is fetched with explicit requests, not
     /// smuggled into a snapshot, so attach cost stays bounded.
+    /// [`Grid::snapshot_window`] is that explicit request, and this method's
+    /// clamp is deliberately unchanged — every caller that wants the live
+    /// viewport keeps getting exactly the live viewport, whatever region it
+    /// names.
     #[must_use]
     pub fn snapshot(&self, region: Region) -> Snapshot {
         let top = region.top.max(0);
@@ -843,6 +982,74 @@ impl Grid {
         }
     }
 
+    /// A snapshot of a bounded window that may reach **above** the viewport.
+    ///
+    /// The explicit scrollback request [`Grid::snapshot`]'s clamp assumes.
+    /// `region.bot` anchors the window and `max_rows` bounds it: the answer is
+    /// the last `max_rows` rows ending at `bot`, intersected with what this
+    /// grid still retains. Rows below zero come out of the compressed
+    /// scrollback; rows at or above zero come out of the live viewport, so one
+    /// window can straddle the boundary — which is what a half-page scroll
+    /// looks like.
+    ///
+    /// **The answer says how much there was.** [`Snapshot::region`] is the
+    /// window actually served, never the one asked for, so a caller that asked
+    /// for a thousand rows of a pane holding ten learns that from the reply
+    /// rather than from a count it has to trust. [`Snapshot::dropped`] says how
+    /// many rows were evicted below the oldest one served, which is the other
+    /// half of the same question.
+    ///
+    /// Bounded on purpose, twice over: `max_rows` is the caller's bound and
+    /// [`MAX_WINDOW_ROWS`] is this crate's, which a caller cannot raise. An
+    /// unbounded request is how "attach must not cost the history" would come
+    /// back as "one page-up must not cost the history".
+    #[must_use]
+    pub fn snapshot_window(&self, region: Region, max_rows: u16) -> Snapshot {
+        let retained = i64::try_from(self.scrollback.len()).unwrap_or(i64::MAX);
+        let cap = i64::from(max_rows.min(MAX_WINDOW_ROWS));
+        // The window is anchored at `bot` and grows backwards, so `bot` is
+        // clamped first and `top` is then held above both the cap and the
+        // oldest line still retained.
+        let bot = region.bot.clamp(-retained, i64::from(self.size.rows));
+        let top = region.top.max(bot - cap).clamp(-retained, bot);
+        let rows = (top..bot).map(|i| self.window_row(i)).collect();
+        Snapshot {
+            size: self.size,
+            region: Region { top, bot, left: 0, right: self.size.cols },
+            rows,
+            cursor: self.cursor,
+            modes: self.modes,
+            title: self.title.clone(),
+            dropped: self.scrollback.dropped(),
+            seq: self.seq,
+        }
+    }
+
+    /// One row of a window, from scrollback below zero and the viewport above.
+    ///
+    /// A row the grid does not have encodes as an empty row rather than being
+    /// skipped, because a window's rows are positional: dropping one would
+    /// shift every row after it up by one and the caller would have no way to
+    /// tell.
+    fn window_row(&self, idx: i64) -> SnapshotRow {
+        if idx >= 0 {
+            return match usize::try_from(idx).ok().and_then(|i| self.rows.get(i)) {
+                Some(row) => SnapshotRow {
+                    runs: row.encode_runs(0, row.trimmed_len()),
+                    wrapped: row.wrapped,
+                },
+                None => SnapshotRow { runs: Vec::new(), wrapped: false },
+            };
+        }
+        // `row_from_end(0)` is the row that left the viewport most recently,
+        // which is row -1.
+        let back = usize::try_from(-idx - 1).unwrap_or(usize::MAX);
+        match self.scrollback.row_from_end(back) {
+            Some(sr) => SnapshotRow { runs: sr.runs.to_vec(), wrapped: sr.wrapped },
+            None => SnapshotRow { runs: Vec::new(), wrapped: false },
+        }
+    }
+
     /// Replace this grid's state with a snapshot's.
     ///
     /// This is the resync path: when deltas have been dropped under backpressure,
@@ -862,7 +1069,7 @@ impl Grid {
         }
         self.cursor = snap.cursor;
         self.modes = snap.modes;
-        self.title = snap.title.clone();
+        self.title = clamp_title(snap.title.clone());
         self.seq = snap.seq;
         self.damage.cleared = true;
         Ok(())
@@ -1223,5 +1430,332 @@ mod tests {
     fn zero_size_is_clamped_to_one() {
         let g = Grid::with_size(Size::new(0, 0));
         assert_eq!(g.size(), Size::new(1, 1), "a zero grid would break every index");
+    }
+
+    // ---- bounded scrollback windows ----
+
+    /// A grid that has printed `lines` numbered lines, so some of them are in
+    /// scrollback and the rest are still on screen.
+    fn with_history(cols: u16, rows: u16, lines: usize) -> Grid {
+        let mut g = grid(cols, rows);
+        for i in 0..lines {
+            g.feed(format!("l{i}\r\n").as_bytes());
+        }
+        g
+    }
+
+    fn win(cols: u16, top: i64, bot: i64) -> Region {
+        Region { top, bot, left: 0, right: cols }
+    }
+
+    /// The text of each row a window served, in the order it served them.
+    fn window_text(snap: &Snapshot) -> Vec<String> {
+        snap.rows
+            .iter()
+            .map(|sr| {
+                let mut row = Row::new(snap.size.cols);
+                row.apply_runs(0, &sr.runs);
+                row.text(|_| None)
+            })
+            .collect()
+    }
+
+    /// The whole point of the method: rows the viewport no longer holds.
+    ///
+    /// If this regresses, a page-up draws the present as the past — the exact
+    /// failure the daemon used to refuse a scroll rather than risk.
+    #[test]
+    fn a_window_above_the_viewport_serves_the_rows_the_grid_retains() {
+        let g = with_history(20, 4, 12);
+        let snap = g.snapshot_window(win(20, -4, 0), 4);
+        assert_eq!(snap.region.top, -4);
+        assert_eq!(snap.region.bot, 0);
+        assert_eq!(window_text(&snap), vec!["l5", "l6", "l7", "l8"]);
+    }
+
+    /// The equivalence that makes a window trustworthy: index `i` of a window
+    /// is the line `line_text(i)` names, for every index on both sides of the
+    /// viewport boundary. An off-by-one here would show the user somebody
+    /// else's line with no way to tell.
+    #[test]
+    fn every_row_a_window_serves_is_the_line_that_index_names() {
+        let g = with_history(20, 5, 40);
+        let retained = i64::try_from(g.scrollback().len()).unwrap();
+        for bot in -retained..=i64::from(g.size().rows) {
+            for len in 0..8 {
+                let snap = g.snapshot_window(win(20, bot - len, bot), 64);
+                let text = window_text(&snap);
+                for (n, idx) in (snap.region.top..snap.region.bot).enumerate() {
+                    assert_eq!(
+                        text[n],
+                        g.line_text(idx).unwrap_or_default(),
+                        "row {n} of the window for {:?} should be line {idx}",
+                        snap.region
+                    );
+                }
+            }
+        }
+    }
+
+    /// A window straddles the boundary, because a half-page scroll does: the
+    /// top half is history and the bottom half is still live.
+    #[test]
+    fn a_window_joins_scrollback_to_the_live_viewport_in_one_answer() {
+        let g = with_history(20, 4, 12);
+        let snap = g.snapshot_window(win(20, -2, 2), 4);
+        assert_eq!(window_text(&snap), vec!["l7", "l8", "l9", "l10"]);
+    }
+
+    /// A scroll past the oldest retained line is clamped, and the answer says
+    /// where it actually starts. Silently returning fewer rows with the asked
+    /// region attached would make the client draw them at the wrong offset.
+    #[test]
+    fn a_window_past_the_oldest_retained_line_is_clamped_and_the_region_says_so() {
+        let g = with_history(20, 4, 12);
+        let retained = i64::try_from(g.scrollback().len()).unwrap();
+        let snap = g.snapshot_window(win(20, -100_000, 0), u16::MAX);
+        assert_eq!(snap.region.top, -retained, "no older line exists to serve");
+        assert_eq!(snap.rows.len(), usize::try_from(retained).unwrap());
+    }
+
+    /// A pane that has never scrolled has no history, and the honest answer is
+    /// an empty window rather than the live viewport wearing a negative
+    /// region — which is what `snapshot` would have handed back.
+    #[test]
+    fn a_window_in_a_pane_with_no_scrollback_at_all_is_empty_not_the_viewport() {
+        let mut g = grid(20, 4);
+        g.feed(b"only this");
+        assert!(g.scrollback().is_empty());
+        let snap = g.snapshot_window(win(20, -5, 0), 4);
+        assert!(snap.region.is_empty(), "{:?}", snap.region);
+        assert!(snap.rows.is_empty());
+        // The contrast, stated: the viewport-clamped path answers with the
+        // present no matter what is asked, which is why it must not be the
+        // path a scroll takes.
+        assert_eq!(g.snapshot(win(20, -5, 0)).region.top, 0);
+    }
+
+    /// The cap is this crate's, not the caller's. If this regresses, one
+    /// page-up costs the whole retained history on the socket.
+    #[test]
+    fn a_window_larger_than_the_cap_is_cut_back_to_it_from_the_anchor() {
+        let g = with_history(20, 4, 4_000);
+        let snap = g.snapshot_window(win(20, i64::MIN / 2, 0), u16::MAX);
+        assert_eq!(snap.rows.len(), usize::from(MAX_WINDOW_ROWS));
+        assert_eq!(snap.region.bot, 0, "the anchor is kept and the top is raised");
+        assert_eq!(snap.region.top, -i64::from(MAX_WINDOW_ROWS));
+        // A caller's own bound is honoured below the crate's.
+        assert_eq!(g.snapshot_window(win(20, -10_000, 0), 7).rows.len(), 7);
+    }
+
+    /// The arithmetic, over every shape of request: a window is never longer
+    /// than it was allowed to be, never reaches past what the grid holds, and
+    /// always carries exactly as many rows as its region claims.
+    #[test]
+    fn a_window_never_exceeds_its_bounds_whatever_it_is_asked_for() {
+        let g = with_history(20, 5, 60);
+        let retained = i64::try_from(g.scrollback().len()).unwrap();
+        let rows = i64::from(g.size().rows);
+        for top in [i64::MIN / 2, -1_000, -retained - 1, -3, 0, 2, 9, i64::MAX / 2] {
+            for bot in [i64::MIN / 2, -1_000, -2, 0, 3, rows, 99, i64::MAX / 2] {
+                for max in [0u16, 1, 4, 64, u16::MAX] {
+                    let snap = g.snapshot_window(win(20, top, bot), max);
+                    let r = snap.region;
+                    assert!(r.top <= r.bot, "inverted {r:?}");
+                    assert_eq!(snap.rows.len(), usize::try_from(r.rows()).unwrap(), "{r:?}");
+                    assert!(r.rows() <= i64::from(max.min(MAX_WINDOW_ROWS)), "{r:?} for max {max}");
+                    assert!(r.top >= -retained, "{r:?} reaches below the oldest line");
+                    assert!(r.bot <= rows, "{r:?} reaches past the live bottom");
+                    assert_eq!(r.bot, bot.clamp(-retained, rows), "the anchor moves only to fit");
+                    assert_eq!(r.left, 0);
+                    assert_eq!(r.right, g.size().cols);
+                }
+            }
+        }
+    }
+
+    /// Scrollback rows are addressable, so a byte-driven eviction has to leave
+    /// the numbering truthful: the oldest row a window can serve must still be
+    /// the line `dropped` lines after the first one ever archived. If this
+    /// regresses, a page-up draws the wrong history and nothing says so.
+    #[test]
+    fn dropped_stays_truthful_after_a_byte_driven_eviction() {
+        let budget = 16 * 1024;
+        let mut g = Grid::new(Size::new(80, 5), Limits { max_rows: usize::MAX, max_bytes: budget });
+        for i in 0..600 {
+            g.feed(format!("line {i} {}\r\n", "-".repeat(40)).as_bytes());
+        }
+
+        let dropped = g.scrollback().dropped();
+        let retained = g.scrollback().len();
+        assert!(dropped > 0, "the byte budget must have bitten with no row cap at all");
+        assert!(g.scrollback().bytes() <= budget, "{} over {budget}", g.scrollback().bytes());
+
+        // Lines leave the viewport oldest first, so line N is the Nth archived.
+        let oldest = g.line_text(-i64::try_from(retained).unwrap()).unwrap();
+        assert!(
+            oldest.starts_with(&format!("line {dropped} ")),
+            "oldest retained row is {oldest:?}, but {dropped} dropped says it should be line \
+             {dropped}"
+        );
+
+        // And the window agrees with the counter it reports alongside.
+        let snap = g.snapshot_window(win(80, i64::MIN / 2, 0), MAX_WINDOW_ROWS);
+        assert_eq!(snap.dropped, dropped);
+        assert!(
+            snap.region.top >= -i64::try_from(retained).unwrap(),
+            "{:?} reaches below the oldest row that survived eviction",
+            snap.region
+        );
+        assert_eq!(
+            window_text(&snap).first().map(String::as_str),
+            Some(oldest.as_str()),
+            "the first row served is the oldest row retained"
+        );
+    }
+
+    /// Existing callers must be unaffected: `snapshot` is still the viewport
+    /// whatever it is handed, which is what bounds the cost of an attach.
+    #[test]
+    fn the_viewport_clamp_on_the_old_snapshot_path_is_unchanged() {
+        let g = with_history(20, 4, 12);
+        let snap = g.snapshot(win(20, -50, 50));
+        assert_eq!(snap.region, win(20, 0, 4));
+        assert_eq!(snap.rows.len(), 4);
+    }
+
+    // ---- memory bounds: grapheme arena, OSC, title ----
+
+    /// `e` and a hundred thousand combining acutes used to intern a fresh copy
+    /// of the growing cluster per mark: about 10^10 bytes. The cluster now
+    /// stops at its cap and the rest are dropped and counted.
+    #[test]
+    fn a_flood_of_combining_marks_stays_bounded_and_fast() {
+        let mut g = grid(10, 2);
+        let mut input = String::from("e");
+        input.extend(std::iter::repeat_n('\u{301}', 100_000));
+        let started = std::time::Instant::now();
+        g.feed(input.as_bytes());
+        let elapsed = started.elapsed();
+        assert!(elapsed < std::time::Duration::from_secs(10), "took {elapsed:?}");
+        let text = g.line_text(0).unwrap();
+        assert!(text.len() <= GraphemeArena::MAX_CLUSTER_BYTES, "cluster is {} bytes", text.len());
+        assert!(text.starts_with("e\u{301}"));
+        assert!(g.arena.len() <= GraphemeArena::MAX_CLUSTER_BYTES, "{} entries", g.arena.len());
+        assert!(g.memory_bytes() < 200 * 1024, "{} bytes", g.memory_bytes());
+        assert!(g.unhandled().arena_full >= 99_000, "dropped marks are counted");
+    }
+
+    #[test]
+    fn a_repeated_cluster_is_interned_once() {
+        let mut g = grid(80, 2);
+        for _ in 0..50 {
+            g.feed("e\u{301}".as_bytes());
+        }
+        assert_eq!(g.arena.len(), 1);
+        assert_eq!(g.line_text(0).unwrap(), "e\u{301}".repeat(50));
+    }
+
+    /// RIS clears the screen, not the scrollback (as in xterm), so it must not
+    /// clear the arena the scrollback's cells index into: the next cluster
+    /// interned used to take index 0 and rewrite old history.
+    #[test]
+    fn ris_keeps_the_clusters_scrollback_still_names() {
+        let mut g = grid(10, 2);
+        g.feed("e\u{301}\r\nx\r\ny".as_bytes());
+        assert_eq!(g.line_text(-1).unwrap(), "e\u{301}", "the cluster is in scrollback");
+        g.feed(b"\x1bc");
+        g.feed("a\u{308}".as_bytes());
+        assert_eq!(g.line_text(0).unwrap(), "a\u{308}");
+        assert_eq!(g.line_text(-1).unwrap(), "e\u{301}", "RIS corrupted scrollback text");
+        assert_eq!(g.scrollback().len(), 1, "RIS keeps scrollback");
+    }
+
+    /// Distinct clusters overwritten in place leave garbage entries behind;
+    /// compaction must reclaim them without disturbing a cluster that is still
+    /// named, on screen or in scrollback.
+    #[test]
+    fn compaction_reclaims_dead_clusters_and_keeps_live_ones() {
+        let mut g = grid(10, 3);
+        g.feed("o\u{308}\r\n".as_bytes());
+        g.feed(b"\r\n\r\n");
+        assert_eq!(g.line_text(-1).unwrap(), "o\u{308}");
+        // Forty thousand distinct clusters: a base letter and two marks.
+        let cluster = |i: u32| -> String {
+            let base = char::from_u32(u32::from(b'a') + i % 26).unwrap();
+            let m1 = char::from_u32(0x300 + (i / 26) % 112).unwrap();
+            let m2 = char::from_u32(0x300 + (i / (26 * 112)) % 112).unwrap();
+            format!("{base}{m1}{m2}")
+        };
+        let mut peak = 0;
+        for i in 0..40_000u32 {
+            g.feed(format!("\r{}", cluster(i)).as_bytes());
+            peak = peak.max(g.arena.len());
+        }
+        assert!(peak <= 2 * ARENA_COMPACT_MIN, "arena peaked at {peak} entries");
+        assert_eq!(g.line_text(-1).unwrap(), "o\u{308}", "scrollback cluster survived");
+        assert_eq!(g.line_text(2).unwrap(), cluster(39_999));
+    }
+
+    #[test]
+    fn a_long_title_is_clamped_on_a_char_boundary() {
+        let mut g = grid(10, 2);
+        let long = "\u{e9}".repeat(3_000);
+        g.feed(format!("\x1b]0;{long}\x07").as_bytes());
+        assert!(g.title().len() <= MAX_TITLE_BYTES);
+        assert!(g.title().len() > MAX_TITLE_BYTES - 4);
+        assert!(g.title().chars().all(|c| c == '\u{e9}'));
+    }
+
+    /// An OSC past `MAX_OSC_BYTES` is aborted: it is not acted on, its tail is
+    /// not printed as text, and the parser is usable afterwards. Fed in pieces,
+    /// as a PTY would deliver it.
+    #[test]
+    fn an_overlong_osc_is_aborted_and_its_tail_skipped() {
+        use crate::perform::MAX_OSC_BYTES;
+        for terminator in [&b"\x07"[..], b"\x1b\\"] {
+            let mut g = grid(20, 2);
+            g.feed(b"\x1b]0;");
+            let chunk = vec![b'a'; 4096];
+            for _ in 0..(4 * MAX_OSC_BYTES / chunk.len()) {
+                g.feed(&chunk);
+            }
+            assert!(matches!(g.osc_guard, OscGuard::Skipping));
+            g.feed(terminator);
+            g.feed(b"ok");
+            assert_eq!(g.title(), "", "a truncated title must not be applied");
+            assert_eq!(g.line_text(0).unwrap(), "ok", "the OSC's tail leaked as text");
+            g.feed(b"\x1b]2;short\x07");
+            assert_eq!(g.title(), "short", "OSC parsing works afterwards");
+        }
+    }
+
+    #[test]
+    fn an_osc_at_the_cap_is_still_honoured() {
+        use crate::perform::MAX_OSC_BYTES;
+        let mut g = grid(20, 2);
+        let title = "t".repeat(MAX_OSC_BYTES - 2);
+        g.feed(format!("\x1b]0;{title}\x07").as_bytes());
+        assert_eq!(g.title().len(), MAX_TITLE_BYTES, "dispatched, then clamped");
+    }
+
+    #[test]
+    fn a_tab_on_the_widest_grid_does_not_overflow() {
+        let mut g = grid(u16::MAX, 1);
+        g.feed(b"\x1b[65535G\t");
+        assert_eq!(g.cursor().pos.col, u16::MAX - 1);
+        g.feed(b"\x1b[65530G\t");
+        assert_eq!(g.cursor().pos.col, u16::MAX - 1);
+    }
+
+    #[test]
+    fn resize_resets_both_edges_of_the_scroll_region() {
+        let mut g = grid(10, 10);
+        g.feed(b"\x1b[3;8r");
+        assert_eq!(g.scroll_region(), (2, 8));
+        g.resize(Size::new(10, 5), Reflow::Truncate).unwrap();
+        assert_eq!(g.scroll_region(), (0, 5));
+        g.resize(Size::new(10, 12), Reflow::Truncate).unwrap();
+        assert_eq!(g.scroll_region(), (0, 12));
     }
 }

@@ -42,6 +42,14 @@
         };
         cargoLock.lockFile = ./Cargo.lock;
 
+        # The build identity both binaries append to their version
+        # (`0.1.3+<id>`), which is how a client notices it is driving a daemon
+        # from another build. The source above has no `.git`, so the build
+        # script cannot ask git; the flake's own revision stands in. Seven
+        # digits, as `crates/artm/build.rs` takes from git, so a Nix build and
+        # a cargo build of one commit agree. `unknown` is never warned about.
+        ARTM_BUILD_ID = self.shortRev or self.dirtyShortRev or "unknown";
+
         nativeBuildInputs = [ pkgs.makeWrapper ];
 
         # `cargo test` is NOT run here, and this is the one line in this file

@@ -41,7 +41,7 @@ reviewable without reading an executor.
 The expander outlived the harness files it was written for. It is still here
 because worktree paths and branch names are templated — `branch_slug` and
 `worktree_path` are its only remaining callers in this crate — and because
-`artm-run` will want it for the prompt and command templating the turn loop does.
+`artm-run` wants it for the prompt and command templating the turn loop does.
 
 > **Normative.** An unknown variable is an **error**, never an empty string.
 
@@ -106,14 +106,27 @@ A worktree may be removed only when none of these apply:
 
 1. Any uncommitted change, **including untracked files**.
 2. Unpushed or unmerged commits.
-3. A stash referencing the worktree.
+3. A stash made on this worktree: one whose subject names its branch, or whose
+   base commit is its `HEAD`. `refs/stash` is shared by every worktree of a
+   repository, and counting all of it (as before 2026-12-26) refused every
+   removal in a repository where anybody had stashed.
+3a. **Gitignored files.** `git worktree remove` deletes them without a word, and
+   they are exactly the ones that exist nowhere else: `.env`, a local database.
+   Counted with `status --ignored=matching`, so an ignored directory is one
+   entry, and named in the refusal (via `GitBackend::ignored_in`). There is no
+   `--force`: the user moves or deletes them. A Rust worktree with a `target/`
+   is therefore refused until `target/` is cleaned.
 4. A live process or an artm session inside it.
 5. A git lock on it.
 6. A dangerous path — a denylist, plus a minimum depth of three components, so
    `/`, `/home` and `/home/user` are all excluded. **`$HOME` itself is refused
    even at sufficient depth.**
 7. A path git does not know about.
-8. Unknown status — if artm cannot tell, it does not remove.
+8. Unknown status — if artm cannot tell, it does not remove. **Every part of
+   the sample must be read**: a failed `stash list` or a failed
+   `rev-list --count HEAD --not --remotes` fails the whole status, and so
+   refuses. Both used to be read as zero, which let the only copy of some
+   commits be deleted.
 9. Not created by artm: **adopted and primary worktrees are never
    auto-removable**, though an adopted one can be removed explicitly.
 10. Auto-prune is confined to the configured root, and a recent worktree is not
@@ -126,7 +139,38 @@ the right remedy.
 
 Branch names become safe path components via the `slug` filter, and the default
 path template puts worktrees **outside** the repository, so a worktree is never
-mistaken for untracked content of its own parent.
+mistaken for untracked content of its own parent. `worktree_path` checks its
+expansion by rule 6's own function, plus "strictly below the configured root",
+so neither a template nor a raw `${branch}` can place a worktree elsewhere.
+
+## Host git against a sandbox-writable worktree
+
+A worktree is bound read-write into the agent's sandbox, so its `.git` is not
+evidence of anything. Before 2026-12-26 host git ran with `current_dir(worktree)`
+and read whatever `.git` it found: an agent could replace it with a gitfile
+naming a git directory whose config sets `core.fsmonitor`, and the daemon's
+status polls would run that program **on the host, outside bwrap**.
+
+Every git call aimed at a worktree now goes through a **pin**:
+
+- `<wt>/.git` must be a regular file (not a symlink, not a directory) naming
+  `<common>/worktrees/<name>`, outside the worktree, whose `commondir` leads
+  back to `<common>` and whose `gitdir` — git's own record, kept where the
+  sandbox cannot write — names this worktree's `.git`. A primary checkout's
+  `.git` directory must be the common dir itself.
+- With the repository known (`status_in`, `changes_in`, `ignored_in`; the
+  daemon always knows it), `<common>` must be that repository's common dir, so
+  a forgery assembled elsewhere is refused. The path-only methods run the same
+  structural checks with no anchor, and say so.
+- git then runs with explicit `--git-dir` and `--work-tree`, so `<wt>/.git` is
+  never consulted, plus `-c core.fsmonitor=false -c core.hooksPath=/dev/null
+  -c protocol.allow=never` and a few more (`HARDENING` in `worktree.rs`),
+  `--ignore-submodules=all` (a submodule's status is read through *its* `.git`,
+  in the worktree), and `--no-ext-diff --no-textconv` on the diff.
+
+Refs passed to git (`add_worktree`'s branch and base, `changes`'s base) may not
+start with `-`, and positional arguments follow `--end-of-options` (git 2.24,
+below `MIN_GIT_VERSION`).
 
 ## Status sampling is ephemeral
 
@@ -139,6 +183,80 @@ discipline as the rails, for the same reason.
 itself rather than a worktree, and listing it as one would make the primary
 checkout look removable. That is a rail enforced in the parser, which is the
 right place for it.
+
+## What "changed" means, and why it is not `Status`
+
+`Changes` answers a different question from `Status`, and the two must not be
+confused because they are consulted by different things for opposite purposes.
+`Status` exists to decide **whether a worktree may be deleted**. `Changes` exists
+to decide **whether an agent has done anything worth looking at** — it is what
+`}` and `{` traverse, and what the sidebar's `±` marker draws.
+
+The definition is a union of two things, and both halves are argued from the
+user's question rather than from what is cheap to ask git:
+
+1. **Uncommitted work**, counting modified, staged, untracked and conflicted
+   paths together. Untracked counts for the reason rail 2 counts it: a file an
+   agent has only just written is the most interesting thing it could have done,
+   and no commit-based measure can see it.
+2. **Commits this worktree added**, counted against the ref it was branched from
+   — `Origin::CreatedByArtm::from_ref`, which the caller supplies because only
+   the caller recorded it. An agent that finished its task and committed has
+   done *more* work than one with a dirty tree, and its tree is clean by every
+   uncommitted measure. This is deliberately **not** `has_unpushed_work`: that
+   asks whether committed work exists nowhere else, which is the right question
+   before a deletion and the wrong one here, because an agent whose branch is
+   pushed has still done the work.
+
+Two things deliberately do **not** count. A **stash** is work somebody chose to
+put aside, and `}` sending you to it would be answering a question nobody
+asked. Being **behind** the base ref is something the base did, not something
+the agent did.
+
+A base ref git cannot resolve — a branch somebody deleted, a worktree artm
+adopted — falls back to "commits reachable from no remote" rather than failing.
+The fallback is a worse answer than the range and a far better one than silence.
+
+**Unknown is not clean.** `changes` returns a `Result`, and an error is an
+*unknown*: a path that is not a repository, a worktree removed from under the
+daemon, a `git` that is not installed. There is no `Changes::is_clean`, and
+`Changes` cannot represent "not sampled" — the absence of a `Changes` is what
+says that, so a caller cannot accidentally render no information as a clean
+tree. Everything downstream of this crate carries the same distinction:
+`artmd` omits an unsampled worktree from `WorktreeChanges` entirely, and the
+client draws no marker for one.
+
+### What a sample costs
+
+Two subprocesses: `status --porcelain=v2 --untracked-files=normal` and
+`rev-list --count`. Three differences from `status`, all about what a *poll* may
+cost:
+
+- `--branch` is dropped. The ahead/behind pair it computes is not the number
+  this question wants.
+- `--untracked-files=normal` replaces `=all`, so an untracked directory is one
+  entry instead of being walked to its leaves. A `target/` nobody has ignored is
+  the difference between one line and two hundred thousand. The removal rails
+  keep `=all` because they must not lose a *file*; this is a magnitude for a
+  sidebar, and a directory is a change either way.
+- `stash list` is not run at all, because a stash is not a change by the
+  definition above.
+
+The consequence is that `uncommitted` is a count of porcelain *entries* rather
+than of distinct paths: a path that is both staged and modified again counts
+twice, and an untracked directory counts once however many files are in it.
+Both are stated rather than fixed — this is a magnitude, and a number that is
+occasionally one too high beats a parse that has to decide which half of `MM` to
+believe.
+
+### ENOENT from a spawn is ambiguous
+
+`GitCli::exec` distinguishes a missing `git` binary from a missing working
+directory, because the kernel does not: both arrive as `ErrorKind::NotFound`.
+Naming the wrong one sends somebody to install a git they already have. The
+directory case is routine now that a worktree's status is polled — a removal
+between a poll being scheduled and the fork is exactly it — so the message
+checks which of the two is actually absent.
 
 ## ADR-0009 — track what we made, report the rest; redirect, don't link
 
@@ -154,16 +272,34 @@ visible to artm and acted on only when a user says so explicitly.
 environment variable: it keeps its own locking, nothing on the filesystem is
 tricked, and unsetting the variable undoes it. Symlink and hardlink strategies
 are **opt-in**, because a tool that writes in place will corrupt the donor.
-Overlayfs and bind mounts are **out of scope**: they need privileges, and a
-multiplexer should not be mounting filesystems.
+Overlay and bind mounts as a *sharing* mechanism are **out of scope**: a
+multiplexer should not be arranging for two runs to write the same files through
+different views of them.
 
-> **Half of this ADR has lost its subject.** The redirect-don't-link half was
-> written for the cache layer, which was deleted with `artm-agent` —
-> [ADR-0032](../../SPEC.md#adr-0032--drop-the-cache-layer). It is kept here, and
-> kept numbered, for two reasons: the tracking half is live and governs `Origin`,
-> and the redirection stance is the right default for anything `artm-sandbox`
-> later does about sharing state between runs. If the sandbox adopts it, it
-> should cite this number rather than re-argue it.
+> **The redirect half has its subject back, and one of its reasons was wrong.**
+>
+> This note used to say the redirect-don't-link half had lost its subject when
+> the cache layer was deleted with `artm-agent`
+> ([ADR-0032](../../SPEC.md#adr-0032--drop-the-cache-layer)). It has one again.
+> [the deferred ephemeral root](../../SPEC.md#considered-and-deferred-the-ephemeral-root) gives a run an
+> **ephemeral root**, which means an ephemeral `$HOME`, which means every run
+> re-downloads the cargo registry, the npm cache and the wheels unless something
+> points those tools at a store that survives. **This paragraph is that
+> something**: `CARGO_HOME` and its peers are redirected by environment
+> variable, the tool keeps its own locking, nothing is tricked, and unsetting the
+> variable undoes it. That is a redirection decision and not a cache subsystem,
+> which is exactly the distinction ADR-0032 drew when it deleted one and kept the
+> other.
+>
+> The out-of-scope sentence also carried a claim that expired: it said overlayfs
+> and bind mounts *"need privileges"*. Unprivileged overlay mounting inside a
+> user namespace landed in **Linux 5.11** and `bwrap` exposed it in **0.11.0**,
+> so an ephemeral root would use an overlay and needs no privilege artm does not have. What
+> survives of the sentence is the narrower claim above, which was always the real
+> argument: an overlay used to **isolate** a run is sound, and an overlay used to
+> **share** state between runs is two writers behind one view. Those are
+> different mechanisms wearing one word, and conflating them is how the original
+> sentence came to forbid something useful.
 
 ## Reconciliation
 
@@ -178,9 +314,16 @@ artm's own bookkeeping says.
 
 ## Open decisions
 
-- **This crate has no consumer.** Nothing creates, samples or removes a worktree,
-  because `artm-run` — the turn loop that would — is a `//! placeholder`. Every
-  decision here is implemented and tested; none of it has ever run in anger.
+- **Both halves have a consumer, and only one has ever run.** Creation is
+  called by `artmd`'s `SpawnHarness` and by `artm-agent`'s startup; removal is
+  called by `artm worktree rm`, which samples a status, runs `check_removable`,
+  runs the `worktree.pre_remove` hook and then calls `remove_worktree`. Every
+  test of that sequence drives a scripted backend, so no rail has yet refused a
+  removal a person asked for. **Automatic pruning has no caller at all and is
+  not planned**: artm removes a worktree because somebody asked, which is
+  [artmd's decision](../artmd/SPEC.md#worktrees-and-the-one-destructive-thing-this-daemon-does)
+  and the reason `min_age_ms` and the `explicit` flag are the rails nobody
+  exercises.
 - **The removal path is not integration-tested.** `tests/git_cli.rs` covers
   `version`, `list_worktrees`, `status`, `add_worktree`, `remove_worktree` and
   `prune` against real scratch repositories, but the rails and the backend have
@@ -191,6 +334,6 @@ artm's own bookkeeping says.
 - **`parse_status_v2` does not read lock state.** It is sampled separately, and
   rule 5 depends on it, so the two must be assembled by a caller that does not
   exist yet.
-- **`crates/artm-worktree/src/lib.rs` has an unresolved intra-doc link** to
-  `Origin`, which `cargo doc --workspace --no-deps` reports as a warning. It
-  needs a module path.
+- ~~**`crates/artm-worktree/src/lib.rs` has an unresolved intra-doc link** to
+  `Origin`.~~ **Closed.** `lib.rs` re-exports `Origin` from `worktree`, so the
+  link resolves and the docs gate passes; no module path was needed in the end.

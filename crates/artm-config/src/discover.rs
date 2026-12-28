@@ -86,6 +86,19 @@ impl Paths {
         self.config.join("provider.toml")
     }
 
+    /// Where a credential artm was handed interactively is kept.
+    ///
+    /// One file per vendor, under the user's own config directory, mode 0600.
+    /// It is **not** the config file and never will be: `config.toml` is a
+    /// thing people commit, paste into issues and share between machines, and
+    /// [ADR-0021](../SPEC.md) is the rule that a credential in it is a
+    /// *reference* and never a value. A separate file keeps that rule intact
+    /// while giving the reference somewhere to point.
+    #[must_use]
+    pub fn credential_file(&self, vendor: &str) -> PathBuf {
+        self.config.join("credentials").join(vendor)
+    }
+
     #[must_use]
     pub fn sandbox_file(&self) -> PathBuf {
         self.config.join("sandbox.toml")

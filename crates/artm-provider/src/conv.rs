@@ -103,9 +103,21 @@ impl ToolSet {
                         "type": "string",
                         "description": "The question, in full. The human may not \
                                         have been watching."
+                    },
+                    // Required and nullable rather than optional: OpenAI's
+                    // strict mode requires every property, and one schema for
+                    // both vendors is one schema to reason about. No
+                    // `maxItems`: strict mode does not take array constraints,
+                    // so the cap is `interpret`'s. See `ASK_OPTIONS_MAX`.
+                    "options": {
+                        "anyOf": [
+                            { "type": "array", "items": { "type": "string" } },
+                            { "type": "null" }
+                        ],
+                        "description": "Answers the human can pick from, when the question has a few likely ones: short, distinct, in the order to show them. At most 9. null when the answer is open-ended. The human can always answer in their own words instead."
                     }
                 },
-                "required": ["question"],
+                "required": ["question", "options"],
                 "additionalProperties": false
             }
         }));
@@ -176,7 +188,7 @@ impl OutputBrief {
 /// `static_part` is identical for every turn of every run that shares a
 /// harness. `volatile_part` is whatever is true only of this turn. Both are
 /// sent; only the first is marked cacheable.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SystemPrompt {
     /// The contract: what the agent is, what the tools mean, how a turn ends.
     pub static_part: String,
@@ -377,6 +389,33 @@ impl Conversation {
         Self { system, messages: vec![Message::user_text(task)] }
     }
 
+    /// Rebuild a conversation from a persisted transcript.
+    ///
+    /// This is the **only** way to construct a `Conversation` from data rather
+    /// than by appending, and it is a named constructor rather than a derived
+    /// `Deserialize` on purpose. A blanket `Deserialize` can build any shape,
+    /// including a truncated one, which is exactly the back door this type's
+    /// append-only design exists to not have: there is no `remove`, no
+    /// `truncate` and no `messages_mut`, and a deserialiser would be all three
+    /// at once.
+    ///
+    /// So the door is one function, it says what it does in its name, and it
+    /// [`validate`](Self::validate)s on the way in — because a transcript that
+    /// cannot be sent should fail here, where the caller can report a run as
+    /// unrecoverable, rather than as a 400 in the middle of the first turn
+    /// after a restart.
+    ///
+    /// See [`crate::transcript`] and
+    /// [ADR-0040](../../../SPEC.md).
+    pub fn restore(
+        system: SystemPrompt,
+        messages: Vec<Message>,
+    ) -> std::result::Result<Self, String> {
+        let conv = Self { system, messages };
+        conv.validate()?;
+        Ok(conv)
+    }
+
     #[must_use]
     pub const fn system(&self) -> &SystemPrompt {
         &self.system
@@ -407,6 +446,96 @@ impl Conversation {
         self.messages.push(message);
     }
 
+    /// Rebuild a conversation that was **suspended**, which may end on an
+    /// assistant turn nobody has answered yet.
+    ///
+    /// [`Self::restore`] validates, and validation is a *sendability* check:
+    /// this generation rejects a conversation ending on an assistant message
+    /// as a prefill. That is the right door for a conversation about to be
+    /// sent and the wrong one for a conversation being recovered, because a
+    /// suspended run legitimately holds exactly that shape — `record_decision`
+    /// appends the assistant turn, and the conversation stays un-sendable
+    /// until [`crate::conv::Message::tool_result`]s arrive through `answer`.
+    ///
+    /// So `restore` was stricter than the type's own invariant, and the
+    /// consequence was that a run killed **mid-turn** — the case recovery
+    /// exists for — could not be read back at all. The alternative considered
+    /// was to drop the trailing assistant turn, which is safe (a prefix is not
+    /// an edit) and loses the question: a model that had just called
+    /// `ask_user` would have its question discarded, the person would answer a
+    /// question no longer in the conversation, and the model would see a bare
+    /// reply to nothing.
+    ///
+    /// Returns the conversation and the `tool_use` ids of that trailing turn,
+    /// which are what the resumed run owes an answer to. An empty list means
+    /// the conversation ends on a user message and is sendable as it stands.
+    pub fn restore_suspended(
+        system: SystemPrompt,
+        messages: Vec<Message>,
+    ) -> std::result::Result<(Self, Vec<String>), String> {
+        let conv = Self { system, messages };
+        conv.validate_shape()?;
+        let pending = conv.unanswered_tool_use_ids();
+        Ok((conv, pending))
+    }
+
+    /// The structural half of [`Self::validate`]: a first user message and
+    /// alternating roles, with no opinion about what the last one is.
+    fn validate_shape(&self) -> std::result::Result<(), String> {
+        let Some(first) = self.messages.first() else {
+            return Err("a conversation with no messages cannot be recovered".into());
+        };
+        if first.role != Role::User {
+            return Err("a conversation must begin with a user message".into());
+        }
+        self.check_alternation_and_content()
+    }
+
+    /// Roles alternate, and no message is empty.
+    ///
+    /// An empty `content` array is a 400 on the next request whichever role
+    /// carries it, and it used to arrive two ways: a refused turn recorded as
+    /// an assistant message with nothing in it, and the user message that then
+    /// answered no tool calls. Both are now never pushed; this is what says so
+    /// when something else tries.
+    fn check_alternation_and_content(&self) -> std::result::Result<(), String> {
+        if let Some(i) = self.messages.iter().position(|m| m.content.is_empty()) {
+            return Err(format!(
+                "message {i} ({:?}) has no content, which the API rejects",
+                self.messages[i].role
+            ));
+        }
+        for (i, pair) in self.messages.windows(2).enumerate() {
+            if pair[0].role == pair[1].role {
+                return Err(format!(
+                    "messages {i} and {} are both {:?}: roles must alternate",
+                    i + 1,
+                    pair[0].role
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// The `tool_use` ids of a trailing assistant turn, which nothing has
+    /// answered.
+    ///
+    /// Empty unless the conversation ends on an assistant message, because a
+    /// `tool_use` in any earlier turn was answered by the user message after
+    /// it — that pairing is what the API requires and what `answer` maintains.
+    fn unanswered_tool_use_ids(&self) -> Vec<String> {
+        let Some(last) = self.messages.last() else { return Vec::new() };
+        if last.role != Role::Assistant {
+            return Vec::new();
+        }
+        last.content
+            .iter()
+            .filter(|b| b.get("type").and_then(Value::as_str) == Some("tool_use"))
+            .filter_map(|b| b.get("id").and_then(Value::as_str))
+            .map(ToOwned::to_owned)
+            .collect()
+    }
+
     /// Whether the conversation is in a shape the API will accept: it ends on a
     /// user message, and no two adjacent messages share a role.
     ///
@@ -424,16 +553,7 @@ impl Conversation {
                     .into(),
             );
         }
-        for (i, pair) in self.messages.windows(2).enumerate() {
-            if pair[0].role == pair[1].role {
-                return Err(format!(
-                    "messages {i} and {} are both {:?}: roles must alternate",
-                    i + 1,
-                    pair[0].role
-                ));
-            }
-        }
-        Ok(())
+        self.check_alternation_and_content()
     }
 
     /// The `messages` array, with the sliding cache breakpoint in place.
@@ -707,5 +827,22 @@ mod tests {
         assert_eq!(m.content[0]["is_error"], true);
         let ok = Message::tool_result("toolu_1", "fine", false);
         assert!(ok.content[0].get("is_error").is_none());
+    }
+
+    /// An empty message is a 400 on the next request, so neither door lets one
+    /// in: not the sendability check, and not recovery.
+    #[test]
+    fn a_message_with_no_content_is_rejected() {
+        let mut c = Conversation::new(
+            SystemPrompt::harness(ToolSet::full(), Budget::default().into()),
+            "fix the build",
+        );
+        c.push_assistant(Vec::new());
+        c.push(Message::user_text("carry on"));
+        let e = c.validate().expect_err("an empty assistant message");
+        assert!(e.contains("no content"), "{e}");
+        let e = Conversation::restore_suspended(c.system().clone(), c.messages().to_vec())
+            .expect_err("and recovery refuses it too");
+        assert!(e.contains("no content"), "{e}");
     }
 }

@@ -27,6 +27,55 @@ pub const DEFAULT_SESSION: &str = "default";
 /// geometry — see `crates/artm/SPEC.md`, "Nesting".
 pub const SESSION_ENV: &str = "ARTM_SESSION";
 
+/// The environment variable the daemon exports into every pane, naming the
+/// pane itself — and the one a harness reports its state through.
+///
+/// Its value is opaque to everything but this module: the daemon mints it with
+/// [`agent_token`] and reads it back with [`parse_agent_token`], and a harness
+/// passes it along without looking inside. That is not ceremony, it is the
+/// bug this exists to make impossible: a [`PaneId`](artm_core::PaneId) comes
+/// from a *per-session* slot map, so the first pane of every session shares an
+/// id, and a report arrives from a short-lived client that is attached to
+/// nothing and so cannot have its pane resolved the way an attached client's
+/// is. The token names the session and the pane together.
+pub const AGENT_ENV: &str = "ARTM_AGENT";
+
+/// The environment variable the daemon exports into a harness it spawns,
+/// naming the run directory that run is to write in.
+///
+/// **This is what joins a daemon's run id to the transcript on disk.** An agent
+/// started by hand names its directory after its pid, which nothing else knows,
+/// so a run the daemon lost could be carried on only by somebody who went
+/// looking for it. A directory the daemon chose is one it can hand back: a
+/// harness that finds a transcript already in it carries that conversation on
+/// rather than starting a new one — which is how `R` on a lost run resumes it.
+/// A harness that writes no transcript ignores it.
+pub const RUN_DIR_ENV: &str = "ARTM_RUN_DIR";
+
+/// Mint the value of [`AGENT_ENV`] for one pane.
+///
+/// Hex, dotted, and deliberately not a format anybody is invited to build by
+/// hand: the two numbers are the packed ids, which carry a generation, so a
+/// token for a pane that has since been closed and its slot reused does not
+/// resolve to the new one.
+#[must_use]
+pub fn agent_token(session: artm_core::SessionId, pane: artm_core::PaneId) -> String {
+    format!("{:x}.{:x}", session.raw(), pane.raw())
+}
+
+/// Read a token back, or `None` if it is not one this daemon minted.
+///
+/// Every failure is the same answer — the caller says "no such agent" and
+/// names the token — because a malformed token and a token from another
+/// daemon's session are the same thing from here: not something to resolve.
+#[must_use]
+pub fn parse_agent_token(token: &str) -> Option<(artm_core::SessionId, artm_core::PaneId)> {
+    let (session, pane) = token.split_once('.')?;
+    let session = u64::from_str_radix(session, 16).ok()?;
+    let pane = u64::from_str_radix(pane, 16).ok()?;
+    Some((artm_core::SessionId::from_raw(session)?, artm_core::PaneId::from_raw(pane)?))
+}
+
 /// Where the daemon listens.
 ///
 /// The directory is expected to be mode 0700 and owned by the user; the daemon
@@ -134,11 +183,19 @@ pub fn hello_ok(n: &Negotiated, version: &str, client_id: ClientId) -> DaemonMsg
 }
 
 /// Read the daemon's reply, turning a refusal into an error.
-pub fn finish(reply: &DaemonMsg, codec: Codec) -> Result<Negotiated> {
+///
+/// `offered` is what this client put in its `Hello`. The agreed features are
+/// the daemon's answer *intersected with* that offer, and the minor is capped
+/// at this build's: a daemon that claims a capability the client never
+/// advertised — a bug, or a peer that is not the daemon it says it is — must
+/// not switch on a code path the client did not ask for.
+pub fn finish(reply: &DaemonMsg, codec: Codec, offered: Features) -> Result<Negotiated> {
     match reply {
-        DaemonMsg::HelloOk { proto_minor, features, .. } => {
-            Ok(Negotiated { features: *features, codec, proto_minor: *proto_minor })
-        }
+        DaemonMsg::HelloOk { proto_minor, features, .. } => Ok(Negotiated {
+            features: *features & offered,
+            codec,
+            proto_minor: (*proto_minor).min(PROTO_MINOR),
+        }),
         DaemonMsg::HelloErr { reason } => Err(artm_core::Error::protocol(match reason {
             HelloError::BadMagic => {
                 "the daemon did not recognise this as an artm client".to_owned()
@@ -166,6 +223,41 @@ mod tests {
 
     fn client_hello(codec: Codec, features: Features) -> ClientMsg {
         hello(codec, features, "test")
+    }
+
+    /// The property the token exists for: a pane is named unambiguously, even
+    /// though a `PaneId` on its own is not unique across sessions.
+    #[test]
+    fn an_agent_token_round_trips_and_carries_its_session() {
+        let session = artm_core::SessionId::from_parts(2, 1);
+        let pane = artm_core::PaneId::from_parts(0, 1);
+        let token = agent_token(session, pane);
+        assert_eq!(parse_agent_token(&token), Some((session, pane)));
+
+        // The first pane of two different sessions shares a `PaneId`, which is
+        // exactly why the token names both.
+        let other = artm_core::SessionId::from_parts(3, 1);
+        assert_ne!(agent_token(other, pane), token);
+    }
+
+    /// A token this daemon did not mint is not something to resolve, and every
+    /// way of being wrong gets the same answer.
+    #[test]
+    fn a_token_that_is_not_one_resolves_to_nothing() {
+        for bad in ["", ".", "1", "1.", ".1", "zz.1", "1.zz", "0.1", "1.0", "1.1.1"] {
+            assert_eq!(parse_agent_token(bad), None, "{bad:?} must not resolve");
+        }
+    }
+
+    /// A pane's slot is reused once it is closed, and a stale token must not
+    /// land on whatever took its place.
+    #[test]
+    fn a_token_for_a_closed_pane_does_not_resolve_to_its_successor() {
+        let session = artm_core::SessionId::from_parts(1, 1);
+        let old = artm_core::PaneId::from_parts(4, 1);
+        let new = artm_core::PaneId::from_parts(4, 2);
+        assert_eq!(parse_agent_token(&agent_token(session, old)), Some((session, old)));
+        assert_ne!(parse_agent_token(&agent_token(session, old)), Some((session, new)));
     }
 
     /// The property that makes an incompatible client fail early and legibly.
@@ -296,7 +388,7 @@ mod tests {
     fn finish_turns_a_refusal_into_an_actionable_message() {
         let reply =
             DaemonMsg::HelloErr { reason: HelloError::MajorMismatch { daemon: 1, client: 0 } };
-        let err = finish(&reply, Codec::Postcard).unwrap_err();
+        let err = finish(&reply, Codec::Postcard, Features::all()).unwrap_err();
         let text = err.to_string();
         assert!(text.contains("protocol mismatch"), "{text}");
         assert!(text.contains("kill-server"), "the error should say what to do: {text}");
@@ -310,6 +402,22 @@ mod tests {
             proto_minor: PROTO_MINOR,
         };
         let ok = hello_ok(&n, "0.0.1", ClientId::from_parts(0, 1));
-        assert_eq!(finish(&ok, Codec::Postcard).unwrap(), n);
+        assert_eq!(finish(&ok, Codec::Postcard, Features::EVENTS).unwrap(), n);
+    }
+
+    /// A daemon that agrees to more than was offered is clamped to the offer,
+    /// and a minor newer than this build is clamped to this build's.
+    #[test]
+    fn finish_keeps_only_the_features_the_client_offered() {
+        let n = Negotiated {
+            features: Features::EVENTS | Features::PASSTHROUGH,
+            codec: Codec::Postcard,
+            proto_minor: PROTO_MINOR + 1,
+        };
+        let ok = hello_ok(&n, "0.0.1", ClientId::from_parts(0, 1));
+        let got = finish(&ok, Codec::Postcard, Features::EVENTS).unwrap();
+        assert_eq!(got.features, Features::EVENTS);
+        assert!(!got.allows(Features::PASSTHROUGH));
+        assert_eq!(got.proto_minor, PROTO_MINOR);
     }
 }

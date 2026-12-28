@@ -71,6 +71,9 @@ struct Harness {
     events: Vec<ShellEvent>,
     cwd: PathBuf,
     now: Instant,
+    /// What the rc reports as bash's `$$` and process group on each prompt
+    /// record. `None` plays an older rc that reported neither.
+    self_ids: Option<(i32, i32)>,
 }
 
 impl Harness {
@@ -108,6 +111,7 @@ impl Harness {
             events: Vec::new(),
             cwd: dir,
             now: Instant::now(),
+            self_ids: None,
         }
     }
 
@@ -136,7 +140,8 @@ impl Harness {
             self.pty(b"$ ");
         }
         let cwd = self.cwd.display().to_string();
-        self.ctl(&format!("A {seq} human '{cwd}' 12345"));
+        let ids = self.self_ids.map_or_else(String::new, |(p, g)| format!(" {p} {g}"));
+        self.ctl(&format!("A {seq} human '{cwd}' 12345{ids}"));
     }
 
     /// Bring the shell up to its first prompt.
@@ -214,6 +219,19 @@ impl Harness {
             }
         }
         acted
+    }
+
+    /// Run a dispatched turn to its end record and stop there, before bash
+    /// draws the prompt that follows it.
+    fn step_without_prompt(&mut self, seq: TurnSeq) {
+        let written = self.sup.written(self.handle).unwrap_or_default().to_vec();
+        self.consumed = written.len();
+        self.pty(format!(" __artm_turn {seq}\n").as_bytes());
+        self.ctl(&format!("C {seq} agent -"));
+        self.pty(format!("\x1b]133;C;artm={NONCE}:{seq}\x07").as_bytes());
+        self.pty(b"/tmp\n");
+        self.pty(format!("\x1b]133;D;0;artm={NONCE}:{seq}\x07").as_bytes());
+        self.ctl(&format!("E {seq} 0 -"));
     }
 
     fn run_behaviour(&mut self, seq: TurnSeq, b: Behaviour) {
@@ -491,23 +509,52 @@ fn a_turn_running_alongside_a_live_job_says_its_text_may_be_contaminated() {
     assert_eq!(t.contaminated_by.len(), 1, "the live job is named");
 }
 
-#[test]
-fn a_detached_job_that_outlives_the_policy_is_killed_and_the_rule_is_named() {
+/// A shell whose pids are host pids, whose rc reports `$$` = `SHELL`, and
+/// whose one detached job (`J n 4242 4243`) is a real child of it.
+const SHELL: i32 = 777;
+
+fn host_harness(tag: &str, confirm_job: bool) -> Harness {
     let mut h = Harness::with_config(
-        "policy",
+        tag,
         64,
         ShellConfig {
             jobs: artm_shell::JobPolicy { max_detached: 4, max_lifetime: Duration::from_secs(60) },
+            host_pids: true,
             ..ShellConfig::default()
         },
     );
+    h.self_ids = Some((SHELL, SHELL));
+    if confirm_job {
+        h.sup.add_job(4243, 4242, SHELL);
+    }
     h.start();
+    h
+}
+
+fn detach_one(h: &mut Harness) {
     h.expect(Behaviour::Hang);
     h.dispatch("sleep 9999", Some(Duration::from_secs(1)));
     h.run();
     h.advance(Duration::from_secs(2));
     h.run();
     assert_eq!(h.shell.live_jobs(), 1);
+}
+
+fn finished_with(h: &Harness) -> Vec<artm_shell::JobOutcome> {
+    h.events
+        .iter()
+        .filter_map(|e| match e {
+            ShellEvent::JobFinished(_, o) => Some(o.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_detached_job_that_outlives_the_policy_is_killed_and_the_rule_is_named() {
+    let mut h = host_harness("policy", true);
+    detach_one(&mut h);
+    assert!(h.shell.job_fd(artm_shell::JobId(1)).is_some(), "confirmed at detach");
 
     h.advance(Duration::from_secs(120));
     assert_eq!(h.shell.live_jobs(), 0, "the ceiling bit");
@@ -523,6 +570,132 @@ fn a_detached_job_that_outlives_the_policy_is_killed_and_the_rule_is_named() {
     let pg = h.sup.pgrp_signals(h.handle).unwrap_or_default();
     assert_eq!(pg.len(), 1, "{pg:?}");
     assert_eq!(pg[0].0, 4242, "the job's pgid, not the shell's");
+    assert!(h.shell.job_fd(artm_shell::JobId(1)).is_none(), "and the pidfd is let go");
+}
+
+#[test]
+fn a_job_whose_leader_already_exited_is_abandoned_and_its_group_number_is_not_signalled() {
+    // The leader exited and was reaped: its pid -- and so the group id equal to
+    // it -- is free to belong to anybody now.
+    let mut h = host_harness("exited", true);
+    detach_one(&mut h);
+    h.sup.end_job(4243);
+
+    h.advance(Duration::from_secs(120));
+    assert_eq!(h.shell.live_jobs(), 0);
+    assert!(h.sup.pgrp_signals(h.handle).unwrap_or_default().is_empty(), "nothing signalled");
+    assert!(
+        matches!(finished_with(&h)[..], [artm_shell::JobOutcome::Abandoned { .. }]),
+        "never reported as a kill artm did not make: {:?}",
+        h.events
+    );
+}
+
+#[test]
+fn a_job_that_is_not_the_shells_child_is_never_confirmed_or_signalled() {
+    // The J record names pid 4243, but the process with that pid is in another
+    // group or has another parent: a recycled pid.
+    let mut h = host_harness("recycled", false);
+    h.sup.add_job(4243, 4242, SHELL + 1);
+    detach_one(&mut h);
+    assert!(h.shell.job_fd(artm_shell::JobId(1)).is_none());
+
+    h.advance(Duration::from_secs(120));
+    assert!(h.sup.pgrp_signals(h.handle).unwrap_or_default().is_empty());
+    assert!(matches!(finished_with(&h)[..], [artm_shell::JobOutcome::Abandoned { .. }]));
+}
+
+#[test]
+fn under_an_isolated_pid_namespace_no_job_is_watched_or_signalled_by_pid() {
+    // The default: the shell's pids are not host pids. 4242 and 4243 are
+    // numbers in the sandbox's own numbering, and the same numbers on the host
+    // are somebody else.
+    let mut h = Harness::with_config(
+        "isolated",
+        64,
+        ShellConfig {
+            jobs: artm_shell::JobPolicy { max_detached: 4, max_lifetime: Duration::from_secs(60) },
+            ..ShellConfig::default()
+        },
+    );
+    assert!(!ShellConfig::default().host_pids, "the safe reading is the default");
+    h.self_ids = Some((2, 2));
+    h.sup.add_job(4243, 4242, 2);
+    h.start();
+    detach_one(&mut h);
+
+    let detached = h.events.iter().find_map(|e| match e {
+        ShellEvent::JobDetached { pgid, leader, .. } => Some((*pgid, *leader)),
+        _ => None,
+    });
+    assert_eq!(detached, Some((None, None)), "no namespace-local pid leaves the core");
+    assert!(h.shell.job_fd(artm_shell::JobId(1)).is_none());
+
+    h.advance(Duration::from_secs(120));
+    assert_eq!(h.shell.live_jobs(), 0, "the ceiling still ends artm's tracking");
+    assert!(h.sup.pgrp_signals(h.handle).unwrap_or_default().is_empty());
+    assert!(matches!(finished_with(&h)[..], [artm_shell::JobOutcome::Abandoned { .. }]));
+}
+
+#[test]
+fn the_shells_own_group_comes_from_the_rc_and_not_from_the_supervisors_pid() {
+    // Under a sandbox the supervisor's pid is the launcher's (here 1000-ish),
+    // and bash is 777. A builtin loop leaves bash itself in the foreground; the
+    // ladder must never signal that group, and must not error out of the
+    // driver either -- it runs to its end and reports the shell broken.
+    let mut h = host_harness("selfpgrp", false);
+    assert_ne!(h.sup.pid(h.handle), Some(SHELL));
+    assert_eq!(h.shell.shell_pgrp(), Some(SHELL));
+
+    h.expect(Behaviour::Hang);
+    h.dispatch("while :; do :; done", None);
+    h.run();
+    h.sup.set_foreground_pgrp(h.handle, SHELL);
+
+    let refused = h.shell.interrupt(&mut h.sup, artm_shell::InterruptLevel::Term);
+    assert!(matches!(refused, Err(artm_core::Error::Refused(_))), "{refused:?}");
+
+    // ^C, then ^\, then the two signal rungs -- both skipped -- then broken.
+    h.shell.interrupt(&mut h.sup, artm_shell::InterruptLevel::Int).expect("^C is a keystroke");
+    for _ in 0..6 {
+        h.advance(Duration::from_secs(5));
+    }
+    assert!(h.sup.pgrp_signals(h.handle).unwrap_or_default().is_empty(), "bash never signalled");
+    assert!(h.has_event(|e| matches!(e, ShellEvent::Broken { .. })), "{:?}", h.events);
+}
+
+#[test]
+fn the_shell_in_the_foreground_is_not_a_command_blocked_on_input() {
+    // `check_stdin_block` compares against the shell's group as reported, not
+    // the supervisor's pid, which would call bash's own idle a blocked read.
+    let mut h = host_harness("selfstdin", false);
+    h.expect(Behaviour::Hang);
+    h.dispatch("something", None);
+    h.run();
+    h.sup.set_foreground_pgrp(h.handle, SHELL);
+    h.advance(Duration::from_secs(30));
+    assert!(!h.has_event(|e| matches!(e, ShellEvent::AwaitingStdin { .. })), "{:?}", h.events);
+}
+
+#[test]
+fn a_turn_whose_end_mark_never_arrived_is_not_reported_certain() {
+    // The control channel says the turn ended, but the in-band end mark was
+    // swallowed -- by an unterminated escape, say -- and so may whatever came
+    // with it.
+    let mut h = Harness::new("nodmark", 64);
+    h.start();
+    h.expect(Behaviour::Hang);
+    let seq = h.dispatch("printf 'x'", None);
+    h.run();
+    h.running = None;
+    h.ctl(&format!("E {seq} 0 -"));
+    match h.last_outcome() {
+        TurnOutcome::Finished { exit, text, .. } => {
+            assert_eq!(*exit, 0);
+            assert_ne!(text.confidence, Confidence::Certain);
+        }
+        other => panic!("{other:?}"),
+    }
 }
 
 #[test]
@@ -613,7 +786,7 @@ fn a_question_never_touches_the_shell() {
     let before = h.sup.written(h.handle).unwrap_or_default().len();
 
     let req = TurnRequest {
-        intent: TurnIntent::Question { text: "which database?".into() },
+        intent: TurnIntent::Question { text: "which database?".into(), options: Vec::new() },
         description: "asking".into(),
         budget: Budget::default(),
     };
@@ -696,6 +869,69 @@ fn taking_over_a_running_turn_is_refused_until_it_is_interrupted() {
     h.shell.acquire_human(me, h.now).expect("now it is free");
 }
 
+/// `shell.interrupt_max`: the ladder starts at ^C and stops at the ceiling the
+/// caller set, rather than climbing to SIGKILL regardless.
+#[test]
+fn the_interrupt_ladder_stops_at_the_ceiling_it_was_given() {
+    let mut h = Harness::new("ceiling", 64);
+    h.start();
+    h.expect(Behaviour::Hang);
+    h.dispatch("trap '' INT QUIT; sleep 300", None);
+    h.run();
+    // A command is in the foreground, and it ignores every keystroke: the
+    // fake shell is not stepped, so nothing answers the ^C.
+    h.sup.set_foreground_pgrp(h.handle, 9999);
+    let before = h.sup.written(h.handle).unwrap_or_default().len();
+
+    h.shell
+        .interrupt_up_to(
+            &mut h.sup,
+            artm_shell::InterruptLevel::Int,
+            artm_shell::InterruptLevel::Quit,
+        )
+        .expect("interrupt");
+    for _ in 0..6 {
+        h.advance(Duration::from_secs(3));
+    }
+    let written = h.sup.written(h.handle).unwrap_or_default()[before..].to_vec();
+    assert_eq!(written, vec![0x03, 0x1c], "^C, then ^\\, and no further");
+    assert!(
+        h.sup.pgrp_signals(h.handle).unwrap_or_default().is_empty(),
+        "no SIGTERM or SIGKILL past a Quit ceiling"
+    );
+    assert!(!h.has_event(|e| matches!(e, ShellEvent::Broken { .. })), "{:?}", h.events);
+}
+
+/// The deadline fires just as the command ends: the shell is back in the
+/// foreground and the next rung is refused. That is a finished turn, not an
+/// error out of `on_deadline`.
+#[test]
+fn escalating_into_a_shell_already_back_at_its_prompt_is_not_an_error() {
+    let mut h = Harness::new("ceiling-late", 64);
+    h.start();
+    h.expect(Behaviour::Hang);
+    h.dispatch("sleep 300", None);
+    h.run();
+    h.sup.set_foreground_pgrp(h.handle, 9999);
+    h.shell
+        .interrupt_up_to(
+            &mut h.sup,
+            artm_shell::InterruptLevel::Quit,
+            artm_shell::InterruptLevel::Kill,
+        )
+        .expect("interrupt");
+    // The command ended; the shell's own group is in the foreground again.
+    let shell = h.sup.pid(h.handle).expect("the mock has a pid");
+    h.sup.set_foreground_pgrp(h.handle, shell);
+    h.advance(Duration::from_secs(3));
+    h.advance(Duration::from_secs(3));
+    assert!(
+        h.sup.pgrp_signals(h.handle).unwrap_or_default().is_empty(),
+        "the shell's own group is never signalled"
+    );
+    assert!(!h.has_event(|e| matches!(e, ShellEvent::Broken { .. })), "{:?}", h.events);
+}
+
 #[test]
 fn a_command_blocked_on_terminal_input_is_surfaced() {
     // The state the whole product exists to notice -- and here it is observed
@@ -766,4 +1002,33 @@ fn the_cwd_is_tracked_from_the_control_channel() {
     assert_eq!(h.shell.cwd(), Some(PathBuf::from("/somewhere/else").as_path()));
     assert_ne!(h.shell.cwd().map(PathBuf::from), was);
     assert!(h.has_event(|e| matches!(e, ShellEvent::Cwd(_))));
+}
+
+/// A turn is over at its end record, and the shell is at rest only at the
+/// prompt record after it. In between, a second dispatch is refused — which
+/// is why `artm_run::DriverShell` steps the shell until `at_prompt` before it
+/// dispatches, rather than trusting that a finished turn means a free shell.
+#[test]
+fn a_finished_turn_is_not_a_shell_at_a_prompt_until_the_prompt_record() {
+    let mut h = Harness::new("settle", 4096);
+    h.start();
+    let seq = h.dispatch("pwd", None);
+    h.step_without_prompt(seq);
+    assert!(
+        h.events.iter().any(|e| matches!(e, ShellEvent::TurnEnded(s, _) if *s == seq)),
+        "the turn ended: {:?}",
+        h.events
+    );
+    assert!(!h.shell.at_prompt(), "but no prompt has been drawn yet");
+    let req = TurnRequest {
+        intent: TurnIntent::Command { command: "ls".into(), async_after: None },
+        description: "a turn".into(),
+        budget: Budget::default(),
+    };
+    let refused = h.shell.dispatch(&mut h.sup, &req, h.now);
+    assert!(matches!(&refused, Err(e) if e.to_string().contains("not at a prompt")), "{refused:?}");
+
+    h.prompt(seq.0, true);
+    assert!(h.shell.at_prompt());
+    h.shell.dispatch(&mut h.sup, &req, h.now).expect("at a prompt, the next turn goes");
 }

@@ -39,6 +39,7 @@ pub struct Client<D: Duplex> {
     pending: Option<Handshake>,
     negotiated: Option<Negotiated>,
     client_id: Option<artm_core::ClientId>,
+    daemon_version: Option<String>,
 }
 
 impl<D: Duplex> Client<D> {
@@ -49,7 +50,16 @@ impl<D: Duplex> Client<D> {
             pending: None,
             negotiated: None,
             client_id: None,
+            daemon_version: None,
         }
+    }
+
+    /// What the daemon said it was in its `HelloOk`, `0.1.3+<id>`, once the
+    /// handshake has settled. Held against this client's own build by
+    /// [`crate::build::compare`].
+    #[must_use]
+    pub fn daemon_version(&self) -> Option<&str> {
+        self.daemon_version.as_deref()
     }
 
     #[must_use]
@@ -98,15 +108,19 @@ impl<D: Duplex> Client<D> {
             Error::protocol("settle() was called before a Hello was offered".to_owned())
         })?;
         let reply = self.conn.recv_reply()?;
-        let negotiated = artm_proto::handshake::finish(&reply, pending.codec)?;
-        if let DaemonMsg::HelloOk { client_id, .. } = reply {
+        let negotiated = artm_proto::handshake::finish(&reply, pending.codec, pending.offered)?;
+        if let DaemonMsg::HelloOk { client_id, features, daemon_version, .. } = reply {
             self.client_id = Some(client_id);
-        }
-        if !pending.offered.contains(negotiated.features) {
-            return Err(Error::protocol(format!(
-                "the daemon agreed to {:?}, which is more than this client offered ({:?})",
-                negotiated.features, pending.offered
-            )));
+            self.daemon_version = Some(daemon_version);
+            // `finish` already clamps to the offer; this client goes further
+            // and refuses a daemon whose arithmetic is wrong.
+            if !pending.offered.contains(features) {
+                return Err(Error::protocol(format!(
+                    "the daemon agreed to {features:?}, which is more than this client offered \
+                     ({:?})",
+                    pending.offered
+                )));
+            }
         }
         self.negotiated = Some(negotiated);
         self.pending = None;
@@ -236,6 +250,19 @@ fn variant_name(msg: &ClientMsg) -> &'static str {
         ClientMsg::RunControl { .. } => "RunControl",
         ClientMsg::CheckProvider { .. } => "CheckProvider",
         ClientMsg::Wait { .. } => "Wait",
+        ClientMsg::ListSessionPaths => "ListSessionPaths",
+        ClientMsg::ReportAgentState { .. } => "ReportAgentState",
+        ClientMsg::ListAgents => "ListAgents",
+        ClientMsg::SpawnHarness { .. } => "SpawnHarness",
+        ClientMsg::SpawnHarnessTask { .. } => "SpawnHarnessTask",
+        ClientMsg::SpawnWith { .. } => "SpawnWith",
+        ClientMsg::ListWorktrees => "ListWorktrees",
+        ClientMsg::ListWorktreeChanges => "ListWorktreeChanges",
+        ClientMsg::RemoveWorktree { .. } => "RemoveWorktree",
+        ClientMsg::CheckedAgentReport { .. } => "CheckedAgentReport",
+        ClientMsg::ListAgentNotes => "ListAgentNotes",
+        ClientMsg::ReportAgentTokens { .. } => "ReportAgentTokens",
+        ClientMsg::ListAgentTokens => "ListAgentTokens",
     }
 }
 
@@ -263,7 +290,14 @@ pub fn caps_from(size: Size, caps: artm_term::TermCaps) -> ClientCaps {
 /// that get quantised away locally, paid for on the socket for nothing.
 #[must_use]
 pub fn features_for(caps: artm_term::TermCaps) -> Features {
-    let mut f = Features::EVENTS | Features::SCROLLBACK;
+    // Everything the build supports, less what the terminal decides. Starting
+    // from a short hand-written list is how this offer fell behind: it was
+    // written before `AGENT_STATE` and nine other bits existed, and nothing
+    // made it learn about them. See
+    // `the_terminal_narrows_the_offer_and_nothing_else_does`.
+    let terminal =
+        Features::TRUECOLOR | Features::SYNC_OUTPUT | Features::MOUSE_SGR | Features::KITTY_KBD;
+    let mut f = Features::client_default() & !terminal;
     if caps.truecolor {
         f |= Features::TRUECOLOR;
     }
@@ -323,6 +357,7 @@ mod tests {
         assert_eq!(n.features, Features::client_default() & Features::daemon_default());
         assert_eq!(c.negotiated(), Some(&n));
         assert!(c.client_id().is_some(), "the daemon's client id must be kept for later requests");
+        assert!(c.daemon_version().is_some(), "and its version, which names its build");
     }
 
     #[test]
@@ -542,6 +577,7 @@ mod tests {
             mouse: true,
             kitty_kbd: true,
             scroll_region: true,
+            unicode: true,
         };
         let f = features_for(good);
         assert!(f.contains(Features::TRUECOLOR | Features::SYNC_OUTPUT | Features::MOUSE_SGR));
@@ -549,6 +585,34 @@ mod tests {
             Features::client_default().contains(f & !Features::KITTY_KBD),
             "a capable terminal must not offer more than the client build supports"
         );
+    }
+
+    /// The interactive client offers everything this build supports that does
+    /// not depend on the terminal. It used to offer `EVENTS | SCROLLBACK` and
+    /// nothing else, having been written before `AGENT_STATE`, `SESSION_PATHS`
+    /// and `WORKTREE_ADMIN` existed. So `artm attach` never asked for the agent
+    /// listing, and an agent spawned before you attached was drawn as an
+    /// unlabelled `◌? run:N` for as long as it stayed quiet. Every test drove
+    /// the loop with `client_default()`, which is why none of them noticed.
+    #[test]
+    fn the_terminal_narrows_the_offer_and_nothing_else_does() {
+        let terminal =
+            Features::TRUECOLOR | Features::SYNC_OUTPUT | Features::MOUSE_SGR | Features::KITTY_KBD;
+        for caps in [
+            artm_term::TermCaps::minimal(),
+            artm_term::TermCaps {
+                truecolor: true,
+                sync_output: true,
+                mouse: true,
+                kitty_kbd: true,
+                scroll_region: true,
+                unicode: true,
+            },
+        ] {
+            let f = features_for(caps);
+            let missing = (Features::client_default() & !terminal) & !f;
+            assert!(missing.is_empty(), "the attach client does not offer {missing:?}");
+        }
     }
 
     #[test]

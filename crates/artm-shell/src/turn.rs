@@ -36,7 +36,12 @@ pub enum TurnIntent {
         async_after: Option<Duration>,
     },
     /// Ask the human something and wait. Never reaches the shell.
-    Question { text: String },
+    ///
+    /// `options` are answers the model offered to choose from, in its order,
+    /// and empty when it offered none. A person may still answer in their own
+    /// words: the options are a convenience for the common answer, never a
+    /// closed list.
+    Question { text: String, options: Vec<String> },
     /// The run is over. Never reaches the shell.
     Done { summary: String },
 }
@@ -111,6 +116,10 @@ pub enum TurnOutcome {
     /// the control channel disagreed, or the shell died mid-turn. The text is
     /// whatever was captured, at reduced confidence.
     FramingLost { reason: String, text: TurnText },
+    /// The person watching declined to let it run. Nothing ran. `reason` is
+    /// written for the model: what it reads to understand that this was a
+    /// person's decision and not a fault.
+    Declined { reason: String },
 }
 
 impl TurnOutcome {
@@ -122,7 +131,7 @@ impl TurnOutcome {
             | Self::Detached { text, .. }
             | Self::Interrupted { text, .. }
             | Self::FramingLost { text, .. } => Some(text),
-            Self::ShellUnavailable { .. } => None,
+            Self::ShellUnavailable { .. } | Self::Declined { .. } => None,
         }
     }
 
@@ -130,7 +139,10 @@ impl TurnOutcome {
     #[must_use]
     pub const fn shell_is_free(&self) -> bool {
         match self {
-            Self::Finished { .. } | Self::Detached { .. } | Self::Interrupted { .. } => true,
+            Self::Finished { .. }
+            | Self::Detached { .. }
+            | Self::Interrupted { .. }
+            | Self::Declined { .. } => true,
             // Nothing was dispatched, so nothing is holding it -- but the caller
             // must re-check the holder rather than assume.
             Self::ShellUnavailable { .. } => false,
@@ -148,6 +160,7 @@ impl TurnOutcome {
             Self::Interrupted { signal, .. } => format!("interrupted (signal {signal})"),
             Self::ShellUnavailable { holder } => format!("shell busy ({holder})"),
             Self::FramingLost { reason, .. } => format!("framing lost: {reason}"),
+            Self::Declined { .. } => "declined".into(),
         }
     }
 }
@@ -211,7 +224,9 @@ mod tests {
     #[test]
     fn only_a_command_needs_the_shell() {
         assert!(TurnIntent::Command { command: "ls".into(), async_after: None }.needs_shell());
-        assert!(!TurnIntent::Question { text: "which db?".into() }.needs_shell());
+        assert!(
+            !TurnIntent::Question { text: "which db?".into(), options: Vec::new() }.needs_shell()
+        );
         assert!(!TurnIntent::Done { summary: "done".into() }.needs_shell());
     }
 

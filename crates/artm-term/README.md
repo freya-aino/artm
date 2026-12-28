@@ -22,14 +22,16 @@ declares `artm-proto` and uses nothing from it. The design is in
 
 | Module | Contents | Tests |
 |---|---|---|
-| `tty` | `TtyGuard`, `RealTerminal` — raw mode, restore on drop, panic hook | 14 |
-| `input` | `InputDecoder`, `InputEvent`, `MouseEvent`, `Wheel`, `encode`, `bracketed_paste` | 24 |
-| `compositor` | `Compositor`, `Screen`, `Chrome`, `Restyle` — compose, patch, restyle and diff | 23 |
+| `tty` | `TtyGuard`, `RealTerminal` — raw mode, restore on drop, panic hook | 16 |
+| `input` | `InputDecoder`, `InputEvent`, `MouseEvent`, `Wheel`, `encode`, `bracketed_paste` | 30 |
+| `compositor` | `Compositor`, `Screen`, `Chrome`, `Frame`, `Weight`, `Restyle` — compose, frame, patch, restyle, encode and commit | 31 |
 | `clipboard` | `osc52`, `base64`, `Copied` — the clipboard, and what artm can honestly claim about it | 7 |
 | `render` | `RenderOp`, `RenderBackend`, `TermCaps`, `NullBackend` | 3 |
-| `ansi` | `AnsiBackend` — ops to bytes, the input-reporting modes, the clipboard | 19 |
+| `ansi` | `AnsiBackend` — ops to bytes, the input-reporting modes, the clipboard | 21 |
+| `appearance` | `Appearance`, `AppearanceProbe` — asking the terminal whether it is light or dark, and the luminance fallback when it will not say | 10 |
+| `render_prof` | Opt-in diff counters: scanned cells, changed cells, changed runs, bytes emitted | 4 |
 
-**90 tests, all passing** on 2026-12-12 through `./scripts/test.sh artm-term`,
+**136 tests, all passing** on 2026-12-16 through `./scripts/test.sh artm-term`,
 which runs the suite under the memory cap. Sixteen of those are new, and they
 cover the three things copy-on-select needed from this crate and did not have:
 
@@ -69,6 +71,128 @@ the client: `diff` swaps the front and back buffers, so `back_buffer()` after a
 one just drawn. `front_buffer()` now exists for that caller and the swap is
 pinned by a test.
 
+## Outlined panes, and the connectivity map that draws them
+
+`Chrome::borders` was declared with the compositor and never used: it took
+`(Rect, bool)`, drew a box with four corners, and no caller ever passed it a
+rect. It now takes a `Frame` — a rect, a `Weight`, and an optional title — and
+the client's pane boundaries come through it
+([ADR-0042](../../SPEC.md#adr-0042--the-screen-is-framed-and-the-frame-is-the-boundary)).
+
+What changed about the drawing is that there is no longer a glyph per case.
+Each frame records which way its line continues out of each of its own border
+cells, the records from every frame are OR-ed together, and the glyph is chosen
+from the four booleans at the end. Two consequences, neither of them written
+anywhere as a rule:
+
+- **Adjacent frames share a column.** The sidebar's right-hand edge *is* the
+  view's left-hand edge, and the cells where that divider meets the top and
+  bottom edges collect arms from both frames, so they come out as tees.
+- **Three panes meeting a divider need no special case.** `up | down | right` is
+  what `├` means. The table is read, not consulted.
+
+The weight is the caller's word, not a `focused` flag: this crate is told how
+heavy to draw and never what focus means. Heavy is U+2501's set in bright 4,
+light is U+2500's in dim 8, and a junction between the two is heavy, because the
+alternative is a focused frame with a light notch in it. The one-armed stubs at
+U+2574 are in the table too — a real case, not a defensive one, for a frame
+drawn against the screen's own edge.
+
+```text
+┌ agents ──────────┳ view ━━━━━━━━━━━━━━━━━━┓
+│ ▸ work ◀         ┃ $ cargo test -p artm   ┃
+│   ▫ pane 0       ┃                        ┃
+└──────────────────┻━━━━━━━━━━━━━━━━━━━━━━━━┛
+```
+
+A title rides the top edge, padded as `" {} "`, clipped to `width - 4` before
+anything is drawn and dropped entirely below five columns; a rect too small to
+be framed is drawn without one and keeps all of itself as content.
+
+Two things came with it that are not about frames at all. **A resize no longer
+clears the screen** — it repaints every cell, which it was already going to do,
+and the erase it used to emit first was one frame of blank screen on a terminal
+being dragged by its corner. **`encode` is split from `commit`**, so a write
+that fails leaves the compositor still believing the previous frame is on the
+screen; a frame adopted and then not written is a screen permanently missing
+exactly those cells.
+
+## artm now asks which kind of terminal it is in
+
+artm says in three SPECs that a distinction a reader must not miss has to be a
+glyph rather than a colour, *because a user in a light terminal cannot see the
+colour*. It had never once asked which kind of terminal it was in, so the rule
+had an assumption under it. `appearance.rs` asks: `CSI ? 996 n` outright,
+`CSI ? 2031 h` to be told when it changes, and `OSC 11 ; ?` for the background
+colour as a fallback, since far more terminals answer that than answer the
+first.
+
+Three things about it are decisions rather than transcription.
+
+**A terminal that answers nothing is `Unknown`.** Not `Dark`. Guessing dark is
+how a user in a light terminal gets an interface they cannot read, and when the
+guess is wrong it is invisible — it looks exactly like a terminal that answered.
+`Appearance::default()` is `Unknown` too, so a struct literal cannot put the
+guess back.
+
+**The replies go through the input decoder**, because a terminal's answer
+arrives on the same file descriptor as the user's typing and interleaved with
+it. A second reader for one sequence would have to take bytes out of the stream
+the decoder is already reading. That meant the decoder finally gained an `OSC`
+state, which it had never had: an `OSC` used to decode as `Alt+]` followed by
+its own text, arriving as keystrokes.
+
+**The threshold is derived, not chosen.** `relative_luminance` is the one copy
+of that arithmetic in this workspace, and the point at which it flips is where
+black text and white text are equally readable — `√0.0525 − 0.05 ≈ 0.1791` out
+of WCAG's own contrast formula — rather than the midpoint of a scale. That is
+the question a caller is actually asking.
+
+The `2031` subscription is one entry on the terminal's mode stack and it is
+given back: `enter_sequences` sets it, and it is the *first* of `TtyGuard`'s
+leave sequences, because it is the one mode there that makes the terminal keep
+sending. A multiplexer that exited without undoing it leaves the shell
+underneath reading `CSI ? 997 ; n` as keystrokes every time the user changes
+their theme.
+
+The replies are consumed at `InputRouter::appearance()` rather than forwarded
+to a pane, and the first caller is `artm`'s sidebar, whose row colours are a
+function of the appearance. It needed nothing new from this crate:
+`Compositor::patch` lets a caller write its own cells, which is how a row
+carries a style at all, and
+[SPEC.md](SPEC.md#what-the-first-caller-needs) lists what else a palette
+wants. The one thing easy to get wrong there is the fourth item — the answer
+can change hours in, so a palette must repaint on a second report rather than
+read the appearance once at attach — and that one is now asserted in `artm`.
+
+## A profiler for the compositor's diff
+
+`render_prof.rs` reports four numbers, and they are the four that say whether a
+compositor diff is working: cells scanned, cells changed, changed **runs**, and
+bytes emitted. The third is the one that is easy to leave out and the one that
+earns its place — forty single-cell changes and one forty-cell change have the
+same `changed_cells` and nothing like the same cost — and the fourth is the
+answer the other three are predicting.
+
+Off unless `ARTM_RENDER_PROF` says otherwise, resolved once through a
+`OnceLock<bool>`, so a disabled call site costs one atomic load; `timer()`
+returns an `Option` that is `None` when off, which is what makes an instrumented
+call site two lines with no `if`. It reports through `tracing` and never to
+`stdout`, which in a crate that owns a terminal fd is a rule rather than a
+preference — and a source-level test fails the build if a write to either stream
+comes back.
+
+Two things in it are this tree's requirements rather than the reference's. The
+names are pinned by a test, because a run profiled today is compared with one
+profiled next month by grepping for exactly these strings. And the figures are
+assertable: `Compositor::encode_with_stats` hands back the three the diff owns
+and `AnsiBackend::last_frame_bytes` the one the backend owns, whether or not the
+profiler is on, because a number that can only be read out of a log is a number
+nobody can check. The counts themselves are gathered unconditionally — none of
+them needs a per-cell counter, so a branch in the diff's inner loop would cost
+more than it saved and would put a conditional in the hot path the profiler
+exists to measure.
+
 ## What the tests pin down
 
 Input passthrough, which is the crate's central promise:
@@ -100,10 +224,39 @@ Rendering economy: `identical_styling_emits_one_sgr_sequence`,
 `a_scroll_is_skipped_on_a_terminal_that_lacks_regions`,
 `wide_cells_advance_two_columns_and_spacers_emit_nothing`.
 
+Asking the terminal what it looks like, and being honest when it will not say:
+`both_appearance_replies_decode_to_an_appearance_event`,
+`an_appearance_reply_interleaved_with_typing_loses_neither`,
+`a_terminal_that_answers_nothing_is_unknown_rather_than_dark`,
+`the_luminance_fallback_decides_both_ends_correctly`,
+`the_luminance_fallback_splits_the_greys_either_side_of_the_threshold`,
+`a_report_outranks_an_inference_in_either_order`,
+`an_osc_artm_did_not_ask_for_is_passed_through_rather_than_dropped`,
+`a_reply_inside_a_paste_is_not_interpreted`,
+`the_appearance_subscription_is_given_back_on_exit`,
+`the_subscription_set_at_entry_is_the_one_undone_at_exit`.
+
+The profiler, which has to be free before it is useful:
+`the_profiler_records_nothing_when_it_is_disabled`,
+`the_four_counters_report_what_they_claim_for_a_known_diff`,
+`the_metric_names_are_stable_and_greppable`,
+`the_profiler_never_writes_to_stdout`.
+
 Compositing: `an_unchanged_frame_produces_no_ops_at_all`,
 `a_one_character_change_produces_a_tiny_patch`,
 `short_gaps_between_changes_are_bridged_rather_than_skipped`,
-`the_cursor_op_comes_last_so_it_is_not_moved_again`.
+`the_cursor_op_comes_last_so_it_is_not_moved_again`,
+`resizing_repaints_without_blanking_the_screen`,
+`encoding_a_frame_without_committing_it_leaves_the_baseline_alone`.
+
+The frames, which are assertions on the actual glyphs rather than on the fact
+that something was drawn: `two_frames_sharing_a_column_join_at_their_corners`,
+`three_panes_meeting_a_divider_come_out_as_a_tee_with_no_special_case`,
+`focus_changes_the_weight_of_the_line_and_not_only_its_colour`,
+`a_junction_between_a_focused_frame_and_an_unfocused_one_is_drawn_heavy`,
+`a_title_rides_the_top_edge_with_the_rule_held_off_it`,
+`a_title_is_clipped_to_four_columns_short_of_the_frame_and_dropped_below_five`,
+`a_rect_too_small_for_a_frame_is_drawn_without_one`.
 
 ## The killed test runs: what the source says
 
@@ -269,7 +422,8 @@ damage a test can do.
   nothing applies a `GridDelta` or `Snapshot` from the daemon.
 - `render.rs` ships a `smallvec_shim` placeholder (`type SmallVec<T> = Vec<T>`)
   while `smallvec` is already a dependency.
-- `unicode-width` and `tracing` are declared and unused.
+- `unicode-width` is declared and unused. `tracing` no longer is: `render_prof`
+  reports through it, and it is the only thing this crate may report through.
 - `unsafe_code` is **no longer relaxed here**: `6502acb` set it back to the
   workspace-wide `forbid` once Group A removed the crate's last `unsafe`, and
   `[lints.rust]` in `Cargo.toml` now re-states `forbid` with the argument for

@@ -24,6 +24,12 @@ struct MockEntry {
     size: Size,
     signals: Vec<Signal>,
     argv: Vec<std::ffi::OsString>,
+    /// The cgroup leaf this child was told to join, which a mock cannot
+    /// actually join. Recorded so a caller's test can assert that the leaf
+    /// reached the spawn at all: the whole value of joining before `exec` is
+    /// lost if the daemon forgets to pass it, and that is a mistake no real
+    /// run would report.
+    cgroup: Option<std::path::PathBuf>,
     /// What `foreground_pgrp` reports. Defaults to the shell's own pid, i.e.
     /// "nothing is running", which is the state a test usually wants.
     fg_pgrp: i32,
@@ -40,6 +46,36 @@ pub struct MockSupervisor {
     scripts: VecDeque<Script>,
     /// Fail the next `spawn` with this error.
     pub fail_next_spawn: Option<String>,
+    /// Background jobs a test has declared, for [`PtySupervisor::watch_job`].
+    /// Behind a `RefCell` because `watch_job` takes `&self`, as the real one
+    /// does, and still has to remember the pipe it handed out.
+    jobs: std::cell::RefCell<Vec<MockJob>>,
+    /// The most one `read` hands over, whatever the caller's buffer.
+    ///
+    /// A real pty master returns about 4 KiB per read however large the
+    /// buffer is, so "a read shorter than my buffer" does not mean "nothing
+    /// more is waiting". Without a cap the mock hands over whole chunks, and a
+    /// reader that stopped at the first short read looked correct.
+    pub read_cap: Option<usize>,
+    /// Let `reap` report a scripted exit while output is still buffered.
+    ///
+    /// The kernel's order: a child can exit, and be reaped, before anybody has
+    /// read what it wrote to the pty. By default the mock only reports an exit
+    /// once its output is drained, which hid a reader that closed the pty on
+    /// reap with the child's last output still in it.
+    pub reap_before_drain: bool,
+}
+
+/// A pretend job. Its "pidfd" is the read end of a pipe whose write ends the
+/// mock holds; ending the job drops them, so the read end reports hang-up
+/// exactly as a pidfd reports exit.
+#[derive(Debug)]
+struct MockJob {
+    leader: i32,
+    pgid: i32,
+    parent: i32,
+    alive: bool,
+    writers: Vec<std::os::fd::OwnedFd>,
 }
 
 /// What a mock child will do.
@@ -123,11 +159,38 @@ impl MockSupervisor {
         Some(self.slots.get(h)?.size)
     }
 
+    /// The cgroup leaf this child was told to join. See [`PtyConfig::cgroup`].
+    #[must_use]
+    pub fn cgroup(&self, h: PtyHandle) -> Option<&std::path::Path> {
+        self.slots.get(h)?.cgroup.as_deref()
+    }
+
     /// Append output a test wants the pane to produce later.
     pub fn feed_output(&mut self, h: PtyHandle, bytes: impl AsRef<[u8]>) -> Result<()> {
         let e = self.slots.get_mut(h).ok_or_else(|| Error::NotFound(format!("{h:?}")))?;
         e.output.push_back(bytes.as_ref().to_vec());
         Ok(())
+    }
+
+    /// Declare a background job, as `(leader, pgid, parent)`, that
+    /// [`PtySupervisor::watch_job`] will confirm.
+    pub fn add_job(&self, leader: i32, pgid: i32, parent: i32) {
+        self.jobs.borrow_mut().push(MockJob {
+            leader,
+            pgid,
+            parent,
+            alive: true,
+            writers: Vec::new(),
+        });
+    }
+
+    /// The job led by `leader` exits: every pidfd handed out for it becomes
+    /// readable, and it can no longer be confirmed or signalled.
+    pub fn end_job(&self, leader: i32) {
+        for j in self.jobs.borrow_mut().iter_mut().filter(|j| j.leader == leader) {
+            j.alive = false;
+            j.writers.clear();
+        }
     }
 
     /// Make the child exit now.
@@ -153,6 +216,7 @@ impl PtySupervisor for MockSupervisor {
             size: cfg.size,
             signals: Vec::new(),
             argv: cfg.argv.clone(),
+            cgroup: cfg.cgroup.clone(),
             fg_pgrp: 0,
             pgrp_signals: Vec::new(),
         });
@@ -167,10 +231,11 @@ impl PtySupervisor for MockSupervisor {
     }
 
     fn read(&mut self, h: PtyHandle, buf: &mut [u8]) -> Result<usize> {
+        let cap = self.read_cap.unwrap_or(usize::MAX);
         let e = self.slots.get_mut(h).ok_or_else(|| Error::NotFound(format!("{h:?}")))?;
         match e.output.pop_front() {
             Some(chunk) => {
-                let n = chunk.len().min(buf.len());
+                let n = chunk.len().min(buf.len()).min(cap);
                 buf[..n].copy_from_slice(&chunk[..n]);
                 if n < chunk.len() {
                     // Short buffer: keep the remainder for the next read.
@@ -209,8 +274,9 @@ impl PtySupervisor for MockSupervisor {
     }
 
     fn reap(&mut self, h: PtyHandle) -> Result<Option<ExitStatus>> {
+        let early = self.reap_before_drain;
         let e = self.slots.get_mut(h).ok_or_else(|| Error::NotFound(format!("{h:?}")))?;
-        if e.exited.is_none() && e.output.is_empty() {
+        if e.exited.is_none() && (e.output.is_empty() || early) {
             e.exited = e.exit_after_drain;
         }
         Ok(e.exited)
@@ -245,6 +311,35 @@ impl PtySupervisor for MockSupervisor {
     }
 
     fn signal_pgrp(&mut self, h: PtyHandle, pgid: i32, sig: Signal) -> Result<()> {
+        let e = self.slots.get_mut(h).ok_or_else(|| Error::NotFound("pty handle".into()))?;
+        e.pgrp_signals.push((pgid, sig));
+        Ok(())
+    }
+
+    fn watch_job(&self, leader: i32, pgid: i32, parent: i32) -> Result<std::os::fd::OwnedFd> {
+        let mut jobs = self.jobs.borrow_mut();
+        let j = jobs
+            .iter_mut()
+            .find(|j| j.leader == leader && j.alive)
+            .ok_or_else(|| Error::NotFound(format!("no live job led by {leader}")))?;
+        if j.pgid != pgid || j.parent != parent {
+            return Err(Error::Refused(format!("pid {leader} is not the job described")));
+        }
+        let (r, w) = rustix::pipe::pipe().map_err(|e| Error::Io(e.into()))?;
+        j.writers.push(w);
+        Ok(r)
+    }
+
+    fn signal_job(
+        &mut self,
+        h: PtyHandle,
+        leader: std::os::fd::BorrowedFd<'_>,
+        pgid: i32,
+        sig: Signal,
+    ) -> Result<()> {
+        if crate::supervisor::has_exited(leader) {
+            return Err(Error::NotFound("the job's leader has exited".into()));
+        }
         let e = self.slots.get_mut(h).ok_or_else(|| Error::NotFound("pty handle".into()))?;
         e.pgrp_signals.push((pgid, sig));
         Ok(())
@@ -326,6 +421,31 @@ mod tests {
         sup.fail_next_spawn = Some("no such harness".into());
         assert!(sup.spawn(&cfg()).is_err());
         assert!(sup.spawn(&cfg()).is_ok(), "only the next spawn fails");
+    }
+
+    #[test]
+    fn a_read_cap_makes_reads_short_with_more_still_waiting() {
+        let mut sup = MockSupervisor { read_cap: Some(3), ..MockSupervisor::default() };
+        sup.push_script(Script::stream([b"abcdefg".to_vec()]));
+        let h = sup.spawn(&cfg()).unwrap();
+        let mut buf = [0u8; 64];
+        assert_eq!(sup.read(h, &mut buf).unwrap(), 3, "short, though the buffer is not full");
+        assert_eq!(&buf[..3], b"abc");
+        assert_eq!(sup.read(h, &mut buf).unwrap(), 3);
+        assert_eq!(sup.read(h, &mut buf).unwrap(), 1);
+        assert!(sup.read(h, &mut buf).unwrap_err().is_would_block());
+    }
+
+    #[test]
+    fn reap_before_drain_reports_an_exit_with_output_still_buffered() {
+        let mut sup = MockSupervisor { reap_before_drain: true, ..MockSupervisor::default() };
+        sup.push_script(Script::say("last words").exiting(3));
+        let h = sup.spawn(&cfg()).unwrap();
+        assert_eq!(sup.reap(h).unwrap(), Some(ExitStatus { code: Some(3), signal: None }));
+        let mut buf = [0u8; 64];
+        let n = sup.read(h, &mut buf).unwrap();
+        assert_eq!(&buf[..n], b"last words", "the output is still there to be read");
+        assert_eq!(sup.read(h, &mut buf).unwrap(), 0, "and then EOF");
     }
 
     #[test]

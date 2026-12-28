@@ -1,11 +1,16 @@
 //! A generational slot map.
 //!
-//! This exists rather than a dependency because the daemon's event loop stores
-//! keys *inside* `epoll_data` and must detect a stale event on a recycled slot.
-//! That is the single nastiest bug class in a hand-rolled epoll loop: a pane dies,
-//! its slot is reused by a new pane, and a queued event for the dead fd writes into
-//! the live one. The generation counter makes that detectable, and `get` returns
-//! `None` instead of the wrong value.
+//! This exists rather than a dependency because artm hands its keys out — over
+//! the wire to clients, and into `state.json` — and must detect a stale one
+//! addressing a recycled slot. That is the nastiest bug class the daemon has: a
+//! pane dies, its slot is reused by a new pane, and a request naming the dead
+//! pane writes into the live one. The generation counter makes that detectable,
+//! and `get` returns `None` instead of the wrong value.
+//!
+//! The rationale used to be narrower — the hand-written `epoll` loop stored keys
+//! *inside* `epoll_data`, so a queued event for a dead fd was the hazard. That
+//! loop is gone (ADR-0033) and the hazard is not: it moved from the kernel's
+//! event queue to every id artm has ever published.
 
 use std::marker::PhantomData;
 
@@ -95,25 +100,39 @@ impl<K: Key, V> SlotMap<K, V> {
     /// Insert a value that needs to know its own key.
     ///
     /// Panes and sessions store their own id, so they cannot be constructed
-    /// before the slot map has allocated one. This reserves the slot, hands the
-    /// key to `f`, and stores what comes back.
+    /// before the slot map has allocated one. This works out which slot and
+    /// generation the value *will* get, hands that key to `f`, and only then
+    /// touches the map.
+    ///
+    /// **Panic-safe by ordering.** `f` runs before anything is mutated, so a
+    /// panic inside it unwinds through the map exactly as it was: no slot is
+    /// taken off the free list, no generation is bumped, and `len` does not
+    /// count a value that never arrived. It used to reserve first, and a
+    /// panicking constructor leaked the slot and left `len` one too high for
+    /// the life of the daemon. `f` cannot reach the map while `&mut self` is
+    /// held, so the key it was given is still the one the value is stored
+    /// under.
     pub fn insert_with<F: FnOnce(K) -> V>(&mut self, f: F) -> K {
-        self.len += 1;
-        let (slot, generation) = match self.free.pop() {
+        let reused = self.free.last().copied();
+        let (slot, generation) = match reused {
             Some(slot) => {
-                let s = &mut self.slots[slot as usize];
+                let s = &self.slots[slot as usize];
                 debug_assert!(s.value.is_none(), "free list yielded an occupied slot");
-                s.generation = s.generation.wrapping_add(1);
-                (slot, s.generation)
+                (slot, s.generation.wrapping_add(1))
             }
-            None => {
-                let slot = u32::try_from(self.slots.len()).expect("slot index overflow");
-                self.slots.push(Slot { generation: 1, value: None });
-                (slot, 1)
-            }
+            None => (u32::try_from(self.slots.len()).expect("slot index overflow"), 1),
         };
         let key = K::from_parts(slot, generation);
-        self.slots[slot as usize].value = Some(f(key));
+        let value = f(key);
+        if reused.is_some() {
+            self.free.pop();
+            let s = &mut self.slots[slot as usize];
+            s.generation = generation;
+            s.value = Some(value);
+        } else {
+            self.slots.push(Slot { generation, value: Some(value) });
+        }
+        self.len += 1;
         key
     }
 
@@ -153,12 +172,6 @@ impl<K: Key, V> SlotMap<K, V> {
         }
         self.len -= 1;
         Some(v)
-    }
-
-    /// Look up by raw slot and generation, as decoded from an `epoll_data` word.
-    #[must_use]
-    pub fn get_raw(&self, slot: u32, generation: u16) -> Option<&V> {
-        self.get(K::from_parts(slot, generation))
     }
 
     pub fn iter(&self) -> impl Iterator<Item = (K, &V)> + '_ {
@@ -307,6 +320,35 @@ mod tests {
         assert_ne!(k2, k, "but the generation differs");
         assert_eq!(m.get(k), None);
         assert_eq!(m.get(k2), Some(&k2));
+    }
+
+    /// A constructor that panics must leave the map exactly as it found it,
+    /// on both the fresh-slot path and the recycled-slot path: no slot leaked,
+    /// no generation spent, and `len` still the number of live values.
+    #[test]
+    fn a_panicking_constructor_leaves_the_map_untouched() {
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+        let mut m: SlotMap<TestKey, TestKey> = SlotMap::new();
+
+        // Fresh slot.
+        let r = catch_unwind(AssertUnwindSafe(|| m.insert_with(|_| panic!("constructor failed"))));
+        assert!(r.is_err());
+        assert_eq!(m.len(), 0, "len must not count a value that never arrived");
+        assert_eq!(m.slot_capacity(), 0, "no slot may be allocated for it");
+        let first = m.insert_with(|k| k);
+        assert_eq!(first, TestKey(0, 1), "the slot it would have had is still free");
+
+        // Recycled slot.
+        m.remove(first);
+        let r = catch_unwind(AssertUnwindSafe(|| m.insert_with(|_| panic!("constructor failed"))));
+        assert!(r.is_err());
+        assert_eq!(m.len(), 0);
+        assert!(m.iter().next().is_none(), "nothing is occupied");
+        let again = m.insert_with(|k| k);
+        assert_eq!(again, TestKey(0, 3), "the free slot was not leaked and no generation spent");
+        assert_eq!(m.get(again), Some(&again));
+        assert_eq!(m.len(), 1);
+        assert_eq!(m.slot_capacity(), 1);
     }
 
     #[test]

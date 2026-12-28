@@ -10,6 +10,10 @@ authors.workspace = true
 # Not published yet: the daemon starts, serves clients and runs panes, but no
 # release has been cut from it. See README.md for what is and is not wired.
 publish = false
+# artm's build script, so both binaries derive `ARTM_BUILD_ID` from one
+# file on the same triggers and a single `cargo build` cannot give them
+# different ids. See `crates/artm/build.rs`.
+build = "../artm/build.rs"
 
 [lib]
 name = "artmd"
@@ -30,8 +34,9 @@ artm-pty.workspace = true
 artm-proto.workspace = true
 artm-session.workspace = true
 artm-worktree.workspace = true
-artm-sandbox.workspace = true
-artm-shell = { workspace = true, features = ["tokio"] }
+# No artm-sandbox and no artm-shell: an agent is a process of its own, and it
+# brings its own sandbox and its own bash. This daemon forks a login shell onto
+# a pty and nothing else.
 artm-provider.workspace = true
 artm-run.workspace = true
 clap.workspace = true

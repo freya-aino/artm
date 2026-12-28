@@ -11,11 +11,13 @@
 //! **The turn deadline.** `AgentShell` bounds a command only by `async_after`,
 //! which *detaches* rather than interrupts, so `shell.turn_deadline` has no
 //! field anywhere in `artm-shell`. This module races the step loop against the
-//! deadline and calls `AgentShell::interrupt` when it expires — at the
-//! configured ceiling, not at `Int`, because a user who set
-//! `interrupt_max = "int"` asked for the ladder to stop there. The escalation
-//! *after* that first rung is `AgentShell::on_deadline`'s, which climbs to
-//! `Kill` regardless; see `README.md` § Rough edges.
+//! deadline and calls `AgentShell::interrupt_up_to` when it expires. The
+//! first rung is `Int` — `^C`, what a person would press, and the one a program
+//! can clean up after — and `AgentShell::on_deadline` escalates from there one
+//! rung per `interrupt_step`, stopping at the configured ceiling: a user who set
+//! `interrupt_max = "int"` asked for the ladder to stop at `^C`. A deadline
+//! that fires just as the command ends finds the shell already back in the
+//! foreground; that is a finished turn, and the end record is read as usual.
 //!
 //! **Nothing here requires `Send`.** The supervisor arrives as a per-call
 //! `&mut dyn`, exactly as `ShellDriver` takes it, so one `spawn_local` task per
@@ -29,6 +31,11 @@ use artm_pty::PtySupervisor;
 use artm_shell::{InterruptLevel, ShellDriver, ShellEvent, TurnOutcome, TurnRequest, TurnSeq};
 
 use crate::turn::{DispatchFuture, ShellSide};
+
+/// How long a dispatch waits for the shell to come back to a prompt after the
+/// previous turn. Normally milliseconds; the bound is for a shell that is
+/// genuinely busy, which is then refused by name.
+const PROMPT_SETTLE: Duration = Duration::from_secs(5);
 
 /// `ShellSide` over a live `ShellDriver`.
 ///
@@ -92,6 +99,30 @@ impl<S: PtySupervisor> DriverShell<S> {
         Ok(())
     }
 
+    /// Step until the shell is back at a prompt, or `within` elapses.
+    ///
+    /// A turn ends at the command's end record, and the prompt record that
+    /// lets the next one be dispatched comes just after it. Unless both landed
+    /// in the same read, that prompt record is still sitting unread when the
+    /// turn returns, because nothing steps the driver between turns, and the
+    /// next dispatch was refused as "not at a prompt", which stopped a run
+    /// after its first command. Stepping until the prompt is seen closes
+    /// that; a shell that is genuinely busy past `within` is still refused by
+    /// `dispatch`, with that reason.
+    async fn settle_at_prompt(&mut self, within: Duration) -> Result<()> {
+        let deadline = Instant::now() + within;
+        while !self.driver.shell().at_prompt() {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            if let Ok(events) = tokio::time::timeout(left, self.driver.step(&mut self.sup)).await {
+                self.sort(events?, None);
+            }
+        }
+        Ok(())
+    }
+
     /// Separate turn boundaries from everything else.
     fn sort(&mut self, events: Vec<ShellEvent>, seq: Option<TurnSeq>) -> Option<TurnOutcome> {
         let mut out = None;
@@ -110,6 +141,7 @@ impl<S: PtySupervisor> DriverShell<S> {
         deadline: Option<Duration>,
         ceiling: InterruptLevel,
     ) -> Result<TurnOutcome> {
+        self.settle_at_prompt(PROMPT_SETTLE).await?;
         let now = Instant::now();
         let seq = self.driver.shell_mut().dispatch(&mut self.sup, req, now)?;
         let until = deadline.map(|d| now + d);
@@ -124,7 +156,24 @@ impl<S: PtySupervisor> DriverShell<S> {
                 Some(w) if w.is_zero() && !interrupted => {
                     interrupted = true;
                     tracing::info!(%seq, "the turn outlived shell.turn_deadline; interrupting");
-                    self.driver.shell_mut().interrupt(&mut self.sup, ceiling)?
+                    // ^C first, as a person would, and up the ladder no
+                    // further than the configured ceiling.
+                    match self.driver.shell_mut().interrupt_up_to(
+                        &mut self.sup,
+                        InterruptLevel::Int,
+                        ceiling,
+                    ) {
+                        Ok(events) => events,
+                        // The shell is already back in the foreground: the
+                        // command ended as the deadline fired, and its end
+                        // record is still to be read. That is a finished
+                        // turn, not a failed run.
+                        Err(Error::Refused(why)) => {
+                            tracing::debug!(%seq, %why, "nothing left to interrupt");
+                            Vec::new()
+                        }
+                        Err(e) => return Err(e),
+                    }
                 }
                 Some(w) if !w.is_zero() => {
                     match tokio::time::timeout(w, self.driver.step(&mut self.sup)).await {
@@ -168,7 +217,7 @@ impl<S: PtySupervisor> ShellSide for DriverShell<S> {
     }
 
     fn interrupt(&mut self, ceiling: InterruptLevel) -> Result<()> {
-        let events = self.driver.shell_mut().interrupt(&mut self.sup, ceiling)?;
+        let events = self.driver.shell_mut().interrupt_up_to(&mut self.sup, ceiling, ceiling)?;
         self.events.extend(events);
         Ok(())
     }

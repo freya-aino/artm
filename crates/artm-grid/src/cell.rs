@@ -4,6 +4,8 @@
 //! dozen panes plus scrollback. Every field here is hand-packed to keep `Cell`
 //! at 16 bytes, which `cell_is_sixteen_bytes` pins as a test.
 
+use std::collections::HashMap;
+
 use serde::{Deserialize, Serialize};
 
 /// A cell's glyph, packed into 4 bytes.
@@ -245,34 +247,92 @@ impl Cell {
 ///
 /// Combining marks and ZWJ emoji are rare enough that paying 4 bytes per cell for
 /// them would be wasteful; instead the cell stores an index and the string lives
-/// here. The arena only grows, and is dropped wholesale when the grid is cleared.
+/// here.
+///
+/// Three properties keep it bounded, and each answers a way it used to grow
+/// without limit:
+///
+/// - **A cluster is at most [`Self::MAX_CLUSTER_BYTES`].** Each combining mark
+///   interns a fresh copy of the cluster so far, so with no cap `e` followed by
+///   N marks cost about N² bytes and some sixty thousand marks reached the 4 GiB
+///   ceiling. [`Self::intern`] refuses a longer cluster and the grid drops the
+///   mark instead.
+/// - **Interning deduplicates.** The same cluster written a thousand times is one
+///   entry, not a thousand.
+/// - **The grid compacts it.** Entries are never removed one at a time — a cell's
+///   index must stay valid for as long as the cell exists, in the viewport or in
+///   scrollback — but `Grid` periodically rebuilds the arena from the indices its
+///   rows and scrollback still name, and remaps them. So the arena tracks what
+///   is *referenced*, which the scrollback byte budget already charges for,
+///   rather than everything ever written.
 #[derive(Debug, Default)]
 pub struct GraphemeArena {
     buf: String,
     /// `(offset, len)` into `buf`.
     index: Vec<(u32, u32)>,
+    /// Cluster to index, so a repeated cluster reuses its entry.
+    dedup: HashMap<Box<str>, u32>,
 }
 
 impl GraphemeArena {
+    /// What one interned cluster is charged against a scrollback byte budget.
+    ///
+    /// Eight bytes for the `(offset, len)` index entry plus twenty-four for the
+    /// cluster's own UTF-8 — enough for a seven-scalar ZWJ sequence, and a
+    /// deliberate over-charge for a two-scalar combining pair. Over-charging is
+    /// the safe direction: an entry a scrolled-out row named stays allocated
+    /// until the grid next compacts the arena, so charging for it while the row
+    /// is retained is what keeps the process near its budget in between.
+    pub const ESTIMATED_BYTES_PER_ENTRY: usize = 32;
+
+    /// The longest cluster, in UTF-8 bytes, one cell may hold.
+    ///
+    /// A base letter and fifteen two-byte combining marks, or a seven-scalar ZWJ
+    /// family sequence with room to spare. Text that stacks more marks than that
+    /// ("zalgo") has the excess dropped, which is what a per-cell cap means in
+    /// every terminal that has one.
+    pub const MAX_CLUSTER_BYTES: usize = 32;
+
     #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Intern a cluster, returning its index, or `None` if the arena is full.
+    /// Intern a cluster, returning its index, or `None` if it cannot be.
     ///
-    /// Full means 2^31 entries or a 4 GiB buffer, at which point the caller drops
-    /// the combining mark rather than corrupting the grid.
+    /// `None` means the cluster is longer than [`Self::MAX_CLUSTER_BYTES`], or
+    /// the arena already holds 2^31 entries or a 4 GiB buffer; either way the
+    /// caller drops the combining mark rather than corrupting the grid. A
+    /// cluster that is already present returns its existing index.
     pub fn intern(&mut self, s: &str) -> Option<u32> {
+        if s.len() > Self::MAX_CLUSTER_BYTES {
+            return None;
+        }
+        if let Some(&idx) = self.dedup.get(s) {
+            return Some(idx);
+        }
         let offset = u32::try_from(self.buf.len()).ok()?;
         let len = u32::try_from(s.len()).ok()?;
+        offset.checked_add(len)?;
         let idx = u32::try_from(self.index.len()).ok()?;
         if idx & 0x8000_0000 != 0 {
             return None;
         }
         self.buf.push_str(s);
         self.index.push((offset, len));
+        self.dedup.insert(s.into(), idx);
         Some(idx)
+    }
+
+    /// Number of entries, referenced or not.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.index.len()
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.index.is_empty()
     }
 
     #[must_use]
@@ -285,11 +345,17 @@ impl GraphemeArena {
     pub fn clear(&mut self) {
         self.buf.clear();
         self.index.clear();
+        self.dedup.clear();
     }
 
+    /// Approximate heap cost: the buffer, the index, and the dedup map's slots
+    /// and keys (each key is a second copy of its cluster). Allocator overhead
+    /// and spare capacity are not counted.
     #[must_use]
     pub fn bytes(&self) -> usize {
-        self.buf.len() + self.index.len() * std::mem::size_of::<(u32, u32)>()
+        2 * self.buf.len()
+            + self.index.len() * std::mem::size_of::<(u32, u32)>()
+            + self.dedup.len() * std::mem::size_of::<(Box<str>, u32)>()
     }
 }
 
@@ -357,5 +423,24 @@ mod tests {
         assert_eq!(a.get(999), None);
         a.clear();
         assert_eq!(a.get(i), None);
+    }
+
+    #[test]
+    fn arena_interning_deduplicates() {
+        let mut a = GraphemeArena::new();
+        let i = a.intern("e\u{301}").unwrap();
+        let j = a.intern("e\u{301}").unwrap();
+        assert_eq!(i, j, "the same cluster must reuse its entry");
+        assert_eq!(a.len(), 1);
+    }
+
+    #[test]
+    fn arena_refuses_a_cluster_over_the_cap() {
+        let mut a = GraphemeArena::new();
+        let at_cap = "a".repeat(GraphemeArena::MAX_CLUSTER_BYTES);
+        assert!(a.intern(&at_cap).is_some());
+        let over = "a".repeat(GraphemeArena::MAX_CLUSTER_BYTES + 1);
+        assert_eq!(a.intern(&over), None);
+        assert_eq!(a.len(), 1);
     }
 }

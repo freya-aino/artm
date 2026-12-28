@@ -9,12 +9,12 @@
 //!
 //! ## The scratch `$HOME` that something must create
 //!
-//! [`SandboxProfile::for_run`] points `$HOME` at `run_dir/home` and says at the
-//! site: *"it needs no bind of its own — it is inside the run directory, which
-//! is already bound read-write — but the caller must create it, because `bwrap`
-//! fails the **launch** rather than the command when `--chdir` or a binary's
-//! `$HOME` is missing."* That distinction is the whole reason this is worth a
-//! named function. A missing `$HOME` does not produce a command that fails with
+//! [`SandboxProfile::for_run`] points `$HOME` at `run_dir/home` and binds it,
+//! and `run_dir/shell`, read-write on their own — the run directory around
+//! them is not mounted, so `run.json` and the transcript stay host-only. The
+//! caller must create both, because `bwrap` fails the **launch** rather than
+//! the command when a bind source, `--chdir` or a binary's `$HOME` is missing.
+//! That distinction is the whole reason this is worth a named function. A missing `$HOME` does not produce a command that fails with
 //! a sensible error; it produces a shell that never starts, and a run that is
 //! `Unknown` before its first turn. [`prepare_run_dir`] creates it, and
 //! `the_scratch_home_is_created_because_a_missing_one_fails_the_launch_not_the_command`
@@ -61,8 +61,13 @@ pub fn prepare_run_dir(run_dir: &Path) -> Result<PathBuf> {
     std::fs::create_dir_all(run_dir)?;
     let home = SandboxProfile::scratch_home(run_dir);
     // Created even though nothing in artm writes to it: `bwrap --chdir` and a
-    // binary resolving `$HOME` both fail the launch, not the command.
+    // binary resolving `$HOME` both fail the launch, not the command — and it
+    // is a bind source of its own now, which `bwrap` refuses to find missing.
     std::fs::create_dir_all(&home)?;
+    // The other bind source under the run directory. `ShellPlan::prepare`
+    // would create it too, but the profile names it whether or not a shell plan
+    // was made, so it is made here where the profile's obligations are kept.
+    std::fs::create_dir_all(SandboxProfile::shell_dir(run_dir))?;
     tracing::debug!(dir = %run_dir.display(), home = %home.display(), "run directory prepared");
     Ok(home)
 }
@@ -108,13 +113,22 @@ pub fn plan_shell(
     backend: &dyn SandboxBackend,
 ) -> Result<LaunchedShell> {
     let home = prepare_run_dir(run_dir)?;
-    let shell_dir = run_dir.join("shell");
-    let plan = ShellPlan::prepare(&shell_dir, user_rc, settings.budget, settings.shell, cols)?;
+    let shell_dir = SandboxProfile::shell_dir(run_dir);
+    let mut plan = ShellPlan::prepare(&shell_dir, user_rc, settings.budget, settings.shell, cols)?;
     let ctl = open_control_fifo(&plan)?;
 
     let profile = run_profile(worktree, run_dir, &plan);
-    let facts = vec![PathFacts::observe(worktree, worktree), PathFacts::observe(run_dir, run_dir)];
-    let ctx = ProfileContext::new(&profile, None).with_facts(&facts);
+    // Whether the pids the shell reports mean anything on the host is the
+    // sandbox's answer, not configuration's. `artm-shell` watches and signals
+    // detached jobs by pid only when this is true.
+    plan.config.host_pids = profile.host_pids_visible();
+    // Every bind source observed, read-only ones too, so rule 4 judges a
+    // symlinked bind by what it resolves to.
+    let facts = PathFacts::observe_binds(&profile);
+    // The real `$HOME`, so rule 4's `$HOME` clauses and SECRET_HOME_ENTRIES
+    // actually run. Canonical, because the resolved bind paths are.
+    let user_home = user_home();
+    let ctx = ProfileContext::new(&profile, user_home.as_deref()).with_facts(&facts);
     let spec = backend.plan(&ctx, &Environment::from_parent())?;
     tracing::info!(
         backend = spec.backend,
@@ -124,13 +138,24 @@ pub fn plan_shell(
     Ok(LaunchedShell { plan, spec, ctl, home })
 }
 
+/// The user's real home directory, canonicalised where it exists.
+///
+/// `None` only when `$HOME` is unset or empty, in which case rule 4's `$HOME`
+/// clause cannot fire and the explicit system credential paths still do.
+#[must_use]
+pub fn user_home() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME").filter(|h| !h.is_empty()).map(PathBuf::from)?;
+    Some(std::fs::canonicalize(&home).unwrap_or(home))
+}
+
 /// The sandbox profile for a run's shell.
 ///
 /// `bash_argv` comes from the shell plan and goes inside: `artm-shell` says
 /// *"`argv` for the shell itself. The caller wraps this in a sandbox."* and this
 /// is the wrapping. The run directory's `shell` subdirectory holds the rc file,
-/// the turn scripts and the spill logs, and it is already writable because the
-/// whole run directory is.
+/// the turn scripts and the spill logs, and it is bound writable on its own;
+/// the run directory around it is not mounted, so `run.json` and the
+/// transcript stay out of the sandbox's reach.
 #[must_use]
 pub fn run_profile(worktree: &Path, run_dir: &Path, plan: &ShellPlan) -> SandboxProfile {
     let argv: Vec<OsString> = plan.bash_argv();
@@ -208,6 +233,10 @@ mod tests {
         let home = prepare_run_dir(&run_dir).expect("prepared");
         assert_eq!(home, SandboxProfile::scratch_home(&run_dir));
         assert!(home.is_dir(), "bwrap fails the launch, not the command, without it");
+        assert!(
+            SandboxProfile::shell_dir(&run_dir).is_dir(),
+            "the shell directory is a bind source of its own and must exist too"
+        );
     }
 
     #[test]
@@ -258,6 +287,11 @@ mod tests {
         assert!(argv.contains(&"-i".to_owned()), "job control is the detach mechanism");
         assert!(launched.home.is_dir());
         assert!(launched.plan.ctl_path.exists());
+        assert_eq!(
+            launched.plan.config.host_pids,
+            run_profile(&worktree, &run_dir, &launched.plan).host_pids_visible(),
+            "the shell is told whether its pids are host pids by the profile it runs in"
+        );
     }
 
     #[test]
@@ -267,7 +301,11 @@ mod tests {
         let p = run_profile(Path::new("/w/proj/feat"), Path::new("/state/run/7"), &plan);
         assert!(p.is_writable_root(Path::new("/w/proj/feat/src/main.rs")));
         assert!(p.is_writable_root(Path::new("/state/run/7/shell/rc")));
+        assert!(p.is_writable_root(Path::new("/state/run/7/home/.cache")));
         assert!(!p.is_writable_root(Path::new("/home/u/.ssh/id_ed25519")));
+        // C3: artm's own record of the run is not the run's to rewrite.
+        assert!(!p.is_writable_root(Path::new("/state/run/7/run.json")));
+        assert!(!p.is_writable_root(Path::new("/state/run/7/conversation.jsonl")));
         assert!(p.host_pids_visible(), "ADR-0016: the shell's pgrp must mean something");
         assert!(p.on_pty, "the shell is on a pty and must keep its controlling terminal");
     }

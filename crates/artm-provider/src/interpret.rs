@@ -29,13 +29,13 @@ use serde_json::Value;
 use artm_shell::TurnIntent;
 
 use crate::conv::{ASK_TOOL, BASH_TOOL, FINISH_TOOL, ToolSet};
-use crate::cost::TurnSpend;
 use crate::decision::{
     Decision, Derivation, Refusal, RefusalKind, StopReason, TurnDecision, confidence_for,
 };
 use crate::model::Model;
 use crate::retry::WireFailure;
 use crate::sse::MessagesResponse;
+use crate::usage::TurnSpend;
 
 /// What artm adds to a command the model could not have known to ask for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -68,12 +68,15 @@ pub fn interpret(
     policy: CommandPolicy,
     facts: &CallFacts,
 ) -> std::result::Result<TurnDecision, WireFailure> {
-    // The model that served the turn is what prices it: a server-side fallback
-    // re-runs the request elsewhere and bills at the other model's rates.
+    // The turn is recorded against the model that served it: a server-side
+    // fallback re-runs the request elsewhere, and a model id this build has
+    // never heard of is recorded as itself. An empty `model` field is the one
+    // case with nothing to record, and there the asked-for model is the best
+    // available fact.
     let served_by = response.model.parse::<Model>().unwrap_or_else(|_| {
         tracing::warn!(
             model = %response.model,
-            "the response names a model this build does not price; billing it as the one asked for"
+            "the response named no usable model; attributing the turn to the one asked for"
         );
         asked_for
     });
@@ -158,7 +161,7 @@ fn decide(
         return Ok(match narration {
             Some(text) => {
                 derivations.push(Derivation::TextOnlyTurnReadAsQuestion);
-                Decision::Act(TurnIntent::Question { text: text.clone() })
+                Decision::Act(TurnIntent::Question { text: text.clone(), options: Vec::new() })
             }
             None => Decision::Refused(Refusal::transient(
                 RefusalKind::NoDecision,
@@ -188,7 +191,7 @@ fn decide(
         BASH_TOOL => bash(&input, policy),
         ASK_TOOL => {
             let question = required_string(&input, "question", ASK_TOOL)?;
-            Ok(Decision::Act(TurnIntent::Question { text: question }))
+            Ok(Decision::Act(TurnIntent::Question { text: question, options: ask_options(&input) }))
         }
         FINISH_TOOL => {
             let summary = match string_field(&input, "summary") {
@@ -241,6 +244,40 @@ fn bash(input: &Value, policy: CommandPolicy) -> std::result::Result<Decision, W
     Ok(Decision::Act(TurnIntent::Command { command, async_after: policy.async_after }))
 }
 
+/// The most answers an `ask_user` call may offer; the rest are dropped.
+///
+/// Nine, because the card numbers them and one digit is what a list of
+/// choices can be scanned at; a model offering more has written a menu, and
+/// the person is better served typing. Enforced here because strict mode takes
+/// no array constraints, so the schema cannot say it.
+pub const ASK_OPTIONS_MAX: usize = 9;
+
+/// The answers an `ask_user` call offered, cleaned: trimmed, blank and
+/// repeated ones dropped, at most [`ASK_OPTIONS_MAX`].
+///
+/// Public so a transcript read back after a restart cleans the stored call
+/// the same way the live turn did; two cleanings would drift.
+///
+/// **Lenient, unlike the question.** An options field that is missing, `null`
+/// or the wrong shape is a question with nothing to choose from, which is a
+/// question that still works: refusing the turn over a convenience would throw
+/// away a decision the model made correctly.
+#[must_use]
+pub fn ask_options(input: &Value) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for item in input.get("options").and_then(Value::as_array).into_iter().flatten() {
+        let Some(text) = item.as_str().map(str::trim) else { continue };
+        if text.is_empty() || out.iter().any(|o| o == text) {
+            continue;
+        }
+        out.push(text.to_owned());
+        if out.len() == ASK_OPTIONS_MAX {
+            break;
+        }
+    }
+    out
+}
+
 fn string_field(input: &Value, field: &str) -> Option<String> {
     let s = input.get(field)?.as_str()?;
     (!s.trim().is_empty()).then(|| s.to_string())
@@ -265,6 +302,77 @@ fn tool_use_ids(content: &[Value]) -> Vec<String> {
         .filter(|b| b.get("type").and_then(Value::as_str) == Some("tool_use"))
         .filter_map(|b| b.get("id").and_then(Value::as_str).map(ToString::to_string))
         .collect()
+}
+
+/// A turn the provider gave up on, as a decision the run can record.
+///
+/// Shared by every provider so that the one rule in it has one definition:
+/// **`reply` is what was billed and can be replayed, or nothing.** A turn cut
+/// off at `max_tokens` was paid for in full, and discarding it means the next
+/// request pays for the same tokens again with no record of why. So when the
+/// failure left content behind, it is kept if — and only if — every block in
+/// it can go back to the API unchanged ([`replayable`]). A partial reply is
+/// never kept, because dropping a block from a turn is an edit, and an edit to
+/// a turn carrying signed thinking is a 400.
+///
+/// An empty reply is the honest value for a call that produced no content,
+/// and the run records no assistant message for it: an assistant message with
+/// no content is itself a 400.
+pub(crate) fn refused_turn(
+    refusal: Refusal,
+    model: Model,
+    latency: Duration,
+    request_id: Option<String>,
+    billed: Option<&[Value]>,
+) -> TurnDecision {
+    let description = refusal.kind.label();
+    let reply = billed.filter(|c| replayable(c)).map(<[Value]>::to_vec).unwrap_or_default();
+    let tool_use_ids = tool_use_ids(&reply);
+    let narration = narration(&reply);
+    TurnDecision {
+        decision: Decision::Refused(refusal),
+        confidence: confidence_for(&[]),
+        derivations: Vec::new(),
+        stop: if reply.is_empty() {
+            StopReason::Unknown("no response".into())
+        } else {
+            StopReason::MaxTokens
+        },
+        description,
+        narration,
+        reply,
+        tool_use_ids,
+        // Already in the ledger: the provider recorded the usage when the
+        // response arrived, before the rails saw the failure.
+        spend: TurnSpend::new(model, crate::usage::Usage::default()),
+        latency,
+        request_id,
+    }
+}
+
+/// Whether `content` can be sent back to the API exactly as it is.
+///
+/// Every block must be whole: a text block with text in it, a thinking block
+/// with its signature (a block cut off mid-thought has none, and replaying it
+/// is a 400), a `tool_use` with an id and an object input, or redacted
+/// thinking with its data. A block type this build does not know is not
+/// assumed to be whole.
+#[must_use]
+pub fn replayable(content: &[Value]) -> bool {
+    let non_empty =
+        |b: &Value, f: &str| b.get(f).and_then(Value::as_str).is_some_and(|s| !s.is_empty());
+    !content.is_empty()
+        && content.iter().all(|b| match b.get("type").and_then(Value::as_str) {
+            Some("text") => non_empty(b, "text"),
+            Some("thinking") => non_empty(b, "signature"),
+            Some("redacted_thinking") => non_empty(b, "data"),
+            Some("tool_use") => {
+                non_empty(b, "id")
+                    && non_empty(b, "name")
+                    && b.get("input").is_some_and(Value::is_object)
+            }
+            _ => false,
+        })
 }
 
 /// Every text block, joined. `None` when there is nothing but whitespace.
@@ -303,7 +411,7 @@ fn describe(
             derivations.push(Derivation::DescriptionDerived);
             line(command)
         }
-        Decision::Act(TurnIntent::Question { text }) => line(text),
+        Decision::Act(TurnIntent::Question { text, .. }) => line(text),
         Decision::Act(TurnIntent::Done { summary }) => line(summary),
         Decision::Refused(r) => r.kind.label(),
     }
@@ -312,7 +420,7 @@ fn describe(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cost::Usage;
+    use crate::usage::Usage;
     use artm_core::{Confidence, TaskState};
     use serde_json::json;
 
@@ -373,6 +481,59 @@ mod tests {
         assert!(d.derivations.is_empty(), "nothing was derived");
         assert_eq!(d.description, "Rebase onto main, or merge?");
         assert!(!d.decision.needs_shell(), "a question never touches the shell");
+    }
+
+    fn asked_with(input: Value) -> Vec<String> {
+        let r = response(vec![tool(ASK_TOOL, input)], StopReason::ToolUse);
+        match run(&r).expect("a question is a decision").decision {
+            Decision::Act(TurnIntent::Question { options, .. }) => options,
+            other => panic!("not a question: {other:?}"),
+        }
+    }
+
+    /// The answers a question offers come through in the model's order.
+    #[test]
+    fn a_question_carries_the_answers_it_offered() {
+        let options = asked_with(json!({
+            "question": "Rebase onto main, or merge?",
+            "options": ["Rebase", "Merge"]
+        }));
+        assert_eq!(options, ["Rebase", "Merge"]);
+    }
+
+    /// `null`, absent or the wrong shape is a question with nothing to
+    /// choose from, never a refused turn: the options are a convenience.
+    #[test]
+    fn missing_or_malformed_options_are_no_options_and_still_a_question() {
+        assert!(asked_with(json!({"question": "q?", "options": null})).is_empty());
+        assert!(asked_with(json!({"question": "q?"})).is_empty());
+        assert!(asked_with(json!({"question": "q?", "options": "Rebase"})).is_empty());
+        assert_eq!(asked_with(json!({"question": "q?", "options": [1, "Merge"]})), ["Merge"]);
+    }
+
+    /// Blank and repeated answers go, and no more than the card can number.
+    #[test]
+    fn options_are_trimmed_deduplicated_and_capped() {
+        let many: Vec<String> = (1..=12).map(|n| format!("choice {n}")).collect();
+        let options = asked_with(json!({"question": "q?", "options": many}));
+        assert_eq!(options.len(), ASK_OPTIONS_MAX);
+        assert_eq!(options[0], "choice 1");
+        let options = asked_with(json!({"question": "q?", "options": ["  Yes ", "", "Yes", "No"]}));
+        assert_eq!(options, ["Yes", "No"]);
+    }
+
+    /// Both vendors are offered the same field, required and nullable, which
+    /// is what both strict modes accept.
+    #[test]
+    fn both_vendors_offer_options_as_a_required_nullable_list() {
+        let anthropic = ToolSet::full().render();
+        let ask = anthropic.iter().find(|t| t["name"] == ASK_TOOL).expect("ask_user");
+        let openai = crate::openai::translate_tools(ToolSet::full());
+        let ask_oai = openai.iter().find(|t| t["function"]["name"] == ASK_TOOL).expect("ask_user");
+        for schema in [&ask["input_schema"], &ask_oai["function"]["parameters"]] {
+            assert_eq!(schema["required"], json!(["question", "options"]), "{schema}");
+            assert_eq!(schema["properties"]["options"]["anyOf"][1], json!({"type": "null"}));
+        }
     }
 
     #[test]
@@ -561,10 +722,10 @@ mod tests {
         assert!(!d.description.contains("second line"), "one line only");
     }
 
-    /// A fallback bills at the model that served the turn, not the one asked
-    /// for.
+    /// A fallback's turn is recorded against the model that served it, not
+    /// the one asked for.
     #[test]
-    fn a_turn_served_by_a_fallback_model_is_priced_at_that_models_rates() {
+    fn a_turn_served_by_a_fallback_model_is_recorded_against_that_model() {
         let mut r =
             response(vec![tool(FINISH_TOOL, json!({"summary": "done"}))], StopReason::ToolUse);
         r.model = "claude-haiku-5-5".into();
@@ -578,16 +739,36 @@ mod tests {
         )
         .expect("decision");
         assert_eq!(d.spend.model, Model::Haiku55);
-        assert_eq!(d.spend.cost, d.spend.usage.cost(Model::Haiku55));
+        assert_eq!(d.spend.usage.output_tokens, 1_000);
     }
 
+    /// A model this build does not know is recorded **as itself**, with its
+    /// tokens counted. The turn is not lost and not attributed elsewhere.
     #[test]
-    fn a_model_id_this_build_cannot_price_falls_back_to_the_one_asked_for() {
+    fn a_model_this_build_does_not_know_is_recorded_as_itself() {
         let mut r =
             response(vec![tool(FINISH_TOOL, json!({"summary": "done"}))], StopReason::ToolUse);
         r.model = "claude-opus-6".into();
+        r.usage = Usage { input_tokens: 1_000, output_tokens: 1_000, ..Usage::default() };
         let d = run(&r).expect("an unknown model must not lose the turn");
-        assert_eq!(d.spend.model, Model::Opus55);
+        assert_eq!(d.spend.model.id(), "claude-opus-6", "recorded as what served it");
+        assert_eq!(d.spend.usage.output_tokens, 1_000, "the tokens are still a fact");
+    }
+
+    /// The same, for a vendor artm has never heard of, which is the case the
+    /// open model id exists for.
+    #[test]
+    fn a_turn_served_by_another_vendors_model_is_counted() {
+        let mut r =
+            response(vec![tool(FINISH_TOOL, json!({"summary": "done"}))], StopReason::ToolUse);
+        r.model = "deepseek-reasoner".into();
+        r.usage = Usage { input_tokens: 10, output_tokens: 20, ..Usage::default() };
+        let d = run(&r).expect("decision");
+        assert_eq!(d.spend.model.id(), "deepseek-reasoner");
+        let mut ledger = crate::usage::Ledger::default();
+        ledger.record(d.spend);
+        assert_eq!(ledger.turns, 1);
+        assert_eq!(ledger.usage.output_tokens, 20);
     }
 
     #[test]

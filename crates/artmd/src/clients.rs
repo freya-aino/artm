@@ -5,8 +5,57 @@
 //! not be sent scrollback* — is enforced where messages are addressed, not
 //! where bytes are written. See [`crate::Daemon::handle`].
 
-use artm_core::{ClientId, SessionId, SlotMap};
+use std::collections::BTreeMap;
+
+use artm_core::{ClientId, PaneId, SessionId, SlotMap};
 use artm_proto::{ClientCaps, Negotiated, Subscription};
+
+/// Where one client is looking in one pane's history.
+///
+/// **Whose state this is, and why.** A scroll position is the *client's*, not
+/// the pane's. Two clients may be attached to one session, and a pane has one
+/// grid: if the position lived on the pane, one user pressing page-up would
+/// drag the other user's screen backwards through the transcript, and nothing
+/// either of them could see would explain it. So the daemon keeps one position
+/// per (client, pane), the pane's grid never moves, and a client that scrolls
+/// is the only client that notices. The pane keeps printing underneath
+/// everybody either way, because the daemon is the only writer of the grid and
+/// a view is a read of it.
+///
+/// **Why it is an anchor and not an offset.** Stored as `top_line`: the
+/// absolute count of lines that had ever left the viewport, minus how far back
+/// the client is. Keeping a plain offset from the live bottom would be a lie
+/// the moment the pane printed something — the window would slide down the
+/// transcript as rows left the viewport, so a user reading a stack trace would
+/// watch it walk off the top of the pane while artm reported them "12 lines
+/// back". Anchored to history instead, the window holds still and the *offset*
+/// is what grows, which is what every terminal does and what a user means.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScrollAnchor {
+    /// `scrolled_out - offset` at the moment this view was served, where
+    /// `scrolled_out` is every line that has ever left the viewport, evicted
+    /// ones included.
+    pub top_line: i64,
+}
+
+impl ScrollAnchor {
+    /// The anchor that means "`offset` rows above the live bottom, now".
+    #[must_use]
+    pub const fn from_offset(scrolled_out: u64, offset: u64) -> Self {
+        Self { top_line: scrolled_out as i64 - offset as i64 }
+    }
+
+    /// How far above the live bottom this anchor sits, given the history now.
+    ///
+    /// Saturating at zero: a pane can be reset, and a view anchored above a
+    /// history that no longer exists means "the bottom" rather than a negative
+    /// number of rows.
+    #[must_use]
+    pub const fn offset(self, scrolled_out: u64) -> u64 {
+        let o = scrolled_out as i64 - self.top_line;
+        if o < 0 { 0 } else { o.unsigned_abs() }
+    }
+}
 
 /// One connected client.
 #[derive(Debug, Clone)]
@@ -31,11 +80,33 @@ pub struct ClientState {
     /// The last event sequence number this client has been sent.
     pub last_seq: u64,
     /// Bytes queued for this client that the socket has not taken. Grown by
-    /// the writer, read here so the daemon can decide to resync instead of
-    /// queueing another delta.
+    /// the writer, read here so a snapshot this client is owed waits for room
+    /// rather than arriving on top of a backlog.
     pub queued_bytes: usize,
-    /// Panes owed a snapshot because a delta was dropped for this client.
-    pub owes_snapshot: Vec<artm_core::PaneId>,
+    /// Whether a frame has been accepted for this client and not yet written.
+    ///
+    /// Reported by the transport, which owns the capacity-one render slot
+    /// ([`crate::lanes`]). `true` means the daemon coalesces into
+    /// [`Self::frames`] rather than building a frame that could not be queued:
+    /// a slow client is answered with a later delta, never with a resync.
+    pub render_in_flight: bool,
+    /// Where this client's mirror stands, per pane, and what it has not been
+    /// told yet. See [`crate::frames`] for why the baseline in here advances on
+    /// send and not on compute.
+    pub frames: crate::frames::ClientFrames,
+    /// Panes owed a snapshot.
+    ///
+    /// Backpressure no longer puts anything in here — that is the whole point
+    /// of [`Self::frames`] — so what is left is the genuine article: a frame
+    /// the transport refused outright, which should not happen and is answered
+    /// with the truth rather than with a guess.
+    pub owes_snapshot: Vec<PaneId>,
+    /// Where this client is looking in each pane it has scrolled back in.
+    ///
+    /// Absent means the live viewport, which is what almost every pane is for
+    /// almost every client, so the map is empty in the ordinary case. See
+    /// [`ScrollAnchor`] for whose state this is and why it is an anchor.
+    pub scroll: BTreeMap<PaneId, ScrollAnchor>,
 }
 
 impl ClientState {
@@ -52,7 +123,10 @@ impl ClientState {
             coalesce_since_ms: now_ms,
             last_seq: 0,
             queued_bytes: 0,
+            render_in_flight: false,
+            frames: crate::frames::ClientFrames::default(),
             owes_snapshot: Vec::new(),
+            scroll: BTreeMap::new(),
         }
     }
 
@@ -199,6 +273,40 @@ mod tests {
         let mut attached: Vec<_> = t.attached_to(one).collect();
         attached.sort_by_key(|id| id.slot());
         assert_eq!(attached, vec![a, b]);
+    }
+
+    /// The arithmetic that stops a scrolled view becoming a lie: the offset
+    /// grows by exactly the number of lines the pane pushed out, so the rows
+    /// under the window do not change.
+    #[test]
+    fn a_scroll_anchor_holds_still_while_the_pane_keeps_printing() {
+        let a = ScrollAnchor::from_offset(100, 12);
+        assert_eq!(a.offset(100), 12, "nothing printed, nothing moved");
+        assert_eq!(
+            a.offset(110),
+            22,
+            "ten lines left the viewport, so the view is ten further back"
+        );
+        // And over any history at all, the offset is the distance travelled.
+        for before in [0u64, 1, 7, 50_000] {
+            for offset in [0u64, 1, 9, 400] {
+                let anchor = ScrollAnchor::from_offset(before, offset);
+                for printed in [0u64, 1, 3, 9_999] {
+                    assert_eq!(anchor.offset(before + printed), offset + printed);
+                }
+            }
+        }
+    }
+
+    /// A pane that was reset has less history than the anchor remembers, and
+    /// the honest reading of a view above the oldest line there now is "the
+    /// bottom" rather than a wrap into an enormous offset.
+    #[test]
+    fn an_anchor_above_a_history_that_shrank_reads_as_the_live_bottom() {
+        let a = ScrollAnchor::from_offset(500, 100);
+        assert_eq!(a.offset(0), 0);
+        assert_eq!(a.offset(400), 0);
+        assert_eq!(a.offset(401), 1);
     }
 
     #[test]

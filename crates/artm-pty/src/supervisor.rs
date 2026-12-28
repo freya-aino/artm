@@ -5,6 +5,7 @@
 //! tested without a real child process.
 
 use std::ffi::OsString;
+use std::os::fd::{BorrowedFd, OwnedFd};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -65,6 +66,19 @@ pub struct PtyConfig {
     /// more than `xterm-256color` makes children emit sequences we do not yet
     /// implement.
     pub term: String,
+    /// A cgroup v2 directory this child joins **before** it execs anything.
+    ///
+    /// Membership is inherited, so a bound written after the child has forked
+    /// does not cover what it already started — the failure that looks like it
+    /// worked. Writing the pid from the parent, after `spawn` returns, has
+    /// exactly that race. So the child joins itself: `spawn_child` opens
+    /// `<dir>/cgroup.procs` before the fork and the `pre_exec` closure writes
+    /// `0` to it, which cgroup v2 reads as *the writing process*, at a moment
+    /// when the writing process has no descendants at all.
+    ///
+    /// Who decides what goes in it is `artmd`'s
+    /// ([ADR-0039](../../../SPEC.md)); what this crate owes is the ordering.
+    pub cgroup: Option<PathBuf>,
 }
 
 impl PtyConfig {
@@ -78,6 +92,7 @@ impl PtyConfig {
             env_clear: false,
             size,
             term: "xterm-256color".to_owned(),
+            cgroup: None,
         }
     }
 
@@ -90,6 +105,13 @@ impl PtyConfig {
     #[must_use]
     pub fn env_var(mut self, k: impl Into<OsString>, v: impl Into<OsString>) -> Self {
         self.env.push((k.into(), v.into()));
+        self
+    }
+
+    /// Join this cgroup v2 leaf before exec. See [`Self::cgroup`].
+    #[must_use]
+    pub fn cgroup(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.cgroup = Some(dir.into());
         self
     }
 
@@ -166,10 +188,10 @@ pub trait PtySupervisor: std::fmt::Debug {
     /// Tell the child its window changed. Also delivers `SIGWINCH`.
     fn resize(&mut self, h: PtyHandle, size: Size) -> Result<()>;
 
-    /// The PTY controller fd, for registering with epoll.
+    /// The PTY controller fd, for registering for read readiness.
     fn master_fd(&self, h: PtyHandle) -> Option<std::os::fd::BorrowedFd<'_>>;
 
-    /// The child's pidfd, for registering with epoll.
+    /// The child's pidfd, for registering for read readiness.
     ///
     /// This is why artm needs no `SIGCHLD` handler: child exit becomes an ordinary
     /// readable fd, which removes the whole async-signal-safety problem.
@@ -183,7 +205,24 @@ pub trait PtySupervisor: std::fmt::Debug {
 
     /// Escalate `SIGHUP` to `SIGTERM` to `SIGKILL` over `grace`, then release the
     /// slot. Targets the process group, so an agent's own children die too.
+    ///
+    /// This sends only the **first** rung. The rest arrive from
+    /// [`Self::escalate_kills`], because a grace period that blocked here would
+    /// stall every other pane on the daemon's one thread.
     fn kill_tree(&mut self, h: PtyHandle, grace: Duration) -> Result<()>;
+
+    /// Advance every in-progress [`Self::kill_tree`] whose grace has expired.
+    ///
+    /// **A caller that never calls this gets `SIGHUP` and nothing else**, which
+    /// is a pane close that silently leaves a child behind whenever that child
+    /// trapped the hangup. `artmd` calls it from the frame tick, which is 60 Hz
+    /// and therefore finer than the ladder's graces; `artm-shell`'s driver has
+    /// its own ladder and does not use this one.
+    ///
+    /// The default is a no-op so that a supervisor with no real processes
+    /// behind it — the mock, and the recording doubles in `artmd`'s tests —
+    /// need not pretend to have a clock.
+    fn escalate_kills(&mut self, _now: std::time::Instant) {}
 
     /// The child's pid, for `/proc` sampling.
     fn pid(&self, h: PtyHandle) -> Option<i32>;
@@ -218,12 +257,60 @@ pub trait PtySupervisor: std::fmt::Debug {
         Err(Error::Unsupported("watch_pid".into()))
     }
 
+    /// A pidfd for a backgrounded job's leader, handed out only once the
+    /// process behind it is **confirmed** to be the one the shell described.
+    ///
+    /// A pid is a number, and by the time a control record naming it is read the
+    /// job may have exited, been reaped and had its pid recycled. So the pidfd
+    /// is opened first and the claim checked afterwards: `leader` must be in
+    /// process group `pgid` and be a child of `parent` (the shell), and the
+    /// pidfd must still report it alive after that check — which proves the
+    /// check read the process the pidfd holds. Any mismatch is an error, and the
+    /// job is then never signalled by number.
+    ///
+    /// Only meaningful where the pids are host pids; inside a separate PID
+    /// namespace there is nothing to confirm against.
+    fn watch_job(&self, _leader: i32, _pgid: i32, _parent: i32) -> Result<OwnedFd> {
+        Err(Error::Unsupported("watch_job".into()))
+    }
+
+    /// Signal a job's process group, but only while its leader — held by a
+    /// pidfd from [`Self::watch_job`] — is still alive.
+    ///
+    /// While the leader lives its pid, and so the group id equal to it, cannot
+    /// be reused, so a group named by number is the job's and nobody else's.
+    /// The leader is signalled through the pidfd, which no pid reuse can
+    /// redirect, and then the rest of its group. A leader that has exited is
+    /// `NotFound` and nothing is signalled.
+    fn signal_job(
+        &mut self,
+        _h: PtyHandle,
+        _leader: BorrowedFd<'_>,
+        _pgid: i32,
+        _sig: Signal,
+    ) -> Result<()> {
+        Err(Error::Unsupported("signal_job".into()))
+    }
+
     /// Live PTYs.
     fn len(&self) -> usize;
 
     fn is_empty(&self) -> bool {
         self.len() == 0
     }
+}
+
+/// Whether a pidfd — or anything pollable standing in for one — reports its
+/// process gone, without blocking.
+///
+/// An error while polling counts as gone: this answers "may I still signal the
+/// process behind it?", and the safe answer to a question that could not be
+/// asked is no.
+#[must_use]
+pub fn has_exited(fd: BorrowedFd<'_>) -> bool {
+    let mut fds = [rustix::event::PollFd::new(&fd, rustix::event::PollFlags::IN)];
+    let zero = rustix::fs::Timespec { tv_sec: 0, tv_nsec: 0 };
+    !matches!(rustix::event::poll(&mut fds, Some(&zero)), Ok(0))
 }
 
 #[cfg(test)]

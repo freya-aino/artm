@@ -29,6 +29,26 @@
 //! **`Finished` is resumable and `Failed` is not.** [`TaskState::is_terminal`]
 //! excludes `Finished` on purpose: answering a finished run puts it back to
 //! work, which is why `finish` is a decision and not an exit.
+//!
+//! ## Why the transcript is held here rather than written by the loop
+//!
+//! [ADR-0040] makes the conversation survive the process holding it, and the
+//! file is [`crate::transcript`]'s. What this module owns is the *coupling*: a
+//! `Run` holds an optional [`RunTranscript`] and every push to the conversation
+//! appends to it, in the same statement. The loop cannot forget to write a
+//! turn, because the loop is not what writes it — there is no code path that
+//! grows the conversation and leaves the file behind, which is the failure the
+//! alternative design has on every new call site.
+//!
+//! A failing append does **not** fail the run. The conversation in memory is
+//! intact, the turn was paid for and its thinking blocks are signed; throwing
+//! that away because a disk filled would turn a lost *capability* into a lost
+//! *run*. What a fault must not be is silent, so the transcript is dropped on
+//! the first error — one error, not one per turn — and the sentence is kept for
+//! [`Run::transcript_fault`], which is how a caller tells a person that this
+//! run stopped being recoverable and when.
+//!
+//! [ADR-0040]: ../../../SPEC.md
 
 use std::time::{Duration, Instant};
 
@@ -38,6 +58,7 @@ use artm_shell::{TurnIntent, TurnOutcome};
 
 use crate::limits::{LimitStop, Spent};
 use crate::settings::RunSettings;
+use crate::transcript::RunTranscript;
 
 /// One answer to one `tool_use` block.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -90,12 +111,36 @@ pub struct Run {
 
     description: String,
     question: Option<String>,
+    /// The answers [`Self::question`] offered, in the model's order. Empty
+    /// whenever there is no question, and for a question that offered none.
+    options: Vec<String>,
     summary: Option<String>,
     outcome: Option<OutcomeClass>,
     stop_reason: Option<String>,
+    /// The ceiling that stopped this run, while that is what stopped it.
+    /// What [`Self::grant_turns`] checks: only a run the turn ceiling ended
+    /// can be given more turns and carry on as it was.
+    limit: Option<LimitStop>,
 
     /// `tool_use` ids from the last assistant turn that still need answering.
     pending: Vec<String>,
+
+    /// Where the conversation is written as it grows, if anywhere.
+    ///
+    /// `None` for a run nobody asked to persist — every test in this crate, and
+    /// any caller with no run directory — and `None` again after a write
+    /// failed, which is what `transcript_fault` then says.
+    transcript: Option<RunTranscript>,
+    /// Why this run stopped being recoverable, if it did.
+    transcript_fault: Option<String>,
+
+    /// What this run has spent across every provider and every process that
+    /// has driven it. `elapsed` here is the wall time of *earlier* processes;
+    /// this one's is added from `started` when the total is read.
+    spend: Spent,
+    /// The run directory [`Spent`] is written to after every call, if this
+    /// run is being written down at all.
+    spend_dir: Option<std::path::PathBuf>,
 }
 
 impl Run {
@@ -115,11 +160,136 @@ impl Run {
             turns: 0,
             description: String::new(),
             question: None,
+            options: Vec::new(),
             summary: None,
             outcome: None,
             stop_reason: None,
+            limit: None,
             pending: Vec::new(),
+            transcript: None,
+            transcript_fault: None,
+            spend: Spent::default(),
+            spend_dir: None,
         }
+    }
+
+    /// A run recovered from a transcript.
+    ///
+    /// **It does not come back as `Working`**, which is
+    /// [ADR-0040](../../../SPEC.md)'s honesty rule and the whole difficulty of
+    /// the recovering half: nothing is working on it yet.
+    ///
+    /// Which state it *does* come back as is read off the conversation's
+    /// shape, because the shape is what says where the process died:
+    ///
+    /// - **It owes an answer** — the transcript ends on an assistant turn
+    ///   whose `tool_use` nothing answered, so the process died *mid-turn*.
+    ///   The run is `AwaitingInput`, and the person's next message becomes the
+    ///   tool results. This is what keeps a question asked a moment before the
+    ///   crash from being discarded.
+    /// - **It is ready to send** — the transcript ends on a user message, so
+    ///   the process died *between* turns with everything the model needs. The
+    ///   run is `Starting`: artm started it and no turn has happened yet, which
+    ///   is exactly what was observed and is not a claim that one is in flight.
+    ///
+    /// The discontinuity — a new shell, an environment the old one's commands
+    /// are not in — is **not** a message. It cannot be: a restored
+    /// conversation ends on a user message and roles must alternate, so there
+    /// is nowhere to put one. It goes in the system prompt's volatile half,
+    /// which the caller rebuilds before restoring; see [`crate::resume()`].
+    #[must_use]
+    pub fn resumed(
+        id: RunId,
+        settings: RunSettings,
+        conversation: Conversation,
+        pending: Vec<String>,
+        now: Instant,
+    ) -> Self {
+        let owes_an_answer = !pending.is_empty();
+        // A turn that was recorded and never answered *without* a tool call
+        // in it -- a refusal that kept its text, a turn cut off at max_tokens.
+        // Not sendable as it stands, and nothing is owed to it, so the run
+        // waits for the person: their next message is what follows it.
+        // Rewinding it off instead would discard a turn that was paid for.
+        let ends_on_the_model = conversation
+            .messages()
+            .last()
+            .is_some_and(|m| m.role == artm_provider::Role::Assistant);
+        let mut run = Self::new(id, settings, conversation, now);
+        run.pending = pending;
+        run.description = "recovered from its transcript".to_owned();
+        if owes_an_answer {
+            run.enter(TaskState::AwaitingInput);
+        } else if ends_on_the_model {
+            run.question = Some(
+                "The model's last turn ended without a decision before artm stopped. \
+                 Reply to carry on."
+                    .to_owned(),
+            );
+            run.enter(TaskState::AwaitingInput);
+        }
+        run
+    }
+
+    /// Carry on from what this run had already spent, as read back by
+    /// [`Spent::read`]. The ceilings count it, so a resumed run does not get
+    /// a fresh budget.
+    pub fn seed_spend(&mut self, spent: Spent) {
+        self.spend = spent;
+    }
+
+    /// Write this run's conversation to `transcript` from here on.
+    ///
+    /// `transcript` must already hold every message this run holds: that is
+    /// what [`RunTranscript::begin`] leaves behind for a fresh run and what
+    /// [`RunTranscript::resume`] opens for a recovered one. Nothing is written
+    /// now — the pairing is the constructor's job, and doing it again here
+    /// would duplicate the conversation a recovered run was restored from.
+    ///
+    /// The run's spend is written to the same directory from then on — see
+    /// [`crate::limits`] — so a run that can be resumed resumes its budget too.
+    pub fn attach_transcript(&mut self, transcript: RunTranscript) {
+        tracing::debug!(run = %self.id, path = %transcript.path().display(), "transcript attached");
+        self.spend_dir = transcript.path().parent().map(std::path::Path::to_path_buf);
+        self.transcript = Some(transcript);
+        self.transcript_fault = None;
+    }
+
+    /// Why this run is no longer being written down, if it is not.
+    ///
+    /// `Some` only after a transcript that was attached failed a write. A run
+    /// that never had one is `None`, because nothing was lost: nobody asked.
+    #[must_use]
+    pub fn transcript_fault(&self) -> Option<&str> {
+        self.transcript_fault.as_deref()
+    }
+
+    /// Where the last `/clear` or `/retry` put the transcript it replaced, if
+    /// this run is being written down and one has happened.
+    #[must_use]
+    pub fn put_aside_transcript(&self) -> Option<&std::path::Path> {
+        self.transcript.as_ref().and_then(RunTranscript::put_aside)
+    }
+
+    /// Append the message just pushed, if this run is being written down.
+    ///
+    /// Called from every site that grows the conversation, immediately after
+    /// the push, so the two cannot drift. See the module doc for why a failure
+    /// here does not fail the run.
+    fn persist_last(&mut self) {
+        let Some(transcript) = self.transcript.as_mut() else { return };
+        let Some(message) = self.conversation.messages().last() else { return };
+        let fault = match transcript.append(message) {
+            Ok(()) => return,
+            Err(e) => format!("{}: {e}", transcript.path().display()),
+        };
+        tracing::error!(
+            run = %self.id,
+            %fault,
+            "the transcript could not be appended to; this run is no longer recoverable"
+        );
+        self.transcript = None;
+        self.transcript_fault = Some(fault);
     }
 
     #[must_use]
@@ -171,6 +341,13 @@ impl Run {
         self.question.as_deref()
     }
 
+    /// The answers the open question offered to choose from; empty when it
+    /// offered none, or when there is no question.
+    #[must_use]
+    pub fn options(&self) -> &[String] {
+        &self.options
+    }
+
     /// What the model said it did, once it called `finish`.
     #[must_use]
     pub fn summary(&self) -> Option<&str> {
@@ -210,16 +387,119 @@ impl Run {
         self.turn_started.map(|t| now.saturating_duration_since(t))
     }
 
-    /// What this run has used, read from the provider's own ledger.
+    /// What this run has used: every call it made through every provider,
+    /// and its wall time across every process that has driven it.
     #[must_use]
-    pub fn spent(&self, ledger: &Ledger, now: Instant) -> Spent {
-        Spent::from_ledger(ledger, self.elapsed(now))
+    pub fn spent(&self, now: Instant) -> Spent {
+        Spent { elapsed: self.spend.elapsed.saturating_add(self.elapsed(now)), ..self.spend }
+    }
+
+    /// Add what one provider call cost, read as the change in that provider's
+    /// ledger, and write the new total down.
+    ///
+    /// Called around every call, successful or not, so a provider rebuilt
+    /// between turns — `/key`, a vendor switch — cannot reset the count. A
+    /// write that fails is logged and does not fail the run: the ceiling still
+    /// holds in this process, and only a resume after it would undercount.
+    pub fn absorb_call(&mut self, before: &Ledger, after: &Ledger, now: Instant) {
+        self.spend.absorb(before, after);
+        let Some(dir) = self.spend_dir.as_deref() else { return };
+        if let Err(e) = self.spent(now).write(dir) {
+            tracing::warn!(run = %self.id, error = %e, "the run's spend could not be written down");
+        }
     }
 
     /// Whether the run is waiting on the human rather than on artm.
     #[must_use]
     pub const fn is_suspended(&self) -> bool {
         matches!(self.state, TaskState::AwaitingInput | TaskState::Finished)
+    }
+
+    /// Replace this run's conversation, keeping its identity and its budget.
+    ///
+    /// The one way a run's conversation changes without the run ending, and
+    /// therefore the thing `/clear` and `/retry` are both built out of.
+    /// `/clear` hands it a fresh conversation carrying a new objective;
+    /// `/retry` hands it the same conversation truncated to just before the
+    /// last turn.
+    ///
+    /// **A prefix is safe where an edit is not**, which is why `/retry` is
+    /// expressible at all. `Conversation` is append-only by construction and
+    /// deliberately has no `truncate`: editing an earlier turn invalidates
+    /// every signed thinking block after it. Dropping a *suffix* leaves every
+    /// surviving message untouched, so the signatures that remain are still
+    /// bound to the conversation they were issued for.
+    ///
+    /// **The turn count is not reset, and that is deliberate.** `turns` is what
+    /// the per-run ceilings are checked against, so resetting it would make
+    /// `/clear` a way to spend past a limit the user set. It counts model calls
+    /// this run has made, which is what a budget should bound; a new
+    /// conversation is not a new budget.
+    ///
+    /// The transcript is rotated rather than appended to, so that the file on
+    /// disk agrees with the conversation in memory: see
+    /// [`RunTranscript::restart`]. A run that was not being written down stays
+    /// that way — nobody asked for a transcript, so none is started here.
+    pub fn restart(
+        &mut self,
+        conversation: Conversation,
+        model: artm_provider::Model,
+        now: Instant,
+    ) -> artm_core::Result<()> {
+        conversation.validate().map_err(artm_core::Error::Protocol)?;
+        if let Some(existing) = self.transcript.as_ref() {
+            let dir = existing
+                .path()
+                .parent()
+                .ok_or_else(|| {
+                    artm_core::Error::Config(format!(
+                        "the transcript at {} has no directory to rotate within",
+                        existing.path().display()
+                    ))
+                })?
+                .to_path_buf();
+            // Dropped before the rename, so the old file is closed when it
+            // moves and the new one is the only thing this run holds open.
+            self.transcript = None;
+            self.transcript = Some(RunTranscript::restart(&dir, model, &conversation)?);
+        }
+        self.conversation = conversation;
+        self.question = None;
+        self.options.clear();
+        self.summary = None;
+        self.outcome = None;
+        self.stop_reason = None;
+        self.limit = None;
+        self.pending.clear();
+        self.turn_started = Some(now);
+        self.enter(TaskState::Working);
+        tracing::info!(run = %self.id, turns = self.turns, "the conversation was replaced");
+        Ok(())
+    }
+
+    /// How many messages this run's conversation holds.
+    ///
+    /// The number `/retry` records before a turn and rewinds to afterwards.
+    /// Exposed as a count rather than as the messages themselves because a
+    /// caller that held the messages would be holding a second copy of the
+    /// conversation, which is the thing this type exists to be the only one of.
+    #[must_use]
+    pub fn conversation_len(&self) -> usize {
+        self.conversation.len()
+    }
+
+    /// This run's conversation truncated to its first `len` messages.
+    ///
+    /// `None` when `len` is not a prefix this run has, or when the prefix
+    /// would not be a conversation the API accepts — it has to end on a user
+    /// message, which the point just before a turn always does.
+    #[must_use]
+    pub fn conversation_prefix(&self, len: usize) -> Option<Conversation> {
+        if len == 0 || len > self.conversation.len() {
+            return None;
+        }
+        let messages = self.conversation.messages().get(..len)?.to_vec();
+        Conversation::restore(self.conversation.system().clone(), messages).ok()
     }
 
     // --------------------------------------------------------------- turns
@@ -229,12 +509,8 @@ impl Run {
     /// The check is here, before the model call, because checking afterwards
     /// means paying for the turn that crosses the line. A refusal puts the run
     /// in `Failed` with a reason naming the key to raise — see ADR-0028.
-    pub fn begin_turn(
-        &mut self,
-        ledger: &Ledger,
-        now: Instant,
-    ) -> std::result::Result<(), LimitStop> {
-        if let Some(stop) = self.settings.limits.check(&self.spent(ledger, now)) {
+    pub fn begin_turn(&mut self, now: Instant) -> std::result::Result<(), LimitStop> {
+        if let Some(stop) = self.settings.limits.check(&self.spent(now)) {
             self.stop_at_limit(stop);
             return Err(stop);
         }
@@ -248,13 +524,21 @@ impl Run {
     /// signed and bound to the conversation that produced them, so an edit to
     /// history is a 400 rather than a cache miss, and the way not to edit it is
     /// to append what arrived.
+    ///
+    /// **An empty reply is not recorded.** A call the provider gave up on with
+    /// nothing billed to keep has no content, and an assistant message with
+    /// none is a 400 on the next request; the decision is still adopted.
     pub fn record_decision(&mut self, decision: &TurnDecision, now: Instant) {
-        self.conversation.push_assistant(decision.reply.clone());
+        if !decision.reply.is_empty() {
+            self.conversation.push_assistant(decision.reply.clone());
+            self.persist_last();
+        }
         self.pending = decision.tool_use_ids.clone();
         self.turns = self.turns.saturating_add(1);
         self.turn_started = Some(now);
         self.description = decision.description.clone();
         self.question = None;
+        self.options.clear();
         self.summary = None;
 
         // Recomputed rather than copied. `Certain` is a claim about the whole
@@ -267,8 +551,9 @@ impl Run {
 
         match &decision.decision {
             Decision::Act(TurnIntent::Command { .. }) => {}
-            Decision::Act(TurnIntent::Question { text }) => {
+            Decision::Act(TurnIntent::Question { text, options }) => {
                 self.question = Some(text.clone());
+                self.options.clone_from(options);
             }
             Decision::Act(TurnIntent::Done { summary }) => {
                 self.summary = Some(summary.clone());
@@ -302,6 +587,9 @@ impl Run {
             }
             TurnOutcome::ShellUnavailable { holder } => {
                 tracing::info!(run = %self.id, %holder, "nothing was dispatched");
+            }
+            TurnOutcome::Declined { reason } => {
+                tracing::info!(run = %self.id, %reason, "the person declined the command");
             }
             TurnOutcome::Finished { .. } | TurnOutcome::Detached { .. } => {}
         }
@@ -355,12 +643,27 @@ impl Run {
             // including `is_error`, has exactly one definition.
             content.extend(Message::tool_result(&r.tool_use_id, &r.text, r.is_error).content);
         }
-        if let Some(note) = note.filter(|n| !n.trim().is_empty()) {
+        // With no results to send, a note alone answers nothing -- and when no
+        // assistant turn was recorded (a refusal with nothing to keep) it would
+        // be a second user message in a row. Either way an empty message is a
+        // 400. The note is not lost: every turn carries the current one.
+        let after_the_model = self
+            .conversation
+            .messages()
+            .last()
+            .is_some_and(|m| m.role == artm_provider::Role::Assistant);
+        if !(results.is_empty() && !after_the_model)
+            && let Some(note) = note.filter(|n| !n.trim().is_empty())
+        {
             content.extend(Message::user_text(note).content);
         }
-        self.conversation.push(Message { role: artm_provider::Role::User, content });
         self.pending.clear();
         self.turn_started = None;
+        if content.is_empty() {
+            return Ok(());
+        }
+        self.conversation.push(Message { role: artm_provider::Role::User, content });
+        self.persist_last();
         self.conversation.validate().map_err(artm_core::Error::Protocol)
     }
 
@@ -400,7 +703,9 @@ impl Run {
             }
             self.conversation.push(Message { role: artm_provider::Role::User, content });
         }
+        self.persist_last();
         self.question = None;
+        self.options.clear();
         self.summary = None;
         self.outcome = None;
         self.stop_reason = None;
@@ -444,6 +749,60 @@ impl Run {
         self.confidence = Confidence::Certain;
         self.description = format!("stopped: {}", stop.key());
         self.enter(TaskState::Failed);
+        self.limit = Some(stop);
+    }
+
+    /// Give a run the turn ceiling stopped `more` turns past those it has
+    /// taken, and take it up again where it stopped. Returns the new ceiling.
+    ///
+    /// **For this run only.** The configuration is not written: a person who
+    /// decides, looking at one run, that it deserves twenty more turns has not
+    /// decided that every run should get them. A resumed run reads its ceiling
+    /// from the configuration again, and that is deliberate for the same
+    /// reason.
+    ///
+    /// **Nothing is replayed or rewound.** The ceiling is checked before the
+    /// model call, so a run it stopped has its conversation exactly as the
+    /// next call would have sent it, and the run goes back to `Working` with
+    /// the spend it had: the other two ceilings still count from where they
+    /// were.
+    ///
+    /// # Errors
+    ///
+    /// When anything other than the turn ceiling ended the run, or it has not
+    /// ended: a run the wall or token ceiling stopped would stop again on its
+    /// first call, and one stopped by a person or by a fault is not out of
+    /// turns. The message says which.
+    pub fn grant_turns(&mut self, more: u32, now: Instant) -> std::result::Result<u32, String> {
+        match (self.state, self.limit) {
+            (TaskState::Failed, Some(LimitStop::Turns { .. })) => {}
+            (TaskState::Failed, Some(other)) => {
+                return Err(format!(
+                    "this run was stopped by {}, not by its turn ceiling, so more turns would \
+                     not carry it on",
+                    other.key()
+                ));
+            }
+            (state, _) if state.is_terminal() => {
+                return Err(
+                    "this run did not stop at its turn ceiling, so it is not out of turns".into()
+                );
+            }
+            _ => return Err("this run has not stopped, so it has turns left".into()),
+        }
+        if more == 0 {
+            return Err("zero more turns would stop it again at once".into());
+        }
+        let ceiling = self.spent(now).turns.saturating_add(more);
+        self.settings.limits.max_turns = Some(ceiling);
+        tracing::info!(run = %self.id, more, ceiling, "more turns granted");
+        self.limit = None;
+        self.stop_reason = None;
+        self.outcome = None;
+        self.description = format!("carrying on: run.max_turns = {ceiling} for this run");
+        self.confidence = Confidence::Certain;
+        self.enter(TaskState::Working);
+        Ok(ceiling)
     }
 
     /// Stop the run because artm itself is wrong — an `Err` from the provider,
@@ -452,6 +811,7 @@ impl Run {
         let reason = reason.to_string();
         tracing::error!(run = %self.id, %reason, "run failed");
         self.stop_reason = Some(reason);
+        self.limit = None;
         self.outcome = Some(OutcomeClass::Failure);
         self.enter(TaskState::Failed);
     }
@@ -461,6 +821,7 @@ impl Run {
         let reason = reason.to_string();
         tracing::info!(run = %self.id, %reason, "run killed");
         self.stop_reason = Some(reason);
+        self.limit = None;
         self.outcome = Some(OutcomeClass::UserAbort);
         self.confidence = Confidence::Certain;
         self.enter(TaskState::Killed);
@@ -498,6 +859,8 @@ mod tests {
     use artm_shell::{Budget, TurnText};
     use serde_json::json;
 
+    use crate::transcript::{self, tests::Scratch};
+
     fn run() -> Run {
         run_with(RunSettings::default())
     }
@@ -507,6 +870,164 @@ mod tests {
         let convo =
             Conversation::new(SystemPrompt::harness(ToolSet::full(), brief), "fix the build");
         Run::new(<RunId as artm_core::Key>::from_parts(0, 1), settings, convo, Instant::now())
+    }
+
+    /// ADR-0040's honesty rule, which is the whole difficulty of recovery: a
+    /// re-spawned agent must **not** come back as `Working`, because nothing
+    /// is working on it yet.
+    #[test]
+    fn a_resumed_run_never_comes_back_working() {
+        let conversation = Conversation::new(
+            SystemPrompt::harness(ToolSet::full(), Budget::default().into()),
+            "fix the build",
+        );
+        // Ready to send: it died between turns.
+        let ready = Run::resumed(
+            <RunId as artm_core::Key>::from_parts(0, 1),
+            RunSettings::default(),
+            conversation.clone(),
+            Vec::new(),
+            Instant::now(),
+        );
+        assert_eq!(ready.state(), TaskState::Starting, "artm started it; no turn has happened");
+        assert_ne!(ready.state(), TaskState::Working);
+        assert_eq!(ready.turns(), 0);
+
+        // Owes an answer: it died mid-turn.
+        let owing = Run::resumed(
+            <RunId as artm_core::Key>::from_parts(0, 1),
+            RunSettings::default(),
+            conversation,
+            vec!["toolu_1".to_owned()],
+            Instant::now(),
+        );
+        assert_eq!(owing.state(), TaskState::AwaitingInput, "the loop blocks on the person");
+        assert!(owing.is_suspended());
+        assert_ne!(owing.state(), TaskState::Working);
+    }
+
+    /// A question asked just before the crash is answered properly rather than
+    /// arriving as a reply to nothing: the unanswered `tool_use` ids come back
+    /// with the run and `answer` supplies their results.
+    #[test]
+    fn a_resumed_run_answers_the_call_that_was_outstanding() {
+        let mut conversation = Conversation::new(
+            SystemPrompt::harness(ToolSet::full(), Budget::default().into()),
+            "fix the build",
+        );
+        conversation.push_assistant(vec![json!({
+            "type": "tool_use", "id": "toolu_9", "name": "ask_user",
+            "input": {"question": "May I force-push?"}
+        })]);
+        let mut r = Run::resumed(
+            <RunId as artm_core::Key>::from_parts(0, 1),
+            RunSettings::default(),
+            conversation,
+            vec!["toolu_9".to_owned()],
+            Instant::now(),
+        );
+        assert_eq!(r.pending_tool_results(), ["toolu_9"]);
+        r.answer("yes", Instant::now()).expect("answered");
+
+        let last = r.conversation().messages().last().expect("a message");
+        assert_eq!(last.content[0]["type"], "tool_result");
+        assert_eq!(last.content[0]["tool_use_id"], "toolu_9");
+        // And the conversation is sendable again, which it was not on disk.
+        assert!(r.conversation().validate().is_ok());
+    }
+
+    /// `/clear`: a new conversation, the same run. The budget is the part
+    /// people would get wrong — resetting it would make `/clear` a way to
+    /// spend past a limit the user set.
+    #[test]
+    fn restarting_replaces_the_conversation_and_keeps_the_budget() {
+        let mut r = run();
+        r.record_decision(
+            &decision(
+                Decision::Act(TurnIntent::Done { summary: "done".into() }),
+                Vec::new(),
+                &["t1"],
+            ),
+            Instant::now(),
+        );
+        let turns_before = r.turns();
+        let id_before = r.id();
+
+        let fresh = Conversation::new(r.conversation().system().clone(), "something else");
+        r.restart(fresh, artm_provider::Model::default(), Instant::now()).expect("restarted");
+
+        assert_eq!(r.conversation().len(), 1, "one message: the new objective");
+        assert_eq!(r.turns(), turns_before, "the budget is not refilled by clearing");
+        assert_eq!(r.id(), id_before, "and it is the same run");
+        assert_eq!(r.state(), TaskState::Working);
+        assert_eq!(r.question(), None);
+        assert_eq!(r.summary(), None);
+        assert!(r.pending_tool_results().is_empty(), "nothing is owed to the old turn");
+    }
+
+    /// `/retry`: a prefix is safe where an edit is not. Dropping a suffix
+    /// leaves every surviving message untouched, so the signed blocks that
+    /// remain are still bound to the conversation they were issued for.
+    #[test]
+    fn a_conversation_can_be_rewound_to_a_prefix_but_not_past_its_end() {
+        let mut r = run();
+        let before = r.conversation_len();
+        assert_eq!(before, 1);
+        r.record_decision(
+            &decision(
+                Decision::Act(TurnIntent::Question {
+                    text: "which one?".into(),
+                    options: Vec::new(),
+                }),
+                Vec::new(),
+                &["t1"],
+            ),
+            Instant::now(),
+        );
+        assert!(r.conversation_len() > before, "the turn was appended");
+
+        let rewound = r.conversation_prefix(before).expect("a prefix is a conversation");
+        assert_eq!(rewound.len(), before);
+
+        assert_eq!(r.conversation_prefix(0), None, "an empty conversation is not one");
+        assert_eq!(r.conversation_prefix(r.conversation_len() + 1), None, "past the end");
+
+        r.restart(rewound, artm_provider::Model::default(), Instant::now()).expect("rewound");
+        assert_eq!(r.conversation_len(), before, "back to just before the turn");
+        assert_eq!(r.state(), TaskState::Working, "and ready to ask again");
+    }
+
+    /// A run that was being written down still is afterwards, and the old file
+    /// is kept: see `RunTranscript::restart`.
+    #[test]
+    fn restarting_rotates_the_transcript_rather_than_appending_to_it() {
+        let s = Scratch::new("state-restart");
+        let mut r = run();
+        let t = transcript::RunTranscript::begin(
+            &s.0,
+            artm_provider::Model::default(),
+            r.conversation(),
+        )
+        .expect("a transcript");
+        r.attach_transcript(t);
+
+        let fresh = Conversation::new(r.conversation().system().clone(), "something else");
+        r.restart(fresh, artm_provider::Model::default(), Instant::now()).expect("restarted");
+
+        assert!(s.0.join("conversation.1.jsonl").exists(), "the old one is kept");
+        assert_eq!(r.transcript_fault(), None, "and the run is still being written down");
+        let restored = transcript::read(&s.0).expect("readable").expect("present");
+        assert_eq!(restored.conversation.len(), 1, "the new file holds the new conversation");
+    }
+
+    /// A run nobody asked to persist stays that way: a restart does not quietly
+    /// start writing one.
+    #[test]
+    fn restarting_a_run_with_no_transcript_starts_none() {
+        let mut r = run();
+        let fresh = Conversation::new(r.conversation().system().clone(), "x");
+        r.restart(fresh, artm_provider::Model::default(), Instant::now()).expect("restarted");
+        assert_eq!(r.transcript_fault(), None);
     }
 
     fn decision(d: Decision, derivations: Vec<Derivation>, ids: &[&str]) -> TurnDecision {
@@ -538,7 +1059,10 @@ mod tests {
 
     fn question(ids: &[&str]) -> TurnDecision {
         decision(
-            Decision::Act(TurnIntent::Question { text: "rebase or merge?".into() }),
+            Decision::Act(TurnIntent::Question {
+                text: "rebase or merge?".into(),
+                options: Vec::new(),
+            }),
             Vec::new(),
             ids,
         )
@@ -546,6 +1070,95 @@ mod tests {
 
     fn done(ids: &[&str]) -> TurnDecision {
         decision(Decision::Act(TurnIntent::Done { summary: "green".into() }), Vec::new(), ids)
+    }
+
+    // ---------------------------------------------------------- the transcript
+
+    /// The coupling [ADR-0040] asks for, as one assertion: everything the
+    /// conversation grew by is on disk, and nothing in the loop had to remember
+    /// to put it there.
+    ///
+    /// Every push site is exercised — the model's reply, the batched tool
+    /// results, and a person's answer — because the failure this prevents is a
+    /// *new* push site that forgets the file, and the test that would catch
+    /// that is one that covers all of them.
+    ///
+    /// [ADR-0040]: ../../../SPEC.md
+    #[test]
+    fn every_message_a_run_pushes_lands_in_its_transcript() {
+        let s = Scratch::new("run-writes");
+        let mut r = run();
+        let t = RunTranscript::begin(s.path(), artm_provider::Model::Opus55, r.conversation())
+            .expect("begin");
+        r.attach_transcript(t);
+
+        r.record_decision(&command(&["toolu_1"]), Instant::now());
+        r.finish_turn(&[ToolResult::ok("toolu_1", "tests pass")], None).expect("closed");
+        r.record_decision(&question(&["toolu_2"]), Instant::now());
+        r.answer("merge", Instant::now()).expect("a question is answerable");
+
+        let back = transcript::read(s.path()).expect("read").expect("a transcript exists");
+        assert_eq!(
+            back.conversation.messages(),
+            r.conversation().messages(),
+            "the file holds exactly the conversation, in order"
+        );
+        assert_eq!(back.conversation.system(), r.conversation().system());
+        assert!(!back.dropped_partial_tail);
+        assert!(r.transcript_fault().is_none(), "nothing went wrong, so nothing is reported");
+    }
+
+    /// The task message is written once: `begin` puts the conversation a run
+    /// starts with on disk, and attaching does not write it again.
+    #[test]
+    fn the_task_the_run_started_with_is_written_exactly_once() {
+        let s = Scratch::new("run-task-once");
+        let mut r = run();
+        let t = RunTranscript::begin(s.path(), artm_provider::Model::Opus55, r.conversation())
+            .expect("begin");
+        r.attach_transcript(t);
+
+        let back = transcript::read(s.path()).expect("read").expect("exists");
+        assert_eq!(back.conversation.len(), 1);
+        assert_eq!(back.conversation.messages(), r.conversation().messages());
+    }
+
+    /// A run with no transcript is the ordinary case for every other test in
+    /// this file, and it must stay silent: nothing was lost, because nobody
+    /// asked for anything to be kept.
+    #[test]
+    fn a_run_nobody_asked_to_persist_reports_no_fault() {
+        let mut r = run();
+        r.record_decision(&command(&["toolu_1"]), Instant::now());
+        r.finish_turn(&[ToolResult::ok("toolu_1", "ok")], None).expect("closed");
+        assert!(r.transcript_fault().is_none());
+    }
+
+    /// A disk that fills mid-run costs the run its recoverability and nothing
+    /// else. The conversation carries on, the fault is reported once, and the
+    /// transcript is dropped rather than retried every turn.
+    #[test]
+    fn a_failing_append_is_reported_once_and_does_not_fail_the_run() {
+        let Some(broken) = RunTranscript::to_dev_full() else {
+            // No /dev/full, so there is nothing here that can refuse a write.
+            return;
+        };
+        let mut r = run();
+        r.attach_transcript(broken);
+
+        r.record_decision(&command(&["toolu_1"]), Instant::now());
+        assert_eq!(r.state(), TaskState::Working, "the turn still happened");
+        let fault = r.transcript_fault().expect("a lost transcript is never silent").to_owned();
+        assert!(fault.contains("/dev/full"), "the fault names the file: {fault}");
+
+        r.finish_turn(&[ToolResult::ok("toolu_1", "ok")], None)
+            .expect("the run carries on without a transcript");
+        assert_eq!(r.conversation().len(), 3, "the conversation in memory is intact");
+        assert_eq!(
+            r.transcript_fault(),
+            Some(fault.as_str()),
+            "one fault, from the first failure, not one per turn"
+        );
     }
 
     /// The claim of the whole product, as one test.
@@ -727,11 +1340,155 @@ mod tests {
             l.record(TurnSpend::new(artm_provider::Model::Opus55, Usage::default()));
             l
         };
-        let stop = r.begin_turn(&ledger, Instant::now()).expect_err("the ceiling bites");
+        r.absorb_call(&Ledger::default(), &ledger, Instant::now());
+        let stop = r.begin_turn(Instant::now()).expect_err("the ceiling bites");
         assert_eq!(stop.key(), "run.max_turns");
         assert_eq!(r.state(), TaskState::Failed);
         assert_eq!(r.outcome(), Some(OutcomeClass::Failure));
         assert!(r.stop_reason().expect("a reason").contains("run.max_turns"));
+    }
+
+    /// `/continue`: a run the turn ceiling stopped is given more turns and
+    /// takes the next one with its conversation untouched; one stopped any
+    /// other way is refused and says why.
+    #[test]
+    fn a_run_out_of_turns_can_be_granted_more_and_carries_on() {
+        let mut settings = RunSettings::default();
+        settings.limits.max_turns = Some(1);
+        let mut r = run_with(settings);
+        assert!(r.grant_turns(5, Instant::now()).is_err(), "a run that has not stopped");
+        let mut l = Ledger::default();
+        l.record(TurnSpend::new(artm_provider::Model::Opus55, Usage::default()));
+        r.absorb_call(&Ledger::default(), &l, Instant::now());
+        let len = r.conversation_len();
+        assert!(r.begin_turn(Instant::now()).is_err(), "out of turns");
+        assert_eq!(r.state(), TaskState::Failed);
+
+        assert!(r.grant_turns(0, Instant::now()).is_err(), "zero is no grant");
+        assert_eq!(r.grant_turns(20, Instant::now()), Ok(21));
+        assert_eq!(r.state(), TaskState::Working);
+        assert!(r.stop_reason().is_none(), "{:?}", r.stop_reason());
+        assert_eq!(r.outcome(), None);
+        assert_eq!(r.conversation_len(), len, "nothing replayed or rewound");
+        assert!(r.begin_turn(Instant::now()).is_ok(), "and the next turn is taken");
+
+        // Killed by a person is not out of turns.
+        let mut killed = run();
+        killed.kill("you stopped this agent");
+        assert!(killed.grant_turns(5, Instant::now()).is_err());
+        // Nor is a run the wall ceiling stopped.
+        let mut settings = RunSettings::default();
+        settings.limits.max_wall = Some(Duration::ZERO);
+        let mut walled = run_with(settings);
+        assert!(walled.begin_turn(Instant::now()).is_err());
+        let refused = walled.grant_turns(5, Instant::now()).expect_err("not a turn ceiling");
+        assert!(refused.contains("run.max_wall"), "{refused}");
+    }
+
+    /// The finding: a provider rebuilt by `/key` or a vendor switch starts
+    /// with an empty ledger, and the ceiling used to be read off it.
+    #[test]
+    fn a_rebuilt_provider_does_not_reset_the_runs_spend() {
+        let mut settings = RunSettings::default();
+        settings.limits.max_turns = Some(2);
+        let mut r = run_with(settings);
+        for _ in 0..2 {
+            // A fresh ledger each time, as a fresh provider has.
+            let mut l = Ledger::default();
+            l.record_failure();
+            r.absorb_call(&Ledger::default(), &l, Instant::now());
+        }
+        assert_eq!(r.spent(Instant::now()).turns, 2);
+        assert!(r.begin_turn(Instant::now()).is_err(), "two calls is two, whichever provider");
+    }
+
+    /// Spend is written beside the transcript and a resumed run is seeded from
+    /// it: turns, tokens and wall time all carry on rather than restarting.
+    #[test]
+    fn spend_is_written_down_and_a_resumed_run_carries_it_on() {
+        let s = Scratch::new("state-spend");
+        let mut r = run();
+        r.attach_transcript(
+            RunTranscript::begin(&s.0, artm_provider::Model::default(), r.conversation())
+                .expect("a transcript"),
+        );
+        let mut l = Ledger::default();
+        l.record(TurnSpend::new(
+            artm_provider::Model::Opus55,
+            Usage { input_tokens: 300, output_tokens: 20, ..Usage::default() },
+        ));
+        let later = Instant::now() + Duration::from_secs(90);
+        r.absorb_call(&Ledger::default(), &l, later);
+
+        let back = Spent::read(&s.0).expect("readable").expect("written");
+        assert_eq!(back.turns, 1);
+        assert_eq!(back.tokens, 320);
+        assert!(back.elapsed >= Duration::from_secs(90), "{:?}", back.elapsed);
+
+        let mut settings = RunSettings::default();
+        settings.limits.max_turns = Some(1);
+        let mut resumed = Run::resumed(
+            <RunId as artm_core::Key>::from_parts(0, 1),
+            settings,
+            r.conversation().clone(),
+            Vec::new(),
+            Instant::now(),
+        );
+        resumed.seed_spend(back);
+        assert!(resumed.spent(Instant::now()).elapsed >= Duration::from_secs(90));
+        assert!(resumed.begin_turn(Instant::now()).is_err(), "the budget did not reset");
+    }
+
+    /// A refused call with nothing to keep has an empty reply. Recording it as
+    /// an assistant message, and answering it with an empty user message, were
+    /// both 400s on the next request.
+    #[test]
+    fn a_refusal_with_no_reply_leaves_no_empty_message_behind() {
+        let mut r = run();
+        let refused = TurnDecision {
+            confidence: Confidence::Certain,
+            decision: Decision::Refused(Refusal::transient(
+                RefusalKind::Transport { attempts: 3 },
+                "529",
+            )),
+            derivations: Vec::new(),
+            stop: StopReason::Unknown("no response".into()),
+            description: "unreachable".into(),
+            narration: None,
+            reply: Vec::new(),
+            tool_use_ids: Vec::new(),
+            spend: TurnSpend::new(artm_provider::Model::default(), Usage::default()),
+            latency: Duration::ZERO,
+            request_id: None,
+        };
+        r.record_decision(&refused, Instant::now());
+        r.finish_turn(&[], Some("1 job running")).expect("nothing to send is not an error");
+        assert_eq!(r.conversation().len(), 1, "only the task: nothing empty was pushed");
+        assert!(r.conversation().validate().is_ok());
+        assert!(r.conversation().messages().iter().all(|m| !m.content.is_empty()));
+    }
+
+    /// A transcript can end on a model turn with no tool call in it -- a kept
+    /// truncated reply, a refusal's text. It is not sendable and owes nothing,
+    /// so the resumed run waits for the person rather than sending a prefill.
+    #[test]
+    fn a_resumed_run_ending_on_a_turn_without_a_tool_call_waits_for_the_person() {
+        let mut conversation = Conversation::new(
+            SystemPrompt::harness(ToolSet::full(), Budget::default().into()),
+            "fix the build",
+        );
+        conversation.push_assistant(vec![json!({"type": "text", "text": "I was saying"})]);
+        let mut r = Run::resumed(
+            <RunId as artm_core::Key>::from_parts(0, 1),
+            RunSettings::default(),
+            conversation,
+            Vec::new(),
+            Instant::now(),
+        );
+        assert_eq!(r.state(), TaskState::AwaitingInput);
+        assert!(r.question().is_some(), "and says why");
+        r.answer("go on", Instant::now()).expect("answerable");
+        assert!(r.conversation().validate().is_ok());
     }
 
     #[test]

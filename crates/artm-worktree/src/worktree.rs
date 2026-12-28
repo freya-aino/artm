@@ -1,17 +1,21 @@
 //! Git worktrees.
 //!
 //! Mutations and reads both go through the `git` binary rather than a Rust git
-//! library. `libgit2` is out by the zero-C rule, and `gix` would roughly triple
-//! artm's dependency count to avoid a fork per status sample — a sample that is
-//! debounced to once every 15 seconds for a status bar. The CLI also honours user
-//! hooks, config, credential helpers, LFS and sparse-checkout for free, and
-//! `git worktree`'s registration and prune bookkeeping *is* the specification.
-//! See ADR-0006.
+//! library. `gix` would roughly triple artm's dependency count to avoid a fork
+//! per status sample — a sample that is debounced to once every 15 seconds for a
+//! status bar. The CLI also honours user hooks, config, credential helpers, LFS
+//! and sparse-checkout for free, and `git worktree`'s registration and prune
+//! bookkeeping *is* the specification. See ADR-0006, which also records the one
+//! argument it has lost: `libgit2` used to be ruled out "by the zero-C rule",
+//! and that invariant was retired with ADR-0034. None of the reasons above
+//! mentions C, which is why the decision stands without it.
 //!
 //! The removal safety rules in [`check_removable`] are the part that matters most
-//! here, so they are fully implemented and tested even though the git invocations
-//! are not yet wired up. They are pure functions of observed state, which is
-//! exactly what makes them testable.
+//! here. They are pure functions of observed state, which is exactly what makes
+//! them testable; they report *every* applicable refusal rather than the first;
+//! and there is no `--force` anywhere in this crate. The caller is what places
+//! the `worktree.pre_remove` hook between the decision and the deletion — see
+//! `artmd`'s `remove.rs` — so a hook that exists to save something still can.
 
 use std::path::{Path, PathBuf};
 
@@ -54,6 +58,8 @@ pub struct Status {
     /// Commits not reachable from the default branch. Only meaningful without an
     /// upstream.
     pub unmerged_commits: u32,
+    /// Stashes made from this worktree's branch or `HEAD` -- not every stash
+    /// in the repository, which `refs/stash` is shared across.
     pub stash_count: u32,
     pub sampled_ms: u64,
 }
@@ -72,6 +78,122 @@ impl Status {
     #[must_use]
     pub const fn has_unpushed_work(&self) -> bool {
         if self.has_upstream { self.ahead > 0 } else { self.unmerged_commits > 0 }
+    }
+
+    /// How many paths are uncommitted, counting every kind of uncommitted.
+    ///
+    /// The numerator of [`Changes::uncommitted`]. A path can be counted twice —
+    /// a file staged *and* then modified again is one path with both an index
+    /// and a worktree state — and that is deliberate: this is a magnitude for a
+    /// sidebar, not an inventory, and a number that is sometimes one too high
+    /// is better than a parse that has to decide which half of `MM` to believe.
+    #[must_use]
+    pub const fn uncommitted(&self) -> u32 {
+        self.modified
+            .saturating_add(self.staged)
+            .saturating_add(self.untracked)
+            .saturating_add(self.conflicted)
+    }
+}
+
+/// Whether an agent has actually done something in a worktree.
+///
+/// A deliberately different question from [`Status`], which exists to answer
+/// *may this be deleted*. This one answers *is there anything here to look at*,
+/// which is what somebody pressing `}` is asking, and the two definitions come
+/// apart in both directions:
+///
+/// - **Uncommitted changes count, untracked files included.** A file an agent
+///   has only just written is the most interesting thing it could have done, and
+///   it is invisible to every commit-based measure.
+/// - **Commits count, but only the ones this worktree added.** `Status` asks
+///   whether committed work exists *nowhere else* — the right question for a
+///   deletion, and the wrong one here, because an agent whose branch is pushed
+///   has still done the work. [`Changes::commits`] is counted against the ref
+///   the worktree was branched from, so it is the agent's own output rather
+///   than the repository's history.
+/// - **Stashes and `behind` do not count.** A stash is work somebody deliberately
+///   put aside, and being behind the base ref is something the *base* did.
+///
+/// There is no `is_clean`: the absence of a `Changes` is the absence of an
+/// answer, and a caller that treats "not sampled" as "clean" is the bug this
+/// type is shaped to prevent. See [`GitBackend::changes`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct Changes {
+    /// Uncommitted paths: modified, staged, untracked and conflicted together.
+    pub uncommitted: u32,
+    /// Commits this worktree has and the ref it was branched from does not.
+    pub commits: u32,
+}
+
+impl Changes {
+    /// What a sampled [`Status`] and a commit count say together.
+    #[must_use]
+    pub const fn of(status: &Status, commits: u32) -> Self {
+        Self { uncommitted: status.uncommitted(), commits }
+    }
+
+    /// Whether anything at all has happened here.
+    #[must_use]
+    pub const fn any(&self) -> bool {
+        self.uncommitted > 0 || self.commits > 0
+    }
+
+    /// One number for a one-column slot: everything, added up.
+    #[must_use]
+    pub const fn total(&self) -> u32 {
+        self.uncommitted.saturating_add(self.commits)
+    }
+}
+
+/// How one file in a worktree differs from the last commit.
+///
+/// The per-file companion to [`Changes`], which is a magnitude and nothing
+/// more. A sidebar that can say *which* files an agent has touched answers the
+/// question a count only raises, and it answers it without showing a diff:
+/// three columns, no hunks, no content. Nothing here is parsed by anything --
+/// it is drawn.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileChange {
+    /// The path as git prints it, relative to the worktree root. Still quoted
+    /// when git quoted it: de-quoting is a display decision and this is the
+    /// parser.
+    pub path: String,
+    pub kind: FileKind,
+    /// Lines added and removed against `HEAD`. `None` where git has no line
+    /// count to give: a binary file, or an untracked one, which no diff
+    /// covers.
+    pub lines: Option<(u32, u32)>,
+}
+
+/// What happened to a file, in the one column a narrow pane has room for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FileKind {
+    /// Tracked and changed, staged or not. The common case, and the one the
+    /// line counts are for.
+    Modified,
+    Added,
+    Deleted,
+    Renamed,
+    /// Not in the index at all. An agent's newest file, and the most
+    /// interesting thing in the list.
+    Untracked,
+    /// A merge artm is sitting in the middle of.
+    Conflicted,
+}
+
+impl FileKind {
+    /// The one-column marker, in git's own vocabulary so it needs no key.
+    #[must_use]
+    pub const fn marker(self) -> char {
+        match self {
+            Self::Modified => 'M',
+            Self::Added => 'A',
+            Self::Deleted => 'D',
+            Self::Renamed => 'R',
+            Self::Untracked => '?',
+            Self::Conflicted => 'U',
+        }
     }
 }
 
@@ -147,7 +269,7 @@ pub enum Refusal {
         age_ms: u64,
         required_ms: u64,
     },
-    /// Stashes referencing this worktree would be orphaned.
+    /// Stashes made from this worktree's branch or `HEAD`.
     HasStashes {
         count: u32,
     },
@@ -183,9 +305,11 @@ impl std::fmt::Display for Refusal {
                 age_ms / 1000,
                 required_ms / 1000
             ),
-            Self::HasStashes { count } => {
-                write!(f, "{count} stash entries reference it and would be orphaned")
-            }
+            Self::HasStashes { count } => write!(
+                f,
+                "{count} stash entries were made on this worktree's branch; apply or drop them \
+                 first (`git stash list`)"
+            ),
             Self::StatusUnknown => {
                 f.write_str("git status could not be read, so cleanliness is unknown")
             }
@@ -311,6 +435,11 @@ pub fn check_removable(ctx: &RemovalContext<'_>) -> Vec<Refusal> {
             if st.stash_count > 0 {
                 refusals.push(Refusal::HasStashes { count: st.stash_count });
             }
+            // Gitignored files are deliberately not a rail. What a removal
+            // must not lose is the work git tracks -- uncommitted, untracked,
+            // unpushed, stashed -- and every one of those is above. Ignored
+            // paths are build output and caches by definition, and a rail on
+            // them refused every worktree that had ever been built.
         }
     }
 
@@ -333,6 +462,16 @@ pub fn branch_slug(branch: &str) -> String {
 }
 
 /// Where artm would put a worktree for `branch`.
+///
+/// **The expansion is checked by the same rules the removal rails apply**:
+/// absolute, no `..`, deep enough, not `$HOME`, not inside a `.git`, and
+/// strictly below `worktree_root`. A template is configuration and a branch
+/// name is input, and either could otherwise send `git worktree add` -- and
+/// later automatic pruning, which trusts "under the root" -- somewhere else.
+///
+/// # Errors
+///
+/// A template that does not expand, or an expansion the rules refuse.
 pub fn worktree_path(
     template: &str,
     worktree_root: &Path,
@@ -344,7 +483,26 @@ pub fn worktree_path(
         .set("workspace_name", workspace_name)
         .set("branch", branch)
         .set("branch_slug", branch_slug(branch));
-    Ok(PathBuf::from(crate::template::expand(template, &vars)?))
+    let path = PathBuf::from(crate::template::expand(template, &vars)?);
+    let refuse = |reason: String| {
+        Error::Config(format!(
+            "worktree.path_template expands to {}, which is refused: {reason}",
+            path.display()
+        ))
+    };
+    if !worktree_root.is_absolute() {
+        return Err(refuse(format!(
+            "the worktree root {} is not absolute",
+            worktree_root.display()
+        )));
+    }
+    if let Some(Refusal::UnsafePath { reason }) = check_path(&path, worktree_root, false) {
+        return Err(refuse(reason));
+    }
+    if path == worktree_root {
+        return Err(refuse("it is the worktree root itself".into()));
+    }
+    Ok(path)
 }
 
 /// Reading and mutating worktrees.
@@ -357,6 +515,40 @@ pub trait GitBackend: std::fmt::Debug {
     fn version(&self) -> Result<String>;
     fn list_worktrees(&self, repo: &Path) -> Result<Vec<(PathBuf, Option<String>, String)>>;
     fn status(&self, worktree: &Path) -> Result<Status>;
+    /// Whether anything has been done in this worktree, against `base`.
+    ///
+    /// Separate from [`Self::status`] because it is a different question asked
+    /// at a different rate: a status sample is taken once, before a deletion,
+    /// and must miss nothing; this one is **polled** while somebody watches a
+    /// sidebar, and pays for that by asking a cheaper question.
+    ///
+    /// `base` is the ref the worktree was branched from, which only the caller
+    /// knows — the daemon records it as
+    /// [`Origin::CreatedByArtm::from_ref`](Origin::CreatedByArtm). `None`, or a
+    /// base git cannot resolve, falls back to "commits reachable from no
+    /// remote", which is [`Status::has_unpushed_work`]'s measure and the best
+    /// available for a worktree artm did not create.
+    ///
+    /// An error means **unknown**, and a caller must not render it as clean:
+    /// a path that is not a repository, a worktree removed from under the
+    /// daemon, and a `git` that is not installed all arrive here.
+    fn changes(&self, worktree: &Path, base: Option<&str>) -> Result<Changes>;
+    /// [`Self::status`], with the worktree **pinned to `repo`**.
+    ///
+    /// The worktree is writable by the sandboxed agent, so its `.git` file is
+    /// not evidence of anything. A backend that can should check it against
+    /// the repository's own record of the worktree and refuse when they
+    /// disagree; [`GitCli`] does. The default ignores `repo`, which is right
+    /// for a scripted backend and nothing else.
+    fn status_in(&self, repo: &Path, worktree: &Path) -> Result<Status> {
+        let _ = repo;
+        self.status(worktree)
+    }
+    /// [`Self::changes`], pinned to `repo` like [`Self::status_in`].
+    fn changes_in(&self, repo: &Path, worktree: &Path, base: Option<&str>) -> Result<Changes> {
+        let _ = repo;
+        self.changes(worktree, base)
+    }
     fn add_worktree(
         &self,
         repo: &Path,
@@ -493,6 +685,116 @@ pub fn parse_status_v2(out: &str, sampled_ms: u64) -> Status {
     s
 }
 
+/// Parse `git status --porcelain=v2` into one entry per path.
+///
+/// The format is positional and the path is last, so each kind of line is split
+/// a fixed number of times and whatever is left over is the path. That is the
+/// only way to read it without `-z`: a path may contain spaces, and splitting
+/// on every space would truncate exactly the filenames a user most needs to
+/// see.
+///
+/// Renames carry two paths separated by a tab, the new one first. The new one
+/// is what is shown, because it is where the file is now.
+#[must_use]
+pub fn parse_status_files(out: &str) -> Vec<FileChange> {
+    let mut files = Vec::new();
+    for line in out.lines() {
+        // How many fields precede the path, and the kind the line *is* where
+        // its own first field says so rather than its `XY` pair.
+        let (fields, fixed) = match line.split(' ').next() {
+            // `1 XY sub mH mI mW hH hI <path>`
+            Some("1") => (8, None),
+            // `2 XY sub mH mI mW hH hI X<score> <path>\t<orig>`
+            Some("2") => (9, Some(FileKind::Renamed)),
+            // `u XY sub m1 m2 m3 mW h1 h2 h3 <path>`
+            Some("u") => (10, Some(FileKind::Conflicted)),
+            // `? <path>`
+            Some("?") => (1, Some(FileKind::Untracked)),
+            _ => continue,
+        };
+        let xy = line.split(' ').nth(1).unwrap_or("..").to_owned();
+        let Some(path) = line.splitn(fields + 1, ' ').nth(fields) else { continue };
+        // A rename's second path is where the file came from, which is not
+        // what the row is about.
+        let path = path.split('\t').next().unwrap_or(path);
+        if path.is_empty() {
+            continue;
+        }
+        files.push(FileChange {
+            path: path.to_owned(),
+            kind: fixed.unwrap_or_else(|| kind_of(&xy)),
+            lines: None,
+        });
+    }
+    files
+}
+
+/// What an ordinary entry's `XY` pair says happened.
+///
+/// `X` is the index and `Y` the working tree; the working tree wins when both
+/// have something to say, because it is the more recent of the two and the one
+/// a person watching an agent work is looking at.
+fn kind_of(xy: &str) -> FileKind {
+    let mut c = xy.chars();
+    let x = c.next().unwrap_or('.');
+    let y = c.next().unwrap_or('.');
+    match if y == '.' { x } else { y } {
+        'A' => FileKind::Added,
+        'D' => FileKind::Deleted,
+        'R' | 'C' => FileKind::Renamed,
+        _ => FileKind::Modified,
+    }
+}
+
+/// Parse `git diff --numstat`, pairing each path with its added and removed
+/// line counts.
+///
+/// A binary file is `-\t-\t<path>` and yields `None`, which is why the counts
+/// are an `Option` rather than a zero: *nothing changed* and *not countable*
+/// are different facts, and a pane that drew `+0 -0` against a replaced image
+/// would be lying about a file that certainly changed.
+#[must_use]
+pub fn parse_numstat(out: &str) -> Vec<(String, Option<(u32, u32)>)> {
+    let mut rows = Vec::new();
+    for line in out.lines() {
+        let mut f = line.splitn(3, '\t');
+        let (Some(added), Some(removed), Some(path)) = (f.next(), f.next(), f.next()) else {
+            continue;
+        };
+        let lines = match (added.parse::<u32>(), removed.parse::<u32>()) {
+            (Ok(a), Ok(r)) => Some((a, r)),
+            _ => None,
+        };
+        rows.push((numstat_path(path), lines));
+    }
+    rows
+}
+
+/// Where a `--numstat` row's file is *now*.
+///
+/// A rename is printed in one of two shapes, and both have to be read because
+/// git picks between them by how much of the path changed:
+///
+/// - `old.rs => new.rs`, when the whole path differs.
+/// - `{old => new}/rest.rs`, when only part of it does -- the braces delimit
+///   the part that moved, and the rest is shared.
+///
+/// Anything with no arrow in it is already the answer. Reading these wrongly
+/// would not crash: it would silently fail to match the status entry for the
+/// same file, and the file would be listed with no line counts, which looks
+/// exactly like a binary.
+fn numstat_path(raw: &str) -> String {
+    if let Some(open) = raw.find('{')
+        && let Some(offset) = raw[open..].find('}')
+    {
+        let close = open + offset;
+        let inner = &raw[open + 1..close];
+        let new = inner.rsplit(" => ").next().unwrap_or(inner);
+        return format!("{}{new}{}", &raw[..open], &raw[close + 1..]);
+    }
+    raw.rsplit(" => ").next().unwrap_or(raw).to_owned()
+}
+
 /// The real backend: `git` as a subprocess, per ADR-0006.
 ///
 /// Shelling out rather than linking a git library is a deliberate choice. It
@@ -516,29 +818,83 @@ impl GitCli {
         Self { binary: PathBuf::from("git") }
     }
 
-    /// Run git in `cwd` and return stdout, or a `Subprocess` error carrying
-    /// stderr. `GIT_*` overrides are cleared so a worktree an agent is sitting
-    /// in cannot steer artm's own git calls through its environment.
+    /// Run git in `cwd` against the repository found there, and return stdout,
+    /// or a `Subprocess` error carrying stderr.
+    ///
+    /// For the **user's repository** only: `list`, `add`, `remove`, `prune`.
+    /// Anything aimed at a worktree goes through [`Self::run_pinned`], because
+    /// a worktree is writable from inside the sandbox and this function would
+    /// read whatever `.git` it found there.
     fn run(&self, cwd: Option<&Path>, args: &[&str]) -> Result<String> {
+        self.exec(cwd, &[], args)
+    }
+
+    /// Run git against a worktree whose git directory has been [pinned](Pin).
+    ///
+    /// `--git-dir` and `--work-tree` are explicit, so `<worktree>/.git` is
+    /// never consulted -- the sandbox can rewrite it, and a gitfile pointing at
+    /// a directory whose `config` sets `core.fsmonitor` would otherwise run a
+    /// program of the agent's choosing **on the host, outside bwrap**, on every
+    /// status poll. The `-c` overrides are defence in depth against config
+    /// that reaches git some other way; command-line config wins over every
+    /// file, and git hands it on to any git it runs itself.
+    fn run_pinned(&self, pin: &Pin, args: &[&str]) -> Result<String> {
+        let mut prefix: Vec<std::ffi::OsString> = Vec::new();
+        for c in HARDENING {
+            prefix.push("-c".into());
+            prefix.push((*c).into());
+        }
+        let mut git_dir = std::ffi::OsString::from("--git-dir=");
+        git_dir.push(&pin.git_dir);
+        let mut work_tree = std::ffi::OsString::from("--work-tree=");
+        work_tree.push(&pin.work_tree);
+        prefix.push(git_dir);
+        prefix.push(work_tree);
+        self.exec(Some(&pin.work_tree), &prefix, args)
+    }
+
+    fn exec(
+        &self,
+        cwd: Option<&Path>,
+        prefix: &[std::ffi::OsString],
+        args: &[&str],
+    ) -> Result<String> {
         let mut cmd = std::process::Command::new(&self.binary);
-        cmd.args(args);
+        cmd.arg("--no-pager").args(prefix).args(args);
         if let Some(d) = cwd {
             cmd.current_dir(d);
         }
+        // `GIT_*` overrides are cleared so a worktree an agent is sitting in
+        // cannot steer artm's own git calls through its environment.
         cmd.env_remove("GIT_DIR")
             .env_remove("GIT_WORK_TREE")
             .env_remove("GIT_INDEX_FILE")
             .env_remove("GIT_OBJECT_DIRECTORY")
             .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
+            .env_remove("GIT_COMMON_DIR")
+            .env_remove("GIT_EXTERNAL_DIFF")
             .env("GIT_OPTIONAL_LOCKS", "0")
+            // A partial clone fetches missing objects on demand, which means a
+            // network round trip and a transport helper from a status poll.
+            // Ignored by a git older than 2.44.
+            .env("GIT_NO_LAZY_FETCH", "1")
+            .env("GIT_TERMINAL_PROMPT", "0")
             .env("LC_ALL", "C");
 
-        tracing::debug!(binary = ?self.binary, ?args, cwd = ?cwd, "git");
+        tracing::debug!(binary = ?self.binary, ?prefix, ?args, cwd = ?cwd, "git");
         let out = cmd.output().map_err(|e| match e.kind() {
-            std::io::ErrorKind::NotFound => Error::NotFound(format!(
-                "git binary {:?} not found; artm needs git >= {}.{}",
-                self.binary, MIN_GIT_VERSION.0, MIN_GIT_VERSION.1
-            )),
+            // ENOENT from a spawn is ambiguous: it is the binary *or* the
+            // directory it was told to run in. Naming the wrong one sends a
+            // user to install a git they already have, and the directory case
+            // is routine now that a worktree's status is polled — a removal
+            // between the poll being scheduled and the fork is exactly this.
+            std::io::ErrorKind::NotFound => match cwd {
+                Some(d) if !d.is_dir() => gone(d),
+                _ => Error::NotFound(format!(
+                    "git binary {:?} not found; artm needs git >= {}.{}",
+                    self.binary, MIN_GIT_VERSION.0, MIN_GIT_VERSION.1
+                )),
+            },
             _ => Error::Io(e),
         })?;
 
@@ -553,7 +909,128 @@ impl GitCli {
         }
     }
 
+    /// The repository's common git directory, canonical.
+    fn common_dir(&self, repo: &Path) -> Result<PathBuf> {
+        let out =
+            self.run(Some(repo), &["rev-parse", "--path-format=absolute", "--git-common-dir"])?;
+        std::fs::canonicalize(out.trim()).map_err(Error::Io)
+    }
+
+    /// Work out, and check, which git directory a worktree belongs to.
+    ///
+    /// `repo` is the anchor: the repository artm ran `git worktree add` in,
+    /// which the sandbox cannot write. With it, the worktree's `.git` must be a
+    /// plain file naming `<repo's common dir>/worktrees/<name>`, and that admin
+    /// directory's own `gitdir` -- git's record of where the worktree is --
+    /// must name this worktree back. A primary checkout's `.git` directory must
+    /// *be* the common dir. Anything else is refused: a symlink, a directory
+    /// where a gitfile belongs, a gitfile naming another repository or a
+    /// directory inside the worktree.
+    ///
+    /// Without `repo` the same structural checks run, but nothing anchors the
+    /// common directory, so a forgery placed somewhere else the sandbox can
+    /// write would pass them. The hardening flags still apply. Callers that
+    /// know the repository -- the daemon always does -- use the `_in` methods.
+    fn pin(&self, repo: Option<&Path>, worktree: &Path) -> Result<Pin> {
+        let wt = std::fs::canonicalize(worktree).map_err(|e| match e.kind() {
+            std::io::ErrorKind::NotFound => gone(worktree),
+            _ => Error::Io(e),
+        })?;
+        let refuse = |why: String| {
+            Error::Refused(format!(
+                "{}: {why}; artm will not run git there until it is repaired",
+                wt.display()
+            ))
+        };
+        let anchor = repo.map(|r| self.common_dir(r)).transpose()?;
+        let dotgit = wt.join(".git");
+        let meta = std::fs::symlink_metadata(&dotgit)
+            .map_err(|_| refuse("not a git worktree: it has no .git".into()))?;
+
+        if meta.is_dir() {
+            let git_dir = std::fs::canonicalize(&dotgit).map_err(Error::Io)?;
+            if let Some(common) = &anchor
+                && git_dir != *common
+            {
+                return Err(refuse(format!(
+                    ".git is a directory, and the repository's git directory is {}",
+                    common.display()
+                )));
+            }
+            return Ok(Pin { git_dir, work_tree: wt });
+        }
+        if !meta.is_file() {
+            return Err(refuse(".git is neither a file nor a directory (a symlink?)".into()));
+        }
+
+        // Gitfiles are one short line. Anything long is not one.
+        let text = read_small(&dotgit).map_err(|_| refuse(".git cannot be read".into()))?;
+        let Some(named) = text.strip_prefix("gitdir:").map(str::trim) else {
+            return Err(refuse(".git is not a gitfile".into()));
+        };
+        let named = wt.join(named);
+        let admin = std::fs::canonicalize(&named)
+            .map_err(|_| refuse(format!(".git names {}, which does not exist", named.display())))?;
+        if admin.starts_with(&wt) {
+            return Err(refuse(".git names a directory inside the worktree".into()));
+        }
+        let common = match admin.parent() {
+            Some(p) if p.file_name().is_some_and(|n| n == "worktrees") => {
+                p.parent().map(Path::to_path_buf)
+            }
+            _ => None,
+        };
+        let Some(common) = common else {
+            return Err(refuse(format!(
+                ".git names {}, which is not a worktree's git directory",
+                admin.display()
+            )));
+        };
+        if let Some(anchor) = &anchor
+            && common != *anchor
+        {
+            return Err(refuse(format!(
+                ".git names {}, which belongs to a different repository than {}",
+                admin.display(),
+                anchor.display()
+            )));
+        }
+        // `commondir` is what git itself follows from the admin directory.
+        let commondir = read_small(&admin.join("commondir"))
+            .ok()
+            .and_then(|c| std::fs::canonicalize(admin.join(c.trim())).ok());
+        if commondir.as_deref() != Some(common.as_path()) {
+            return Err(refuse(format!(
+                "{} does not lead back to {}",
+                admin.display(),
+                common.display()
+            )));
+        }
+        // Git's own record of where this worktree is, kept where the sandbox
+        // cannot reach it. It must name this worktree's `.git`.
+        let back = read_small(&admin.join("gitdir"))
+            .ok()
+            .and_then(|b| std::fs::canonicalize(b.trim()).ok());
+        if back.as_deref() != Some(dotgit.as_path()) {
+            return Err(refuse(format!(
+                "the repository records {} as belonging to a different worktree",
+                admin.display()
+            )));
+        }
+        Ok(Pin { git_dir: admin, work_tree: wt })
+    }
+
     /// Whether `refs/heads/<branch>` already exists.
+    /// Whether `rev` names a commit in `repo`.
+    fn commit_exists(&self, repo: &Path, rev: &str) -> Result<bool> {
+        let r = format!("{rev}^{{commit}}");
+        match self.run(Some(repo), &["rev-parse", "--verify", "--quiet", "--end-of-options", &r]) {
+            Ok(_) => Ok(true),
+            Err(Error::Subprocess { ref stderr, .. }) if stderr.is_empty() => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
     fn branch_exists(&self, repo: &Path, branch: &str) -> Result<bool> {
         let r = format!("refs/heads/{branch}");
         match self.run(Some(repo), &["rev-parse", "--verify", "--quiet", &r]) {
@@ -564,6 +1041,263 @@ impl GitCli {
             Err(e) => Err(e),
         }
     }
+
+    /// The removal sample, against a pinned worktree.
+    ///
+    /// Every part of it must be read or the whole is an error: the rails turn
+    /// an error into [`Refusal::StatusUnknown`], and a part that failed and
+    /// was counted as zero is how the only copy of some commits gets deleted.
+    fn sample_status(&self, pin: &Pin) -> Result<Status> {
+        // `--ignore-submodules=all` because a submodule's
+        // status is read through *its* `.git`, which lives in the worktree;
+        // `git worktree remove` refuses a worktree with submodules anyway.
+        let out = self.run_pinned(
+            pin,
+            &[
+                "status",
+                "--porcelain=v2",
+                "--branch",
+                "--untracked-files=all",
+                "--ignore-submodules=all",
+            ],
+        )?;
+        let mut st = parse_status_v2(&out, 0);
+        let (head_oid, branch) = parse_branch_head(&out);
+
+        let stashes = self.run_pinned(pin, &["stash", "list", "--format=%P%x09%gs"])?;
+        st.stash_count = count_own_stashes(&stashes, head_oid.as_deref(), branch.as_deref());
+
+        if !st.has_upstream {
+            // Commits reachable from HEAD but from no remote-tracking ref: the
+            // work that would vanish with the worktree.
+            let s = self.run_pinned(pin, &["rev-list", "--count", "HEAD", "--not", "--remotes"])?;
+            st.unmerged_commits = s.trim().parse().map_err(|_| Error::Subprocess {
+                program: "git rev-list --count HEAD --not --remotes".into(),
+                status: "0".into(),
+                stderr: format!("not a count: {:?}", s.trim()),
+            })?;
+        }
+        Ok(st)
+    }
+
+    fn sample_changes(&self, pin: &Pin, base: Option<&str>) -> Result<Changes> {
+        // Two differences from `status`, and both are about what a poll may
+        // cost. `--branch` is dropped: the ahead/behind pair it computes is not
+        // the number this question wants. And `--untracked-files=normal`
+        // replaces `=all`, so an untracked directory is reported as one entry
+        // instead of being walked to the leaves — a `target/` nobody has
+        // ignored is the difference between one line and two hundred thousand.
+        // The removal rails keep `=all`, because they must not lose a file;
+        // this is a magnitude for a sidebar and a directory is a change either
+        // way.
+        let out = self.run_pinned(
+            pin,
+            &["status", "--porcelain=v2", "--untracked-files=normal", "--ignore-submodules=all"],
+        )?;
+        let status = parse_status_v2(&out, 0);
+
+        // The commit count, from the base ref where there is one. A base git
+        // cannot resolve — a branch somebody deleted, a worktree artm adopted —
+        // falls back rather than failing: the fallback is a worse answer than
+        // the range and a far better one than reporting no changes at all.
+        // `--end-of-options` so a base that looks like an option is a revision.
+        let range = base.filter(|b| !b.starts_with('-')).map(|b| format!("{b}..HEAD"));
+        let counted = match &range {
+            Some(r) => self.run_pinned(pin, &["rev-list", "--count", "--end-of-options", r]).ok(),
+            None => None,
+        };
+        let counted = match counted {
+            Some(s) => Some(s),
+            None => {
+                self.run_pinned(pin, &["rev-list", "--count", "HEAD", "--not", "--remotes"]).ok()
+            }
+        };
+        let commits = counted.and_then(|s| s.trim().parse().ok()).unwrap_or(0);
+        Ok(Changes::of(&status, commits))
+    }
+
+    /// Every uncommitted file in `worktree`, with its line counts where git has
+    /// them.
+    ///
+    /// Two subprocesses, the same pair [`GitBackend::changes`] costs and for
+    /// the same reason: a status walks the tree and a diff counts the lines,
+    /// and neither can answer the other's half. `--untracked-files=normal`
+    /// again, so an unignored `target/` is one row rather than two hundred
+    /// thousand.
+    ///
+    /// Deliberately not on [`GitBackend`]. This is a display sample rather
+    /// than a fact the rails act on, and putting it on the trait would oblige
+    /// every fake in the workspace to implement a list nothing but a pane
+    /// reads.
+    ///
+    /// # Errors
+    ///
+    /// When the status cannot be read, or the worktree's `.git` fails the
+    /// structural checks in [`GitCli`]'s pinning. A missing *diff* is not an
+    /// error: the files are still worth listing without their line counts, and
+    /// a repository with no commit yet has no `HEAD` to diff against.
+    pub fn file_changes(&self, worktree: &Path) -> Result<Vec<FileChange>> {
+        self.file_changes_pinned(None, worktree)
+    }
+
+    /// [`Self::file_changes`], with the worktree's `.git` checked against the
+    /// repository it was made in. What a caller that knows the repository uses:
+    /// see [`GitBackend::status_in`] for why the anchor matters.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::file_changes`], and when the worktree does not belong to
+    /// `repo`.
+    pub fn file_changes_in(&self, repo: &Path, worktree: &Path) -> Result<Vec<FileChange>> {
+        self.file_changes_pinned(Some(repo), worktree)
+    }
+
+    fn file_changes_pinned(&self, repo: Option<&Path>, worktree: &Path) -> Result<Vec<FileChange>> {
+        let pin = self.pin(repo, worktree)?;
+        let out = self.run_pinned(
+            &pin,
+            &["status", "--porcelain=v2", "--untracked-files=normal", "--ignore-submodules=all"],
+        )?;
+        let mut files = parse_status_files(&out);
+
+        // Staged and unstaged together, which is what "uncommitted" means
+        // everywhere else in this module. No external diff and no textconv:
+        // both are programs, and both are chosen by attributes in the tree.
+        if let Ok(numstat) = self.run_pinned(
+            &pin,
+            &[
+                "diff",
+                "--numstat",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--ignore-submodules=all",
+                "HEAD",
+            ],
+        ) {
+            for (path, lines) in parse_numstat(&numstat) {
+                if let Some(f) = files.iter_mut().find(|f| f.path == path) {
+                    f.lines = lines;
+                }
+            }
+        }
+        Ok(files)
+    }
+
+    /// What `worktree` has changed since `HEAD`, as a unified diff: staged
+    /// and unstaged together, untracked files not included (they have no
+    /// `HEAD` side; [`Self::file_changes`] lists them).
+    ///
+    /// The same hardening as [`Self::file_changes`] -- no external diff, no
+    /// textconv, no colour -- and checked against `repo` when it is given.
+    /// For a person to read, beside an agent's changes list.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::file_changes`], and when git cannot diff against `HEAD` --
+    /// a repository with no commit yet.
+    pub fn diff(&self, repo: Option<&Path>, worktree: &Path) -> Result<String> {
+        let pin = self.pin(repo, worktree)?;
+        self.run_pinned(
+            &pin,
+            &[
+                "diff",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--no-color",
+                "--ignore-submodules=all",
+                "HEAD",
+            ],
+        )
+    }
+}
+
+/// Config forced on every git run against a worktree. See
+/// [`GitCli::run_pinned`].
+const HARDENING: &[&str] = &[
+    // A program run on every status, named by config.
+    "core.fsmonitor=false",
+    // Hooks are programs; none of the commands run here should fire one, and
+    // if one does it must not be one the worktree chose.
+    "core.hooksPath=/dev/null",
+    // No transport at all: a status poll has no business on the network, and
+    // `ext::` and friends are commands.
+    "protocol.allow=never",
+    "core.sshCommand=false",
+    "core.pager=cat",
+    "core.askPass=false",
+    "credential.helper=",
+];
+
+/// A worktree whose git directory has been checked. See [`GitCli::pin`].
+#[derive(Debug)]
+struct Pin {
+    git_dir: PathBuf,
+    work_tree: PathBuf,
+}
+
+fn gone(d: &Path) -> Error {
+    Error::NotFound(format!(
+        "{} is gone: git cannot be run in a directory that no longer exists",
+        d.display()
+    ))
+}
+
+/// Read a file that should be a line or two, refusing anything larger.
+fn read_small(path: &Path) -> std::io::Result<String> {
+    use std::io::Read as _;
+    let mut s = String::new();
+    std::fs::File::open(path)?.take(4096).read_to_string(&mut s)?;
+    Ok(s)
+}
+
+/// `# branch.oid` and `# branch.head` from a `--branch` status, as
+/// `(HEAD's commit, branch name)`. Either is `None` when git says there is
+/// none: `(initial)` and `(detached)`.
+fn parse_branch_head(out: &str) -> (Option<String>, Option<String>) {
+    let mut oid = None;
+    let mut head = None;
+    for line in out.lines() {
+        if let Some(o) = line.strip_prefix("# branch.oid ") {
+            oid = (o != "(initial)").then(|| o.to_owned());
+        } else if let Some(h) = line.strip_prefix("# branch.head ") {
+            head = (h != "(detached)").then(|| h.to_owned());
+        }
+    }
+    (oid, head)
+}
+
+/// Count the stashes, from `git stash list --format=%P%x09%gs`, that were made
+/// on this worktree: on its branch, or on its current `HEAD`.
+///
+/// `refs/stash` is shared by every worktree of a repository, so counting all
+/// of it refused every removal in a repository where anyone had ever stashed.
+/// A stash's subject records the branch it was made on (`WIP on <branch>:` or
+/// `On <branch>:`) and its first parent is the commit it was made on.
+#[must_use]
+pub fn count_own_stashes(list: &str, head_oid: Option<&str>, branch: Option<&str>) -> u32 {
+    let n = list
+        .lines()
+        .filter(|line| {
+            let (parents, subject) = line.split_once('\t').unwrap_or((line, ""));
+            let base = parents.split(' ').next().unwrap_or("");
+            let on_head = head_oid.is_some_and(|h| !base.is_empty() && h == base);
+            let on_branch = branch.is_some_and(|b| {
+                let made_on =
+                    subject.strip_prefix("WIP on ").or_else(|| subject.strip_prefix("On "));
+                made_on.and_then(|r| r.split_once(": ")).is_some_and(|(name, _)| name == b)
+            });
+            on_head || on_branch
+        })
+        .count();
+    u32::try_from(n).unwrap_or(u32::MAX)
+}
+
+/// Refuse a ref name that git would read as an option.
+fn check_ref_arg(what: &str, r: &str) -> Result<()> {
+    if r.starts_with('-') || r.is_empty() {
+        return Err(Error::Config(format!("{what} {r:?} is not a usable ref name")));
+    }
+    Ok(())
 }
 
 impl GitBackend for GitCli {
@@ -577,30 +1311,23 @@ impl GitBackend for GitCli {
     }
 
     fn status(&self, worktree: &Path) -> Result<Status> {
-        let out = self.run(
-            Some(worktree),
-            &["status", "--porcelain=v2", "--branch", "--untracked-files=all"],
-        )?;
-        let mut st = parse_status_v2(&out, 0);
+        let pin = self.pin(None, worktree)?;
+        self.sample_status(&pin)
+    }
 
-        // Two counts porcelain=v2 does not carry. Both are advisory, so a
-        // failure degrades the sample rather than failing the call: a status we
-        // cannot fully take is still worth more than no status at all.
-        if let Ok(s) = self.run(Some(worktree), &["stash", "list"]) {
-            st.stash_count =
-                u32::try_from(s.lines().filter(|l| !l.is_empty()).count()).unwrap_or(u32::MAX);
-        }
-        if !st.has_upstream {
-            // Commits reachable from HEAD but from no remote-tracking ref: the
-            // work that would vanish with the worktree. This is the number the
-            // removal rails consult when there is no upstream to compare to.
-            if let Ok(s) =
-                self.run(Some(worktree), &["rev-list", "--count", "HEAD", "--not", "--remotes"])
-            {
-                st.unmerged_commits = s.trim().parse().unwrap_or(0);
-            }
-        }
-        Ok(st)
+    fn status_in(&self, repo: &Path, worktree: &Path) -> Result<Status> {
+        let pin = self.pin(Some(repo), worktree)?;
+        self.sample_status(&pin)
+    }
+
+    fn changes(&self, worktree: &Path, base: Option<&str>) -> Result<Changes> {
+        let pin = self.pin(None, worktree)?;
+        self.sample_changes(&pin, base)
+    }
+
+    fn changes_in(&self, repo: &Path, worktree: &Path, base: Option<&str>) -> Result<Changes> {
+        let pin = self.pin(Some(repo), worktree)?;
+        self.sample_changes(&pin, base)
     }
 
     fn add_worktree(
@@ -610,19 +1337,28 @@ impl GitBackend for GitCli {
         branch: &str,
         from: Option<&str>,
     ) -> Result<()> {
+        check_ref_arg("branch", branch)?;
+        if let Some(base) = from {
+            check_ref_arg("base ref", base)?;
+        }
         let p = path.to_string_lossy();
         // Creating the branch and checking out an existing one are different
         // commands, and guessing wrong fails with a confusing git error. Ask
-        // first, so the invocation matches the intent.
+        // first, so the invocation matches the intent. `--end-of-options`
+        // (git 2.24) before the positional arguments, so nothing in them is
+        // ever read as a flag.
         let mut args: Vec<&str> = vec!["worktree", "add"];
         if self.branch_exists(repo, branch)? {
-            args.push(&p);
-            args.push(branch);
+            args.extend(["--end-of-options", &p, branch]);
         } else {
-            args.push("-b");
-            args.push(branch);
-            args.push(&p);
+            args.extend(["-b", branch, "--end-of-options", &p]);
             if let Some(base) = from {
+                // Checked first, because git's own answer -- `invalid
+                // reference: origin/HEAD` -- names neither the repository nor
+                // the way out, and the two common causes have different ones.
+                if !self.commit_exists(repo, base)? {
+                    return Err(Error::refused(no_base(repo, base)));
+                }
                 args.push(base);
             }
         }
@@ -634,11 +1370,30 @@ impl GitBackend for GitCli {
         // worktree may go; git's own refusal is the second line of defence, and
         // overriding it here would make those rails advisory.
         let p = path.to_string_lossy();
-        self.run(Some(repo), &["worktree", "remove", &p]).map(|_| ())
+        self.run(Some(repo), &["worktree", "remove", "--end-of-options", &p]).map(|_| ())
     }
 
     fn prune(&self, repo: &Path) -> Result<()> {
         self.run(Some(repo), &["worktree", "prune"]).map(|_| ())
+    }
+}
+
+/// Why a new worktree has nothing to start from, and what to do about it.
+///
+/// `HEAD` failing means the repository has no commits; anything else is a
+/// ref that is not there, and `origin/...` is by far the likeliest, in a
+/// repository with no remote.
+fn no_base(repo: &Path, base: &str) -> String {
+    let repo = repo.display();
+    if base == "HEAD" {
+        format!("{repo} has no commits yet, so a worktree would have nothing in it; commit first")
+    } else if base.starts_with("origin/") {
+        format!(
+            "{base} names no commit in {repo} (it has no `origin` remote, or one never \
+             fetched); set `worktree.default_from = \"HEAD\"` to branch from your own commit"
+        )
+    } else {
+        format!("{base} names no commit in {repo}; check `worktree.default_from`")
     }
 }
 
@@ -912,6 +1667,60 @@ mod tests {
         assert_eq!(p, PathBuf::from("/home/u/.local/share/artm/wt/proj/feat-auth"));
     }
 
+    /// A template, or a raw branch name in one, must not place a worktree --
+    /// and with it the prune rails' idea of "under the root" -- anywhere else.
+    #[test]
+    fn a_worktree_path_that_leaves_the_root_is_refused() {
+        let root = Path::new(ROOT);
+        for (template, branch) in [
+            ("/home/u/elsewhere/${branch_slug}", "feat"),
+            ("${worktree_root}/../../${branch_slug}", "feat"),
+            ("${worktree_root}/${branch}", "../../../../etc"),
+            ("relative/${branch_slug}", "feat"),
+            ("${worktree_root}", "feat"),
+            ("${worktree_root}/.git/${branch_slug}", "feat"),
+            ("/${branch_slug}", "feat"),
+        ] {
+            let got = worktree_path(template, root, "proj", branch);
+            assert!(
+                matches!(got, Err(Error::Config(_))),
+                "{template} with {branch:?} must be refused, got {got:?}"
+            );
+        }
+        assert!(
+            worktree_path("${worktree_root}/${branch_slug}", Path::new("rel/root"), "p", "b")
+                .is_err(),
+            "a relative root is refused"
+        );
+        assert!(worktree_path("${worktree_root}/${branch}", root, "p", "feat/auth").is_ok());
+    }
+
+    #[test]
+    fn status_v2_reads_the_branch_and_untracked_entries() {
+        let out = "# branch.oid abc\n# branch.head main\n? new.rs\n";
+        let st = parse_status_v2(out, 0);
+        assert_eq!(st.untracked, 1);
+        assert_eq!(parse_branch_head(out), (Some("abc".to_owned()), Some("main".to_owned())));
+        assert_eq!(
+            parse_branch_head("# branch.oid (initial)\n# branch.head (detached)\n"),
+            (None, None)
+        );
+    }
+
+    /// `refs/stash` is shared by every worktree; only this one's count.
+    #[test]
+    fn only_stashes_made_on_this_worktree_are_counted() {
+        let list = "aaa\tWIP on feat/x: aaa msg\n\
+                    bbb\tOn feat/x: saved by hand\n\
+                    ccc\tWIP on main: ccc other worktree\n\
+                    ddd eee\tWIP on (no branch): ddd detached here\n\
+                    fff\tWIP on feat/x-longer: fff similar name\n";
+        assert_eq!(count_own_stashes(list, Some("zzz"), Some("feat/x")), 2);
+        assert_eq!(count_own_stashes(list, Some("ddd"), None), 1, "detached: by HEAD");
+        assert_eq!(count_own_stashes(list, Some("ccc"), Some("feat/x")), 3);
+        assert_eq!(count_own_stashes("", Some("aaa"), Some("main")), 0);
+    }
+
     #[test]
     fn git_versions_are_parsed_and_gated() {
         assert_eq!(parse_git_version("git version 2.56.1"), Some((2, 56)));
@@ -1042,6 +1851,60 @@ some-future-key value
         assert!(parse_worktree_list("").is_empty());
     }
 
+    /// The per-file list, against output of each shape git emits. Pinned the
+    /// same way the counting parser above is pinned, and for the same reason:
+    /// the format is an interface artm does not control.
+    #[test]
+    fn status_v2_lists_each_file_with_what_happened_to_it() {
+        let out = "\
+1 .M N... 100644 100644 100644 aaa bbb src/screen.rs
+1 A. N... 000000 100644 100644 000 ccc src/new file.rs
+1 .D N... 100644 100644 000000 ddd ddd gone.txt
+2 R. N... 100644 100644 100644 eee eee R100 after.rs\tbefore.rs
+u UU N... 100644 100644 100644 100644 fff ggg hhh clash.rs
+? untracked.md
+# branch.head main
+";
+        let files = parse_status_files(out);
+        let seen: Vec<(&str, FileKind)> = files.iter().map(|f| (f.path.as_str(), f.kind)).collect();
+        assert_eq!(
+            seen,
+            vec![
+                ("src/screen.rs", FileKind::Modified),
+                // A space in a path survives, which is the whole reason this
+                // parser splits a fixed number of times.
+                ("src/new file.rs", FileKind::Added),
+                ("gone.txt", FileKind::Deleted),
+                // The name it has now, not the one it had.
+                ("after.rs", FileKind::Renamed),
+                ("clash.rs", FileKind::Conflicted),
+                ("untracked.md", FileKind::Untracked),
+            ],
+            "{files:#?}"
+        );
+        assert!(files.iter().all(|f| f.lines.is_none()), "a status carries no line counts");
+    }
+
+    #[test]
+    fn numstat_pairs_paths_with_their_line_counts() {
+        let out = "\
+227\t12\tcrates/artm-agent/src/screen.rs
+-\t-\tlogo.png
+3\t0\t{src => lib}/moved.rs
+9\t9\told.rs => new.rs
+";
+        assert_eq!(
+            parse_numstat(out),
+            vec![
+                ("crates/artm-agent/src/screen.rs".to_owned(), Some((227, 12))),
+                // A binary file is not zero lines changed; it is no answer.
+                ("logo.png".to_owned(), None),
+                ("lib/moved.rs".to_owned(), Some((3, 0))),
+                ("new.rs".to_owned(), Some((9, 9))),
+            ]
+        );
+    }
+
     #[test]
     fn status_v2_counts_staged_modified_untracked_and_conflicts() {
         // XY: X is the index state, Y the worktree state. `MM` is both.
@@ -1100,5 +1963,53 @@ u UU N... 100644 100644 100644 100644 aaa bbb ccc conflict.rs
         let st = parse_status_v2(out, 0);
         assert!(!st.is_dirty());
         assert!(!st.has_unpushed_work());
+    }
+
+    /// `Changes` must count every kind of uncommitted work, because a sidebar
+    /// that only noticed modified files would say nothing about an agent whose
+    /// entire output so far is files it has just written.
+    #[test]
+    fn changes_count_every_kind_of_uncommitted_work_and_the_commits_too() {
+        let out = "\
+1 M. N... 100644 100644 100644 aaa bbb staged.rs
+1 .M N... 100644 100644 100644 aaa bbb modified.rs
+u UU N... 100644 100644 100644 100644 aaa bbb ccc conflict.rs
+? untracked.rs
+";
+        let st = parse_status_v2(out, 0);
+        let ch = Changes::of(&st, 2);
+        assert_eq!(ch.uncommitted, 4, "staged, modified, conflicted and untracked all count");
+        assert_eq!(ch.commits, 2);
+        assert!(ch.any());
+        assert_eq!(ch.total(), 6);
+    }
+
+    /// The one case that must render as nothing at all. A `Changes` that
+    /// reports zero is a *sample*, so `any` is false; the "not sampled" case is
+    /// the absence of a `Changes`, which this type cannot represent on purpose.
+    #[test]
+    fn a_sampled_clean_worktree_has_no_changes_and_still_is_an_answer() {
+        let ch = Changes::of(&Status::default(), 0);
+        assert!(!ch.any());
+        assert_eq!(ch.total(), 0);
+        assert_eq!(Some(ch).map(|c| c.any()), Some(false), "an answer, unlike None");
+    }
+
+    /// A stash and being behind are not things the agent did, and counting
+    /// either would send `}` to a worktree whose only news is somebody else's.
+    #[test]
+    fn a_stash_and_being_behind_are_not_changes() {
+        let st = Status { stash_count: 3, behind: 9, has_upstream: true, ..Default::default() };
+        assert!(!Changes::of(&st, 0).any());
+    }
+
+    /// `MM` is one path with two states, and both are counted. Pinned because
+    /// it is the one place the count is deliberately not a path count, and a
+    /// future "fix" that dedupes would be changing the contract rather than a
+    /// bug.
+    #[test]
+    fn a_path_both_staged_and_modified_is_counted_twice_on_purpose() {
+        let st = parse_status_v2("1 MM N... 100644 100644 100644 aaa bbb both.rs\n", 0);
+        assert_eq!(Changes::of(&st, 0).uncommitted, 2);
     }
 }

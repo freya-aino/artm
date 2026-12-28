@@ -52,6 +52,10 @@ pub struct Capture {
 
     head: Vec<u8>,
     head_lines: u64,
+    /// Set by the first line that did not fit the head. Every later line goes
+    /// to the tail even if it would fit, or a short line after a long one would
+    /// jump ahead of it and the body would no longer be in stream order.
+    head_closed: bool,
     tail: VecDeque<u8>,
     /// Completed lines produced by the most recent `feed`, for the spill log.
     emitted: Vec<u8>,
@@ -78,6 +82,7 @@ impl Capture {
             col: 0,
             head: Vec::with_capacity(budget.head_bytes.min(8 * 1024)),
             head_lines: 0,
+            head_closed: false,
             tail: VecDeque::with_capacity(budget.tail_bytes.min(8 * 1024)),
             emitted: Vec::new(),
             total_bytes: 0,
@@ -201,12 +206,14 @@ impl Capture {
         self.total_bytes += self.line.len() as u64;
         self.emitted.extend_from_slice(&self.line);
 
-        if self.head.len() + self.line.len() <= self.budget.head_bytes
+        if !self.head_closed
+            && self.head.len() + self.line.len() <= self.budget.head_bytes
             && self.head_lines < self.budget.head_lines() as u64
         {
             self.head.extend_from_slice(&self.line);
             self.head_lines += 1;
         } else {
+            self.head_closed = true;
             for &b in &self.line {
                 self.tail.push_back(b);
             }
@@ -318,6 +325,22 @@ mod tests {
     }
 
     #[test]
+    fn a_line_too_long_for_the_head_closes_it_so_later_lines_keep_their_order() {
+        // Before the head was closed, `short` fitted the head's remaining room
+        // and jumped ahead of the long line that had gone to the tail.
+        let budget = Budget { head_bytes: 16, tail_bytes: 4096, ..Budget::default() };
+        let mut c = Pipe::new(budget);
+        c.feed(b"first\n");
+        c.feed(b"a line much longer than the head allows\n");
+        c.feed(b"short\n");
+        let body = text(c);
+        let long = body.find("a line much longer").expect("the long line is kept");
+        let short = body.find("short").expect("the short line is kept");
+        assert!(body.starts_with("first\n"), "{body:?}");
+        assert!(long < short, "stream order survives the head filling: {body:?}");
+    }
+
+    #[test]
     fn plain_lines_pass_through_unchanged() {
         let mut c = cap();
         c.feed(b"hello\nworld\n");
@@ -401,10 +424,13 @@ mod tests {
     }
 
     #[test]
-    fn a_stray_escape_inside_an_osc_does_not_end_it() {
+    fn an_escape_inside_an_osc_ends_it_as_a_terminal_would() {
+        // `ESC t` is a complete two-byte escape; what follows is text again.
+        // Resuming the string instead let one unterminated OSC swallow the
+        // rest of a turn.
         let mut c = cap();
         c.feed(b"a\x1b]0;ti\x1btle\x07b\n");
-        assert_eq!(text(c), "ab\n");
+        assert_eq!(text(c), "aleb\n");
     }
 
     #[test]

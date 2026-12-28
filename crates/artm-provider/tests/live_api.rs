@@ -61,7 +61,6 @@ fn a_live_turn_returns_a_decision_and_a_usage_report() {
     // client. What must hold is that the turn is accounted for.
     assert!(decision.spend.usage.output_tokens > 0, "a turn with no output tokens is suspicious");
     assert_eq!(decision.spend.model, Model::Haiku55);
-    assert!(decision.spend.cost.nanodollars() > 0);
     assert_eq!(provider.ledger().turns, 1);
     assert!(decision.request_id.is_some(), "the request-id header is what support asks for");
 }

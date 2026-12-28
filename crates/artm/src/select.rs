@@ -371,3 +371,202 @@ mod tests {
         assert_eq!(s.text(&Grid::new(Size::new(1, 1), Limits::tiny())), "");
     }
 }
+
+/// Rewrite every SGR mouse report in a byte stream into one pane's own frame.
+///
+/// **The other half of the mouse question.** [`Selection`] above is what artm
+/// does with a drag it keeps; this is what it owes a drag it hands over. When
+/// the focused pane's child has asked for the mouse — `vim`, or `artm-agent`,
+/// which marks lines of its own transcript — the reports are forwarded to it as
+/// the terminal wrote them, and the terminal wrote them in *screen* coordinates.
+/// A pane that starts at column 35 and row 1 then receives a click on its first
+/// line as a click thirty-five columns to the right and one row down, and every
+/// selection inside it lands on text the user did not point at. The offset is
+/// invisible in a full-screen pane and wrong in every other layout, which is why
+/// it survived: artm's own sidebar is exactly the thing that makes it appear.
+///
+/// Three decisions:
+///
+/// - **A report outside the pane is dropped, not clamped.** A click on the
+///   sidebar is not a click in the view, and a clamped one would be a gesture
+///   the child invents a meaning for. Dropping it is what the host terminal
+///   would have done with a click outside the child's window.
+/// - **Only SGR (`1006`) reports are rewritten.** The old X10 encoding puts the
+///   coordinates in raw bytes capped at column 223, and artm turns SGR on
+///   whenever it turns tracking on — a child reporting in the old encoding is
+///   one that asked for tracking without asking for SGR, and rewriting bytes
+///   there would mean guessing which bytes they were.
+/// - **Everything else passes through untouched**, byte for byte. This runs on
+///   the path that carries keystrokes, and a function on that path that
+///   reassembles what it does not understand is a function that eventually eats
+///   a keystroke.
+#[must_use]
+pub fn in_pane_coordinates(bytes: &[u8], origin: Pos, size: Size) -> Vec<u8> {
+    // The overwhelmingly common case: no report in here at all.
+    if !bytes.windows(3).any(|w| w == b"\x1b[<") {
+        return bytes.to_vec();
+    }
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let Some(report) = Report::parse(&bytes[i..]) else {
+            out.push(bytes[i]);
+            i += 1;
+            continue;
+        };
+        i += report.len;
+        // One-based on the wire, zero-based in a rect, and the subtraction has
+        // to happen in the same frame as the comparison or a click on the
+        // pane's first row is a click one row above it.
+        let (col, row) = (report.col.saturating_sub(1), report.row.saturating_sub(1));
+        if size.is_empty()
+            || col < origin.col
+            || row < origin.row
+            || col >= origin.col.saturating_add(size.cols)
+            || row >= origin.row.saturating_add(size.rows)
+        {
+            continue;
+        }
+        out.extend_from_slice(
+            format!(
+                "\x1b[<{};{};{}{}",
+                report.button,
+                col - origin.col + 1,
+                row - origin.row + 1,
+                if report.pressed { 'M' } else { 'm' }
+            )
+            .as_bytes(),
+        );
+    }
+    out
+}
+
+/// One SGR mouse report, as it sits in a byte stream.
+struct Report {
+    button: u16,
+    col: u16,
+    row: u16,
+    pressed: bool,
+    /// How many bytes of the stream it occupied.
+    len: usize,
+}
+
+impl Report {
+    /// Read one off the front of `bytes`, if one is there.
+    ///
+    /// Deliberately strict: three decimal parameters and one of the two final
+    /// bytes. Anything else is not a report this can rewrite, and a lenient
+    /// parse on the keystroke path is how a sequence gets mangled into
+    /// something the child cannot read.
+    fn parse(bytes: &[u8]) -> Option<Self> {
+        let rest = bytes.strip_prefix(b"\x1b[<")?;
+        let end = rest.iter().position(|b| *b == b'M' || *b == b'm')?;
+        let params = std::str::from_utf8(&rest[..end]).ok()?;
+        let mut it = params.split(';');
+        let button = it.next()?.parse().ok()?;
+        let col = it.next()?.parse().ok()?;
+        let row = it.next()?.parse().ok()?;
+        if it.next().is_some() {
+            return None;
+        }
+        Some(Self { button, col, row, pressed: rest[end] == b'M', len: 3 + end + 1 })
+    }
+}
+
+#[cfg(test)]
+mod pane_coordinates_tests {
+    use super::*;
+
+    const VIEW: Size = Size::new(80, 20);
+    const ORIGIN: Pos = Pos::new(35, 1);
+
+    fn text(bytes: Vec<u8>) -> String {
+        String::from_utf8(bytes).expect("ascii")
+    }
+
+    /// **The bug.** A click on the pane's first line must reach the child as a
+    /// click on its first line, whatever column the pane starts at.
+    #[test]
+    fn a_report_arrives_in_the_panes_own_frame_and_not_the_screens() {
+        // Screen column 36, row 2, one-based: the pane's own 1;1.
+        let moved = in_pane_coordinates(b"\x1b[<0;36;2M", ORIGIN, VIEW);
+        assert_eq!(text(moved), "\x1b[<0;1;1M");
+
+        // And the release that follows it, which carries the other final byte.
+        let up = in_pane_coordinates(b"\x1b[<0;40;5m", ORIGIN, VIEW);
+        assert_eq!(text(up), "\x1b[<0;5;4m");
+    }
+
+    /// A pane at the origin is the case that hid this for as long as it did:
+    /// the translation is the identity, and every full-screen layout looked
+    /// fine.
+    #[test]
+    fn a_pane_at_the_origin_is_left_exactly_as_it_was() {
+        let same = in_pane_coordinates(b"\x1b[<0;10;4M", Pos::new(0, 0), VIEW);
+        assert_eq!(text(same), "\x1b[<0;10;4M");
+    }
+
+    /// A click on the sidebar is not a click in the view. Clamping it would
+    /// hand the child a gesture nobody made.
+    #[test]
+    fn a_report_from_outside_the_pane_is_dropped_rather_than_clamped() {
+        for outside in [
+            &b"\x1b[<0;4;4M"[..],   // left of the pane: the sidebar
+            &b"\x1b[<0;200;4M"[..], // right of it
+            &b"\x1b[<0;40;1M"[..],  // above it: the pane's title row
+            &b"\x1b[<0;40;40M"[..], // below it: the status row
+        ] {
+            assert!(
+                in_pane_coordinates(outside, ORIGIN, VIEW).is_empty(),
+                "{:?} is not in the pane",
+                String::from_utf8_lossy(outside)
+            );
+        }
+    }
+
+    /// The button bits, the modifiers and the wheel all ride in the first
+    /// parameter, and none of them is this function's business: a drag that
+    /// arrived as a drag has to leave as one.
+    #[test]
+    fn the_button_field_is_carried_through_whatever_is_in_it() {
+        for button in ["32", "64", "16", "35"] {
+            let seq = format!("\x1b[<{button};36;2M");
+            let out = text(in_pane_coordinates(seq.as_bytes(), ORIGIN, VIEW));
+            assert_eq!(out, format!("\x1b[<{button};1;1M"));
+        }
+    }
+
+    /// This runs on the path that carries keystrokes. Anything that is not a
+    /// report it can rewrite passes through byte for byte, reports and all.
+    #[test]
+    fn everything_that_is_not_a_report_passes_through_untouched() {
+        for bytes in [
+            &b"hello"[..],
+            &b"\x1b[A"[..],             // an arrow key
+            &b"\x1b[<0;36"[..],         // a report cut in half by a read
+            &b"\x1b[<0;36;2;9M"[..],    // four parameters: not this encoding
+            &b"\x1b[M\x20\x44\x22"[..], // the old X10 encoding
+        ] {
+            assert_eq!(
+                in_pane_coordinates(bytes, ORIGIN, VIEW),
+                bytes.to_vec(),
+                "{:?} was rewritten",
+                String::from_utf8_lossy(bytes)
+            );
+        }
+    }
+
+    /// One read can carry a keystroke and a report together, and both have to
+    /// come out the other side — the keystroke unchanged, the report moved.
+    #[test]
+    fn a_keystroke_beside_a_report_keeps_its_bytes_and_its_order() {
+        let mixed = in_pane_coordinates(b"a\x1b[<0;36;2Mb", ORIGIN, VIEW);
+        assert_eq!(text(mixed), "a\x1b[<0;1;1Mb");
+    }
+
+    /// A pane with no area takes nothing: there is no row in it to click on.
+    #[test]
+    fn a_pane_with_no_area_receives_no_reports() {
+        assert!(in_pane_coordinates(b"\x1b[<0;36;2M", ORIGIN, Size::new(0, 0)).is_empty());
+    }
+}

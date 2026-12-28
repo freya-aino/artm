@@ -47,22 +47,44 @@
 //! pane per tick that usually returns `EAGAIN`. See `README.md` for the measured
 //! shape of that trade and for what would change the answer.
 
+pub mod addwt;
+pub mod cgroup;
+pub mod changes;
 pub mod clients;
 pub mod conn;
 pub mod daemon;
-pub mod launch;
+pub mod eager;
+pub mod foreground;
+pub mod frames;
+pub mod hooks;
+pub mod lanes;
 pub mod lock;
+pub mod notify;
 pub mod persist;
+pub mod provider;
+pub mod remove;
 pub mod runs;
 pub mod serve;
+pub mod worktrees;
 
+pub use addwt::{Adder, InlineAdder, RealAdder};
+pub use changes::{NoSampler, RealSampler, Sampler};
 pub use clients::{ClientState, ClientTable};
 pub use conn::{Connection, peer_is_us};
 pub use daemon::{Daemon, Out};
-pub use launch::RealLauncher;
+pub use frames::ClientFrames;
+pub use lanes::{Lanes, Push};
 pub use lock::SingleInstance;
-pub use runs::{Launcher, RunRecord, RunTable, Spawned};
+pub use provider::{Prober, RealProber, RefusingProber};
+pub use remove::{RealRemover, RefusingRemover, Remover};
+pub use runs::{RunRecord, RunTable};
+pub use worktrees::{WorktreeRecord, WorktreeTable};
 
 /// What `--version` reports and what the handshake offers as the daemon
-/// version. A client logs it, so a bug report names a build.
-pub const DAEMON_VERSION: &str = env!("CARGO_PKG_VERSION");
+/// version: the package version and the build identity, `0.1.3+<id>`.
+///
+/// The `+<id>` is what lets a client notice it is driving a daemon from
+/// another build -- both report the same package version across every commit
+/// of a release. The id comes from the build script artmd shares with artm
+/// (`crates/artm/build.rs`); the comparison is `artm::build::compare`.
+pub const DAEMON_VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "+", env!("ARTM_BUILD_ID"));

@@ -554,7 +554,11 @@ mod tests {
     }
 
     fn facts() -> Vec<PathFacts> {
-        vec![PathFacts::plain(WT), PathFacts::plain(RUN)]
+        vec![
+            PathFacts::plain(WT),
+            PathFacts::plain(format!("{RUN}/home")),
+            PathFacts::plain(format!("{RUN}/shell")),
+        ]
     }
 
     #[test]

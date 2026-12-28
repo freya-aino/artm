@@ -168,15 +168,12 @@ The requirements, in order of what breaks if they are dropped:
    it does because it is the product's central keystroke and the user asked
    for exactly that.
 
-   **An agent in another project still gets the view** when the cursor is
-   moved there by hand. Its screen is not this client's to draw — the daemon
-   serves a pane only to a client attached to its session — but the frame is
-   titled like any run, with the project after the name (`✗ typecheck · infra
-   · failed 2m`), and under the sentence naming `<CR>` the view says what the
-   roster carries: the agent's note, its branch and its token spend, each only
-   when known. A preview of the pane's last lines would need the daemon to
-   answer `RequestSnapshot` for a pane outside the attached session, which it
-   refuses today.
+   **An agent in another project switches you there when the cursor reaches
+   it** (amended 2026-12-28, by the user's decision; see requirement 4). Until
+   that project's layout arrives the frame is titled like any run, with the
+   project after the name (`✗ typecheck · infra · failed 2m`), and under
+   "switching to this agent's project" the view says what the roster carries:
+   the agent's note, its branch and its token spend, each only when known.
 3. **artm never moves the view by itself.** An agent that starts waiting is a
    dot in the sidebar and a count on the status row; it does not take the
    cursor, whoever put the cursor where it is. What artm does once is
@@ -191,15 +188,20 @@ The requirements, in order of what breaks if they are dropped:
    project opens; otherwise the cursor stays where it was put. The agent stepping aside
    after you send it a message ([ADR-0026](#as-built-an-agent-started-from-a-shell))
    stays: that is the user acting, not artm.
-4. **Moving the cursor across projects is free; going there is a keystroke.**
-   Only panes of the attached session can be mirrored — the daemon resolves a
-   `PaneId` through the attachment and sends frames for nothing else — so the
-   view says which key attaches rather than reattaching as the cursor passes.
-   `n` and `N` are that keystroke when the inbox points elsewhere
-   (requirement 2).
-   Attaching re-sends a size the daemon applies to the whole session, so a
-   cursor that did it implicitly would reflow every other client's geometry on
-   the way past.
+4. **A project row is a header, and crossing into a project attaches.**
+   *Amended 2026-12-28, by the user's decision.* This requirement used to
+   keep the cursor free to cross projects and make going there a `<CR>` on
+   the project row, so as not to reflow other clients' geometry on the way
+   past. In use, that left a row you could stand on that had no screen, a
+   sentence in the view, and run-scoped keys with nothing to act on. So the
+   cursor **skips project rows** (`AgentTree::selectable`): they still divide
+   the sidebar by project and carry its roll-up state and counts. When `j`/`k`
+   land on an agent of another project, the client attaches there
+   (`Attachment::attach_to_cursor_project`) and keeps the focus in the sidebar,
+   so the walk goes on; the cursor stays on that agent once the layout has
+   arrived, if it is still there. The cost is the one this requirement was
+   avoiding: an `Attach` re-sends a size to each project crossed. `P` (the
+   project picker) reaches a project with no agents in it.
 5. **An agent is drawn under its own project or under `elsewhere`.** A
    `RunEvent` names a run and a pane and never the session they are in. A run
    whose pane is in the attached session's own pane set is attributed from
@@ -1132,7 +1134,7 @@ and could not enter a pane, which is the first thing anyone tries. One binding,
 | the cursor is on | `<CR>` |
 |---|---|
 | the view (it already has focus) | back to insert mode — the half the dead binding was reaching for |
-| a project | attach to it |
+| a project | not reachable: a project row is a header (requirement 4 of [the panes](#the-panes)); `P` picks a project |
 | a tab | make it the session's active window |
 | an agent or a shell | focus the view **and** return to insert |
 
@@ -1149,7 +1151,9 @@ and each has one honest ending: a **project** is a session, so `KillSession`; a
 `RunAction::Kill`; a **shell** is a pane, so `LayoutOp::Close` — on the pane
 under the *cursor*, which is what `x` cannot do, because `x` acts on the pane
 the view is showing and the two come apart the moment the cursor moves without
-the view following.
+the view following. Since 2026-12-28 the cursor no longer stops on a project
+row, so the project case is reached only through the escalation below; `Q`
+ends the attached project, and `artm kill <name>` any other.
 
 **The session's only shell escalates to the project.** The daemon will not hold
 a session with no panes, so closing that pane cannot be served, and the refusal

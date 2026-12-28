@@ -552,8 +552,14 @@ impl AgentTree {
         }
     }
 
+    /// What the cursor stops on: something with a screen behind it, or a tab.
+    ///
+    /// **A project row is a header, not a place.** It has no pane, so a cursor
+    /// on it showed a sentence and left every run-scoped key with nothing to
+    /// act on (the user's 2026-12-28 call). Moving onto an agent of another
+    /// project switches to it, and `P` reaches a project with no agents.
     const fn selectable(node: &Node) -> bool {
-        !matches!(node, Node::Elsewhere)
+        !matches!(node, Node::Elsewhere | Node::Project(_))
     }
 
     /// Every node, in drawn order.
@@ -1418,7 +1424,11 @@ pub(crate) mod tests {
         let v = view(&spaces, &roster, &[]);
 
         tree.move_by(&v, 1);
-        assert_eq!(tree.cursor(), Some(Node::Project(session(2))), "it starts at the top");
+        assert_eq!(
+            tree.cursor(),
+            Some(Node::Agent(run(20))),
+            "it starts at the top, past the project header, which is not a stop"
+        );
         let mut from_nowhere = AgentTree::new();
         from_nowhere.move_by(&v, -1);
         assert_eq!(
@@ -1427,9 +1437,13 @@ pub(crate) mod tests {
             "and upwards from nowhere starts at the bottom"
         );
         tree.move_by(&v, 1);
-        assert_eq!(tree.cursor(), Some(Node::Agent(run(20))));
+        assert_eq!(
+            tree.cursor(),
+            Some(Node::Agent(run(10))),
+            "one `j` crosses into the next project without stopping on its header"
+        );
         tree.move_by(&v, -5);
-        assert_eq!(tree.cursor(), Some(Node::Project(session(2))), "clamped, not wrapped");
+        assert_eq!(tree.cursor(), Some(Node::Agent(run(20))), "clamped, not wrapped");
         tree.move_by(&v, 99);
         assert_eq!(tree.cursor(), Some(Node::Agent(run(10))), "and clamped at the bottom");
 
@@ -1771,7 +1785,6 @@ pub(crate) mod tests {
 
         // And the cursor sees one row per agent however many lines it took.
         let mut walking = AgentTree::new();
-        walking.move_by(&v, 1);
         walking.move_by(&v, 1);
         assert_eq!(walking.cursor(), Some(Node::Agent(run(10))));
         walking.move_by(&v, 1);

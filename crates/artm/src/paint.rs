@@ -1030,8 +1030,7 @@ fn elsewhere(
     entry: Option<&crate::status::RosterEntry>,
     roster: &crate::status::Roster,
 ) -> Vec<StyledLine> {
-    let mut out =
-        vec![StyledLine::plain("… this agent is in another project — <CR> attaches to it")];
+    let mut out = vec![StyledLine::plain("… switching to this agent's project")];
     let Some(e) = entry else { return out };
     let mut facts = Vec::new();
     if let Some(note) = e.note.as_deref().filter(|n| !n.trim().is_empty()) {

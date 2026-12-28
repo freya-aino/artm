@@ -1178,7 +1178,13 @@ pub struct Attachment<D: Duplex> {
     /// going — the way a split used to remember its new pane — and the
     /// adoption of that session's snapshot lands the cursor and the view on
     /// it.
-    land_on: Option<(SessionId, RunId)>,
+    ///
+    /// The flag says whether landing also focuses the view: `n` and `N` do,
+    /// because they are "take me to it"; the cursor walking onto an agent of
+    /// another project does not, so `j`/`k` go on moving in the sidebar, and
+    /// it lands only if the cursor is still on that agent when the reply
+    /// arrives.
+    land_on: Option<(SessionId, RunId, bool)>,
     /// The chord in progress, shown so a half-typed binding is visible.
     pending: String,
     /// Which overlay is open, if any.
@@ -2354,8 +2360,10 @@ impl<D: Duplex> Attachment<D> {
         tree.reconcile(&self.tree_view());
         self.tree = tree;
         let session = snap.summary.id;
-        let landing = self.land_on.filter(|(s, _)| *s == session).map(|(_, run)| run);
-        if landing.is_some() {
+        let landing = self.land_on.filter(|(s, ..)| *s == session).and_then(|(_, run, focus)| {
+            (focus || self.tree.selected_agent() == Some(run)).then_some((run, focus))
+        });
+        if self.land_on.is_some_and(|(s, ..)| s == session) {
             self.land_on = None;
         }
         let place = std::mem::take(&mut self.place_next);
@@ -2363,10 +2371,12 @@ impl<D: Duplex> Attachment<D> {
         // `n` or `N` went to an agent in this project before it was the
         // attached one: now its pane can be mirrored, so that is where the
         // cursor and the view go.
-        if let Some(run) = landing {
+        if let Some((run, focus)) = landing {
             self.placing = false;
             self.tree.select_agent(run);
-            self.bench.focus_role(PaneRole::View);
+            if focus {
+                self.bench.focus_role(PaneRole::View);
+            }
         } else if place && let Some(run) = first_waiting {
             // Attaching to a project opens on the oldest thing in it that
             // needs you. A placement, once, as the project is opened — not a
@@ -4493,7 +4503,7 @@ impl<D: Duplex> Attachment<D> {
             .and_then(|e| e.session)
             .filter(|s| self.session.is_some_and(|here| here != *s));
         if let Some(session) = elsewhere {
-            self.land_on = Some((session, run));
+            self.land_on = Some((session, run, true));
             self.note(format!("to {} in {}", self.run_name(run), self.project_name(session)));
             self.send_attach(session)?;
         }
@@ -4554,6 +4564,31 @@ impl<D: Duplex> Attachment<D> {
         tree.move_by(&self.tree_view(), delta);
         self.tree = tree;
         self.follow_selection();
+        self.attach_to_cursor_project();
+    }
+
+    /// The cursor walked onto an agent of another project: go there.
+    ///
+    /// Only an attached session's panes can be mirrored, so an agent
+    /// elsewhere used to show a sentence naming `<CR>` -- a row you could stand
+    /// on and do nothing from. Now standing on it attaches, and the cursor
+    /// stays where it is: the focus does not move, so the next `j`/`k` keeps
+    /// walking. The cost requirement 4 of "The panes" names -- an `Attach`
+    /// re-sends a size to that session -- is paid per project crossed.
+    fn attach_to_cursor_project(&mut self) {
+        let Some(run) = self.tree.selected_agent() else { return };
+        let Some(session) = self
+            .roster
+            .get(run)
+            .and_then(|e| e.session)
+            .filter(|s| self.session.is_some_and(|here| here != *s))
+        else {
+            return;
+        };
+        self.land_on = Some((session, run, false));
+        if let Err(e) = self.send_attach(session) {
+            self.note(format!("could not switch to {}: {e}", self.project_name(session)));
+        }
     }
 
     /// The window and the pane a layout change applies to.
@@ -8120,6 +8155,63 @@ mod tests {
         assert_eq!(a.workbench().focus(), PaneRole::View);
     }
 
+    /// Walking the cursor onto an agent of another project switches to that
+    /// project, and the focus stays in the sidebar so the walk can go on.
+    #[test]
+    fn the_cursor_walking_onto_another_projects_agent_attaches_there() {
+        let elsewhere = SessionId::from_parts(2, 1);
+        let run = RunId::from_parts(9, 1);
+        let (mut a, mut peer, _g) = plain_shell();
+        a.set_spaces(&[
+            SessionSummary { name: "work".to_owned(), ..snapshot(Vec::new()).summary },
+            SessionSummary {
+                id: elsewhere,
+                name: "other".to_owned(),
+                ..snapshot(Vec::new()).summary
+            },
+        ]);
+        peer.say(&DaemonMsg::Events(waiting_events(1, run, pane_id(5)))).expect("say");
+        peer.say(&DaemonMsg::AgentList(vec![artm_proto::AgentSummary {
+            session: elsewhere,
+            pane: pane_id(5),
+            run,
+            label: None,
+            harness: None,
+            state: TaskState::AwaitingInput,
+            confidence: Confidence::Certain,
+            exit_code: None,
+            worktree: None,
+        }]))
+        .expect("say");
+        pump_keys(&mut a, &[]);
+        let _ = peer.received();
+        a.bench.focus_role(PaneRole::Tree);
+
+        // The waiting project sorts first, so its agent is the top stop; a
+        // project row is never one.
+        a.tree.select(crate::tree::Node::Terminal(pane_id(0)));
+        a.move_cursor(-99);
+        assert_eq!(a.tree().selected_agent(), Some(run), "the header was skipped");
+        let sent = peer.received().expect("decode");
+        assert!(
+            sent.iter().any(|m| matches!(
+                m,
+                ClientMsg::Attach { session: Some(s), .. } if *s == elsewhere
+            )),
+            "standing on it attaches to its project: {sent:?}"
+        );
+
+        let mut snap = snapshot(vec![pane(4, None), pane(5, Some(run))]);
+        snap.summary.id = elsewhere;
+        snap.summary.name = "other".to_owned();
+        snap.focus = pane_id(4);
+        peer.say(&DaemonMsg::Attached { session: Box::new(snap), epoch: 2 }).expect("say");
+        pump_keys(&mut a, &[]);
+        assert_eq!(a.tree().selected_agent(), Some(run), "the cursor stays on the agent");
+        assert_eq!(a.workbench().view_pane(), Some(pane_id(5)), "and the view mirrors it");
+        assert_eq!(a.workbench().focus(), PaneRole::Tree, "the focus stays in the sidebar");
+    }
+
     /// Looking is what takes a finish out of the inbox, so a view on a
     /// terminal that has lost the focus is not looking.
     #[test]
@@ -10330,7 +10422,7 @@ mod tests {
         let screen: Vec<String> = (0..SCREEN.rows).map(|r| a.painter().row_text(r)).collect();
         let screen = screen.join("\n");
         assert!(screen.contains("typecheck · infra · failed"), "on the frame: {screen}");
-        assert!(screen.contains("<CR> attaches to it"), "{screen}");
+        assert!(screen.contains("switching to this agent's project"), "{screen}");
         assert!(screen.contains("3 type errors in billing.rs"), "the note: {screen}");
         assert!(screen.contains("artm/typecheck"), "the branch: {screen}");
         assert!(screen.contains("96k in 7.2k out"), "the spend: {screen}");

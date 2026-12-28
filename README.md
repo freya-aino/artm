@@ -85,8 +85,10 @@ cargo build --release          # if you are working on it rather than using it
 ./target/release/artmd --log-file /tmp/artmd.log &
 ```
 
-`artm agent spawn <harness>` starts an agent in a pane of a session, from a
-`[[harness]]` entry in the configuration; the agent brings its own credential,
+`artm agent spawn <harness-or-preset> [--task T] [--opt name=value]` starts an
+agent in a pane of a session, from a `[[harness]]` or `[[preset]]` entry in the
+configuration, with that harness's `options` (model, effort, …) filled from
+their defaults, the preset and `--opt`; the agent brings its own credential,
 because an agent is a process of its own. `artmd --no-provider` serves
 everything else and says up front that it can answer no provider check.
 

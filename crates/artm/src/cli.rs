@@ -454,11 +454,12 @@ pub struct ReleaseArgs {
 
 #[derive(Debug, Args)]
 pub struct SpawnArgs {
-    /// A `[[harness]]` entry's name.
+    /// A `[[harness]]` or a `[[preset]]` entry's name.
     ///
     /// Completed from the user's own configuration, which is the point of the
     /// dynamic half: a `[[harness]]` name is a name they chose and nothing else
-    /// in the world knows.
+    /// in the world knows. A preset is resolved here, into its harness and
+    /// its option values, before anything is sent.
     #[arg(add = clap_complete::ArgValueCompleter::new(|_current: &std::ffi::OsStr| {
         harness_names().into_iter().map(clap_complete::CompletionCandidate::new).collect::<Vec<_>>()
     }))]
@@ -478,6 +479,22 @@ pub struct SpawnArgs {
     /// typed into its pane.
     #[arg(long, allow_hyphen_values = true)]
     pub task: Option<String>,
+    /// An option value for this run, as `name=value`: `--opt model=opus`.
+    /// Repeatable. Laid over a preset's values and the harness's defaults; an
+    /// option the harness does not declare, or a value outside its
+    /// `choices`, is refused before anything starts.
+    #[arg(long = "opt", value_name = "NAME=VALUE", value_parser = parse_opt)]
+    pub opt: Vec<(String, String)>,
+}
+
+/// `--opt name=value`, split at the first `=`: a value may hold more.
+fn parse_opt(s: &str) -> std::result::Result<(String, String), String> {
+    match s.split_once('=') {
+        Some((name, value)) if !name.is_empty() && !value.is_empty() => {
+            Ok((name.to_owned(), value.to_owned()))
+        }
+        _ => Err(format!("{s:?} is not name=value, e.g. --opt model=opus")),
+    }
 }
 
 #[derive(Debug, Subcommand)]
@@ -537,7 +554,10 @@ pub fn maybe_complete() -> bool {
 #[must_use]
 pub fn harness_names() -> Vec<String> {
     load_config()
-        .map(|l| l.config.harness.iter().map(|h| h.name.clone()).collect())
+        .map(|l| {
+            let harnesses = l.config.harness.iter().map(|h| h.name.clone());
+            harnesses.chain(l.config.preset.iter().map(|p| p.name.clone())).collect()
+        })
         .unwrap_or_default()
 }
 
@@ -710,6 +730,76 @@ pub fn session_folder(
     Some(folder.display().to_string())
 }
 
+/// The request `artm agent spawn` sends.
+///
+/// `name` is resolved against `config` when it names a harness or a preset
+/// there: a preset becomes its harness and values, `--opt` is laid over
+/// them, and every value is checked, so a mistake is caught here with the
+/// same sentence the daemon would refuse it with. A name this configuration
+/// does not know is sent as written, with `--opt` as given, for the daemon to
+/// judge against its own.
+///
+/// `with_options` is whether the daemon negotiated `SPAWN_OPTIONS`. With it,
+/// the whole resolved set rides `SpawnWith`. Without it, the older spawns are
+/// sent -- but only when the values are the harness's own defaults, which
+/// that daemon applies by itself; anything else is refused here rather than
+/// silently dropped.
+pub fn spawn_request(
+    a: &SpawnArgs,
+    session: artm_core::SessionId,
+    config: Option<&artm_config::Config>,
+    with_options: bool,
+) -> std::result::Result<ClientMsg, String> {
+    let task = a.task.as_deref().filter(|t| !t.trim().is_empty()).map(ToOwned::to_owned);
+    let known = config
+        .filter(|c| c.harness_named(&a.harness).is_some() || c.preset_named(&a.harness).is_some());
+    let (harness, options, plain) = match known {
+        Some(c) => {
+            let (harness, options) = c.resolve_spawn(&a.harness, &a.opt)?;
+            let defaults: Vec<(String, String)> = c
+                .harness_named(&harness)
+                .map(|h| h.default_options().into_iter().collect())
+                .unwrap_or_default();
+            let plain = options == defaults;
+            (harness, options, plain)
+        }
+        None => (a.harness.clone(), a.opt.clone(), a.opt.is_empty()),
+    };
+    if with_options {
+        return Ok(ClientMsg::SpawnWith {
+            session,
+            harness,
+            label: a.label.clone(),
+            branch: a.branch.clone(),
+            task,
+            options,
+        });
+    }
+    if !plain {
+        return Err(format!(
+            "this daemon cannot start a harness with chosen options (it predates \
+             SPAWN_OPTIONS); restart it, or start {harness} with its defaults"
+        ));
+    }
+    // A task rides a message of its own, so that a spawn without one still
+    // works against a daemon from before `SPAWN_TASK`.
+    Ok(match task {
+        Some(task) => ClientMsg::SpawnHarnessTask {
+            session,
+            harness,
+            label: a.label.clone(),
+            branch: a.branch.clone(),
+            task,
+        },
+        None => ClientMsg::SpawnHarness {
+            session,
+            harness,
+            label: a.label.clone(),
+            branch: a.branch.clone(),
+        },
+    })
+}
+
 /// `None` for a local verb, and for `attach`, whose request depends on the
 /// terminal's measured capabilities rather than on arguments.
 #[must_use]
@@ -740,24 +830,11 @@ pub fn request(verb: &Verb, session: Option<artm_core::SessionId>) -> Option<Cli
         Verb::Agent(AgentVerb::Restart(a)) => {
             Some(ClientMsg::RunControl { run: a.run, action: artm_proto::RunAction::Restart })
         }
-        // A task rides a message of its own, so that a spawn without one
-        // still works against a daemon from before `SPAWN_TASK`.
+        // With no configuration to resolve against and no daemon to ask,
+        // the spawn an older daemon understands; `run_remote` builds the real
+        // one with [`spawn_request`].
         Verb::Agent(AgentVerb::Spawn(a)) => {
-            session.map(|s| match a.task.as_deref().filter(|t| !t.trim().is_empty()) {
-                Some(task) => ClientMsg::SpawnHarnessTask {
-                    session: s,
-                    harness: a.harness.clone(),
-                    label: a.label.clone(),
-                    branch: a.branch.clone(),
-                    task: task.to_owned(),
-                },
-                None => ClientMsg::SpawnHarness {
-                    session: s,
-                    harness: a.harness.clone(),
-                    label: a.label.clone(),
-                    branch: a.branch.clone(),
-                },
-            })
+            session.and_then(|s| spawn_request(a, s, None, false).ok())
         }
         // The report's own request is built where the token is read, because
         // the token comes from the environment rather than from the arguments
@@ -1394,18 +1471,33 @@ pub fn run_remote(
         None => None,
     };
 
-    let msg = match request(cli.verb(), session) {
-        Some(msg) => msg,
+    let msg = match (cli.verb(), request(cli.verb(), session)) {
+        // Resolved against this configuration and built for what the daemon
+        // agreed to: see `spawn_request`.
+        (Verb::Agent(AgentVerb::Spawn(a)), _) => {
+            let Some(session) = session else {
+                return Err(Error::NotFound(
+                    "the daemon has no session to start an agent in; `artm new` makes one"
+                        .to_owned(),
+                ));
+            };
+            let loaded = load_config().ok();
+            let with_options =
+                client.negotiated().is_some_and(|n| n.allows(artm_proto::Features::SPAWN_OPTIONS));
+            spawn_request(a, session, loaded.as_ref().map(|l| &l.config), with_options)
+                .map_err(Error::Refused)?
+        }
+        (_, Some(msg)) => msg,
         // The one request this function builds itself, because its content
         // comes from the environment rather than from the arguments: the token
         // the daemon exported into the pane the reporter is running in.
-        None if matches!(cli.verb(), Verb::Agent(_)) => agent_report_request(
+        (_, None) if matches!(cli.verb(), Verb::Agent(_)) => agent_report_request(
             cli.verb(),
             std::env::var(artm_proto::AGENT_ENV).ok(),
             client.negotiated().is_some_and(|n| n.allows(artm_proto::Features::REPORT_RULES)),
             epoch_ms(),
         )?,
-        None => {
+        (_, None) => {
             return Err(Error::Unsupported(format!(
                 "`{}` is not a single request-and-reply verb",
                 verb_name(cli.verb())
@@ -2298,6 +2390,99 @@ mod tests {
         let blank =
             request(&verb(&["agent", "spawn", "codex", "--task", "  "]), Some(session_id()));
         assert!(matches!(blank, Some(ClientMsg::SpawnHarness { .. })), "{blank:?}");
+    }
+
+    /// A configuration with a `claude` that has a defaulted `model`, and a
+    /// `deep` preset of it.
+    fn options_config() -> artm_config::Config {
+        let mut claude = artm_config::HarnessSpec {
+            name: "claude".to_owned(),
+            command: vec!["claude".to_owned()],
+            ..artm_config::HarnessSpec::default()
+        };
+        claude.options.insert(
+            "model".to_owned(),
+            artm_config::HarnessOption {
+                args: vec!["--model".to_owned(), "{value}".to_owned()],
+                choices: vec!["opus".to_owned(), "haiku".to_owned()],
+                default: Some("opus".to_owned()),
+            },
+        );
+        let deep = artm_config::PresetSpec {
+            name: "deep".to_owned(),
+            harness: "claude".to_owned(),
+            options: [("model".to_owned(), "haiku".to_owned())].into(),
+        };
+        artm_config::Config {
+            harness: vec![claude],
+            preset: vec![deep],
+            ..artm_config::Config::default()
+        }
+    }
+
+    fn spawn_args(args: &[&str]) -> SpawnArgs {
+        let mut all = vec!["agent", "spawn"];
+        all.extend_from_slice(args);
+        match verb(&all) {
+            Verb::Agent(AgentVerb::Spawn(a)) => a,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// A preset is resolved here into its harness and values, `--opt` wins
+    /// over it, and the daemon is sent the whole resolved set.
+    #[test]
+    fn a_spawn_resolves_a_preset_and_lays_opts_over_it() {
+        let config = options_config();
+        let pair = |k: &str, v: &str| (k.to_owned(), v.to_owned());
+        let msg = spawn_request(&spawn_args(&["deep"]), session_id(), Some(&config), true);
+        match msg.expect("a request") {
+            ClientMsg::SpawnWith { harness, options, task: None, .. } => {
+                assert_eq!(harness, "claude", "the daemon never sees a preset's name");
+                assert_eq!(options, vec![pair("model", "haiku")]);
+            }
+            other => panic!("{other:?}"),
+        }
+        let a = spawn_args(&["deep", "--opt", "model=opus", "--task", "fix it"]);
+        match spawn_request(&a, session_id(), Some(&config), true).expect("a request") {
+            ClientMsg::SpawnWith { options, task, .. } => {
+                assert_eq!(options, vec![pair("model", "opus")]);
+                assert_eq!(task.as_deref(), Some("fix it"));
+            }
+            other => panic!("{other:?}"),
+        }
+        let bad = spawn_args(&["claude", "--opt", "model=gpt"]);
+        let err = spawn_request(&bad, session_id(), Some(&config), true).unwrap_err();
+        assert!(err.contains("opus, haiku"), "{err}");
+    }
+
+    /// Against a daemon without `SPAWN_OPTIONS`: the defaults are what it
+    /// would apply anyway, so the older spawn goes; anything else is refused
+    /// rather than dropped.
+    #[test]
+    fn a_spawn_with_options_is_refused_against_an_older_daemon() {
+        let config = options_config();
+        let plain = spawn_request(&spawn_args(&["claude"]), session_id(), Some(&config), false);
+        assert!(matches!(plain, Ok(ClientMsg::SpawnHarness { .. })), "{plain:?}");
+        let same = spawn_args(&["claude", "--opt", "model=opus", "--task", "fix it"]);
+        let same = spawn_request(&same, session_id(), Some(&config), false);
+        assert!(matches!(same, Ok(ClientMsg::SpawnHarnessTask { .. })), "{same:?}");
+        let err =
+            spawn_request(&spawn_args(&["deep"]), session_id(), Some(&config), false).unwrap_err();
+        assert!(err.contains("SPAWN_OPTIONS"), "{err}");
+    }
+
+    /// `--opt` is `name=value`, split at the first `=`.
+    #[test]
+    fn an_opt_is_split_at_its_first_equals_sign() {
+        let a = spawn_args(&["codex", "--opt", "effort=a=b", "--opt", "model=o3"]);
+        assert_eq!(
+            a.opt,
+            vec![("effort".to_owned(), "a=b".to_owned()), ("model".to_owned(), "o3".to_owned())]
+        );
+        assert!(
+            Cli::try_parse_from(["artm", "agent", "spawn", "codex", "--opt", "model"]).is_err()
+        );
     }
 
     /// The id round-trips through what `ls` printed, which is the only way a

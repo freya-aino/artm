@@ -81,5 +81,10 @@ pub use runs::{RunRecord, RunTable};
 pub use worktrees::{WorktreeRecord, WorktreeTable};
 
 /// What `--version` reports and what the handshake offers as the daemon
-/// version. A client logs it, so a bug report names a build.
-pub const DAEMON_VERSION: &str = env!("CARGO_PKG_VERSION");
+/// version: the package version and the build identity, `0.1.3+<id>`.
+///
+/// The `+<id>` is what lets a client notice it is driving a daemon from
+/// another build -- both report the same package version across every commit
+/// of a release. The id comes from the build script artmd shares with artm
+/// (`crates/artm/build.rs`); the comparison is `artm::build::compare`.
+pub const DAEMON_VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "+", env!("ARTM_BUILD_ID"));

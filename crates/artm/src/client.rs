@@ -39,6 +39,7 @@ pub struct Client<D: Duplex> {
     pending: Option<Handshake>,
     negotiated: Option<Negotiated>,
     client_id: Option<artm_core::ClientId>,
+    daemon_version: Option<String>,
 }
 
 impl<D: Duplex> Client<D> {
@@ -49,7 +50,16 @@ impl<D: Duplex> Client<D> {
             pending: None,
             negotiated: None,
             client_id: None,
+            daemon_version: None,
         }
+    }
+
+    /// What the daemon said it was in its `HelloOk`, `0.1.3+<id>`, once the
+    /// handshake has settled. Held against this client's own build by
+    /// [`crate::build::compare`].
+    #[must_use]
+    pub fn daemon_version(&self) -> Option<&str> {
+        self.daemon_version.as_deref()
     }
 
     #[must_use]
@@ -99,8 +109,9 @@ impl<D: Duplex> Client<D> {
         })?;
         let reply = self.conn.recv_reply()?;
         let negotiated = artm_proto::handshake::finish(&reply, pending.codec, pending.offered)?;
-        if let DaemonMsg::HelloOk { client_id, features, .. } = reply {
+        if let DaemonMsg::HelloOk { client_id, features, daemon_version, .. } = reply {
             self.client_id = Some(client_id);
+            self.daemon_version = Some(daemon_version);
             // `finish` already clamps to the offer; this client goes further
             // and refuses a daemon whose arithmetic is wrong.
             if !pending.offered.contains(features) {
@@ -344,6 +355,7 @@ mod tests {
         assert_eq!(n.features, Features::client_default() & Features::daemon_default());
         assert_eq!(c.negotiated(), Some(&n));
         assert!(c.client_id().is_some(), "the daemon's client id must be kept for later requests");
+        assert!(c.daemon_version().is_some(), "and its version, which names its build");
     }
 
     #[test]

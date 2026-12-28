@@ -28,7 +28,7 @@ use artmd::{Daemon, SingleInstance, persist, serve};
 use clap::Parser;
 
 #[derive(Debug, Parser)]
-#[command(name = "artmd", version, about = "The artm daemon")]
+#[command(name = "artmd", version = artmd::DAEMON_VERSION, about = "The artm daemon")]
 struct Args {
     /// The session socket to serve. One daemon per name.
     #[arg(long, default_value = artm_proto::DEFAULT_SESSION)]

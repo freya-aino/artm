@@ -62,6 +62,32 @@ assumed locally.
 Detach must leave every agent running. A client crash must be indistinguishable,
 from the daemon's side, from a clean detach.
 
+### Build identity: a daemon from another build is said
+
+The handshake refuses only a different protocol *major*, and every build of a
+release reports the same package version. A client attached to a daemon that
+had run for twelve days, from forty commits earlier, and drove it for a whole
+session with nothing saying why the results made no sense. So:
+
+- **Both binaries carry a build id in their version**, `0.1.3+<id>`: in
+  `--version`, `artm version`, and the handshake's `client_version` and
+  `daemon_version` strings. The wire did not change; the id rides in the
+  strings that were already there. `crates/artm/build.rs` (artmd's manifest
+  names the same file) derives it: `ARTM_BUILD_ID` from the environment, which
+  the flake sets from its revision; else the first seven digits of git's
+  `HEAD`, `-dirty` when tracked files under `crates/` or the workspace manifest
+  and lock differ from it; else `unknown`. Both binaries rerun it on the same
+  triggers, so one `cargo build` never gives them different ids.
+- **On attach, a different build is said three ways**: in full as the opening
+  toast, as a notice kept in the event log, and as `artmd is another build` on
+  the status row for the whole attachment. The sentence names both builds, how
+  long ago the daemon started (its socket file's age), and the remedy with its
+  cost: `` `artm kill-server` then reopen to update — that ends its sessions ``.
+- **No false alarms.** An `unknown` id on either side is silence. A different
+  package version is a different build whatever the ids; a daemon with no `+`
+  at all predates build ids and is a different build from any client that has
+  one. The rules are `artm::build::compare`, with their tests.
+
 ## The panes
 
 Two, and the division is between **lines artm composes** and **a terminal the
@@ -2045,6 +2071,11 @@ Requirements:
   from its judgement.
 - `artm ls` and `artm dash` subscribe to the monitoring topics and request **no
   terminal content**, which is what makes them cheap.
+- **`artm ls` names the daemon's build**: `artmd 0.1.3+<id>, started 12d ago`
+  on stderr, followed by the attach screen's warning when it is
+  [another build](#build-identity-a-daemon-from-another-build-is-said). Stderr,
+  so the table on stdout stays what a script reads; `--json` carries it as
+  `daemon_version` beside `sessions`.
 - A refused handshake must print the actionable message the protocol produced,
   not a raw code.
 - Errors name the file, the rule or the session that caused them.

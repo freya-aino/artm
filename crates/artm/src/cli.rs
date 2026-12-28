@@ -35,7 +35,11 @@ use crate::out::Output;
 
 /// artm — the client.
 #[derive(Debug, Parser)]
-#[command(name = "artm", version, about = "Attach to agent runs and the shells they work in")]
+#[command(
+    name = "artm",
+    version = crate::CLIENT_VERSION,
+    about = "Attach to agent runs and the shells they work in"
+)]
 pub struct Cli {
     /// The session to act on, where a verb takes one implicitly.
     #[arg(long, global = true)]
@@ -1389,7 +1393,45 @@ pub fn run_remote(
     };
     deadline.set_read_timeout(reply_timeout(cli.verb())).map_err(Error::Io)?;
     let reply = client.exchange(&msg)?;
+    // `ls` also says which build the daemon is, since it is the verb a user
+    // reaches for to ask what is running.
+    if let (Verb::Ls(a), DaemonMsg::SessionList(list)) = (cli.verb(), &reply) {
+        let daemon = client.daemon_version().unwrap_or_default();
+        let socket = artm_proto::socket_path(&paths.runtime, &socket_name);
+        let age = crate::build::socket_age(&socket, std::time::SystemTime::now());
+        return render_ls(out, a, list, daemon, age, cli.json).map(|()| Outcome::Done);
+    }
     render_reply_as(out, cli.verb(), &reply, cli.json)
+}
+
+/// `artm ls`, with the daemon's build.
+///
+/// **The build goes to stderr in the human form**, the table to stdout: the
+/// table is what gets piped at `awk`, and a footer row there would be a
+/// session named `artmd` to every script that reads it. `--json` carries it as
+/// `daemon_version` beside the list, which is what the one-object-per-reply
+/// rule is for. On a mismatch the warning line follows the build line, the
+/// same sentence the attach screen shows; see [`crate::build`].
+pub fn render_ls(
+    out: &mut Output,
+    a: &LsArgs,
+    list: &[SessionSummary],
+    daemon: &str,
+    age: Option<std::time::Duration>,
+    json: bool,
+) -> Result<()> {
+    let note = crate::build::mismatch_note(crate::CLIENT_VERSION, daemon, age);
+    if json {
+        let value = serde_json::json!({ "sessions": list, "daemon_version": daemon });
+        out.line(&serde_json::to_string(&value).map_err(|e| Error::Protocol(e.to_string()))?)?;
+    } else {
+        render_sessions_in(out, list, a.mem, artm_term::TermCaps::from_env().unicode)?;
+        out.warn(&format!("artmd {}{}", clean(daemon), crate::build::started_ago(age)));
+    }
+    if let Some(note) = note {
+        out.warn(&note);
+    }
+    Ok(())
 }
 
 /// The request a report verb sends: `CheckedAgentReport` where the daemon
@@ -1705,7 +1747,7 @@ pub fn run_local(out: &mut Output, cli: &Cli) -> Result<()> {
         // that explains a refused handshake is the protocol pair, not the
         // package version. See `artm_proto::PROTO_MAJOR`.
         Verb::Version => out.lines([
-            format!("artm {}", env!("CARGO_PKG_VERSION")).as_str(),
+            format!("artm {}", crate::CLIENT_VERSION).as_str(),
             format!("protocol {}.{}", artm_proto::PROTO_MAJOR, artm_proto::PROTO_MINOR).as_str(),
         ]),
         Verb::Generate(GenerateVerb::Completions { shell }) => {
@@ -3644,11 +3686,41 @@ mod tests {
         let (mut out, cap) = Output::buffer();
         run_local(&mut out, &parse(&["version"])).expect("version needs nothing");
         let text = cap.text();
-        assert!(text.contains(env!("CARGO_PKG_VERSION")), "the build: {text:?}");
+        assert!(text.contains(crate::CLIENT_VERSION), "the build, id and all: {text:?}");
         assert!(
             text.contains(&format!("{}.{}", artm_proto::PROTO_MAJOR, artm_proto::PROTO_MINOR)),
             "and the wire, which is the fact a mismatched pair needs: {text:?}"
         );
+    }
+
+    const fn ls_args() -> LsArgs {
+        LsArgs { mem: false }
+    }
+
+    /// `ls` names the daemon's build on stderr, leaving stdout the table a
+    /// script reads, and warns there when it is not this client's.
+    #[test]
+    fn ls_names_the_daemons_build_and_warns_on_a_mismatch() {
+        let day = std::time::Duration::from_secs(86_400);
+        let (mut out, stdout, stderr) = Output::buffer_both();
+        render_ls(&mut out, &ls_args(), &[], "0.1.3", Some(day * 12), false).expect("ls");
+        assert_eq!(stdout.text(), "no sessions\n", "the table alone on stdout");
+        let said = stderr.text();
+        assert!(said.starts_with("artmd 0.1.3, started 12d ago\n"), "{said:?}");
+        assert!(said.contains("artmd is a different build"), "{said:?}");
+
+        let (mut out, _stdout, stderr) = Output::buffer_both();
+        render_ls(&mut out, &ls_args(), &[], crate::CLIENT_VERSION, None, false).expect("ls");
+        assert_eq!(stderr.text(), format!("artmd {}\n", crate::CLIENT_VERSION), "no warning");
+    }
+
+    #[test]
+    fn ls_json_carries_the_daemons_build_beside_the_list() {
+        let (mut out, stdout) = Output::buffer();
+        render_ls(&mut out, &ls_args(), &[], "0.1.3+abc1234", None, true).expect("ls");
+        let doc: serde_json::Value = serde_json::from_str(&stdout.text()).expect("one document");
+        assert_eq!(doc["daemon_version"], "0.1.3+abc1234");
+        assert_eq!(doc["sessions"], serde_json::json!([]));
     }
 
     #[test]

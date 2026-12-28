@@ -58,6 +58,7 @@
 //! built.
 
 pub mod attach;
+pub mod build;
 pub mod cli;
 pub mod client;
 pub mod copy;
@@ -103,5 +104,7 @@ pub use views::{EVENT_LOG_CAP, EventLog};
 pub use workbench::{PaneRole, Workbench};
 
 /// What `--version` reports, and what the handshake offers as the client
-/// version. The daemon logs it, so a bug report names a build.
-pub const CLIENT_VERSION: &str = env!("CARGO_PKG_VERSION");
+/// version: `0.1.3+<id>`, the package version and this build's identity. The
+/// daemon logs it, so a bug report names a build; [`build::compare`] is what
+/// holds it against the daemon's.
+pub const CLIENT_VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "+", env!("ARTM_BUILD_ID"));

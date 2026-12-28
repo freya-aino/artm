@@ -14,6 +14,9 @@ authors.workspace = true
 # works. Installing from a path or from the flake is the honest way in until
 # that gap closes.
 publish = false
+# Sets `ARTM_BUILD_ID`, the build identity a client compares with its
+# daemon's. artmd uses this same file; see its header.
+build = "build.rs"
 
 [lints]
 workspace = true

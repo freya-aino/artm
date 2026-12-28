@@ -171,6 +171,13 @@ fn attach(
     let wire = dup(std::os::fd::AsFd::as_fd(&stream))?;
     let mut client = artm::Client::new(stream, artm_proto::AnyCodec::default());
     client.handshake(artm::client::features_for(caps))?;
+    // Whether the daemon is the build this client came with. The age comes
+    // from the socket file, which the daemon created when it started.
+    let other_build = client.daemon_version().and_then(|daemon| {
+        let socket = artm_proto::socket_path(&runtime, &name);
+        let age = artm::build::socket_age(&socket, std::time::SystemTime::now());
+        artm::build::mismatch_note(artm::CLIENT_VERSION, daemon, age)
+    });
 
     // From here the terminal is ours and must be given back on every path,
     // including a panic: that is the `TtyGuard`'s job and the reason it holds
@@ -208,6 +215,7 @@ fn attach(
         backend.enter()?;
         attached.attach(session, *passthrough)?;
         attached.set_spaces(&sessions);
+        attached.set_daemon_build(other_build);
         // The reply timeout has nothing left to protect: past the `Attach`
         // every message is unsolicited, and the loop's own poll is what waits.
         attached

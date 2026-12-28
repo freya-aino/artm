@@ -10,6 +10,10 @@ authors.workspace = true
 # Not published yet: the daemon starts, serves clients and runs panes, but no
 # release has been cut from it. See README.md for what is and is not wired.
 publish = false
+# artm's build script, so both binaries derive `ARTM_BUILD_ID` from one
+# file on the same triggers and a single `cargo build` cannot give them
+# different ids. See `crates/artm/build.rs`.
+build = "../artm/build.rs"
 
 [lib]
 name = "artmd"

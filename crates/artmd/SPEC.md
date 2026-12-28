@@ -108,6 +108,13 @@ broken (or disconnect that one client), and leave everything else running.
   which contains the protocol major version, guarded by `lock_path()` so two
   daemons cannot race for one socket.
 - Run the handshake in the specified check order, authorisation first.
+- **Say which build this is.** `HelloOk`'s `daemon_version` and `--version` are
+  `DAEMON_VERSION`, `0.1.3+<id>`, the id from the build script this crate
+  shares with artm. The client holds it against its own and says so when they
+  differ; see artm's
+  [build identity](../artm/SPEC.md#build-identity-a-daemon-from-another-build-is-said).
+  The socket is bound once, at start, so its file's age is this daemon's age,
+  which is how a client says how old it is without asking.
 - Honour the negotiated feature set per client: a client without `SCROLLBACK`
   must not be sent scrollback.
 - Give each client **lanes, not a queue**: a reliable lane that is never

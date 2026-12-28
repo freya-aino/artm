@@ -1136,6 +1136,9 @@ pub struct Attachment<D: Duplex> {
     /// [`Attachment::status_line`] most of the time. See [`NOTE_TTL`] and
     /// [`Attachment::expire_note`].
     note: Option<(String, Instant)>,
+    /// That the daemon is another build than this client, for as long as this
+    /// attachment lasts. See [`Attachment::set_daemon_build`].
+    other_build: bool,
     /// What `ui.mouse` says the mouse is for. See [`Attachment::follow_modes`].
     mouse: artm_config::schema::MouseMode,
     /// A local clipboard command, when this machine has one and the session is
@@ -1280,6 +1283,7 @@ impl<D: Duplex> Attachment<D> {
             chord_hint_after: Duration::from_millis(loaded.config.keymap.which_key_delay.0),
             owed: crate::pending::Pending::new(),
             note: Self::opening_note(loaded).map(|n| (n, Instant::now())),
+            other_build: false,
             mouse: loaded.config.ui.mouse,
             clipboard: match loaded.config.ui.clipboard {
                 artm_config::schema::ClipboardMode::Osc52 => None,
@@ -1364,6 +1368,22 @@ impl<D: Duplex> Attachment<D> {
             Some(chord) => format!("{first}{more} — {chord}"),
             None => format!("{first}{more}"),
         })
+    }
+
+    /// Say that the daemon is another build than this client, if it is.
+    ///
+    /// `note` is [`crate::build::mismatch_note`]'s sentence, `None` when the
+    /// builds match or either cannot say which it is. It is said three ways,
+    /// because a toast alone lasts [`NOTE_TTL`] and the user lost a session the
+    /// last time nothing said this: as the opening toast, in full, taking the
+    /// place of a configuration warning's pointer; as a notice in the event
+    /// log, where it stays; and as a segment on the status row for the whole
+    /// attachment, [`crate::build::STATUS_SEGMENT`].
+    pub fn set_daemon_build(&mut self, note: Option<String>) {
+        let Some(note) = note else { return };
+        self.other_build = true;
+        self.events.notice(note.clone());
+        self.note(note);
     }
 
     /// Say something as a toast over the view, starting its clock.
@@ -5780,6 +5800,13 @@ impl<D: Duplex> Attachment<D> {
         }
         if self.roster.is_lagged() {
             out.push(Segment::new(Priority::Lagged, "events were dropped"));
+        }
+        // Lagged's rank, for Lagged's reason: while it is true, nothing else
+        // on the screen can be taken at face value.
+        if self.other_build {
+            out.push(
+                Segment::new(Priority::Lagged, crate::build::STATUS_SEGMENT).look(Look::Strong),
+            );
         }
         if !self.pending.is_empty() {
             out.push(Segment::new(Priority::Pending, &self.pending));
@@ -11656,6 +11683,48 @@ mod tests {
         );
         assert!(a.note_text().is_empty(), "nothing to say: {:?}", a.note_text());
         assert_eq!(a.events.notice_count(), 0);
+    }
+
+    /// A daemon from another build is said in full, kept in the event log,
+    /// and stays on the status row after the toast has gone.
+    #[test]
+    fn a_daemon_from_another_build_is_said_and_stays_said() {
+        let (end, _peer) = loopback();
+        let mut a = Attachment::new(
+            Client::new(end, AnyCodec::default()),
+            &config(),
+            SCREEN,
+            TermCaps::minimal(),
+        );
+        let note = crate::build::mismatch_note("0.1.3+def4567", "0.1.3+abc1234", None);
+        a.set_daemon_build(note.clone());
+        let note = note.expect("a mismatch");
+        assert_eq!(a.note_text(), note);
+        assert!(a.events.notices().any(|n| n == note), "kept in the event log");
+
+        a.expire_note(Instant::now() + NOTE_TTL);
+        assert!(a.note_text().is_empty(), "the toast expires as every toast does");
+        assert!(
+            a.status_segments().iter().any(|s| s.text == crate::build::STATUS_SEGMENT),
+            "the row keeps saying it"
+        );
+    }
+
+    /// Matching builds, or a build that cannot say which it is, say nothing.
+    #[test]
+    fn the_same_build_says_nothing() {
+        let (end, _peer) = loopback();
+        let mut a = Attachment::new(
+            Client::new(end, AnyCodec::default()),
+            &config(),
+            SCREEN,
+            TermCaps::minimal(),
+        );
+        a.set_daemon_build(crate::build::mismatch_note("0.1.3+abc1234", "0.1.3+abc1234", None));
+        a.set_daemon_build(crate::build::mismatch_note("0.1.3+unknown", "0.1.3+abc1234", None));
+        assert!(a.note_text().is_empty());
+        assert_eq!(a.events.notice_count(), 0);
+        assert!(!a.status_segments().iter().any(|s| s.text == crate::build::STATUS_SEGMENT));
     }
 
     /// A note outlives its keystroke by [`NOTE_TTL`] and no longer.

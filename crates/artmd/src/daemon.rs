@@ -4480,12 +4480,20 @@ impl Daemon {
         out
     }
 
-    /// The agent in a run's pane has exited by itself: end its run.
+    /// The agent in a run's pane has exited by itself: end its run, and close
+    /// its pane if the user is the one who ended it.
     ///
-    /// Without this, an agent that quits (`/exit`, `^D`, a crash) left its run
-    /// in whatever state it last reported, usually `awaiting_input`. The pane
-    /// is kept so its last output can still be read, but the run never reached
-    /// the inbox, and the view sat on a screen that no longer answered.
+    /// Without this, an agent that quit (`/exit`, `^D ^D`, a crash) left its
+    /// run in whatever state it last reported, usually `awaiting_input`, and
+    /// its pane on screen with nothing in it that answered.
+    ///
+    /// - **Exit 0 or 130** is somebody quitting the agent, since the harnesses
+    ///   artm starts are chats that do not exit on their own. Like `^D` in a
+    ///   shell, that closes the pane. The run record stays, ended, so `R` can
+    ///   still carry the conversation on from its run directory.
+    /// - **Any other code, or a signal,** is a failure. The pane is kept, since
+    ///   its last output is what says what went wrong, and the run goes to the
+    ///   inbox.
     ///
     /// A run artm already ended (`Kill`, a restart) is `is_over` by now and is
     /// left alone. So is a detected agent, which [`Self::end_detected`] ends:
@@ -4511,7 +4519,7 @@ impl Daemon {
                 r.exit_code = Some(0);
                 r.outcome.get_or_insert(OutcomeClass::Success);
             }
-            return Vec::new();
+            return self.close_quit_run_pane(session, pane, now_ms);
         }
         let (state, outcome, reason) = match (status.code, status.signal) {
             (Some(0), _) | (None, None) => {
@@ -4528,7 +4536,35 @@ impl Daemon {
             }
         };
         tracing::info!(%session, %pane, %run, code, "a run's agent exited, so the run ends");
-        self.conclude_run(run, state, reason, Some(code), outcome, now_ms)
+        let mut out = self.conclude_run(run, state, reason, Some(code), outcome, now_ms);
+        if matches!(status.code, Some(0 | 130)) {
+            out.extend(self.close_quit_run_pane(session, pane, now_ms));
+        }
+        out
+    }
+
+    /// Take the pane of an agent somebody quit out of its session.
+    ///
+    /// A run's pane is in no window's layout (the client shows it by itself),
+    /// so it is removed from the registry directly, as [`Self::end_detected`]
+    /// does. Attached clients are sent the session without it, and drop its
+    /// row when they see its pane gone.
+    fn close_quit_run_pane(&mut self, session: SessionId, pane: PaneId, now_ms: u64) -> Vec<Out> {
+        let Some(s) = self.reg.get_mut(session) else { return Vec::new() };
+        let in_layout = s.windows.iter().any(|w| w.layout.contains(pane));
+        let others = s.panes.values().any(|p| p.id != pane);
+        if in_layout || !others {
+            // A pane in a layout is closed by the layout's rules, and a
+            // session's only pane stays for `end_if_spent` to decide on.
+            return Vec::new();
+        }
+        if s.zoomed == Some(pane) {
+            s.zoomed = None;
+        }
+        s.panes.remove(pane);
+        tracing::info!(%session, %pane, "an agent was quit, so its pane closes");
+        self.epoch = self.epoch.saturating_add(1);
+        self.rebuilt(session, now_ms)
     }
 
     /// Close a plain shell's pane once its shell has exited.
@@ -5511,8 +5547,10 @@ pub(crate) mod tests {
         let mut cfg = config();
         cfg.config.harness = vec![spec];
         let mut sup = MockSupervisor::new();
+        // Children that fail, because the tests using this mean "the agent
+        // died": exit 0 is someone quitting it, and that closes its pane.
         for _ in 0..8 {
-            sup.push_script(Script::say("$ "));
+            sup.push_script(Script::say("$ ").exiting(1));
         }
         Daemon::with_git(cfg, Box::new(sup), Box::new(RefusingProber), Box::new(git), 0)
     }
@@ -6424,8 +6462,9 @@ pub(crate) mod tests {
         let mut cfg = config();
         cfg.config.harness = specs;
         let mut inner = MockSupervisor::new();
+        // Failing children, for the reason `daemon_with_harness` gives.
         for _ in 0..8 {
-            inner.push_script(Script::say("$ "));
+            inner.push_script(Script::say("$ ").exiting(1));
         }
         let argvs: Argvs = std::rc::Rc::default();
         let sup = ArgvLog { inner, argvs: std::rc::Rc::clone(&argvs) };
@@ -11312,27 +11351,47 @@ pub(crate) mod tests {
         Daemon::new(cfg, Box::new(sup), Box::new(RefusingProber), 0)
     }
 
-    /// An agent that quits by itself ends its run, and keeps its pane.
+    /// Quitting an agent ends its run and closes its pane.
     ///
-    /// The bug this pins: `/exit` in a spawned claude left the run
-    /// `awaiting_input` for ever. It never reached the inbox, and its pane
-    /// showed a screen that no longer answered.
+    /// The bug this pins: `^D ^D` in a spawned claude left the run
+    /// `awaiting_input` for ever and its pane on screen, frozen.
     #[test]
-    fn an_agent_that_exits_cleanly_finishes_its_run_and_keeps_its_pane() {
+    fn quitting_an_agent_finishes_its_run_and_closes_its_pane() {
         let mut d = daemon_with_exiting_claude(0);
+        let c = join(&mut d);
+        let session = create_attached(&mut d, c, "work");
+        spawn_claude(&mut d, c, session);
+        let run = d.runs.iter().next().expect("a run").id;
+        let pane = d.runs.get(run).unwrap().pane;
+        d.runs.get_mut(run).unwrap().state = TaskState::AwaitingInput;
+
+        let out = d.tick(30);
+
+        let r = d.runs.get(run).expect("the record is kept, so `R` can resume it");
+        assert_eq!(r.state, TaskState::Finished, "the run must end when its agent does");
+        assert_eq!(r.exit_code, Some(0));
+        assert_eq!(r.outcome, Some(OutcomeClass::Success));
+        assert!(d.reg.find_pane(pane).is_none(), "the pane closes, as `^D` closes a shell's");
+        assert!(d.reg.get(session).is_some(), "the session's shell is untouched");
+        assert!(
+            only(&out, c).iter().any(|m| matches!(m, DaemonMsg::Attached { .. })),
+            "the client is sent the session without the pane"
+        );
+    }
+
+    #[test]
+    fn interrupting_an_agent_out_closes_its_pane_too() {
+        let mut d = daemon_with_exiting_claude(130);
         let c = join(&mut d);
         let session = create(&mut d, c, "work");
         spawn_claude(&mut d, c, session);
         let run = d.runs.iter().next().expect("a run").id;
-        d.runs.get_mut(run).unwrap().state = TaskState::AwaitingInput;
+        let pane = d.runs.get(run).unwrap().pane;
 
         d.tick(30);
 
-        let r = d.runs.get(run).expect("the run is kept");
-        assert_eq!(r.state, TaskState::Finished, "the run must end when its agent does");
-        assert_eq!(r.exit_code, Some(0));
-        assert_eq!(r.outcome, Some(OutcomeClass::Success));
-        assert!(d.reg.find_pane(r.pane).is_some(), "the pane stays, holding the last output");
+        assert_eq!(d.runs.get(run).unwrap().state, TaskState::Killed);
+        assert!(d.reg.find_pane(pane).is_none());
     }
 
     #[test]
@@ -11349,6 +11408,7 @@ pub(crate) mod tests {
         assert_eq!(r.state, TaskState::Failed);
         assert_eq!(r.exit_code, Some(2));
         assert_eq!(r.outcome, Some(OutcomeClass::Failure));
+        assert!(d.reg.find_pane(r.pane).is_some(), "the pane stays, holding what went wrong");
     }
 
     // ---- client sizes ----

@@ -277,6 +277,33 @@ A restart (`RunAction::Restart`) re-runs the harness's `command` **without** the
 the run it replaces has already been given its objective, and an agent that keeps a
 transcript resumes from that.
 
+**A spawn with option values** (2026-12-28) is `ClientMsg::SpawnWith`, tag 31, on
+`Features::SPAWN_OPTIONS` (**bit 29**, handed out centrally) at `PROTO_MINOR` 16:
+`session`, `harness`, `label`, `branch`, `task: Option<String>`, and
+`options: Vec<(String, String)>` — `(name, value)` pairs naming options the harness
+declares in its `[[harness]]` entry (`artm-config`'s SPEC, "Harnesses"). A new
+variant for the reason minor 15 was one: `SpawnHarnessTask`'s fields are positional,
+and a peer advertising `SPAWN_TASK` promised to decode exactly those.
+
+The values are **text, not an argv**, exactly as the task is: the daemon substitutes
+each into that option's own `args` template from its own configuration, as one
+argument. It applies the harness's `default`s first and lays the given values over
+them, so the argv is `command`, then every option in the order of its name, then
+`task_args`. An option the harness does not declare, a value outside its `choices`,
+or an empty value is refused with `ErrorCode::Refused` and a sentence naming the
+harness and the option, **before** any worktree, pane or run exists. The resolved
+values are recorded on the run, and a restart or a resume of it starts with the same
+ones (still without the task).
+
+**A preset never crosses the wire.** `[[preset]]` is resolved on the client into a
+harness and its values; the daemon re-validates the values against the harness and
+needs nothing else. A client that negotiated the bit **always** sends the full
+resolved set through `SpawnWith`. Without the bit it sends `SpawnHarness` or
+`SpawnHarnessTask` only when the values are exactly the harness's defaults — which
+the daemon applies by itself to every spawn, old ones included — and otherwise
+refuses on the client, saying the daemon cannot take chosen options, rather than
+dropping them.
+
 **What this is not.** [ADR-0030](../../SPEC.md#adr-0030--artm-is-the-harness-not-a-driver-of-harnesses)
 killed driving somebody else's agent CLI, and the thing it actually killed was
 **inference**: 874 lines of regular expressions over the tail of a rendered screen,

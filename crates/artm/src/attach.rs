@@ -325,6 +325,9 @@ pub enum Overlay {
     Confirm { confirm: Confirm, doom: Doom },
     /// A list being chosen from; see [`crate::picker`].
     Picker(Picker),
+    /// A harness's options being changed for one spawn, and the spawn they
+    /// are for; see [`crate::form`]. `<Tab>` on a spawn picker's row.
+    Form { form: crate::form::Form, plan: SpawnPlan },
 }
 
 impl Overlay {
@@ -340,7 +343,11 @@ impl Overlay {
     pub const fn captures(&self) -> bool {
         matches!(
             self,
-            Self::Prompt { .. } | Self::Confirm { .. } | Self::Picker(_) | Self::Dashboard(_)
+            Self::Prompt { .. }
+                | Self::Confirm { .. }
+                | Self::Picker(_)
+                | Self::Dashboard(_)
+                | Self::Form { .. }
         )
     }
 }
@@ -700,7 +707,7 @@ pub enum Intent {
     SpawnOnBranch,
     /// What a harness that was just picked is for (`agent.spawn`): the line
     /// is its task, and an empty one starts it with none.
-    SpawnTask { harness: String, branch: Option<String> },
+    SpawnTask(SpawnPlan),
     /// A command line (`:`).
     Command,
     /// A pattern to look for in a pane's history, and which way to walk
@@ -713,6 +720,57 @@ pub enum Intent {
     Search(Toward),
 }
 
+/// One spawn on its way out of the picker: which row was picked, the harness
+/// it starts, and the option values it starts with -- resolved, a preset's
+/// over the harness's defaults, and whatever the form changed over both.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpawnPlan {
+    /// The picker row's name, a harness's or a preset's: what the picker
+    /// opens on next time.
+    pub row: String,
+    /// The `[[harness]]` to start. Never a preset's name: a preset is
+    /// resolved here, and the daemon never needs to know it existed.
+    pub harness: String,
+    /// The branch `G` asked for.
+    pub branch: Option<String>,
+    /// Option values by name, in name order.
+    pub options: Vec<(String, String)>,
+}
+
+/// One option of a harness as the client knows it: its name, the values it
+/// takes, and its default. Never the argv it becomes, for the reason the
+/// client keeps only the harnesses' names.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SpawnOption {
+    pub name: String,
+    /// Empty means any value.
+    pub choices: Vec<String>,
+    pub default: Option<String>,
+}
+
+impl SpawnOption {
+    /// Every harness's options, from the configuration, in name order.
+    fn all(
+        harnesses: &[artm_config::HarnessSpec],
+    ) -> std::collections::BTreeMap<String, Vec<Self>> {
+        harnesses
+            .iter()
+            .map(|h| {
+                let options = h
+                    .options
+                    .iter()
+                    .map(|(name, o)| Self {
+                        name: name.clone(),
+                        choices: o.choices.clone(),
+                        default: o.default.clone(),
+                    })
+                    .collect();
+                (h.name.clone(), options)
+            })
+            .collect()
+    }
+}
+
 /// What an overlay asked for as it closed.
 ///
 /// A value rather than a call, because the overlay is borrowed from `self`
@@ -722,6 +780,10 @@ enum Asked {
     /// A confirmation answered yes.
     Doom(Doom),
     Choice(Choice),
+    /// `<Tab>` on a spawn picker's row: open its options form.
+    Edit(Choice),
+    /// A finished options form: the values, and the spawn they are for.
+    Form(SpawnPlan, Vec<(String, String)>),
 }
 
 /// What `d` in the sidebar would close, held while the user is asked.
@@ -1009,7 +1071,14 @@ pub struct Attachment<D: Duplex> {
     /// because they have no `task_args`. The picker marks them, and picking
     /// one starts it with no task rather than asking for one it cannot take.
     taskless: Vec<String>,
-    /// The harness `g` last started, which the picker opens on next time.
+    /// Each harness's options, by harness name, for the spawn picker's rows
+    /// and its form.
+    spawn_options: std::collections::BTreeMap<String, Vec<SpawnOption>>,
+    /// The `[[preset]]` entries, listed in the spawn picker after the
+    /// harnesses. A preset names option values and nothing that runs.
+    presets: Vec<artm_config::PresetSpec>,
+    /// The picker row `g` last started -- a harness's name or a preset's --
+    /// which the picker opens on next time.
     last_harness: Option<String>,
     /// The branch `G` asked for, held while the harness picker is up.
     spawn_branch: Option<String>,
@@ -1288,6 +1357,8 @@ impl<D: Duplex> Attachment<D> {
                 .filter(|h| !h.takes_task())
                 .map(|h| h.name.clone())
                 .collect(),
+            spawn_options: SpawnOption::all(&loaded.config.harness),
+            presets: loaded.config.preset.clone(),
             last_harness: None,
             spawn_branch: None,
             bench: Workbench::new(),
@@ -2737,6 +2808,20 @@ impl<D: Duplex> Attachment<D> {
                     asked = Some(Asked::Choice(choice));
                     false
                 }
+                Picked::Edit(choice) => {
+                    asked = Some(Asked::Edit(choice));
+                    false
+                }
+            },
+            // `<Esc>` abandons the spawn whole: nothing was sent, and the
+            // plan goes with the overlay.
+            Overlay::Form { form, plan } => match form.key(key) {
+                crate::form::Filled::Open => true,
+                crate::form::Filled::Cancelled => false,
+                crate::form::Filled::Accepted(values) => {
+                    asked = Some(Asked::Form(plan.clone(), values));
+                    false
+                }
             },
             // Refreshed first, so the key acts on the table as drawn now.
             Overlay::Dashboard(picker) => {
@@ -2744,7 +2829,7 @@ impl<D: Duplex> Attachment<D> {
                 let (header, rows) = table.rows(self.dashboard_cols());
                 picker.refresh(table.caption(), rows, Some(header));
                 match picker.key(key) {
-                    Picked::Open => true,
+                    Picked::Open | Picked::Edit(_) => true,
                     Picked::Cancelled => false,
                     Picked::Taken(choice) => {
                         asked = Some(Asked::Choice(choice));
@@ -2765,6 +2850,15 @@ impl<D: Duplex> Attachment<D> {
             Some(Asked::Line(intent, text)) => self.perform(&intent, &text),
             Some(Asked::Doom(doom)) => self.doom(doom),
             Some(Asked::Choice(choice)) => self.take(choice),
+            Some(Asked::Edit(choice)) => {
+                self.edit_spawn(choice);
+                Ok(())
+            }
+            Some(Asked::Form(mut plan, values)) => {
+                plan.options = values;
+                self.ask_task(plan);
+                Ok(())
+            }
             None => Ok(()),
         }
     }
@@ -2839,10 +2933,9 @@ impl<D: Duplex> Attachment<D> {
                 self.begin_spawn(Some(text.to_owned()));
                 Ok(())
             }
-            Intent::SpawnTask { harness, branch } => {
+            Intent::SpawnTask(plan) => {
                 let task = text.trim();
-                self.send_spawn(harness.clone(), branch.clone(), (!task.is_empty()).then_some(task))
-                    .map(|_| ())
+                self.send_spawn(plan.clone(), (!task.is_empty()).then_some(task)).map(|_| ())
             }
             Intent::Command => self.command(text),
             Intent::Search(toward) => self.submit_search(text, *toward),
@@ -2999,10 +3092,10 @@ impl<D: Duplex> Attachment<D> {
                 Ok(())
             }
             Choice::Session(session) => self.attach_to(session),
-            Choice::Harness(i) => {
+            Choice::Harness(_) | Choice::Preset(_) => {
                 let branch = self.spawn_branch.take();
-                match self.harnesses.get(i).cloned() {
-                    Some(name) => self.ask_task(name, branch),
+                match self.spawn_plan(choice, branch) {
+                    Some(plan) => self.ask_task(plan),
                     None => self.note("that harness is no longer configured".to_owned()),
                 }
                 Ok(())
@@ -4646,87 +4739,168 @@ impl<D: Duplex> Attachment<D> {
         self.client.request(&ClientMsg::Attach { session: Some(session), caps, passthrough: false })
     }
 
-    /// `g`, and `G` once its branch is typed: choose a harness, then say what
-    /// it is for.
+    /// `g`, and `G` once its branch is typed: choose a harness or a preset,
+    /// then say what it is for.
     ///
-    /// The picker is skipped when there is only one harness to pick, and it
-    /// opens on the one picked last. Nothing is sent until the task line is
-    /// finished, and `<Esc>` at either step sends nothing at all.
+    /// Each row shows the option values it would start with. `<CR>` goes
+    /// straight to the task line with them; `<Tab>` opens a form to change
+    /// them for this one run first. The picker is skipped when there is only
+    /// one harness, no preset and nothing to change, and it opens on the row
+    /// picked last. Nothing is sent until the task line is finished, and
+    /// `<Esc>` at any step sends nothing at all.
     fn begin_spawn(&mut self, branch: Option<String>) {
         if self.session.is_none() {
             self.note("this client is not attached to a session".to_owned());
             return;
         }
-        match self.harnesses.len() {
-            0 => self.note(NO_HARNESS.to_owned()),
-            1 => {
-                let name = self.harnesses[0].clone();
-                self.ask_task(name, branch);
-            }
-            _ => {
-                let rows = self
-                    .harnesses
-                    .iter()
-                    .enumerate()
-                    .map(|(i, name)| {
-                        let label = if self.taskless.contains(name) {
-                            format!("{name} · can't take a task")
-                        } else {
-                            name.clone()
-                        };
-                        crate::picker::Row::new(label, Choice::Harness(i))
-                    })
-                    .collect();
-                let caption = match &branch {
-                    Some(b) => format!("start an agent on {b}"),
-                    None => "start an agent".to_owned(),
-                };
-                let mut picker = Picker::new(caption, rows).entering("asks for its task");
-                if let Some(i) = self
-                    .last_harness
-                    .as_ref()
-                    .and_then(|last| self.harnesses.iter().position(|h| h == last))
-                {
-                    picker = picker.starting_at(Choice::Harness(i));
-                }
-                self.spawn_branch = branch;
-                self.open_picker(picker);
-            }
+        let choices: Vec<Choice> = (0..self.harnesses.len())
+            .map(Choice::Harness)
+            .chain((0..self.presets.len()).map(Choice::Preset))
+            .collect();
+        if choices.is_empty() {
+            self.note(NO_HARNESS.to_owned());
+            return;
         }
+        if let [only @ Choice::Harness(0)] = choices[..]
+            && self.options_of(&self.harnesses[0]).is_empty()
+        {
+            if let Some(plan) = self.spawn_plan(only, branch) {
+                self.ask_task(plan);
+            }
+            return;
+        }
+        let plans: Vec<(Choice, SpawnPlan)> =
+            choices.into_iter().filter_map(|c| self.spawn_plan(c, None).map(|p| (c, p))).collect();
+        let name_w = plans.iter().map(|(_, p)| crate::paint::width_of(&p.row)).max().unwrap_or(0);
+        let rows = plans
+            .iter()
+            .map(|(choice, plan)| {
+                let values = values_of(&plan.options);
+                let mut label = if values.is_empty() {
+                    plan.row.clone()
+                } else {
+                    format!("{:<name_w$}  {values}", plan.row)
+                };
+                if self.taskless.contains(&plan.harness) {
+                    label.push_str(" \u{b7} can't take a task");
+                }
+                crate::picker::Row::new(label, *choice)
+            })
+            .collect();
+        let caption = match &branch {
+            Some(b) => format!("start an agent on {b}"),
+            None => "start an agent".to_owned(),
+        };
+        let mut picker =
+            Picker::new(caption, rows).entering("asks for its task").tabbing("changes options");
+        if let Some((choice, _)) =
+            self.last_harness.as_ref().and_then(|last| plans.iter().find(|(_, p)| p.row == *last))
+        {
+            picker = picker.starting_at(*choice);
+        }
+        self.spawn_branch = branch;
+        self.open_picker(picker);
     }
 
-    /// The task line for a harness that has been chosen -- or, for one that
-    /// cannot take a task, the spawn itself: asking for a task it would have
-    /// to be refused is a question with no good answer.
-    fn ask_task(&mut self, harness: String, branch: Option<String>) {
-        if self.taskless.contains(&harness) {
-            if let Err(e) = self.send_spawn(harness, branch, None) {
+    /// The options a harness declares, as the client knows them.
+    fn options_of(&self, harness: &str) -> &[SpawnOption] {
+        self.spawn_options.get(harness).map_or(&[], Vec::as_slice)
+    }
+
+    /// The option values a harness gets when nothing is chosen: what a daemon
+    /// applies by itself, and so what an older one can still be asked for.
+    fn defaults_of(&self, harness: &str) -> Vec<(String, String)> {
+        self.options_of(harness)
+            .iter()
+            .filter_map(|o| o.default.clone().map(|d| (o.name.clone(), d)))
+            .collect()
+    }
+
+    /// What a picker row starts: a harness with its defaults, or a preset's
+    /// harness with the preset's values over them. Resolved here, so the
+    /// daemon is only ever sent a harness and values.
+    fn spawn_plan(&self, choice: Choice, branch: Option<String>) -> Option<SpawnPlan> {
+        let (row, harness, chosen) = match choice {
+            Choice::Harness(i) => {
+                let name = self.harnesses.get(i)?;
+                (name.clone(), name.clone(), None)
+            }
+            Choice::Preset(i) => {
+                let preset = self.presets.get(i)?;
+                (preset.name.clone(), preset.harness.clone(), Some(&preset.options))
+            }
+            Choice::Agent(_) | Choice::Session(_) => return None,
+        };
+        let mut options: std::collections::BTreeMap<String, String> =
+            self.defaults_of(&harness).into_iter().collect();
+        if let Some(chosen) = chosen {
+            options.extend(chosen.iter().map(|(k, v)| (k.clone(), v.clone())));
+        }
+        Some(SpawnPlan { row, harness, branch, options: options.into_iter().collect() })
+    }
+
+    /// `<Tab>` on a spawn picker's row: a form with a row per option of its
+    /// harness, prefilled with what the row would start with.
+    fn edit_spawn(&mut self, choice: Choice) {
+        let branch = self.spawn_branch.take();
+        let Some(plan) = self.spawn_plan(choice, branch) else {
+            self.note("that harness is no longer configured".to_owned());
+            return;
+        };
+        let fields = self
+            .options_of(&plan.harness)
+            .iter()
+            .map(|o| {
+                let value =
+                    plan.options.iter().find(|(k, _)| *k == o.name).map(|(_, v)| v.as_str());
+                crate::form::Field::new(&o.name, &o.choices, o.default.is_some(), value)
+            })
+            .collect();
+        let form = crate::form::Form::new(format!("options for {}", plan.row), fields);
+        self.router.set_capture(true);
+        self.overlay = Some(Overlay::Form { form, plan });
+        self.pending.clear();
+        self.clear_note();
+        self.needs_paint = true;
+    }
+
+    /// The task line for a spawn that has been chosen -- or, for a harness
+    /// that cannot take a task, the spawn itself: asking for a task it would
+    /// have to be refused is a question with no good answer.
+    fn ask_task(&mut self, plan: SpawnPlan) {
+        if self.taskless.contains(&plan.harness) {
+            if let Err(e) = self.send_spawn(plan, None) {
                 self.note(format!("the agent was not started: {e}"));
             }
             return;
         }
-        let caption = format!("task for {harness}");
+        let values = values_of(&plan.options);
+        let caption = if values.is_empty() {
+            format!("task for {}", plan.row)
+        } else {
+            format!("task for {} \u{b7} {values}", plan.row)
+        };
         self.open_prompt(
             Prompt::new(caption).with_hint(
                 "<CR> starts it in the background · empty starts it with no task · <Esc> abandons",
             ),
-            Intent::SpawnTask { harness, branch },
+            Intent::SpawnTask(plan),
         );
     }
 
     /// Ask the daemon for one harness, with or without a task, and say so.
+    ///
+    /// With `SPAWN_OPTIONS` the whole resolved set of values rides
+    /// [`ClientMsg::SpawnWith`]. Without it, the older spawns go only when
+    /// the values are the harness's defaults, which that daemon applies by
+    /// itself; anything else is refused here rather than silently dropped.
     ///
     /// The view and the sidebar's cursor stay where they are: the agent
     /// arrives through the event stream as a new row, and the toast is what
     /// says it went into the background. The new pane is not focused either,
     /// which is what [`ClientMsg::SpawnHarness`] means by "into the
     /// background".
-    fn send_spawn(
-        &mut self,
-        harness: String,
-        branch: Option<String>,
-        task: Option<&str>,
-    ) -> Result<bool> {
+    fn send_spawn(&mut self, plan: SpawnPlan, task: Option<&str>) -> Result<bool> {
         let Some(session) = self.session else {
             self.note("this client is not attached to a session".to_owned());
             return Ok(false);
@@ -4735,7 +4909,16 @@ impl<D: Duplex> Attachment<D> {
             self.note("this daemon does not serve harness spawning".to_owned());
             return Ok(false);
         }
-        if task.is_some() && !self.agreed(artm_proto::Features::SPAWN_TASK) {
+        let SpawnPlan { row, harness, branch, options } = plan;
+        let with_options = self.agreed(artm_proto::Features::SPAWN_OPTIONS);
+        if !with_options && options != self.defaults_of(&harness) {
+            self.note(format!(
+                "this daemon cannot start {harness} with chosen options; pick {harness} itself to \
+                 start it with its defaults"
+            ));
+            return Ok(false);
+        }
+        if !with_options && task.is_some() && !self.agreed(artm_proto::Features::SPAWN_TASK) {
             // Refused rather than started without it, and never typed into
             // the pane: that would be keystrokes into a program nobody has
             // seen start.
@@ -4745,29 +4928,31 @@ impl<D: Duplex> Attachment<D> {
             ));
             return Ok(false);
         }
-        let label = task.and_then(artm_config::label_from_task).unwrap_or_else(|| harness.clone());
+        let label = task.and_then(artm_config::label_from_task).unwrap_or_else(|| row.clone());
         self.note(match &branch {
             Some(b) => format!("started {label} on {b} (background)"),
             None => format!("started {label} (background)"),
         });
-        self.last_harness = Some(harness.clone());
-        match task {
-            Some(task) => self.client.request(&ClientMsg::SpawnHarnessTask {
+        self.last_harness = Some(row);
+        let msg = match task {
+            _ if with_options => ClientMsg::SpawnWith {
+                session,
+                harness,
+                label: None,
+                branch,
+                task: task.map(ToOwned::to_owned),
+                options,
+            },
+            Some(task) => ClientMsg::SpawnHarnessTask {
                 session,
                 harness,
                 label: None,
                 branch,
                 task: task.to_owned(),
-            })?,
-            None => {
-                self.client.request(&ClientMsg::SpawnHarness {
-                    session,
-                    harness,
-                    label: None,
-                    branch,
-                })?;
-            }
-        }
+            },
+            None => ClientMsg::SpawnHarness { session, harness, label: None, branch },
+        };
+        self.client.request(&msg)?;
         Ok(true)
     }
 
@@ -5501,6 +5686,7 @@ impl<D: Duplex> Attachment<D> {
             Overlay::Prompt { prompt, .. } => prompt.panel(area),
             Overlay::Confirm { confirm, .. } => confirm.panel(area),
             Overlay::Picker(picker) => picker.panel(area),
+            Overlay::Form { form, .. } => form.panel(area),
         }
     }
 
@@ -5981,6 +6167,11 @@ const BROADCAST_REFUSAL: &str = "agent.broadcast is refused: the protocol has no
 
 /// What `g` says with no `[[harness]]` to start.
 const NO_HARNESS: &str = "no harness is configured; see `[[harness]]` in artm-config's SPEC";
+
+/// Option values as a spawn picker row shows them: `opus · high`.
+fn values_of(options: &[(String, String)]) -> String {
+    options.iter().map(|(_, v)| v.as_str()).collect::<Vec<_>>().join(" \u{b7} ")
+}
 
 /// What to say about a mode this client has nothing behind.
 ///
@@ -8008,8 +8199,10 @@ mod tests {
         assert!(
             sent.iter().any(|m| matches!(
                 m,
-                ClientMsg::SpawnHarnessTask { harness, task, label: None, branch: None, .. }
-                    if harness == "claude" && task == "fix the flaky parser test"
+                ClientMsg::SpawnWith { harness, task, label: None, branch: None, options, .. }
+                    if harness == "claude"
+                        && task.as_deref() == Some("fix the flaky parser test")
+                        && options.is_empty()
             )),
             "{sent:?}"
         );
@@ -8024,8 +8217,7 @@ mod tests {
         assert_eq!((a.tree.cursor(), a.bench.focus(), a.mirror.focus()), (cursor, focus, view));
     }
 
-    /// An empty task line is today's spawn: the harness with no task, on the
-    /// message every daemon since minor 5 understands.
+    /// An empty task line starts the harness with no task.
     #[test]
     fn an_empty_task_line_starts_the_agent_with_no_task() {
         let (mut a, mut peer, _g) = plain_shell();
@@ -8036,7 +8228,7 @@ mod tests {
         let sent = peer.received().expect("decode");
         assert!(
             sent.iter().any(
-                |m| matches!(m, ClientMsg::SpawnHarness { harness, .. } if harness == "claude")
+                |m| matches!(m, ClientMsg::SpawnWith { harness, task: None, .. } if harness == "claude")
             ),
             "{sent:?}"
         );
@@ -8067,7 +8259,7 @@ mod tests {
         let sent = peer.received().expect("decode");
         assert!(
             sent.iter().any(
-                |m| matches!(m, ClientMsg::SpawnHarness { harness, .. } if harness == "aider")
+                |m| matches!(m, ClientMsg::SpawnWith { harness, task: None, .. } if harness == "aider")
             ),
             "{sent:?}"
         );
@@ -8092,7 +8284,7 @@ mod tests {
         let tasks: Vec<(&str, &str)> = sent
             .iter()
             .filter_map(|m| match m {
-                ClientMsg::SpawnHarnessTask { harness, task, .. } => {
+                ClientMsg::SpawnWith { harness, task: Some(task), .. } => {
                     Some((harness.as_str(), task.as_str()))
                 }
                 _ => None,
@@ -8118,6 +8310,216 @@ mod tests {
         press(&mut a, b"\x1b");
         assert_eq!(a.prompt_text(), None);
         assert_eq!(peer.received().expect("decode"), Vec::new(), "nothing of any kind");
+    }
+
+    /// `claude` with a defaulted `model` and an `effort` with choices and no
+    /// default, plus a `deep` preset of it, as this client would have read
+    /// them from its configuration.
+    fn with_options(a: &mut Attachment<Loopback>) {
+        a.harnesses = vec!["claude".to_owned(), "codex".to_owned()];
+        let strings = |xs: &[&str]| xs.iter().map(|x| (*x).to_owned()).collect::<Vec<_>>();
+        a.spawn_options.insert(
+            "claude".to_owned(),
+            vec![
+                SpawnOption {
+                    name: "effort".to_owned(),
+                    choices: strings(&["low", "high"]),
+                    default: None,
+                },
+                SpawnOption {
+                    name: "model".to_owned(),
+                    choices: strings(&["opus", "sonnet", "haiku"]),
+                    default: Some("opus".to_owned()),
+                },
+            ],
+        );
+        a.presets = vec![artm_config::PresetSpec {
+            name: "claude-deep".to_owned(),
+            harness: "claude".to_owned(),
+            options: [("effort".to_owned(), "high".to_owned())].into(),
+        }];
+    }
+
+    /// What one `SpawnWith` said: the harness, the task, the values.
+    type Spawned = (String, Option<String>, Vec<(String, String)>);
+
+    fn spawned(peer: &mut Peer) -> Vec<Spawned> {
+        peer.received()
+            .expect("decode")
+            .into_iter()
+            .filter_map(|m| match m {
+                ClientMsg::SpawnWith { harness, task, options, .. } => {
+                    Some((harness, task, options))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn pair(k: &str, v: &str) -> (String, String) {
+        (k.to_owned(), v.to_owned())
+    }
+
+    /// Every row says what it would start with, a preset's values over its
+    /// harness's defaults, and a preset is listed after the harnesses.
+    #[test]
+    fn the_picker_rows_show_their_option_values() {
+        let (mut a, mut peer, _g) = plain_shell();
+        with_options(&mut a);
+        let _ = peer.received();
+        a.action("agent.spawn", 1).expect("the action must not fail");
+        assert_eq!(
+            a.picker_rows(),
+            Some(vec![
+                "claude       opus".to_owned(),
+                "codex".to_owned(),
+                "claude-deep  high \u{b7} opus".to_owned(),
+            ])
+        );
+    }
+
+    /// `<CR>` on a row is the fast path: the task line, then the row's values
+    /// as they stand -- the harness's defaults, sent explicitly.
+    #[test]
+    fn enter_on_a_row_sends_its_defaults() {
+        let (mut a, mut peer, _g) = plain_shell();
+        with_options(&mut a);
+        let _ = peer.received();
+        a.action("agent.spawn", 1).expect("the action must not fail");
+        press(&mut a, b"\r");
+        assert_eq!(a.prompt_text().as_deref(), Some(""));
+        press(&mut a, b"fix it\r");
+        assert_eq!(
+            spawned(&mut peer),
+            vec![("claude".to_owned(), Some("fix it".to_owned()), vec![pair("model", "opus")])]
+        );
+    }
+
+    /// A preset's row resolves to its harness and values; the daemon is never
+    /// sent the preset's name. And it is what the picker opens on next.
+    #[test]
+    fn a_preset_row_resolves_to_its_harness_and_values() {
+        let (mut a, mut peer, _g) = plain_shell();
+        with_options(&mut a);
+        let _ = peer.received();
+        a.action("agent.spawn", 1).expect("the action must not fail");
+        press(&mut a, b"jj\r");
+        press(&mut a, b"think hard\r");
+        assert_eq!(
+            spawned(&mut peer),
+            vec![(
+                "claude".to_owned(),
+                Some("think hard".to_owned()),
+                vec![pair("effort", "high"), pair("model", "opus")]
+            )]
+        );
+        a.action("agent.spawn", 1).expect("the action must not fail");
+        press(&mut a, b"\r\r");
+        let again = spawned(&mut peer);
+        assert_eq!(again.len(), 1, "{again:?}");
+        assert_eq!(again[0].2, vec![pair("effort", "high"), pair("model", "opus")], "remembered");
+    }
+
+    /// `<Tab>` opens a form prefilled with the row's values; a value changed
+    /// there is what is sent, after the task line.
+    #[test]
+    fn tab_opens_a_form_and_a_changed_value_is_sent() {
+        let (mut a, mut peer, _g) = plain_shell();
+        with_options(&mut a);
+        a.decoder_timeout = Duration::ZERO;
+        let _ = peer.received();
+        a.action("agent.spawn", 1).expect("the action must not fail");
+        press(&mut a, b"\t");
+        assert!(matches!(a.overlay(), Some(Overlay::Form { .. })), "{:?}", a.overlay());
+        assert!(peer.received().expect("decode").is_empty(), "nothing is sent yet");
+        // effort: unset -> low; then model: opus -> sonnet.
+        press(&mut a, b"\x1b[C");
+        press(&mut a, b"\x1b[B");
+        press(&mut a, b"\x1b[C");
+        press(&mut a, b"\r");
+        assert_eq!(a.prompt_text().as_deref(), Some(""), "then the task line");
+        press(&mut a, b"go\r");
+        assert_eq!(
+            spawned(&mut peer),
+            vec![(
+                "claude".to_owned(),
+                Some("go".to_owned()),
+                vec![pair("effort", "low"), pair("model", "sonnet")]
+            )]
+        );
+    }
+
+    /// `<Esc>` in the form abandons the spawn whole.
+    #[test]
+    fn escape_in_the_form_sends_nothing() {
+        let (mut a, mut peer, _g) = plain_shell();
+        with_options(&mut a);
+        a.decoder_timeout = Duration::ZERO;
+        let _ = peer.received();
+        a.action("agent.spawn", 1).expect("the action must not fail");
+        press(&mut a, b"\t");
+        press(&mut a, b"\x1b[C");
+        press(&mut a, b"\x1b");
+        assert!(a.overlay().is_none(), "{:?}", a.overlay());
+        assert_eq!(peer.received().expect("decode"), Vec::new(), "nothing of any kind");
+    }
+
+    /// Against a daemon without `SPAWN_OPTIONS`, a row whose values are the
+    /// harness's defaults goes on the older message -- that daemon applies
+    /// the defaults itself -- and a preset's values are refused in a note
+    /// rather than dropped.
+    #[test]
+    fn an_older_daemon_gets_the_defaults_and_is_refused_anything_else() {
+        let (end, mut peer) = loopback();
+        let mut client = Client::new(end, AnyCodec::default());
+        client.offer(Features::client_default()).expect("the offer must go out");
+        let hello = peer.expect_one().expect("a Hello must arrive");
+        peer.answer_hello(
+            &hello,
+            Features::daemon_default() - Features::SPAWN_OPTIONS,
+            true,
+            false,
+        )
+        .expect("the peer must answer");
+        client.settle().expect("the handshake must settle");
+        peer.say(&DaemonMsg::Attached {
+            session: Box::new(snapshot(vec![pane(0, None)])),
+            epoch: 1,
+        })
+        .expect("the peer must say Attached");
+        let cfg = config();
+        let mut a = Attachment::new(client, &cfg, SCREEN, TermCaps::minimal());
+        a.attach(None, false).expect("attach must succeed");
+        with_options(&mut a);
+        let _ = peer.received();
+
+        a.action("agent.spawn", 1).expect("the action must not fail");
+        press(&mut a, b"\r");
+        press(&mut a, b"fix it\r");
+        let sent = peer.received().expect("decode");
+        assert!(
+            sent.iter().any(|m| matches!(
+                m,
+                ClientMsg::SpawnHarnessTask { harness, task, .. }
+                    if harness == "claude" && task == "fix it"
+            )),
+            "{sent:?}"
+        );
+
+        a.action("agent.spawn", 1).expect("the action must not fail");
+        press(&mut a, b"jj\r");
+        press(&mut a, b"think\r");
+        let sent = peer.received().expect("decode");
+        assert!(
+            !sent.iter().any(|m| matches!(
+                m,
+                ClientMsg::SpawnHarness { .. }
+                    | ClientMsg::SpawnHarnessTask { .. }
+                    | ClientMsg::SpawnWith { .. }
+            )),
+            "{sent:?}"
+        );
+        assert!(a.note_text().contains("chosen options"), "{}", a.note_text());
     }
 
     /// With no harness configured there is nothing to pick, and the note says
@@ -10647,7 +11049,9 @@ mod tests {
             assert!(
                 !sent.iter().any(|m| matches!(
                     m,
-                    ClientMsg::SetLayout { .. } | ClientMsg::SpawnHarness { .. }
+                    ClientMsg::SetLayout { .. }
+                        | ClientMsg::SpawnHarness { .. }
+                        | ClientMsg::SpawnWith { .. }
                 )),
                 "{} sent {sent:?}",
                 String::from_utf8_lossy(key)
@@ -11088,11 +11492,9 @@ mod tests {
         press(&mut a, b"tidy the lexer\r");
         let sent = peer.received().expect("decode");
         assert!(
-            sent.iter().any(
-                |m| matches!(m, ClientMsg::SpawnHarnessTask { harness, branch, task, .. }
+            sent.iter().any(|m| matches!(m, ClientMsg::SpawnWith { harness, branch, task, .. }
                 if harness == "claude" && branch.as_deref() == Some("fix/lexer")
-                    && task == "tidy the lexer")
-            ),
+                    && task.as_deref() == Some("tidy the lexer"))),
             "{sent:?}"
         );
         assert_eq!(a.note_text(), "started tidy the lexer on fix/lexer (background)");

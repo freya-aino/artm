@@ -241,6 +241,14 @@ fn every_client_msg() -> Vec<ClientMsg> {
             branch: None,
             task: "fix the build".to_owned(),
         },
+        ClientMsg::SpawnWith {
+            session: session(),
+            harness: "claude".to_owned(),
+            label: None,
+            branch: None,
+            task: Some("fix the build".to_owned()),
+            options: vec![("model".to_owned(), "opus".to_owned())],
+        },
     ];
     for m in &all {
         match m {
@@ -274,7 +282,8 @@ fn every_client_msg() -> Vec<ClientMsg> {
             | ClientMsg::ListAgentNotes
             | ClientMsg::ReportAgentTokens { .. }
             | ClientMsg::ListAgentTokens
-            | ClientMsg::SpawnHarnessTask { .. } => {}
+            | ClientMsg::SpawnHarnessTask { .. }
+            | ClientMsg::SpawnWith { .. } => {}
         }
     }
     all
@@ -914,6 +923,25 @@ fn a_spawn_with_a_task_is_pinned() {
     );
 }
 
+/// A spawn with option values. Pinned whole because it is appended: tag 31
+/// is the contract that a daemon from before minor 16 is never sent it, and
+/// the body is `SpawnHarnessTask`'s fields with the task made optional and the
+/// options after it as (name, value) pairs.
+#[test]
+fn a_spawn_with_options_is_pinned() {
+    pin(
+        &ClientMsg::SpawnWith {
+            session: SessionId::from_parts(1, 1),
+            harness: "codex".to_owned(),
+            label: None,
+            branch: None,
+            task: Some("fix it".to_owned()),
+            options: vec![("model".to_owned(), "o3".to_owned())],
+        },
+        "1f828080801005636f6465780000010666697820697401056d6f64656c026f33",
+    );
+}
+
 /// The reasons a daemon ends an attachment, in their wire order.
 #[test]
 fn every_detach_reason_keeps_its_tag() {
@@ -956,7 +984,7 @@ fn a_state_change_event_is_pinned() {
 #[test]
 fn every_client_msg_variant_keeps_its_tag() {
     pin_tags("ClientMsg", &every_client_msg());
-    assert_eq!(every_client_msg().len(), 31, "ClientMsg's variant count is itself pinned");
+    assert_eq!(every_client_msg().len(), 32, "ClientMsg's variant count is itself pinned");
 }
 
 #[test]
@@ -1166,15 +1194,17 @@ fn feature_bits_keep_their_values() {
     assert_eq!(Features::AGENT_TOKENS.bits(), 1 << 27);
     // Bit 28: a harness started with a task. Handed out centrally.
     assert_eq!(Features::SPAWN_TASK.bits(), 1 << 28);
+    // Bit 29: a harness started with option values. Handed out centrally.
+    assert_eq!(Features::SPAWN_OPTIONS.bits(), 1 << 29);
     assert_eq!(
         Features::all().bits(),
-        0x1fff_00ff,
-        "twenty-one bits are allocated; a twenty-second means a bit was taken without \
+        0x3fff_00ff,
+        "twenty-two bits are allocated; a twenty-third means a bit was taken without \
          a golden, or taken out of the range reserved for the turn protocol"
     );
     // The set is exchanged as a transparent u32, so the width is wire too.
     pin(&Features::SCROLLBACK, "40");
-    pin(&Features::all(), "ff81fcff01");
+    pin(&Features::all(), "ff81fcff03");
     // No bit is allocated twice. `bitflags` is happy to define two names for
     // one value, and every other assertion in this test passes when it does.
     let named = [
@@ -1199,6 +1229,7 @@ fn feature_bits_keep_their_values() {
         Features::AGENT_NOTES,
         Features::AGENT_TOKENS,
         Features::SPAWN_TASK,
+        Features::SPAWN_OPTIONS,
     ];
     let mut union = Features::empty();
     for f in named {
@@ -1570,6 +1601,7 @@ fn minor_history() -> Vec<(u16, Features)> {
         (13, Features::AGENT_NOTES),
         (14, Features::AGENT_TOKENS),
         (15, Features::SPAWN_TASK),
+        (16, Features::SPAWN_OPTIONS),
     ]
 }
 

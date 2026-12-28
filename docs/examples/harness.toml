@@ -31,6 +31,27 @@
 # artm refuses rather than typing the task into the agent's pane -- and it
 # still starts with no task. `artm-agent` needs none: it takes
 # `--task "{task}"` by default.
+#
+# `options` are the parameters you choose per run -- the model, the effort, the
+# permission mode -- configured here once for every CLI, so `g` can offer them
+# all the same way. Each is `options.<name> = { args, choices, default }`:
+#
+#   args     an argv template appended to `command`, with `{value}` replaced
+#            by the chosen value -- inside the element, as ONE argument, never
+#            split -- so `["-c", "model_reasoning_effort={value}"]` works.
+#            Must contain `{value}`; the load fails, naming the option, if not.
+#   choices  the values it takes. Leave it out to type any value.
+#   default  what a run gets when nothing is chosen. Leave it out to leave the
+#            flag off, so the program's own default applies.
+#
+# Options land after `command` and before `task_args`, in the order of their
+# names. The names are free-form, but use the shared ones -- `model`,
+# `effort`, `permissions`, `sandbox`, `vendor` -- and the spawn form shows the
+# same fields whatever the CLI.
+#
+# In the multiplexer, each row of `g`'s picker shows the values it would start
+# with; <CR> goes to the task line with them, <Tab> opens a form to change them
+# for this one run. From a shell: `artm agent spawn claude --opt model=haiku`.
 
 # artm's own harness: one model, one context, one thread, a chat of its own.
 #
@@ -47,6 +68,9 @@ command = ["artm-agent", "--no-worktree"]
 report = "native"
 # The default for artm's own agent, written out:
 task_args = ["--task", "{task}"]
+# Any vendor and model artm-agent knows; free values, so no `choices`.
+options.vendor = { args = ["--vendor", "{value}"] }
+options.model = { args = ["--model", "{value}"] }
 # A worktree per agent is the default, and this is the reason it is: an agent
 # editing the tree you are working in is the failure this product exists to
 # avoid.
@@ -60,14 +84,23 @@ report = "shim"
 worktree = true
 # Claude Code takes its first prompt as a positional argument.
 task_args = ["{task}"]
+# Values from `claude --help`. `--model` also takes a full model name; add it
+# to the choices, or drop `choices` to type one.
+options.model = { args = ["--model", "{value}"], choices = ["opus", "sonnet", "haiku"], default = "opus" }
+options.effort = { args = ["--effort", "{value}"], choices = ["low", "medium", "high", "xhigh", "max"] }
+options.permissions = { args = ["--permission-mode", "{value}"], choices = ["manual", "acceptEdits", "plan", "auto", "dontAsk", "bypassPermissions"] }
 
-# OpenAI's Codex CLI, the same way.
+# OpenAI's Codex CLI, the same way. Its reasoning effort is a config
+# override, which is where `{value}` inside an element earns its keep.
 [[harness]]
 name = "codex"
 command = ["codex"]
 report = "none"
 worktree = true
 task_args = ["{task}"]
+options.model = { args = ["-m", "{value}"] }
+options.effort = { args = ["-c", "model_reasoning_effort={value}"], choices = ["minimal", "low", "medium", "high"] }
+options.sandbox = { args = ["-s", "{value}"], choices = ["read-only", "workspace-write", "danger-full-access"], default = "workspace-write" }
 
 # The same CLI, pointed at the session's own directory and reporting nothing:
 # listed, watchable, and honestly unknown.
@@ -76,3 +109,22 @@ name = "claude-here"
 command = ["claude"]
 worktree = false
 report = "none"
+
+# A preset is a harness with some of its option values chosen, listed in `g`'s
+# picker beside the harnesses and taken by `artm agent spawn <name>`. It can
+# only pick values for options its harness declares -- and only from their
+# `choices` -- so it adds no flag of its own. The load fails if it names a
+# harness that does not exist, an option that harness lacks, or a value
+# outside the choices; its name may not be a harness's. Like `[[harness]]`,
+# `[[preset]]` is under the trust gate: a repository cannot ship one without
+# `--allow-exec`, because choosing a value like `bypassPermissions` is choosing
+# what an agent may do.
+[[preset]]
+name = "claude-deep"
+harness = "claude"
+options = { model = "opus", effort = "high" }
+
+[[preset]]
+name = "codex-readonly"
+harness = "codex"
+options = { sandbox = "read-only", effort = "high" }

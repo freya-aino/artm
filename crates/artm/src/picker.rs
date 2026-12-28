@@ -46,6 +46,9 @@ pub enum Choice {
     /// gives for using ids: the list it indexes is the configuration this
     /// client loaded, which does not change while the picker is up.
     Harness(usize),
+    /// A `[[preset]]`, by its place in the client's preset list: a harness
+    /// with option values chosen. Indexed for the reason `Harness` is.
+    Preset(usize),
 }
 
 /// One row: what it reads as, and what it is about.
@@ -81,6 +84,9 @@ pub enum Picked {
     Taken(Choice),
     /// `<Esc>`, `<C-c>`, or `<CR>` with nothing to take.
     Cancelled,
+    /// `<Tab>` on a row, in a picker that offers it (see
+    /// [`Picker::tabbing`]): the row, to be changed before it is taken.
+    Edit(Choice),
 }
 
 /// A chooser over a list of rows.
@@ -110,6 +116,8 @@ pub struct Picker {
     empty: &'static str,
     /// What `<CR>` does, for the footer. See [`Self::entering`].
     enter: &'static str,
+    /// What `<Tab>` does, when it does anything. See [`Self::tabbing`].
+    tab: Option<&'static str>,
 }
 
 impl Picker {
@@ -125,6 +133,7 @@ impl Picker {
             widest: WIDEST,
             empty: EMPTY,
             enter: "chooses",
+            tab: None,
         }
     }
 
@@ -133,6 +142,15 @@ impl Picker {
     #[must_use]
     pub const fn entering(mut self, enter: &'static str) -> Self {
         self.enter = enter;
+        self
+    }
+
+    /// Make `<Tab>` answer [`Picked::Edit`] with the current row, and say
+    /// what that does in the footer: the spawn picker's "changes options".
+    /// Without this, `<Tab>` does nothing, as before.
+    #[must_use]
+    pub const fn tabbing(mut self, tab: &'static str) -> Self {
+        self.tab = Some(tab);
         self
     }
 
@@ -249,6 +267,11 @@ impl Picker {
         match (key.code, ctrl) {
             (KeyCode::Enter, false) => {
                 return self.selected().map_or(Picked::Cancelled, Picked::Taken);
+            }
+            (KeyCode::Tab, false) if self.tab.is_some() => {
+                if let Some(choice) = self.selected() {
+                    return Picked::Edit(choice);
+                }
             }
             // **`<Esc>` only, once there is a filter to clear.** `q` and `j`
             // are letters, and a list you can type into cannot keep them as
@@ -383,7 +406,10 @@ impl Picker {
         // abandons`, which named two keys in jargon and kept quiet about the
         // third thing the box does: every letter typed filters it, and nothing
         // on screen said so until one had been typed.
-        let enter = self.enter;
+        let enter = match self.tab {
+            Some(tab) => format!("{} \u{b7} <Tab> {tab}", self.enter),
+            None => self.enter.to_owned(),
+        };
         let keys = if self.filter.is_empty() {
             format!("<CR> {enter} \u{b7} type to filter \u{b7} <Esc> closes")
         } else {

@@ -55,6 +55,10 @@ pub struct RunRecord {
     /// It tells an adopted agent from a spawned one, and gives a client a name
     /// to show. It is never a permission: every agent is a child in a pane.
     pub harness: Option<String>,
+    /// The option values it was started with, resolved -- defaults and all,
+    /// by name -- so a restart runs the same model at the same effort. Empty
+    /// for an agent artm did not start, and for a harness with no options.
+    pub options: Vec<(String, String)>,
     /// The run directory this daemon named for it, and `None` for an agent it
     /// did not start. Where `R` looks for a transcript to carry on when the
     /// run's process and pane are gone. See [`artm_proto::RUN_DIR_ENV`].
@@ -330,6 +334,7 @@ mod tests {
             pane: PaneId::from_parts(0, 1),
             label: label.map(ToOwned::to_owned),
             harness: None,
+            options: Vec::new(),
             run_dir: None,
             worktree: None,
             state: TaskState::Starting,

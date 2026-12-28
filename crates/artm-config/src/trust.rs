@@ -39,6 +39,7 @@ use serde::{Deserialize, Serialize};
 /// | `harness` | an argv for an agent program, and the directory it runs in |
 /// | `trust` | the gate itself |
 /// | `defaults.shell`, `defaults.harness` | the program a pane opens with |
+/// | `preset` | the values an approved harness's options are started with |
 /// | `worktree.root`, `worktree.path_template` | where worktrees are created and pruned |
 ///
 /// Matched on the **bare** key at every level: `+hook`, `-hook` and
@@ -84,6 +85,15 @@ pub const EXEC_KEYS: &[&str] = &[
     // an expansion that leaves the root.
     "worktree.root",
     "worktree.path_template",
+    // A preset only *selects* values for options an approved harness already
+    // declares; it cannot add a flag. Gated anyway, from 2026-12-28, for the
+    // reason `defaults.harness` is and one more. The selection is the
+    // dangerous part: a harness whose `permissions` choices include
+    // `bypassPermissions`, or whose `settings` option takes any value, hands
+    // whoever picks the value the agent's whole authority. And presets merge
+    // by name, so a project layer could redefine the user's own `deep`
+    // preset under their muscle memory, which is an action nobody took.
+    "preset",
 ];
 
 /// One approved project config.
@@ -179,6 +189,7 @@ pub fn exec_key_stakes(key: &str) -> &'static str {
         "trust" => "the gate itself",
         "defaults.shell" => "the program a plain pane spawns",
         "defaults.harness" => "which of your approved harnesses an agent starts with",
+        "preset" => "which values your approved harnesses' options are started with",
         "worktree.root" | "worktree.path_template" => {
             "where worktrees are created, and where automatic pruning deletes them"
         }

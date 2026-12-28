@@ -46,7 +46,7 @@ requirement 7); the run-scoped chords still want
 their leader with the cursor in the sidebar — `keymap.bind`'s `when` clause
 **does** have a consumer now, and the reason those five letters are still not
 bound under it is that the resolved keymap holds one binding per
-`(mode, chord)`, so binding `r` in the sidebar would take `mode.pane_resize`
+`(mode, chord)`, so binding `l` in the sidebar would take `pane.focus_right`
 away from the view
 ([SPEC](SPEC.md#with-the-cursor-in-the-sidebar-the-run-scoped-keys-act-on-it)). `<CR>`
 is no longer on this list: it is served inside the client as `tree.enter`, which
@@ -106,19 +106,11 @@ serving it means either reading a path the client may not share a filesystem
 with — artm is routinely attached over ssh — or inventing a wire format here.
 [SPEC.md](SPEC.md#artms-own-views) names the message that is missing.
 
-**One of the layout chords, and the mode behind `r`.** The session's layout is
-the daemon's and [`attach`](src/attach.rs) now drives all of it (see
-[SPEC.md](SPEC.md#the-sessions-layout)): splits, close, close-others, zoom,
-`H`/`J`/`K`/`L` to swap with the neighbour the client resolves itself, and
-`<C-w>` plus a direction, which moves the sidebar's boundary from the sidebar
-and a divider inside the session from the view. One chord still cannot do what
-it says. `S`/`V` mean *split, then start an agent in the new pane*, and
-`ClientMsg::SpawnHarness` names a session rather than a pane — the daemon
-allocates one itself — so they start the agent, in a pane of its own, and say
-which half did not happen. `r` enters `mode.pane_resize` and that mode is
-deliberately empty: `<C-w>` plus a direction already moves every divider there
-is from normal mode, and a sticky mode for one of them would be a second way to
-do one thing.
+**The layout chords are gone.** `s` `v` `S` `V` `x` `o` `z` `H` `J` `K` `L`
+and `r` split, closed, zoomed and swapped panes of the session's layout, and the
+client draws one view, so every one of them changed a layout nobody could see.
+They were removed on 2026-12-28 (see [SPEC.md](SPEC.md#the-sessions-layout));
+a configuration that still binds one loads with a warning and the key unbound.
 
 **The two input primitives are built**, and with them the keys that were waiting
 on a line of text or a list. [`prompt`](src/prompt.rs) is the line editor and
@@ -307,10 +299,14 @@ Five things in that sketch are the whole feature:
   total order — `AwaitingInput`, then `Finished ∧ ¬seen`, then `Working`, then
   `Finished ∧ seen`, then the rest — so the list sorts by what wants attention.
   Seen-ness is the **client's** and is never sent to the daemon; the cursor
-  resting on a row is the look that clears it, and the whole window's panes
-  clear together.
-- **A project row borrows the worst of its children**, by the same claim order
-  that decides which pane claims the view. A project with nothing under it
+  resting on a row, in a terminal that has the focus, is the look that clears
+  it.
+- **The inbox is first in, first out**, across every project: everything that
+  needs you, oldest first, which is what `n` walks and what the status row
+  counts. artm never moves the view by itself. See
+  [SPEC.md](SPEC.md#the-panes).
+- **A project row borrows the worst of its children**, by
+  `RowStatus::attention_rank`. A project with nothing under it
   draws no dot, because `○` would be a claim nobody made.
 - **The rightmost token yields first and every survivor keeps a column**:
   change count, then shells, then branch, then harness, then folder. The glyph

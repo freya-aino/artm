@@ -1490,11 +1490,13 @@ defaults quoted:
 sidebar "rolls state upward" — "a blocked agent makes its pane, tab, and
 workspace look blocked" — and its documentation does not state what a workspace
 shows when it holds both a blocked agent and a working one. artm must, and does
-not need a new order to do it: [the claim order](crates/artm/SPEC.md#the-panes)
-that decides which pane claims the view is the same question asked of a row.
-`AwaitingInput` wins, then `Unknown`, then `Stalled`, then `Finished`, then
-`Failed`/`Killed`; `Working`, `Starting` and `Idle` never claim. One order, two
-uses, so a project row and the view cannot disagree about which agent matters.
+not need a new order to do it: `AwaitingInput` wins, then `Unknown`, then
+`Stalled`, then `Finished`, then `Failed`/`Killed`; `Working`, `Starting` and
+`Idle` never ask. That order used to also decide which agent *claimed the
+view*; since 2026-12-28 nothing claims it — artm never moves the view by itself
+and `n` walks a first-in-first-out inbox instead (see
+[the panes](crates/artm/SPEC.md#the-panes)) — so the order is the sidebar's
+alone.
 
 **A finished run you have not looked at is not the same as an idle one.**
 herdr's state set distinguishes `done` — "finished and you have not looked at it
@@ -1721,9 +1723,10 @@ letter can be destructive in a list and inert over a terminal.
 `d` fits because `d` was free. The other five letters
 [artm's SPEC asks for](crates/artm/SPEC.md#with-the-cursor-in-the-sidebar-the-run-scoped-keys-act-on-it)
 — `r`, `i`, `K`, `l`, `p` without their leader — do not, because binding them in
-the sidebar would take `mode.pane_resize`, `mode.insert` and `pane.focus_right`
-away from the view, which the same section forbids in the same breath it asks for
-them. A focus-dependent `<CR>` is blocked the same way.
+the sidebar would take `mode.insert` and `pane.focus_right` away from the view,
+which the same section forbids in the same breath it asks for them. (`r` and `K`
+were `mode.pane_resize` and `pane.swap_up` until the layout keys were removed on
+2026-12-28, and are free now.) A focus-dependent `<CR>` is blocked the same way.
 
 Keying by `(Mode, Chord, When)` would allow both, and the price is that a user's
 unconditional `keys = "d"` would sit *beside* the default rather than replacing

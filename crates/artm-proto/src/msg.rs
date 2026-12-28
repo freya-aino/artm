@@ -143,7 +143,16 @@ pub const PROTO_MAJOR: u16 = 0;
 /// message. Bit 28 was handed out centrally; the minor was taken as the next
 /// free one on the branch that added it and is to be re-checked when it
 /// merges.
-pub const PROTO_MINOR: u16 = 15;
+///
+/// Bumped to 16 by [`ClientMsg::SpawnWith`], gated on
+/// [`Features::SPAWN_OPTIONS`] (bit 29): a spawn that says which **option
+/// values** the harness runs with -- a model, an effort -- alongside the
+/// task. A message of its own for the reason 15 is: `SpawnHarnessTask`'s
+/// fields are positional, and a peer advertising `SPAWN_TASK` promised to
+/// decode exactly those. Bit 29 was handed out centrally; the minor was taken
+/// as the next free one on the branch that added it and is to be re-checked
+/// when it merges.
+pub const PROTO_MINOR: u16 = 16;
 
 pub const MAGIC: [u8; 4] = *b"ARTM";
 
@@ -359,6 +368,15 @@ bitflags::bitflags! {
         /// the harness a task, and says so rather than typing the task into
         /// the agent's pane.
         const SPAWN_TASK     = 1 << 28;
+        /// The peer understands [`ClientMsg::SpawnWith`]: a harness started
+        /// with option values chosen for this run, and a task if there is one.
+        ///
+        /// **Bit 29, handed out centrally.** Its own bit because what it
+        /// gates is a tag a daemon advertising [`Self::SPAWN_TASK`] cannot
+        /// decode. A client without it sends the older spawns when the values
+        /// it would send are the harness's own defaults -- which the daemon
+        /// applies by itself -- and refuses, saying so, when they are not.
+        const SPAWN_OPTIONS  = 1 << 29;
     }
 }
 
@@ -410,6 +428,7 @@ impl Features {
             .union(Self::AGENT_NOTES)
             .union(Self::AGENT_TOKENS)
             .union(Self::SPAWN_TASK)
+            .union(Self::SPAWN_OPTIONS)
     }
 
     /// What this build of the daemon supports.
@@ -436,6 +455,7 @@ impl Features {
             .union(Self::AGENT_NOTES)
             .union(Self::AGENT_TOKENS)
             .union(Self::SPAWN_TASK)
+            .union(Self::SPAWN_OPTIONS)
     }
 }
 
@@ -1099,6 +1119,36 @@ pub enum ClientMsg {
         /// `SpawnHarness`, which every peer since minor 5 understands.
         task: String,
     },
+
+    /// Start a harness with option values chosen for this run, and a task if
+    /// there is one.
+    ///
+    /// `options` are `(name, value)` pairs, each naming one of the harness's
+    /// own declared options: the value is **text, not an argv**, substituted
+    /// by the daemon into the option's `args` from its own configuration as
+    /// one argument. The daemon applies the harness's defaults first and lays
+    /// these over them, and refuses -- [`ErrorCode::Refused`], before any
+    /// worktree, pane or run exists -- an option the harness does not
+    /// declare or a value outside its `choices`. A client sends the whole
+    /// resolved set; a preset is resolved on the client, and the daemon never
+    /// sees its name.
+    ///
+    /// Otherwise [`Self::SpawnHarnessTask`]: no label means one made from the
+    /// task, and the new pane is not focused. A message of its own; see
+    /// [`PROTO_MINOR`]'s note on minor 16.
+    SpawnWith {
+        session: SessionId,
+        /// A `[[harness]]` entry's `name`.
+        harness: String,
+        label: Option<String>,
+        /// As [`Self::SpawnHarness`]'s.
+        branch: Option<String>,
+        /// What the agent is for, or `None` to start it with no task.
+        task: Option<String>,
+        /// Option values by name, in any order: the argv takes them in the
+        /// order of their names.
+        options: Vec<(String, String)>,
+    },
 }
 
 /// Tokens an agent has spent, as its harness counts them.
@@ -1470,6 +1520,7 @@ impl ClientMsg {
             Self::ReportAgentState { .. } | Self::ListAgents => Some(Features::AGENT_STATE),
             Self::SpawnHarness { .. } => Some(Features::HARNESS_SPAWN),
             Self::SpawnHarnessTask { .. } => Some(Features::SPAWN_TASK),
+            Self::SpawnWith { .. } => Some(Features::SPAWN_OPTIONS),
             Self::ListWorktrees | Self::RemoveWorktree { .. } => Some(Features::WORKTREE_ADMIN),
             Self::ListWorktreeChanges => Some(Features::WORKTREE_CHANGES),
             Self::ListAgentNotes => Some(Features::AGENT_NOTES),

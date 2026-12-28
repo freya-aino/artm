@@ -197,6 +197,8 @@ struct PendingAdd {
     /// Carried across the add so the harness starts on it once the worktree
     /// exists.
     task: Option<String>,
+    /// The option values asked for, carried across the add like the task.
+    options: Vec<(String, String)>,
 }
 
 /// What a `SpawnHarness` or a `SpawnHarnessTask` asked for, past the client.
@@ -208,6 +210,9 @@ struct SpawnAsk<'a> {
     branch: Option<&'a str>,
     /// `None` for a plain `SpawnHarness`, and for a task with no words in it.
     task: Option<&'a str>,
+    /// Option values from a `SpawnWith`; empty for the older spawns, which
+    /// get the harness's defaults.
+    options: &'a [(String, String)],
 }
 
 struct Launch<'a> {
@@ -218,6 +223,9 @@ struct Launch<'a> {
     /// Substituted into the harness's `task_args`; see
     /// [`artm_config::HarnessSpec::argv_with_task`].
     task: Option<&'a str>,
+    /// Laid over the harness's option defaults; see
+    /// [`artm_config::HarnessSpec::argv_with`].
+    options: &'a [(String, String)],
     cwd: &'a std::path::Path,
     size: Size,
     worktree: Option<artm_core::WorktreeId>,
@@ -267,6 +275,9 @@ struct PendingRestart {
     pane: PaneId,
     /// The `[[harness]]` entry to run again.
     harness: String,
+    /// The option values the run it replaces was started with, so a restart
+    /// runs the same model at the same effort.
+    options: Vec<(String, String)>,
     label: Option<String>,
     /// The worktree the old run had, reused rather than remade: the work is in
     /// it, and artm makes a worktree because somebody asked for one.
@@ -721,6 +732,7 @@ impl Daemon {
                     label: label.as_deref(),
                     branch: branch.as_deref(),
                     task: None,
+                    options: &[],
                 },
                 now_ms,
             ),
@@ -736,6 +748,7 @@ impl Daemon {
                             // A task with no words in it is no task, which is
                             // a spawn every harness can serve.
                             task: Some(task.as_str()).filter(|t| !t.trim().is_empty()),
+                            options: &[],
                         },
                         now_ms,
                     )
@@ -745,6 +758,29 @@ impl Daemon {
                         ErrorCode::FeatureNotNegotiated,
                         "this connection did not negotiate SPAWN_TASK, so the daemon will not \
                          start a harness with a task for it",
+                    )
+                }
+            }
+            ClientMsg::SpawnWith { session, harness, label, branch, task, options } => {
+                if self.allows(client, artm_proto::Features::SPAWN_OPTIONS) {
+                    self.spawn_harness(
+                        client,
+                        SpawnAsk {
+                            session: *session,
+                            harness,
+                            label: label.as_deref(),
+                            branch: branch.as_deref(),
+                            task: task.as_deref().filter(|t| !t.trim().is_empty()),
+                            options,
+                        },
+                        now_ms,
+                    )
+                } else {
+                    self.fail(
+                        client,
+                        ErrorCode::FeatureNotNegotiated,
+                        "this connection did not negotiate SPAWN_OPTIONS, so the daemon will not \
+                         start a harness with options for it",
                     )
                 }
             }
@@ -2368,8 +2404,14 @@ impl Daemon {
     /// never typed into the pane: keystrokes into a program nobody has seen
     /// start land wherever its cursor happens to be. With no label, the run is
     /// labelled from the task's first few words, which also names the branch.
+    ///
+    /// **Options** are checked here too, by the same refusal: an option the
+    /// harness does not declare, or a value outside its `choices`, is
+    /// refused with a sentence before anything exists. The harness's own
+    /// defaults apply under whatever was asked for, so an older spawn that
+    /// names no options gets them as well.
     fn spawn_harness(&mut self, client: ClientId, ask: SpawnAsk<'_>, now_ms: u64) -> Vec<Out> {
-        let SpawnAsk { session, harness, label, branch, task } = ask;
+        let SpawnAsk { session, harness, label, branch, task, options } = ask;
         if !self.allows(client, artm_proto::Features::HARNESS_SPAWN) {
             return self.fail(
                 client,
@@ -2399,7 +2441,7 @@ impl Daemon {
                 },
             );
         };
-        if let Err(e) = spec.argv_with_task(task) {
+        if let Err(e) = spec.argv_with(task, options) {
             return self.fail(client, ErrorCode::Refused, e);
         }
         let derived =
@@ -2441,6 +2483,7 @@ impl Daemon {
                     harness: harness.to_owned(),
                     label: label.map(ToOwned::to_owned),
                     task: task.map(ToOwned::to_owned),
+                    options: options.to_vec(),
                 },
             );
             return match self.adder.add(ticket, job, &*self.git) {
@@ -2456,6 +2499,7 @@ impl Daemon {
             spec: &spec,
             label,
             task,
+            options,
             cwd: &session_cwd,
             size,
             worktree,
@@ -2495,7 +2539,7 @@ impl Daemon {
             tracing::warn!(ticket = done.ticket, "a worktree add finished for nothing pending");
             return Vec::new();
         };
-        let PendingAdd { client, session, harness, label, task } = pending;
+        let PendingAdd { client, session, harness, label, task, options } = pending;
         let crate::addwt::Added { job, result, .. } = done;
         if let Err(e) = result {
             return self.refuse_worktree(client, &harness, &job.repo, &e);
@@ -2536,6 +2580,7 @@ impl Daemon {
             spec: &spec,
             label: label.as_deref(),
             task: task.as_deref(),
+            options: &options,
             cwd: &job.path,
             size,
             // The run is in the worktree just made for it, and saying so is
@@ -2557,13 +2602,28 @@ impl Daemon {
     /// is. Either way the record keeps it, which is what lets the next `R` on
     /// this run find the conversation.
     fn launch_harness(&mut self, l: Launch<'_>) -> Vec<Out> {
-        let Launch { client, session, spec, label, task, cwd, size, worktree, run_dir, now_ms } = l;
+        let Launch {
+            client,
+            session,
+            spec,
+            label,
+            task,
+            options,
+            cwd,
+            size,
+            worktree,
+            run_dir,
+            now_ms,
+        } = l;
         let harness = spec.name.as_str();
         // Before anything is made, so a refusal unwinds nothing. Asked again
         // rather than trusted from `spawn_harness`: a worktree add can take
-        // long enough for a reload to take the harness's `task_args` away.
-        let argv = match spec.argv_with_task(task) {
-            Ok(argv) => argv,
+        // long enough for a reload to take the harness's `task_args` -- or
+        // one of its options -- away.
+        let (argv, options) = match spec.argv_with(task, options).and_then(|argv| {
+            spec.resolve_options(options).map(|o| (argv, o.into_iter().collect::<Vec<_>>()))
+        }) {
+            Ok(both) => both,
             Err(e) => return self.fail(client, ErrorCode::Refused, e),
         };
         let cwd = cwd.to_path_buf();
@@ -2676,6 +2736,7 @@ impl Daemon {
             pane,
             label: label.map(ToOwned::to_owned),
             harness: Some(spec.name.clone()),
+            options,
             run_dir: Some(run_dir),
             worktree,
             state: TaskState::Starting,
@@ -3080,6 +3141,7 @@ impl Daemon {
             pane,
             label: label.clone(),
             harness: None,
+            options: Vec::new(),
             run_dir: None,
             worktree,
             state: TaskState::Starting,
@@ -3250,6 +3312,7 @@ impl Daemon {
             pane,
             label: label.clone(),
             harness,
+            options: Vec::new(),
             run_dir: None,
             worktree,
             state: TaskState::Starting,
@@ -3671,8 +3734,13 @@ impl Daemon {
         let Some(record) = self.runs.get(run) else {
             return self.fail(client, ErrorCode::NotFound, format!("no run {run}"));
         };
-        let (session, pane, label, worktree) =
-            (record.session, record.pane, record.label.clone(), record.worktree);
+        let (session, pane, label, worktree, options) = (
+            record.session,
+            record.pane,
+            record.label.clone(),
+            record.worktree,
+            record.options.clone(),
+        );
         let Some(harness) = record.harness.clone() else {
             return self.fail(
                 client,
@@ -3706,7 +3774,7 @@ impl Daemon {
             );
         }
         if self.reg.get(session).and_then(|s| s.panes.get(pane)).is_none() {
-            return self.resume_lost_run(client, run, &harness, label.as_deref(), now_ms);
+            return self.resume_lost_run(client, run, &harness, label.as_deref(), &options, now_ms);
         }
 
         // One per pane: asking twice while the first kill is still in flight is
@@ -3716,6 +3784,7 @@ impl Daemon {
             session,
             pane,
             harness,
+            options,
             label,
             worktree,
             previous: run,
@@ -3775,6 +3844,7 @@ impl Daemon {
         run: RunId,
         harness: &str,
         label: Option<&str>,
+        options: &[(String, String)],
         now_ms: u64,
     ) -> Vec<Out> {
         let dir = self.runs.get(run).and_then(|r| r.run_dir.clone());
@@ -3832,6 +3902,8 @@ impl Daemon {
             label,
             // A resumed run already has its objective in its transcript.
             task: None,
+            // The same model at the same effort as the run it carries on.
+            options,
             cwd: &cwd,
             size,
             worktree: None,
@@ -3910,8 +3982,17 @@ impl Daemon {
             }
         };
 
-        let argv: Vec<std::ffi::OsString> =
-            spec.command.iter().map(std::convert::Into::into).collect();
+        // The options the replaced run had, checked again: a reload may have
+        // taken one away, and then the restart is abandoned in the log rather
+        // than run with a value the configuration no longer allows.
+        let argv: Vec<std::ffi::OsString> = match spec.argv_with(None, &pending.options) {
+            Ok(argv) => argv.into_iter().map(std::convert::Into::into).collect(),
+            Err(e) => {
+                self.cgroups.reclaim(run);
+                tracing::warn!(harness = %spec.name, error = %e, "the restart was abandoned");
+                return Vec::new();
+            }
+        };
         // A directory of its own: a restart in place is a fresh run, and the
         // conversation it replaces stays where it was written.
         let run_dir = self.run_dir_for(run);
@@ -3948,6 +4029,7 @@ impl Daemon {
             pane,
             label: pending.label.clone(),
             harness: Some(spec.name.clone()),
+            options: pending.options.clone(),
             run_dir: Some(run_dir),
             worktree: pending.worktree,
             state: TaskState::Starting,
@@ -4974,6 +5056,7 @@ impl Daemon {
                 pane: r.pane,
                 label: r.label.clone(),
                 harness: r.harness.clone(),
+                options: Vec::new(),
                 run_dir: r.run_dir.clone(),
                 worktree: None,
                 state: if was_live { TaskState::Killed } else { r.state },
@@ -6430,6 +6513,161 @@ pub(crate) mod tests {
                 m,
                 DaemonMsg::Error { code: ErrorCode::FeatureNotNegotiated, text }
                     if text.contains("SPAWN_TASK")
+            )),
+            "{out:?}"
+        );
+        assert_eq!(d.runs.len(), 0);
+    }
+
+    /// `claude` with a `model` that has choices and a default, and an
+    /// `effort` that takes any value and has none.
+    fn claude_with_options(worktree: bool) -> artm_config::HarnessSpec {
+        let mut claude = harness_spec("claude", worktree);
+        claude.task_args = Some(vec!["{task}".to_owned()]);
+        claude.options.insert(
+            "model".to_owned(),
+            artm_config::HarnessOption {
+                args: vec!["--model".to_owned(), "{value}".to_owned()],
+                choices: vec!["opus".to_owned(), "haiku".to_owned()],
+                default: Some("opus".to_owned()),
+            },
+        );
+        claude.options.insert(
+            "effort".to_owned(),
+            artm_config::HarnessOption {
+                args: vec!["--effort={value}".to_owned()],
+                ..artm_config::HarnessOption::default()
+            },
+        );
+        claude
+    }
+
+    fn spawn_with(session: SessionId, task: Option<&str>, options: &[(&str, &str)]) -> ClientMsg {
+        ClientMsg::SpawnWith {
+            session,
+            harness: "claude".to_owned(),
+            label: None,
+            branch: None,
+            task: task.map(ToOwned::to_owned),
+            options: options.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect(),
+        }
+    }
+
+    /// Defaults first, the asked-for values over them, every option in the
+    /// order of its name between the command and the task -- and the run
+    /// records what it was started with.
+    #[test]
+    fn options_reach_the_argv_by_name_and_are_recorded_on_the_run() {
+        let (mut d, argvs) = daemon_logging_argv(vec![claude_with_options(false)]);
+        let c = join(&mut d);
+        let session = create(&mut d, c, "work");
+        let out = d.handle(c, &spawn_with(session, Some("fix it"), &[("effort", "high max")]), 20);
+        assert!(!only(&out, c).iter().any(|m| matches!(m, DaemonMsg::Error { .. })), "{out:?}");
+        let started = argvs.borrow().last().cloned().expect("a harness was started");
+        assert_eq!(
+            started,
+            ["claude", "--resume", "--effort=high max", "--model", "opus", "fix it"]
+                .map(ToOwned::to_owned)
+                .to_vec()
+        );
+        let run = d.runs.iter().next().expect("a run");
+        assert_eq!(
+            run.options,
+            vec![
+                ("effort".to_owned(), "high max".to_owned()),
+                ("model".to_owned(), "opus".to_owned())
+            ]
+        );
+    }
+
+    /// An option the harness does not declare, or a value outside its
+    /// choices, is refused with a sentence before a worktree, a pane or a run
+    /// exists.
+    #[test]
+    fn a_bad_option_is_refused_before_anything_is_made() {
+        let (mut d, argvs) = daemon_logging_argv(vec![claude_with_options(true)]);
+        let c = join(&mut d);
+        let session = create(&mut d, c, "work");
+        let panes = d.reg.get(session).map(|s| s.panes.len());
+        let started = argvs.borrow().len();
+        for (option, value, needle) in
+            [("colour", "red", "no option \"colour\""), ("model", "gpt", "opus, haiku")]
+        {
+            let out = d.handle(c, &spawn_with(session, None, &[(option, value)]), 20);
+            assert!(
+                only(&out, c).iter().any(|m| matches!(
+                    m,
+                    DaemonMsg::Error { code: ErrorCode::Refused, text }
+                        if text.contains(needle) && text.contains("claude")
+                )),
+                "{option}={value}: {out:?}"
+            );
+        }
+        assert_eq!(d.runs.len(), 0, "no run");
+        assert_eq!(d.reg.get(session).map(|s| s.panes.len()), panes, "no pane");
+        assert!(d.pending_adds.is_empty(), "no worktree was asked for");
+        assert_eq!(argvs.borrow().len(), started, "nothing was forked");
+    }
+
+    /// A spawn that names no options -- `artm agent spawn`, an older client
+    /// -- still gets the harness's defaults, because the daemon applies them.
+    #[test]
+    fn an_old_style_spawn_gets_the_defaults() {
+        let (mut d, argvs) = daemon_logging_argv(vec![claude_with_options(false)]);
+        let c = join(&mut d);
+        let session = create(&mut d, c, "work");
+        let out = spawn_claude(&mut d, c, session);
+        assert!(!only(&out, c).iter().any(|m| matches!(m, DaemonMsg::Error { .. })), "{out:?}");
+        let started = argvs.borrow().last().cloned().expect("started");
+        assert_eq!(
+            started,
+            ["claude", "--resume", "--model", "opus"].map(ToOwned::to_owned).to_vec()
+        );
+        let out = d.handle(c, &with_task(session, "claude", "fix it"), 30);
+        assert!(!only(&out, c).iter().any(|m| matches!(m, DaemonMsg::Error { .. })), "{out:?}");
+        let started = argvs.borrow().last().cloned().expect("started");
+        assert_eq!(
+            started,
+            ["claude", "--resume", "--model", "opus", "fix it"].map(ToOwned::to_owned).to_vec()
+        );
+    }
+
+    /// A restart runs the same model at the same effort: the options are the
+    /// run's, not the defaults again.
+    #[test]
+    fn a_restart_keeps_the_options_the_run_was_started_with() {
+        let (mut d, argvs) = daemon_logging_argv(vec![claude_with_options(false)]);
+        let c = join(&mut d);
+        let session = create(&mut d, c, "work");
+        d.handle(c, &spawn_with(session, Some("fix it"), &[("model", "haiku")]), 20);
+        let first = d.runs.iter().next().expect("a run").id;
+        d.tick(30);
+        d.handle(c, &ClientMsg::RunControl { run: first, action: RunAction::Restart }, 40);
+        assert_eq!(d.runs.len(), 2, "{:?}", argvs.borrow());
+        let again = argvs.borrow().last().cloned().expect("restarted");
+        assert_eq!(
+            again,
+            ["claude", "--resume", "--model", "haiku"].map(ToOwned::to_owned).to_vec(),
+            "the same options, and no task: the run already has its objective"
+        );
+    }
+
+    /// Options ride their own bit, refused out loud without it.
+    #[test]
+    fn options_without_their_feature_bit_are_refused() {
+        let (mut d, _argvs) = daemon_logging_argv(vec![claude_with_options(false)]);
+        let c = d.admit(
+            negotiated(Features::daemon_default() - Features::SPAWN_OPTIONS),
+            "old".into(),
+            0,
+        );
+        let session = create(&mut d, c, "work");
+        let out = d.handle(c, &spawn_with(session, None, &[("model", "haiku")]), 20);
+        assert!(
+            only(&out, c).iter().any(|m| matches!(
+                m,
+                DaemonMsg::Error { code: ErrorCode::FeatureNotNegotiated, text }
+                    if text.contains("SPAWN_OPTIONS")
             )),
             "{out:?}"
         );
@@ -8332,6 +8570,7 @@ pub(crate) mod tests {
                 pane,
                 label: Some(format!("r{i}")),
                 harness: None,
+                options: Vec::new(),
                 run_dir: None,
                 worktree: None,
                 state,

@@ -180,6 +180,8 @@ pub struct Config {
     pub keymap: KeymapConfig,
     pub hook: Vec<HookSpec>,
     pub harness: Vec<HarnessSpec>,
+    /// Named choices of option values for a harness: see [`PresetSpec`].
+    pub preset: Vec<PresetSpec>,
 }
 
 impl Config {
@@ -224,6 +226,84 @@ impl Config {
         let named = self.defaults.harness.as_deref()?;
         self.harness.iter().all(|h| h.name != named).then_some(named)
     }
+
+    /// The `[[harness]]` entry called `name`.
+    #[must_use]
+    pub fn harness_named(&self, name: &str) -> Option<&HarnessSpec> {
+        self.harness.iter().find(|h| h.name == name)
+    }
+
+    /// The `[[preset]]` entry called `name`.
+    #[must_use]
+    pub fn preset_named(&self, name: &str) -> Option<&PresetSpec> {
+        self.preset.iter().find(|p| p.name == name)
+    }
+
+    /// Check every `[[preset]]` against the harnesses it names.
+    ///
+    /// Fatal at load, each message naming the preset: a preset that names a
+    /// harness nobody configured, an option its harness does not declare, or
+    /// a value outside the option's `choices` could only ever be refused by
+    /// the daemon, and finding that out on the spawn is finding it out late.
+    /// A preset may not share a name with a harness either, because the two
+    /// are picked from one list and named on one command line
+    /// (`artm agent spawn <harness-or-preset>`).
+    pub fn validate_presets(&self) -> Result<(), String> {
+        for preset in &self.preset {
+            let name = &preset.name;
+            if name.is_empty() {
+                return Err("a [[preset]] needs a name; it is what the spawn picker shows and \
+                            `artm agent spawn` takes"
+                    .to_owned());
+            }
+            if self.harness_named(name).is_some() {
+                return Err(format!(
+                    "preset {name:?} has the name of a harness; a preset and a harness are \
+                     picked from one list, so rename one of them"
+                ));
+            }
+            let Some(spec) = self.harness_named(&preset.harness) else {
+                let known: Vec<&str> = self.harness.iter().map(|h| h.name.as_str()).collect();
+                return Err(format!(
+                    "preset {name:?} names harness {:?}, which no [[harness]] defines \
+                     (configured: {})",
+                    preset.harness,
+                    if known.is_empty() { "none".to_owned() } else { known.join(", ") }
+                ));
+            };
+            for (option, value) in &preset.options {
+                spec.check_option(option, value).map_err(|e| format!("preset {name:?}: {e}"))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// What a spawn named `name` starts: a harness's name and the option
+    /// values to give it, with `given` laid over a preset's own.
+    ///
+    /// `name` is a harness or a preset. The values come back **resolved** --
+    /// defaults, then the preset's, then `given`, checked against the harness
+    /// and sorted by option name -- which is what a client sends, so the
+    /// daemon never has to know what a preset is.
+    pub fn resolve_spawn(
+        &self,
+        name: &str,
+        given: &[(String, String)],
+    ) -> Result<(String, Vec<(String, String)>), String> {
+        let (harness, mut wanted): (&str, Vec<(String, String)>) = match self.preset_named(name) {
+            Some(p) => (
+                p.harness.as_str(),
+                p.options.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+            ),
+            None => (name, Vec::new()),
+        };
+        wanted.extend(given.iter().cloned());
+        let Some(spec) = self.harness_named(harness) else {
+            return Err(format!("no harness or preset named {name:?}"));
+        };
+        let resolved = spec.resolve_options(&wanted)?;
+        Ok((spec.name.clone(), resolved.into_iter().collect()))
+    }
 }
 
 impl Default for Config {
@@ -242,6 +322,7 @@ impl Default for Config {
             keymap: KeymapConfig::default(),
             hook: Vec::new(),
             harness: Vec::new(),
+            preset: Vec::new(),
         }
     }
 }
@@ -1964,7 +2045,59 @@ pub struct HarnessSpec {
     /// spawn that brings one rather than typing it into the pane. See
     /// [`Self::task_template`] for the one harness that has a default.
     pub task_args: Option<Vec<String>>,
+    /// Parameters a spawn may set for one run: a model, an effort, a
+    /// permission mode. Keyed by the option's name, which is a shared
+    /// vocabulary across harnesses (`model`, `effort`, `permissions`,
+    /// `sandbox`, ...) so the spawn form shows the same fields whatever the
+    /// program, while each harness says how *its* program spells the flag.
+    ///
+    /// A `BTreeMap` so that options reach the argv in the order of their
+    /// names, whatever order the file wrote them in: an argv that changed with
+    /// the formatting of a config file would be a different command for no
+    /// reason anyone could see.
+    pub options: BTreeMap<String, HarnessOption>,
 }
+
+/// One parameter of a harness: how its program is told the value, which
+/// values it takes, and which one it gets when a spawn says nothing.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct HarnessOption {
+    /// An argv template appended to the harness's `command`, with
+    /// [`OPTION_PLACEHOLDER`] replaced by the value **inside** the element and
+    /// never split on, so the value is always exactly one argument:
+    /// `["--model", "{value}"]`, or `["-c", "model_reasoning_effort={value}"]`.
+    /// Must mention the placeholder, or the value would be dropped.
+    pub args: Vec<String>,
+    /// The values this option takes. Empty means any value, typed.
+    pub choices: Vec<String>,
+    /// The value a spawn that says nothing gets. `None` leaves the option off
+    /// the command line, so the program's own default applies.
+    pub default: Option<String>,
+}
+
+/// A named choice of option values for one harness: `claude-deep` is
+/// `claude` with `model = "opus"` and `effort = "high"`.
+///
+/// It selects values and nothing else: the argv each value lands in is the
+/// harness's own [`HarnessOption::args`], so a preset cannot say anything the
+/// harness did not already declare. Still in [`crate::trust::EXEC_KEYS`]; see
+/// this crate's `SPEC.md` for why.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PresetSpec {
+    /// Shown in the spawn picker and taken by `artm agent spawn`. Never the
+    /// name of a harness.
+    pub name: String,
+    /// The `[[harness]]` it starts.
+    pub harness: String,
+    /// Option values, by option name. Each must be an option the harness
+    /// declares, and within its `choices` when it has any.
+    pub options: BTreeMap<String, String>,
+}
+
+/// What [`HarnessOption::args`] replaces with the option's value.
+pub const OPTION_PLACEHOLDER: &str = "{value}";
 
 /// What [`HarnessSpec::task_args`] replaces with the task.
 pub const TASK_PLACEHOLDER: &str = "{task}";
@@ -2008,6 +2141,7 @@ impl Default for HarnessSpec {
             report: HarnessReport::None,
             asserts: HarnessAsserts::State,
             task_args: None,
+            options: BTreeMap::new(),
         }
     }
 }
@@ -2034,7 +2168,80 @@ impl HarnessSpec {
                 self.name
             ));
         }
+        for (option, spec) in &self.options {
+            if option.is_empty() {
+                return Err(format!("harness {:?} has an option with no name", self.name));
+            }
+            if !spec.args.iter().any(|a| a.contains(OPTION_PLACEHOLDER)) {
+                return Err(format!(
+                    "harness {:?} option {option:?} has args with no {OPTION_PLACEHOLDER} in \
+                     them, so its value would be dropped; write e.g. args = [\"--{option}\", \
+                     \"{OPTION_PLACEHOLDER}\"]",
+                    self.name
+                ));
+            }
+            if spec.choices.iter().any(String::is_empty) {
+                return Err(format!(
+                    "harness {:?} option {option:?} has an empty choice",
+                    self.name
+                ));
+            }
+            if let Some(default) = &spec.default {
+                self.check_option(option, default)
+                    .map_err(|e| format!("{e} (it is the option's default)"))?;
+            }
+        }
         Ok(())
+    }
+
+    /// Whether `value` is a value this harness's option `option` takes.
+    ///
+    /// `Err` is a sentence naming the harness, the option, and what it does
+    /// take: the daemon sends it back as a refusal, and the loader fails the
+    /// load with it.
+    pub fn check_option(&self, option: &str, value: &str) -> Result<(), String> {
+        let Some(spec) = self.options.get(option) else {
+            let known: Vec<&str> = self.options.keys().map(String::as_str).collect();
+            return Err(format!(
+                "harness {:?} has no option {option:?}; it has {}",
+                self.name,
+                if known.is_empty() { "none".to_owned() } else { known.join(", ") }
+            ));
+        };
+        if value.is_empty() {
+            return Err(format!("harness {:?} option {option:?} was given no value", self.name));
+        }
+        if !spec.choices.is_empty() && !spec.choices.iter().any(|c| c == value) {
+            return Err(format!(
+                "harness {:?} option {option:?} takes {}, not {value:?}",
+                self.name,
+                spec.choices.join(", ")
+            ));
+        }
+        Ok(())
+    }
+
+    /// The option values a spawn that says nothing gets: every `default`.
+    #[must_use]
+    pub fn default_options(&self) -> BTreeMap<String, String> {
+        self.options.iter().filter_map(|(k, o)| o.default.clone().map(|d| (k.clone(), d))).collect()
+    }
+
+    /// The option values a spawn runs with: the defaults, with `given` laid
+    /// over them, each checked by [`Self::check_option`].
+    ///
+    /// A name given twice takes the later value, which is what lets a caller
+    /// lay a person's choice over a preset's by appending it.
+    pub fn resolve_options(
+        &self,
+        given: &[(String, String)],
+    ) -> Result<BTreeMap<String, String>, String> {
+        let mut out = self.default_options();
+        for (option, value) in given {
+            self.check_option(option, value)?;
+            out.insert(option.clone(), value.clone());
+        }
+        Ok(out)
     }
 
     /// How this harness takes a task, if it can: [`Self::task_args`], or for
@@ -2068,7 +2275,29 @@ impl HarnessSpec {
     /// [`Self::task_template`] and appended, each element staying one
     /// argument. `Err` names the harness when it cannot take a task.
     pub fn argv_with_task(&self, task: Option<&str>) -> Result<Vec<String>, String> {
+        self.argv_with(task, &[])
+    }
+
+    /// The argv to start this harness with: [`Self::command`], then each
+    /// option's `args` in the order of the options' names, then the task's.
+    ///
+    /// The options are [`Self::resolve_options`] of `given`, so a spawn that
+    /// names none still gets every `default`. Each value is substituted inside
+    /// its element as one argument, exactly as the task is. `Err` is a
+    /// sentence naming the harness, for an option it does not declare, a
+    /// value outside its `choices`, or a task it cannot take.
+    pub fn argv_with(
+        &self,
+        task: Option<&str>,
+        given: &[(String, String)],
+    ) -> Result<Vec<String>, String> {
+        let options = self.resolve_options(given)?;
         let mut argv = self.command.clone();
+        for (name, value) in &options {
+            if let Some(spec) = self.options.get(name) {
+                argv.extend(spec.args.iter().map(|a| a.replace(OPTION_PLACEHOLDER, value)));
+            }
+        }
         let Some(task) = task else { return Ok(argv) };
         let Some(template) = self.task_template() else {
             return Err(format!(
@@ -2340,6 +2569,76 @@ mod tests {
             vec!["claude".to_owned(), "-p mean it".to_owned()],
             "a task that looks like a flag is still one argument"
         );
+    }
+
+    fn option(args: &[&str], choices: &[&str], default: Option<&str>) -> HarnessOption {
+        HarnessOption {
+            args: args.iter().map(|a| (*a).to_owned()).collect(),
+            choices: choices.iter().map(|c| (*c).to_owned()).collect(),
+            default: default.map(ToOwned::to_owned),
+        }
+    }
+
+    /// Options land between the command and the task, in the order of their
+    /// names whatever order they were given in, each value one argument even
+    /// inside a longer element.
+    #[test]
+    fn options_are_appended_by_name_before_the_task_each_value_one_argument() {
+        let mut codex = harness("codex");
+        codex.task_args = Some(vec!["{task}".to_owned()]);
+        codex.options.insert(
+            "sandbox".to_owned(),
+            option(&["-s", "{value}"], &["read-only", "workspace-write"], Some("read-only")),
+        );
+        codex.options.insert(
+            "effort".to_owned(),
+            option(&["-c", "model_reasoning_effort={value}"], &[], None),
+        );
+        codex.options.insert("model".to_owned(), option(&["-m", "{value}"], &[], None));
+        let given = [
+            ("model".to_owned(), "gpt 5; rm -rf /".to_owned()),
+            ("effort".to_owned(), "high".to_owned()),
+        ];
+        assert_eq!(
+            codex.argv_with(Some("fix it"), &given).expect("valid"),
+            [
+                "codex",
+                "-c",
+                "model_reasoning_effort=high",
+                "-m",
+                "gpt 5; rm -rf /",
+                "-s",
+                "read-only",
+                "fix it"
+            ]
+            .map(ToOwned::to_owned)
+            .to_vec()
+        );
+        assert_eq!(
+            codex.argv_with(None, &[]).expect("defaults only"),
+            ["codex", "-s", "read-only"].map(ToOwned::to_owned).to_vec(),
+            "a spawn that names nothing still gets the defaults; an option with none is left off"
+        );
+        assert_eq!(codex.argv_with_task(None), codex.argv_with(None, &[]));
+    }
+
+    /// An option the harness does not declare, or a value outside its
+    /// choices, is refused in a sentence naming both.
+    #[test]
+    fn an_unknown_option_or_a_value_outside_the_choices_is_refused() {
+        let mut claude = harness("claude");
+        claude
+            .options
+            .insert("model".to_owned(), option(&["--model", "{value}"], &["opus", "haiku"], None));
+        let e = claude.argv_with(None, &[("colour".to_owned(), "red".to_owned())]).unwrap_err();
+        assert!(e.contains("claude") && e.contains("colour") && e.contains("model"), "{e}");
+        let e = claude.argv_with(None, &[("model".to_owned(), "gpt".to_owned())]).unwrap_err();
+        assert!(e.contains("gpt") && e.contains("opus, haiku"), "{e}");
+        let e = claude.argv_with(None, &[("model".to_owned(), String::new())]).unwrap_err();
+        assert!(e.contains("no value"), "{e}");
+        assert!(claude.validate().is_ok());
+        claude.options.insert("effort".to_owned(), option(&["--effort"], &[], None));
+        assert!(claude.validate().unwrap_err().contains("{value}"));
     }
 
     /// No `task_args` and not artm's own: a task is refused, named, and the

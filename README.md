@@ -54,7 +54,7 @@ nix profile install github:freya-aino/artm    # or keep it
 **From source**, needing Rust 1.99 or newer:
 
 ```sh
-cargo install --git https://github.com/freya-aino/artm artm artmd
+cargo install --git https://github.com/freya-aino/artm artm artmd artm-agent
 ```
 
 ## Trying it

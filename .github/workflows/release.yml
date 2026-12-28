@@ -58,6 +58,10 @@ concurrency:
 
 env:
   TARGET: x86_64-unknown-linux-musl
+  # What the tarball ships, and what is checked to be static. artm-agent is
+  # here because the harness entry most people start with names it: without
+  # it, the spawn picker offers an agent that cannot start.
+  BINS: artm artmd artm-agent
   CARGO_TERM_COLOR: never
 
 jobs:
@@ -144,7 +148,7 @@ jobs:
       - name: Check that it really is static
         run: |
           set -euo pipefail
-          for b in artm artmd; do
+          for b in $BINS; do
             path="target/$TARGET/release/$b"
             if ldd "$path" 2>&1 | grep -q '=>'; then
               echo "::error::$b links a shared library, so the tarball would not run on another system"
@@ -158,23 +162,33 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p "$NAME"
-          cp "target/$TARGET/release/artm" "target/$TARGET/release/artmd" "$NAME/"
+          for b in $BINS; do cp "target/$TARGET/release/$b" "$NAME/"; done
           cp LICENSE-MIT LICENSE-APACHE README.md "$NAME/"
           cp -r docs/examples "$NAME/examples"
           cat > "$NAME/INSTALL" <<EOF
           artm v$VERSION — x86_64 Linux, statically linked.
 
-          Two binaries: artm (the client) and artmd (the daemon). Needs bash and
-          git on PATH; bwrap (bubblewrap) is optional, and without it a run's
-          sandbox degrades to no isolation and says so.
+          Three binaries: artm (the client), artmd (the daemon, which artm
+          starts when none is running) and artm-agent (artm's own agent). Needs
+          bash and git on PATH; bwrap (bubblewrap) is optional, and without it a
+          run's sandbox degrades to no isolation and says so.
 
-              install -Dm755 artm artmd -t ~/.local/bin
-              artmd --log-file /tmp/artmd.log &
-              artm new work && artm ls
+              install -Dm755 artm artmd artm-agent -t ~/.local/bin
+              artm
 
-          'artm run' needs ANTHROPIC_API_KEY in the DAEMON's environment, or a
-          credential file named in ~/.config/artm/provider.toml — see examples/.
-          'artm attach' is not implemented yet. README.md has the full state.
+          All three go in the same directory, on PATH: artmd starts an agent by
+          the name its harness entry gives, and artm-agent is found that way.
+
+          Agents are configured in ~/.config/artm/config.toml. Copy the
+          [[harness]] entries you want from examples/harness.toml into it --
+          artm-agent, claude, codex -- and they appear in the spawn picker
+          (<C-Space> g). artm-agent needs a model credential: set
+          ANTHROPIC_API_KEY, or see examples/provider.toml for other vendors and
+          credential files.
+
+          A daemon from an older version keeps running after an upgrade, and
+          artm says so. 'artm kill-server' stops it (and every session in it).
+          README.md has the full state.
           EOF
           tar czf "$NAME.tar.gz" "$NAME"
           sha256sum "$NAME.tar.gz" > SHA256SUMS

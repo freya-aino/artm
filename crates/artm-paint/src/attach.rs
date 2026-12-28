@@ -43,8 +43,8 @@ pub(crate) enum Over {
     /// worktree, which the client answers by saying so.
     Toast,
     /// The sidebar's cursor on an agent in the other project, walked there
-    /// with `<C-Space> h` and `j`: what the view says about an agent whose
-    /// screen this client cannot draw.
+    /// with `<C-Space> h` and `j`: what the view says while the client
+    /// switches to that agent's project.
     Elsewhere,
 }
 
@@ -97,7 +97,9 @@ const HERE: [Agent; 4] = [
     Agent {
         label: "fix the flaky compositor test",
         state: TaskState::AwaitingInput,
-        minutes: 12,
+        // The longest-waiting, so it is first in the inbox (oldest first) and
+        // the view opens on it.
+        minutes: 95,
         tokens: Some((96_400, 7_250)),
     },
     Agent {
@@ -281,8 +283,8 @@ pub(crate) fn compose(size: Size, theme: Theme, over: Over) -> std::result::Resu
         panes.push(pane(n, Some(run_id(n)), agent.label));
     }
     let count = u32::try_from(panes.len()).unwrap_or(0);
-    // The waiting agent is where the view opens, which is where the client
-    // puts the cursor when an agent is asking.
+    // The waiting agent is where the view opens: the client puts the cursor
+    // on the oldest entry of the inbox, and the fixture makes it that.
     let snapshot = SessionSnapshot {
         summary: summary(1, "artm", count),
         panes,
@@ -365,11 +367,12 @@ pub(crate) fn compose(size: Size, theme: Theme, over: Over) -> std::result::Resu
         Over::Keys => keys.push_back(b"\x00?".to_vec()),
         Over::Dashboard => keys.push_back(b"\x00D".to_vec()),
         Over::Toast => keys.push_back(b"\x00}".to_vec()),
-        // From the waiting agent: past this project's three other agents, its
-        // shell and the other project's row, onto that project's first agent.
+        // From the waiting agent: past this project's three other agents and
+        // its shell, onto the other project's first agent. Its project's row
+        // is a heading the cursor does not stop on.
         Over::Elsewhere => {
             keys.push_back(b"\x00h".to_vec());
-            keys.push_back(b"jjjjjj".to_vec());
+            keys.push_back(b"jjjjj".to_vec());
         }
     }
     let mut driver = Typist { keys, size, shrink: least != size };
@@ -410,7 +413,8 @@ mod tests {
         assert!(screen.contains("2 projects"), "{screen}");
         assert!(screen.contains("fix-attach-sidebar"), "the branch, read from disk: {screen}");
         assert!(!screen.contains("elsewhere"), "every agent found its project: {screen}");
-        for glyph in ['\u{25d0}', '\u{25cf}', '\u{2713}', '\u{2717}', '\u{25cb}'] {
+        // `◆` and not `✓` for the finished agent: nobody has looked at it yet.
+        for glyph in ['\u{25d0}', '\u{25cf}', '\u{25c6}', '\u{2717}', '\u{25cb}'] {
             assert!(screen.contains(glyph), "{glyph} missing: {screen}");
         }
         assert!(screen.contains("the agent is asking"), "the view is the waiting agent: {screen}");
@@ -429,12 +433,14 @@ mod tests {
     }
 
     /// The keys reach the other project's agent, and the view is titled
-    /// after it rather than `view`.
+    /// after it rather than `view`. The client has asked to attach there,
+    /// and the scripted daemon never answers, so the view says it is
+    /// switching.
     #[test]
     fn the_elsewhere_scene_titles_the_view_after_the_other_projects_agent() {
         let screen = text(Over::Elsewhere);
         assert!(screen.contains("tidy the landing page · website · working"), "{screen}");
-        assert!(screen.contains("<CR> attaches to it"), "{screen}");
+        assert!(screen.contains("switching to this agent's project"), "{screen}");
         assert!(screen.contains("21k in 3.1k out"), "what it has spent: {screen}");
     }
 }

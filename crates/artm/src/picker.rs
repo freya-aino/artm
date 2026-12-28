@@ -39,6 +39,13 @@ pub enum Choice {
     Agent(RunId),
     /// A session, which the client then attaches to.
     Session(SessionId),
+    /// A `[[harness]]`, by its place in the client's harness list, to start
+    /// an agent with (`agent.spawn`).
+    ///
+    /// The one index here, and it is safe for the reason the module doc
+    /// gives for using ids: the list it indexes is the configuration this
+    /// client loaded, which does not change while the picker is up.
+    Harness(usize),
 }
 
 /// One row: what it reads as, and what it is about.

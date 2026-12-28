@@ -763,7 +763,9 @@ bound twelve chords to it since the first commit (`s` `v` `S` `V` `x` `o` `z`
    that already exists. Splitting first would leave an empty shell beside the
    agent and a layout nobody asked for, so these two chords are `agent.spawn`
    with a footnote on the status row. The missing piece is a `pane` field on
-   `SpawnHarness`, or a `LayoutOp` that spawns.
+   `SpawnHarness`, or a `LayoutOp` that spawns. Unlike `g` they ask nothing:
+   they start the harness `g` last started, or the only one configured, with
+   no task.
 10. **`r` enters `mode.pane_resize` and that mode stays empty on purpose.** The
     `pane.resize_*` actions this client serves move the *sidebar's* boundary —
     the daemon refuses `LayoutOp::Resize` — and that boundary has one degree of
@@ -902,6 +904,31 @@ empty acquires one"*. So the thing that asks what you want is the thing that
 will do it, and a dialog in front of that would be artm collecting a field in
 order to pass it on. A branch per agent is configuration (`worktree = true` is
 already the harness default), not a prompt.
+
+> **Superseded 2026-12-28: the spawn key now asks two things, and the cursor
+> stays put.** The user's decision: agents are started *from a list of
+> different agents*, start at once **in the background**, and are come back to
+> later. So `g` (`agent.spawn`) opens a picker over the configured harnesses —
+> skipped when there is only one, opening on the one picked last, and marking a
+> harness with no `task_args` as `can't take a task` — and then a one-line
+> prompt for the task. The task goes to the harness **on its command line**
+> through its `task_args`, as one argument (see
+> [Harnesses](../artm-config/SPEC.md#harnesses)), never as keystrokes into its
+> pane. An empty line starts it with no task, which is what `g` did before;
+> `<Esc>` at either step sends nothing. `G` asks for the branch first and then
+> does the same. The toast says `started <label> (background)`, and **neither
+> the sidebar's cursor nor the view moves**.
+>
+> The argument above was that the agent itself is the thing that asks what you
+> want. It is still true of an agent you are looking at, and it is false of
+> one you are not: an agent started into the background with no task sits
+> waiting for a first message nobody is there to type, which turns "start it
+> and come back later" into "start it, go to it, type, come back". The prompt
+> is one line, it is not a form, and what it collects is not passed on to a
+> dialog — it is the run's objective, and the agent starts working on it while
+> you do something else. The paragraph below about where the cursor lands
+> describes the old verb; the cursor no longer lands on the new agent, because
+> moving it there would be the opposite of "in the background".
 
 **Where the cursor lands after a spawn, and why that is safe.** On the new
 agent — which makes it *a cursor artm chose*, so requirement 3 still applies and
@@ -1994,7 +2021,7 @@ workspace, so they are specified rather than optional:
 | `artm config dump [--origin]` | Print the merged configuration; `--origin` names the file and line behind every value |
 | `artm dash` | Monitoring view: run states only, no cell content |
 | `artm agent ls` | Every agent this daemon knows of, in every session |
-| `artm agent spawn <harness> [--branch]` | Start a configured harness in a pane of its own, in the background |
+| `artm agent spawn <harness> [--branch] [--label] [--task]` | Start a configured harness in a pane of its own, in the background; `--task` hands it what it is for through its `task_args` |
 | `artm agent restart <run>` (alias `resume`) | `R` from the command line: restart in place, or carry a run the daemon lost on in a new pane |
 | `artm agent report <state> [--note] [--derived] [--source] [--seq] [--harness] [--pid]` | What a harness says about itself, run **from inside its own pane** |
 | `artm agent waiting\|working\|done` | The three of those a harness actually needs |
